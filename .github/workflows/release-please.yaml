@@ -22,6 +22,14 @@ name: Release Please
 # nothing and only logs a warning. The other crates keep their own versions, and
 # gea's unit test `the_crate_version_is_the_release_version` fails a release PR
 # that forgets the bump.
+#
+# release-please-config.json carries a `last-release-sha`. 0.2.3 and 0.2.4 were released
+# from the fjo repository, as gea-v0.2.3 and gea-v0.2.4, so this repository has no v0.2.4
+# tag or release for release-please to find, and without the key it would walk back
+# through the whole history looking for one. The sha is the commit that brought this
+# tree to 0.2.4: the first release from here counts commits after it, and bumps the
+# 0.2.4 in the manifest. Once that release exists release-please finds it first and the
+# key no longer decides anything.
 
 on:
   push:
