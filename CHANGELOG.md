@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.2.5](https://github.com/perfectra1n/gea/compare/v0.2.4...v0.2.5) (2026-12-12)
+
+
+### Features
+
+* develop gea in this repository again ([be77f97](https://github.com/perfectra1n/gea/commit/be77f97faa4e4989bbe1f40e97bcc75080cce1e6))
+
+
+### Bug Fixes
+
+* **deps:** update serde, serde_json and pin-project-lite ([30bfd45](https://github.com/perfectra1n/gea/commit/30bfd45f0866362a2e69aac3be43117d337406cf))
+* **install:** install from this repository's releases again ([ed904b5](https://github.com/perfectra1n/gea/commit/ed904b588e33985658911f40b11e8a8563114853))
+
+
+### Documentation
+
+* gea is developed in this repository again ([b68461a](https://github.com/perfectra1n/gea/commit/b68461ad77218957906d4b017282953614ac4871))
+
+
+### Continuous Integration
+
+* **dist-check:** test install.sh against real releases ([88f62b8](https://github.com/perfectra1n/gea/commit/88f62b8c14084792f07ef511cf437416ec4b9f1d))
+* **release:** start the next release at 0.2.4 ([4337f19](https://github.com/perfectra1n/gea/commit/4337f190bb453cf78f090d00beebb4653440f125))
+* update mise-action to v5.3.0 ([cc48247](https://github.com/perfectra1n/gea/commit/cc48247c4007a15b0f5d2f18b7988c5cae0ca173))
+* use one mise-action version in every workflow ([ba25353](https://github.com/perfectra1n/gea/commit/ba253537ee0c9d9033df1eb7282ae7fa9f7edbe6))
+
 ## [0.2.4](https://github.com/perfectra1n/fjo/compare/gea-v0.2.3...gea-v0.2.4) (2026-11-29)
 
 Released from the [fjo repository](https://github.com/perfectra1n/fjo/releases/tag/gea-v0.2.4) as `gea-v0.2.4`, while gea was developed there.
