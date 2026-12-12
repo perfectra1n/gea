@@ -53,6 +53,7 @@ pub mod team;
 pub mod times;
 pub mod topic;
 pub mod transfer;
+pub mod upgrade;
 pub mod user;
 pub mod variable;
 pub mod webhook;
@@ -79,6 +80,9 @@ pub enum Porcelain {
     /// Generate a shell completion script
     #[command(name = "completion")]
     Completion(completion::Args),
+    /// Replace this gea with the newest release
+    #[command(name = "upgrade", long_about = upgrade::LONG_HELP)]
+    Upgrade(upgrade::Args),
     /// What needs your attention across your repositories
     #[command(name = "status")]
     Status(status::Args),
@@ -187,6 +191,7 @@ impl Porcelain {
             Self::Config(a) => config::run(globals, a),
             Self::Alias(a) => alias::run(globals, a),
             Self::Completion(a) => completion::run(globals, a),
+            Self::Upgrade(a) => upgrade::run(globals, a),
             Self::Status(a) => status::run(globals, a),
             Self::Repo(a) => repo::run(globals, a),
             Self::Pr(a) => pr::run(globals, a),

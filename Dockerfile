@@ -28,6 +28,15 @@ RUN git config --system --add safe.directory '*'
 ARG TARGETARCH
 COPY dist/${TARGETARCH}/gea /usr/local/bin/gea
 
+# Tells gea it is running from this image. `gea upgrade` reads it and refuses: a
+# binary replaced inside a container is gone when the container exits, and the
+# way to update is to pull a newer tag. An explicit marker rather than a guess,
+# because every guess is wrong somewhere -- /.dockerenv does not exist under
+# Podman or containerd, and /usr/local/bin/gea is also where a person installs
+# it on an ordinary machine. `gea upgrade --check` still works here. An image
+# built FROM this one that manages the binary itself can set GEA_CONTAINER=0.
+ENV GEA_CONTAINER=1
+
 # Where a CI job is expected to mount its checkout.
 WORKDIR /workspace
 
