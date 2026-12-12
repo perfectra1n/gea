@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.6](https://github.com/perfectra1n/gea/compare/v0.2.5...v0.2.6) (2026-12-12)
+
+
+### Features
+
+* add gea upgrade to update the installed binary ([fdea209](https://github.com/perfectra1n/gea/commit/fdea209fb442f4bd2674b5af1e873493803d0fa4))
+* **core:** add self-update outcomes to the error taxonomy ([0a737a3](https://github.com/perfectra1n/gea/commit/0a737a347bd13a533bf178195d3198cfd2737c3a))
+* **upgrade:** add gea upgrade to replace the binary with a release ([6a1aa11](https://github.com/perfectra1n/gea/commit/6a1aa117887b4db0ffc6e30489ce111b78b4648f))
+
+
+### Continuous Integration
+
+* **release:** publish a bare binary per target for gea upgrade ([2fddb31](https://github.com/perfectra1n/gea/commit/2fddb31c4bdc9a39e0256ec5ce79b9344c4103ae))
+
 ## [0.2.5](https://github.com/perfectra1n/gea/compare/v0.2.4...v0.2.5) (2026-12-12)
 
 
