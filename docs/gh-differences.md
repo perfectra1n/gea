@@ -15,7 +15,8 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `--title` short | `-t` | none | `-t` is `--template` |
 | list cap | `-L/--limit` | `-L` short, `--limit` global | Same two spellings, different ownership |
 | tables | padded columns | padded columns | Same, and deliberately no box drawing |
-| exit codes | 0–4 | 0–4 identical, plus 5–8 | More failure modes deserve distinct codes |
+| exit codes | 0–4 | 0, 1, 2, 4 identical, plus 3 and 5–8 | More failure modes deserve distinct codes |
+| self-update | none (use the package manager) | `gea upgrade` | `gea` is installed by a script, so there is no package manager to ask |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -111,6 +112,8 @@ Three short flags are reserved by globals for the same reason:
 - **`-L` has no long form** on list commands. `gea pr list -L 50`. The long spelling is the global `--limit`, which means the same thing, so both work: `gea pr list --limit 50`.
 - **`-f` has no long form** on `repo sync`. `gea repo sync -f` resets a diverged local branch; the global `--force` means "allow binary output to a terminal", which is a different thing.
 
+`gea upgrade --force` is the global `--force`, read by that one command as "reinstall even if this version is already installed". `upgrade` writes no response body, so the flag's usual meaning has nothing to apply to there, and `--force` is the word every self-updating tool uses for it. `gea upgrade --help` says so, because the global's own help line still describes binary output.
+
 ## 5. `gea reaction add -1` is a reaction, not a flag
 
 `-1` is one of the two most common values `gea reaction add` takes — Gitea's thumbs-down — and clap read it as a flag. It is parsed as a value.
@@ -124,13 +127,14 @@ gea reaction add --issue 42 -1
 
 Output is space-padded columns with no borders, which is `gh`'s look. There is exactly one `Table` implementation, shared by the default human renderer and the `tablerender` template helper — two width algorithms would inevitably drift, and `--template` output would stop lining up with default output for the same data. Widths use `unicode-width`, so CJK and emoji align.
 
-## 7. Exit codes 0–4 match `gh`; 5–8 are additions
+## 7. Exit codes 0, 1, 2 and 4 match `gh`; 3 and 5–8 are additions
 
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set** |
 | 1 | generic failure |
 | 2 | usage error |
+| 3 | a newer release is available (`gea upgrade --check`) |
 | 4 | authentication or authorization required |
 | 5 | not found |
 | 6 | network or transport failure |
@@ -140,7 +144,9 @@ Output is space-padded columns with no borders, which is `gh`'s look. There is e
 
 An empty list is success, exactly as in `gh`: `gea pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if gea pr list ...` tests reachability rather than emptiness.
 
-## 8. Four things `gh` has no equivalent of
+`gh` gives 3 no meaning, so using it disturbs nothing ported from `gh`. It is not a failure: see [output.md](output.md#exit-codes) for why "an update is available" needs a code that no failure shares.
+
+## 8. Five things `gh` has no equivalent of
 
 - **`gea raw`** — a complete, generated command for every one of the 482 API operations. `gh` has `gh api` and nothing between it and the porcelain. See [layers.md](layers.md).
 - **`gea admin`** — instance administration. `gh` has no admin surface at all, because GitHub Enterprise administration is not in the API `gh` targets.
@@ -148,5 +154,7 @@ An empty list is success, exactly as in `gh`: `gea pr list --json number` on a r
 - **`gea ci`** — CI for a pull request, branch or commit (or the branch you are on), keyed by the commit rather than by run id: `gea ci`, `gea ci logs`, `gea ci watch`, `gea ci rerun`. `gh` splits this between `gh pr checks` and `gh run`, which works on GitHub because a pull request's runs carry its branch. Gitea leaves `head_branch` empty on `pull_request` runs, so finding them by branch silently misses them; `gea ci` resolves every target to a SHA and lists runs by `head_sha`. It exits 1 when a run failed and 8 while one is running, like `gh pr checks`.
 
 - **`gea pr threads`, `reply`, `resolve`, `unresolve`**, and `pr review --line PATH:LINE=TEXT` — the inline half of a review. `gh` has none of these: replying to a review comment is a raw `gh api …/comments/{id}/replies`, and resolving a thread is a GraphQL `resolveReviewThread` mutation. Gitea has REST routes for both, but resolving a *reply* through them leaves the conversation open, because only the thread's first comment carries its state. `gea` maps any comment id or comment URL to its thread first. They keep `gh`'s shape: the positional is the pull request (`[<number> | <url> | <branch>]`, inferred when left out), and the comment is a flag, `--to` on `reply` and a repeatable `--comment` on `resolve` and `unresolve`. A comment URL pasted from the web UI names both, so `gea pr resolve https://…/pulls/42#issuecomment-7` works on its own.
+
+- **`gea upgrade`** — replaces the running binary with a release from GitHub: the newest, or a version you name, including an older one. `gh` is installed by a package manager and leaves updating to it; `gea` is installed by `install.sh` into `~/.local/bin`, where nothing else would ever update it. It runs only when asked — no background check, no notice under other commands — sends no token, and refuses where something else does own the binary (`cargo install`, the container image, a directory you cannot write). `gea upgrade --check` exits 3 when a newer release exists.
 
 And several groups have no GitHub counterpart to copy from, so their shape is `gea`'s own following the same verbs: `times`, `stopwatch`, `wiki`, `mirror`, `package`, `transfer`, `nodeinfo`, `block`.

@@ -30,7 +30,7 @@ Images are published to `ghcr.io/perfectra1n/gea` for `linux/amd64` and `linux/a
 
 ### Manual download
 
-Archives for every supported target are attached to each [release](https://github.com/perfectra1n/gea/releases), each with a `.sha256` beside it and shell completions inside. v0.2.3 and v0.2.4 are the exception: they were published from the [fjo repository](https://github.com/perfectra1n/fjo/releases?q=gea-v), as `gea-v0.2.3` and `gea-v0.2.4`, and the install scripts fetch them from there.
+Archives for every supported target are attached to each [release](https://github.com/perfectra1n/gea/releases), each with a `.sha256` beside it and shell completions inside. v0.2.3 and v0.2.4 are the exception: they were published from the [fjo repository](https://github.com/perfectra1n/fjo/releases?q=gea-v), as `gea-v0.2.3` and `gea-v0.2.4`, and the install scripts fetch them from there. Releases after v0.2.5 also attach each target's binary on its own, which is what `gea upgrade` downloads.
 
 Pick `-gnu` on Ubuntu 22.04+, Debian 12+, or Fedora 36+. Pick the statically linked `-musl` on anything older, on Alpine, and on RHEL/Rocky/Alma 9 and Amazon Linux 2023 — those ship glibc 2.34, just below what the `-gnu` build needs. `install.sh` makes this choice for you.
 
@@ -62,6 +62,29 @@ gea run watch 1234 --exit-status         # wait for an Actions run to finish
 
 Use `gea --help` to list command groups, or add `--help` to any command.
 
+## Updating
+
+```bash
+gea upgrade              # install the newest release, if it is newer than this one
+gea upgrade --check      # only report: exit 0 if current, 3 if a newer release exists
+gea upgrade v0.2.6       # install exactly that version; an older one rolls back
+gea upgrade --force      # reinstall even if that version is already installed
+```
+
+`gea upgrade` downloads the build for the platform the running binary was compiled for (a glibc build stays glibc, a musl build stays musl), checks its SHA-256, runs it once to confirm it starts and reports the right version, and then renames it over the installed binary. If anything fails, the installed binary is left as it was. Completion scripts that `install.sh` installed are regenerated; none are created. A binary you run through a symlink is replaced where the link points.
+
+It only happens when you run it. `gea` never checks for updates in the background, no other command prints an update notice, and nothing else contacts github.com. The requests are unauthenticated: no Gitea token and no GitHub token is sent. If the release list cannot be read (GitHub allows 60 unauthenticated API requests an hour per address), that is reported as an error, never as "up to date"; `gea upgrade v<version>` does not use the API.
+
+The checksum is published in the same release as the binary, so it detects a corrupted or truncated download, not a compromised release. What is trusted is HTTPS to github.com, the same as `install.sh`.
+
+`gea upgrade` refuses, and says what to do instead, when:
+
+- the binary was installed with `cargo install` (it is under `$CARGO_HOME/bin` or `~/.cargo/bin`): update it with `cargo install`;
+- it is running in the container image, which sets `GEA_CONTAINER=1`: pull a newer image tag;
+- its directory is not writable by you: whatever installed it there should update it. `gea upgrade` never asks for `sudo`.
+
+Releases up to v0.2.5 have no standalone binary, so `gea upgrade v0.2.5` prints the `install.sh` command (with `GEA_VERSION`) that installs that version instead. `gea upgrade --check` works everywhere, including where upgrading is refused.
+
 ## Status
 
 `gea` is under active development. Coverage is measured rather than described:
@@ -70,7 +93,7 @@ Use `gea --help` to list command groups, or add `--help` to any command.
 | --- | --- | --- |
 | Request contract (hermetic) | generated operations | 537 / 537 |
 | Against a real Gitea | generated operations | 532 / 537 |
-| Against a real Gitea | porcelain commands | 239 / 239 |
+| Against a real Gitea | porcelain commands | 240 / 240 |
 
 The contract plane checks that every generated command composes the request its metadata declares — method, path substitution, per-parameter encoding, query keys, body types. It runs in the ordinary test suite and needs no Docker.
 
