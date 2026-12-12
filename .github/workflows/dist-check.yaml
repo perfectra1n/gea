@@ -28,6 +28,7 @@ on:
       - ".dockerignore"
       - "install.sh"
       - "install.ps1"
+      - "scripts/test-installers.sh"
       - "rust-toolchain.toml"
   workflow_dispatch:
 
@@ -135,3 +136,14 @@ jobs:
           # executes, TLS has a trust store, and git is present for repo context.
           docker run --rm gea:smoke --version
           docker run --rm --entrypoint sh gea:smoke -c 'git --version && ls /etc/ssl/certs/ca-certificates.crt'
+
+  # install.sh against real release downloads. v0.2.3 and v0.2.4 were released from the
+  # fjo repository, so the installer has to know where each version lives and what
+  # "latest" means while this repository's newest release is older than those.
+  installers:
+    name: Installers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+      - run: mise run installer-check

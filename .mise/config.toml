@@ -737,3 +737,11 @@ for shell in bash zsh fish powershell elvish; do
 done
 ls -la "$out"
 '''
+
+[tasks.installer-check]
+description = "Run install.sh against real releases (needs the network)"
+# Not part of `mise run ci`: it downloads release archives. dist-check.yaml runs it
+# whenever an installer changes. What it guards is in scripts/test-installers.sh --
+# chiefly that "latest" never resolves to something older than v0.2.4, which was
+# released from the fjo repository, and that a failed release listing stops the install.
+run = "sh scripts/test-installers.sh"
