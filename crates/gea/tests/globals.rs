@@ -73,6 +73,28 @@ fn a_dry_run_report_is_json_with_jq() {
         .stdout("DELETE\n");
 }
 
+/// Bug this prevents: a dry run whose report could not be written exiting 0, as though the
+/// preview had been shown.
+#[test]
+fn a_dry_run_report_that_cannot_be_written_is_a_failure() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args([
+            "api",
+            "-X",
+            "DELETE",
+            "repos/o/r",
+            "--dry-run",
+            "--jq",
+            ".requests[0].method | error",
+        ])
+        .assert()
+        .failure()
+        .code(predicates::ord::ne(0));
+}
+
 #[test]
 fn a_dry_run_refuses_what_it_cannot_withhold() {
     let dir = tmp();
@@ -109,6 +131,20 @@ fn csv_cannot_be_combined_with_another_output_format() {
         .stderr(contains("nosuchfield"));
 }
 
+/// Bug this prevents: a refusal of `--csv` telling the user to change their `--json`.
+#[test]
+fn a_csv_refusal_names_csv() {
+    let dir = tmp();
+    for argv in [&["api", "user", "--csv"][..], &["wiki", "view", "Home", "--csv"]] {
+        cmd(dir.path())
+            .args(argv)
+            .assert()
+            .code(2)
+            .stderr(contains("--csv"))
+            .stderr(contains("--json").not());
+    }
+}
+
 /// The contract a program parses: one JSON line on stderr, the usual exit code, stdout clean.
 #[test]
 fn gea_error_format_json_reports_one_line_on_stderr() {
@@ -141,12 +177,14 @@ fn gea_error_format_json_reports_one_line_on_stderr() {
 fn an_unknown_error_format_is_a_usage_error() {
     let dir = tmp();
     cmd(dir.path()).env("GEA_ERROR_FORMAT", "yaml").arg("--version").assert().success();
+    // The real failure (no host is set up: 4) is still reported, after a note on the variable.
     cmd(dir.path())
         .env("GEA_ERROR_FORMAT", "yaml")
         .args(["api", "user"])
         .assert()
-        .code(2)
-        .stderr(contains("GEA_ERROR_FORMAT"));
+        .code(4)
+        .stderr(contains("GEA_ERROR_FORMAT"))
+        .stderr(contains("no Gitea host"));
     // A dry run that withheld its write printed no failure, so the variable never mattered.
     cmd(dir.path())
         .env("GEA_ERROR_FORMAT", "yaml")
@@ -174,6 +212,33 @@ fn the_compatibility_variables_select_the_host() {
         }
         c.args(["api", "version"]).assert().code(6).stderr(contains("127.0.0.1"));
     }
+    // The other direction: they are a last resort, so a host hosts.toml already names wins
+    // over them, where GITEA_HOST would win over hosts.toml.
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        "active = \"127.0.0.2:9\"\n\n[[hosts]]\nname = \"127.0.0.2:9\"\nurl = \"http://127.0.0.2:9\"\n",
+    )
+    .expect("write hosts.toml");
+    for (var, actions) in [("GITEA_INSTANCE_URL", false), ("GITEA_SERVER_URL", true)] {
+        let mut c = cmd(dir.path());
+        c.env(var, NOWHERE).env("GITEA_TOKEN", "t");
+        if actions {
+            c.env("GITEA_ACTIONS", "true");
+        }
+        c.args(["api", "version"])
+            .assert()
+            .code(6)
+            .stderr(contains("127.0.0.2"))
+            .stderr(contains("127.0.0.1").not());
+    }
+    cmd(dir.path())
+        .env("GITEA_HOST", NOWHERE)
+        .env("GITEA_TOKEN", "t")
+        .args(["api", "version"])
+        .assert()
+        .stderr(contains("127.0.0.1"));
+    std::fs::remove_file(dir.path().join("hosts.toml")).expect("remove hosts.toml");
+
     // Outside Actions, GITEA_SERVER_URL is not trusted.
     cmd(dir.path())
         .env("GITEA_SERVER_URL", NOWHERE)

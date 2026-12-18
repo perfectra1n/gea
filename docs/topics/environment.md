@@ -42,9 +42,10 @@ prefix): `GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, and so on. The `GEA_` name 
 when both are set. An empty variable counts as unset.
 
     GEA_HOST, GITEA_HOST     the instance, overriding the checkout and hosts.toml
-    GITEA_INSTANCE_URL       the instance, when neither of the above is set
-    GITEA_SERVER_URL         inside Gitea Actions (GITEA_ACTIONS=true) only: the instance
-                             the job runs on, when nothing above names one
+    GITEA_INSTANCE_URL       a last resort: the instance when no flag, GEA_HOST/GITEA_HOST,
+                             checkout remote or hosts.toml entry names one
+    GITEA_SERVER_URL         the same last resort after GITEA_INSTANCE_URL, inside Gitea
+                             Actions (GITEA_ACTIONS=true) only: the instance the job runs on
     GEA_TOKEN, GITEA_TOKEN   an access token, used instead of stored credentials
     GEA_USER, GITEA_USER     the account, like --login
     GEA_REPO, GITEA_REPO     the repository, like --repo

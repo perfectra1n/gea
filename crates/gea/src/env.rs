@@ -6,13 +6,12 @@
 //!
 //! - **`GEA_X` falls back to `GITEA_CLI_X`**, the prefix the official Gitea CLI (`gt`) uses.
 //!   A CI job written for `gt` (`GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, …) keeps working.
-//! - **`GITEA_HOST` falls back to `GITEA_INSTANCE_URL`**, `gt`'s name for the instance.
-//! - **Inside Gitea Actions (`GITEA_ACTIONS=true`) it then falls back to `GITEA_SERVER_URL`**,
-//!   which the runner sets to the instance the job runs on. With the job's `GITEA_TOKEN` that is
-//!   a complete configuration, so `gea` works in a workflow step with no setup at all. Outside
-//!   Actions the variable is ignored: it is too generic a name to trust on a developer machine.
+//!   The `GEA_` name wins, so nothing anyone has already set changes meaning.
 //!
-//! The `GEA_`/`GITEA_` names always win, so nothing anyone has already set changes meaning.
+//! `GITEA_INSTANCE_URL` and, inside Gitea Actions, `GITEA_SERVER_URL` also name an instance, but
+//! they are **not** aliases here: `GITEA_HOST` outranks the checkout and `hosts.toml`, and these
+//! two must not. They are a last resort, read by [`fallback_host`] only when nothing else names
+//! a host.
 
 use gitea_core::config::{Env, SystemEnv};
 
@@ -38,14 +37,21 @@ pub fn lookup(key: &str, raw: impl Fn(&str) -> Option<String>) -> Option<String>
     if let Some(rest) = key.strip_prefix("GEA_") {
         return raw(&format!("GITEA_CLI_{rest}"));
     }
-    if key == "GITEA_HOST" {
-        return raw("GITEA_INSTANCE_URL").or_else(|| {
-            (raw("GITEA_ACTIONS").as_deref() == Some("true"))
-                .then(|| raw("GITEA_SERVER_URL"))
-                .flatten()
-        });
-    }
     None
+}
+
+/// The instance to use when the flags, `GEA_HOST`/`GITEA_HOST`, the checkout's remote and
+/// `hosts.toml` all named none: `GITEA_INSTANCE_URL` (`gt`'s name), then — only inside Gitea
+/// Actions (`GITEA_ACTIONS=true`) — `GITEA_SERVER_URL`, which the runner sets to the instance
+/// the job runs on. With the job's `GITEA_TOKEN` that is a complete configuration, so `gea` works
+/// in a workflow step with no setup. Outside Actions `GITEA_SERVER_URL` is ignored: it is too
+/// generic a name to trust on a developer machine.
+pub fn fallback_host(env: &dyn Env) -> Option<String> {
+    env.get("GITEA_INSTANCE_URL").or_else(|| {
+        (env.get("GITEA_ACTIONS").as_deref() == Some("true"))
+            .then(|| env.get("GITEA_SERVER_URL"))
+            .flatten()
+    })
 }
 
 /// One variable from the real environment, fallbacks applied. Empty counts as unset.
@@ -80,23 +86,19 @@ mod tests {
     }
 
     #[test]
-    fn the_instance_url_and_the_actions_server_url_name_the_host() {
+    fn the_instance_url_and_the_actions_server_url_are_a_fallback_not_an_alias() {
         let env = MapEnv::new().with("GITEA_INSTANCE_URL", "https://i.example");
-        assert_eq!(get(env, "GITEA_HOST").as_deref(), Some("https://i.example"));
+        assert_eq!(fallback_host(&env).as_deref(), Some("https://i.example"));
+        // Not an alias of GITEA_HOST, which outranks the checkout and hosts.toml.
+        assert_eq!(CompatEnv(env).get("GITEA_HOST"), None);
 
         let actions = MapEnv::new()
             .with("GITEA_ACTIONS", "true")
             .with("GITEA_SERVER_URL", "https://ci.example");
-        assert_eq!(get(actions, "GITEA_HOST").as_deref(), Some("https://ci.example"));
+        assert_eq!(fallback_host(&actions).as_deref(), Some("https://ci.example"));
 
         // Outside Actions the name is too generic to trust.
         let laptop = MapEnv::new().with("GITEA_SERVER_URL", "https://ci.example");
-        assert_eq!(get(laptop, "GITEA_HOST"), None);
-
-        let both = MapEnv::new()
-            .with("GITEA_ACTIONS", "true")
-            .with("GITEA_SERVER_URL", "https://ci.example")
-            .with("GITEA_HOST", "https://mine.example");
-        assert_eq!(get(both, "GITEA_HOST").as_deref(), Some("https://mine.example"));
+        assert_eq!(fallback_host(&laptop), None);
     }
 }
