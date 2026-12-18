@@ -155,7 +155,7 @@ The same holds for `gea ci status` on a commit with no Actions runs: it notes th
 
 ## `--csv`
 
-`--csv FIELDS` selects fields exactly as `--json FIELDS` does, against the same field table, and writes them as CSV: a header row of the names in the order given, one row per item, RFC 4180 quoting, `\n` line endings. A string cell is written as is, a number or boolean as its literal, `null` as an empty cell, and an array or object as compact JSON. Bare `--csv` lists the fields, like bare `--json`. It is an encoding of the one pipeline (`output::Encoding`), so every command with `--json` has it. It cannot be combined with `--json`, `--jq`, `--template` or `--dry-run`.
+`--csv FIELDS` selects fields exactly as `--json FIELDS` does, against the same field table, and writes them as CSV: a header row of the names in the order given, one row per item, RFC 4180 quoting, `\n` line endings, and a leading `'` on any text cell a spreadsheet would run as a formula (one starting with `=`, `+`, `-`, `@`, a tab or a carriage return). A string cell is written as is, a number or boolean as its literal, `null` as an empty cell, and an array or object as compact JSON. Bare `--csv` lists the fields, like bare `--json`. It is an encoding of the one pipeline (`output::Encoding`), so every command with `--json` has it. It cannot be combined with `--json`, `--jq`, `--template` or `--dry-run`.
 
 ## `--dry-run`
 

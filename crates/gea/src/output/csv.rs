@@ -7,6 +7,11 @@
 //! A cell is the field's value as a string would read: a string verbatim, a number or boolean
 //! as its literal, `null` (or a missing field) empty, and an array or object as compact JSON — a
 //! nested value has no CSV form, and JSON is the one a reader can parse back out of the cell.
+//!
+//! A string cell that a spreadsheet would run as a formula — one starting with `=`, `+`, `-`,
+//! `@`, a tab or a carriage return — is written with a leading `'`. Issue titles and branch
+//! names come from other people, and `=HYPERLINK(…)` in a title should be text when the export
+//! is opened, not a link someone else chose (OWASP's "CSV injection").
 
 use std::io::Write;
 
@@ -40,11 +45,16 @@ fn as_object(v: &Value) -> Result<&serde_json::Map<String, Value>, Error> {
 fn cell(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => defuse(s),
         Some(Value::Bool(b)) => b.to_string(),
         Some(Value::Number(n)) => n.to_string(),
         Some(nested @ (Value::Array(_) | Value::Object(_))) => nested.to_string(),
     }
+}
+
+/// A string a spreadsheet would read as a formula, made text with a leading `'`.
+fn defuse(s: &str) -> String {
+    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_owned() }
 }
 
 fn write_row<'a>(
@@ -88,6 +98,23 @@ mod tests {
         "has, comma ""and"" quote
         and newline",22,,
         "#);
+    }
+
+    /// Bug this prevents: an issue titled `=HYPERLINK("https://evil.example","click")` becoming
+    /// a live formula in whoever opens the export. Numbers are left alone: `-5` is a number.
+    #[test]
+    fn a_cell_a_spreadsheet_would_run_is_written_as_text() {
+        let v = json!([
+            {"title": "=HYPERLINK(\"x\")", "n": -5},
+            {"title": "+1", "n": 1},
+            {"title": "@cmd", "n": 2},
+            {"title": "-x", "n": 3},
+            {"title": "ok", "n": 4}
+        ]);
+        assert_eq!(
+            csv(v, &["title", "n"]),
+            "title,n\n\"'=HYPERLINK(\"\"x\"\")\",-5\n'+1,1\n'@cmd,2\n'-x,3\nok,4\n"
+        );
     }
 
     #[test]
