@@ -101,7 +101,7 @@ impl Runtime {
         // never persisted; see `Hosts::adopt_env_host`.
         hosts.adopt_env_host(globals.host.as_deref(), env)?;
 
-        let git = GitCli::default();
+        let git = GitCli::default().with_tls(tls);
         let (host, resolved) = client_host(globals, &hosts, &git, env)?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
@@ -253,6 +253,13 @@ impl Runtime {
 
     pub fn term(&self) -> &Term {
         &self.term
+    }
+
+    /// Git in `dir` rather than the current directory — a fresh clone, a new worktree — under
+    /// the same TLS policy as [`Runtime::git`]. The one place such a `GitCli` is made, so a git
+    /// call in a new directory cannot forget `--insecure-skip-tls-verify`.
+    pub fn git_in(&self, dir: impl Into<std::path::PathBuf>) -> GitCli {
+        GitCli::in_dir(dir).with_tls(self.tls)
     }
 
     pub fn git(&self) -> &dyn GitCtx {
@@ -525,11 +532,15 @@ pub fn diagnostic_color() -> render::Color {
 /// verification off.
 ///
 /// The flag is the only way to turn verification off; nothing in the configuration or the
-/// environment does it implicitly. Every client gea builds takes its policy from here — through
-/// [`Runtime::new`], or directly for the commands that run before a runtime can exist (`auth
+/// environment does it implicitly. Every client gea builds for a Gitea instance takes its policy
+/// from here — the API and web clients and the git subprocesses, through [`Runtime::new`] and
+/// [`Runtime::git_in`], or directly for the commands that run before a runtime can exist (`auth
 /// login`, `auth status`, `nodeinfo` against an unconfigured host) — so the flag is never
 /// accepted and then silently ignored by one of them. The warning is printed once per process
 /// however many of them ask.
+///
+/// The one exception is `gea upgrade`, which talks to GitHub rather than to an instance and
+/// always verifies; it says so when given the flag.
 pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
     static WARNED: std::sync::Once = std::sync::Once::new();
     if globals.insecure_skip_tls_verify {

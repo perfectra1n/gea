@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::http::TlsPolicy;
 
 use super::spec::{GitIo, GitOutput};
 use super::{GitCtx, Remote};
@@ -15,6 +16,10 @@ use super::{GitCtx, Remote};
 pub struct GitCli {
     /// Directory to run in. `None` means the process's current directory.
     cwd: Option<PathBuf>,
+    /// Certificate verification for git's own HTTPS traffic — `clone`, `fetch`, `push`. The
+    /// same policy as the API client, so `--insecure-skip-tls-verify` cannot be honoured by the
+    /// API calls of a command and ignored by its git calls.
+    tls: TlsPolicy,
 }
 
 impl GitCli {
@@ -24,7 +29,15 @@ impl GitCli {
 
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(dir.into()) }
+        Self { cwd: Some(dir.into()), tls: TlsPolicy::Verify }
+    }
+
+    /// Runs every command under `tls`. With [`TlsPolicy::AcceptInvalidCerts`] each invocation
+    /// carries `-c http.sslVerify=false`, which applies to that one git process only and is
+    /// never written to any configuration file.
+    pub fn with_tls(mut self, tls: TlsPolicy) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// Where this will run. `None` is the process's current directory.
@@ -36,6 +49,12 @@ impl GitCli {
         let mut cmd = Command::new("git");
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
+        }
+        match self.tls {
+            TlsPolicy::Verify => {}
+            TlsPolicy::AcceptInvalidCerts => {
+                cmd.args(["-c", "http.sslVerify=false"]);
+            }
         }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -213,6 +232,27 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args_of(git: &GitCli) -> Vec<String> {
+        git.command(&[OsString::from("fetch"), OsString::from("origin")])
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Bug this prevents: `--insecure-skip-tls-verify` reaching the API client but not the
+    /// `git clone`/`fetch`/`push` the same command runs, which then fails on the certificate the
+    /// user had just told gea to accept.
+    #[test]
+    fn skipping_tls_verification_reaches_every_git_invocation_and_only_when_asked() {
+        assert_eq!(args_of(&GitCli::new()), ["fetch", "origin"]);
+        assert_eq!(
+            args_of(&GitCli::in_dir("/tmp").with_tls(TlsPolicy::AcceptInvalidCerts)),
+            ["-c", "http.sslVerify=false", "fetch", "origin"],
+            "the override must precede the subcommand, or git reads it as the subcommand's own"
+        );
+        assert_eq!(args_of(&GitCli::new().with_tls(TlsPolicy::Verify)), ["fetch", "origin"]);
+    }
 
     #[test]
     fn parses_remote_v_with_split_urls() {

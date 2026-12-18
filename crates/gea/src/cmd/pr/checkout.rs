@@ -19,7 +19,7 @@
 use std::path::Path;
 
 use clap::Args as ClapArgs;
-use gitea_core::context::git::{Checkout, FetchSpec, GitCli, GitCtx};
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::PullRequest;
@@ -147,7 +147,7 @@ fn checkout(
         // why the branch is left where it is and the worktree gets a detached copy of its tip.
         git.worktree_add(Path::new(path), &branch, true)?;
         support::note(rt.term(), &format!("worktree for #{index} at {path}"));
-        return post(rt, &GitCli::in_dir(path), args);
+        return post(rt, &rt.git_in(path), args);
     }
 
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));

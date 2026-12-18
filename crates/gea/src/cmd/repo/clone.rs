@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use gitea_core::context::git::{CloneSpec, FetchSpec, GitCli, GitCtx};
+use gitea_core::context::git::{CloneSpec, FetchSpec, GitCtx};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::{Result, types::RepoSlug};
 use gitea_model::Repository;
@@ -75,7 +75,7 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
         .into_dir(args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name)))
         .with_extra(args.git_args.iter().cloned());
     let dir = rt.git().clone_repo(&spec)?;
-    let git = GitCli::in_dir(&dir);
+    let git = rt.git_in(&dir);
 
     if !repo.fork {
         return Ok(());
