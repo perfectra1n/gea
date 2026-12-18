@@ -25,6 +25,7 @@ use gitea_core::http::encode;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 use gitea_model::{Comment, Issue};
 
+use crate::args::OpenClosed;
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -261,14 +262,14 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
 
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if a.web {
-        let query = encode::query_string([("state", a.state.as_str())]);
+        let query = encode::query_string([("state", a.state.as_query())]);
         return cx.browse(&format!("{}/{}/issues?{query}", cx.web, cx.repo()?));
     }
 
     // `type=issues`: this endpoint answers with pull requests too, and a pull request that
     // arrives in `gea issue list` is one `gea issue close` away from real damage.
     let mut query =
-        IssueListIssuesQuery::default().with_state(a.state.as_str()).with_type("issues");
+        IssueListIssuesQuery::default().with_state(a.state.as_query()).with_type("issues");
     if !a.label.is_empty() {
         query = query.with_labels(&a.label.join(","));
     }
@@ -321,7 +322,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         .await
     };
     if issues.is_empty() {
-        let otherwise = format!("no {} issues in {}", a.state.as_str(), cx.repo()?);
+        let otherwise = format!("no {} issues in {}", a.state.as_query(), cx.repo()?);
         support::note(&cx.term, &window.empty_note(total, otherwise));
         // Still exit 0 with an empty table: emptiness is not an error.
         return cx.out.table(&Table::new(&cx.term));
@@ -342,7 +343,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     table.banner(support::banner(
         issues.len(),
         total,
-        &format!("{} issue{} in {}", a.state.as_str(), support::plural_s(n), cx.repo()?),
+        &format!("{} issue{} in {}", a.state.as_query(), support::plural_s(n), cx.repo()?),
     ));
     cx.out.table(&table)
 }
@@ -445,13 +446,13 @@ async fn close(cx: &Cx, target: &TargetArgs, comment_text: Option<&str>) -> Resu
         let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
         cx.api.issue().create_comment(cx.owner()?, cx.name()?, target.number.get(), &body).await?;
     }
-    let patch = IssuePatch { state: Some("closed".to_owned()), ..IssuePatch::default() };
+    let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
     let issue = shared::patch_issue(cx, target.number, &patch).await?;
     emit_issue(cx, &issue, "Closed")
 }
 
 async fn reopen(cx: &Cx, a: &TargetArgs) -> Result<()> {
-    let patch = IssuePatch { state: Some("open".to_owned()), ..IssuePatch::default() };
+    let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
     let issue = shared::patch_issue(cx, a.number, &patch).await?;
     emit_issue(cx, &issue, "Reopened")
 }
@@ -827,8 +828,8 @@ fn progress(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::StateFilter;
     use crate::cmd::issue::TargetArgs;
-    use crate::cmd::issue::shared::State;
     use crate::cmd::support::testing;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
@@ -1036,7 +1037,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::from(["bug".to_owned()]),
@@ -1093,7 +1094,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::new(),
@@ -1152,7 +1153,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::tty(100));
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::new(),
@@ -1423,7 +1424,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, crate::output::Term::piped());
         let args = ListArgs {
-            state: State::Open,
+            state: StateFilter::Open,
             assignee: None,
             author: None,
             label: Vec::new(),

@@ -66,6 +66,7 @@ use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::args::OpenClosed;
 use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
 use crate::output::template::funcs::timeago_between;
@@ -465,27 +466,6 @@ fn inline(line: &str) -> String {
     out
 }
 
-// --------------------------------------------------------------- limits and state values
-
-/// `open` | `closed` | `all`, defaulting to `open` for list commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum State {
-    #[default]
-    Open,
-    Closed,
-    All,
-}
-
-impl State {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::All => "all",
-        }
-    }
-}
-
 // ------------------------------------------------------------------ sparse patch bodies
 
 /// A partial `PATCH /repos/{o}/{r}/issues/{index}` body. See the module docs for why this is
@@ -497,7 +477,7 @@ pub struct IssuePatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
+    pub state: Option<OpenClosed>,
     /// Gitea replaces the whole set, so a caller that means "add one" must read first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignees: Option<Vec<String>>,
@@ -525,7 +505,7 @@ pub struct MilestonePatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
+    pub state: Option<OpenClosed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_on: Option<Timestamp>,
 }
@@ -893,7 +873,7 @@ mod tests {
         let patch = IssuePatch { title: Some("new".to_owned()), ..IssuePatch::default() };
         assert_eq!(serde_json::to_string(&patch).unwrap(), r#"{"title":"new"}"#);
 
-        let close = IssuePatch { state: Some("closed".to_owned()), ..IssuePatch::default() };
+        let close = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
         assert_eq!(serde_json::to_string(&close).unwrap(), r#"{"state":"closed"}"#);
 
         // The same property for the other three resources, because the failure mode differs:
@@ -916,7 +896,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&MilestonePatch {
-                state: Some("closed".to_owned()),
+                state: Some(OpenClosed::Closed),
                 ..MilestonePatch::default()
             })
             .unwrap(),

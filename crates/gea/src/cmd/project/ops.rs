@@ -29,6 +29,7 @@ use gitea_model::{
 };
 
 use super::model::{Board, Card, Column, ProjectRef};
+use crate::args::StateFilter;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -115,8 +116,8 @@ macro_rules! all {
 }
 
 /// Every board in one state.
-pub async fn list(api: &Api, scope: &Scope, state: &str) -> Result<Vec<ProjectRef>> {
-    let state = Some(state.to_owned());
+pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<ProjectRef>> {
+    let state = Some(state.as_query().to_owned());
     let boards: Vec<gitea_model::Project> = match scope {
         Scope::Repo { owner, repo } => {
             let q = gitea_client::query::RepoListProjectsQuery { state, ..Default::default() };
@@ -148,7 +149,7 @@ pub async fn find(
 ) -> Result<ProjectRef> {
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `gea milestone list -s all` already follows.
-    let all = list(api, scope, "all").await?;
+    let all = list(api, scope, StateFilter::All).await?;
     if let Some(id) = id {
         return all
             .into_iter()

@@ -36,7 +36,7 @@ use gitea_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use shared::State;
+use crate::args::StateFilter;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -138,8 +138,8 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Which issues to show
-    #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
-    pub state: State,
+    #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
 
     /// Only issues assigned to this user; '@me' is you
     #[arg(short = 'a', long, value_name = "USER")]

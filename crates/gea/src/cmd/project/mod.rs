@@ -23,6 +23,7 @@ use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 pub use model::{Board, Card, Column, ProjectRef};
 
+use crate::args::StateFilter;
 use crate::global::GlobalOpts;
 use std::io::Write;
 
@@ -77,23 +78,6 @@ pub enum Cmd {
     Card(CardCmd),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum State {
-    Open,
-    Closed,
-    All,
-}
-
-impl State {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::All => "all",
-        }
-    }
-}
-
 /// Which starter columns a new board gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Template {
@@ -126,8 +110,8 @@ pub struct ScopeArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Which boards to show
-    #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
-    pub state: State,
+    #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -405,7 +389,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) ->
 
 async fn cmd_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ListArgs) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
-    let boards = ops::list(api, &scope, a.state.as_str()).await?;
+    let boards = ops::list(api, &scope, a.state).await?;
     let mut out = support::writer(globals)?;
     write_boards(&mut out, rt.term(), globals, &boards)?;
     out.flush()?;
@@ -619,7 +603,7 @@ async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -
     // Gitea lets an issue sit on several boards, so every open board is read and more than
     // one hit is refused rather than resolved to whichever the listing returned first.
     let mut hits = Vec::new();
-    for found in ops::list(api, scope, "open").await? {
+    for found in ops::list(api, scope, StateFilter::Open).await? {
         let board = ops::view(api, scope, &found).await?;
         if board.columns.iter().any(|c| c.cards.iter().any(|card| card.id == issue)) {
             hits.push(board);

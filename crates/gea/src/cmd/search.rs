@@ -21,6 +21,7 @@ use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
+use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
@@ -88,8 +89,8 @@ pub struct ReposArgs {
     #[arg(long, value_name = "FIELD")]
     pub sort: Option<String>,
     /// `asc` or `desc`
-    #[arg(long, value_name = "ORDER", value_parser = ["asc", "desc"])]
-    pub order: Option<String>,
+    #[arg(long, value_name = "ORDER", value_enum)]
+    pub order: Option<SortOrder>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -98,9 +99,8 @@ pub struct IssuesArgs {
     #[arg(value_name = "QUERY", num_args = 0..)]
     pub query: Vec<String>,
     /// `open`, `closed`, or `all`
-    #[arg(short = 's', long, value_name = "STATE", value_parser = ["open", "closed", "all"],
-          default_value = "open")]
-    pub state: String,
+    #[arg(short = 's', long, value_name = "STATE", value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
     /// Only issues carrying this label; repeatable
     #[arg(short = 'l', long = "label", value_name = "LABEL")]
     pub labels: Vec<String>,
@@ -179,7 +179,7 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
         archived: args.archived,
         is_private: args.private.then_some(true),
         sort: args.sort.clone(),
-        order: args.order.clone(),
+        order: args.order.map(|o| o.as_query().to_owned()),
         limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
         ..Default::default()
     };
@@ -222,7 +222,7 @@ async fn issues(
     let limit = support::limit(None, globals);
     let q = query::IssueSearchIssuesQuery {
         q: terms(&args.query),
-        state: Some(args.state.clone()),
+        state: Some(args.state.as_query().to_owned()),
         // The API takes one comma-separated list, not a repeated parameter.
         labels: (!args.labels.is_empty()).then(|| args.labels.join(",")),
         milestones: (!args.milestones.is_empty()).then(|| args.milestones.join(",")),
