@@ -26,16 +26,21 @@ pub enum Fields {
     /// is assembled from the contents API, and `gea search topics` unwraps a response
     /// envelope. Names are still copied from the model, never invented.
     Custom(&'static [project::FieldSpec]),
+    /// A generated resource table, e.g. `gitea_client::fields::FIELDS_ISSUE`, for output that is
+    /// a resource but not the whole response of any one operation.
+    Table(&'static [gitea_client::meta_types::FieldSpec]),
     /// The command produces no JSON document at all (log text, a browser URL). `--json` on one
     /// of these is a usage error rather than an empty listing.
     None,
 }
 
 impl Fields {
-    fn specs(self) -> Vec<project::FieldSpec> {
+    /// The selectable fields, as `--json` lists them.
+    pub fn specs(self) -> Vec<project::FieldSpec> {
         match self {
             Self::Op(op_id) => fields::for_op(op_id),
             Self::Custom(specs) => specs.to_vec(),
+            Self::Table(table) => fields::for_table(table),
             Self::None => Vec::new(),
         }
     }

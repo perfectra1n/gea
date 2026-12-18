@@ -75,7 +75,7 @@ const READ_CONCURRENCY: usize = 6;
 /// `ContentsResponse`'s own; `state` is `ActionWorkflow`'s; `workflow_name`, `dispatch`,
 /// `events`, `runs_on` and `jobs` are named after the keys in the workflow file itself (`name`,
 /// `on.workflow_dispatch`, `on`, `runs-on`, `jobs`).
-const WORKFLOW_FIELDS: &[FieldSpec] = &[
+pub(crate) const WORKFLOW_FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "path", kind: FieldKind::Str, doc: "path of the file in the repository" },
     FieldSpec { name: "name", kind: FieldKind::Str, doc: "the file's name" },
     FieldSpec { name: "workflow_name", kind: FieldKind::Str, doc: "the workflow's `name:`" },

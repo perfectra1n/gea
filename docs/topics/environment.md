@@ -1,0 +1,79 @@
+# Environment variables and global flags
+
+Every global flag works with every command, before or after the command name:
+`gea --repo o/r pr list` and `gea pr list --repo o/r` are the same command.
+
+## Global flags
+
+    --host HOST            the Gitea instance (also --hostname)
+    --login USER           the account on that instance
+    -R, --repo OWNER/NAME  the repository: owner/name, host/owner/name, or a URL
+    --cwd DIR              find the git checkout in DIR instead of the current directory
+    --json [FIELDS]        machine output; bare --json lists the fields
+    --csv [FIELDS]         the same fields as CSV; bare --csv lists them
+    -q, --jq EXPR          filter the JSON with a jq expression
+    -t, --template TMPL    format the JSON with a Go template
+    --limit N              at most N items, across pages
+    --page N               page N of a list, --limit items to a page
+    --paginate             follow pagination to the last page
+    --dry-run              show the writes the command would make, and make none
+    --no-input             never prompt or open an editor; fail with what to pass instead
+    --output FILE          write the output to FILE
+    --color WHEN           auto, always or never
+    --sudo USER            act as another user (administrators)
+    --otp CODE             a two-factor code, sent as X-GITEA-OTP
+    --no-retry             send each request once
+    --max-retries N        retry a retryable failure at most N times
+    --insecure-skip-tls-verify
+                           do not verify the server's TLS certificate
+    --debug                print context and request details to stderr
+    --force                allow binary output on a terminal
+
+`--dry-run` sends the requests that only read and stops at the first one that would
+change something, printing it instead (see `gea help formatting`). An expiring OAuth
+token is still refreshed, and a lapsed web session still signed in, because the dry
+run's own reads need them; nothing else is sent.
+
+## Environment variables
+
+Every `GEA_` variable below can also be spelled `GITEA_CLI_` (the official Gitea CLI's
+prefix): `GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, and so on. The `GEA_` name wins
+when both are set. An empty variable counts as unset.
+
+    GEA_HOST, GITEA_HOST     the instance, overriding the checkout and hosts.toml
+    GITEA_INSTANCE_URL       the instance, when neither of the above is set
+    GITEA_SERVER_URL         inside Gitea Actions (GITEA_ACTIONS=true) only: the instance
+                             the job runs on, when nothing above names one
+    GEA_TOKEN, GITEA_TOKEN   an access token, used instead of stored credentials
+    GEA_USER, GITEA_USER     the account, like --login
+    GEA_REPO, GITEA_REPO     the repository, like --repo
+    GEA_CONFIG_DIR           where config.toml and hosts.toml live
+    GEA_CREDENTIAL_STORE     where tokens are kept: keyring, file or env
+    GEA_WEB_SESSION          a web session exported with `gea auth export --web`, for CI
+    GEA_EDITOR               the editor, overriding config.toml
+    GEA_PAGER                the pager, overriding config.toml
+    GEA_PROMPT_DISABLED      when set (even empty), never prompt, like --no-input
+    GEA_FORCE_TTY            format for a terminal even when piped; a number sets the width
+    GEA_ERROR_FORMAT         how failures are reported on stderr: text or json
+    GEA_NO_COMPAT_NOTES      when set, hide notes about values newer than this build
+    GEA_CONTAINER            set by the container image; `gea upgrade` then says to pull
+    XDG_CONFIG_HOME          the configuration directory's parent, when GEA_CONFIG_DIR is unset
+    XDG_DATA_HOME            where `gea upgrade` installs shell completions
+    NO_COLOR                 no colour
+    CLICOLOR_FORCE           colour even when piped; CLICOLOR=0 turns automatic colour off
+    COLUMNS                  the terminal width, when it cannot be measured
+    VISUAL, EDITOR           the editor, when neither config.toml nor GEA_EDITOR names one
+    PAGER                    the pager, likewise
+    BROWSER                  the browser for --web, when config.toml names none
+
+## Errors as JSON
+
+With `GEA_ERROR_FORMAT=json` a failure prints one line of JSON on stderr instead of
+text. The exit code does not change (see `gea help exit-codes`), and stdout is untouched:
+
+    {"error":{"code":4,"kind":"authentication","message":"…","status":401,"request":"GET /api/v1/user","detail":"…"}}
+
+`kind` is one of failure, usage, update_available, authentication, not_found, network,
+server, pending and cancelled, one per exit code. `status` and `request` are present
+when the failure was an answer from Gitea. `detail` is the full text report, including
+what to do. Any value other than `text` or `json` is a usage error.

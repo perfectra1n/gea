@@ -1,0 +1,56 @@
+# Formatting output
+
+A command that prints a resource prints a table on a terminal and tab-separated
+columns in a pipe. For a script, choose a machine format.
+
+## --json FIELDS
+
+Comma-separated fields, in the API's own snake_case names. Bare `--json` lists the
+fields a command has, with their types, without contacting the server. A field that
+does not exist is a usage error that suggests the nearest one. JSON is pretty-printed
+on a terminal and one line per document in a pipe.
+
+`gea schema` prints the fields of every command at once, as JSON.
+
+## --csv FIELDS
+
+The same fields as `--json`, written as CSV: a header row of the names in the order
+given, then one row per item. Strings are written as they are, numbers and booleans as
+their literals, null as an empty cell, and arrays and objects as compact JSON. Cells
+holding a comma, a quote or a line break are quoted. Bare `--csv` lists the fields.
+`--csv` cannot be combined with `--json`, `--jq`, `--template` or `--dry-run`.
+
+## --jq EXPR
+
+A jq expression over the JSON, after `--json` has selected fields. Strings print raw,
+anything else as compact JSON, one result per line. Without `--json`, the expression
+sees the whole document.
+
+## --template TMPL
+
+A Go template over the JSON, with gh's helper functions (`tablerow`, `timeago`,
+`color`, …). Without `--json`, the template sees the whole document.
+
+## Lists, --limit and --page
+
+A list shows its first 30 items. `--limit N` (or `-L N`) shows N, across as many pages
+as that takes; `--paginate` follows the list to its end. `--page N` shows the Nth
+slice of `--limit` items: `--page 2 --limit 30` is items 31 to 60. Lists that do not
+take `--page` say so rather than ignoring it.
+
+## The --dry-run report
+
+`--dry-run` stops at the first write and prints it, then exits 0:
+
+    Dry run: would send POST https://git.example.org/api/v1/repos/o/r/issues
+      {
+        "title": "…"
+      }
+    Dry run: would run git push origin HEAD:refs/for/main/topic
+
+Values under secret-looking keys (`password`, `token`, `secret`, …) and `?token=` in
+URLs are masked. With `--json` or `--jq` the report is JSON instead:
+
+    {"dry_run":true,"requests":[{"method":"POST","url":"…","body":{…}},{"command":"git push …"}]}
+
+A command that only reads prints its ordinary output under `--dry-run`.

@@ -37,7 +37,7 @@ use crate::global::GlobalOpts;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields for `alias list`.
-const FIELDS: &[FieldSpec] = &[
+pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "name", kind: FieldKind::Str, doc: "the word you type" },
     FieldSpec { name: "expansion", kind: FieldKind::Str, doc: "what it becomes" },
 ];

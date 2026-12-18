@@ -177,18 +177,44 @@ fn every_porcelain_leaf_is_classified() {
 #[test]
 fn every_refused_leaf_says_so_before_doing_anything() {
     for (leaf, why) in crate::cmd::policy::DRY_RUN_REFUSED {
-        let words: Vec<&str> = leaf.split(' ').collect();
         let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
-        argv.extend(words.iter().map(Into::into));
+        argv.extend(leaf.split(' ').map(Into::into));
+        argv.extend(required_args(leaf));
         argv.push("--dry-run".into());
-        // Required arguments are irrelevant: the refusal comes first or clap refuses the line.
-        let Ok(parsed) = Parsed::from_argv(&argv) else { continue };
+        let parsed = match Parsed::from_argv(&argv) {
+            Ok(p) => p,
+            Err(e) => panic!("{argv:?} does not parse: {e:?}"),
+        };
         let mut globals = parsed.globals();
         let e = crate::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf())
             .expect_err("refused");
         assert_eq!(e.exit_code(), 2, "{leaf}");
         assert!(e.to_string().contains(why), "{leaf}: {e}");
     }
+}
+
+/// A placeholder for every argument `leaf` requires, so clap accepts the line and the refusal
+/// is what answers it.
+fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
+    let mut cmd = crate::cli::command();
+    for word in leaf.split(' ') {
+        cmd = match cmd.find_subcommand(word) {
+            Some(sub) => sub.clone(),
+            None => panic!("{leaf} is not a command"),
+        };
+    }
+    let mut out = Vec::new();
+    for arg in cmd.get_arguments().filter(|a| a.is_required_set()) {
+        let value = arg
+            .get_possible_values()
+            .first()
+            .map_or_else(|| "x".to_owned(), |v| v.get_name().to_owned());
+        match arg.get_long() {
+            Some(long) => out.extend([format!("--{long}").into(), value.into()]),
+            None => out.push(value.into()),
+        }
+    }
+    out
 }
 
 /// The porcelain leaves, as `porcelain_inventory.rs` counts them.

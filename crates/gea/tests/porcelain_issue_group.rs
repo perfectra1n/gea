@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "gea")]
+#[command(name = "gea", disable_help_subcommand = true)]
 struct Root {
     #[command(subcommand)]
     cmd: Group,

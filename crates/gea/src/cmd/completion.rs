@@ -85,6 +85,12 @@ impl From<Shell> for clap_complete::Shell {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if globals.wants_machine_output() {
+        return Err(support::usage(
+            "a completion script is shell code, not a JSON document; drop --json, --jq, \
+             --template and --csv",
+        ));
+    }
     let mut cmd = root();
     let mut out = support::writer(globals)?;
     clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "gea", &mut out);

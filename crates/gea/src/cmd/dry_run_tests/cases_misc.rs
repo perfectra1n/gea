@@ -155,6 +155,9 @@ pub const CASES: &[Case] = &[
 
 /// Leaves in these groups that never write.
 pub const READS: &[&str] = &[
+    // `man --dir` writes files, and refuses a dry run itself; without it, it only prints.
+    "man",
+    "schema",
     "admin adopt list",
     "admin cron list",
     "admin email search",
