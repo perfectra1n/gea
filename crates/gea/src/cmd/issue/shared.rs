@@ -55,7 +55,6 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_client::gitea_core::config::Prompt;
 use gitea_client::meta_types::FieldSpec as GenSpec;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::Request;
@@ -215,7 +214,8 @@ impl Cx {
             out,
             web: rt.client().web_base().to_owned(),
             repo: None,
-            prompt: rt.config().prompt(host) == Prompt::Enabled && !prompt_disabled(env),
+            // The one gate, so --no-input, --dry-run and GEA_PROMPT_DISABLED hold here too.
+            prompt: support::can_prompt(rt),
             editor: rt.config().resolved_editor(host, env),
             browser: rt.config().resolved_browser(host, env),
             debug: rt.is_debug(),
@@ -258,7 +258,7 @@ impl Cx {
     /// has not been switched off. Stdout matters as much as stdin — a prompt written into a
     /// pipe is invisible, and the command then looks hung.
     pub fn can_prompt(&self) -> bool {
-        self.prompt && support::interact::streams_are_terminals()
+        self.prompt
     }
 
     pub fn trace(&self, message: &str) {
@@ -338,10 +338,6 @@ impl Cx {
     pub async fn resolve_users(&self, who: &[String]) -> Result<Vec<String>> {
         support::resolve_me(&self.api, who).await
     }
-}
-
-fn prompt_disabled(env: &dyn gitea_core::config::Env) -> bool {
-    env.get("GEA_PROMPT_DISABLED").is_some_and(|v| !v.is_empty())
 }
 
 /// Where a title and a body came from on the command line.
