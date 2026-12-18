@@ -213,6 +213,9 @@ impl Strategy<AbbrevSha> {
 ///
 /// The answer is checked to start with what was typed, because that route resolves any revision:
 /// a branch or tag that happens to be named `abc1234` would otherwise stand in for the commit.
+/// Hex digits in a full SHA-1 id; anything shorter is an abbreviation.
+const FULL_SHA1: usize = 40;
+
 async fn full_commit(
     api: &gitea_client::Api,
     slug: &RepoSlug,
@@ -236,8 +239,10 @@ async fn full_commit(
         }
         // Gitea answers an abbreviation that matches several objects with an internal error
         // rather than a 404, so that is the likely cause; more digits settle it either way. Only
-        // a 500: a 502, 503 or 504 is a proxy or an outage, and keeps its own error and exit code.
-        Err(e) if e.ctx.status == Some(500) => {
+        // a 500, and only for an abbreviation (a full SHA-1 id cannot be ambiguous): a 502, 503
+        // or 504, or a 500 on a full id, is the server failing, and keeps its own error and exit
+        // code.
+        Err(e) if e.ctx.status == Some(500) && typed.as_str().len() < FULL_SHA1 => {
             return Err(support::usage(format!(
                 "{slug} could not resolve --commit {typed}, which may match more than one commit; \
                  pass the full id from `git rev-parse {typed}`"
@@ -324,7 +329,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 support::note(rt.term(), &format!("Merged #{number} with {style}"));
                 if *delete_head {
                     let remote = crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten();
-                    prune_local(rt.git(), rt.term(), &found.pr, remote.as_deref());
+                    prune_local(rt.git(), rt.term(), &found, remote.as_deref());
                 }
             }
             Strategy::ManuallyMerged(commit) => {
@@ -368,8 +373,12 @@ pub(crate) fn style_of(args: &Args) -> MergeStyle {
 /// (as `refs/pull/<n>/head`) when this clone does not have it. Commits made locally and never
 /// pushed keep the branch, with a warning; so does a head commit that cannot be had to compare
 /// against, with a warning that says so instead. Nothing is switched or deleted in either case.
-fn prune_local(git: &dyn GitCtx, term: &Term, pr: &PullRequest, remote: Option<&str>) {
-    if common::is_agit(pr) {
+fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Option<&str>) {
+    let pr = &found.pr;
+    // Only a head branch in this repository has a local namesake worth pruning. For a fork's
+    // pull request (or AGit's, which has no branch), a local branch of the same name — `main`,
+    // say — is somebody else's work that merely shares the name.
+    if !common::head_in_repo(&found.slug, pr) {
         return;
     }
     let Some(head) = pr.head.as_ref() else { return };
@@ -817,19 +826,28 @@ mod tests {
 
     const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
 
-    fn merged_pr() -> PullRequest {
-        use gitea_model::PrBranchInfo;
-        PullRequest {
-            number: gitea_core::types::ids::IssueIndex::new(7),
-            head: Some(PrBranchInfo {
-                r#ref: "topic".into(),
-                label: "topic".into(),
-                sha: HEAD_SHA.into(),
-                ..PrBranchInfo::default()
-            }),
-            base: Some(PrBranchInfo { r#ref: "main".into(), ..PrBranchInfo::default() }),
-            ..PullRequest::default()
+    /// A merged pull request whose head `topic` lives in `head_repo`, into `them/proj`.
+    fn merged_from(head_repo: &str) -> common::Found {
+        use gitea_model::{PrBranchInfo, Repository};
+        common::Found {
+            slug: RepoSlug::new("them", "proj"),
+            pr: PullRequest {
+                number: gitea_core::types::ids::IssueIndex::new(7),
+                head: Some(PrBranchInfo {
+                    r#ref: "topic".into(),
+                    label: "topic".into(),
+                    sha: HEAD_SHA.into(),
+                    repo: Some(Repository { full_name: head_repo.into(), ..Repository::default() }),
+                    ..PrBranchInfo::default()
+                }),
+                base: Some(PrBranchInfo { r#ref: "main".into(), ..PrBranchInfo::default() }),
+                ..PullRequest::default()
+            },
         }
+    }
+
+    fn merged_pr() -> common::Found {
+        merged_from("them/proj")
     }
 
     fn deleted(git: &gitea_core::context::git::FakeGit) -> bool {
@@ -882,6 +900,36 @@ mod tests {
         );
         assert!(!deleted(&git), "not verified, so kept: {:?}", git.command_lines());
 
-        assert!(!head_commit_available(&git, &merged_pr(), None), "no remote to fetch from");
+        assert!(!head_commit_available(&git, &merged_pr().pr, None), "no remote to fetch from");
+    }
+
+    /// Bug this prevents: `pr merge -d` on a fork's pull request force-deleting the local branch
+    /// that merely shares the head's name — `main`, typically — which is not the head at all.
+    #[test]
+    fn a_forks_head_never_touches_a_local_branch_of_the_same_name() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_rev("refs/heads/topic")
+            .with_rev(&format!("{HEAD_SHA}^{{commit}}"))
+            .with_ancestor("refs/heads/topic", HEAD_SHA);
+        prune_local(&git, &testing::term(), &merged_from("alice/proj"), Some("origin"));
+        assert!(git.actions().is_empty(), "nothing even looked at: {:?}", git.command_lines());
+    }
+
+    /// A 500 on a full id is the server failing, not an ambiguous abbreviation.
+    #[tokio::test]
+    async fn a_500_on_a_full_id_keeps_the_server_error() {
+        let route = format!("/api/v1/repos/them/proj/git/commits/{SHA}");
+        let t = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            &route,
+            Canned::json(500, r#"{"message":"internal"}"#),
+        ));
+        let api = testing::api_at(testing::EXAMPLE, t);
+        let a = args(&["gea", "-s", "manually-merged", "--commit", SHA]);
+        let slug = RepoSlug::new("them", "proj");
+        let err = Strategy::resolve(&a).expect("valid").expand(&api, &slug).await.expect_err("500");
+        assert!(!matches!(err.kind(), ErrorKind::Usage(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 7);
     }
 }
