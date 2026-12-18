@@ -433,7 +433,10 @@ fn first_words(command: &str) -> String {
 
 /// The full three-part diagnostic.
 pub fn render(err: &Error, color: Color) -> String {
-    let advice = advise(&err.kind, &err.ctx);
+    let mut advice = advise(&err.kind, &err.ctx);
+    if let Some(hint) = &err.ctx.hint {
+        advice.todo.push(Line::note(hint.clone()));
+    }
 
     let mut facts: Vec<(String, String)> = Vec::new();
     if let Some(request) = request_line(&err.ctx) {
@@ -2020,6 +2023,7 @@ mod tests {
             status: Some(403),
             token_source: Some(TokenSource::Keyring { entry: "gea:git.example.org".into() }),
             credential_kind: Some(CredentialKind::Pat),
+            hint: None,
         }
     }
 
@@ -2820,6 +2824,26 @@ mod tests {
     fn display_is_the_headline_only() {
         let err = Error::new(ErrorKind::Cancelled);
         assert_eq!(err.to_string(), "cancelled");
+    }
+
+    /// A command's explanation of a 404 is added to the advice, and changes nothing else: the
+    /// kind, the exit code and the request survive, whichever order they were attached in.
+    #[test]
+    fn a_hint_is_the_last_note_and_keeps_the_kind_and_the_request() {
+        let kind = || ErrorKind::ResourceNotFound {
+            kind: "issue",
+            id: "42".into(),
+            slug: Some("perf3ct/gea".into()),
+            server_message: None,
+        };
+        let hinted = Error::new(kind()).with_ctx(ctx()).with_hint("time tracking may be off.");
+        assert_eq!(hinted.exit_code(), 5);
+        assert_eq!(hinted.ctx.status, Some(403));
+        let text = render(&hinted, Color::Never);
+        assert!(text.ends_with("\n  note: time tracking may be off."), "{text}");
+
+        let early = Error::new(kind()).with_hint("time tracking may be off.").with_ctx(ctx());
+        assert_eq!(render(&early, Color::Never), text);
     }
 
     // ---------------------------------------------------------------------- snapshots

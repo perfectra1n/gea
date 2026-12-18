@@ -40,8 +40,22 @@ impl Error {
     }
 
     /// Attach request context. Called by the transport as an error propagates outward.
+    ///
+    /// A hint already attached survives, unless the new context brings its own.
     pub fn with_ctx(mut self, ctx: RequestCtx) -> Self {
-        self.ctx = Box::new(ctx);
+        let hint = ctx.hint.or_else(|| self.ctx.hint.take());
+        self.ctx = Box::new(RequestCtx { hint, ..ctx });
+        self
+    }
+
+    /// Attach the command's own explanation of this failure, without changing its kind.
+    ///
+    /// For a failure the command knows more about than the taxonomy does: an instance with time
+    /// tracking switched off answers 404 exactly like a missing issue. Rewriting that into a
+    /// different kind would change the exit code a script tests for and drop the request; a hint
+    /// keeps both, and is rendered as a `note:` under "what to do".
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.ctx.hint = Some(hint.into());
         self
     }
 
@@ -93,6 +107,9 @@ pub struct RequestCtx {
     /// What kind of credential it was. Decides whether a 401 advises creating a new token or
     /// logging in again.
     pub credential_kind: Option<CredentialKind>,
+    /// The command's explanation of the failure, from [`Error::with_hint`]. Kept here rather
+    /// than on [`Error`] so that `Error` stays two pointers wide.
+    pub hint: Option<String>,
 }
 
 /// What kind of credential was presented, as distinct from [`TokenSource`]'s *where it came

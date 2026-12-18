@@ -553,12 +553,12 @@ fn parse_when(input: &str) -> Result<Timestamp> {
 pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
     match &*e.kind {
         ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-            Error::new(ErrorKind::Usage(format!(
+            e.with_hint(format!(
                 "{slug} answered \"not found\" for a tracked-time request. Either the issue does \
                  not exist, or time tracking is switched off for this repository — check \
                  Settings ▸ Units ▸ Enable Time Tracking, or `gea repo view --json \
                  has_issues`. Instance-wide it is [service] ENABLE_TIMETRACKING."
-            )))
+            ))
         }
         _ => e,
     }
@@ -818,6 +818,9 @@ mod tests {
     /// Bug this prevents: reporting a repository with time tracking disabled as a missing
     /// issue. Both are a bare 404, and the wrong reading sends the user to check their typing
     /// instead of the repository's settings.
+    ///
+    /// And it stays a not-found: exit 5, with the request it came from, so a script that tests
+    /// for "not found" still sees one.
     #[test]
     fn a_404_names_time_tracking_as_a_possible_cause() {
         let e = explain_not_found(
@@ -825,12 +828,15 @@ mod tests {
                 kind: "issue",
                 id: "42".to_owned(),
                 slug: Some("them/proj".to_owned()),
-                // Discovered locally: there was no server reply to quote.
                 server_message: None,
-            }),
+            })
+            .with_ctx(gitea_core::error::RequestCtx { status: Some(404), ..Default::default() }),
             "them/proj",
         );
-        let msg = e.to_string();
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(msg.contains("time tracking is switched off"), "{msg}");
         assert!(msg.contains("ENABLE_TIMETRACKING"), "{msg}");
     }

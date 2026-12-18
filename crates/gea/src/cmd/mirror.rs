@@ -513,21 +513,20 @@ fn first_line(s: &str) -> String {
 /// indistinguishable from a missing repository by status alone.
 fn explain(e: Error) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
+        ErrorKind::RouteNotFound { .. } => e.with_hint(
             "this instance did not answer the mirror endpoint. Mirroring can be switched off \
              instance-wide with [mirror] ENABLED = false (and push mirrors separately with \
-             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `gea nodeinfo`."
-                .to_owned(),
-        )),
+             ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `gea nodeinfo`.",
+        ),
         _ => e,
     }
 }
 
 fn explain_named(e: Error, remote: &str) -> Error {
     match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
+        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
             "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `gea mirror list`."
-        ))),
+        )),
         _ => explain(e),
     }
 }
@@ -774,30 +773,44 @@ mod tests {
         assert!(credentials_in_address("https://github.com/me/proj:x.git").is_none());
     }
 
+    fn rendered(e: &Error) -> String {
+        gitea_core::error::render::render(e, gitea_core::error::render::Color::Never)
+    }
+
+    fn with_status(e: Error) -> Error {
+        e.with_ctx(gitea_core::error::RequestCtx { status: Some(404), ..Default::default() })
+    }
+
+    /// Both explanations keep the not-found: exit 5 and the request, so a script that tests for
+    /// "not found" is not handed a usage error instead.
     #[test]
     fn a_missing_remote_name_explains_where_the_name_comes_from() {
         let e = explain_named(
-            Error::new(ErrorKind::ResourceNotFound {
+            with_status(Error::new(ErrorKind::ResourceNotFound {
                 kind: "push mirror",
                 id: "origin".to_owned(),
                 slug: None,
-                // Discovered locally: there was no server reply to quote.
                 server_message: None,
-            }),
+            })),
             "origin",
         );
-        assert!(e.to_string().contains("REMOTE column"), "{e}");
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(e.ctx.status, Some(404));
+        assert!(rendered(&e).contains("REMOTE column"), "{}", rendered(&e));
     }
 
     /// A 404 from an instance with mirroring disabled must name the setting, not the repository.
     #[test]
     fn a_missing_route_blames_the_instance_setting() {
-        let e = explain(Error::new(ErrorKind::RouteNotFound {
+        let e = explain(with_status(Error::new(ErrorKind::RouteNotFound {
             method: "GET".to_owned(),
             path: "/repos/o/r/push_mirrors".to_owned(),
             instance: None,
-        }));
-        let msg = e.to_string();
+        })));
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::RouteNotFound { .. }), "{:?}", e.kind);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg = rendered(&e);
         assert!(msg.contains("[mirror] ENABLED"), "{msg}");
         assert!(msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
     }

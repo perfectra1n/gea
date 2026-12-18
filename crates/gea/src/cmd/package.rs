@@ -574,9 +574,9 @@ fn explain_missing(
                 (Some(v), None) => format!("{name} {v}"),
                 _ => name.to_owned(),
             };
-            Error::new(ErrorKind::Usage(format!(
+            e.with_hint(format!(
                 "{owner} has no package {what}. Check the user or organization name, then run `gea package list {owner}`."
-            )))
+            ))
         }
         _ => e,
     }
@@ -584,16 +584,15 @@ fn explain_missing(
 
 fn explain(e: Error, owner: &str) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::Usage(
+        ErrorKind::RouteNotFound { .. } => e.with_hint(
             "this instance did not answer the package endpoint; the registry can be switched off \
              with [packages] ENABLED = false in app.ini. `gea nodeinfo` shows what the instance \
-             is running."
-                .to_owned(),
-        )),
-        ErrorKind::ResourceNotFound { .. } => Error::new(ErrorKind::Usage(format!(
+             is running.",
+        ),
+        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
             "no such owner {owner:?}, or they have no package registry. Packages belong to a user \
              or an organization, never to a repository."
-        ))),
+        )),
         _ => e,
     }
 }
@@ -787,14 +786,28 @@ mod tests {
         assert!(msg.contains("--type cargo"), "{msg}");
     }
 
+    /// A 404 the server answered, with the request it answered.
+    fn served_404(kind: ErrorKind) -> Error {
+        Error::new(kind).with_ctx(gitea_core::error::RequestCtx {
+            host: Some("forge.test".to_owned()),
+            status: Some(404),
+            ..Default::default()
+        })
+    }
+
+    fn rendered(e: &Error) -> String {
+        gitea_core::error::render::render(e, gitea_core::error::render::Color::Never)
+    }
+
+    /// Bug this prevents: a missing package turning into a usage error (exit 2) that has lost
+    /// the request, so a script testing for "not found" (exit 5) takes the wrong branch.
     #[test]
     fn a_missing_package_says_where_packages_live() {
         let e = explain_missing(
-            Error::new(ErrorKind::ResourceNotFound {
+            served_404(ErrorKind::ResourceNotFound {
                 kind: "package",
                 id: "x".to_owned(),
                 slug: None,
-                // Discovered locally: there was no server reply to quote.
                 server_message: None,
             }),
             "acme",
@@ -802,9 +815,43 @@ mod tests {
             Some("1.0.0"),
             Some("cargo"),
         );
-        let msg = e.to_string();
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg = rendered(&e);
         assert!(msg.contains("gea package list acme"), "{msg}");
-        assert!(msg.contains("user or organization"), "{msg}");
+        assert!(msg.contains("organization name"), "{msg}");
+    }
+
+    /// The same bug, for the owner-wide listing: a missing owner and a disabled registry are both
+    /// still a not-found, and still name their likely cause.
+    #[test]
+    fn a_missing_owner_or_registry_stays_a_not_found() {
+        let owner = explain(
+            served_404(ErrorKind::ResourceNotFound {
+                kind: "user",
+                id: "acme".to_owned(),
+                slug: None,
+                server_message: None,
+            }),
+            "acme",
+        );
+        assert_eq!(owner.exit_code(), 5);
+        assert_eq!(owner.ctx.status, Some(404));
+        assert!(rendered(&owner).contains("never to a repository"), "{}", rendered(&owner));
+
+        let route = explain(
+            served_404(ErrorKind::RouteNotFound {
+                method: "GET".to_owned(),
+                path: "/packages/acme".to_owned(),
+                instance: None,
+            }),
+            "acme",
+        );
+        assert_eq!(route.exit_code(), 5);
+        assert!(matches!(*route.kind, ErrorKind::RouteNotFound { .. }), "{:?}", route.kind);
+        assert_eq!(route.ctx.host.as_deref(), Some("forge.test"));
+        assert!(rendered(&route).contains("[packages] ENABLED"), "{}", rendered(&route));
     }
 
     #[test]
