@@ -295,11 +295,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
     };
 
-    // Parsed before the runtime exists, so `-f nonsense` is a usage error rather than "no
-    // Gitea host is set up yet".
+    // Parsed before the runtime exists, so `-f nonsense` or a contradictory `--add-event` /
+    // `--remove-event` pair is a usage error rather than "no Gitea host is set up yet".
     let config = match &args.command {
         Cmd::Create(a) => config_from(&a.field)?,
-        Cmd::Edit(a) => config_from(&a.field)?,
+        Cmd::Edit(a) => {
+            SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
+            config_from(&a.field)?
+        }
         _ => BTreeMap::new(),
     };
 
@@ -1021,5 +1024,20 @@ mod tests {
         .await
         .expect_err("no such hook");
         assert_eq!(err.exit_code(), 5);
+    }
+
+    /// Bug this prevents: `--add-event push --remove-event push` silently meaning "remove". It is
+    /// refused before any request. Event names compare exactly, so `Push` and `push` differ.
+    #[test]
+    fn the_same_event_added_and_removed_is_refused_before_any_request() {
+        let argv = ["webhook", "edit", "4", "--add-event", "push", "--remove-event", "push"];
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("`--add-event push` and `--remove-event push` cancel out"),
+            "{err}"
+        );
+        assert_eq!(fake.call_count(), 0, "sent {:?}", fake.calls());
     }
 }

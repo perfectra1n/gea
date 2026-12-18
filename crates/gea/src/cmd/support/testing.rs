@@ -151,3 +151,43 @@ fn carrier(name: &str) -> Request {
     crate::api::set_method(&mut req, name).expect("test used a valid HTTP method");
     req
 }
+
+/// Run `gea <argv>` in-process, as `main` would, against `fake` and a `git` that sees `git()`.
+///
+/// For a test about what a whole command line does before (or instead of) any request: the
+/// answer is the command's result, and [`FakeTransport::calls`] says what reached the wire.
+/// The seam and the session are reset afterwards, so the next test on this thread starts clean.
+pub fn run_argv(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> gitea_core::context::git::FakeGit,
+) -> gitea_core::Result<()> {
+    use crate::cli::{Cmd, Parsed};
+    use crate::runtime::testing::{self as seam, Seam};
+
+    seam::install(Seam { transport: fake, git });
+    let mut words: Vec<std::ffi::OsString> = vec!["gea".into()];
+    words.extend(argv.iter().map(Into::into));
+    let result = match Parsed::from_argv(&words) {
+        Ok(parsed) => {
+            let mut globals = parsed.globals();
+            crate::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf()).and_then(|()| {
+                match &parsed.cli.command {
+                    Cmd::Porcelain(p) => p.run(&globals),
+                    Cmd::Api(_) | Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                }
+            })
+        }
+        Err(e) => panic!("`gea {}` does not parse: {e:?}", argv.join(" ")),
+    };
+    seam::clear();
+    crate::session::begin(&GlobalOpts::default());
+    result
+}
+
+/// A checkout of `o/r` on branch `feature`, whose `origin` is the seam's instance.
+pub fn checkout() -> gitea_core::context::git::FakeGit {
+    gitea_core::context::git::FakeGit::repo()
+        .with_branch("feature")
+        .with_remote("origin", "https://forge.test/o/r.git")
+}

@@ -534,6 +534,8 @@ async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
 async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
+    labels.validate("label", Compare::IgnoreCase)?;
+    assignees.validate("assignee", Compare::IgnoreCase)?;
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
@@ -594,8 +596,11 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
         let issue = current.as_ref().expect("needs_current covers assignee flags");
         let add = cx.resolve_users(assignees.add).await?;
         let remove = cx.resolve_users(assignees.remove).await?;
+        // Again once `@me` is a login, since `@me` and your own login are one assignee.
+        let resolved = SetEdit::new(&add, &remove);
+        resolved.validate("assignee", Compare::IgnoreCase)?;
         let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
-        patch.assignees = Some(SetEdit::new(&add, &remove).apply(who, Compare::IgnoreCase));
+        patch.assignees = Some(resolved.apply(who, Compare::IgnoreCase));
     }
 
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
@@ -824,6 +829,7 @@ mod tests {
     use super::*;
     use crate::cmd::issue::TargetArgs;
     use crate::cmd::issue::shared::State;
+    use crate::cmd::support::testing;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use gitea_core::types::RepoSlug;
@@ -1455,5 +1461,48 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--add-label"), "{e}");
         assert_eq!(fake.call_count(), 0);
+    }
+
+    /// Bug this prevents: `--add-label bug --remove-label bug` meaning "remove" here and "add"
+    /// on `pr edit`. It is refused before any request, so nothing is read or changed.
+    #[test]
+    fn the_same_value_added_and_removed_is_refused_before_any_request() {
+        for (argv, pair) in [
+            (
+                &["issue", "edit", "4", "--add-label", "bug", "--remove-label", "Bug"][..],
+                "`--add-label bug` and `--remove-label Bug` cancel out",
+            ),
+            (
+                &["issue", "edit", "4", "--add-assignee", "alice", "--remove-assignee", "ALICE"][..],
+                "`--add-assignee alice` and `--remove-assignee ALICE` cancel out",
+            ),
+        ] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+            let err = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{err}");
+            assert!(err.to_string().contains(pair), "{err}");
+            assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
+        }
+    }
+
+    /// `@me` and your own login name one assignee, so adding one and removing the other is the
+    /// same contradiction. It is caught once `@me` is known, before anything is written.
+    #[test]
+    fn me_and_your_own_login_are_the_same_assignee() {
+        let fake = FakeTransport::new().fallback(Canned::json(200, "{}"));
+        let fake =
+            testing::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"tester"}"#));
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/4",
+            Canned::json(200, r#"{"number":4,"title":"t","state":"open"}"#),
+        ));
+        let argv = ["issue", "edit", "4", "--add-assignee", "@me", "--remove-assignee", "tester"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("--remove-assignee tester` cancel out"), "{err}");
+        let writes: Vec<_> = fake.calls().into_iter().filter(|c| c.method != "GET").collect();
+        assert!(writes.is_empty(), "wrote {writes:?}");
     }
 }

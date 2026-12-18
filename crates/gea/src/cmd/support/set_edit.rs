@@ -4,9 +4,16 @@
 //! else added between the read and the write (`docs/porcelain-conventions.md`, "Flags with fixed
 //! meanings"). Every command with such a pair goes through [`SetEdit`]:
 //!
+//! - [`SetEdit::validate`] refuses a value named in both lists, before any request. "Add `bug`
+//!   and remove `bug`" has no answer a script could rely on, so it is a usage error rather than
+//!   a precedence rule.
 //! - [`SetEdit::apply`] computes the new set from the current one, for the commands whose API
 //!   only offers "replace the whole list". A command whose API has per-value routes (issue
-//!   labels) uses only [`SetEdit::is_empty`] and keeps its routes.
+//!   labels) uses only the validation and keeps its routes.
+
+use gitea_core::error::Result;
+
+use super::usage;
 
 /// How two values of a set are compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +44,7 @@ pub struct SetEdit<'a> {
 }
 
 impl<'a> SetEdit<'a> {
-    /// The pair, unvalidated.
+    /// The pair, not yet validated.
     pub fn new(add: &'a [String], remove: &'a [String]) -> Self {
         Self { add, remove }
     }
@@ -45,6 +52,21 @@ impl<'a> SetEdit<'a> {
     /// Neither flag was given, so the set is left alone (and need not be read).
     pub fn is_empty(&self) -> bool {
         self.add.is_empty() && self.remove.is_empty()
+    }
+
+    /// A usage error when one value is named by both `--add-{flag}` and `--remove-{flag}`.
+    ///
+    /// `flag` is the noun after `--add-`, such as `label`. Call it before any request, so a
+    /// contradictory command line costs nothing and changes nothing.
+    pub fn validate(&self, flag: &str, cmp: Compare) -> Result<()> {
+        let clash =
+            self.add.iter().find_map(|a| self.remove.iter().find(|r| cmp.eq(a, r)).map(|r| (a, r)));
+        match clash {
+            None => Ok(()),
+            Some((added, removed)) => Err(usage(format!(
+                "`--add-{flag} {added}` and `--remove-{flag} {removed}` cancel out; pass one"
+            ))),
+        }
     }
 
     /// The edited set: `current` minus the removals, then each addition not already present.
@@ -97,6 +119,24 @@ mod tests {
             edit.apply(owned(&["push", "issues"]), Compare::Exact),
             ["push", "issues", "Push", "release"]
         );
+    }
+
+    /// Bug this prevents: `--add-label bug --remove-label bug` meaning "add" on `pr edit` and
+    /// "remove" on `issue edit`. It means neither, and says so.
+    #[test]
+    fn the_same_value_in_both_lists_is_a_usage_error_naming_the_pair() {
+        let (add, remove) = (owned(&["docs", "bug"]), owned(&["BUG"]));
+        let err = SetEdit::new(&add, &remove).validate("label", Compare::IgnoreCase).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains("`--add-label bug` and `--remove-label BUG` cancel out"),
+            "{err}"
+        );
+
+        // Under exact comparison those are two different values.
+        assert!(SetEdit::new(&add, &remove).validate("label", Compare::Exact).is_ok());
+        let (add, remove) = (owned(&["push"]), owned(&["push"]));
+        assert!(SetEdit::new(&add, &remove).validate("event", Compare::Exact).is_err());
     }
 
     #[test]

@@ -305,6 +305,8 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
     }
     let labels = SetEdit::new(&args.add_label, &args.remove_label);
     let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
+    labels.validate("label", Compare::IgnoreCase)?;
+    assignees.validate("assignee", Compare::IgnoreCase)?;
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
@@ -359,7 +361,10 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
                 support::resolve_me(&api, assignees.remove)
             );
             let (add, remove) = (add?, remove?);
-            let names = SetEdit::new(&add, &remove).apply(
+            // Again once `@me` is a login, since `@me` and your own login are one assignee.
+            let resolved = SetEdit::new(&add, &remove);
+            resolved.validate("assignee", Compare::IgnoreCase)?;
+            let names = resolved.apply(
                 found.pr.assignees.iter().map(|u| u.login.clone()).collect(),
                 Compare::IgnoreCase,
             );
@@ -425,6 +430,35 @@ mod tests {
         };
         let sent = serde_json::to_value(&model).expect("serialisable");
         assert_eq!(sent, serde_json::json!({"title": "new title"}));
+    }
+
+    /// Bug this prevents: `--add-label bug --remove-label bug` meaning "add" here and "remove"
+    /// on `issue edit`. It is refused before any request, so nothing is read or changed.
+    #[test]
+    fn the_same_value_added_and_removed_is_refused_before_any_request() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        for (argv, pair) in [
+            (
+                &["pr", "edit", "7", "--add-label", "bug", "--remove-label", "BUG"][..],
+                "`--add-label bug` and `--remove-label BUG` cancel out",
+            ),
+            (
+                &["pr", "edit", "7", "--add-assignee", "@me", "--remove-assignee", "@me"][..],
+                "`--add-assignee @me` and `--remove-assignee @me` cancel out",
+            ),
+        ] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+            let err = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{err}");
+            assert!(err.to_string().contains(pair), "{err}");
+            assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
+        }
     }
 
     /// `ready` is a title edit, in both directions, and must be a no-op when nothing would change —
