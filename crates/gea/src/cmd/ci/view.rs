@@ -131,7 +131,7 @@ pub(crate) fn verdict(
         .filter(|v| ci_state(v.run) == CiState::Failed)
         .map(|v| {
             FailedRun::new(
-                v.run.id.get(),
+                v.run.id,
                 workflow_file(&v.run.path),
                 v.run.conclusion.clone(),
                 v.failed_jobs.iter().map(|j| j.name.clone()).collect(),

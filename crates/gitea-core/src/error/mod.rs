@@ -219,7 +219,7 @@ impl FailedCheck {
 #[non_exhaustive]
 pub struct FailedRun {
     /// The run's database id, which is what `gea run view` and the API path take.
-    pub id: i64,
+    pub id: crate::types::ids::RunId,
     /// The workflow file, `ci.yml` — not the run's `path`, which carries `@<ref>` as well.
     pub workflow: String,
     /// The run's own word for how it ended: `failure`, `cancelled`, `timed_out`.
@@ -235,14 +235,14 @@ impl FailedRun {
     /// A failed run. A blank `url` is stored as `None`, for the same reason as
     /// [`FailedCheck::new`]: the renderer decides whether to print a URL on exactly that.
     pub fn new(
-        id: i64,
+        id: impl Into<crate::types::ids::RunId>,
         workflow: impl Into<String>,
         conclusion: impl Into<String>,
         failed_jobs: Vec<String>,
         url: Option<String>,
     ) -> Self {
         Self {
-            id,
+            id: id.into(),
             workflow: workflow.into(),
             conclusion: conclusion.into(),
             failed_jobs,

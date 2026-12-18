@@ -449,7 +449,7 @@ fn a_failed_run_is_ci_failed_exit_1_naming_its_failed_jobs() {
     let ErrorKind::CiFailed { target, sha, failed, .. } = err.kind() else { panic!("{err:?}") };
     assert_eq!((target.as_deref(), sha.as_str()), (Some("2626"), SHA));
     // A failure outranks a pending sibling; cancelled is a failure too. In display order.
-    assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [6447, 6442]);
+    assert_eq!(failed.iter().map(|f| f.id.get()).collect::<Vec<_>>(), [6447, 6442]);
     assert_eq!(failed[1].failed_jobs, ["Fast Checks (fmt + static lints)", "Build - workspace"]);
     assert_eq!((failed[0].workflow.as_str(), failed[1].workflow.as_str()), ("build.yml", "ci.yml"));
 }
@@ -506,7 +506,7 @@ fn all_still_fails_when_the_newest_run_failed() {
     view::mark_superseded(&mut views, &runs, None);
     let err = view::verdict(&resolved(None), &views, None).unwrap_err();
     let ErrorKind::CiFailed { failed, .. } = err.kind() else { panic!("{err:?}") };
-    assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [12]);
+    assert_eq!(failed.iter().map(|f| f.id.get()).collect::<Vec<_>>(), [12]);
     assert_eq!(view::next_verb(&views), Some("logs"));
 }
 
