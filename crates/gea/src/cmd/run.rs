@@ -76,7 +76,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
-use crate::args::{ActionsOutcome, Conclusion, RunStatusFilter};
+use crate::args::{ActionsOutcome, Conclusion, RunStatusFilter, RunnerStatus};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 
@@ -1087,7 +1087,7 @@ fn explain_job(job: &ActionWorkflowJob, runners: &[ActionRunner]) -> String {
             labels(wanted),
         );
     }
-    if matching.iter().all(|r| r.status == "offline") {
+    if matching.iter().all(|r| RunnerStatus::from(r.status.as_str()) == RunnerStatus::Offline) {
         return format!(
             "job {} wants runs-on {}, and the only runner(s) with those labels are offline: {}",
             job.name,

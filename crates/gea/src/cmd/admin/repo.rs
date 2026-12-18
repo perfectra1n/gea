@@ -14,6 +14,7 @@ use gitea_client::Api;
 use gitea_client::gitea_model::{CreateRepoOption, Repository};
 use gitea_core::error::Result;
 
+use crate::args::{RepoSort, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -55,8 +56,8 @@ pub struct List {
     pub no_archived: bool,
 
     /// Ordering field: alpha, created, updated, size, id
-    #[arg(long, value_name = "FIELD")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
+    pub sort: Option<RepoSort>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -131,7 +132,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 q = q.with_archived(false);
             }
             if let Some(sort) = &a.sort {
-                q = q.with_sort(sort);
+                q = q.with_sort(sort.as_str());
             }
             // `--limit` reaches the server as the page size, because `/repos/search` is a
             // single-shot search rather than a walked collection.

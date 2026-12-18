@@ -38,6 +38,7 @@ use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_model::Package;
 
+use crate::args::{PackageType, open_enum};
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -45,35 +46,6 @@ use crate::runtime::Runtime;
 
 const PACKAGE_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_PACKAGE);
 const FILE_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_PACKAGE_FILE);
-
-/// The registry types Gitea 16 implements, for `--type`'s help and for a typo warning.
-///
-/// Not used to reject a value: the list grows with each release and refusing a type a newer
-/// instance supports would make `gea` the reason a working registry is unreachable.
-const TYPES: &[&str] = &[
-    "alpine",
-    "arch",
-    "cargo",
-    "chef",
-    "composer",
-    "conan",
-    "conda",
-    "container",
-    "cran",
-    "debian",
-    "generic",
-    "go",
-    "helm",
-    "maven",
-    "npm",
-    "nuget",
-    "pub",
-    "pypi",
-    "rpm",
-    "rubygems",
-    "swift",
-    "vagrant",
-];
 
 const LONG_ABOUT: &str = "\
 Manage package versions.
@@ -131,8 +103,8 @@ pub struct ListArgs {
     pub owner: Option<String>,
 
     /// Only this registry type: cargo, npm, container, generic, …
-    #[arg(long, value_name = "TYPE")]
-    pub r#type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
 
     /// Only packages whose name contains this
     #[arg(long, value_name = "TEXT")]
@@ -163,8 +135,8 @@ pub struct SelectArgs {
     pub owner: Option<String>,
 
     /// Registry type; inferred when unambiguous
-    #[arg(long, value_name = "TYPE")]
-    pub r#type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -187,8 +159,8 @@ pub struct DeleteArgs {
     pub owner: Option<String>,
 
     /// Registry type; inferred when unambiguous
-    #[arg(long, value_name = "TYPE")]
-    pub r#type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
 
     /// Skip the confirmation
     #[arg(long)]
@@ -230,9 +202,15 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
-    let mut packages = fetch(api, globals, &owner, args.r#type.as_deref(), args.name.as_deref())
-        .await
-        .map_err(|e| explain(e, &owner))?;
+    let mut packages = fetch(
+        api,
+        globals,
+        &owner,
+        args.r#type.as_ref().map(PackageType::as_str),
+        args.name.as_deref(),
+    )
+    .await
+    .map_err(|e| explain(e, &owner))?;
 
     if args.linked {
         // The API has no "linked to this repository" filter, so it is applied here. Named
@@ -295,9 +273,15 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
 
 async fn view(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
-    let found =
-        resolve(api, globals, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref())
-            .await?;
+    let found = resolve(
+        api,
+        globals,
+        &owner,
+        &args.name,
+        args.version.as_deref(),
+        args.r#type.as_ref().map(PackageType::as_str),
+    )
+    .await?;
 
     if let Some(m) = Machine::compile(globals, PACKAGE_FIELDS)? {
         return m.write(globals, rt.term(), porcelain::json_of(&found)?);
@@ -349,9 +333,15 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
 
 async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
-    let found =
-        resolve(api, globals, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref())
-            .await?;
+    let found = resolve(
+        api,
+        globals,
+        &owner,
+        &args.name,
+        args.version.as_deref(),
+        args.r#type.as_ref().map(PackageType::as_str),
+    )
+    .await?;
     let files = api
         .package()
         .list_package_files(&owner, &found.r#type, &found.name, &found.version)
@@ -403,9 +393,15 @@ pub(crate) fn render_files(term: &Term, files: &[gitea_model::PackageFile]) -> S
 
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
-    let found =
-        resolve(api, globals, &owner, &args.name, args.version.as_deref(), args.r#type.as_deref())
-            .await?;
+    let found = resolve(
+        api,
+        globals,
+        &owner,
+        &args.name,
+        args.version.as_deref(),
+        args.r#type.as_ref().map(PackageType::as_str),
+    )
+    .await?;
     porcelain::confirm(
         rt,
         &format!(
@@ -595,15 +591,15 @@ fn explain(e: Error, owner: &str) -> Error {
 }
 
 /// Warn about a `--type` this build does not know, without refusing it.
-fn warn_unknown_type(rt: &Runtime, given: &str) {
-    let t = given.trim().to_ascii_lowercase();
-    if !TYPES.contains(&t.as_str()) {
+fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
+    let given = given.as_str();
+    if !PackageType::from(given.trim().to_ascii_lowercase().as_str()).is_known() {
         porcelain::note(
             rt.term(),
             &format!(
                 "note: {given:?} is not a registry type this build knows; sending it anyway. \
                  Known: {}.",
-                TYPES.join(", ")
+                PackageType::KNOWN.join(", ")
             ),
         );
     }
@@ -857,20 +853,5 @@ mod tests {
         assert_eq!(shell_word("v1.0.0-rc.1+build"), "v1.0.0-rc.1+build");
         assert_eq!(shell_word("1.0 beta"), "'1.0 beta'");
         assert_eq!(shell_word(""), "''");
-    }
-
-    /// The 22 types in Gitea 16 (plus `arch`, added in 12), so `--type` help and the typo
-    /// warning stay truthful. `container` is the one people reach for first and the one most
-    /// often typed as `docker`.
-    #[test]
-    fn the_known_types_cover_what_gitea_implements() {
-        assert!(TYPES.contains(&"container"));
-        assert!(TYPES.contains(&"cargo"));
-        assert!(TYPES.contains(&"generic"));
-        assert!(!TYPES.contains(&"docker"), "the registry type is `container`, not `docker`");
-        // Sorted, so the warning's list reads predictably.
-        let mut sorted = TYPES.to_vec();
-        sorted.sort_unstable();
-        assert_eq!(sorted, TYPES);
     }
 }

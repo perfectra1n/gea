@@ -21,6 +21,7 @@ use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
+use crate::args::{RepoSort, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -86,8 +87,8 @@ pub struct ReposArgs {
     #[arg(long)]
     pub private: bool,
     /// Sort by `alpha`, `created`, `updated`, `size`, `id`, or `stars`
-    #[arg(long, value_name = "FIELD")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
+    pub sort: Option<RepoSort>,
     /// `asc` or `desc`
     #[arg(long, value_name = "ORDER", value_enum)]
     pub order: Option<SortOrder>,
@@ -178,7 +179,7 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
         topic: args.topic.then_some(true),
         archived: args.archived,
         is_private: args.private.then_some(true),
-        sort: args.sort.clone(),
+        sort: args.sort.as_ref().map(|s| s.as_str().to_owned()),
         order: args.order.map(|o| o.as_query().to_owned()),
         limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
         ..Default::default()

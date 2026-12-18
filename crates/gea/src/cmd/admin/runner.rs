@@ -15,6 +15,7 @@ use gitea_client::Api;
 use gitea_client::gitea_model::ActionRunner;
 use gitea_core::error::Result;
 
+use crate::args::{RunnerStatus, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 
@@ -40,8 +41,8 @@ pub struct List {
     pub disabled: bool,
 
     /// Only runners whose status matches: online or offline
-    #[arg(long, value_name = "STATUS")]
-    pub status: Option<String>,
+    #[arg(long, value_name = "STATUS", value_parser = open_enum::<RunnerStatus>(), hide_possible_values = true)]
+    pub status: Option<RunnerStatus>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -81,9 +82,10 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             }
             // Filtered here because the endpoint has no status parameter.
             let runners: Vec<ActionRunner> = match &a.status {
-                Some(want) => {
-                    runners.into_iter().filter(|r| r.status.eq_ignore_ascii_case(want)).collect()
-                }
+                Some(want) => runners
+                    .into_iter()
+                    .filter(|r| r.status.eq_ignore_ascii_case(want.as_str()))
+                    .collect(),
                 None => runners,
             };
             let total = if a.status.is_some() { None } else { total };

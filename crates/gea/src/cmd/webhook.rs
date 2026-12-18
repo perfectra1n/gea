@@ -67,6 +67,7 @@ use gitea_core::error::Result;
 use gitea_core::http::Paging;
 use gitea_core::types::ids::HookId;
 
+use crate::args::{HookContentType, open_enum};
 use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -161,16 +162,16 @@ pub struct Create {
     /// Delivery format. The spec lists gitea, gitea, gogs, slack, discord, dingtalk,
     /// telegram, msteams, feishu, wechatwork, matrix and packagist; an unlisted value is sent
     /// verbatim, so a newer instance's type still works.
-    #[arg(long = "type", value_name = "TYPE", default_value = "gitea")]
-    pub kind: String,
+    #[arg(long = "type", value_name = "TYPE", default_value = "gitea", value_parser = open_enum::<CreateHookOptionType>(), hide_possible_values = true)]
+    pub kind: CreateHookOptionType,
 
     /// Events to deliver; repeatable. Defaults to `push`.
     #[arg(short = 'e', long = "event", value_name = "EVENT")]
     pub event: Vec<String>,
 
     /// Payload encoding: json or form
-    #[arg(long, value_name = "TYPE", default_value = "json")]
-    pub content_type: String,
+    #[arg(long, value_name = "TYPE", default_value = "json", value_parser = open_enum::<HookContentType>(), hide_possible_values = true)]
+    pub content_type: HookContentType,
 
     /// Only deliver pushes whose branch matches this glob
     #[arg(long, value_name = "GLOB")]
@@ -203,8 +204,8 @@ pub struct Edit {
     pub url: Option<String>,
 
     /// Payload encoding: json or form
-    #[arg(long, value_name = "TYPE")]
-    pub content_type: Option<String>,
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<HookContentType>(), hide_possible_values = true)]
+    pub content_type: Option<HookContentType>,
 
     /// Add an event to the set; repeatable
     #[arg(long = "add-event", value_name = "EVENT")]
@@ -461,7 +462,7 @@ async fn create(
     // `-f url=…` loses to `--url`, and both are recorded in the same map, because the server
     // reads exactly one `url` key and silently ignoring the flag would be worse.
     config.insert("url".to_owned(), args.url.clone());
-    config.insert("content_type".to_owned(), args.content_type.clone());
+    config.insert("content_type".to_owned(), args.content_type.as_str().to_owned());
 
     let events = if args.event.is_empty() { vec!["push".to_owned()] } else { args.event.clone() };
 
@@ -472,7 +473,7 @@ async fn create(
         config,
         events: Some(events),
         name: None,
-        r#type: CreateHookOptionType::from(args.kind.as_str()),
+        r#type: args.kind.clone(),
     };
 
     let hook = match target {
@@ -519,7 +520,7 @@ async fn edit(
         merged.insert("url".to_owned(), url.clone());
     }
     if let Some(ct) = &args.content_type {
-        merged.insert("content_type".to_owned(), ct.clone());
+        merged.insert("content_type".to_owned(), ct.as_str().to_owned());
     }
 
     // Event names are matched exactly by the server, so they are compared exactly here.
