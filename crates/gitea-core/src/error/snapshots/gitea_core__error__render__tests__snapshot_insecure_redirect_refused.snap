@@ -8,8 +8,10 @@ error: refused to follow a redirect to https://elsewhere.example:443 with certif
   to:   https://elsewhere.example:443
 
 what to do:
-  --insecure-skip-tls-verify covers the instance you named, not a host it
-  redirects to.
-  1. gea --host https://elsewhere.example:443 api version  (if that is the instance, use its address directly)
-  note: a redirect to another host usually means the configured URL is out
-        of date.
+  the instance sent this request to another host — usually object storage or a
+  CDN serving the file directly (Gitea's SERVE_DIRECT). Under
+  --insecure-skip-tls-verify that host's certificate cannot be checked, so the
+  redirect is not followed.
+  1. add the instance's CA certificate to the system trust store and drop the
+     flag, so every host is verified
+  2. gea --host https://elsewhere.example:443 api version  (if that is the instance itself, use its address directly)

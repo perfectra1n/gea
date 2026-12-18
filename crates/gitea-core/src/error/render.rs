@@ -1088,16 +1088,22 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("from", from)
             .fact("to", to)
             .todo(Line::text(
-                "--insecure-skip-tls-verify covers the instance you named, not a host it \
-                 redirects to.",
+                "the instance sent this request to another host — usually object storage or a \
+                 CDN serving the file directly (Gitea's SERVE_DIRECT). Under \
+                 --insecure-skip-tls-verify that host's certificate cannot be checked, so the \
+                 redirect is not followed.",
             ))
             .todo(
-                Line::step(1, format!("gea --host {to} api version"))
-                    .and_text("  (if that is the instance, use its address directly)"),
+                Line::text(
+                    "1. add the instance's CA certificate to the system trust store and drop \
+                     the flag, so every host is verified",
+                )
+                .hang(3),
             )
-            .todo(Line::note(
-                "a redirect to another host usually means the configured URL is out of date.",
-            )),
+            .todo(
+                Line::step(2, format!("gea --host {to} api version"))
+                    .and_text("  (if that is the instance itself, use its address directly)"),
+            ),
 
         TlsVerificationDisabled => a
             .fact("risk", "anything on the network path can read your token")

@@ -301,28 +301,38 @@ const MAX_REDIRECTS: usize = 10;
 /// Redirects under `tls`.
 ///
 /// With verification on, reqwest's default: up to [`MAX_REDIRECTS`], anywhere. With it off, a
-/// redirect is followed only to the same origin (scheme, host and port) the request started at.
-/// `--insecure-skip-tls-verify` is a statement about one instance's certificate; following a
-/// redirect elsewhere with checks still off would extend it — and the token sent with the
-/// request — to a host nobody vouched for.
+/// redirect is followed only where [`may_follow`] allows: the origin the request started at, or
+/// that host upgraded from `http` to `https`. `--insecure-skip-tls-verify` is a statement about
+/// one instance's certificate; following a redirect elsewhere with checks still off would extend
+/// it — and the token sent with the request — to a host nobody vouched for.
 fn redirect_policy(tls: TlsPolicy) -> reqwest::redirect::Policy {
     match tls {
         TlsPolicy::Verify => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
         TlsPolicy::AcceptInvalidCerts => reqwest::redirect::Policy::custom(|attempt| {
-            let start = attempt.previous().first().map(origin_of);
-            let next = origin_of(attempt.url());
-            match start {
-                Some(start) if start != next => {
-                    let refused = CrossOriginRedirect { from: start, to: next };
+            // The same count `Policy::limited` uses: `previous` already holds this hop's source.
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error(format!("more than {MAX_REDIRECTS} redirects"));
+            }
+            match attempt.previous().first() {
+                Some(start) if !may_follow(start, attempt.url()) => {
+                    let refused = CrossOriginRedirect {
+                        from: origin_of(start),
+                        to: origin_of(attempt.url()),
+                    };
                     attempt.error(refused)
-                }
-                _ if attempt.previous().len() > MAX_REDIRECTS => {
-                    attempt.error(format!("more than {MAX_REDIRECTS} redirects"))
                 }
                 _ => attempt.follow(),
             }
         }),
     }
+}
+
+/// Whether a redirect from `start` to `next` stays on the instance: the same origin, or the
+/// same host moving from `http` to `https`.
+fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
+    let upgrade =
+        start.scheme() == "http" && next.scheme() == "https" && start.host_str() == next.host_str();
+    origin_of(start) == origin_of(next) || upgrade
 }
 
 /// `scheme://host:port`, with the port made explicit so `https://h` and `https://h:443` agree.
@@ -833,6 +843,16 @@ mod tests {
     async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {
         let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
+    }
+
+    #[test]
+    fn only_the_same_origin_or_an_https_upgrade_of_the_host_is_followed() {
+        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
+        assert!(may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:443/b")));
+        assert!(may_follow(&u("http://git.example.org/a"), &u("https://git.example.org/b")));
+        assert!(!may_follow(&u("https://git.example.org/a"), &u("http://git.example.org/b")));
+        assert!(!may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:8443/")));
+        assert!(!may_follow(&u("https://git.example.org/a"), &u("https://cdn.example.net/x")));
     }
 
     /// Bug this prevents: `--insecure-skip-tls-verify` following a redirect to another host with
