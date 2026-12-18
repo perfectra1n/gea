@@ -165,12 +165,8 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
                 TlsPolicy::Verify,
             ) {
                 Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
-                Err(e) if matches!(*e.kind, ErrorKind::Tls { .. }) => {
-                    crate::cmd::support::warn(CERTIFICATE_LIMIT);
-                    credential
-                }
                 Err(e) => {
-                    common::warn(&e.kind);
+                    warn_refresh_failed(&e.kind);
                     credential
                 }
             }
@@ -195,6 +191,24 @@ const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the
      credential helper. Add the instance's CA certificate to the system trust store, or log in \
      with a token instead of OAuth (gea auth login --with-token).";
 
+/// Say once per helper process, on one line, why the session was not renewed. git reads the
+/// helper's stderr straight to the user, in the middle of its own output, so a multi-line
+/// diagnosis — or the same one per request — would bury the push it interrupts.
+fn warn_refresh_failed(kind: &ErrorKind) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(kind)));
+}
+
+fn refresh_failed_line(kind: &ErrorKind) -> String {
+    match kind {
+        ErrorKind::Tls { .. } => CERTIFICATE_LIMIT.to_owned(),
+        other => format!(
+            "warning: could not renew the OAuth session ({}); git gets the old token",
+            gitea_core::error::render::headline(other)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +218,25 @@ mod tests {
     fn the_certificate_limit_names_both_remedies() {
         assert!(CERTIFICATE_LIMIT.contains("trust store"));
         assert!(CERTIFICATE_LIMIT.contains("--with-token"));
+        let tls = ErrorKind::Tls {
+            host: "git.example.org".into(),
+            cause: "UnknownIssuer".into(),
+            looks_like_private_ca: true,
+        };
+        assert_eq!(refresh_failed_line(&tls), CERTIFICATE_LIMIT);
+        assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
+    }
+
+    /// Any other failure is one line too, naming the cause.
+    #[test]
+    fn a_refresh_failure_is_one_line() {
+        let line = refresh_failed_line(&ErrorKind::OauthRefreshFailed {
+            host: "git.example.org".into(),
+            login: "ada".into(),
+            reason: Some("invalid_grant".into()),
+        });
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.contains("old token"), "{line}");
     }
 
     #[test]
