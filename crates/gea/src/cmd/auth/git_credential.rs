@@ -23,9 +23,9 @@
 use std::io::{BufRead, Write};
 
 use clap::Args as ClapArgs;
+use gitea_core::ErrorKind;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::{INSECURE_TLS_ENV, InsecureTlsAnnouncement};
 use gitea_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -154,8 +154,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             if s.can_refresh()
                 && s.is_expiring(crate::oauth_refresh::SKEW, jiff::Timestamp::now()) =>
         {
-            let announced = std::env::var(INSECURE_TLS_ENV).ok();
-            let tls = helper_tls(globals, announced.as_deref(), &url, vouched_for_by);
+            // Always verified: see `CERTIFICATE_LIMIT`.
             match crate::oauth_refresh::refresh_blocking(
                 s,
                 &mut setup.hosts,
@@ -163,9 +162,13 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
                 &login,
                 &mut creds,
                 &url,
-                tls,
+                TlsPolicy::Verify,
             ) {
                 Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
+                Err(e) if matches!(*e.kind, ErrorKind::Tls { .. }) => {
+                    crate::cmd::support::warn(CERTIFICATE_LIMIT);
+                    credential
+                }
                 Err(e) => {
                     common::warn(&e.kind);
                     credential
@@ -182,146 +185,25 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     Some((login, credential))
 }
 
-/// The TLS policy for a refresh against `instance_url`.
+/// Said when the helper's OAuth refresh fails on the instance's certificate.
 ///
-/// The helper's own `--insecure-skip-tls-verify` if given — nobody passes it, git runs the
-/// helper — or else the relaxation announced through [`INSECURE_TLS_ENV`] by the gea invocation
-/// behind this git process. The variable alone is worth nothing: a shell profile, an `.envrc` or
-/// an inherited environment can set it. So it is honoured only when it names this very instance
-/// **and** `vouch` confirms the process it names (see [`vouched_for_by`]). When it is honoured,
-/// the usual warning is printed; when it is set but not honoured, that is said too.
-fn helper_tls(
-    globals: &GlobalOpts,
-    announced: Option<&str>,
-    instance_url: &str,
-    vouch: impl Fn(u32) -> bool,
-) -> TlsPolicy {
-    let Some(raw) = announced else { return crate::runtime::tls_policy(globals) };
-    match InsecureTlsAnnouncement::parse(raw) {
-        Some(a) if a.covers(instance_url) && vouch(a.pid) => {
-            common::warn(&gitea_core::ErrorKind::TlsVerificationDisabled);
-            TlsPolicy::AcceptInvalidCerts
-        }
-        Some(a) if !a.covers(instance_url) => crate::runtime::tls_policy(globals),
-        _ => {
-            crate::cmd::support::warn(&format!(
-                "note: ignoring {INSECURE_TLS_ENV}: it was not set by a running \
-                 `gea --insecure-skip-tls-verify` above this git process; certificates are verified"
-            ));
-            crate::runtime::tls_policy(globals)
-        }
-    }
-}
-
-/// Whether `pid` is a running `gea --insecure-skip-tls-verify` that this helper descends from:
-/// an ancestor of this process (git's parent, normally), running this same gea binary, with the
-/// flag on its own command line. Only a gea the user ran with the flag can pass all three —
-/// an exported variable cannot make a process exist.
-///
-/// Linux only, through `/proc`. Elsewhere nothing vouches and certificates stay verified: the
-/// safe direction for a check that cannot be made.
-#[cfg(target_os = "linux")]
-fn vouched_for_by(pid: u32) -> bool {
-    let same_binary = || {
-        let theirs = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-        theirs.is_some() && theirs == std::env::current_exe().ok()
-    };
-    let with_flag = || {
-        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| carries_flag(&cmdline))
-    };
-    is_ancestor(pid, std::process::id(), proc_parent) && same_binary() && with_flag()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn vouched_for_by(_pid: u32) -> bool {
-    false
-}
-
-/// The parent of `pid`, from `/proc/<pid>/stat`.
-#[cfg(target_os = "linux")]
-fn proc_parent(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `pid (comm) state ppid …`; `comm` may itself contain spaces and parentheses, so the fields
-    // are counted from the last `)`.
-    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-}
-
-/// Whether `target` is reached by walking parents up from `start`, within a few generations.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by the /proc check only"))]
-fn is_ancestor(target: u32, start: u32, parent_of: impl Fn(u32) -> Option<u32>) -> bool {
-    const GENERATIONS: usize = 8;
-    let mut current = start;
-    for _ in 0..GENERATIONS {
-        match parent_of(current) {
-            Some(parent) if parent == target => return true,
-            Some(parent) if parent > 1 => current = parent,
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Whether a NUL-separated command line carries `--insecure-skip-tls-verify` as an argument.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by the /proc check only"))]
-fn carries_flag(cmdline: &[u8]) -> bool {
-    cmdline.split(|b| *b == 0).any(|arg| arg == b"--insecure-skip-tls-verify")
-}
+/// The helper always verifies. git runs it, not gea, so `--insecure-skip-tls-verify` given to the
+/// gea command that ran git never reaches it, and there is no channel for that permission that
+/// the environment cannot forge. The old token is still handed to git.
+const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the instance's TLS \
+     certificate is not trusted, and certificate verification cannot be relaxed for the git \
+     credential helper. Add the instance's CA certificate to the system trust store, or log in \
+     with a token instead of OAuth (gea auth login --with-token).";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Bug this prevents: the credential helper's OAuth refresh verifying a certificate the gea
-    /// command that ran git had been told to accept — or accepting one because somebody exported
-    /// the variable, or for a host it was not told about.
+    /// The limit is stated with both ways out, since the flag cannot help here.
     #[test]
-    fn the_announced_relaxation_needs_its_own_instance_and_a_vouching_gea() {
-        let g = GlobalOpts::default();
-        let url = "https://git.example.org/";
-        let yes = |_| true;
-        let no = |_| false;
-        let ours = Some("42 https://git.example.org");
-        assert_eq!(helper_tls(&g, ours, url, yes), TlsPolicy::AcceptInvalidCerts);
-        assert_eq!(helper_tls(&g, ours, url, no), TlsPolicy::Verify, "exported by hand");
-        assert_eq!(helper_tls(&g, Some("42 https://evil.example"), url, yes), TlsPolicy::Verify);
-        assert_eq!(
-            helper_tls(&g, Some("42 https://git.example.org/other"), url, yes),
-            TlsPolicy::Verify
-        );
-        assert_eq!(helper_tls(&g, Some("https://git.example.org"), url, yes), TlsPolicy::Verify);
-        assert_eq!(helper_tls(&g, None, url, yes), TlsPolicy::Verify);
-    }
-
-    #[test]
-    fn an_ancestor_is_found_by_walking_parents_and_nothing_else_is() {
-        let parent_of = |pid| match pid {
-            30 => Some(20),
-            20 => Some(10),
-            10 => Some(1),
-            _ => None,
-        };
-        assert!(is_ancestor(10, 30, parent_of));
-        assert!(is_ancestor(20, 30, parent_of));
-        assert!(!is_ancestor(30, 30, parent_of), "itself is not its own ancestor");
-        assert!(!is_ancestor(99, 30, parent_of));
-    }
-
-    #[test]
-    fn the_flag_must_be_a_whole_argument_on_the_command_line() {
-        assert!(carries_flag(b"gea\0--insecure-skip-tls-verify\0pr\0checkout\0"));
-        assert!(!carries_flag(b"gea\0pr\0checkout\0"));
-        assert!(!carries_flag(b"gea\0--insecure-skip-tls-verify-not\0"));
-    }
-
-    /// The real `/proc` walk: this test's own parent is an ancestor, a made-up pid is not, and
-    /// a process that is not gea with the flag (this test binary) vouches for nothing.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn proc_walk_finds_the_real_parent() {
-        let parent = std::os::unix::process::parent_id();
-        assert!(is_ancestor(parent, std::process::id(), proc_parent));
-        assert!(!is_ancestor(u32::MAX, std::process::id(), proc_parent));
-        assert!(!vouched_for_by(parent));
+    fn the_certificate_limit_names_both_remedies() {
+        assert!(CERTIFICATE_LIMIT.contains("trust store"));
+        assert!(CERTIFICATE_LIMIT.contains("--with-token"));
     }
 
     #[test]

@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{AgitRemedy, Error, ErrorKind, Result};
 
 pub use agit::{AgitOutcome, AgitPush, AgitRef};
-pub use cli::{GitCli, INSECURE_TLS_ENV, InsecureTlsAnnouncement, instance_root};
+pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
 
