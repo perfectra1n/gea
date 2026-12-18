@@ -184,6 +184,26 @@ fn a_dry_run_shows_the_method_url_and_body_without_a_configured_host() {
         .stdout(contains("\"title\": \"hello\""));
 }
 
+/// Bug this prevents: `gea raw … --dry-run` building a full runtime — reading the credential
+/// store, maybe refreshing a token and writing `hosts.toml` — to describe a request it never
+/// sends. The configured host is still found, from the configuration alone.
+#[test]
+fn a_raw_dry_run_reads_the_configuration_and_writes_nothing() {
+    let dir = tmp();
+    let hosts = "active = \"git.example.org\"\n\n[[hosts]]\nname = \"git.example.org\"\nurl = \"https://git.example.org\"\n";
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .args(["raw", "repo", "get", "o", "r", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("Dry run: would send GET https://git.example.org/api/v1/repos/o/r"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap(), hosts);
+    let entries: Vec<_> =
+        std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("hosts.toml")], "nothing else was written");
+}
+
 /// Bug this prevents: `gea raw … --dry-run` printing a secret the rest of the dry runs mask,
 /// and ignoring `--json` because it had a report format of its own.
 #[test]

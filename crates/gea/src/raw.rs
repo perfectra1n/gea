@@ -85,12 +85,14 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // The request goes into the session's log like any other withheld write, so it is masked
     // and reported (as text, or as JSON with `--json`/`--jq`) by the one report every dry run
     // shares.
+    //
+    // No `Runtime`: building one reads the credential store and may refresh an OAuth token,
+    // and a dry run of one operation promises to send and write nothing. Where the request
+    // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
-        let rt = Runtime::new(globals).ok();
-        let slug = best_effort_slug(globals, op, rt.as_ref());
-        let plan = gea_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())?;
-        let base = rt.as_ref().map_or("", |rt| rt.client().api_base());
-        dry_run.log().withhold(plan.withheld(base));
+        let place = crate::runtime::Located::find(globals, needs_context(op));
+        let plan = gea_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
+        dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());
     }
 
@@ -111,25 +113,6 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
 
 fn needs_context(op: &'static OpMeta) -> bool {
     op.params.iter().any(|p| p.ctx_fill.is_some())
-}
-
-/// The repository for a `--dry-run`, without insisting on a working configuration.
-///
-/// `-R owner/name` needs nothing at all. Falling back to full resolution needs config and `git`,
-/// so it is attempted and discarded on failure — `bind` then reports the missing parameter, and
-/// its message already names every way to supply one.
-fn best_effort_slug(
-    globals: &GlobalOpts,
-    op: &'static OpMeta,
-    rt: Option<&Runtime>,
-) -> Option<RepoSlug> {
-    if let Some(r) = &globals.repo {
-        return Some(r.slug.clone());
-    }
-    if !needs_context(op) {
-        return None;
-    }
-    rt?.repo(globals).ok().map(|c| c.slug.clone())
 }
 
 async fn execute(
