@@ -327,6 +327,12 @@ async fn paginated(
         return Ok(());
     }
 
+    // CSV is one table, so every page's items go under one header — with or without
+    // `--slurp`, whose array-of-pages shape has no CSV form.
+    if pipeline.encoding == output::Encoding::Csv {
+        pipeline.render(paginate::flatten(walked.pages), rt.term(), &mut out)?;
+        return Ok(());
+    }
     if args.slurp {
         // One document: an array whose elements are the pages. `gh --slurp` does the same, and
         // it is the shape that survives `--jq 'add'`.
@@ -720,6 +726,24 @@ mod tests {
         assert!(msg.contains("--jq"), "{msg}");
         assert!(msg.contains("gea raw"), "{msg}");
         assert_eq!(e.exit_code(), 2);
+    }
+
+    /// Bug this prevents: `gea api … --paginate --csv` writing a header row per page, and
+    /// `--slurp --csv` failing on its array of arrays.
+    #[test]
+    fn paginated_csv_is_one_table_under_one_header() {
+        let pages = vec![
+            serde_json::json!([{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]),
+            serde_json::json!([{"id": 3, "name": "c"}]),
+        ];
+        let fields = vec!["id".to_owned(), "name".to_owned()];
+        let mut buf = Vec::new();
+        Pipeline::new()
+            .fields(Some(&fields))
+            .encoding(output::Encoding::Csv)
+            .render(paginate::flatten(pages), &output::Term::piped(), &mut buf)
+            .unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "id,name\n1,a\n2,b\n3,c\n");
     }
 
     #[test]
