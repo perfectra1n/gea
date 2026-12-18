@@ -2694,6 +2694,28 @@ mod tests {
         ));
     }
 
+    /// Every variant's exit code, as one table a reviewer can read in a diff.
+    ///
+    /// `exit_code` has no catch-all arm, so a new variant does not compile until it is placed in
+    /// a bucket; this snapshot is where that placement becomes visible, next to every other.
+    #[test]
+    fn every_variant_has_a_pinned_exit_code() {
+        let mut table = String::new();
+        for kind in all_variants() {
+            let name = match &kind {
+                // One variant, many codes: name the problem, which is what decides it.
+                ErrorKind::Upgrade(problem) => {
+                    let debug = format!("{problem:?}");
+                    let inner = debug.split([' ', '{', '(']).next().unwrap_or_default().to_owned();
+                    format!("Upgrade({inner})")
+                }
+                other => variant_name(other).to_owned(),
+            };
+            table.push_str(&format!("{name:<28} {}\n", kind.exit_code()));
+        }
+        insta::assert_snapshot!(table);
+    }
+
     /// **The test that stops a variant shipping without a remedy.**
     ///
     /// Every `ErrorKind` must render a "what to do:" section containing at least one literal
