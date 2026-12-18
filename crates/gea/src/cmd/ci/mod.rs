@@ -288,8 +288,8 @@ pub(crate) fn repo_flag<'a>(resolved: &'a Resolved, globals: &GlobalOpts) -> Opt
 }
 
 /// The `slug` of a `gea ci` error: [`repo_flag`], as the taxonomy carries it.
-pub(crate) fn advice_slug(resolved: &Resolved, globals: &GlobalOpts) -> Option<String> {
-    repo_flag(resolved, globals).map(ToString::to_string)
+pub(crate) fn advice_slug(resolved: &Resolved, globals: &GlobalOpts) -> Option<RepoSlug> {
+    repo_flag(resolved, globals).cloned()
 }
 
 /// The error `gea ci watch` ends with when no run appeared for the commit in time.

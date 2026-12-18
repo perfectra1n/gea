@@ -831,7 +831,7 @@ pub enum ErrorKind {
     /// wait rather than to fix anything. See [`ErrorKind::exit_code`] for why this is the one
     /// variant that shares an exit code with another.
     ChecksPending {
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
         /// The checks still running, when they are known. Names only.
@@ -850,7 +850,7 @@ pub enum ErrorKind {
     /// exit code comes from [`ErrorKind::exit_code`] like every other status in the tool, rather
     /// than from a `std::process::exit` that no unit test can observe.
     ChecksFailed {
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
         /// The checks that failed. Names, and their own URLs where they published one.
@@ -858,7 +858,7 @@ pub enum ErrorKind {
     },
     /// An Actions run finished, unsuccessfully.
     RunFailed {
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
         /// The run id as the user would pass it back to `gea run view`.
         run: String,
         /// The run's own word for how it ended: `failure`, `cancelled`, `timed_out`.
@@ -877,7 +877,7 @@ pub enum ErrorKind {
     /// every one has a run id and a log `gea` can print.
     CiFailed {
         /// The repository, `owner/name`, when known.
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here",
         /// the branch of the current checkout, and the advice then omits the positional.
         target: Option<String>,
@@ -892,7 +892,7 @@ pub enum ErrorKind {
     /// reason — see [`ErrorKind::exit_code`].
     CiPending {
         /// The repository, `owner/name`, when known.
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
@@ -914,7 +914,7 @@ pub enum ErrorKind {
     /// every listing's is. Gating belongs to `gea ci watch`.
     CiNoRuns {
         /// The repository, `owner/name`, when the advice must name it.
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
@@ -1424,7 +1424,7 @@ mod tests {
                 .into(),
         };
         let checks = ErrorKind::ChecksFailed {
-            slug: Some("perf3ct/gea".into()),
+            slug: Some(RepoSlug::new("perf3ct", "gea")),
             pr: "4212".into(),
             failed: vec![FailedCheck::new("build", None)],
         };

@@ -583,15 +583,14 @@ fn short_sha(sha: &str) -> String {
 /// whether the command *needs* `-R` belongs to the caller, which knows whether the user gave
 /// one and whether the target already names the repository (a pull request URL does). `gea ci`
 /// sets `slug` only when its own `next:` hint carries `-R`, so the two never disagree.
-fn ci_args(target: Option<&str>, slug: Option<&str>) -> String {
+fn ci_args(target: Option<&str>, slug: Option<&RepoSlug>) -> String {
     let mut out = String::new();
     if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
         out.push(' ');
         out.push_str(t);
     }
     if let Some(s) = slug {
-        out.push_str(" -R ");
-        out.push_str(s);
+        out.push_str(&format!(" -R {s}"));
     }
     out
 }
@@ -1377,10 +1376,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )),
 
         ChecksPending { slug, pr, pending } => {
-            let scope = slug.as_deref().map(|s| format!(" -R {s}")).unwrap_or_default();
+            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
             let a = a
                 .fact("pull request", pr)
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
@@ -1403,8 +1402,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // that failed, and gea does not know why it failed — a status check is a name, a state
         // and a URL. So the advice is the URL, and the reason there is no `gea run view` here.
         ChecksFailed { slug, pr, failed } => {
-            let scope = slug.as_deref().map(|s| format!(" -R {s}")).unwrap_or_default();
-            let mut a = a.fact("pull request", pr).fact("repository", slug.clone().unwrap_or_default());
+            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
+            let mut a = a.fact("pull request", pr).fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, FailedCheck { name, url }) in failed.iter().enumerate() {
                 let text = match url.as_deref() {
                     Some(u) => format!("{name} — {u}"),
@@ -1442,11 +1441,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         RunFailed { slug, run, conclusion, failed_jobs, url } => {
-            let scope = slug.as_deref().map(|s| format!(" -R {s}")).unwrap_or_default();
+            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
             let a = a
                 .fact("run", run)
                 .fact("ended in", conclusion)
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "failed jobs",
                     if failed_jobs.is_empty() { String::new() } else { failed_jobs.join(", ") },
@@ -1473,11 +1472,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // every failed run of it at once. The target is repeated exactly as the user gave it
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
         CiFailed { slug, target, sha, failed } => {
-            let args = ci_args(target.as_deref(), slug.as_deref());
+            let args = ci_args(target.as_deref(), slug.as_ref());
             let mut a = a
                 .fact("commit", sha)
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.clone().unwrap_or_default());
+                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, run) in failed.iter().enumerate() {
                 let text = failed_run_line(run);
                 a = if i == 0 { a.fact("failed", text) } else { a.cont(text) };
@@ -1497,10 +1496,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         CiPending { slug, target, sha, pending } => {
-            let args = ci_args(target.as_deref(), slug.as_deref());
+            let args = ci_args(target.as_deref(), slug.as_ref());
             a.fact("commit", sha)
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
@@ -1520,11 +1519,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // Gitea is merely slow. Waiting longer is the remedy for exactly one of them, so it is
         // the command, and the rest are things to check.
         CiNoRuns { slug, target, sha, workflow } => {
-            let args = ci_args(target.as_deref(), slug.as_deref());
+            let args = ci_args(target.as_deref(), slug.as_ref());
             let mut a = a
                 .fact("commit", sha)
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact("workflow", workflow.clone().unwrap_or_default())
                 .todo(Line::text("CI has not looked at this commit; the usual reasons are:"))
                 .todo(Line::text(
@@ -2463,13 +2462,13 @@ mod tests {
                 server_message: String::new(),
             },
             ChecksPending {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 pending: vec!["build / test (pull_request)".into()],
             },
             ChecksPending { slug: None, pr: "4212".into(), pending: vec![] },
             ChecksFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 failed: vec![FailedCheck::new(
                     "build / test (pull_request)",
@@ -2484,7 +2483,7 @@ mod tests {
             },
             ChecksFailed { slug: None, pr: "4212".into(), failed: vec![] },
             RunFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 run: "918".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec!["test (ubuntu-latest)".into()],
@@ -2498,7 +2497,7 @@ mod tests {
                 url: None,
             },
             CiFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("2626".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
                 failed: vec![FailedRun::new(
@@ -2517,7 +2516,7 @@ mod tests {
                 failed: vec![],
             },
             CiPending {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
                 pending: vec!["ci.yml".into(), "release.yml".into()],
@@ -2529,7 +2528,7 @@ mod tests {
                 pending: vec![],
             },
             CiNoRuns {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
                 workflow: Some("ci.yml".into()),
@@ -3227,7 +3226,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksPending {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 pending: vec!["build / test (pull_request)".into(), "lint".into()],
             },
@@ -3245,7 +3244,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 failed: vec![
                     FailedCheck::new(
@@ -3311,7 +3310,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::RunFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 run: "918".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec!["test (ubuntu-latest)".into()],
@@ -3328,7 +3327,7 @@ mod tests {
     fn snapshot_ci_failed() {
         insta::assert_snapshot!(snap(
             ErrorKind::CiFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("2626".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
                 failed: vec![
@@ -3369,7 +3368,7 @@ mod tests {
     fn snapshot_ci_pending() {
         let out = snap(
             ErrorKind::CiPending {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
                 pending: vec!["ci.yml".into(), "claude-code-review.yml".into()],

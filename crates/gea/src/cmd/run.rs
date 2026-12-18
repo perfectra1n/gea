@@ -479,7 +479,7 @@ fn exit_status(
         )));
     }
     Err(Error::new(ErrorKind::RunFailed {
-        slug: Some(slug.to_string()),
+        slug: Some(slug.clone()),
         run: run.id.to_string(),
         conclusion: run.conclusion.clone(),
         failed_jobs: jobs
@@ -1403,7 +1403,7 @@ mod tests {
         match &*err.kind {
             ErrorKind::RunFailed { failed_jobs, slug, .. } => {
                 assert_eq!(failed_jobs, &["build", "deploy"]);
-                assert_eq!(slug.as_deref(), Some("o/r"));
+                assert_eq!(slug.as_ref().map(ToString::to_string).as_deref(), Some("o/r"));
             }
             other => panic!("expected RunFailed, got {other:?}"),
         }

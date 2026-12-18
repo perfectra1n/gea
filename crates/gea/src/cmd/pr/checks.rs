@@ -321,12 +321,12 @@ fn finish(verdict: Verdict, slug: &RepoSlug, pr: &str, status: &CombinedStatus) 
         // Nothing to wait for and nothing broken.
         Verdict::None | Verdict::Passed => Ok(()),
         Verdict::Pending => Err(Error::new(ErrorKind::ChecksPending {
-            slug: Some(slug.to_string()),
+            slug: Some(slug.clone()),
             pr: pr.to_owned(),
             pending: pending_names(status),
         })),
         Verdict::Failed => Err(Error::new(ErrorKind::ChecksFailed {
-            slug: Some(slug.to_string()),
+            slug: Some(slug.clone()),
             pr: pr.to_owned(),
             failed: failed_checks(status),
         })),
@@ -553,7 +553,7 @@ mod tests {
         let ErrorKind::ChecksPending { slug, pr, pending } = err.kind() else {
             panic!("pending checks must not be reported as a rate limit: {:?}", err.kind())
         };
-        assert_eq!(slug.as_deref(), Some("them/proj"));
+        assert_eq!(slug.as_ref().map(ToString::to_string).as_deref(), Some("them/proj"));
         assert_eq!(pr, "42");
         // Only the ones actually still running: naming a check that already passed would send
         // someone looking at the wrong job.
@@ -580,7 +580,7 @@ mod tests {
         let ErrorKind::ChecksFailed { slug, pr, failed } = &*err.kind else {
             panic!("a failed check must be ChecksFailed, not {:?}", err.kind())
         };
-        assert_eq!(slug.as_deref(), Some("them/proj"));
+        assert_eq!(slug.as_ref().map(ToString::to_string).as_deref(), Some("them/proj"));
         assert_eq!(pr, "42");
         // Only the ones that actually failed: naming a check that passed sends someone to the
         // wrong job, exactly as it would for `ChecksPending`.

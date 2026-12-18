@@ -121,7 +121,7 @@ pub(crate) fn next_verb(views: &[RunView<'_>]) -> Option<&'static str> {
 pub(crate) fn verdict(
     resolved: &Resolved,
     views: &[RunView<'_>],
-    slug: Option<String>,
+    slug: Option<RepoSlug>,
 ) -> Result<()> {
     let failed: Vec<FailedRun> = current(views)
         .filter(|v| ci_state(v.run) == CiState::Failed)
