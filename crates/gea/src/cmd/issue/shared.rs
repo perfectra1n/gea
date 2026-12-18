@@ -272,19 +272,10 @@ impl Cx {
         }
     }
 
-    /// Open a URL, announcing it on stderr first.
-    ///
-    /// The announcement is not decoration: on a headless box `open` may silently do nothing,
-    /// and the printed URL is then the whole output the user needs.
+    /// Open a URL in the configured browser, detached, or print it when stdout is not a
+    /// terminal — [`support::open_url`], the one way every `--web` does it.
     pub fn browse(&self, url: &str) -> Result<()> {
-        eprintln!("Opening {url} in your browser.");
-        let result = match &self.browser {
-            Some(b) => open::with(url, b),
-            None => open::that(url),
-        };
-        result.map_err(|e| {
-            support::usage(format!("could not open a browser for {url}: {e}; open it yourself, or set `gea config set browser <cmd>`"))
-        })
+        support::open_url(&self.term, self.browser.clone(), url)
     }
 
     /// The editor on a temporary `.md` file, returning what came back.
@@ -886,6 +877,23 @@ mod tests {
         assert_eq!(inline("snake_case_name"), "snake_case_name");
     }
     use super::*;
+
+    /// Bug this prevents: `issue view --web | cat` (and release's) starting a browser and
+    /// blocking until it exits, instead of printing the URL like every other `--web`. The
+    /// configured browser here is `false`, which fails if it is ever started.
+    #[test]
+    fn web_in_a_pipe_prints_the_url_instead_of_starting_a_browser() {
+        let api =
+            crate::cmd::support::testing::api(Arc::new(crate::cmd::support::testing::transport()));
+        let out = Out::to_buffer(
+            &GlobalOpts::default(),
+            gitea_client::fields::FIELDS_ISSUE,
+            &Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut cx = Cx::for_test(api, None, Term::piped(), out);
+        cx.browser = Some("false".to_owned());
+        cx.browse("https://git.example.org/o/r/issues/1").expect("printed, not opened");
+    }
 
     /// Bug this prevents: a sparse patch that serialises its unset fields. `{"state":""}` on
     /// `PATCH /issues/{index}` **reopens a closed issue**, and `{"body":""}` erases the body.

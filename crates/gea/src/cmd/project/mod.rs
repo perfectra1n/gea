@@ -438,8 +438,7 @@ async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -
 
     if a.web {
         // The server's own link to the board, so there is no second way to build the URL.
-        return open::that(&found.html_url)
-            .map_err(|e| usage(format!("could not open a browser: {e}")));
+        return support::open_web(rt, &found.html_url);
     }
 
     let board = ops::view(api, &scope, &found).await?;
