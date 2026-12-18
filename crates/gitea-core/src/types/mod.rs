@@ -10,5 +10,5 @@ pub mod timestamp;
 pub use color::{HexColor, ParseColorError};
 pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};
-pub use slug::{RepoRef, RepoSlug};
+pub use slug::{RepoRef, RepoSlug, same_name};
 pub use timestamp::{Timestamp, opt_timestamp};

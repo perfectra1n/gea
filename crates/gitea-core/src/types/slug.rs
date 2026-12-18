@@ -16,6 +16,78 @@ impl RepoSlug {
     pub fn new(owner: impl Into<String>, name: impl Into<String>) -> Self {
         Self { owner: owner.into(), name: name.into() }
     }
+
+    /// Whether `other` names the same repository: Gitea compares owner and repository names
+    /// ignoring case, so `Them/Proj` is `them/proj`.
+    ///
+    /// The derived `==` stays exact on purpose, since it is what map keys use; comparing two
+    /// repositories as Gitea does is always this method.
+    pub fn same_repo(&self, other: &RepoSlug) -> bool {
+        same_name(&self.owner, &other.owner) && same_name(&self.name, &other.name)
+    }
+
+    /// Whether a server's `owner/name` `full_name` names this repository, compared as
+    /// [`same_repo`](Self::same_repo) compares.
+    pub fn is_full_name(&self, full_name: &str) -> bool {
+        full_name.split_once('/').is_some_and(|(owner, name)| {
+            same_name(&self.owner, owner) && same_name(&self.name, name)
+        })
+    }
+
+    /// The repository a web page belongs to, and the path after the page's marker segment.
+    ///
+    /// `url` is `https://host[/subpath]/owner/name/<marker>/<rest>`, or the same path without
+    /// scheme and host (`/owner/name/<marker>/<rest>`, which is what Gitea puts in an Actions
+    /// commit status's `target_url`). A `?query` and a `#fragment` are not part of the path and
+    /// are dropped. Each of `markers` is one or more path segments (`"pulls"`,
+    /// `"actions/runs"`); the earliest that appears wins, and the two segments in front of it
+    /// are the slug. `rest` has no leading `/`, and is empty when nothing follows the marker.
+    ///
+    /// Parsed here rather than through [`RepoRef`] because the slug sits in front of more
+    /// segments, which `RepoRef` would read as the repository's name.
+    pub fn from_web_path<'a>(url: &'a str, markers: &[&str]) -> Option<(RepoSlug, &'a str)> {
+        let url = url.trim();
+        let path = match url.split_once("://") {
+            Some((_scheme, rest)) => rest.split_once('/')?.1,
+            None => url.strip_prefix('/')?,
+        };
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+
+        // Each non-empty segment with the byte offset just past its end, so `rest` can be
+        // handed back as a slice of `url` rather than rebuilt.
+        let mut segments: Vec<(&str, usize)> = Vec::new();
+        let mut start = 0;
+        for seg in path.split('/') {
+            if !seg.is_empty() {
+                segments.push((seg, start + seg.len()));
+            }
+            start += seg.len() + 1;
+        }
+
+        let (at, len) = (0..segments.len()).find_map(|at| {
+            markers
+                .iter()
+                .find_map(|marker| {
+                    let parts: Vec<&str> = marker.split('/').collect();
+                    let here = segments.get(at..at + parts.len())?;
+                    here.iter()
+                        .map(|(seg, _)| *seg)
+                        .eq(parts.iter().copied())
+                        .then_some(parts.len())
+                })
+                .map(|len| (at, len))
+        })?;
+        let (owner, _) = segments.get(at.checked_sub(2)?)?;
+        let (name, _) = segments.get(at - 1)?;
+        let (_, end) = segments.get(at + len - 1)?;
+        let rest = path.get(*end..)?.trim_start_matches('/');
+        Some((RepoSlug::new(*owner, *name), rest))
+    }
+}
+
+/// Whether two owner, repository or user names are the same name to Gitea, which ignores case.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 impl fmt::Display for RepoSlug {
@@ -145,6 +217,49 @@ mod tests {
         let r: RepoRef = "https://user:secret@git.example.org/o/r".parse().unwrap();
         assert_eq!(r.host.as_deref(), Some("git.example.org"));
         assert!(!r.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn same_repo_ignores_case_and_equality_does_not() {
+        let a = RepoSlug::new("Them", "Proj");
+        let b = RepoSlug::new("them", "proj");
+        assert!(a.same_repo(&b));
+        assert_ne!(a, b, "map keys stay exact");
+        assert!(!b.same_repo(&RepoSlug::new("them", "proj2")));
+        assert!(!b.same_repo(&RepoSlug::new("alice", "proj")));
+    }
+
+    #[test]
+    fn full_names_compare_ignoring_case() {
+        let slug = RepoSlug::new("them", "proj");
+        assert!(slug.is_full_name("Them/Proj"));
+        assert!(!slug.is_full_name("them/proj2"));
+        assert!(!slug.is_full_name("them"));
+        assert!(!slug.is_full_name(""));
+    }
+
+    #[test]
+    fn web_paths_name_their_repository_and_what_follows_the_marker() {
+        let pulls = &["pulls", "pull"][..];
+        let runs = &["actions/runs"][..];
+        let parse = |url, markers| {
+            RepoSlug::from_web_path(url, markers).map(|(slug, rest)| (slug.to_string(), rest))
+        };
+        let hit = |slug: &str, rest: &'static str| Some((slug.to_owned(), rest));
+        assert_eq!(parse("https://h/o/r/pulls/42", pulls), hit("o/r", "42"));
+        assert_eq!(parse("https://h/o/r/pull/42/files", pulls), hit("o/r", "42/files"));
+        assert_eq!(parse("https://h/o/r/pulls/42?x=1#y", pulls), hit("o/r", "42"));
+        assert_eq!(parse("https://h/o/r/pulls/42#issuecomment-9", pulls), hit("o/r", "42"));
+        assert_eq!(parse("https://h/sub/o/r/pulls/42", pulls), hit("o/r", "42"));
+        assert_eq!(parse("/o/r/actions/runs/6442/jobs/1", runs), hit("o/r", "6442/jobs/1"));
+        assert_eq!(parse("https://h:3000/o/r/actions/runs/7/", runs), hit("o/r", "7/"));
+        assert_eq!(parse("https://h/o/r/actions/runs", runs), hit("o/r", ""));
+        assert_eq!(parse("https://h/o/r/actions/runs/7", pulls), None);
+        // Path-only means a leading `/`; a bare `owner/name/…` is not a URL.
+        assert_eq!(parse("o/r/actions/runs/7", runs), None);
+        // The marker needs an owner and a name in front of it.
+        assert_eq!(parse("https://h/r/pulls/42", pulls), None);
+        assert_eq!(parse("https://h", pulls), None);
     }
 
     #[test]
