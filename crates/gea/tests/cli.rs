@@ -654,13 +654,24 @@ fn variable_and_secret_scope_help_name_neither_noun_wrongly() {
 /// proves it, because clap renders a `ValueEnum`, a string list and a custom parser through three
 /// different paths and any one of them can quietly reorder, drop or add a value.
 const TYPED_LEAVES: &[&[&str]] = &[
+    &["admin", "adopt", "adopt"],
+    &["admin", "adopt", "delete"],
     &["admin", "org", "create"],
     &["admin", "repo", "list"],
     &["admin", "runner", "list"],
     &["admin", "user", "create"],
     &["admin", "user", "edit"],
     &["admin", "user", "list"],
+    &["ci"],
+    &["ci", "logs"],
+    &["ci", "rerun"],
+    &["ci", "status"],
+    &["ci", "watch"],
+    &["issue", "create"],
+    &["issue", "edit"],
     &["issue", "list"],
+    &["label", "clone"],
+    &["milestone", "create"],
     &["milestone", "edit"],
     &["milestone", "issues"],
     &["milestone", "list"],
@@ -671,19 +682,77 @@ const TYPED_LEAVES: &[&[&str]] = &[
     &["package", "files"],
     &["package", "list"],
     &["package", "view"],
+    &["pr", "checkout"],
+    &["pr", "checks"],
+    &["pr", "close"],
+    &["pr", "comment"],
+    &["pr", "create"],
+    &["pr", "diff"],
+    &["pr", "edit"],
+    &["pr", "files"],
     &["pr", "list"],
     &["pr", "merge"],
+    &["pr", "ready"],
+    &["pr", "reopen"],
+    &["pr", "reply"],
+    &["pr", "resolve"],
+    &["pr", "review"],
+    &["pr", "status"],
+    &["pr", "threads"],
+    &["pr", "unresolve"],
+    &["pr", "view"],
+    &["project", "card", "add"],
+    &["project", "card", "move"],
+    &["project", "close"],
+    &["project", "column", "add"],
+    &["project", "column", "delete"],
+    &["project", "column", "edit"],
+    &["project", "column", "move"],
+    &["project", "create"],
+    &["project", "delete"],
     &["project", "list"],
+    &["project", "reopen"],
+    &["project", "view"],
+    &["repo", "clone"],
     &["repo", "create"],
     &["repo", "edit"],
+    &["repo", "set-default"],
+    &["repo", "sync"],
+    &["repo", "view"],
     &["run", "list"],
+    &["run", "runners"],
     &["search", "issues"],
     &["search", "prs"],
     &["search", "repos"],
+    &["secret", "delete"],
+    &["secret", "get"],
+    &["secret", "list"],
+    &["secret", "set"],
+    &["status"],
     &["team", "create"],
     &["team", "edit"],
+    &["team", "repo", "add"],
+    &["team", "repo", "remove"],
+    &["times", "add"],
+    &["times", "list"],
+    &["user", "follow"],
+    &["user", "star"],
+    &["user", "stars"],
+    &["user", "unfollow"],
+    &["user", "unstar"],
+    &["user", "unwatch"],
+    &["user", "view"],
+    &["user", "watch"],
+    &["variable", "delete"],
+    &["variable", "get"],
+    &["variable", "list"],
+    &["variable", "set"],
     &["webhook", "create"],
+    &["webhook", "delete"],
     &["webhook", "edit"],
+    &["webhook", "list"],
+    &["webhook", "test"],
+    &["webhook", "view"],
 ];
 
 /// Bug this prevents: retyping a flag changing what `--help` says about it.
@@ -700,5 +769,40 @@ fn typed_leaves_keep_their_help() {
         assert!(out.status.success(), "{leaf:?} --help failed: {out:?}");
         let help = String::from_utf8(out.stdout).expect("help is UTF-8");
         insta::assert_snapshot!(format!("help__{}", leaf.join("_")), help);
+    }
+}
+
+/// Command lines whose values are refused before any request, with the refusal in `gea`'s own
+/// words. Each runs against a host that cannot answer, so the refusal is the only possible output.
+const REFUSED_VALUES: &[(&str, &[&str])] = &[
+    ("ci_empty_target", &["ci", ""]),
+    ("ci_blank_target", &["ci", "logs", "  "]),
+    ("milestone_create_deadline", &["milestone", "create", "v1", "-d", "next tuesday"]),
+    ("milestone_edit_deadline", &["milestone", "edit", "v1", "-d", "nope"]),
+    ("times_add_duration", &["times", "add", "42", "90"]),
+    ("times_list_from", &["times", "list", "--from", "7"]),
+    ("repo_view_other_host", &["repo", "view", "other.example/o/r"]),
+    ("admin_adopt_bare_name", &["admin", "adopt", "adopt", "widget"]),
+];
+
+/// Bug this prevents: moving a value's parsing into clap changing how its refusal reads, in text
+/// or as `GEA_ERROR_FORMAT=json`.
+#[test]
+fn refused_values_keep_their_error() {
+    let dir = tmp();
+    for (name, argv) in REFUSED_VALUES {
+        for format in ["text", "json"] {
+            let out = cmd(dir.path())
+                .env("GEA_HOST", "http://127.0.0.1:1")
+                .env("GEA_TOKEN", "t")
+                .env("GEA_ERROR_FORMAT", format)
+                .args(["-R", "o/r"])
+                .args(argv.iter())
+                .output()
+                .expect("gea runs");
+            let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+            let shown = format!("exit {:?}\n{stderr}", out.status.code());
+            insta::assert_snapshot!(format!("refused__{name}__{format}"), shown);
+        }
     }
 }
