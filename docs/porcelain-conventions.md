@@ -34,7 +34,7 @@ The corollary `gea milestone` established holds here too: an **ambiguous** title
 
 Inherited from `GlobalOpts`; **do not redeclare them**:
 
-`-R/--repo`, `--host`, `--login`, `--json`, `--jq`, `--template`, `--color`, `--sudo`, `--otp`, `--debug`, `--paginate`, `--limit`, `--output`, `--force`, `--no-retry`, `--max-retries`, `--insecure-skip-tls-verify`.
+`-R/--repo`, `--host`, `--login`, `--json`, `--csv`, `--jq`, `--template`, `--color`, `--sudo`, `--otp`, `--debug`, `--paginate`, `--limit`, `--page`, `--output`, `--force`, `--no-retry`, `--max-retries`, `--insecure-skip-tls-verify`, `--dry-run`, `--no-input`, `--cwd`.
 
 This is not a style rule. **clap answers a duplicate long name with a panic, not an error**, so a command redeclaring one of these crashes on an ordinary command line instead of printing usage. Pick a different name: `repo edit --as-template` and `repo create --from-template` both exist for exactly this reason, and [gh-differences.md](gh-differences.md) records why. Do not reach for clap's `global` suppression instead — it is tree-wide, so one command suppressing `--limit` deletes the global `--limit` everywhere else in the tool. `crates/gea/tests/porcelain_cli.rs` walks the whole tree through clap's own consistency checks and is what catches this.
 
@@ -62,9 +62,32 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 
 `--add-label`/`--remove-label` rather than `--label` on `edit` is `gh`'s convention and it matters: replace-semantics on an edit silently discards labels someone else added.
 
+## Global behaviours every command inherits
+
+Five global flags change what a command does without the command asking for them. Each has **one typed entry point**, and a command uses that entry point or nothing at all; reaching around it is how a flag ends up honoured by forty commands and silently ignored by the forty-first.
+
+| Behaviour | What a new command does | Enforced by |
+| --- | --- | --- |
+| `--dry-run` | **Nothing**, if every change it makes is an API request through `Runtime` (or `runtime::client_builder`) or a `git` command through `rt.git()` / `runtime::git_at`. Both seams withhold writes and the command stops at its first one. | `cmd/dry_run_tests`: every porcelain leaf must be a write with a `Case`, a `READS` entry, or refused |
+| `--csv` | **Nothing**, if its JSON output goes through the shared triad (`support::machine::Triad`, `Emit`, `listing`). CSV is an encoding of the `--json` pipeline over the same field table. | `tests/globals.rs`, `output::csv` |
+| `--page` | A list drains through `support::page::Window` and is added to `cmd::policy::PAGED`. | `cmd::policy::check` refuses `--page` on every other leaf |
+| `--no-input` | Ask whether it may prompt through `support::can_prompt(rt)` / `support::may_prompt()` (both go through `interact::prompting`, which returns a typed `Prompting` with the reason). Never test a TTY yourself. | `interact::prompting`; an explicit `--editor` is refused by `cmd::policy` |
+| `GEA_ERROR_FORMAT` | **Nothing**: return a `gitea_core::Error`. `exit::report` writes it as text or as one JSON line. | `exit::ErrorFormat` |
+
+`gea schema` must list a command that takes `--json`: add a row to `cmd::schema::SCHEMA` naming the same field table it resolves `--json` against. `tests/schema.rs` runs every command's bare `--json` and fails on a missing or disagreeing row.
+
+### Writing a command that honours `--dry-run`
+
+- **API writes and `git` writes need no code.** Build clients only with `Runtime::new` or `runtime::client_builder`, and run `git` only through `rt.git()` or `runtime::git_at(dir)`. A client built with `Client::builder` directly bypasses the dry run; the only one that may is the OAuth refresh, which is credential upkeep a read-only command performs too.
+- **Do not write local state before the first API write** (a draft file, a config entry), or skip it when `crate::session::dry_run()` is `Some` — `pr create`'s recovery draft is the example.
+- **An error handler around a write must let a withheld write through untouched**: match `gitea_core::dry_run::withheld(&err)` first and return it, rather than treating it as a failure to report or recover from (`issue create`'s draft rescue is the example).
+- **A loop over independent targets may carry on past a withheld write** — check `withheld(&err)`, print nothing for that target, and continue — so the report lists every write the run would have made.
+- **A side effect that is neither HTTP nor `git`** (`config.toml`, the keyring, a file download, a browser) cannot be withheld: add the leaf to `cmd::policy::DRY_RUN_REFUSED` with the reason. A flag with that kind of effect (`--web`, `--editor`, `--follow`) is refused for every leaf there too.
+- Add a `Case` (or a `READS` entry) for the leaf in `crates/gea/src/cmd/dry_run_tests/`.
+
 ## Interaction rules
 
-- **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`GEA_PROMPT_DISABLED`, or `prompt = "disabled"` in config).
+- **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`--no-input`, `--dry-run`, `GEA_PROMPT_DISABLED`, or `prompt = "disabled"` in config). `support::interact::prompting` is the one place that decides.
 - When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess.
 - Destructive actions confirm on a terminal and require `--yes` otherwise.
 - `@me` is resolved for any user-valued flag.

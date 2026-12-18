@@ -56,7 +56,7 @@ fn no_group_redeclares_a_global_flag() {
     // The globals a group must never take for itself, from `docs/porcelain-conventions.md`.
     const RESERVED: &[&str] = &[
         "repo", "host", "login", "json", "jq", "template", "color", "sudo", "otp", "debug",
-        "paginate", "limit", "output", "force",
+        "paginate", "limit", "output", "force", "dry-run", "csv", "page", "no-input", "cwd",
     ];
 
     let root = tree();

@@ -128,7 +128,7 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 
 | code | meaning |
 | --- | --- |
-| 0 | success — **including an empty result set** |
+| 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
 | 1 | generic failure, including a failed check (`pr checks`) or failed CI (`ci`) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
@@ -152,3 +152,16 @@ A check that fails keeps the ordinary codes — 6 when github.com could not be r
 The same holds for `gea ci status` on a commit with no Actions runs: it notes that on stderr and exits 0. To gate on CI, use `gea ci watch`, which waits up to `--appear-timeout` for a run to appear and exits 8 (`CiNoRuns`) when none does, so `gea ci watch && gea pr merge` never merges a commit CI did not look at.
 
 `SIGPIPE` is restored to its default disposition at startup, so `gea pr list | head -1` exits 0 silently instead of panicking with "failed printing to stdout".
+
+## `--csv`
+
+`--csv FIELDS` selects fields exactly as `--json FIELDS` does, against the same field table, and writes them as CSV: a header row of the names in the order given, one row per item, RFC 4180 quoting, `\n` line endings. A string cell is written as is, a number or boolean as its literal, `null` as an empty cell, and an array or object as compact JSON. Bare `--csv` lists the fields, like bare `--json`. It is an encoding of the one pipeline (`output::Encoding`), so every command with `--json` has it. It cannot be combined with `--json`, `--jq`, `--template` or `--dry-run`.
+
+## `--dry-run`
+
+The report of a dry run goes to stdout, after the command stops: one `Dry run: would send METHOD URL` block per withheld request with its body indented, and `Dry run: would run git …` per withheld `git` command. With `--json` or `--jq` it is `{"dry_run":true,"requests":[…]}` instead (each request `{method,url,body}` or `{command}`), filtered by `--jq` when given. Secret values in bodies and `?token=` in URLs are masked. A command that made no write prints its ordinary output. See `gea help formatting`.
+
+## `GEA_ERROR_FORMAT=json`
+
+With `GEA_ERROR_FORMAT=json` (or `GITEA_CLI_ERROR_FORMAT=json`), a failure is one line of JSON on stderr: `{"error":{"code":…,"kind":…,"message":…,"status":…,"request":…,"detail":…}}`. The exit code is unchanged; `kind` names its class (`usage`, `authentication`, `not_found`, …); `status` and `request` appear when the failure was the server's answer; `detail` is the full text report. Success output is never affected. See `gea help environment`.
+

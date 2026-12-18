@@ -174,7 +174,9 @@ gea pr list --json number,title,updated_at \
 
 JSON field names match the API, usually in `snake_case`. `--jq` runs in-process; no separate `jq` installation is needed. `--template` supports Go-style templates and table helpers.
 
-Use `--paginate` to fetch all pages or `--limit N` to cap the total number of items. See [Output](docs/output.md) for formatting rules, pagination, and exit codes.
+Use `--paginate` to fetch all pages, `--limit N` to cap the total number of items, or `--page N` for the Nth slice of a list. `--csv number,title` writes the same fields as CSV, and `gea schema` lists the fields of every command as JSON. See [Output](docs/output.md) for formatting rules, pagination, and exit codes.
+
+Any command that changes something can be previewed with `--dry-run`: it reads what it needs, stops at its first write, and prints that request (or `git` command) instead of sending it. `--no-input` turns every prompt into an error naming the flag to pass instead, and `GEA_ERROR_FORMAT=json` reports failures as one line of JSON. `gea help environment`, `gea help exit-codes` and `gea help formatting` cover the rest, and `gea man` prints man pages.
 
 ## Differences from `gh`
 
