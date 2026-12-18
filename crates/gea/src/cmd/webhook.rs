@@ -33,6 +33,16 @@
 //! default delivers nothing and looks fine in the UI. This command defaults it to **true** and
 //! spells the other direction `--inactive`, because "created a webhook that silently drops every
 //! event" is not a default worth being faithful to.
+//!
+//! # `edit` and the Authorization header
+//!
+//! Gitea replaces a hook's stored Authorization header on **every** edit with whatever the
+//! request carries, and clears it when that is empty (`routers/api/v1/utils/hook.go`, `editHook`,
+//! calls `SetHeaderAuthorization(form.AuthorizationHeader)` unconditionally;
+//! `models/webhook/webhook.go` clears the header on an empty value). A GET never returns it, so
+//! there is nothing to round-trip. `edit` therefore makes the choice explicit — re-send it with
+//! `--authorization-header`, drop it with `--clear-authorization`, or type it at a prompt — and
+//! refuses rather than guess when it can do none of those.
 
 use std::collections::BTreeMap;
 
@@ -194,9 +204,15 @@ pub struct Edit {
     #[arg(long, value_name = "GLOB")]
     pub branch_filter: Option<String>,
 
-    /// Value for the Authorization header the server will send
+    /// Value for the Authorization header the server will send. Gitea replaces the stored one on
+    /// every edit, so re-send it to keep it
     #[arg(long, value_name = "HEADER")]
     pub authorization_header: Option<String>,
+
+    /// Remove the hook's Authorization header (Gitea clears it on every edit unless it is
+    /// re-sent)
+    #[arg(long, conflicts_with = "authorization_header")]
+    pub clear_authorization: bool,
 
     /// Set a configuration key; repeatable
     #[arg(short = 'f', long = "field", value_name = "KEY=VALUE")]
@@ -295,7 +311,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Edit(a) => {
                 let target = Target::resolve(&a.scope, &rt, globals)?;
-                edit(&api, &target, a, config, &mut emit).await
+                let auth = authorization_for_edit(a, support::can_prompt(&rt))?;
+                edit(&api, &target, a, auth, config, &mut emit).await
             }
             Cmd::Delete(a) => {
                 let target = Target::resolve(&a.scope, &rt, globals)?;
@@ -446,13 +463,14 @@ async fn create(
 /// user was only renaming. Seeding from the current hook means an unspecified flag genuinely
 /// means "leave it alone".
 ///
-/// `authorization_header` is the one field the server does not echo back — it returns an empty
-/// string — but Gitea also ignores an empty `authorization_header` on a PATCH, so round-tripping
-/// the blank is a no-op rather than a secret being cleared.
+/// The exception is `authorization_header`, which cannot be seeded: the server never returns
+/// it, and replaces it with whatever the PATCH carries. The caller decides it up front; see
+/// [`EditAuthorization`] and the module docs.
 async fn edit(
     api: &Api,
     target: &Target,
     args: &Edit,
+    auth: EditAuthorization,
     config: BTreeMap<String, String>,
     emit: &mut Emit<'_>,
 ) -> Result<()> {
@@ -483,11 +501,7 @@ async fn edit(
 
     let body = EditHookOption {
         active: Some(active),
-        authorization_header: Some(
-            args.authorization_header
-                .clone()
-                .unwrap_or_else(|| current.authorization_header.clone()),
-        ),
+        authorization_header: Some(auth.into_header()),
         branch_filter: Some(
             args.branch_filter.clone().unwrap_or_else(|| current.branch_filter.clone()),
         ),
@@ -509,6 +523,53 @@ async fn edit(
 }
 
 // ------------------------------------------------------------------------------------ helpers
+
+/// The Authorization header a `webhook edit` sends.
+///
+/// There is no "leave it as it is": Gitea stores whatever the edit carries and never shows the
+/// old value, so the only honest choices are to send one or to send none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditAuthorization {
+    /// Store this value.
+    Send(String),
+    /// Store nothing; the hook sends no Authorization header from now on.
+    Clear,
+}
+
+impl EditAuthorization {
+    /// The `authorization_header` field as Gitea reads it: empty means none.
+    fn into_header(self) -> String {
+        match self {
+            Self::Send(value) => value,
+            Self::Clear => String::new(),
+        }
+    }
+
+    /// An entered value, where entering nothing means the hook has none.
+    fn from_entry(value: String) -> Self {
+        if value.is_empty() { Self::Clear } else { Self::Send(value) }
+    }
+}
+
+/// Decide the header before any request: from the flags, else at a prompt, else refuse.
+///
+/// Refusing is what keeps a script that only meant to change the URL from silently removing the
+/// credential a receiver checks. Exit 2, naming both flags.
+fn authorization_for_edit(args: &Edit, may_prompt: bool) -> Result<EditAuthorization> {
+    match (&args.authorization_header, args.clear_authorization) {
+        (Some(value), _) => Ok(EditAuthorization::Send(value.clone())),
+        (None, true) => Ok(EditAuthorization::Clear),
+        (None, false) if may_prompt => support::interact::secret(
+            "Gitea clears this hook's Authorization header on every edit and never shows it. \
+             Re-enter it, or leave empty if the hook has none:",
+        )
+        .map(EditAuthorization::from_entry),
+        (None, false) => Err(support::usage(
+            "editing a webhook clears its Authorization header unless you re-send it; pass \
+             --authorization-header to keep one, or --clear-authorization if the hook has none",
+        )),
+    }
+}
 
 /// `key=value` pairs into the untyped config map.
 fn config_from(pairs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -554,6 +615,7 @@ fn detail(table: &mut crate::output::Table, h: &Hook) {
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
+    use gitea_core::ErrorKind;
     use gitea_core::http::FakeTransport;
     use gitea_core::http::transport::Canned;
     use std::sync::Arc;
@@ -704,6 +766,7 @@ mod tests {
             remove_event: vec!["issues".into()],
             branch_filter: None,
             authorization_header: None,
+            clear_authorization: false,
             field: Vec::new(),
             active: false,
             inactive: false,
@@ -712,7 +775,9 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-        edit(&api, &repo_target(), &args, BTreeMap::new(), &mut emit).await.unwrap();
+        edit(&api, &repo_target(), &args, EditAuthorization::Clear, BTreeMap::new(), &mut emit)
+            .await
+            .unwrap();
 
         let patch = fake.calls_to_patch();
         let body: serde_json::Value = serde_json::from_str(&patch).unwrap();
@@ -744,5 +809,100 @@ mod tests {
         // A value containing `=` is legal and is not split twice.
         let map = config_from(&["secret=a=b".to_owned()]).unwrap();
         assert_eq!(map.get("secret").map(String::as_str), Some("a=b"));
+    }
+
+    /// An `Edit` for hook 4 that changes only the URL, with the given auth flags.
+    fn url_only_edit(authorization_header: Option<&str>, clear_authorization: bool) -> Edit {
+        Edit {
+            id: HookId::new(4),
+            url: Some("https://new.example".into()),
+            content_type: None,
+            add_event: Vec::new(),
+            remove_event: Vec::new(),
+            branch_filter: None,
+            authorization_header: authorization_header.map(str::to_owned),
+            clear_authorization,
+            field: Vec::new(),
+            active: false,
+            inactive: false,
+            scope: scope(None, false, false),
+        }
+    }
+
+    /// The PATCH body `edit` sends for `args`, with `auth` resolved the way `run` resolves it.
+    async fn patch_for(args: &Edit) -> serde_json::Value {
+        let fake = testing::on(
+            FakeTransport::new(),
+            "GET",
+            "/api/v1/repos/acme/widget/hooks/4",
+            Canned::json(200, r#"{"id":4,"type":"gitea","active":true,"events":["push"]}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/acme/widget/hooks/4",
+            Canned::json(200, r#"{"id":4,"active":true}"#),
+        ));
+        let api = testing::api(fake.clone());
+        let auth = authorization_for_edit(args, false).expect("an auth choice was given");
+        let globals = GlobalOpts::default();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        edit(&api, &repo_target(), args, auth, BTreeMap::new(), &mut emit).await.unwrap();
+        serde_json::from_str(&fake.calls_to_patch()).unwrap()
+    }
+
+    /// Bug this prevents: every `webhook edit` silently wiping the hook's Authorization header,
+    /// because Gitea stores whatever the PATCH carries and the GET it was seeded from never
+    /// returns the header. With no flag and nobody to ask, refuse — before any request.
+    #[test]
+    fn edit_without_auth_choice_refuses_before_any_request() {
+        let err = authorization_for_edit(&url_only_edit(None, false), false)
+            .expect_err("no flag and no prompt");
+        assert!(matches!(err.kind(), ErrorKind::Usage(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
+        let text = err.to_string();
+        assert!(text.contains("--authorization-header"), "{text}");
+        assert!(text.contains("--clear-authorization"), "{text}");
+    }
+
+    /// Existing scripts that already pass `--authorization-header` keep working.
+    #[tokio::test]
+    async fn edit_resends_the_supplied_authorization_header() {
+        let body = patch_for(&url_only_edit(Some("Bearer t"), false)).await;
+        assert_eq!(body["authorization_header"], serde_json::json!("Bearer t"));
+    }
+
+    #[tokio::test]
+    async fn clear_authorization_sends_an_empty_header() {
+        let body = patch_for(&url_only_edit(None, true)).await;
+        assert_eq!(body["authorization_header"], serde_json::json!(""));
+    }
+
+    #[test]
+    fn an_empty_entry_at_the_prompt_means_the_hook_has_none() {
+        assert_eq!(EditAuthorization::from_entry(String::new()), EditAuthorization::Clear);
+        assert_eq!(
+            EditAuthorization::from_entry("Bearer t".into()),
+            EditAuthorization::Send("Bearer t".into())
+        );
+    }
+
+    #[test]
+    fn the_two_auth_flags_conflict() {
+        #[derive(Debug, clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Edit,
+        }
+        let err = <Harness as clap::Parser>::try_parse_from([
+            "gea",
+            "4",
+            "--authorization-header",
+            "x",
+            "--clear-authorization",
+        ])
+        .expect_err("contradictory");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }
