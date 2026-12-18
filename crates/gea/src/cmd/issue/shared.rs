@@ -192,7 +192,10 @@ pub struct Cx {
     pub web: String,
     repo: Option<RepoSlug>,
     prompt: bool,
-    editor: String,
+    /// Resolved — `git config core.editor` and all — only when an editor is opened.
+    editor: support::editor::EditorChoice,
+    /// For that `core.editor` read: `--cwd`'s checkout, or the current directory's.
+    git: Box<dyn gitea_core::context::GitCtx>,
     browser: Option<String>,
     debug: bool,
 }
@@ -216,10 +219,8 @@ impl Cx {
             repo: None,
             // The one gate, so --no-input, --dry-run and GEA_PROMPT_DISABLED hold here too.
             prompt: support::can_prompt(rt),
-            // The editor resolution every command shares; a broken `git config` read falls back
-            // to the configuration alone rather than failing a command that may never edit.
-            editor: support::editor::command(rt)
-                .unwrap_or_else(|_| rt.config().resolved_editor(host, env)),
+            editor: support::editor::EditorChoice::of(rt),
+            git: rt.git_here(),
             browser: rt.config().resolved_browser(host, env),
             debug: rt.is_debug(),
         }
@@ -235,7 +236,8 @@ impl Cx {
             out,
             repo: slug,
             prompt: false,
-            editor: "true".to_owned(),
+            editor: support::editor::EditorChoice::fixed("true"),
+            git: Box::new(gitea_core::context::git::FakeGit::not_a_repo()),
             browser: None,
             debug: false,
         }
@@ -287,7 +289,7 @@ impl Cx {
 
     /// The editor on a temporary `.md` file, returning what came back.
     pub fn edit_text(&self, initial: &str) -> Result<String> {
-        support::interact::edit_text(&self.editor, initial, "md")
+        support::interact::edit_text(&self.editor.resolve(self.git.as_ref())?, initial, "md")
     }
 
     /// A destructive action's confirmation. `--yes` skips it; a non-terminal requires it.

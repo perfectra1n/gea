@@ -110,7 +110,7 @@ impl Runtime {
         // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
-        let resolver = checkout_git(None);
+        let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
         let (host, resolved) = locate(globals, &mut hosts, &resolver, env)?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
@@ -282,8 +282,16 @@ impl Runtime {
     /// [`crate::session::checkout_path`].
     pub fn git_in(&self, dir: impl AsRef<Path>) -> Box<dyn GitCtx> {
         let dir = crate::session::checkout_path(Some(dir.as_ref()));
-        let cli = checkout_git(dir.as_deref()).with_trusted_roots(self.trusted.clone());
+        let cli = checkout_git(dir.as_ref()).with_trusted_roots(self.trusted.clone());
         guarded(cli, dir)
+    }
+
+    /// A git context of its own for the work directory (`--cwd`, or the current directory),
+    /// under the same TLS policy and dry run as [`Runtime::git`], for something that must own one
+    /// rather than borrow the runtime's. Making one runs nothing.
+    pub fn git_here(&self) -> Box<dyn GitCtx> {
+        let dir = crate::session::checkout_path(None);
+        guarded(checkout_git(dir.as_ref()).with_trusted_roots(self.trusted.clone()), dir)
     }
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that git
@@ -426,7 +434,7 @@ impl Located {
         let flagged = globals.repo.as_ref().map(|r| r.slug.clone());
         let hosts = Config::load(env).ok().and_then(|c| Hosts::load_at(&c.hosts_path()).ok());
         let Some(mut hosts) = hosts else { return Self { api_base: None, repo: flagged } };
-        let git = checkout_git(None);
+        let git = checkout_git(crate::session::checkout_path(None).as_ref());
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
         let Ok((host, resolved)) = locate(globals, &mut hosts, &git, env) else {
@@ -448,9 +456,9 @@ impl Located {
 
 /// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
 /// reading: [`guarded`] is what makes one fit to hand to a command.
-fn checkout_git(dir: Option<&Path>) -> GitCli {
-    match crate::session::checkout_path(dir) {
-        Some(dir) => GitCli::in_dir(dir),
+fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
+    match dir {
+        Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
     }
 }
@@ -458,10 +466,11 @@ fn checkout_git(dir: Option<&Path>) -> GitCli {
 /// A git context as commands get it: behind [`DryRunGit`] during a dry run, so every write it
 /// would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
 /// out, with `--dry-run` on the line. `shown_dir` is what the report names as `git -C`.
-fn guarded(cli: GitCli, shown_dir: Option<std::path::PathBuf>) -> Box<dyn GitCtx> {
+fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<dyn GitCtx> {
     match crate::session::dry_run() {
         Some(dry_run) => {
             let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
+            let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
             Box::new(DryRunGit::new(cli, dry_run.log(), shown))
         }
         None => Box::new(cli),
@@ -840,6 +849,21 @@ mod tests {
 
     /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into
     /// under `--cwd`, and the context then running in the shell's directory instead.
+    /// Bug this prevents: a relative `--cwd` (`--cwd ../other`) joined onto a path twice, so
+    /// `git_in("proj")` ran in `../other/../other/proj`. `--cwd` is made absolute when parsed, and
+    /// a checkout path is resolved once, into a type nothing resolves again.
+    #[test]
+    fn a_relative_cwd_is_resolved_once() {
+        let globals = GlobalOpts { cwd: ".".parse().ok(), ..GlobalOpts::default() };
+        let here = std::fs::canonicalize(".").unwrap();
+        assert_eq!(globals.cwd.as_ref().map(|c| c.path().to_path_buf()), Some(here.clone()));
+        crate::session::begin(&globals);
+        let dir = crate::session::checkout_path(Some(Path::new("proj")));
+        assert_eq!(dir.as_ref().map(|d| d.as_path()), Some(here.join("proj").as_path()));
+        assert_eq!(checkout_git(dir.as_ref()).dir(), Some(here.join("proj").as_path()));
+        crate::session::begin(&GlobalOpts::default());
+    }
+
     #[test]
     fn git_in_runs_a_relative_directory_under_cwd() {
         let base = std::env::temp_dir();
@@ -850,7 +874,7 @@ mod tests {
         };
         crate::session::begin(&globals);
         let dir = crate::session::checkout_path(Some(Path::new("clone")));
-        let git = guarded(checkout_git(dir.as_deref()), dir);
+        let git = guarded(checkout_git(dir.as_ref()), dir);
         let e = git.run(&["push"]).expect_err("withheld");
         assert!(gitea_core::dry_run::withheld(&e));
         let log = crate::session::dry_run().map(|d| d.log().entries()).unwrap_or_default();

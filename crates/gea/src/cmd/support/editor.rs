@@ -154,26 +154,69 @@ pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
 /// The editor to run: `GEA_EDITOR` → `gea config get editor` → `git config core.editor` →
 /// `$VISUAL` → `$EDITOR` → `vi` (`notepad` on Windows). The one resolution every editor in gea
 /// uses.
+pub fn command(rt: &Runtime) -> Result<String> {
+    EditorChoice::of(rt).resolve(rt.git())
+}
+
+/// The editor resolution, split so the `git` half runs only when an editor is really opened:
+/// building one costs no subprocess, which matters to a command (`issue list`) that carries one
+/// in case it needs it and almost never does.
 ///
 /// `core.editor` is consulted here rather than in `gitea_core::config` because it is the one link
 /// in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
-pub fn command(rt: &Runtime) -> Result<String> {
-    if let Some(e) = crate::env::var("GEA_EDITOR").filter(|e| !e.trim().is_empty()) {
-        return Ok(e);
+#[derive(Debug, Clone)]
+pub struct EditorChoice {
+    /// `GEA_EDITOR`, or the configured editor: what outranks `core.editor`.
+    explicit: Option<String>,
+    /// `$VISUAL` → `$EDITOR` → the platform default: what `core.editor` outranks.
+    fallback: String,
+}
+
+impl EditorChoice {
+    pub fn of(rt: &Runtime) -> Self {
+        let host = rt.host().as_str();
+        let explicit = crate::env::var("GEA_EDITOR")
+            .filter(|e| !e.trim().is_empty())
+            .or_else(|| rt.config().editor(Some(host)));
+        let fallback = rt.config().resolved_editor(Some(host), &crate::env::PROCESS);
+        Self { explicit, fallback }
     }
-    let host = rt.host().as_str().to_owned();
-    Ok(match rt.config().editor(Some(&host)) {
-        Some(e) => e,
-        None => match rt.git().config_get("core.editor")? {
+
+    /// A fixed editor, for tests.
+    #[cfg(test)]
+    pub fn fixed(command: &str) -> Self {
+        Self { explicit: Some(command.to_owned()), fallback: command.to_owned() }
+    }
+
+    /// The command to run, reading `core.editor` from `git` only if nothing outranks it.
+    pub fn resolve(&self, git: &dyn gitea_core::context::GitCtx) -> Result<String> {
+        if let Some(e) = &self.explicit {
+            return Ok(e.clone());
+        }
+        Ok(match git.config_get("core.editor")? {
             Some(e) if !e.trim().is_empty() => e,
-            _ => rt.config().resolved_editor(Some(&host), &crate::env::PROCESS),
-        },
-    })
+            _ => self.fallback.clone(),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: every command that might edit spawning `git config core.editor` up
+    /// front. The git half of the resolution runs only when an editor is opened, and not at all
+    /// when `GEA_EDITOR` or the configuration already decided.
+    #[test]
+    fn the_editor_asks_git_only_when_it_must() {
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "hx");
+        let explicit = EditorChoice { explicit: Some("nano".into()), fallback: "vi".into() };
+        assert_eq!(explicit.resolve(&git).unwrap(), "nano");
+        let open = EditorChoice { explicit: None, fallback: "vi".into() };
+        assert_eq!(open.resolve(&git).unwrap(), "hx");
+        assert_eq!(open.resolve(&FakeGit::repo()).unwrap(), "vi");
+    }
 
     /// Bug this prevents: treating the whole editor buffer as the title, or as the body. The
     /// convention is fixed — first line is the title — and it is silent when broken.

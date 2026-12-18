@@ -264,12 +264,7 @@ pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
         return Err(usage("no editor is configured; set $EDITOR or `gea config set editor <cmd>`"));
     }
     let program = argv.remove(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let path = std::env::temp_dir().join(format!("gea-{}-{nanos}.{ext}", std::process::id()));
-    std::fs::write(&path, seed)?;
+    let path = private_temp_file(ext, seed)?;
     let status = std::process::Command::new(&program).args(&argv).arg(&path).status();
     let text = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
@@ -280,6 +275,37 @@ pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
         )));
     }
     Ok(text?)
+}
+
+/// A new file in the temporary directory holding `contents`, readable by its owner only.
+///
+/// What a user types into an editor is often a secret's neighbour — a hook script, a private
+/// issue — and `/tmp` is shared. So the file is created with `create_new` (which refuses an
+/// existing path, a symlink planted at it included) and, on Unix, mode `0600`; a name that is
+/// already taken is retried with another.
+fn private_temp_file(ext: &str, contents: &str) -> Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir();
+    for attempt in 0..16u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or_default();
+        let path = dir.join(format!("gea-{}-{nanos:x}{attempt}.{ext}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
+            Ok(mut file) => {
+                file.write_all(contents.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(usage("could not create a private temporary file for the editor; check $TMPDIR"))
 }
 
 /// Confirm by having the user type `expected` back, for the one action with no undo.
@@ -491,6 +517,21 @@ mod tests {
         let mut config = Config::empty_at(dir.path());
         config.set(None, "prompt", "disabled").unwrap();
         assert!(!may_prompt_for(&config, None));
+    }
+
+    /// Bug this prevents: the editor's buffer written world-readable into a shared `/tmp`, or
+    /// through a symlink planted at a guessable name.
+    #[test]
+    fn the_editor_buffer_is_a_new_private_file() {
+        let path = private_temp_file("md", "draft").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Bug this prevents: a command asking a question through `inquire` itself, or deciding on
