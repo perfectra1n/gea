@@ -1109,6 +1109,35 @@ mod tests {
         insta::assert_snapshot!("view_human", text(&buf));
     }
 
+    /// Bug this prevents: a missing tag reported without its request. Re-pointing the 404 at
+    /// the release the user named rebuilt the error from scratch, which dropped the `request:`
+    /// line and the status along with the classifier's work.
+    #[tokio::test]
+    async fn a_missing_release_names_the_tag_and_keeps_the_request() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v9",
+                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                )
+                .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake, &buf, &globals, Term::piped());
+        let e = view(&cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5);
+        let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
+            panic!("expected ResourceNotFound, got {:?}", e.kind());
+        };
+        assert_eq!((*kind, id.as_str()), (gitea_core::error::Resource::Release, "v9"));
+        assert_eq!(e.ctx.status, Some(404));
+        assert_eq!(e.ctx.path.as_deref(), Some("/api/v1/repos/perf3ct/gea/releases/tags/v9"));
+    }
+
     #[tokio::test]
     async fn view_json_projects_fields() {
         let fake = Arc::new(by_tag());
