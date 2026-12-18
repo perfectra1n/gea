@@ -81,6 +81,35 @@ pub use set_edit::{Compare, SetEdit};
 /// A usage error: exit 2, and the message is the whole content.
 pub use gitea_core::error::usage;
 
+/// All of `stdin`, as text, for a flag whose value was `-`.
+///
+/// `flag` is what asked for it, as typed (`--body-file -`), so a failure names the flag; empty
+/// when nothing on the command line did. The reader is a parameter so a test needs no real
+/// stdin.
+pub fn read_stdin(flag: &str, stdin: &mut dyn std::io::Read) -> gitea_core::error::Result<String> {
+    let mut buf = String::new();
+    stdin.read_to_string(&mut buf).map_err(|e| stdin_failed(flag, &e))?;
+    Ok(buf)
+}
+
+/// [`read_stdin`], as bytes, for a value that need not be text.
+pub fn read_stdin_bytes(
+    flag: &str,
+    stdin: &mut dyn std::io::Read,
+) -> gitea_core::error::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    stdin.read_to_end(&mut buf).map_err(|e| stdin_failed(flag, &e))?;
+    Ok(buf)
+}
+
+fn stdin_failed(flag: &str, e: &std::io::Error) -> Error {
+    if flag.is_empty() {
+        usage(format!("could not read stdin: {e}"))
+    } else {
+        usage(format!("{flag}: could not read stdin: {e}"))
+    }
+}
+
 /// A local "there is no such thing here" that reads like the server's own 404.
 pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
@@ -230,4 +259,28 @@ pub fn note(term: &Term, message: &str) {
 /// Same discarded `writeln!` as `note`, for the same reason: `eprintln!` panics on `EPIPE`.
 pub fn warn(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_is_read_whole_as_text_or_bytes() {
+        assert_eq!(read_stdin("--body-file -", &mut &b"a\nb\n"[..]).unwrap(), "a\nb\n");
+        assert_eq!(read_stdin_bytes("", &mut &[0xff, 0x00][..]).unwrap(), vec![0xff, 0x00]);
+    }
+
+    /// The flag that asked for stdin is what the reader needs to find the mistake.
+    #[test]
+    fn a_failed_read_names_the_flag_and_is_a_usage_error() {
+        let e = read_stdin("--input -", &mut &[0xff, 0xfe][..]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let ErrorKind::Usage(m) = e.kind() else { panic!("{:?}", e.kind()) };
+        assert!(m.starts_with("--input -: could not read stdin: "), "{m}");
+
+        let e = read_stdin("", &mut &[0xff][..]).unwrap_err();
+        let ErrorKind::Usage(m) = e.kind() else { panic!("{:?}", e.kind()) };
+        assert!(m.starts_with("could not read stdin: "), "{m}");
+    }
 }

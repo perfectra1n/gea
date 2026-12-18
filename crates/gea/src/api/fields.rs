@@ -102,11 +102,7 @@ fn typed_value(key: &str, raw: &str, stdin: &mut dyn Read) -> Result<Value> {
 
 fn read_file(key: &str, path: &str, stdin: &mut dyn Read) -> Result<String> {
     if path == "-" {
-        let mut s = String::new();
-        stdin
-            .read_to_string(&mut s)
-            .map_err(|e| usage(format!("--field {key}=@-: could not read stdin: {e}")))?;
-        return Ok(s);
+        return crate::cmd::support::read_stdin(&format!("--field {key}=@-"), stdin);
     }
     std::fs::read_to_string(path).map_err(|e| usage(format!("--field {key}=@{path}: {e}")))
 }

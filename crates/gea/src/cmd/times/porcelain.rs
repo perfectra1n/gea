@@ -332,10 +332,7 @@ impl BodyOpts {
 /// `-` is stdin; anything else is a path.
 pub fn read_file(path: &str) -> Result<String> {
     if path == "-" {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| usage(format!("--body-file -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return crate::cmd::support::read_stdin("--body-file -", &mut std::io::stdin());
     }
     std::fs::read_to_string(path).map_err(|e| usage(format!("--body-file {path}: {e}")))
 }

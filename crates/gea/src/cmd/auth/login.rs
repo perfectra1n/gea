@@ -1,6 +1,6 @@
 //! `gea auth login` — the command every authentication error tells the user to run.
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_core::config::{HostEntry, HostKey};
@@ -283,10 +283,7 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
 /// natural way to produce one is `gea ... --with-token < token.txt`, and a token carrying a
 /// `\n` fails authentication with a 401 that says nothing about whitespace.
 fn read_stdin_token() -> Result<String> {
-    let mut buf = String::new();
-    std::io::stdin()
-        .read_to_string(&mut buf)
-        .map_err(|e| support::usage(format!("--with-token: could not read stdin: {e}")))?;
+    let buf = support::read_stdin("--with-token", &mut std::io::stdin())?;
     match buf.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(t) => Ok(t.to_owned()),
         None => Err(support::usage("--with-token: stdin was empty")),

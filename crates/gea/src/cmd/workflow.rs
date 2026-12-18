@@ -735,10 +735,7 @@ fn join(values: &[String]) -> String {
 
 fn read_input(source: &str) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| support::usage(format!("--input -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return support::read_stdin_bytes("--input -", &mut std::io::stdin());
     }
     std::fs::read(source).map_err(|e| support::usage(format!("--input {source}: {e}")))
 }

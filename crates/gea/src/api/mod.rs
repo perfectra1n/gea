@@ -502,10 +502,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(stdin, &mut buf)
-            .map_err(|e| usage(format!("--input -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return crate::cmd::support::read_stdin_bytes("--input -", stdin);
     }
     std::fs::read(source).map_err(|e| usage(format!("--input {source}: {e}")))
 }

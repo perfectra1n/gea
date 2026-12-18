@@ -282,10 +282,7 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
     }
     if let Some(path) = &args.body_file {
         let bytes = if path == "-" {
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-                .map_err(|e| support::usage(format!("--body-file -: could not read stdin: {e}")))?;
-            buf
+            support::read_stdin_bytes("--body-file -", &mut std::io::stdin())?
         } else {
             std::fs::read(path).map_err(|e| support::usage(format!("--body-file {path}: {e}")))?
         };
