@@ -27,8 +27,10 @@
 //! has somewhere to put it.
 
 use clap::Args as ClapArgs;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use gitea_core::Result;
 use gitea_core::context::git::Checkout;
+use gitea_core::types::CommitSha;
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
@@ -43,18 +45,28 @@ Merge a pull request.
 Select a merge style with -s, including fast-forward-only. --merge, --rebase,
 and --squash are also accepted. If merging is refused, the server's reason is shown.
 
+-s manually-merged records a pull request whose change already reached the base
+branch outside Gitea; --commit names the commit that landed it. The repository
+must allow it first: gea raw repo edit --allow-manual-merge
+
   gea pr merge
   gea pr merge 42 --squash -d
   gea pr merge -s fast-forward-only
-  gea pr merge --auto --squash")]
+  gea pr merge --auto --squash
+  gea pr merge 42 -s manually-merged --commit \"$(git rev-parse origin/main)\"")]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
     pub pr: Option<String>,
 
     /// Merge style
-    #[arg(short = 's', long, value_name = "STYLE", value_parser = STYLES.to_vec())]
-    pub style: Option<String>,
+    #[arg(
+        short = 's',
+        long,
+        value_name = "STYLE",
+        value_parser = PossibleValuesParser::new(STYLES).map(|s| MergeStyle::from(s.as_str())),
+    )]
+    pub style: Option<MergeStyle>,
 
     /// Alias for `-s merge`
     #[arg(long, conflicts_with_all = ["style", "rebase", "squash", "rebase_merge", "fast_forward_only"])]
@@ -87,6 +99,70 @@ pub struct Args {
     /// Merge commit body
     #[arg(short = 'b', long, value_name = "TEXT")]
     pub body: Option<String>,
+
+    /// The commit on the base branch that already contains this pull request's changes
+    /// (required with -s manually-merged)
+    #[arg(long, value_name = "SHA")]
+    pub commit: Option<CommitSha>,
+}
+
+/// What the merge request asks the server to do, resolved and checked before any request.
+///
+/// `manually-merged` is the one style that needs more than its name: Gitea records the pull
+/// request as merged by the commit given in `merge_commit_id`, and has nothing to record without
+/// it. Carrying the commit inside the variant makes "manually merged with no commit" and "squash
+/// with a commit" unrepresentable past this point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Strategy {
+    /// Let the server merge, with this style.
+    Merge(MergeStyle),
+    /// The change already landed on the base branch, in this commit.
+    ManuallyMerged(CommitSha),
+}
+
+impl Strategy {
+    /// `-s` or its alias, plus `--commit`, as one value — or a usage error naming the fix.
+    fn resolve(args: &Args) -> Result<Self> {
+        match (style_of(args), &args.commit) {
+            (MergeStyle::ManuallyMerged, Some(commit)) => Ok(Self::ManuallyMerged(commit.clone())),
+            (MergeStyle::ManuallyMerged, None) => Err(support::usage(
+                "-s manually-merged needs --commit: the commit on the base branch that already \
+                 contains the change; `git rev-parse origin/<base>` prints it",
+            )),
+            (style, Some(_)) => Err(support::usage(format!(
+                "--commit only applies to -s manually-merged, not -s {style}; drop --commit to \
+                 merge with {style}"
+            ))),
+            (style, None) => Ok(Self::Merge(style)),
+        }
+    }
+
+    fn style(&self) -> MergeStyle {
+        match self {
+            Self::Merge(style) => style.clone(),
+            Self::ManuallyMerged(_) => MergeStyle::ManuallyMerged,
+        }
+    }
+
+    fn commit(&self) -> Option<&CommitSha> {
+        match self {
+            Self::Merge(_) => None,
+            Self::ManuallyMerged(commit) => Some(commit),
+        }
+    }
+}
+
+/// The request body for `strategy` and the remaining flags.
+fn merge_body(args: &Args, strategy: &Strategy) -> MergePullRequestOption {
+    MergePullRequestOption {
+        r#do: strategy.style(),
+        merge_commit_id: strategy.commit().map(ToString::to_string),
+        merge_title_field: args.subject.clone(),
+        merge_message_field: args.body.clone(),
+        delete_branch_after_merge: Some(args.delete_branch),
+        merge_when_checks_succeed: Some(args.auto),
+        ..MergePullRequestOption::default()
+    }
 }
 
 /// The styles `-s` accepts, taken from the generated enum so a spec bump grows the list.
@@ -96,11 +172,13 @@ pub struct Args {
 const STYLES: &[&str] = MergeStyle::KNOWN;
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before the runtime, so a contradiction is refused without a credential lookup or a request.
+    let strategy = Strategy::resolve(args)?;
+    let style = strategy.style();
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
-        let style = style_of(args);
 
         // Said before the request, because the server's refusal for a draft is technically correct
         // and completely unhelpful ("Not mergeable") when the cause is a `WIP:` prefix the user
@@ -115,14 +193,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             );
         }
 
-        let body = MergePullRequestOption {
-            r#do: MergeStyle::from(style.as_str()),
-            merge_title_field: args.subject.clone(),
-            merge_message_field: args.body.clone(),
-            delete_branch_after_merge: Some(args.delete_branch),
-            merge_when_checks_succeed: Some(args.auto),
-            ..MergePullRequestOption::default()
-        };
+        let body = merge_body(args, &strategy);
 
         api.repo()
             .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
@@ -134,34 +205,36 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 &format!("#{} will be merged with {style} once its checks pass", found.pr.number),
             );
         } else {
-            support::note(rt.term(), &format!("Merged #{} with {style}", found.pr.number));
+            let done = match strategy.commit() {
+                Some(commit) => format!("Marked #{} as merged by {commit}", found.pr.number),
+                None => format!("Merged #{} with {style}", found.pr.number),
+            };
+            support::note(rt.term(), &done);
             prune_local(&rt, args, &found.pr);
         }
         Ok(())
     })
 }
 
-/// `-s`, or whichever alias was given, or the repository's own default.
+/// `-s`, or whichever alias was given, or `merge`.
 ///
-/// No hardcoded fallback to `merge`: an empty `do` makes Gitea use the repository's configured
-/// default merge style, which is a better answer than one this tool invented.
-pub(crate) fn style_of(args: &Args) -> String {
+/// `do` is a required field of the merge request, so something has to be sent; `merge` is the
+/// value the API itself documents as the default.
+pub(crate) fn style_of(args: &Args) -> MergeStyle {
     if let Some(style) = &args.style {
         return style.clone();
     }
-    for (given, name) in [
-        (args.merge, "merge"),
-        (args.rebase, "rebase"),
-        (args.squash, "squash"),
-        (args.rebase_merge, "rebase-merge"),
-        (args.fast_forward_only, "fast-forward-only"),
-    ] {
-        if given {
-            return name.to_owned();
-        }
-    }
+    [
+        (args.merge, MergeStyle::Merge),
+        (args.rebase, MergeStyle::Rebase),
+        (args.squash, MergeStyle::Squash),
+        (args.rebase_merge, MergeStyle::RebaseMerge),
+        (args.fast_forward_only, MergeStyle::FastForwardOnly),
+    ]
+    .into_iter()
+    .find_map(|(given, style)| given.then_some(style))
     // `merge` is Gitea's own default for the field, and `MergeStyle::default()` says so.
-    MergeStyle::default().as_str().to_owned()
+    .unwrap_or_default()
 }
 
 /// After a merge with `-d`, tidy up locally too.
@@ -223,14 +296,14 @@ mod tests {
     /// merge commit somebody explicitly asked not to have.
     #[test]
     fn the_gh_shaped_aliases_all_map_onto_the_style_enum() {
-        assert_eq!(style_of(&args(&["gea", "--squash"])), "squash");
-        assert_eq!(style_of(&args(&["gea", "--rebase"])), "rebase");
-        assert_eq!(style_of(&args(&["gea", "--merge"])), "merge");
-        assert_eq!(style_of(&args(&["gea", "--rebase-merge"])), "rebase-merge");
-        assert_eq!(style_of(&args(&["gea", "--fast-forward-only"])), "fast-forward-only");
+        assert_eq!(style_of(&args(&["gea", "--squash"])), MergeStyle::Squash);
+        assert_eq!(style_of(&args(&["gea", "--rebase"])), MergeStyle::Rebase);
+        assert_eq!(style_of(&args(&["gea", "--merge"])), MergeStyle::Merge);
+        assert_eq!(style_of(&args(&["gea", "--rebase-merge"])), MergeStyle::RebaseMerge);
+        assert_eq!(style_of(&args(&["gea", "--fast-forward-only"])), MergeStyle::FastForwardOnly);
         // `-s` and the aliases agree, and `-s` wins when it is the one given.
-        assert_eq!(style_of(&args(&["gea", "-s", "squash"])), "squash");
-        assert_eq!(style_of(&args(&["gea"])), "merge");
+        assert_eq!(style_of(&args(&["gea", "-s", "squash"])), MergeStyle::Squash);
+        assert_eq!(style_of(&args(&["gea"])), MergeStyle::Merge);
     }
 
     /// Two styles at once is a contradiction, and picking one silently would produce a history the
@@ -257,7 +330,7 @@ mod tests {
     #[test]
     fn every_style_the_api_knows_is_accepted() {
         for style in MergeStyle::KNOWN {
-            assert_eq!(style_of(&args(&["gea", "-s", style])), *style);
+            assert_eq!(style_of(&args(&["gea", "-s", style])).as_str(), *style);
         }
         assert!(MergeStyle::KNOWN.contains(&"fast-forward-only"), "the one gh does not have");
     }
@@ -343,5 +416,86 @@ mod tests {
         let json = serde_json::to_value(&body).expect("serialisable");
         assert_eq!(json["merge_title_field"], "Merge the thing");
         assert_eq!(json["merge_message_field"], "because");
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// Bug this prevents: `-s manually-merged` reaching the server with no `merge_commit_id`,
+    /// which Gitea refuses — the style was unusable from `gea`.
+    #[tokio::test]
+    async fn manually_merged_sends_merge_commit_id() {
+        let a = args(&["gea", "7", "-s", "manually-merged", "--commit", SHA]);
+        let strategy = Strategy::resolve(&a).expect("a commit was given");
+        assert_eq!(strategy, Strategy::ManuallyMerged(SHA.parse().expect("a full sha")));
+
+        let t = Arc::new(testing::on(
+            testing::transport(),
+            "POST",
+            "/api/v1/repos/them/proj/pulls/7/merge",
+            testing::empty(),
+        ));
+        testing::api_at(testing::EXAMPLE, t.clone())
+            .repo()
+            .merge_pull_request("them", "proj", 7, &merge_body(&a, &strategy))
+            .await
+            .expect("the canned merge succeeds");
+        let sent = testing::body(&t, "POST", "/api/v1/repos/them/proj/pulls/7/merge");
+        assert_eq!(sent["do"], "manually-merged");
+        assert_eq!(sent["merge_commit_id"], SHA);
+    }
+
+    /// Without a commit there is nothing for the server to record; refused locally, exit 2.
+    #[test]
+    fn manually_merged_without_commit_is_a_usage_error_and_sends_nothing() {
+        let err =
+            Strategy::resolve(&args(&["gea", "-s", "manually-merged"])).expect_err("no commit");
+        assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--commit")), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    /// Bug this prevents: `--commit` silently ignored by a squash, so the user believes they
+    /// recorded something they did not.
+    #[test]
+    fn commit_with_another_style_is_a_usage_error() {
+        for words in [
+            &["gea", "--squash", "--commit", SHA][..],
+            &["gea", "-s", "rebase", "--commit", SHA][..],
+            &["gea", "--commit", SHA][..],
+        ] {
+            let err = Strategy::resolve(&args(words)).expect_err("a commit with no manual merge");
+            assert!(
+                matches!(err.kind(), ErrorKind::Usage(m) if m.contains("manually-merged")),
+                "{words:?}: {err:?}"
+            );
+        }
+    }
+
+    /// The commit must be a full id; an abbreviated one is refused by clap with the way to get
+    /// a full one, before the runtime exists.
+    #[test]
+    fn an_abbreviated_commit_is_refused_at_parse_time() {
+        #[derive(Debug, clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let err = <Harness as clap::Parser>::try_parse_from([
+            "gea",
+            "-s",
+            "manually-merged",
+            "--commit",
+            "abc1234",
+        ])
+        .expect_err("seven digits is not a full id");
+        assert!(err.to_string().contains("git rev-parse"), "{err}");
+    }
+
+    #[test]
+    fn an_ordinary_merge_sends_no_merge_commit_id() {
+        let a = args(&["gea", "--squash"]);
+        let body = merge_body(&a, &Strategy::resolve(&a).expect("plain squash"));
+        let json = serde_json::to_value(&body).expect("serialisable");
+        assert_eq!(json["do"], "squash");
+        assert!(json.get("merge_commit_id").is_none_or(serde_json::Value::is_null), "{json}");
     }
 }

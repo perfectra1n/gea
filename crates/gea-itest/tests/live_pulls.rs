@@ -572,6 +572,56 @@ fn an_auto_merge_leaves_the_pull_request_open_until_the_schedule_is_cancelled() 
     );
 }
 
+/// A change that reached the base branch outside Gitea is recorded with the commit that landed
+/// it.
+///
+/// `-s manually-merged` is the one style the server cannot carry out itself: it only records the
+/// pull request as merged, by the commit given in `merge_commit_id`. Without that field Gitea
+/// refuses the request, so before `--commit` existed the style was unusable from `gea`. The
+/// read-back of `merge_commit_sha` is the proof that the id reached the server, not just the
+/// command line.
+#[test]
+fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr merge"], hits: ["repoMergePullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-manual");
+    // Off by default, and the server's refusal without it is "merge strategy is not allowed or
+    // is invalid" — measured against this suite's Gitea, which is why the help says so too.
+    let (code, body) = inst.api(
+        "PATCH",
+        &format!("repos/{}", repo.slug()),
+        Some(r#"{"allow_manual_merge":true}"#),
+    );
+    assert_eq!(code, 200, "could not allow manual merges: {body}");
+    let scratch = Scratch::new("manual");
+    let index = open_pull_request(&repo, scratch.path(), "manual", "m.txt", "landed by hand");
+    let head = git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    // The merge, done outside Gitea: a fast-forward of `main` to the pull request's head.
+    git(scratch.path(), &["push", "--quiet", "origin", "manual:main"]);
+
+    // Refused locally, before any request: the style has nothing to record without a commit.
+    inst.gea(["pr", "merge", &index.to_string(), "-s", "manually-merged", "-R", &repo.slug()])
+        .assert_code(2, "-s manually-merged without --commit")
+        .assert_says("--commit");
+
+    inst.gea([
+        "pr",
+        "merge",
+        &index.to_string(),
+        "-s",
+        "manually-merged",
+        "--commit",
+        &head,
+        "-R",
+        &repo.slug(),
+    ])
+    .assert_ok("gea pr merge -s manually-merged --commit");
+
+    let pr = pull(&repo, index);
+    assert_eq!(pr["merged"], true, "the pull request is recorded as merged: {pr}");
+    assert_eq!(pr["merge_commit_sha"], head.as_str(), "by the commit given: {pr}");
+}
+
 // --------------------------------------------------------------------------------------- reviews
 
 /// A review has to come from somebody else, and once it exists it can be taken out of the reckoning
