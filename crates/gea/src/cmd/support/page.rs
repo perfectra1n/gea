@@ -58,6 +58,8 @@ pub async fn drain<T>(stream: ItemStream<T>, cap: Option<usize>) -> Result<Vec<T
 /// is right everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
+    /// `--page N`, kept for what an empty page says.
+    page: Option<crate::global::Page>,
     skip: usize,
     /// `None` is "to the end": `--paginate` with no limit.
     take: Option<usize>,
@@ -76,7 +78,25 @@ impl Window {
             // `--page` with `--paginate` is refused before any command runs.
             (Some(_), None) | (None, _) => 0,
         };
-        Self { skip, take }
+        Self { page: globals.page, skip, take }
+    }
+
+    /// Whether this window starts past the first item, so a short result says nothing about
+    /// the collection's size.
+    pub fn skips(self) -> bool {
+        self.skip > 0
+    }
+
+    /// What to say when the window holds nothing: `page 3 is empty (41 total)` when a page past
+    /// the end was asked for, `otherwise` for a collection that really is empty.
+    pub fn empty_note(self, total: Option<u64>, otherwise: String) -> String {
+        match (self.page.filter(|_| self.skips()), total) {
+            (Some(page), Some(total)) => {
+                format!("page {} is empty ({total} total)", page.get())
+            }
+            (Some(page), None) => format!("page {} is empty", page.get()),
+            (None, _) => otherwise,
+        }
     }
 
     /// The most items this window holds, for a banner or a truncation probe; `usize::MAX` when it
@@ -162,12 +182,14 @@ pub fn truncation_banner(shown: usize, total: Option<usize>, noun: &str) -> Opti
 /// Gitea silently clamps that to `max_response_items`, so `-L 100` on a 50-item instance
 /// quietly returns 50. The lists here follow the `Link` header through `ItemStream` precisely to
 /// avoid that, and keeping the total on a separate probe is what lets them keep doing so.
-pub async fn total_if_truncated<T, F, Fut>(shown: usize, cap: usize, probe: F) -> Option<u64>
+pub async fn total_if_truncated<T, F, Fut>(shown: usize, window: Window, probe: F) -> Option<u64>
 where
     F: FnOnce(Paging) -> Fut,
     Fut: std::future::Future<Output = Result<(Vec<T>, PageInfo)>>,
 {
-    if shown < cap {
+    // A short list is the whole collection only when it started at the first item; page 3
+    // coming back short says nothing about how many came before it.
+    if shown < window.cap() && !window.skips() {
         return Some(shown as u64);
     }
     probe(Paging::limit(1)).await.ok().and_then(|(_, info)| info.total_count)
@@ -205,11 +227,14 @@ mod tests {
         assert_eq!((w.skip, w.take), (0, Some(DEFAULT_LIMIT)));
 
         let g = GlobalOpts { page: page("3"), ..GlobalOpts::default() };
-        assert_eq!(Window::new(None, &g), Window { skip: 60, take: Some(30) });
-        assert_eq!(Window::new(Some(10), &g), Window { skip: 20, take: Some(10) });
+        assert_eq!((Window::new(None, &g).skip, Window::new(None, &g).take), (60, Some(30)));
+        assert_eq!(
+            (Window::new(Some(10), &g).skip, Window::new(Some(10), &g).take),
+            (20, Some(10))
+        );
 
         let g = GlobalOpts { paginate: true, ..GlobalOpts::default() };
-        assert_eq!(Window::new(None, &g), Window { skip: 0, take: None });
+        assert_eq!((Window::new(None, &g).skip, Window::new(None, &g).take), (0, None));
         assert_eq!(Window::new(Some(5), &g).cap(), 5, "-L still caps a --paginate walk");
 
         let mut items: Vec<u32> = (1..=100).collect();
@@ -283,16 +308,44 @@ mod tests {
         };
 
         // Short of the cap: the list is the whole collection, and nobody is asked.
-        assert_eq!(total_if_truncated(7, 30, probe).await, Some(7));
+        assert_eq!(total_if_truncated(7, cap_window(30), probe).await, Some(7));
         assert_eq!(probed.get(), 0, "a short list must not cost a request");
 
         // Full: there may be more, so the collection is asked how many.
-        assert_eq!(total_if_truncated(30, 30, probe).await, Some(61));
+        assert_eq!(total_if_truncated(30, cap_window(30), probe).await, Some(61));
         assert_eq!(probed.get(), 1);
 
-        // `--paginate` with no `--limit` caps at usize::MAX and so never probes.
-        assert_eq!(total_if_truncated(94, usize::MAX, probe).await, Some(94));
+        // `--paginate` with no `--limit` runs to the end and so never probes.
+        let all = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
+        assert_eq!(total_if_truncated(94, all, probe).await, Some(94));
         assert_eq!(probed.get(), 1);
+
+        // Bug this prevents: a short last page reported as the size of the whole collection.
+        // Page 3 holding 7 says nothing about the 60 before it, so the collection is asked.
+        let page3 =
+            Window::new(None, &GlobalOpts { page: "3".parse().ok(), ..GlobalOpts::default() });
+        assert_eq!(total_if_truncated(7, page3, probe).await, Some(61));
+        assert_eq!(probed.get(), 2);
+    }
+
+    /// A window of `cap` items from the first.
+    fn cap_window(cap: usize) -> Window {
+        Window::new(Some(cap), &GlobalOpts::default())
+    }
+
+    #[test]
+    fn an_empty_page_past_the_end_says_so_instead_of_calling_the_collection_empty() {
+        let page = |n: &str| {
+            Window::new(None, &GlobalOpts { page: n.parse().ok(), ..GlobalOpts::default() })
+        };
+        assert_eq!(
+            page("3").empty_note(Some(41), "no open issues".into()),
+            "page 3 is empty (41 total)"
+        );
+        assert_eq!(page("3").empty_note(None, "no open issues".into()), "page 3 is empty");
+        assert_eq!(page("1").empty_note(Some(0), "no open issues".into()), "no open issues");
+        let plain = Window::new(None, &GlobalOpts::default());
+        assert_eq!(plain.empty_note(Some(0), "no open issues".into()), "no open issues");
     }
 
     /// Bug this prevents: a banner probe that fails taking the whole listing down with it. The
@@ -304,7 +357,7 @@ mod tests {
                 "no".to_owned(),
             ))))
         };
-        assert_eq!(total_if_truncated::<u8, _, _>(30, 30, refused).await, None);
+        assert_eq!(total_if_truncated::<u8, _, _>(30, cap_window(30), refused).await, None);
         assert_eq!(banner(30, None, "labels"), "Showing 30 labels");
     }
 

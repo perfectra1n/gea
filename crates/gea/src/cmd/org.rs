@@ -225,6 +225,10 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         window.apply(api.org().list_current_user_orgs(&q)).try_collect().await?
     };
 
+    if orgs.is_empty() && window.skips() && !globals.wants_machine_output() {
+        support::note(rt.term(), &window.empty_note(None, String::new()));
+        return Ok(());
+    }
     let listing = Listing {
         fields: Fields::Op("orgGetAll"),
         value: serde_json::to_value(&orgs).map_err(encode_failed)?,
@@ -344,6 +348,10 @@ async fn member_list(
         window.apply(api.org().list_members(&args.org, &q)).try_collect().await?
     };
 
+    if members.is_empty() && window.skips() && !globals.wants_machine_output() {
+        support::note(rt.term(), &window.empty_note(None, String::new()));
+        return Ok(());
+    }
     let listing = Listing {
         fields: Fields::Op("orgListMembers"),
         value: serde_json::to_value(&members).map_err(encode_failed)?,

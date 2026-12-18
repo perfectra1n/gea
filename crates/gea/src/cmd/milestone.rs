@@ -168,7 +168,6 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query =
         gitea_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_str());
     let window = support::Window::new(a.limit, globals);
-    let cap = window.cap();
     let mut stream = std::pin::pin!(window.apply(cx.api.issue().get_milestones_list(
         cx.owner()?,
         cx.name()?,
@@ -183,20 +182,20 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&milestones)?, &cx.term);
     }
-    if milestones.is_empty() {
-        support::note(&cx.term, &format!("no {} milestones in {}", a.state.as_str(), cx.repo()?));
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
     // What the capped stream could not say — see `support::total_if_truncated`.
     let total = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
-        support::total_if_truncated(milestones.len(), cap, |p| {
+        support::total_if_truncated(milestones.len(), window, |p| {
             ops.get_milestones_list_page(owner, name, &query, p)
         })
         .await
     };
+    if milestones.is_empty() {
+        let otherwise = format!("no {} milestones in {}", a.state.as_str(), cx.repo()?);
+        support::note(&cx.term, &window.empty_note(total, otherwise));
+        return cx.out.table(&Table::new(&cx.term));
+    }
 
     let mut table = Table::new(&cx.term);
     table.headers(["TITLE", "STATE", "OPEN", "CLOSED", "DUE", "UPDATED"]);
@@ -315,10 +314,9 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
         return cx.out.machine(support::to_value(&found)?, &cx.term);
     }
     if found.is_empty() {
-        support::note(
-            &cx.term,
-            &format!("no {} issues in milestone {:?}", a.state.as_str(), milestone.title),
-        );
+        let otherwise =
+            format!("no {} issues in milestone {:?}", a.state.as_str(), milestone.title);
+        support::note(&cx.term, &window.empty_note(None, otherwise));
         return cx.out.table(&Table::new(&cx.term));
     }
 

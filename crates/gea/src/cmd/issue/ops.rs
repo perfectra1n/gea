@@ -310,23 +310,23 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(&issues)?, &cx.term);
     }
-    if issues.is_empty() {
-        support::note(&cx.term, &format!("no {} issues in {}", a.state.as_str(), cx.repo()?));
-        // Still exit 0 with an empty table: emptiness is not an error.
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
     // The banner's one job is to admit what it withheld, and a capped `ItemStream` cannot say:
     // it stopped at `cap` and never reported how many were behind it. Scoped so the borrow of
     // `cx.api` ends before the table is written.
     let total = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
-        support::total_if_truncated(issues.len(), cap, |p| {
+        support::total_if_truncated(issues.len(), window, |p| {
             ops.list_issues_page(owner, name, &query, p)
         })
         .await
     };
+    if issues.is_empty() {
+        let otherwise = format!("no {} issues in {}", a.state.as_str(), cx.repo()?);
+        support::note(&cx.term, &window.empty_note(total, otherwise));
+        // Still exit 0 with an empty table: emptiness is not an error.
+        return cx.out.table(&Table::new(&cx.term));
+    }
 
     let mut table = Table::new(&cx.term);
     table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
