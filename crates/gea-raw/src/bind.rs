@@ -90,14 +90,8 @@ impl PlannedRequest {
     fn withheld_body(&self, secret_data: bool) -> WithheldBody {
         if !self.uploads.is_empty() || !self.form.is_empty() {
             let uploads = self.uploads.iter().map(|(n, p)| format!("{n} = {}", p.display()));
-            let fields = self.form.iter().map(|(n, v)| {
-                let v = if redact::is_sensitive_body_key(n) {
-                    std::borrow::Cow::Borrowed(redact::MASK)
-                } else {
-                    redact::url(v)
-                };
-                format!("{n}={v}")
-            });
+            let masked = redact::body_pairs(self.form.iter().map(|(n, v)| (*n, v.as_str())));
+            let fields = masked.into_iter().map(|(n, v)| format!("{n}={v}"));
             return WithheldBody::Described(format!(
                 "multipart form: {}",
                 uploads.chain(fields).collect::<Vec<_>>().join(", ")

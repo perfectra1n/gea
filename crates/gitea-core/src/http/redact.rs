@@ -78,18 +78,45 @@ pub fn is_sensitive_body_key(key: &str) -> bool {
 /// `data_is_secret` marks an Actions secret, whose payload sits under the innocuous key `data`.
 /// A string that is a URL carrying `?token=` is redacted as a URL, which covers a webhook's
 /// target.
+/// The one rule for a value in a request body, whatever the encoding: masked when its key looks
+/// like a secret (see [`is_sensitive_body_key`]), otherwise any credential or token in it that is
+/// shaped like a URL redacted (`clone_addr=https://bob:tok@…`).
+///
+/// [`json_body`] applies it at every depth of a JSON document; [`body_pairs`] to form fields,
+/// whether `application/x-www-form-urlencoded` or multipart.
+pub fn body_value(key: &str, value: &str) -> String {
+    if is_sensitive_body_key(key) && !value.is_empty() {
+        MASK.to_owned()
+    } else {
+        url(value).into_owned()
+    }
+}
+
+/// [`body_value`] over a body's `(key, value)` fields.
+pub fn body_pairs<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<(String, String)> {
+    pairs.into_iter().map(|(k, v)| (k.to_owned(), body_value(k, v))).collect()
+}
+
+/// [`body_value`] at every depth of a JSON request body, in place.
 pub fn json_body(value: &mut serde_json::Value, data_is_secret: bool) {
     use serde_json::Value;
     match value {
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                let secret = is_sensitive_body_key(key) || (data_is_secret && key == "data");
-                let blank = matches!(item, Value::Bool(_) | Value::Null)
-                    || item.as_str().is_some_and(str::is_empty);
-                if secret && !blank {
-                    *item = Value::String(MASK.to_owned());
-                } else {
-                    json_body(item, data_is_secret);
+                // An Actions secret's payload sits under the innocuous key `data`.
+                let key = if data_is_secret && key == "data" { "secret" } else { key.as_str() };
+                match item {
+                    Value::String(s) => *s = body_value(key, s),
+                    // A non-string under a secret key (a number PIN, a nested credential object)
+                    // is a secret too; a boolean or null is a setting, not a secret.
+                    Value::Number(_) | Value::Array(_) | Value::Object(_)
+                        if is_sensitive_body_key(key) =>
+                    {
+                        *item = Value::String(MASK.to_owned());
+                    }
+                    other => json_body(other, data_is_secret),
                 }
             }
         }

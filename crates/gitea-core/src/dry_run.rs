@@ -234,17 +234,15 @@ fn describe_bytes(mime: &str, data: &[u8], secret_data: bool) -> WithheldBody {
         return WithheldBody::Json(value);
     }
     if essence == "application/x-www-form-urlencoded" {
-        let pairs = String::from_utf8_lossy(data)
+        let decoded: Vec<(String, String)> = String::from_utf8_lossy(data)
             .split('&')
             .filter(|p| !p.is_empty())
             .map(|pair| {
                 let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                let (k, v) = (form_decode(k), form_decode(v));
-                let v = if redact::is_sensitive_body_key(&k) { redact::MASK.to_owned() } else { v };
-                (k, v)
+                (form_decode(k), form_decode(v))
             })
             .collect();
-        return WithheldBody::Form(pairs);
+        return form(&decoded);
     }
     WithheldBody::Described(format!("{} bytes of {mime}", data.len()))
 }
@@ -254,17 +252,14 @@ pub fn describe_web_body(body: &crate::web::client::WebBody) -> WithheldBody {
     use crate::web::client::WebBody;
     match body {
         WebBody::None => WithheldBody::None,
-        WebBody::Form(fields) => WithheldBody::Form(
-            fields
-                .iter()
-                .map(|(k, v)| {
-                    let v = if redact::is_sensitive_body_key(k) { redact::MASK } else { v };
-                    (k.clone(), v.to_owned())
-                })
-                .collect(),
-        ),
+        WebBody::Form(fields) => form(fields),
         WebBody::Json(data) => describe_bytes("application/json", data, false),
     }
+}
+
+/// Form fields as a dry run shows them: every value through [`redact::body_pairs`].
+fn form(fields: &[(String, String)]) -> WithheldBody {
+    WithheldBody::Form(redact::body_pairs(fields.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
 }
 
 /// Decode one half of a form pair, with the same rules the query string uses. A value that does
@@ -733,6 +728,31 @@ mod tests {
                 ("password".into(), redact::MASK.into())
             ])
         );
+    }
+
+    /// Bug this prevents: a form value carrying credentials in a URL (`clone_addr` with
+    /// userinfo) printed in clear because only its key was checked. Every body encoding goes
+    /// through one rule.
+    #[test]
+    fn a_url_in_a_form_value_is_redacted_in_every_encoding() {
+        let urlencoded = describe_body(
+            &OutBody::Bytes {
+                mime: "application/x-www-form-urlencoded".into(),
+                data: Bytes::from_static(
+                    b"clone_addr=https%3A%2F%2Fbob%3Atok123secret%40h%2Fo%2Fr",
+                ),
+            },
+            false,
+        );
+        let web = describe_web_body(&crate::web::client::WebBody::Form(vec![(
+            "clone_addr".into(),
+            "https://bob:tok123secret@h/o/r".into(),
+        )]));
+        for body in [urlencoded, web] {
+            let WithheldBody::Form(pairs) = body else { panic!("a form") };
+            assert!(!pairs[0].1.contains("tok123secret"), "{pairs:?}");
+            assert!(pairs[0].1.contains("bob"), "the user name is kept: {pairs:?}");
+        }
     }
 
     #[test]
