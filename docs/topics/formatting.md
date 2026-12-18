@@ -17,7 +17,9 @@ on a terminal and one line per document in a pipe.
 The same fields as `--json`, written as CSV: a header row of the names in the order
 given, then one row per item. Strings are written as they are, numbers and booleans as
 their literals, null as an empty cell, and arrays and objects as compact JSON. Cells
-holding a comma, a quote or a line break are quoted. Bare `--csv` lists the fields.
+holding a comma, a quote or a line break are quoted. A text cell starting with `=`, `+`,
+`-`, `@`, a tab or a carriage return is written with a leading `'`, so a spreadsheet shows it
+as text instead of running it as a formula; numbers are written as they are. Bare `--csv` lists the fields.
 `--csv` cannot be combined with `--json`, `--jq`, `--template` or `--dry-run`.
 
 ## --jq EXPR
@@ -52,5 +54,8 @@ Values under secret-looking keys (`password`, `token`, `secret`, …) and `?toke
 URLs are masked. With `--json` or `--jq` the report is JSON instead:
 
     {"dry_run":true,"requests":[{"method":"POST","url":"…","body":{…}},{"command":"git push …"}]}
+
+A JSON body is shown as JSON, a form as a list of `[name, value]` pairs (a form can repeat a
+name), and an upload as a sentence describing it.
 
 A command that only reads prints its ordinary output under `--dry-run`.

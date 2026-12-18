@@ -85,9 +85,11 @@ fn body_json(body: &WithheldBody) -> Option<Value> {
     match body {
         WithheldBody::None => None,
         WithheldBody::Json(v) => Some(v.clone()),
-        WithheldBody::Form(pairs) => Some(Value::Object(
-            pairs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect(),
-        )),
+        // `[[key, value], …]`, not an object: a form may repeat a key (`labels=1&labels=2`),
+        // and an object would keep only the last.
+        WithheldBody::Form(pairs) => {
+            Some(Value::Array(pairs.iter().map(|(k, v)| json!([k, v])).collect()))
+        }
         WithheldBody::Described(text) => Some(Value::String(text.clone())),
         other => Some(Value::String(format!("{other:?}"))),
     }
@@ -161,6 +163,14 @@ mod tests {
             ..GlobalOpts::default()
         });
         assert_eq!(text, "POST\n");
+    }
+
+    /// Bug this prevents: a form that repeats a key losing all but one value in the JSON report.
+    #[test]
+    fn a_form_keeps_every_field_in_the_json_report() {
+        let form =
+            WithheldBody::Form(vec![("labels".into(), "1".into()), ("labels".into(), "2".into())]);
+        assert_eq!(body_json(&form), Some(json!([["labels", "1"], ["labels", "2"]])));
     }
 
     #[test]
