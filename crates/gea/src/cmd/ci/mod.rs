@@ -48,7 +48,7 @@ use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
-use target::{CiState, Resolved, ci_state, latest_per_workflow, sort_for_display};
+use target::{CiState, Resolved, Target, ci_state, latest_per_workflow, sort_for_display};
 
 /// `gea ci --help`. Set on the `Porcelain::Ci` variant, because a variant's doc comment
 /// overrides a `long_about` on the struct it wraps.
@@ -147,7 +147,7 @@ on them) — the route `gea run rerun --failed` takes. Runs that passed are not 
 pub struct StatusArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Also show runs a newer run of the same workflow superseded (display only: the exit code
     /// still comes from each workflow's newest run)
     #[arg(long)]
@@ -161,7 +161,7 @@ pub struct StatusArgs {
 pub struct LogsArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Every job's log, not only the failed ones
     #[arg(long, conflicts_with = "job")]
     pub all: bool,
@@ -177,7 +177,7 @@ pub struct LogsArgs {
 pub struct WatchArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Seconds between polls
     #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 5,
           value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -195,7 +195,7 @@ pub struct WatchArgs {
 pub struct RerunArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Only runs of this workflow file, e.g. `ci.yml`
     #[arg(short = 'W', long, value_name = "FILE")]
     pub workflow: Option<String>,
@@ -343,7 +343,7 @@ fn no_runs_message(
 // ----------------------------------------------------------------------------------- status
 
 async fn status(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StatusArgs) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
     report(rt, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
@@ -400,7 +400,7 @@ fn listing<'a>(selected: &[&ActionWorkflowRun]) -> Result<Listing<'a>> {
 // ------------------------------------------------------------------------------------ rerun
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {

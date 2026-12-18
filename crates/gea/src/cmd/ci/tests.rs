@@ -111,7 +111,7 @@ fn parse(argv: &[&str]) -> std::result::Result<Args, clap::Error> {
 fn bare_ci_is_status_and_takes_its_flags() {
     let a = parse(&["2626", "--all", "-W", "ci.yml"]).unwrap();
     assert!(a.command.is_none());
-    assert_eq!(a.status.target.as_deref(), Some("2626"));
+    assert_eq!(a.status.target, Some(target("2626")));
     assert!(a.status.all);
     assert_eq!(a.status.workflow.as_deref(), Some("ci.yml"));
 
@@ -121,22 +121,27 @@ fn bare_ci_is_status_and_takes_its_flags() {
 
 /// A subcommand name in first position is the subcommand; `status` makes a branch of that name
 /// reachable, which the long help documents.
+/// The target a positional parses to.
+fn target(raw: &str) -> Target {
+    raw.parse().expect("every non-empty target parses")
+}
+
 #[test]
 fn a_subcommand_wins_and_status_reaches_a_branch_named_like_one() {
     let a = parse(&["logs", "2626", "--job", "Fast Checks"]).unwrap();
     let Some(Cmd::Logs(l)) = a.command else { panic!("logs") };
-    assert_eq!(l.target.as_deref(), Some("2626"));
+    assert_eq!(l.target, Some(target("2626")));
     assert_eq!(l.job, Some(JobRef::Name("Fast Checks".into())));
 
     let a = parse(&["status", "logs"]).unwrap();
     let Some(Cmd::Status(s)) = a.command else { panic!("status") };
-    assert_eq!(s.target.as_deref(), Some("logs"));
+    assert_eq!(s.target, Some(target("logs")));
 
     // Once a bare-status flag is given, a later word is the target, not a subcommand
     // (`args_conflicts_with_subcommands`): `--all` never silently reaches `rerun`.
     let a = parse(&["--all", "rerun"]).unwrap();
     assert!(a.command.is_none());
-    assert_eq!(a.status.target.as_deref(), Some("rerun"));
+    assert_eq!(a.status.target, Some(target("rerun")));
 }
 
 #[test]

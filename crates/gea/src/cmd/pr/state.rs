@@ -27,6 +27,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::support::{self, BodyOpts, Compare, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -45,7 +46,7 @@ Use -c/--comment to add a comment before closing.
 pub struct CloseArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Leave this comment before closing
     #[arg(short = 'c', long, value_name = "TEXT")]
@@ -66,14 +67,14 @@ Merged pull requests cannot be reopened.
 pub struct ReopenArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 }
 
 pub fn run_close(globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         if found.pr.merged {
             return Err(usage(format!(
                 "#{} is merged, so there is nothing to close",
@@ -102,7 +103,7 @@ pub fn run_reopen(globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         if found.pr.merged {
             return Err(usage(format!(
                 "#{} was merged, and a merged pull request cannot be reopened; open a new one",
@@ -148,7 +149,7 @@ Removes the work-in-progress title prefix. --undo restores it.
 pub struct ReadyArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Mark it as a draft again instead
     #[arg(long)]
@@ -159,7 +160,7 @@ pub fn run_ready(globals: &GlobalOpts, args: &ReadyArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let title = if args.undo {
             common::add_wip(&found.pr.title)
         } else {
@@ -203,7 +204,7 @@ Use -b for text, -F for a file (- for stdin), or -e to open an editor.
 pub struct CommentArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     #[command(flatten)]
     pub body: BodyOpts,
@@ -217,7 +218,7 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.body {
@@ -265,7 +266,7 @@ Use --title for titles; -t is reserved for output templates.
 pub struct EditArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// New title. There is no `-t`: that is the global `--template`
     #[arg(long, value_name = "TEXT")]
@@ -309,7 +310,7 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
         // an editor that discards the existing description is a trap, not a convenience.

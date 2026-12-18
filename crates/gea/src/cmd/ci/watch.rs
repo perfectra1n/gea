@@ -34,7 +34,7 @@ pub(super) async fn run(
     api: &Api,
     args: &WatchArgs,
 ) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
         interval: Duration::from_secs(args.interval),

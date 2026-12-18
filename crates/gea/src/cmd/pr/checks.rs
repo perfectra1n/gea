@@ -45,6 +45,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CombinedStatus, CommitStatus, CommitStatusState};
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::run_ref::parse_run_url;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -73,7 +74,7 @@ Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Open the pull request's checks in a browser
     #[arg(short = 'w', long)]
@@ -91,7 +92,7 @@ Without an argument, uses the pull request for the current branch.
 pub struct StatusArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -102,7 +103,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         if args.web {
             return support::open_web(&rt, &format!("{}/checks", found.pr.html_url));
@@ -154,7 +155,7 @@ pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         let checks =
             status_for(&api, &found, !matches!(wanted, support::machine::Wanted::Machine(_))).await;

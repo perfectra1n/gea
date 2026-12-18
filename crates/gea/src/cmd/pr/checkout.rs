@@ -25,6 +25,7 @@ use gitea_core::types::RepoSlug;
 use gitea_model::PullRequest;
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -44,7 +45,7 @@ the base repository. Use -f to force checkout; --force is a separate global opti
 pub struct Args {
     /// Pull request number, URL, or branch
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Local branch name. Defaults to the pull request's head branch, or `pr/<number>`
     #[arg(short = 'b', long, value_name = "NAME")]
@@ -72,7 +73,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         gitea_core::context::require_git_repo(rt.git())?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let remote =
             crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten().ok_or_else(|| {
                 usage(format!(

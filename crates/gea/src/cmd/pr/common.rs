@@ -28,11 +28,10 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::Resource;
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::IssueIndex;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{PullRequest, StateType};
 
-use crate::args::{PrState, StateFilter};
+use crate::args::{PrRef, PrSelector, PrState, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -80,7 +79,7 @@ pub async fn find(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
-    selector: Option<&str>,
+    selector: Option<&PrSelector>,
 ) -> Result<Found> {
     let found = locate(rt, globals, api, selector).await?;
     if let Some(base) = found.pr.base.as_ref().and_then(|b| b.repo.as_ref()) {
@@ -93,43 +92,31 @@ async fn locate(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
-    selector: Option<&str>,
+    selector: Option<&PrSelector>,
 ) -> Result<Found> {
-    let context = rt.repo(globals);
-
-    if let Some(raw) = selector {
-        if let Some((slug, index)) = parse_url(raw) {
-            let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
-            return Ok(Found { slug, pr });
-        }
-        let slug = context?.slug.clone();
-        if let Ok(index) = raw.parse::<IssueIndex>() {
-            let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
-            return Ok(Found { slug, pr });
-        }
-        let pr = by_branch(api, &slug, raw).await?;
+    let Some(selector) = selector else {
+        let slug = rt.repo(globals)?.slug.clone();
+        let branch = rt.git().current_branch()?.ok_or_else(|| {
+            usage(
+                "no pull request was named and HEAD is detached, so there is no branch to look \
+                 one up by; pass a number, a URL, or a branch name"
+                    .to_owned(),
+            )
+        })?;
+        let pr = by_branch(api, &slug, &branch).await?;
         return Ok(Found { slug, pr });
-    }
-
-    let slug = context?.slug.clone();
-    let branch = rt.git().current_branch()?.ok_or_else(|| {
-        usage(
-            "no pull request was named and HEAD is detached, so there is no branch to look one up \
-             by; pass a number, a URL, or a branch name"
-                .to_owned(),
-        )
-    })?;
-    let pr = by_branch(api, &slug, &branch).await?;
+    };
+    let (slug, index) = match selector.named() {
+        PrRef::Url { slug, index } => (slug.clone(), *index),
+        PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
+        PrRef::Branch(branch) => {
+            let slug = rt.repo(globals)?.slug.clone();
+            let pr = by_branch(api, &slug, branch).await?;
+            return Ok(Found { slug, pr });
+        }
+    };
+    let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
     Ok(Found { slug, pr })
-}
-
-/// `https://host/owner/name/pulls/42`, in any of the shapes people paste: under a subpath
-/// install, with `/files` or `/commits` on the end, with a `?query` or a `#comment` anchor, or
-/// GitHub's `/pull/` out of habit.
-pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
-    let (slug, rest) = RepoSlug::from_web_path(raw, &["pulls", "pull"])?;
-    let index = rest.split('/').next()?.parse().ok()?;
-    Some((slug, index))
 }
 
 /// The pull request whose head branch is `branch`.
@@ -391,6 +378,7 @@ pub fn emit_or(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitea_core::types::ids::IssueIndex;
     use gitea_model::{PrBranchInfo, StateType};
 
     fn pr(number: i64, state: &str, merged: bool, head: &str) -> PullRequest {
@@ -439,30 +427,6 @@ mod tests {
         forked.head.as_mut().expect("head").label = "contributor:feature".to_owned();
         assert!(head_matches(&forked, "feature"));
         assert!(!head_matches(&forked, "other"));
-    }
-
-    #[test]
-    fn pull_request_urls_are_parsed_in_the_shapes_people_paste() {
-        let cases = [
-            "https://git.example.org/them/proj/pulls/42",
-            "https://git.example.org/them/proj/pulls/42/files",
-            // A subpath install: the prefix is not part of the slug.
-            "https://example.org/gitea/them/proj/pulls/42",
-            // GitHub's spelling, because somebody will paste it out of habit.
-            "https://git.example.org/them/proj/pull/42",
-            // Bug this prevents: a link to a comment, or with a query, read as no pull request
-            // at all and then looked up as a branch.
-            "https://git.example.org/them/proj/pulls/42#issuecomment-7",
-            "https://git.example.org/them/proj/pulls/42?style=split",
-            "https://git.example.org/them/proj/pulls/42/files?style=split#diff-1",
-        ];
-        for raw in cases {
-            let (slug, index) = parse_url(raw).unwrap_or_else(|| panic!("{raw}"));
-            assert_eq!(slug.to_string(), "them/proj", "{raw}");
-            assert_eq!(index.get(), 42, "{raw}");
-        }
-        assert_eq!(parse_url("them/proj"), None);
-        assert_eq!(parse_url("https://git.example.org/them/proj"), None);
     }
 
     /// Bug this prevents: `pr create/edit -m 1.0` attaching whichever of two milestones called

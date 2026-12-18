@@ -41,6 +41,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 
 use super::common;
+use crate::args::{PrRef, PrSelector};
 use super::diff::sanitize;
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
@@ -63,7 +64,7 @@ or the id of any comment in the thread, to `gea pr reply` and `gea pr resolve`.
 pub struct ThreadsArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Only threads nobody has resolved
     #[arg(long, conflicts_with = "resolved")]
@@ -82,7 +83,7 @@ pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let threads: Vec<Thread> = load(&api, &found.slug, found.index())
             .await?
             .into_iter()
@@ -132,7 +133,7 @@ both. The reply joins that comment's thread. With --resolve, the thread is resol
 pub struct ReplyArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// The comment to reply to: an id from `gea pr threads`, or a comment URL
     #[arg(long, value_name = "COMMENT")]
@@ -152,13 +153,13 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         return Ok(());
     }
     crate::runtime::block_on(async move {
-        let (selector, targets) = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
+        let (selector, targets) = targets(args.pr.as_ref(), args.to.as_slice(), "--to")?;
         let [target] = targets.as_slice() else {
             return Err(support::usage("a reply answers one comment; pass --to once"));
         };
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, selector.as_ref()).await?;
 
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
@@ -218,7 +219,7 @@ a comment URL. A comment URL may also be given in place of the pull request.
 pub struct ResolveArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// A comment in the thread: an id from `gea pr threads`, or a comment URL. Repeatable
     #[arg(long = "comment", value_name = "COMMENT")]
@@ -246,10 +247,10 @@ pub fn run_unresolve(globals: &GlobalOpts, args: &UnresolveArgs) -> Result<()> {
 
 fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Result<()> {
     crate::runtime::block_on(async move {
-        let (selector, targets) = targets(args.pr.as_deref(), &args.comments, "--comment")?;
+        let (selector, targets) = targets(args.pr.as_ref(), &args.comments, "--comment")?;
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, selector.as_ref()).await?;
         let threads = load(&api, &found.slug, found.index()).await?;
 
         // Every id is checked before anything is written, so a typo in the third id does not leave
@@ -390,7 +391,7 @@ pub(crate) fn location(comment: &PullReviewComment) -> String {
 pub(crate) struct CommentRef {
     pub id: CommentId,
     /// The pull request URL the comment URL was under, without its fragment.
-    pub pr_url: Option<String>,
+    pub pr_url: Option<PrSelector>,
 }
 
 impl CommentRef {
@@ -399,8 +400,9 @@ impl CommentRef {
         if raw.contains("://") {
             let (pr_url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
             let id = fragment.strip_prefix("issuecomment-").and_then(|n| n.parse().ok());
-            return match (id, common::parse_url(pr_url)) {
-                (Some(id), Some(_)) => Ok(Self { id, pr_url: Some(pr_url.to_owned()) }),
+            let Ok(pr) = pr_url.parse::<PrSelector>();
+            return match (id, pr.named()) {
+                (Some(id), PrRef::Url { .. }) => Ok(Self { id, pr_url: Some(pr) }),
                 _ => Err(support::usage(format!(
                     "{raw:?} is not a review comment URL; expected one ending in \
                      /pulls/<n>#issuecomment-<id>"
@@ -413,6 +415,14 @@ impl CommentRef {
     }
 }
 
+/// The repository and number a pull request URL names.
+fn url_of(selector: &PrSelector) -> Option<(&RepoSlug, IssueIndex)> {
+    match selector.named() {
+        PrRef::Url { slug, index } => Some((slug, *index)),
+        PrRef::Number(_) | PrRef::Branch(_) => None,
+    }
+}
+
 /// The pull request selector for `common::find`, and the comments, from the positional and the
 /// comment flags.
 ///
@@ -422,13 +432,16 @@ impl CommentRef {
 /// win. A *branch* next to a comment URL is refused outright: telling whether they agree would
 /// take a lookup, and passing both is never needed.
 pub(crate) fn targets(
-    positional: Option<&str>,
+    positional: Option<&PrSelector>,
     flagged: &[String],
     flag: &str,
-) -> Result<(Option<String>, Vec<CommentRef>)> {
+) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
-    let mut selector = positional.map(str::to_owned);
-    if let Some(raw) = positional.filter(|p| p.contains("://") && p.contains("#issuecomment-")) {
+    let mut selector = positional.cloned();
+    if let Some(raw) = positional
+        .map(PrSelector::as_str)
+        .filter(|p| p.contains("://") && p.contains("#issuecomment-"))
+    {
         let named = CommentRef::parse(raw)?;
         selector.clone_from(&named.pr_url);
         refs.insert(0, named);
@@ -439,19 +452,19 @@ pub(crate) fn targets(
         )));
     }
 
-    let mut urls = refs.iter().filter_map(|r| r.pr_url.as_deref()).map(common::parse_url);
+    let mut urls = refs.iter().filter_map(|r| r.pr_url.as_ref()).map(url_of);
     let Some(first) = urls.next() else { return Ok((selector, refs)) };
     if urls.any(|u| u != first) {
         return Err(support::usage("the comment URLs are on different pull requests"));
     }
-    let Some(chosen) = selector.as_deref() else {
+    let Some(chosen) = selector.as_ref() else {
         let url = refs.iter().find_map(|r| r.pr_url.clone());
         return Ok((url, refs));
     };
-    let agrees = match (common::parse_url(chosen), chosen.parse::<IssueIndex>()) {
-        (Some(pr), _) => Some(pr) == first,
-        (None, Ok(index)) => first.as_ref().is_some_and(|(_, i)| *i == index),
-        (None, Err(_)) => false,
+    let agrees = match chosen.named() {
+        PrRef::Url { slug, index } => Some((slug, *index)) == first,
+        PrRef::Number(index) => first.is_some_and(|(_, i)| i == *index),
+        PrRef::Branch(_) => false,
     };
     if !agrees {
         return Err(support::usage(format!(
@@ -599,7 +612,7 @@ mod tests {
         );
         let url = CommentRef::parse("https://git.example.org/o/r/pulls/42#issuecomment-7").unwrap();
         assert_eq!(url.id, CommentId::new(7));
-        assert_eq!(url.pr_url.as_deref(), Some("https://git.example.org/o/r/pulls/42"));
+        assert_eq!(url.pr_url.as_ref().map(PrSelector::as_str), Some("https://git.example.org/o/r/pulls/42"));
         for bad in ["abc", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"] {
             assert_eq!(CommentRef::parse(bad).unwrap_err().exit_code(), 2, "{bad}");
         }
@@ -607,6 +620,15 @@ mod tests {
 
     fn ids(refs: &[CommentRef]) -> Vec<i64> {
         refs.iter().map(|r| r.id.get()).collect()
+    }
+
+    fn sel(s: &str) -> PrSelector {
+        let Ok(sel) = s.parse();
+        sel
+    }
+
+    fn typed(pr: Option<&PrSelector>) -> Option<&str> {
+        pr.map(PrSelector::as_str)
     }
 
     fn strings(words: &[&str]) -> Vec<String> {
@@ -617,11 +639,11 @@ mod tests {
     /// a flag.
     #[test]
     fn the_pull_request_is_the_positional_and_the_comment_a_flag() {
-        let (pr, refs) = targets(Some("42"), &strings(&["123", "130"]), "--comment").unwrap();
-        assert_eq!((pr.as_deref(), ids(&refs)), (Some("42"), vec![123, 130]));
+        let (pr, refs) = targets(Some(&sel("42")), &strings(&["123", "130"]), "--comment").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("42"), vec![123, 130]));
         let (pr, refs) = targets(None, &strings(&["123"]), "--to").unwrap();
         assert_eq!((pr, ids(&refs)), (None, vec![123]));
-        let e = targets(Some("42"), &[], "--to").unwrap_err();
+        let e = targets(Some(&sel("42")), &[], "--to").unwrap_err();
         assert!(e.to_string().contains("--to"), "{e}");
     }
 
@@ -629,12 +651,12 @@ mod tests {
     #[test]
     fn a_comment_url_names_the_pull_request_and_the_comment() {
         let url = "https://h/o/r/pulls/1#issuecomment-2";
-        let (pr, refs) = targets(Some(url), &[], "--to").unwrap();
-        assert_eq!((pr.as_deref(), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2]));
+        let (pr, refs) = targets(Some(&sel(url)), &[], "--to").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2]));
         let (pr, refs) = targets(None, &strings(&[url, "5"]), "--comment").unwrap();
-        assert_eq!((pr.as_deref(), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2, 5]));
-        let (pr, _) = targets(Some("1"), &strings(&[url]), "--comment").unwrap();
-        assert_eq!(pr.as_deref(), Some("1"), "a number that agrees with the URL stands");
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2, 5]));
+        let (pr, _) = targets(Some(&sel("1")), &strings(&[url]), "--comment").unwrap();
+        assert_eq!(typed(pr.as_ref()), Some("1"), "a number that agrees with the URL stands");
     }
 
     /// Two names for the pull request that disagree must not quietly pick one.
@@ -643,9 +665,9 @@ mod tests {
         let one = "https://h/o/r/pulls/1#issuecomment-2";
         let three = "https://h/o/r/pulls/3#issuecomment-4";
         assert!(targets(None, &strings(&[one, three]), "--comment").is_err());
-        assert!(targets(Some("9"), &strings(&[one]), "--comment").is_err());
-        assert!(targets(Some(one), &strings(&[three]), "--comment").is_err());
-        assert!(targets(Some("my-branch"), &strings(&[one]), "--comment").is_err());
+        assert!(targets(Some(&sel("9")), &strings(&[one]), "--comment").is_err());
+        assert!(targets(Some(&sel(one)), &strings(&[three]), "--comment").is_err());
+        assert!(targets(Some(&sel("my-branch")), &strings(&[one]), "--comment").is_err());
     }
 
     /// Bug this prevents: `-e` losing the first line of a reply, which an editor session splits

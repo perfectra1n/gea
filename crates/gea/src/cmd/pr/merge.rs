@@ -33,7 +33,7 @@ use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
-use crate::args::known_enum;
+use crate::args::{PrSelector, known_enum};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -58,7 +58,7 @@ must allow it first: gea raw repo edit --allow-manual-merge
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Merge style
     #[arg(short = 's', long, value_name = "STYLE", value_parser = known_enum::<MergeStyle>())]
@@ -282,7 +282,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
         let strategy = strategy.expand(&api, &found.slug).await?;
         if let Strategy::ManuallyMerged(commit) = &strategy {

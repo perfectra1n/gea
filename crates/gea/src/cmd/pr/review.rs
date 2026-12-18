@@ -26,6 +26,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -50,7 +51,7 @@ Both can be repeated. With inline comments and no verdict, the review is a comme
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Approve it
     #[arg(short = 'a', long, conflicts_with_all = ["comment", "request_changes"])]
@@ -111,7 +112,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
         let event = event_of(args)?;
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let comments = inline_comments(&api, &found, args).await?;
         let needs_body = needs_body(&event) && comments.is_empty();
 

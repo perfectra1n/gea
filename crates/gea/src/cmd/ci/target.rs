@@ -30,6 +30,8 @@
 //! note says so, because "CI is green" about a commit that is not the one on screen is how
 //! unpushed work gets merged untested.
 
+use std::str::FromStr;
+
 use futures::StreamExt;
 use gitea_client::{Api, query};
 use gitea_core::context::RepoSource;
@@ -38,8 +40,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{ActionWorkflowRun, PullRequest};
 
-use crate::args::ActionsOutcome;
-use crate::args::StateFilter;
+use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
 use crate::cmd::pr::common;
 use crate::cmd::run::workflow_file;
 use crate::cmd::support;
@@ -66,38 +67,39 @@ const RUNS_PAGE_SIZE: i32 = 50;
 /// be incomplete.
 const RUNS_SCAN_PAGES: i32 = 10;
 
-/// What the user asked about, before any request.
+/// What the user asked about, before any request. No positional at all means the current
+/// checkout, and is `None` wherever a `Target` is optional.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Target {
-    /// No positional: the current checkout.
-    Here,
-    /// A pull request selector, as `pr::common::find` takes it: `42`, `#42`, or a URL.
-    Pr(String),
+pub enum Target {
+    /// A pull request: `42`, `#42`, or a URL.
+    Pr(PrSelector),
     /// A commit SHA, lower-cased; 7 to 40 hex characters.
     Commit(String),
     /// A branch name.
     Branch(String),
 }
 
-impl Target {
-    /// Classify the optional positional. See the module docs for the table.
+impl FromStr for Target {
+    type Err = Refusal;
+
+    /// Classify the positional. See the module docs for the table.
     ///
     /// Purely syntactic: nothing here asks the server or git, so the classification is the same
     /// on every machine and testable as a table.
-    pub(crate) fn parse(raw: Option<&str>) -> Result<Self> {
-        let Some(raw) = raw else { return Ok(Target::Here) };
+    fn from_str(raw: &str) -> std::result::Result<Self, Refusal> {
         let s = raw.trim();
         if s.is_empty() {
-            return Err(support::usage(
+            return Err(Refusal::new(
                 "the target is empty; pass a pull request (42), a branch, or a commit SHA — or \
                  omit it for the branch you are on",
             ));
         }
         let number = s.strip_prefix('#').unwrap_or(s);
         if (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-            || common::parse_url(s).is_some()
+            || PrSelector::parse_url(s).is_some()
         {
-            return Ok(Target::Pr(s.to_owned()));
+            let Ok(selector) = s.parse::<PrSelector>();
+            return Ok(Target::Pr(selector));
         }
         if looks_like_sha(s) {
             return Ok(Target::Commit(s.to_ascii_lowercase()));
@@ -146,33 +148,35 @@ pub(crate) async fn resolve_target(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
-    raw: Option<&str>,
+    target: Option<&Target>,
 ) -> Result<Resolved> {
-    match Target::parse(raw)? {
-        Target::Pr(sel) => {
-            let found = common::find(rt, globals, api, Some(&sel)).await?;
+    match target {
+        Some(Target::Pr(sel)) => {
+            let found = common::find(rt, globals, api, Some(sel)).await?;
             // A number is handed back as the number; a URL as the URL, because it may name a
             // repository other than the one `-R`/the checkout resolves to.
-            let selector =
-                if common::parse_url(&sel).is_some() { sel } else { found.index().to_string() };
+            let selector = match sel.named() {
+                PrRef::Url { .. } => sel.to_string(),
+                PrRef::Number(_) | PrRef::Branch(_) => found.index().to_string(),
+            };
             from_pr(found.slug, &found.pr, Some(selector))
         }
-        Target::Here => {
+        None => {
             // Before the repository: outside a checkout, "you did not say what" is the problem,
             // and a repository-resolution error would bury it.
             let here = locate_here(rt.git())?;
             let slug = rt.repo(globals)?.slug.clone();
             resolve_here(rt.git(), api, &slug, here).await
         }
-        Target::Branch(b) => {
+        Some(Target::Branch(b)) => {
             let slug = rt.repo(globals)?.slug.clone();
-            resolve_branch(api, &slug, &b, Some(b.clone())).await
+            resolve_branch(api, &slug, b, Some(b.clone())).await
         }
-        Target::Commit(c) => {
+        Some(Target::Commit(c)) => {
             let ctx = rt.repo(globals)?;
             // The checkout's objects only say anything about the checkout's repository.
             let local = from_checkout(&ctx.source).then(|| rt.git());
-            resolve_commit(local, api, &ctx.slug, &c).await
+            resolve_commit(local, api, &ctx.slug, c).await
         }
     }
 }
@@ -573,37 +577,37 @@ mod tests {
 
     #[test]
     fn every_target_form_is_classified() {
-        let cases: &[(Option<&str>, Target)] = &[
-            (None, Target::Here),
-            (Some("42"), Target::Pr("42".into())),
-            (Some("#42"), Target::Pr("#42".into())),
-            (
-                Some("https://git.example.org/o/r/pulls/42"),
-                Target::Pr("https://git.example.org/o/r/pulls/42".into()),
-            ),
+        let pr = |s: &str| {
+            let Ok(sel) = s.parse::<PrSelector>();
+            Target::Pr(sel)
+        };
+        let cases: &[(&str, Target)] = &[
+            ("42", pr("42")),
+            ("#42", pr("#42")),
+            ("https://git.example.org/o/r/pulls/42", pr("https://git.example.org/o/r/pulls/42")),
             // All digits is a pull request number even at SHA length: the letter rule exists so
             // a number never turns into a commit.
-            (Some("1234567"), Target::Pr("1234567".into())),
-            (Some("f36d1a7"), Target::Commit("f36d1a7".into())),
-            (Some("F36D1A7"), Target::Commit("f36d1a7".into())),
-            (Some(SHA), Target::Commit(SHA.into())),
-            (Some("main"), Target::Branch("main".into())),
-            (Some("renovate/zip-9.x"), Target::Branch("renovate/zip-9.x".into())),
+            ("1234567", pr("1234567")),
+            ("f36d1a7", Target::Commit("f36d1a7".into())),
+            ("F36D1A7", Target::Commit("f36d1a7".into())),
+            (SHA, Target::Commit(SHA.into())),
+            ("main", Target::Branch("main".into())),
+            ("renovate/zip-9.x", Target::Branch("renovate/zip-9.x".into())),
             // Too short for a SHA, and hex: still a branch.
-            (Some("cafe"), Target::Branch("cafe".into())),
+            ("cafe", Target::Branch("cafe".into())),
             // Too long for a SHA.
-            (Some(&"a".repeat(41)), Target::Branch("a".repeat(41))),
-            (Some("#main"), Target::Branch("#main".into())),
+            (&"a".repeat(41), Target::Branch("a".repeat(41))),
+            ("#main", Target::Branch("#main".into())),
         ];
         for (raw, want) in cases {
-            assert_eq!(Target::parse(*raw).as_ref().ok(), Some(want), "{raw:?}");
+            assert_eq!(raw.parse::<Target>().as_ref().ok(), Some(want), "{raw:?}");
         }
     }
 
     #[test]
     fn an_empty_target_is_refused() {
         for raw in ["", "  "] {
-            let err = Target::parse(Some(raw)).unwrap_err();
+            let err = Error::from(raw.parse::<Target>().unwrap_err());
             assert_eq!(err.exit_code(), 2, "{raw:?}");
         }
     }

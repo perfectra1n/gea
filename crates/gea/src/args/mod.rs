@@ -11,11 +11,15 @@
 
 pub mod actions;
 pub mod open_enum;
+pub mod refusal;
+pub mod select;
 pub mod state;
 pub mod vocab;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
+pub use refusal::Refusal;
+pub use select::{PrRef, PrSelector};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
 
