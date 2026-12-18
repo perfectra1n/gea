@@ -39,21 +39,53 @@ pub const DRY_RUN_REFUSED: &[(&str, &str)] = &[
 ];
 
 /// A per-command flag a global behaviour cannot coexist with.
+///
+/// Keyed by what the flag *means*, not only by its name: `--web` opens a browser on most
+/// commands, but on `auth export` it picks which credential to export. `elsewhere` lists the
+/// leaves where the same id means something else, and a test holds every other leaf with that
+/// id to the meaning (`browser` in its help, for `--web`; see `MEANINGS` in the tests).
 #[derive(Debug, Clone, Copy)]
 struct Flag {
     /// The clap argument id, which for a derived `pub web: bool` is `web`.
     id: &'static str,
     spelled: &'static str,
     why: &'static str,
+    /// Leaves where `id` means something else, and is not refused.
+    elsewhere: &'static [&'static str],
+}
+
+impl Flag {
+    fn applies_to(&self, leaf: &str, matches: &ArgMatches) -> bool {
+        !self.elsewhere.contains(&leaf) && given(matches, self.id)
+    }
 }
 
 /// Flags `--dry-run` refuses on any command: each hands control to something a dry run cannot
 /// preview.
 const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
-    Flag { id: "web", spelled: "--web", why: "it opens a browser instead of sending anything" },
-    Flag { id: "editor", spelled: "--editor", why: "a dry run previews the command as typed" },
-    Flag { id: "follow", spelled: "--follow", why: "there would be nothing to follow" },
+    Flag {
+        id: "web",
+        spelled: "--web",
+        why: "it opens a browser instead of sending anything",
+        // A web *session*, on commands that refuse a dry run as a whole anyway.
+        elsewhere: &["auth export", "auth import", "auth login"],
+    },
+    EDITOR,
+    Flag {
+        id: "follow",
+        spelled: "--follow",
+        why: "there would be nothing to follow",
+        elsewhere: &[],
+    },
 ];
+
+/// `-e/--editor`, refused by a dry run and by `--no-input` alike.
+const EDITOR: Flag = Flag {
+    id: "editor",
+    spelled: "--editor",
+    why: "a dry run previews the command as typed",
+    elsewhere: &[],
+};
 
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
@@ -75,14 +107,14 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
                 "--dry-run cannot preview `gea {leaf}`: {why}. Run it without --dry-run."
             )));
         }
-        if let Some(flag) = DRY_RUN_REFUSED_FLAGS.iter().find(|f| given(matches, f.id)) {
+        if let Some(flag) = DRY_RUN_REFUSED_FLAGS.iter().find(|f| f.applies_to(leaf, matches)) {
             return Err(usage(format!(
                 "--dry-run cannot be combined with {}: {}",
                 flag.spelled, flag.why
             )));
         }
     }
-    if globals.no_input && given(matches, "editor") {
+    if globals.no_input && EDITOR.applies_to(leaf, matches) {
         return Err(usage(
             "--no-input cannot be combined with --editor; pass the text with --body or \
              --body-file instead",
@@ -154,6 +186,47 @@ mod tests {
 
         check_argv(&["gea", "issue", "close", "4", "--dry-run"]).expect("an API write is fine");
         check_argv(&["gea", "pr", "view", "1", "--dry-run"]).expect("so is a read");
+    }
+
+    /// Bug this prevents: `gea auth export --web --dry-run` being refused for opening a browser
+    /// it never opens. A refused flag is keyed by meaning, and every leaf carrying its id either
+    /// has that meaning (its help says so) or is listed as meaning something else.
+    #[test]
+    fn a_refused_flag_is_refused_only_where_it_means_what_the_refusal_says() {
+        let mut leaves = Vec::new();
+        collect_commands(&crate::cli::command(), String::new(), &mut leaves);
+        // A word a leaf's help for each flag contains when it has the meaning refused.
+        const MEANINGS: &[(&str, &str)] =
+            &[("web", "browser"), ("editor", "$EDITOR"), ("follow", "follow")];
+        for flag in DRY_RUN_REFUSED_FLAGS {
+            let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);
+            let meaning = meaning.unwrap_or_else(|| panic!("no meaning recorded for {}", flag.id));
+            for (leaf, cmd) in &leaves {
+                let Some(arg) = cmd.get_arguments().find(|a| a.get_id() == flag.id) else {
+                    continue;
+                };
+                let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+                assert!(
+                    flag.elsewhere.contains(&leaf.as_str()) || help.contains(meaning),
+                    "`gea {leaf}` has {} meaning {help:?}: list it in `elsewhere`, or rename it",
+                    flag.spelled
+                );
+            }
+        }
+        check_argv(&["gea", "auth", "export", "--web", "--dry-run"])
+            .expect("--web here is a session");
+    }
+
+    fn collect_commands(cmd: &clap::Command, path: String, out: &mut Vec<(String, clap::Command)>) {
+        for sub in cmd.get_subcommands() {
+            let next = if path.is_empty() {
+                sub.get_name().to_owned()
+            } else {
+                format!("{path} {}", sub.get_name())
+            };
+            out.push((next.clone(), sub.clone()));
+            collect_commands(sub, next, out);
+        }
     }
 
     #[test]
