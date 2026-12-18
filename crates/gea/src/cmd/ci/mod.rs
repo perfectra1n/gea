@@ -58,7 +58,7 @@ CI status, logs and reruns for a pull request, branch or commit.
 TARGET is one of:
   (nothing)        the branch you are on, as the server has it
   42, #42, a URL   a pull request
-  f36d1a7          a commit (7-40 hex characters, at least one a letter)
+  f36d1a7          a commit (7-64 hex characters, at least one a letter)
   anything else    a branch; its open pull request when it has one
 
 Every target becomes one commit, and gea ci shows the Actions runs for that commit,

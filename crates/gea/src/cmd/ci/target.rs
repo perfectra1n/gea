@@ -12,7 +12,7 @@
 //! | --- | --- | --- |
 //! | nothing | here | the current branch's, as the server has it (detached: local `HEAD`) |
 //! | `42`, `#42`, a pull request URL | pull request | its `head.sha` |
-//! | 7–40 hex characters with a letter in them | commit | that commit, expanded if short |
+//! | 7–64 hex characters with a letter in them | commit | that commit, expanded if short |
 //! | anything else | branch | its open pull request's head, else the branch's tip |
 //!
 //! A branch prefers its **open pull request** because that is what CI ran against: a branch with
@@ -73,7 +73,7 @@ const RUNS_SCAN_PAGES: i32 = 10;
 pub enum Target {
     /// A pull request: `42`, `#42`, or a URL.
     Pr(PrSelector),
-    /// A commit SHA, lower-cased; 7 to 40 hex characters.
+    /// A commit SHA, lower-cased; 7 to 64 hex characters.
     Commit(String),
     /// A branch name.
     Branch(String),
@@ -108,16 +108,17 @@ impl FromStr for Target {
     }
 }
 
-/// 7 to 40 hex characters, at least one of them a letter.
+/// 7 to 64 hex characters, at least one of them a letter.
 fn looks_like_sha(s: &str) -> bool {
-    (7..=40).contains(&s.len())
+    (7..=64).contains(&s.len())
         && s.bytes().all(|b| b.is_ascii_hexdigit())
         && s.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-/// A full, 40-character hex SHA — the only thing the `head_sha` filter matches.
+/// A full SHA, 40 hex characters (SHA-1) or 64 (SHA-256) — the only thing the `head_sha`
+/// filter matches.
 fn is_full_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The first seven characters of a SHA, for labels and notes.
@@ -591,12 +592,14 @@ mod tests {
             ("f36d1a7", Target::Commit("f36d1a7".into())),
             ("F36D1A7", Target::Commit("f36d1a7".into())),
             (SHA, Target::Commit(SHA.into())),
+            // A SHA-256 repository's id, whole.
+            (&"a".repeat(64), Target::Commit("a".repeat(64))),
             ("main", Target::Branch("main".into())),
             ("renovate/zip-9.x", Target::Branch("renovate/zip-9.x".into())),
             // Too short for a SHA, and hex: still a branch.
             ("cafe", Target::Branch("cafe".into())),
             // Too long for a SHA.
-            (&"a".repeat(41), Target::Branch("a".repeat(41))),
+            (&"a".repeat(65), Target::Branch("a".repeat(65))),
             ("#main", Target::Branch("#main".into())),
         ];
         for (raw, want) in cases {
