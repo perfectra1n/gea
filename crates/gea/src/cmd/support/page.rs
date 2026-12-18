@@ -105,9 +105,24 @@ impl Window {
         self.take.unwrap_or(usize::MAX)
     }
 
-    /// Narrow a stream to the window.
-    pub fn apply<S: futures::Stream>(self, stream: S) -> impl futures::Stream<Item = S::Item> {
-        stream.skip(self.skip).take(self.cap())
+    /// Narrow a stream of results to the window.
+    ///
+    /// Only items count towards the skip. An error is passed through wherever it occurs —
+    /// skipping it would turn a failed fetch of page 1 into "page 3 is empty" and exit 0.
+    pub fn apply<T, S>(self, stream: S) -> impl futures::Stream<Item = Result<T>>
+    where
+        S: futures::Stream<Item = Result<T>>,
+    {
+        let mut to_skip = self.skip;
+        stream
+            .filter(move |item| {
+                let skip = item.is_ok() && to_skip > 0;
+                if skip {
+                    to_skip -= 1;
+                }
+                std::future::ready(!skip)
+            })
+            .take(self.cap())
     }
 
     /// Drain a stream through the window.
@@ -273,6 +288,22 @@ mod tests {
             .unwrap();
         let ids: Vec<i64> = labels.iter().map(|l| l.id.get()).collect();
         assert_eq!(ids, (31..=60).collect::<Vec<i64>>());
+    }
+
+    /// Bug this prevents: a page-1 fetch that fails being skipped as if it were an item, so
+    /// `--page 3` reported an empty page and exited 0 instead of failing.
+    #[tokio::test]
+    async fn an_error_inside_the_skipped_items_is_not_skipped() {
+        let items: Vec<Result<u32>> =
+            vec![Ok(1), Err(gitea_core::error::usage("the server refused page 1")), Ok(2), Ok(3)];
+        let w =
+            Window::new(Some(1), &GlobalOpts { page: "3".parse().ok(), ..GlobalOpts::default() });
+        let got: Vec<Result<u32>> = w.apply(futures::stream::iter(items)).collect().await;
+        assert!(got.first().is_some_and(Result::is_err), "the error surfaces first: {got:?}");
+
+        let ok: Vec<Result<u32>> = vec![Ok(1), Ok(2), Ok(3)];
+        let got: Vec<u32> = w.apply(futures::stream::iter(ok)).map(|r| r.unwrap()).collect().await;
+        assert_eq!(got, vec![3], "page 3 of 1 is the third item");
     }
 
     #[test]
