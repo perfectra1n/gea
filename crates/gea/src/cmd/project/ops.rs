@@ -20,7 +20,7 @@
 
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Result, usage};
 use gitea_core::types::HexColor;
 use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
 use gitea_model::{
@@ -162,11 +162,11 @@ pub async fn find(
         0 => Err(not_found(&format!("no board called {name:?}"))),
         _ => {
             let ids: Vec<String> = hits.iter().map(|p| p.id.to_string()).collect();
-            Err(Error::new(ErrorKind::Usage(format!(
+            Err(usage(format!(
                 "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
                 hits.len(),
                 ids.join(", ")
-            ))))
+            )))
         }
     }
 }
@@ -202,11 +202,11 @@ pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
                 have.join(", ")
             )))
         }
-        _ => Err(Error::new(ErrorKind::Usage(format!(
+        _ => Err(usage(format!(
             "{} columns on {:?} are called {name:?}; rename one",
             hits.len(),
             board.title
-        )))),
+        ))),
     }
 }
 
@@ -295,11 +295,11 @@ pub async fn reorder_columns(
 pub async fn delete_column(api: &Api, scope: &Scope, id: ProjectId, column: &Column) -> Result<()> {
     // Checked here rather than left to the server, so the refusal says what to do about it.
     if column.default {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "{:?} is the board's default column, where issues land when no column is given, and \
              Gitea will not delete it. Make another column the default first.",
             column.title
-        ))));
+        )));
     }
     at!(
         api,
@@ -349,18 +349,18 @@ pub fn default_column(board: &Board) -> Result<ColumnId> {
         .or_else(|| board.columns.first())
         .map(|c| c.id)
         .ok_or_else(|| {
-            Error::new(ErrorKind::Usage(format!(
+            usage(format!(
                 "{:?} has no columns to put the issue in; add one with `gea project column add`",
                 board.title
-            )))
+            ))
         })
 }
 
 fn read_only(user: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "{user} is another user, and Gitea lets only a user manage their own boards. Their boards \
          can be listed (`gea project list --owner {user}`); to change one, sign in as {user}."
-    )))
+    ))
 }
 
 fn is_not_found(e: &Error) -> bool {
@@ -394,9 +394,7 @@ pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<V
             .find(|c| c.title == name)
             .ok_or_else(|| not_found(&format!("no column called {name:?} on this board")))?;
         if target.id == moving {
-            return Err(Error::new(ErrorKind::Usage(
-                "a column cannot be moved relative to itself".to_owned(),
-            )));
+            return Err(usage("a column cannot be moved relative to itself".to_owned()));
         }
         // Positions are looked up in the list with the moving column ALREADY REMOVED, so the
         // anchor's index is the one that matters after the removal, not before it. Computing it
@@ -417,7 +415,7 @@ pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<V
 }
 
 fn not_found(msg: &str) -> Error {
-    Error::new(ErrorKind::Usage(msg.to_owned()))
+    usage(msg.to_owned())
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ use std::io::Write;
 
 use crate::cmd::support::listing::{self, Fields};
 use crate::cmd::support::machine::Triad;
-use crate::cmd::support::{self};
+use crate::cmd::support::{self, usage};
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -650,10 +650,6 @@ fn emit<T: serde::Serialize>(
         Some(triad) => triad.render(json, term, out),
         None => Ok(()),
     }
-}
-
-fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
 }
 
 #[cfg(test)]
