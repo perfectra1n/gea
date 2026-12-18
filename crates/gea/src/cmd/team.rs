@@ -258,8 +258,10 @@ pub(crate) async fn resolve(api: &Api, org: &str, name: &str) -> Result<Team> {
     // to suggest `gea team list`.
     Err(Error::new(ErrorKind::ResourceNotFound {
         kind: "team",
-        id: name.to_owned(),
-        slug: Some(org.to_owned()),
+        // The organization goes in the identifier: `slug` is a repository, and filling it with
+        // an organization's name printed `repository: acme  (found)`.
+        id: format!("{name} in {org}"),
+        slug: None,
         // Discovered locally: there was no server reply to quote.
         server_message: None,
     }))
@@ -647,6 +649,10 @@ mod tests {
         let e = resolve(&api_for(teams_fake()), "acme", "Ops").await.unwrap_err();
         assert_eq!(e.exit_code(), 5, "{e}");
         assert!(e.to_string().contains("Ops"), "{e}");
+        let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(text.contains("Ops in acme"), "{text}");
+        // An organization is not a repository, and must not be reported as one.
+        assert!(!text.contains("repository:"), "{text}");
     }
 
     /// Bug this prevents — the expensive one: `team edit --description x` renaming the team to the
