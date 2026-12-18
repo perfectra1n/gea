@@ -16,12 +16,17 @@
 //! * `erase` is ignored, and this one matters most: git erases credentials after a 401. Honouring
 //!   it would mean one expired-token push silently logged the user out of `gea` itself, and the
 //!   next `gea pr list` would report "you are not logged in" with no connection to the push.
+//!
+//! Silent on stdout, that is. A failure worth knowing about — an OAuth session that could not be
+//! renewed — is still said on stderr, which git shows the user and does not parse.
 
 use std::io::{BufRead, Write};
 
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
+use gitea_core::context::git::{INSECURE_TLS_ENV, instance_root};
+use gitea_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
@@ -115,12 +120,13 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
 /// this every `git push` after the first would hand git a token the server has already stopped
 /// accepting.
 ///
-/// # Why a failed refresh is still silent
+/// # Why a failed refresh is a warning, not an error
 ///
-/// The module contract above: on `get`, a helper that cannot answer says nothing and exits 0.
-/// Returning an error here would make one lapsed session break `git push` outright instead of
-/// letting git fall through to the next helper or prompt. That is a genuinely different failure
-/// policy from `Runtime::new`'s warn-and-continue, and it is the protocol's, not a choice.
+/// The module contract above: on `get`, a helper that cannot answer says nothing on stdout and
+/// exits 0. Returning an error here would make one lapsed session break `git push` outright
+/// instead of letting git fall through to the next helper or prompt. So the old token is
+/// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
+/// a push is about to be refused.
 fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Credential)> {
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
@@ -133,6 +139,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             setup.hosts.get(&parsed).map(|e| e.name.clone())?
         }
     };
+    let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
 
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;
     let mut creds = setup.credentials(Some(&key));
@@ -147,21 +154,21 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             if s.can_refresh()
                 && s.is_expiring(crate::oauth_refresh::SKEW, jiff::Timestamp::now()) =>
         {
-            let url = setup.hosts.get(&key).map(|e| e.url.clone());
-            match url.and_then(|u| {
-                crate::oauth_refresh::refresh_blocking(
-                    s,
-                    &mut setup.hosts,
-                    &key,
-                    &login,
-                    &mut creds,
-                    &u,
-                    crate::runtime::tls_policy(globals),
-                )
-                .ok()
-            }) {
-                Some(fresh) => common::Credential::Oauth(Box::new(fresh)),
-                None => credential,
+            let tls = helper_tls(globals, std::env::var(INSECURE_TLS_ENV).ok().as_deref(), &url);
+            match crate::oauth_refresh::refresh_blocking(
+                s,
+                &mut setup.hosts,
+                &key,
+                &login,
+                &mut creds,
+                &url,
+                tls,
+            ) {
+                Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
+                Err(e) => {
+                    common::warn(&e.kind);
+                    credential
+                }
             }
         }
         _ => credential,
@@ -174,9 +181,38 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     Some((login, credential))
 }
 
+/// The TLS policy for a refresh against `instance_url`.
+///
+/// The helper's own `--insecure-skip-tls-verify` if given — nobody passes it, git runs the
+/// helper — or else the relaxation the gea invocation behind this git process announced through
+/// [`INSECURE_TLS_ENV`], honoured only when it names this very instance. A variable naming another
+/// host, or set by hand to anything else, changes nothing.
+fn helper_tls(globals: &GlobalOpts, announced: Option<&str>, instance_url: &str) -> TlsPolicy {
+    match announced {
+        Some(root) if root == instance_root(instance_url) => TlsPolicy::AcceptInvalidCerts,
+        _ => crate::runtime::tls_policy(globals),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: the credential helper's OAuth refresh verifying a certificate the gea
+    /// command that ran git had been told to accept — or, worse, accepting one for a host it was
+    /// not told about.
+    #[test]
+    fn the_announced_relaxation_applies_only_to_its_own_instance() {
+        let g = GlobalOpts::default();
+        let url = "https://git.example.org/";
+        assert_eq!(
+            helper_tls(&g, Some("https://git.example.org"), url),
+            TlsPolicy::AcceptInvalidCerts
+        );
+        assert_eq!(helper_tls(&g, Some("https://evil.example"), url), TlsPolicy::Verify);
+        assert_eq!(helper_tls(&g, Some("https://git.example.org/other"), url), TlsPolicy::Verify);
+        assert_eq!(helper_tls(&g, None, url), TlsPolicy::Verify);
+    }
 
     #[test]
     fn a_request_is_read_up_to_the_blank_line() {

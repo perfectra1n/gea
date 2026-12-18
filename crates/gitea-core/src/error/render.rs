@@ -1955,14 +1955,17 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
 
 /// `openssl s_client` aimed at the server's TLS endpoint. `host` is the authority the request
 /// went to, so it may already carry a port: `localhost:8443` must not become
-/// `localhost:8443:443`, and `-servername` takes the bare name.
+/// `localhost:8443:443`, and `-servername` takes the bare name. An IP literal gets no
+/// `-servername` at all: SNI carries host names only, and `-servername [::1]` is not one.
 fn s_client_command(host: &str) -> String {
     let (name, port) = match crate::config::hosts::split_port(host) {
         Ok((name, Some(port))) => (name, port),
         Ok((name, None)) => (name, 443),
         Err(_) => (host, 443),
     };
-    format!("openssl s_client -connect {name}:{port} -servername {name} </dev/null | head -20")
+    let is_ip = name.starts_with('[') || name.parse::<std::net::IpAddr>().is_ok();
+    let sni = if is_ip { String::new() } else { format!(" -servername {name}") };
+    format!("openssl s_client -connect {name}:{port}{sni} </dev/null | head -20")
 }
 
 #[cfg(test)]
@@ -3429,7 +3432,7 @@ mod tests {
     /// Bug this prevents: a host with an explicit port rendered as `localhost:8443:443`, a
     /// command that cannot run.
     #[test]
-    fn the_s_client_hint_keeps_an_explicit_port_and_adds_443_otherwise() {
+    fn the_s_client_hint_keeps_the_port_and_sends_sni_only_for_a_name() {
         assert_eq!(
             s_client_command("localhost:8443"),
             "openssl s_client -connect localhost:8443 -servername localhost </dev/null | head -20"
@@ -3438,6 +3441,19 @@ mod tests {
             s_client_command("git.example.org"),
             "openssl s_client -connect git.example.org:443 -servername git.example.org \
              </dev/null | head -20"
+        );
+        // IP literals, v4 and v6: no SNI name to send.
+        assert_eq!(
+            s_client_command("192.0.2.7:8443"),
+            "openssl s_client -connect 192.0.2.7:8443 </dev/null | head -20"
+        );
+        assert_eq!(
+            s_client_command("[::1]:8443"),
+            "openssl s_client -connect [::1]:8443 </dev/null | head -20"
+        );
+        assert_eq!(
+            s_client_command("[2001:db8::1]"),
+            "openssl s_client -connect [2001:db8::1]:443 </dev/null | head -20"
         );
     }
 

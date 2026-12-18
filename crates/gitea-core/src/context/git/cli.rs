@@ -11,15 +11,28 @@ use crate::http::TlsPolicy;
 use super::spec::{GitIo, GitOutput};
 use super::{GitCtx, Remote};
 
+/// Set on every git process run with TLS verification relaxed, to the instance URL it is relaxed
+/// for. git does not pass `-c` settings to a credential helper, but the helper inherits the
+/// environment, so this is how `gea auth git-credential` — run by that git, not by gea — learns
+/// that the gea invocation behind it was given `--insecure-skip-tls-verify`, and for which
+/// instance. The helper honours it only for that instance.
+pub const INSECURE_TLS_ENV: &str = "GEA_INSECURE_SKIP_TLS_VERIFY";
+
+/// The instance root of a Gitea URL: no trailing slash, no `/api/v1`. The form both
+/// [`GitCli::with_tls`] scopes git to and [`INSECURE_TLS_ENV`] carries, so the two compare.
+pub fn instance_root(url: &str) -> &str {
+    url.trim_end_matches('/').trim_end_matches("/api/v1")
+}
+
 /// The real thing: `git` on `$PATH`.
 #[derive(Debug, Clone, Default)]
 pub struct GitCli {
     /// Directory to run in. `None` means the process's current directory.
     cwd: Option<PathBuf>,
-    /// Certificate verification for git's own HTTPS traffic — `clone`, `fetch`, `push`. The
-    /// same policy as the API client, so `--insecure-skip-tls-verify` cannot be honoured by the
-    /// API calls of a command and ignored by its git calls.
-    tls: TlsPolicy,
+    /// The instance whose certificate git's own HTTPS traffic — `clone`, `fetch`, `push` — does
+    /// not verify, when `--insecure-skip-tls-verify` is in effect. `None` verifies everything.
+    /// See [`GitCli::with_tls`].
+    insecure_for: Option<String>,
 }
 
 impl GitCli {
@@ -29,14 +42,22 @@ impl GitCli {
 
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(dir.into()), tls: TlsPolicy::Verify }
+        Self { cwd: Some(dir.into()), insecure_for: None }
     }
 
-    /// Runs every command under `tls`. With [`TlsPolicy::AcceptInvalidCerts`] each invocation
-    /// carries `-c http.sslVerify=false`, which applies to that one git process only and is
-    /// never written to any configuration file.
-    pub fn with_tls(mut self, tls: TlsPolicy) -> Self {
-        self.tls = tls;
+    /// Applies `tls` to git's traffic with the instance at `instance_url`, and to nothing else.
+    ///
+    /// With [`TlsPolicy::AcceptInvalidCerts`] each invocation carries
+    /// `-c http.<instance_url>.sslVerify=false`: git's per-URL configuration, which matches by
+    /// scheme, host, port and path prefix. So a `github.com` upstream or a submodule hosted
+    /// elsewhere is still verified — the flag is about one instance's certificate, not about
+    /// trusting the whole network. The setting lives on that one git process's command line and
+    /// is never written to a configuration file.
+    pub fn with_tls(mut self, tls: TlsPolicy, instance_url: &str) -> Self {
+        self.insecure_for = match tls {
+            TlsPolicy::Verify => None,
+            TlsPolicy::AcceptInvalidCerts => Some(instance_root(instance_url).to_owned()),
+        };
         self
     }
 
@@ -50,11 +71,8 @@ impl GitCli {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
-        match self.tls {
-            TlsPolicy::Verify => {}
-            TlsPolicy::AcceptInvalidCerts => {
-                cmd.args(["-c", "http.sslVerify=false"]);
-            }
+        if let Some(url) = &self.insecure_for {
+            cmd.arg("-c").arg(format!("http.{url}/.sslVerify=false")).env(INSECURE_TLS_ENV, url);
         }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -233,6 +251,28 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 mod tests {
     use super::*;
 
+    /// The credential helper git runs inherits the environment, not the `-c` settings, so the
+    /// relaxation travels in [`INSECURE_TLS_ENV`] too — and only when it is in effect.
+    #[test]
+    fn the_credential_helper_is_told_through_the_environment_for_the_instance_only() {
+        let env_of = |git: &GitCli| {
+            git.command(&[OsString::from("push")])
+                .get_envs()
+                .find(|(k, _)| *k == INSECURE_TLS_ENV)
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            env_of(
+                &GitCli::new().with_tls(TlsPolicy::AcceptInvalidCerts, "https://git.example.org/")
+            ),
+            Some("https://git.example.org".to_owned())
+        );
+        assert_eq!(
+            env_of(&GitCli::new().with_tls(TlsPolicy::Verify, "https://git.example.org")),
+            None
+        );
+    }
+
     fn args_of(git: &GitCli) -> Vec<String> {
         git.command(&[OsString::from("fetch"), OsString::from("origin")])
             .get_args()
@@ -247,11 +287,20 @@ mod tests {
     fn skipping_tls_verification_reaches_every_git_invocation_and_only_when_asked() {
         assert_eq!(args_of(&GitCli::new()), ["fetch", "origin"]);
         assert_eq!(
-            args_of(&GitCli::in_dir("/tmp").with_tls(TlsPolicy::AcceptInvalidCerts)),
-            ["-c", "http.sslVerify=false", "fetch", "origin"],
-            "the override must precede the subcommand, or git reads it as the subcommand's own"
+            args_of(
+                &GitCli::in_dir("/tmp").with_tls(
+                    TlsPolicy::AcceptInvalidCerts,
+                    "https://git.example.org/gitea/api/v1"
+                )
+            ),
+            ["-c", "http.https://git.example.org/gitea/.sslVerify=false", "fetch", "origin"],
+            "scoped to the instance, and before the subcommand, or git reads it as the \
+             subcommand's own"
         );
-        assert_eq!(args_of(&GitCli::new().with_tls(TlsPolicy::Verify)), ["fetch", "origin"]);
+        assert_eq!(
+            args_of(&GitCli::new().with_tls(TlsPolicy::Verify, "https://git.example.org")),
+            ["fetch", "origin"]
+        );
     }
 
     #[test]

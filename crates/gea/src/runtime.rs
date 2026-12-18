@@ -101,7 +101,7 @@ impl Runtime {
         // never persisted; see `Hosts::adopt_env_host`.
         hosts.adopt_env_host(globals.host.as_deref(), env)?;
 
-        let git = GitCli::default().with_tls(tls);
+        let git = GitCli::default();
         let (host, resolved) = client_host(globals, &hosts, &git, env)?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
@@ -197,6 +197,8 @@ impl Runtime {
             builder = builder.login(l.clone());
         }
         let client = builder.build()?;
+        // Only now is the instance known, and git's TLS relaxation is scoped to it.
+        let git = git.with_tls(tls, client.web_base());
 
         let term = term_for(globals, &config, &host);
         let rt = Self {
@@ -259,7 +261,7 @@ impl Runtime {
     /// the same TLS policy as [`Runtime::git`]. The one place such a `GitCli` is made, so a git
     /// call in a new directory cannot forget `--insecure-skip-tls-verify`.
     pub fn git_in(&self, dir: impl Into<std::path::PathBuf>) -> GitCli {
-        GitCli::in_dir(dir).with_tls(self.tls)
+        GitCli::in_dir(dir).with_tls(self.tls, self.client.web_base())
     }
 
     pub fn git(&self) -> &dyn GitCtx {
