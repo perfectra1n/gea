@@ -81,12 +81,16 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // configured host either: "show me what this would send" is exactly the question someone
     // asks *before* running `auth login`, and answering it with `no Gitea host is set up yet`
     // would be perverse.
-    if crate::session::dry_run().is_some() {
-        let plan =
-            gea_raw::bind(op, m, best_effort_slug(globals, op).as_ref(), &mut std::io::stdin())?;
-        let mut out = std::io::stdout().lock();
-        out.write_all(plan.describe().as_bytes())?;
-        out.flush()?;
+    //
+    // The request goes into the session's log like any other withheld write, so it is masked
+    // and reported (as text, or as JSON with `--json`/`--jq`) by the one report every dry run
+    // shares.
+    if let Some(dry_run) = crate::session::dry_run() {
+        let rt = Runtime::new(globals).ok();
+        let slug = best_effort_slug(globals, op, rt.as_ref());
+        let plan = gea_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())?;
+        let base = rt.as_ref().map_or("", |rt| rt.client().api_base());
+        dry_run.log().withhold(plan.withheld(base));
         return Ok(());
     }
 
@@ -114,15 +118,18 @@ fn needs_context(op: &'static OpMeta) -> bool {
 /// `-R owner/name` needs nothing at all. Falling back to full resolution needs config and `git`,
 /// so it is attempted and discarded on failure — `bind` then reports the missing parameter, and
 /// its message already names every way to supply one.
-fn best_effort_slug(globals: &GlobalOpts, op: &'static OpMeta) -> Option<RepoSlug> {
+fn best_effort_slug(
+    globals: &GlobalOpts,
+    op: &'static OpMeta,
+    rt: Option<&Runtime>,
+) -> Option<RepoSlug> {
     if let Some(r) = &globals.repo {
         return Some(r.slug.clone());
     }
     if !needs_context(op) {
         return None;
     }
-    let rt = Runtime::new(globals).ok()?;
-    rt.repo(globals).ok().map(|c| c.slug.clone())
+    rt?.repo(globals).ok().map(|c| c.slug.clone())
 }
 
 async fn execute(

@@ -180,9 +180,39 @@ fn a_dry_run_shows_the_method_url_and_body_without_a_configured_host() {
         ])
         .assert()
         .success()
-        .stdout(contains("POST /repos/owner/proj/pulls"))
-        .stdout(contains("content-type: application/json"))
+        .stdout(contains("Dry run: would send POST /repos/owner/proj/pulls"))
         .stdout(contains("\"title\": \"hello\""));
+}
+
+/// Bug this prevents: `gea raw … --dry-run` printing a secret the rest of the dry runs mask,
+/// and ignoring `--json` because it had a report format of its own.
+#[test]
+fn a_raw_dry_run_masks_secrets_and_reports_like_every_other_dry_run() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .args([
+            "raw",
+            "admin",
+            "create-user",
+            "--username",
+            "bob",
+            "--email",
+            "bob@example.com",
+            "--password",
+            "hunter2-secret",
+            "--dry-run",
+            "--jq",
+            ".requests[0]",
+        ])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("hunter2-secret"), "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(v["method"], "POST");
+    assert_eq!(v["body"]["username"], "bob");
+    assert_eq!(v["body"]["password"], "<redacted>");
 }
 
 /// The body field flags are typed, so `--dry-run` is where a stringified boolean would show up.

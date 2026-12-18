@@ -133,13 +133,12 @@ Use `--dry-run` to inspect a request without sending it:
 ```console
 $ gea raw repo create-pull-request myorg myrepo \
     --title "Fix typo" --head fix --base main --dry-run
-POST /repos/myorg/myrepo/pulls
-content-type: application/json
-{
-  "base": "main",
-  "head": "fix",
-  "title": "Fix typo"
-}
+Dry run: would send POST https://gitea.example.com/api/v1/repos/myorg/myrepo/pulls
+  {
+    "base": "main",
+    "head": "fix",
+    "title": "Fix typo"
+  }
 ```
 
 `--body-file -` reads a JSON body from stdin. Individual field flags override values in that body. If an operation has its own `--repo` parameter, use `-R` for the global repository option.

@@ -22,8 +22,9 @@ use std::path::PathBuf;
 
 use clap::ArgMatches;
 use gitea_client::meta_types::{CtxFill, OpMeta, ParamMeta, PathEncoding, ValueTy};
+use gitea_core::dry_run::{Withheld, WithheldBody, WithheldRequest};
 use gitea_core::error::{Result, usage};
-use gitea_core::http::encode;
+use gitea_core::http::{Method, encode, redact};
 use gitea_core::types::RepoSlug;
 use serde_json::{Map, Value};
 
@@ -73,24 +74,42 @@ impl PlannedRequest {
         format!("{}?{}", self.path, encode::query_string(self.query.iter().map(|(k, v)| (k, v))))
     }
 
-    /// What the global `--dry-run` prints for a layer-2 operation: the assembled method, URL,
-    /// and body.
-    pub fn describe(&self) -> String {
-        let mut s = format!("{} {}\n", self.method(), self.path_and_query());
-        for (name, path) in &self.uploads {
-            s.push_str(&format!("upload: {name}={}\n", path.display()));
+    /// The request as `--dry-run` records it: method, URL under `api_base`, and the body, with
+    /// secrets masked exactly as a withheld request from any other command is. A dry run of one
+    /// operation sends nothing at all, so this is the whole of its output.
+    pub fn withheld(&self, api_base: &str) -> Withheld {
+        let url = format!("{}{}", api_base.trim_end_matches('/'), self.path_and_query());
+        let secret_data = self.path.contains("/actions/secrets/");
+        Withheld::Request(WithheldRequest {
+            method: Method::from_bytes(self.method().as_bytes()).unwrap_or(Method::POST),
+            url: redact::url(&url).into_owned(),
+            body: self.withheld_body(secret_data),
+        })
+    }
+
+    fn withheld_body(&self, secret_data: bool) -> WithheldBody {
+        if !self.uploads.is_empty() || !self.form.is_empty() {
+            let uploads = self.uploads.iter().map(|(n, p)| format!("{n} = {}", p.display()));
+            let fields = self.form.iter().map(|(n, v)| {
+                let v = if redact::is_sensitive_body_key(n) { redact::MASK } else { v.as_str() };
+                format!("{n}={v}")
+            });
+            return WithheldBody::Described(format!(
+                "multipart form: {}",
+                uploads.chain(fields).collect::<Vec<_>>().join(", ")
+            ));
         }
-        for (name, value) in &self.form {
-            s.push_str(&format!("form: {name}={value}\n"));
-        }
-        if let Some(b) = &self.body {
-            if let Some(ct) = self.content_type() {
-                s.push_str(&format!("content-type: {ct}\n"));
+        match (&self.body, self.content_type()) {
+            (None, _) => WithheldBody::None,
+            (Some(v), Some(ct)) if !ct.contains("json") => {
+                WithheldBody::Described(format!("{ct} body: {v}"))
             }
-            s.push_str(&serde_json::to_string_pretty(b).unwrap_or_else(|_| b.to_string()));
-            s.push('\n');
+            (Some(v), _) => {
+                let mut v = v.clone();
+                redact::json_body(&mut v, secret_data);
+                WithheldBody::Json(v)
+            }
         }
-        s
     }
 }
 
@@ -546,12 +565,12 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_describes_the_whole_request() {
+    fn a_dry_run_records_the_whole_request_with_secrets_masked() {
         let r = plan("repo", "create-pull-request", &["o", "r", "--title", "hi"]).unwrap();
-        let d = r.describe();
-        assert!(d.starts_with("POST /repos/o/r/pulls\n"), "{d}");
-        assert!(d.contains("\"title\": \"hi\""), "{d}");
-        assert!(d.contains("content-type: application/json"), "{d}");
+        let Withheld::Request(w) = r.withheld("https://h/api/v1") else { panic!("a request") };
+        assert_eq!(w.method, Method::POST);
+        assert_eq!(w.url, "https://h/api/v1/repos/o/r/pulls");
+        assert_eq!(w.body, WithheldBody::Json(serde_json::json!({"title": "hi"})));
     }
 
     // ------------------------------------------------------------------ uploads
