@@ -39,7 +39,6 @@ use gitea_model::{
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
-use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -291,7 +290,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         rt,
         globals,
         Fields::Op("userGet"),
-        serde_json::to_value(&user).map_err(encode_failed)?,
+        support::to_value(&user)?,
         vec![
             ("login".to_owned(), user.login.clone()),
             ("name".to_owned(), user.full_name.clone()),
@@ -323,7 +322,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: Fields::Op("userGet"),
-        value: serde_json::to_value(&users).map_err(encode_failed)?,
+        value: support::to_value(&users)?,
         count: users.len(),
         total: None,
         noun: "users",
@@ -361,7 +360,7 @@ async fn ssh_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
 
     let listing = Listing {
         fields: Fields::Op("userCurrentListKeys"),
-        value: serde_json::to_value(&keys).map_err(encode_failed)?,
+        value: support::to_value(&keys)?,
         count: keys.len(),
         total: None,
         noun: "SSH keys",
@@ -389,7 +388,7 @@ async fn ssh_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyAddArg
         rt,
         globals,
         Fields::Op("userCurrentListKeys"),
-        serde_json::to_value(&created).map_err(encode_failed)?,
+        support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
             ("title".to_owned(), created.title.clone()),
@@ -472,7 +471,7 @@ async fn gpg_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &KeyListA
 
     let listing = Listing {
         fields: Fields::Op("userCurrentListGPGKeys"),
-        value: serde_json::to_value(&keys).map_err(encode_failed)?,
+        value: support::to_value(&keys)?,
         count: keys.len(),
         total: None,
         noun: "GPG keys",
@@ -517,7 +516,7 @@ async fn gpg_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GpgAddArg
         rt,
         globals,
         Fields::Op("userCurrentListGPGKeys"),
-        serde_json::to_value(&created).map_err(encode_failed)?,
+        support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
             ("key id".to_owned(), created.key_id.clone()),
@@ -564,7 +563,7 @@ async fn token_list(
 
     let listing = Listing {
         fields: Fields::Op("userGetTokens"),
-        value: serde_json::to_value(&tokens).map_err(encode_failed)?,
+        value: support::to_value(&tokens)?,
         count: tokens.len(),
         total: None,
         noun: "tokens",
@@ -624,7 +623,7 @@ async fn token_create(
         rt,
         globals,
         Fields::Op("userCreateToken"),
-        serde_json::to_value(&created).map_err(encode_failed)?,
+        support::to_value(&created)?,
         vec![
             ("name".to_owned(), created.name.clone()),
             ("id".to_owned(), created.id.to_string()),
@@ -770,7 +769,7 @@ async fn stars(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StarsArgs) 
 
     let listing = Listing {
         fields: Fields::Op("userCurrentListStarred"),
-        value: serde_json::to_value(&repos).map_err(encode_failed)?,
+        value: support::to_value(&repos)?,
         count: repos.len(),
         total: None,
         noun: "starred repositories",
@@ -841,10 +840,6 @@ fn read_key(path: &str) -> Result<String> {
         return Ok(buf);
     }
     std::fs::read_to_string(path).map_err(|e| support::usage(format!("{path}: {e}")))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

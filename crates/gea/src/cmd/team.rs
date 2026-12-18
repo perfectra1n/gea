@@ -38,7 +38,6 @@ use std::collections::BTreeMap;
 use crate::args::known_enum;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
-use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -303,7 +302,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: Fields::Op("orgListTeams"),
-        value: serde_json::to_value(&teams).map_err(encode_failed)?,
+        value: support::to_value(&teams)?,
         count: teams.len(),
         total: None,
         noun: "teams",
@@ -349,13 +348,7 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
     for (unit, access) in &team.units_map {
         rows.push((format!("unit {unit}"), access.clone()));
     }
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("orgGetTeam"),
-        serde_json::to_value(team).map_err(encode_failed)?,
-        rows,
-    )
+    emit::detail(rt, globals, Fields::Op("orgGetTeam"), support::to_value(&team)?, rows)
 }
 
 // ----------------------------------------------------------------------------- create / edit
@@ -496,7 +489,7 @@ async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamA
 
     let listing = Listing {
         fields: Fields::Op("orgListTeamMembers"),
-        value: serde_json::to_value(&members).map_err(encode_failed)?,
+        value: support::to_value(&members)?,
         count: members.len(),
         total: None,
         noun: "members",
@@ -535,7 +528,7 @@ async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArg
 
     let listing = Listing {
         fields: Fields::Op("orgListTeamRepos"),
-        value: serde_json::to_value(&repos).map_err(encode_failed)?,
+        value: support::to_value(&repos)?,
         count: repos.len(),
         total: None,
         noun: "repositories",
@@ -582,10 +575,6 @@ fn split_repo(given: &str, org: &str) -> Result<(String, String)> {
         )));
     }
     Ok((repo_ref.slug.owner, repo_ref.slug.name))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

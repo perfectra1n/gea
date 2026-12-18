@@ -44,7 +44,6 @@ use serde_json::Value;
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
-use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -335,7 +334,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
         rt,
         globals,
         Fields::Op("ActionsDispatchWorkflow"),
-        serde_json::to_value(&started).map_err(encode_failed)?,
+        support::to_value(&started)?,
         vec![
             ("workflow".to_owned(), filename.clone()),
             ("ref".to_owned(), git_ref),
@@ -742,10 +741,6 @@ fn read_input(source: &str) -> Result<Vec<u8>> {
         return Ok(buf);
     }
     std::fs::read(source).map_err(|e| support::usage(format!("--input {source}: {e}")))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

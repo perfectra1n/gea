@@ -195,7 +195,7 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
 
     let listing = Listing {
         fields: Fields::Op("repoGet"),
-        value: serde_json::to_value(&repos).map_err(encode_failed)?,
+        value: support::to_value(&repos)?,
         count: repos.len(),
         total: None,
         noun: "repositories",
@@ -243,7 +243,7 @@ async fn issues(
     let noun = if pulls { "pull requests" } else { "issues" };
     let listing = Listing {
         fields: Fields::Op("issueSearchIssues"),
-        value: serde_json::to_value(&found).map_err(encode_failed)?,
+        value: support::to_value(&found)?,
         count: found.len(),
         total: None,
         noun,
@@ -274,7 +274,7 @@ async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) 
 
     let listing = Listing {
         fields: Fields::Op("userGet"),
-        value: serde_json::to_value(&found).map_err(encode_failed)?,
+        value: support::to_value(&found)?,
         count: found.len(),
         total: None,
         noun: "users",
@@ -303,7 +303,7 @@ async fn topics(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs)
 
     let listing = Listing {
         fields: Fields::Custom(TOPIC_FIELDS),
-        value: serde_json::to_value(&found).map_err(encode_failed)?,
+        value: support::to_value(&found)?,
         count: found.len(),
         total: None,
         noun: "topics",
@@ -349,10 +349,6 @@ fn visibility(r: &Repository) -> String {
     } else {
         "public".to_owned()
     }
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

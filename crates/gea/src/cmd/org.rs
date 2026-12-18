@@ -26,7 +26,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, Result};
+use gitea_core::error::Result;
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
 use crate::args::known_enum;
@@ -233,7 +233,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     }
     let listing = Listing {
         fields: Fields::Op("orgGetAll"),
-        value: serde_json::to_value(&orgs).map_err(encode_failed)?,
+        value: support::to_value(&orgs)?,
         count: orgs.len(),
         total: None,
         noun: "organizations",
@@ -261,7 +261,7 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, org: &Organization) -> Result<()> 
         rt,
         globals,
         Fields::Op("orgGet"),
-        serde_json::to_value(org).map_err(encode_failed)?,
+        support::to_value(&org)?,
         vec![
             ("name".to_owned(), org.username.clone()),
             ("full name".to_owned(), org.full_name.clone()),
@@ -358,7 +358,7 @@ async fn member_list(
     }
     let listing = Listing {
         fields: Fields::Op("orgListMembers"),
-        value: serde_json::to_value(&members).map_err(encode_failed)?,
+        value: support::to_value(&members)?,
         count: members.len(),
         total: None,
         noun: "members",
@@ -407,10 +407,6 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
     api.org().delete_member(&args.org, &args.user).await?;
     support::note(rt.term(), &format!("removed {} from {}", args.user, args.org));
     Ok(())
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

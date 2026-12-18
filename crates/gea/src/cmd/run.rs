@@ -70,7 +70,6 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::{ActionRunner, ActionWorkflowJob, ActionWorkflowRun};
 
-use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::color;
 use crate::runtime::Runtime;
@@ -315,7 +314,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: RUN_FIELDS,
-        value: serde_json::to_value(runs).map_err(encode_failed)?,
+        value: support::to_value(&runs)?,
         count: runs.len(),
         total: Some(response.total_count),
         noun: "runs",
@@ -443,13 +442,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         ));
     }
 
-    emit::detail(
-        rt,
-        globals,
-        RUN_FIELDS,
-        serde_json::to_value(&run).map_err(encode_failed)?,
-        rows,
-    )?;
+    emit::detail(rt, globals, RUN_FIELDS, support::to_value(&run)?, rows)?;
 
     // Only when something is actually stuck, because it costs requests.
     if jobs.iter().any(|j| j.run_status().is_queued()) {
@@ -858,7 +851,7 @@ async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> 
     let (_, jobs) = fetch_view(api, slug, &args.run).await?;
     let listing = Listing {
         fields: JOB_FIELDS,
-        value: serde_json::to_value(&jobs).map_err(encode_failed)?,
+        value: support::to_value(&jobs)?,
         count: jobs.len(),
         total: None,
         noun: "jobs",
@@ -909,7 +902,7 @@ async fn artifacts(
 
     let listing = Listing {
         fields: ARTIFACT_FIELDS,
-        value: serde_json::to_value(&items).map_err(encode_failed)?,
+        value: support::to_value(&items)?,
         count: items.len(),
         total: None,
         noun: "artifacts",
@@ -951,7 +944,7 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
 
     let listing = Listing {
         fields: RUNNER_FIELDS,
-        value: serde_json::to_value(&items).map_err(encode_failed)?,
+        value: support::to_value(&items)?,
         count: items.len(),
         total: None,
         noun: "runners",
@@ -1171,10 +1164,6 @@ fn size(bytes: i64) -> String {
 
 fn open_url(rt: &Runtime, url: &str) -> Result<()> {
     crate::cmd::browse::open_or_print(rt, url, false)
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

@@ -212,7 +212,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: Fields::Op("repoListActionsSecrets"),
-        value: serde_json::to_value(&secrets).map_err(encode_failed)?,
+        value: support::to_value(&secrets)?,
         count: secrets.len(),
         total: None,
         noun: "secrets",
@@ -317,10 +317,6 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
 
 /// Shared with [`crate::cmd::variable`] so the two commands treat a piped value identically.
 pub(crate) use crate::cmd::support::interact::strip_one_newline;
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
-}
 
 #[cfg(test)]
 mod tests {

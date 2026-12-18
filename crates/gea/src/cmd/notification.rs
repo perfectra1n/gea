@@ -21,14 +21,13 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, Result};
+use gitea_core::error::Result;
 use gitea_core::types::ids::NotificationId;
 use gitea_model::NotificationThread;
 
 use crate::args::ThreadState;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
-use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -139,7 +138,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: Fields::Op("notifyGetList"),
-        value: serde_json::to_value(&threads).map_err(encode_failed)?,
+        value: support::to_value(&threads)?,
         count: threads.len(),
         total: None,
         noun: "notifications",
@@ -281,10 +280,6 @@ async fn one(rt: &Runtime, api: &Api, id: NotificationId, status: ThreadState) -
 
 fn to_status(status: ThreadState) -> query::NotifyReadThreadQuery {
     query::NotifyReadThreadQuery { to_status: Some(status.as_str().to_owned()) }
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]
