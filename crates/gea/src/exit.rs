@@ -52,15 +52,6 @@ pub fn color() -> render::Color {
 /// stopped at its first withheld write and never had the chance to.
 pub fn report(result: Result<(), Fail>) -> ExitCode {
     let color = color();
-    // Read only when there is a failure to format: `--version` and a successful command must not
-    // fail over a variable that only governs how failures look.
-    let (format, result) = match (&result, ErrorFormat::from_env()) {
-        (Ok(()), _) => (ErrorFormat::Text, result),
-        (Err(_), Ok(f)) => (f, result),
-        (Err(Fail::Clap(e)), Err(_)) if !e.use_stderr() => (ErrorFormat::Text, result),
-        // A bad GEA_ERROR_FORMAT is reported as text: there is no other format it could mean.
-        (Err(_), Err(e)) => (ErrorFormat::Text, Err(Fail::Run(e))),
-    };
     let dry_run = crate::session::dry_run();
     if let Some(dr) = &dry_run {
         let mut out = io::stdout().lock();
@@ -70,49 +61,83 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
             let _ = writeln!(io::stderr(), "{}", render::render(&e, color));
         }
     }
-    let code = match result {
-        Ok(()) => 0,
-        Err(Fail::Clap(e)) => {
-            // clap uses stderr for real errors and stdout for `--help`/`--version`; the latter
-            // is a successful request for information, not a failure.
-            if !e.use_stderr() {
-                let _ = e.print();
-                0
-            } else {
-                match format {
-                    ErrorFormat::Text => {
-                        let _ = e.print();
-                    }
-                    ErrorFormat::Json => write_json_line(&clap_json(&e)),
-                }
-                2
-            }
-        }
-        // Nothing is printed for a broken pipe: the reader is gone, and a message about it on
-        // stderr is noise in exactly the pipelines where this happens.
-        Err(Fail::Run(e)) if is_broken_pipe(&e) => 0,
-        // The dry run reached a write and stopped there; the report above is the output.
-        Err(Fail::Run(e)) if dry_run.is_some() && gitea_core::dry_run::withheld(&e) => {
-            if io::stderr().is_terminal() {
-                let _ = writeln!(io::stderr(), "Dry run: nothing was sent.");
-            }
+    let code = match settle(result, dry_run.is_some()) {
+        Settled::Quiet(code) => code,
+        Settled::Help(e) => {
+            let _ = e.print();
             0
         }
-        Err(Fail::Run(e)) => {
-            match format {
-                ErrorFormat::Text => {
-                    let _ = writeln!(io::stderr(), "{}", render::render(&e, color));
-                }
-                ErrorFormat::Json => write_json_line(&error_json(&e)),
-            }
-            u8::try_from(e.exit_code()).unwrap_or(1)
-        }
+        // Only a failure that is about to be printed reads `GEA_ERROR_FORMAT`, so a bad value
+        // cannot turn a success, a withheld dry-run write or a broken pipe into an error.
+        Settled::Printed(failure) => match ErrorFormat::from_env() {
+            Ok(format) => print_failure(&failure, format, color),
+            // A bad value is reported as text: there is no other format it could mean.
+            Err(e) => print_failure(&Printed::Run(e), ErrorFormat::Text, color),
+        },
     };
 
     notes(color);
     // A failed flush here is almost always the same broken pipe; the status is already decided.
     let _ = io::stdout().flush();
     ExitCode::from(code)
+}
+
+/// What a result comes to, before anything is printed.
+enum Settled {
+    /// Nothing to print: success, a broken pipe, or a dry run that stopped at a withheld write.
+    Quiet(u8),
+    /// `--help` or `--version`: clap's output on stdout, and success.
+    Help(Box<clap::Error>),
+    /// A failure to report on stderr.
+    Printed(Printed),
+}
+
+enum Printed {
+    Clap(Box<clap::Error>),
+    Run(Error),
+}
+
+fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
+    match result {
+        Ok(()) => Settled::Quiet(0),
+        // clap uses stderr for real errors and stdout for `--help`/`--version`; the latter is a
+        // successful request for information, not a failure.
+        Err(Fail::Clap(e)) if !e.use_stderr() => Settled::Help(e),
+        Err(Fail::Clap(e)) => Settled::Printed(Printed::Clap(e)),
+        // Nothing is printed for a broken pipe: the reader is gone, and a message about it on
+        // stderr is noise in exactly the pipelines where this happens.
+        Err(Fail::Run(e)) if is_broken_pipe(&e) => Settled::Quiet(0),
+        // The dry run reached a write and stopped there; the report is the output.
+        Err(Fail::Run(e)) if dry_run && gitea_core::dry_run::withheld(&e) => {
+            if io::stderr().is_terminal() {
+                let _ = writeln!(io::stderr(), "Dry run: nothing was sent.");
+            }
+            Settled::Quiet(0)
+        }
+        Err(Fail::Run(e)) => Settled::Printed(Printed::Run(e)),
+    }
+}
+
+/// Write a failure in `format` and return its exit code.
+fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -> u8 {
+    match (failure, format) {
+        (Printed::Clap(e), ErrorFormat::Text) => {
+            let _ = e.print();
+            2
+        }
+        (Printed::Clap(e), ErrorFormat::Json) => {
+            write_json_line(&clap_json(e));
+            2
+        }
+        (Printed::Run(e), ErrorFormat::Text) => {
+            let _ = writeln!(io::stderr(), "{}", render::render(e, color));
+            u8::try_from(e.exit_code()).unwrap_or(1)
+        }
+        (Printed::Run(e), ErrorFormat::Json) => {
+            write_json_line(&error_json(e));
+            u8::try_from(e.exit_code()).unwrap_or(1)
+        }
+    }
 }
 
 /// How a failure is written to stderr, from `GEA_ERROR_FORMAT` (or `GITEA_CLI_ERROR_FORMAT`).
@@ -344,6 +369,19 @@ mod tests {
         let e = Error::new(ErrorKind::Io(io::Error::from(io::ErrorKind::BrokenPipe)));
         assert!(is_broken_pipe(&e));
         assert_eq!(format!("{:?}", report(Err(Fail::Run(e)))), format!("{:?}", ExitCode::from(0)));
+    }
+
+    /// Bug this prevents: a bad `GEA_ERROR_FORMAT` turning a dry run that withheld a write, or a
+    /// broken pipe, into exit 2. Only a failure that is printed may read the variable.
+    #[test]
+    fn nothing_but_a_printed_failure_reads_the_error_format() {
+        let withheld = Error::new(ErrorKind::DryRunWithheld { what: "POST x".into() });
+        assert!(matches!(settle(Err(Fail::Run(withheld)), true), Settled::Quiet(0)));
+        let pipe = Error::new(ErrorKind::Io(io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(matches!(settle(Err(Fail::Run(pipe)), false), Settled::Quiet(0)));
+        assert!(matches!(settle(Ok(()), false), Settled::Quiet(0)));
+        let real = gitea_core::error::usage("nope");
+        assert!(matches!(settle(Err(Fail::Run(real)), false), Settled::Printed(_)));
     }
 
     #[test]

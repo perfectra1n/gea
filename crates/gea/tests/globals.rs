@@ -147,6 +147,14 @@ fn an_unknown_error_format_is_a_usage_error() {
         .assert()
         .code(2)
         .stderr(contains("GEA_ERROR_FORMAT"));
+    // A dry run that withheld its write printed no failure, so the variable never mattered.
+    cmd(dir.path())
+        .env("GEA_ERROR_FORMAT", "yaml")
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run"])
+        .assert()
+        .success();
 }
 
 /// `GITEA_INSTANCE_URL` names the host, and inside Gitea Actions so does `GITEA_SERVER_URL`:
