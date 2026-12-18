@@ -177,7 +177,18 @@ pub const CASES: &[Case] = &[
     },
     Case { argv: &["webhook", "delete", "3", "--yes", "-R", "o/r"], reads: &[], git: checkout },
     Case {
-        argv: &["webhook", "edit", "3", "--url", "https://hook.test", "-R", "o/r"],
+        // The Authorization header has to be decided on the command line: a dry run never
+        // prompts for it (see `webhook_edit_under_a_dry_run_asks_for_no_header`).
+        argv: &[
+            "webhook",
+            "edit",
+            "3",
+            "--url",
+            "https://hook.test",
+            "--clear-authorization",
+            "-R",
+            "o/r",
+        ],
         reads: &[],
         git: checkout,
     },

@@ -769,6 +769,9 @@ mod tests {
             &["remote", "get-url", "origin"],
             &["fetch", "--quiet", "origin"],
             &["tag", "--list", "v*"],
+            // How `GitCli` carries `--insecure-skip-tls-verify`'s trusted roots, should they ever
+            // reach an argv: git's own options, skipped before the subcommand is classified.
+            &["-c", "http.https://h/.sslVerify=false", "fetch", "origin"],
         ];
         let writes: &[&[&str]] = &[
             &["push", "origin", "main"],
@@ -786,6 +789,7 @@ mod tests {
             &["merge", "--ff-only", "x"],
             &["submodule", "update"],
             &["frobnicate"],
+            &["-c", "http.https://h/.sslVerify=false", "push", "origin", "main"],
             // Options that make a read-looking command write, each one a reason the classifier
             // is an allowlist of options rather than of subcommands.
             &["fetch", "-P", "origin"],

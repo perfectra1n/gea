@@ -82,7 +82,7 @@ pub fn dry_run() -> Option<DryRun> {
 /// Where a path naming a checkout — a clone's directory, a worktree, `--source` — really is.
 ///
 /// git runs in `--cwd`, so a relative path it is given or hands back is relative to `--cwd`,
-/// not to the shell. Every path that reaches [`crate::runtime::git_at`] goes through here, so
+/// not to the shell. Every path that reaches [`crate::runtime::Runtime::git_in`] goes through here, so
 /// no command can resolve one against the wrong directory. `None` is the work directory itself.
 pub fn checkout_path(path: Option<&Path>) -> Option<PathBuf> {
     let base = CURRENT.with(|s| s.borrow().work_dir.clone());

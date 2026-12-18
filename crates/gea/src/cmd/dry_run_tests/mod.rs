@@ -142,6 +142,22 @@ fn every_porcelain_write_honours_dry_run() {
     assert!(failures.is_empty(), "{} case(s) failed:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// `webhook edit` asks for the hook's Authorization header when it may prompt. A dry run (like
+/// `--no-input`) may not, so it is told to pass the flag instead of being left at a prompt, and
+/// nothing is sent.
+#[test]
+fn webhook_edit_under_a_dry_run_asks_for_no_header() {
+    let o = run(&Case {
+        argv: &["webhook", "edit", "3", "--url", "https://hook.test", "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    });
+    let e = o.result.expect_err("refused without a terminal answer");
+    assert_eq!(e.exit_code(), 2);
+    assert!(e.to_string().contains("--authorization-header"), "{e}");
+    assert!(o.sent.is_empty() && o.withheld.is_empty());
+}
+
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.
 #[test]
 fn every_porcelain_leaf_is_classified() {
