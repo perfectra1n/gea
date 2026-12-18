@@ -54,6 +54,7 @@ use crate::output::Term;
 pub mod editor;
 pub mod emit;
 pub mod fields;
+pub mod fs;
 pub mod interact;
 pub mod listing;
 pub mod machine;

@@ -324,12 +324,9 @@ impl Draft {
 
     /// Write the recovery file, returning where it went. Failure is not fatal.
     fn save(&self, rt: &Runtime, slug: &RepoSlug) -> Option<PathBuf> {
-        let path = recovery_path(rt, slug);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok()?;
-        }
-        std::fs::write(&path, serde_json::to_vec_pretty(self).ok()?).ok()?;
-        Some(path)
+        let json = serde_json::to_vec_pretty(self).ok()?;
+        support::fs::write_private(support::fs::Target::Replace(&recovery_path(rt, slug)), &json)
+            .ok()
     }
 }
 

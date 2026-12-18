@@ -228,15 +228,14 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     emit_issue(cx, &issue, "Created")
 }
 
-/// Save a draft next to the temporary directory, returning where.
+/// Save a draft as a new private file in the temporary directory, returning where.
 ///
 /// Best effort: a failure to save is reported by *not* mentioning a path, never by replacing
 /// the server's error with a filesystem one.
 fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("gea-issue-draft-{}.json", std::process::id()));
     let json = serde_json::to_vec_pretty(draft).ok()?;
-    std::fs::write(&path, json).ok()?;
-    Some(path)
+    let target = support::fs::Target::Fresh { prefix: "gea-issue-draft", ext: "json" };
+    support::fs::write_private(target, &json).ok()
 }
 
 async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate> {
