@@ -22,7 +22,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 pub use model::{Board, Card, Column, ProjectRef};
 
 use crate::global::GlobalOpts;
-use crate::output::Table;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 use ops::Scope;
 
@@ -336,22 +336,29 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) ->
 async fn cmd_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ListArgs) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
     let boards = ops::list(api, &scope, a.state.as_str()).await?;
+    write_boards(&mut std::io::stdout(), rt.term(), globals, &boards)
+}
 
+/// `project list`'s output: the boards, as a table or as machine output.
+fn write_boards(
+    out: &mut impl std::io::Write,
+    term: &Term,
+    globals: &GlobalOpts,
+    boards: &[ProjectRef],
+) -> Result<()> {
     if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &boards);
+        return emit(out, term, globals, &boards);
     }
-    let term = *rt.term();
-    let mut table = Table::new(&term);
+    let mut table = Table::new(term);
     table.headers(["TITLE", "STATE", "ID"]);
-    for b in &boards {
+    for b in boards {
         table.row([
             b.title.clone(),
             if b.closed { "closed" } else { "open" }.to_owned(),
             b.id.to_string(),
         ]);
     }
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    table.render(out).map_err(|e| usage(format!("could not write the table: {e}")))
 }
 
 async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -> Result<()> {
@@ -365,12 +372,21 @@ async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -
     }
 
     let board = ops::view(api, &scope, &found).await?;
+    write_board(&mut std::io::stdout(), rt.term(), globals, &board)
+}
+
+/// `project view`'s output: one board's columns and cards, as a table or as machine output.
+fn write_board(
+    out: &mut impl std::io::Write,
+    term: &Term,
+    globals: &GlobalOpts,
+    board: &Board,
+) -> Result<()> {
     if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &board);
+        return emit(out, term, globals, board);
     }
 
-    let term = *rt.term();
-    let mut table = Table::new(&term);
+    let mut table = Table::new(term);
     table.headers(["COLUMN", "ISSUE", "TITLE"]);
     for column in &board.columns {
         if column.cards.is_empty() {
@@ -382,8 +398,7 @@ async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -
         }
     }
     table.banner(format!("{} — {} columns", board.title, board.columns.len()));
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    table.render(out).map_err(|e| usage(format!("could not write the table: {e}")))
 }
 
 async fn set_state(
@@ -557,16 +572,76 @@ async fn issue_id(rt: &Runtime, globals: &GlobalOpts, api: &Api, number: i64) ->
     Ok(issue.id.get())
 }
 
-fn emit<T: serde::Serialize>(rt: &Runtime, globals: &GlobalOpts, value: &T) -> Result<()> {
+fn emit<T: serde::Serialize>(
+    out: &mut impl std::io::Write,
+    term: &Term,
+    globals: &GlobalOpts,
+    value: &T,
+) -> Result<()> {
     let json = serde_json::to_value(value)
         .map_err(|e| usage(format!("could not render that as JSON: {e}")))?;
     // A bare `--json` must mean "the whole document" and not "project nothing" -- the latter
     // renders `{}`, which looks like an empty board. `Triad::untabled` is that rule.
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
-    let mut out = std::io::stdout();
-    triad.render(json, rt.term(), &mut out)
+    triad.render(json, term, out)
 }
 
 fn usage(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::Usage(msg.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::support::testing;
+
+    fn boards() -> Vec<ProjectRef> {
+        vec![
+            ProjectRef { id: 3, title: "Roadmap".into(), closed: false, html_url: String::new() },
+            ProjectRef { id: 4, title: "Old".into(), closed: true, html_url: String::new() },
+        ]
+    }
+
+    fn board() -> Board {
+        let card = |number, id, title: &str| Card { number, id, title: title.into() };
+        let column = |id, title: &str, default, cards| Column {
+            id,
+            title: title.into(),
+            color: None,
+            sorting: id,
+            default,
+            cards,
+        };
+        Board {
+            id: 3,
+            title: "Roadmap".into(),
+            columns: vec![
+                column(11, "To Do", true, vec![card(42, 942, "add the thing"), card(7, 907, "x")]),
+                column(12, "Done", false, Vec::new()),
+            ],
+        }
+    }
+
+    /// Every output mode of `project list` and `project view` for one fixture, so a change to
+    /// either shows up as a reviewed diff.
+    #[test]
+    fn list_and_view_output_goldens() {
+        let mut report = String::new();
+        for (label, term, globals) in [
+            ("human/tty", Term::tty(100), GlobalOpts::default()),
+            ("human/piped", Term::piped(), GlobalOpts::default()),
+            ("json id,title", Term::piped(), testing::json_globals("id,title")),
+            ("jq .", Term::piped(), GlobalOpts { jq: Some(".".into()), ..Default::default() }),
+        ] {
+            let mut list = Vec::new();
+            write_boards(&mut list, &term, &globals, &boards()).expect("list renders");
+            let mut view = Vec::new();
+            write_board(&mut view, &term, &globals, &board()).expect("view renders");
+            for (what, buf) in [("list", list), ("view", view)] {
+                let text = String::from_utf8(buf).expect("utf-8");
+                report.push_str(&format!("== {what} / {label}\n{text}"));
+            }
+        }
+        insta::assert_snapshot!(report);
+    }
 }
