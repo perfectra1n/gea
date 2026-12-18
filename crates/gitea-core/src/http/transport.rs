@@ -309,8 +309,9 @@ fn redirect_policy(tls: TlsPolicy) -> reqwest::redirect::Policy {
     match tls {
         TlsPolicy::Verify => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
         TlsPolicy::AcceptInvalidCerts => reqwest::redirect::Policy::custom(|attempt| {
-            // The same count `Policy::limited` uses: `previous` already holds this hop's source.
-            if attempt.previous().len() >= MAX_REDIRECTS {
+            // Exactly `Policy::limited`'s test (reqwest 0.13.1, `redirect.rs`): `previous` starts
+            // with the original URL, which is not a redirect, so the limit is `> max`.
+            if attempt.previous().len() > MAX_REDIRECTS {
                 return attempt.error(format!("more than {MAX_REDIRECTS} redirects"));
             }
             match attempt.previous().first() {
@@ -328,10 +329,13 @@ fn redirect_policy(tls: TlsPolicy) -> reqwest::redirect::Policy {
 }
 
 /// Whether a redirect from `start` to `next` stays on the instance: the same origin, or the
-/// same host moving from `http` to `https`.
+/// same host moving from `http` to `https` — on the default https port, or on the port it was
+/// already on. Any other port on that host is another service.
 fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
-    let upgrade =
-        start.scheme() == "http" && next.scheme() == "https" && start.host_str() == next.host_str();
+    let upgrade = start.scheme() == "http"
+        && next.scheme() == "https"
+        && start.host_str() == next.host_str()
+        && (next.port_or_known_default() == Some(443) || next.port() == start.port());
     origin_of(start) == origin_of(next) || upgrade
 }
 
@@ -840,6 +844,52 @@ mod tests {
         port
     }
 
+    /// A server whose every path redirects to the next one, `/0` → `/1` → …, on the same origin,
+    /// counting the requests it served.
+    fn endless_redirects() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let served = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/{n}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let mut out = stream;
+                let _ = out.write_all(reply.as_bytes());
+            }
+        });
+        (port, served)
+    }
+
+    /// Bug this prevents: the relaxed policy stopping one hop earlier (or later) than
+    /// `Policy::limited`, so the same redirect chain succeeds with the flag and fails without it.
+    #[tokio::test]
+    async fn both_policies_follow_the_same_number_of_redirects() {
+        use std::sync::atomic::Ordering;
+        let mut counts = Vec::new();
+        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
+            let (port, served) = endless_redirects();
+            let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
+            t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("endless");
+            counts.push(served.load(Ordering::SeqCst));
+        }
+        assert_eq!(counts[0], counts[1], "same hop count with the policy on and off");
+        assert_eq!(counts[0], MAX_REDIRECTS + 1, "the original request plus MAX_REDIRECTS hops");
+    }
+
     async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {
         let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
@@ -850,6 +900,13 @@ mod tests {
         let u = |s: &str| reqwest::Url::parse(s).expect("a url");
         assert!(may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:443/b")));
         assert!(may_follow(&u("http://git.example.org/a"), &u("https://git.example.org/b")));
+        assert!(may_follow(&u("http://git.example.org:8080/a"), &u("https://git.example.org/b")));
+        assert!(may_follow(
+            &u("http://git.example.org:8080/a"),
+            &u("https://git.example.org:8080/")
+        ));
+        assert!(!may_follow(&u("http://git.example.org/a"), &u("https://git.example.org:8443/b")));
+        assert!(!may_follow(&u("http://git.example.org:8080/a"), &u("https://git.example.org:9/")));
         assert!(!may_follow(&u("https://git.example.org/a"), &u("http://git.example.org/b")));
         assert!(!may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:8443/")));
         assert!(!may_follow(&u("https://git.example.org/a"), &u("https://cdn.example.net/x")));
