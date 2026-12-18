@@ -319,6 +319,17 @@ mod tests {
         assert!(!common::head_in_repo(&slug, &pr("", None, 1)), "AGit");
     }
 
+    /// Bug this prevents: a pull request from the repository itself being taken for a fork
+    /// when `-R` (or the remote) spells the owner in another case — so no push is configured,
+    /// and the checkout says the branch came from somewhere else. Gitea's names are
+    /// case-insensitive.
+    #[test]
+    fn the_head_repository_is_compared_ignoring_case() {
+        let slug = RepoSlug::new("Them", "Proj");
+        assert!(common::head_in_repo(&slug, &pr("tabs", Some("them/proj"), 0)));
+        assert!(!common::head_in_repo(&slug, &pr("tabs", Some("them/proj2"), 0)));
+    }
+
     #[test]
     fn the_note_says_where_a_foreign_pull_request_came_from() {
         assert_eq!(origin_of(&pr("", None, 1)), "an AGit push (no branch)");
