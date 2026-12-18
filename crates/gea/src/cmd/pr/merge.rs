@@ -28,14 +28,17 @@
 
 use clap::Args as ClapArgs;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
+use gitea_core::Error;
 use gitea_core::Result;
 use gitea_core::context::git::Checkout;
+use gitea_core::types::ids::IssueIndex;
 use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
+use crate::output::Term;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -112,15 +115,24 @@ pub struct Args {
 /// `MergePullRequest`). A real merge is checked, can be scheduled with `--auto`, and deletes the
 /// head branch itself with `-d`. `manually-merged` skips every check, records the pull request as
 /// merged by the commit in `merge_commit_id`, and returns — before the auto-merge schedule and
-/// before the branch deletion. So the commit lives only in that variant, and "when" only in the
-/// other: "manually merged with no commit", "squash with a commit" and "manually merged once
-/// checks pass" cannot be represented past this point.
+/// before the branch deletion, reading neither the merge commit's subject nor its body (there is
+/// no merge commit to write them on). So the commit lives only in that variant, and "when" and
+/// the message only in the other: "manually merged with no commit", "squash with a commit",
+/// "manually merged once checks pass" and "manually merged with a subject" cannot be represented
+/// past this point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Strategy {
     /// The server merges, with this style.
-    Merge { style: MergeStyle, when: When },
+    Merge { style: MergeStyle, when: When, message: Message },
     /// The change already landed on the base branch, in this commit; the server only records it.
     ManuallyMerged(CommitSha),
+}
+
+/// `--subject` and `--body`: the merge commit's message, when the server writes one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Message {
+    subject: Option<String>,
+    body: Option<String>,
 }
 
 /// When the server merges.
@@ -132,13 +144,20 @@ enum When {
 }
 
 impl Strategy {
-    /// `-s` or its alias, `--commit` and `--auto`, as one value — or a usage error naming the fix.
+    /// `-s` or its alias, `--commit`, `--auto`, `--subject` and `--body` as one value — or a
+    /// usage error naming the fix.
     fn resolve(args: &Args) -> Result<Self> {
         match (style_of(args), &args.commit) {
             (MergeStyle::ManuallyMerged, _) if args.auto => Err(support::usage(
                 "--auto does not apply to -s manually-merged: the change is already on the base \
                  branch, so there is nothing to wait for; drop --auto",
             )),
+            (MergeStyle::ManuallyMerged, _) if args.subject.is_some() || args.body.is_some() => {
+                Err(support::usage(
+                    "--subject and --body do not apply to -s manually-merged: Gitea writes no \
+                     merge commit for it, so there is no message to set; drop them",
+                ))
+            }
             (MergeStyle::ManuallyMerged, Some(commit)) => Ok(Self::ManuallyMerged(commit.clone())),
             (MergeStyle::ManuallyMerged, None) => Err(support::usage(
                 "-s manually-merged needs --commit: the commit on the base branch that already \
@@ -151,6 +170,7 @@ impl Strategy {
             (style, None) => Ok(Self::Merge {
                 style,
                 when: if args.auto { When::ChecksPass } else { When::Now },
+                message: Message { subject: args.subject.clone(), body: args.body.clone() },
             }),
         }
     }
@@ -160,13 +180,13 @@ impl Strategy {
 ///
 /// A manual merge sends only `do` and `merge_commit_id`: Gitea's manual path reads nothing else,
 /// and sending `delete_branch_after_merge` would suggest the server acts on it. `-d` is carried
-/// out by [`delete_head`] instead.
+/// out by [`clean_up_head`] instead.
 fn merge_body(args: &Args, strategy: &Strategy) -> MergePullRequestOption {
     match strategy {
-        Strategy::Merge { style, when } => MergePullRequestOption {
+        Strategy::Merge { style, when, message } => MergePullRequestOption {
             r#do: style.clone(),
-            merge_title_field: args.subject.clone(),
-            merge_message_field: args.body.clone(),
+            merge_title_field: message.subject.clone(),
+            merge_message_field: message.body.clone(),
             delete_branch_after_merge: Some(args.delete_branch),
             merge_when_checks_succeed: Some(*when == When::ChecksPass),
             ..MergePullRequestOption::default()
@@ -205,9 +225,92 @@ fn head_to_delete(
     Ok(Some(head))
 }
 
-/// Delete the head branch after a manual merge, which Gitea's manual path never does.
-async fn delete_head(api: &gitea_client::Api, slug: &RepoSlug, head: &str) -> Result<()> {
-    api.repo().delete_branch(&slug.owner, &slug.name, head).await
+/// What became of the head branch after a manual merge with `-d`.
+#[derive(Debug)]
+enum HeadCleanup {
+    Deleted,
+    /// The server answered 404: somebody got there first, which is the outcome asked for.
+    AlreadyGone,
+    /// Other open pull requests in this repository still use it as their head.
+    StillUsedBy(Vec<IssueIndex>),
+    /// The scan or the delete failed — a protected branch, no permission, a network error.
+    Failed(Error),
+}
+
+/// Delete the head branch after a manual merge, which Gitea's manual path never does — and
+/// keep it when another open pull request still uses it, the same rule Gitea applies to its own
+/// deletion after a merge (`services/repository/branch.go`, `DeleteBranchAfterMerge`, refuses when
+/// `HasUnmergedPullRequestsByHeadInfo` finds an open pull request with that head).
+///
+/// Never an error: by now the merge is recorded, which is what the command was for. Failing
+/// here would exit non-zero over a done merge, and a retry would then fail on "already merged".
+/// The scan covers this repository's pull requests, where a same-repository head's other users
+/// are; Gitea's own check also counts pull requests into other repositories from this branch.
+async fn clean_up_head(
+    api: &gitea_client::Api,
+    slug: &RepoSlug,
+    merged: IssueIndex,
+    head: &str,
+) -> HeadCleanup {
+    let others = match others_with_head(api, slug, merged, head).await {
+        Ok(others) => others,
+        Err(e) => return HeadCleanup::Failed(e),
+    };
+    if !others.is_empty() {
+        return HeadCleanup::StillUsedBy(others);
+    }
+    match api.repo().delete_branch(&slug.owner, &slug.name, head).await {
+        Ok(()) => HeadCleanup::Deleted,
+        Err(e) if e.ctx.status == Some(404) => HeadCleanup::AlreadyGone,
+        Err(e) => HeadCleanup::Failed(e),
+    }
+}
+
+/// Open pull requests in `slug`, other than `merged`, whose head is `head` in `slug` itself.
+async fn others_with_head(
+    api: &gitea_client::Api,
+    slug: &RepoSlug,
+    merged: IssueIndex,
+    head: &str,
+) -> Result<Vec<IssueIndex>> {
+    let open = gitea_client::query::RepoListPullRequestsQuery::default().with_state("open");
+    let prs =
+        support::drain(api.repo().list_pull_requests(&slug.owner, &slug.name, &open), None).await?;
+    Ok(prs
+        .iter()
+        .filter(|pr| pr.number != merged && common::head_in_repo(slug, pr))
+        .filter(|pr| pr.head.as_ref().is_some_and(|h| h.r#ref == head))
+        .map(|pr| pr.number)
+        .collect())
+}
+
+/// Report a [`HeadCleanup`] and say whether the local branch may go too.
+fn report_cleanup(term: &Term, slug: &RepoSlug, head: &str, outcome: HeadCleanup) -> bool {
+    match outcome {
+        HeadCleanup::Deleted => {
+            support::note(term, &format!("deleted branch {head} on {slug}"));
+            true
+        }
+        HeadCleanup::AlreadyGone => {
+            support::note(term, &format!("branch {head} on {slug} was already deleted"));
+            true
+        }
+        HeadCleanup::StillUsedBy(others) => {
+            let list = others.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
+            support::note(
+                term,
+                &format!("kept branch {head}: open pull requests still use it ({list})"),
+            );
+            false
+        }
+        HeadCleanup::Failed(e) => {
+            support::warn(&format!(
+                "warning: the merge is recorded, but branch {head} on {slug} was not deleted: {e}\n\
+                 delete it with: gea api -X DELETE repos/{slug}/branches/{head}"
+            ));
+            true
+        }
+    }
 }
 
 /// The styles `-s` accepts, taken from the generated enum so a spec bump grows the list.
@@ -246,21 +349,26 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         let number = found.pr.number;
         match &strategy {
-            Strategy::Merge { style, when: When::ChecksPass } => support::note(
+            Strategy::Merge { style, when: When::ChecksPass, .. } => support::note(
                 rt.term(),
                 &format!("#{number} will be merged with {style} once its checks pass"),
             ),
-            Strategy::Merge { style, when: When::Now } => {
+            Strategy::Merge { style, when: When::Now, .. } => {
                 support::note(rt.term(), &format!("Merged #{number} with {style}"));
                 prune_local(&rt, args, &found.pr);
             }
             Strategy::ManuallyMerged(commit) => {
                 support::note(rt.term(), &format!("Marked #{number} as merged by {commit}"));
-                if let Some(head) = &doomed_head {
-                    delete_head(&api, &found.slug, head).await?;
-                    support::note(rt.term(), &format!("deleted branch {head} on {}", found.slug));
+                let prune = match &doomed_head {
+                    Some(head) => {
+                        let outcome = clean_up_head(&api, &found.slug, found.pr.number, head).await;
+                        report_cleanup(rt.term(), &found.slug, head, outcome)
+                    }
+                    None => true,
+                };
+                if prune {
+                    prune_local(&rt, args, &found.pr);
                 }
-                prune_local(&rt, args, &found.pr);
             }
         }
         Ok(())
@@ -327,6 +435,7 @@ mod tests {
     use std::sync::Arc;
 
     use gitea_core::ErrorKind;
+    use gitea_core::http::FakeTransport;
     use gitea_core::http::transport::Canned;
     use support::testing;
 
@@ -552,14 +661,18 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--auto")), "{err:?}");
         assert_eq!(
             Strategy::resolve(&args(&["gea", "--squash", "--auto"])).expect("a scheduled squash"),
-            Strategy::Merge { style: MergeStyle::Squash, when: When::ChecksPass }
+            Strategy::Merge {
+                style: MergeStyle::Squash,
+                when: When::ChecksPass,
+                message: Message::default()
+            }
         );
     }
 
     /// A manual merge sends what Gitea's manual path reads and nothing it would ignore.
     #[test]
     fn a_manual_merge_body_carries_no_flags_the_server_ignores() {
-        let a = args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d", "--subject", "x"]);
+        let a = args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]);
         let json = serde_json::to_value(merge_body(&a, &Strategy::resolve(&a).expect("valid")))
             .expect("serialisable");
         assert_eq!(json["do"], "manually-merged");
@@ -637,5 +750,100 @@ mod tests {
         let json = serde_json::to_value(&body).expect("serialisable");
         assert_eq!(json["do"], "squash");
         assert!(json.get("merge_commit_id").is_none_or(serde_json::Value::is_null), "{json}");
+    }
+
+    /// Bug this prevents: `--subject`/`--body` silently dropped by a manual merge, which writes
+    /// no merge commit to put them on.
+    #[test]
+    fn a_message_with_a_manual_merge_is_refused() {
+        for flag in ["--subject", "--body"] {
+            let err = Strategy::resolve(&args(&[
+                "gea",
+                "-s",
+                "manually-merged",
+                "--commit",
+                SHA,
+                flag,
+                "x",
+            ]))
+            .expect_err("no merge commit to write it on");
+            assert!(
+                matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--subject")),
+                "{err:?}"
+            );
+        }
+    }
+
+    const PULLS: &str = "/api/v1/repos/them/proj/pulls";
+    const BRANCH: &str = "/api/v1/repos/them/proj/branches/topic";
+
+    /// An open pull request `n` from `head_ref` in `head_repo`, as the list route returns it.
+    fn open_pr(n: i64, head_ref: &str, head_repo: &str) -> String {
+        format!(
+            r#"{{"number":{n},"state":"open","head":{{"ref":"{head_ref}","label":"{head_ref}",
+                "repo":{{"full_name":"{head_repo}"}}}}}}"#
+        )
+    }
+
+    async fn cleanup_with(open: &str, delete: Canned) -> (HeadCleanup, Arc<FakeTransport>) {
+        let t = testing::on(testing::transport(), "GET", PULLS, testing::one_page(open));
+        let t = Arc::new(testing::on(t, "DELETE", BRANCH, delete));
+        let api = testing::api_at(testing::EXAMPLE, t.clone());
+        let slug = RepoSlug::new("them", "proj");
+        (clean_up_head(&api, &slug, IssueIndex::new(7), "topic").await, t)
+    }
+
+    /// Bug this prevents: deleting a branch another open pull request is still built on, which
+    /// Gitea's own post-merge deletion refuses to do. The other pull requests are named.
+    #[tokio::test]
+    async fn a_head_another_open_pull_request_uses_is_kept_and_they_are_named() {
+        let open = format!(
+            "[{},{},{}]",
+            open_pr(7, "topic", "them/proj"),
+            open_pr(9, "topic", "them/proj"),
+            open_pr(11, "topic", "alice/proj"),
+        );
+        let (outcome, t) = cleanup_with(&open, testing::empty()).await;
+        let HeadCleanup::StillUsedBy(others) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(others, [IssueIndex::new(9)], "itself and a fork's same-named branch excluded");
+        assert!(testing::calls(&t, "DELETE", BRANCH).is_empty(), "nothing deleted");
+        let term = testing::term();
+        assert!(
+            !report_cleanup(
+                &term,
+                &RepoSlug::new("them", "proj"),
+                "topic",
+                HeadCleanup::StillUsedBy(others)
+            ),
+            "the local branch is kept too"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unused_head_is_deleted() {
+        let (outcome, t) = cleanup_with("[]", testing::empty()).await;
+        assert!(matches!(outcome, HeadCleanup::Deleted), "{outcome:?}");
+        assert_eq!(testing::calls(&t, "DELETE", BRANCH).len(), 1);
+    }
+
+    /// A 404 means somebody deleted it first — the outcome asked for, not a failure.
+    #[tokio::test]
+    async fn a_head_already_gone_counts_as_deleted() {
+        let (outcome, _) =
+            cleanup_with("[]", Canned::json(404, r#"{"message":"The target couldn't be found."}"#))
+                .await;
+        assert!(matches!(outcome, HeadCleanup::AlreadyGone), "{outcome:?}");
+    }
+
+    /// Bug this prevents: a refused delete (protected branch, no permission) failing the whole
+    /// command after the merge was recorded, so a retry fails on "already merged". The failure
+    /// is a warning; the local branch is still pruned.
+    #[tokio::test]
+    async fn a_refused_delete_is_a_warning_not_a_failure() {
+        let (outcome, _) =
+            cleanup_with("[]", Canned::json(403, r#"{"message":"branch is protected"}"#)).await;
+        assert!(matches!(outcome, HeadCleanup::Failed(_)), "{outcome:?}");
+        let term = testing::term();
+        assert!(report_cleanup(&term, &RepoSlug::new("them", "proj"), "topic", outcome));
     }
 }
