@@ -62,7 +62,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 
     // A terminal is not a destination for this. `--force` is the flag that already means
     // "yes, really write that to my terminal" everywhere else in the tool.
-    if std::io::IsTerminal::is_terminal(&std::io::stdout()) && !globals.force {
+    if crate::output::tty::stdout_is_terminal() && !globals.force {
         return Err(Error::new(ErrorKind::Usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set GEA_WEB_SESSION`), \

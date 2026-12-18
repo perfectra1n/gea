@@ -402,7 +402,11 @@ async fn cmd_delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &DeleteArg
     let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
-    confirm(a.yes, &format!("delete board {:?} and its columns?", found.title))?;
+    crate::cmd::support::confirm_runtime(
+        rt,
+        a.yes,
+        &format!("delete board {:?} and its columns", found.title),
+    )?;
     ops::delete(api, &scope, found.id).await?;
     println!("✓ deleted board {:?}", found.title);
     Ok(())
@@ -472,7 +476,11 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
                 .iter()
                 .find(|c| c.id == column_id)
                 .ok_or_else(|| usage("that column vanished from the board"))?;
-            confirm(a.yes, &format!("delete column {:?} from {:?}?", a.column, board.title))?;
+            crate::cmd::support::confirm_runtime(
+                rt,
+                a.yes,
+                &format!("delete column {:?} from {:?}", a.column, board.title),
+            )?;
             ops::delete_column(api, &scope, board.id, column).await?;
             println!("✓ deleted column {:?}", a.column);
             Ok(())
@@ -553,20 +561,6 @@ fn emit<T: serde::Serialize>(rt: &Runtime, globals: &GlobalOpts, value: &T) -> R
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
     let mut out = std::io::stdout();
     triad.render(json, rt.term(), &mut out)
-}
-
-fn confirm(yes: bool, question: &str) -> Result<()> {
-    if yes {
-        return Ok(());
-    }
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        return Err(usage(format!("{question} pass --yes to confirm")));
-    }
-    let ok = inquire::Confirm::new(question)
-        .with_default(false)
-        .prompt()
-        .map_err(|e| usage(format!("could not read the answer: {e}")))?;
-    if ok { Ok(()) } else { Err(usage("cancelled")) }
 }
 
 fn usage(msg: impl Into<String>) -> Error {

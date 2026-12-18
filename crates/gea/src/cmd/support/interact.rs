@@ -153,7 +153,9 @@ pub fn confirm(may_prompt: bool, yes: bool, question: &str, refusal: String) -> 
     if yes || crate::session::dry_run().is_some() {
         return Ok(());
     }
-    if !may_prompt {
+    // The caller's gate and the process-wide one: a caller that computed `may_prompt` from a
+    // terminal description alone cannot make this ask under `--no-input`.
+    if !may_prompt || !prompting(None).allowed() {
         return Err(usage(refusal));
     }
     let answered =
@@ -196,13 +198,68 @@ pub fn confirm_runtime(rt: &Runtime, yes: bool, action: &str) -> Result<()> {
     confirm_action(can_prompt(rt), yes, action)
 }
 
-/// A free-text question with an optional default. Callers check the gate first.
+/// Refuse to ask when prompting is off, naming why — the backstop behind every asking helper
+/// here, so a caller that forgot to check the gate fails with a usage error instead of reading
+/// a terminal that `--no-input` or a dry run promised would not be read.
+///
+/// Only the process-wide reasons are checked (`--no-input`, a dry run, the environment, the
+/// terminal); a caller holding a configuration still checks [`may_prompt_for`] first.
+fn ensure_allowed(what: &str) -> Result<()> {
+    match prompting(None) {
+        Prompting::Allowed => Ok(()),
+        Prompting::Disabled(why) => {
+            Err(usage(format!("{what} is needed, and gea cannot ask for it: {why}")))
+        }
+    }
+}
+
+/// A free-text question with an optional default.
 pub fn ask(prompt: &str, default: Option<&str>) -> Result<String> {
+    ask_with_help(prompt, default, None)
+}
+
+/// [`ask`], with a help line under the question.
+pub fn ask_with_help(prompt: &str, default: Option<&str>, help: Option<&str>) -> Result<String> {
+    ensure_allowed(prompt)?;
     let mut q = inquire::Text::new(prompt);
     if let Some(d) = default {
         q = q.with_default(d);
     }
+    if let Some(h) = help {
+        q = q.with_help_message(h);
+    }
     prompted(prompt, q.prompt())
+}
+
+/// Ask for a line of text in an editor, starting from `seed`. `command` is the editor to run.
+pub fn edit_text(command: &std::ffi::OsStr, seed: &str) -> Result<String> {
+    ensure_allowed("the body")?;
+    prompted(
+        "the body",
+        inquire::Editor::new("Body")
+            .with_editor_command(command)
+            .with_predefined_text(seed)
+            // `.md` so the editor turns on markdown highlighting; a body is markdown everywhere
+            // in Gitea, and `Fixes #123` linking is a markdown-adjacent habit.
+            .with_file_extension(".md")
+            .prompt(),
+    )
+}
+
+/// Confirm by having the user type `expected` back, for the one action with no undo.
+///
+/// A `y/N` prompt is muscle memory and gets a reflexive `y`; typing `owner/name` cannot be done
+/// by reflex. Same rules as [`confirm`]: `--yes` and a dry run skip it, and with nobody to ask
+/// `refusal` is the usage error.
+pub fn confirm_typed(may_prompt: bool, yes: bool, expected: &str, refusal: String) -> Result<()> {
+    if yes || crate::session::dry_run().is_some() {
+        return Ok(());
+    }
+    if !may_prompt || !prompting(None).allowed() {
+        return Err(usage(refusal));
+    }
+    let typed = ask(&format!("Type {expected} to confirm"), None)?;
+    if typed.trim() == expected { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
 }
 
 /// A single-choice picker. Returns the **index** into `options`.
@@ -211,6 +268,7 @@ pub fn ask(prompt: &str, default: Option<&str>) -> Result<String> {
 /// labels are for reading — matching the answer back by string comparison would break the moment
 /// two of them rendered the same way.
 pub fn select(prompt: &str, options: &[String]) -> Result<usize> {
+    ensure_allowed(prompt)?;
     prompted(prompt, inquire::Select::new(prompt, options.to_vec()).raw_prompt())
         .map(|chosen| chosen.index)
 }
@@ -228,7 +286,7 @@ pub fn choose(
         // Enter without reading, which is how the *next* prompt gets answered wrongly.
         1 => Ok(options.into_iter().next().expect("length checked")),
         _ => {
-            if !may_prompt {
+            if !may_prompt || !prompting(None).allowed() {
                 return Err(usage(format!(
                     "{question} Select with {flag}. Choices: {}",
                     options.join(", ")
@@ -261,15 +319,21 @@ pub fn secret_confirmed(prompt: &str) -> Result<String> {
 
 /// Read a secret from the terminal without echoing it.
 pub fn secret(prompt: &str) -> Result<String> {
-    prompted(
-        prompt,
-        inquire::Password::new(prompt)
-            // The value is being sent to a server, not chosen: a confirmation prompt would ask
-            // the user to type a secret they are copy-pasting twice.
-            .without_confirmation()
-            .with_display_mode(inquire::PasswordDisplayMode::Masked)
-            .prompt(),
-    )
+    secret_with_help(prompt, None)
+}
+
+/// [`secret`], with a help line under the question.
+pub fn secret_with_help(prompt: &str, help: Option<&str>) -> Result<String> {
+    ensure_allowed(prompt)?;
+    let mut q = inquire::Password::new(prompt)
+        // The value is being sent to a server, not chosen: a confirmation prompt would ask
+        // the user to type a secret they are copy-pasting twice.
+        .without_confirmation()
+        .with_display_mode(inquire::PasswordDisplayMode::Masked);
+    if let Some(h) = help {
+        q = q.with_help_message(h);
+    }
+    prompted(prompt, q.prompt())
 }
 
 #[cfg(test)]
@@ -325,6 +389,42 @@ mod tests {
         assert!(!may_prompt_for(&config, None));
     }
 
+    /// Bug this prevents: a command asking a question through `inquire` itself, or deciding on
+    /// its own that a terminal is attached, and so prompting under `--no-input` or a dry run.
+    /// `gea project delete` and `gea repo delete` both did. Every question goes through this
+    /// module; the only other places that look at a terminal decide how output is drawn.
+    #[test]
+    fn nothing_outside_this_module_asks_a_question_or_tests_for_a_terminal() {
+        const MAY_LOOK_AT_A_TERMINAL: &[&str] = &["output/tty.rs", "exit.rs"];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                if rel == "cmd/support/interact.rs" || !rel.ends_with(".rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    let terminal = (code.contains(".is_terminal(")
+                        || code.contains("::is_terminal("))
+                        && !MAY_LOOK_AT_A_TERMINAL.contains(&rel.as_str());
+                    if code.contains("inquire::") || terminal {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "ask through support::interact:\n{}", offenders.join("\n"));
+    }
+
     /// `--no-input` and `--dry-run` turn prompting off with a reason a refusal can quote, and a
     /// dry run accepts a confirmation it would otherwise have to refuse.
     #[test]
@@ -334,9 +434,16 @@ mod tests {
         assert_eq!(prompting(None), Prompting::Disabled(Why::NoInput));
         assert!(confirm_action(false, false, "delete webhook 4").is_err());
 
+        // A caller that believed it could prompt is still refused, with the `--yes` advice.
+        let e = confirm_action(true, false, "delete webhook 4").unwrap_err();
+        assert!(e.to_string().contains("--yes"), "{e}");
+        assert!(confirm_typed(true, false, "o/r", "pass --yes".into()).is_err());
+        assert!(ask("Title", None).unwrap_err().to_string().contains("--no-input"));
+
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
         assert_eq!(prompting(None), Prompting::Disabled(Why::DryRun));
         assert!(confirm_action(false, false, "delete webhook 4").is_ok());
+        assert!(confirm_typed(false, false, "o/r", "pass --yes".into()).is_ok());
 
         crate::session::begin(&GlobalOpts::default());
     }

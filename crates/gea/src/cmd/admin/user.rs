@@ -430,17 +430,13 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 // -------------------------------------------------------------------------------- presentation
 
 fn prompt_password(emit: &Emit<'_>) -> Result<String> {
-    if !emit.term().tty {
+    if !emit.term().tty || !support::may_prompt() {
         return Err(support::usage(
             "creating an account needs a password; pass --password, or run this on a terminal to \
              be prompted for one",
         ));
     }
-    inquire::Password::new("Initial password:")
-        .with_display_toggle_enabled()
-        .without_confirmation()
-        .prompt()
-        .map_err(|_| gitea_core::Error::new(gitea_core::ErrorKind::Cancelled))
+    support::interact::secret("Initial password:")
 }
 
 /// The words an operator scans for: whether the account can sign in at all.

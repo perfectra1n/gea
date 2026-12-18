@@ -94,17 +94,12 @@ pub fn run_delete(globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
 /// reflex, and this is the one command in the group with no undo. `gh repo delete` does the same,
 /// and for the same reason.
 fn confirm_delete(rt: &Runtime, slug: &RepoSlug, yes: bool) -> Result<()> {
-    if yes {
-        return Ok(());
-    }
-    if !support::can_prompt(rt) {
-        return Err(gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+    support::interact::confirm_typed(
+        support::can_prompt(rt),
+        yes,
+        &slug.to_string(),
+        format!(
             "deleting {slug} cannot be undone, and there is no terminal to confirm on; pass --yes"
-        ))));
-    }
-    let typed = support::interact::ask(&format!("Type {slug} to confirm deletion"), None)?;
-    if typed.trim() != slug.to_string() {
-        return Err(gitea_core::Error::new(gitea_core::ErrorKind::Cancelled));
-    }
-    Ok(())
+        ),
+    )
 }

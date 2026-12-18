@@ -219,12 +219,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// `codeberg.org` is offered as the default because it is the largest public Gitea and the
 /// answer for anyone trying `gea` out; a self-hosted user types over it.
 fn ask_host() -> Result<String> {
-    support::interact::prompted(
-        "--host",
-        inquire::Text::new("Gitea instance:")
-            .with_default("codeberg.org")
-            .with_help_message("a hostname, host:port, or a URL for a subpath install")
-            .prompt(),
+    support::interact::ask_with_help(
+        "Gitea instance:",
+        Some("codeberg.org"),
+        Some("a hostname, host:port, or a URL for a subpath install"),
     )
 }
 
@@ -265,14 +263,7 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
     );
     drop(err);
 
-    let t = support::interact::prompted(
-        "the token",
-        inquire::Password::new("Paste your token:")
-            .without_confirmation()
-            .with_display_mode(inquire::PasswordDisplayMode::Masked)
-            .with_help_message("input is masked")
-            .prompt(),
-    )?;
+    let t = support::interact::secret_with_help("Paste your token:", Some("input is masked"))?;
     let t = t.trim().to_owned();
     if t.is_empty() {
         return Err(support::usage("no token was entered"));

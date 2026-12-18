@@ -277,11 +277,7 @@ pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
     if !may_prompt(rt.config(), Some(rt.host().as_str())) {
         return Err(usage(format!("{question}; pass {flag}")));
     }
-    inquire::Password::new(question)
-        .without_confirmation()
-        .with_display_mode(inquire::PasswordDisplayMode::Masked)
-        .prompt()
-        .map_err(|e| usage(format!("{question}: {e}")))
+    crate::cmd::support::interact::secret(question)
 }
 
 // --------------------------------------------------------------------------------- pagination

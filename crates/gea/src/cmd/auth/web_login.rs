@@ -216,11 +216,10 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     );
     drop(err);
 
-    let pasted = support::interact::prompted(
-        "the redirect URL",
-        inquire::Text::new("Redirect URL:")
-            .with_help_message("the whole URL, starting http://127.0.0.1:")
-            .prompt(),
+    let pasted = support::interact::ask_with_help(
+        "Redirect URL:",
+        None,
+        Some("the whole URL, starting http://127.0.0.1:"),
     )?;
 
     // Same parser as the listener, so a pasted URL and a real request cannot disagree.

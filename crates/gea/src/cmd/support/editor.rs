@@ -165,16 +165,7 @@ pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
     };
     // Bound to a local: `with_editor_command` borrows for the builder's lifetime.
     let command = std::ffi::OsString::from(editor);
-    super::interact::prompted(
-        "the body",
-        inquire::Editor::new("Body")
-            .with_editor_command(&command)
-            .with_predefined_text(seed)
-            // `.md` so the editor turns on markdown highlighting; a body is markdown everywhere
-            // in Gitea, and `Fixes #123` linking is a markdown-adjacent habit.
-            .with_file_extension(".md")
-            .prompt(),
-    )
+    super::interact::edit_text(&command, seed)
 }
 
 #[cfg(test)]

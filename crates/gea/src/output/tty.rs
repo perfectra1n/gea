@@ -94,11 +94,17 @@ impl Default for Term {
     }
 }
 
+/// Whether stdout really is a terminal, ignoring `GEA_FORCE_TTY` — for a decision about where a
+/// secret may be written, where a request for terminal *rendering* must not count.
+pub fn stdout_is_terminal() -> bool {
+    std::io::stdout().is_terminal()
+}
+
 impl Term {
     /// Detect from the real process: stdout's TTY-ness, the real window size, and the real
     /// environment.
     pub fn detect() -> Self {
-        let real_tty = std::io::stdout().is_terminal();
+        let real_tty = stdout_is_terminal();
         Self::detect_with(&SysEnv, real_tty, real_width())
     }
 
