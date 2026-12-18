@@ -28,6 +28,7 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
+use gitea_core::types::sha::abbreviate;
 use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 
 use crate::args::YesArg;
@@ -535,7 +536,7 @@ pub(crate) fn render_revisions(
     for c in commits {
         let author = c.author.as_ref();
         t.row([
-            short_sha(&c.sha),
+            abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned(),
             porcelain::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
             porcelain::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
             porcelain::dash(&first_line(&c.message)),
@@ -594,9 +595,9 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").trim().to_owned()
 }
 
-fn short_sha(sha: &str) -> String {
-    sha.chars().take(8).collect()
-}
+/// How many digits of a revision the wiki's table shows: one more than elsewhere, as the
+/// table has always shown them.
+const WIKI_SHA_WIDTH: usize = 8;
 
 /// A git commit date (`2026-09-12T14:03:00+02:00`) trimmed to `2026-09-12 14:03`.
 ///

@@ -28,8 +28,9 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_core::error::{Error, Result};
 use gitea_core::http::{Accept, Part, Progress, Request};
-use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::ReleaseId;
+use gitea_core::types::sha::abbreviate;
+use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::{Attachment, Release};
 
 use crate::args::YesArg;
@@ -484,7 +485,7 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
             .as_ref()
             .map(|c| c.message.lines().next().unwrap_or_default().to_owned())
             .unwrap_or_default();
-        let short: String = commit.sha.chars().take(7).collect();
+        let short = abbreviate(&commit.sha, CommitSha::SHORT);
         notes.push_str(&format!("- {subject} ({short})\n"));
     }
     if compare.commits.is_empty() {
