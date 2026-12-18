@@ -84,9 +84,75 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        use ErrorKind::*;
         match &*self.kind {
-            ErrorKind::Io(e) => Some(e),
-            _ => None,
+            // The one variant that wraps another error rather than describing one.
+            Io(e) => Some(e),
+            // Every other variant carries its cause as text (a server message, git's stderr, a
+            // decoder's complaint), already rendered into the advice; there is no error value
+            // behind it to chain to. Listed, not wildcarded, so a variant that does gain one is
+            // wired here when it is added.
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | Timeout { .. }
+            | Proxy { .. }
+            | NoHostConfigured
+            | UnknownHost { .. }
+            | NotAuthenticated { .. }
+            | WebSessionMissing { .. }
+            | WebSessionExpired { .. }
+            | WebLoginFailed { .. }
+            | WebAuthnRequired { .. }
+            | TokenRejected { .. }
+            | InsufficientScope { .. }
+            | TwoFactorRequired { .. }
+            | KeyringUnavailable { .. }
+            | CredFilePermissions { .. }
+            | TlsVerificationDisabled
+            | InsecureRedirectRefused { .. }
+            | OauthNotSupported { .. }
+            | OauthAuthorizationDenied { .. }
+            | OauthStateMismatch { .. }
+            | OauthCallbackUnavailable { .. }
+            | OauthTokenExchangeFailed { .. }
+            | OauthEntropyUnavailable { .. }
+            | OauthRefreshFailed { .. }
+            | NotAGitRepo
+            | RepoNotResolved { .. }
+            | AmbiguousRemote { .. }
+            | RemoteHostUnknown { .. }
+            | RepoNotFound { .. }
+            | ResourceNotFound { .. }
+            | RouteNotFound { .. }
+            | Conflict { .. }
+            | Validation { .. }
+            | QuotaExceeded { .. }
+            | Archived { .. }
+            | StateConflict { .. }
+            | ChecksPending { .. }
+            | ChecksFailed { .. }
+            | RunFailed { .. }
+            | CiFailed { .. }
+            | CiPending { .. }
+            | CiNoRuns { .. }
+            | PaginationDidNotTerminate { .. }
+            | RateLimited { .. }
+            | Forbidden { .. }
+            | ServerError { .. }
+            | UnexpectedStatus { .. }
+            | Decode { .. }
+            | Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | PathNotFound { .. }
+            | GitFailed { .. }
+            | AgitRefused { .. }
+            | UpdateAvailable { .. }
+            | Upgrade(_)
+            | Cancelled
+            | DryRunWithheld { .. } => None,
         }
     }
 }
@@ -964,10 +1030,53 @@ impl ErrorKind {
             DryRunWithheld { .. } => 0,
 
             // 1 is the honest answer for the rest: something the user asked for did not happen,
-            // and no finer-grained code would tell a script anything it could act on.
-            // `StateConflict`, `RunFailed`, `CiFailed` and `GitFailed` all land here alongside
-            // `Conflict`.
-            _ => 1,
+            // and no finer-grained code would tell a script anything it could act on. Listed
+            // rather than caught by a wildcard, so a new variant is placed on purpose.
+            //
+            // Settled refusals and failures of what was asked for.
+            Conflict { .. }
+            | Validation { .. }
+            | QuotaExceeded { .. }
+            | Archived { .. }
+            | StateConflict { .. }
+            | Forbidden { .. }
+            | UnexpectedStatus { .. }
+            | ChecksFailed { .. }
+            | RunFailed { .. }
+            | CiFailed { .. }
+            | GitFailed { .. }
+            | AgitRefused { .. } => 1,
+            // A credential store or web session that needs attention, which is not the
+            // token-was-refused condition 4 reports.
+            WebSessionMissing { .. }
+            | WebSessionExpired { .. }
+            | WebLoginFailed { .. }
+            | WebAuthnRequired { .. }
+            | KeyringUnavailable { .. }
+            | CredFilePermissions { .. } => 1,
+            // Certificate verification turned off: a warning about it, or a redirect it would
+            // not follow to another origin.
+            TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
+            // The repository context could not be settled from the checkout.
+            NotAGitRepo
+            | RepoNotResolved { .. }
+            | AmbiguousRemote { .. }
+            | RemoteHostUnknown { .. } => 1,
+            // Something local went wrong: a reply that would not decode, the filesystem.
+            Decode { .. } | Io(_) => 1,
+            // An upgrade refusal, or a failure after the download, left the binary as it was.
+            Upgrade(
+                UpgradeProblem::NoRelease { .. }
+                | UpgradeProblem::UnsupportedPlatform { .. }
+                | UpgradeProblem::PredatesSelfUpdate { .. }
+                | UpgradeProblem::NoSuchRelease { .. }
+                | UpgradeProblem::ChecksumMismatch { .. }
+                | UpgradeProblem::Unusable { .. }
+                | UpgradeProblem::NotWritable { .. }
+                | UpgradeProblem::CargoManaged { .. }
+                | UpgradeProblem::ContainerImage { .. }
+                | UpgradeProblem::Replace { .. },
+            ) => 1,
         }
     }
 

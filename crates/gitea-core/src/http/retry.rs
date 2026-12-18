@@ -182,17 +182,7 @@ impl RetryPolicy {
         if attempt >= self.max || !replayable || !is_idempotent(method) {
             return Decision::Fail;
         }
-        let retryable = match kind {
-            ErrorKind::Dns { .. } | ErrorKind::Connect { .. } => true,
-            // A TLS failure is the certificate or the protocol, and neither changes between
-            // attempts: retrying only delays the same answer.
-            ErrorKind::Tls { .. } => false,
-            ErrorKind::Timeout { phase, .. } => {
-                matches!(phase, Phase::Connect | Phase::Headers)
-            }
-            _ => false,
-        };
-        if retryable {
+        if transport_retryable(kind) {
             Decision::Retry {
                 after: self.backoff(attempt, jitter_sample),
                 reason: RetryReason::Transport,
@@ -212,6 +202,91 @@ impl RetryPolicy {
         let base = self.base.saturating_mul(1u32 << exp).min(self.max_backoff);
         let factor = 1.0 + self.jitter * (2.0 * jitter_sample.clamp(0.0, 1.0) - 1.0);
         Duration::from_secs_f64((base.as_secs_f64() * factor).max(0.0)).min(self.max_backoff)
+    }
+}
+
+/// Whether a transport failure of this kind can go differently on a second attempt.
+///
+/// Exhaustive with no catch-all on purpose: a new [`ErrorKind`] does not compile until someone
+/// has decided whether the transport may repeat a request over it.
+fn transport_retryable(kind: &ErrorKind) -> bool {
+    use ErrorKind::*;
+    match kind {
+        // Nothing reached the server: a resolver hiccup or a refused connection can clear.
+        Dns { .. } | Connect { .. } => true,
+        // No response bytes yet, so the request was not answered. A body timeout was: the
+        // server accepted and replied, and repeating it would repeat the side effect.
+        Timeout { phase, .. } => matches!(phase, Phase::Connect | Phase::Headers),
+        // The certificate, the protocol or the proxy configuration: none of them changes
+        // between attempts, so a retry only delays the same answer.
+        Tls { .. } | Proxy { .. } => false,
+        // A refused cross-origin redirect is refused again on every attempt; the warning is not
+        // a transport failure at all.
+        InsecureRedirectRefused { .. } | TlsVerificationDisabled => false,
+
+        // HTTP answers. `on_status` decides these from the status code, before they are
+        // classified; once classified, the server's answer is settled.
+        RepoNotFound { .. }
+        | ResourceNotFound { .. }
+        | RouteNotFound { .. }
+        | Conflict { .. }
+        | Validation { .. }
+        | QuotaExceeded { .. }
+        | Archived { .. }
+        | StateConflict { .. }
+        | RateLimited { .. }
+        | Forbidden { .. }
+        | ServerError { .. }
+        | UnexpectedStatus { .. }
+        | Decode { .. }
+        | PaginationDidNotTerminate { .. } => false,
+
+        // Configuration and credentials: the same request fails the same way until the user
+        // changes something.
+        NoHostConfigured
+        | UnknownHost { .. }
+        | NotAuthenticated { .. }
+        | WebSessionMissing { .. }
+        | WebSessionExpired { .. }
+        | WebLoginFailed { .. }
+        | WebAuthnRequired { .. }
+        | TokenRejected { .. }
+        | InsufficientScope { .. }
+        | TwoFactorRequired { .. }
+        | KeyringUnavailable { .. }
+        | CredFilePermissions { .. }
+        | OauthNotSupported { .. }
+        | OauthAuthorizationDenied { .. }
+        | OauthStateMismatch { .. }
+        | OauthCallbackUnavailable { .. }
+        | OauthTokenExchangeFailed { .. }
+        | OauthEntropyUnavailable { .. }
+        | OauthRefreshFailed { .. } => false,
+
+        // Local: the repository context, the command line, git, the filesystem, a settled
+        // outcome, or a write `--dry-run` withheld. None of them is a request to repeat.
+        NotAGitRepo
+        | RepoNotResolved { .. }
+        | AmbiguousRemote { .. }
+        | RemoteHostUnknown { .. }
+        | ChecksPending { .. }
+        | ChecksFailed { .. }
+        | RunFailed { .. }
+        | CiFailed { .. }
+        | CiPending { .. }
+        | CiNoRuns { .. }
+        | Usage(_)
+        | UnknownJsonField { .. }
+        | JqCompile { .. }
+        | Template { .. }
+        | PathNotFound { .. }
+        | GitFailed { .. }
+        | AgitRefused { .. }
+        | UpdateAvailable { .. }
+        | Upgrade(_)
+        | Io(_)
+        | Cancelled
+        | DryRunWithheld { .. } => false,
     }
 }
 
