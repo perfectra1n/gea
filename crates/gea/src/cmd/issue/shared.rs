@@ -61,7 +61,7 @@ use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use gitea_core::types::{RepoSlug, Timestamp};
+use gitea_core::types::{HexColor, RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 use serde_json::Value;
@@ -373,29 +373,20 @@ pub fn date(ts: Option<Timestamp>) -> String {
 
 /// A label's name, painted in the label's own colour on a colour terminal.
 ///
-/// Gitea stores the colour as `RRGGBB` (sometimes with a leading `#`). It is applied as a
+/// Gitea stores the colour as `RRGGBB` or `RGB` (sometimes with a leading `#`); anything else,
+/// such as a name, leaves the label plain rather than failing. It is applied as a
 /// **foreground** colour: as a background it would be unreadable against half the themes in
 /// use, since Gitea does not record whether the label was designed for a light or dark one.
 pub fn label_chip(term: &Term, label: &Label) -> String {
-    match (term.color, rgb(&label.color)) {
-        (true, Some((r, g, b))) => {
+    match (term.color, label.color.parse::<HexColor>()) {
+        (true, Ok(color)) => {
+            let (r, g, b) = color.rgb();
             let style = anstyle::Style::new()
                 .fg_color(Some(anstyle::Color::Rgb(anstyle::RgbColor(r, g, b))));
             output::color::paint(term, style, &label.name)
         }
         _ => label.name.clone(),
     }
-}
-
-/// `#e11d21` or `e11d21` into components. `None` for anything else, so a server that starts
-/// sending names instead of hex degrades to plain text rather than to a panic.
-fn rgb(color: &str) -> Option<(u8, u8, u8)> {
-    let hex = color.trim().trim_start_matches('#');
-    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-    Some((byte(0)?, byte(2)?, byte(4)?))
 }
 
 /// A very small markdown renderer for terminal detail views.
@@ -967,13 +958,21 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
     }
 
+    /// Bug this prevents: a label created with a three-digit colour (`-c f00`, which Gitea
+    /// accepts) printed uncoloured, because only six digits were read.
     #[test]
-    fn label_colours_are_parsed_with_or_without_a_hash_and_never_panic() {
-        assert_eq!(rgb("#e11d21"), Some((0xe1, 0x1d, 0x21)));
-        assert_eq!(rgb("e11d21"), Some((0xe1, 0x1d, 0x21)));
-        assert_eq!(rgb("red"), None);
-        assert_eq!(rgb(""), None);
-        assert_eq!(rgb("#12345"), None);
+    fn label_chips_are_painted_in_three_or_six_digit_colours_and_never_panic() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let chip = |color: &str| {
+            let label = Label { name: "bug".into(), color: color.into(), ..Label::default() };
+            label_chip(&term, &label)
+        };
+        assert_eq!(chip("#e11d21"), "\x1b[38;2;225;29;33mbug\x1b[0m");
+        assert_eq!(chip("e11d21"), chip("#e11d21"));
+        assert_eq!(chip("f00"), "\x1b[38;2;255;0;0mbug\x1b[0m");
+        assert_eq!(chip("red"), "bug");
+        assert_eq!(chip(""), "bug");
+        assert_eq!(chip("#12345"), "bug");
     }
 
     /// A piped body must be byte-identical to what the server holds: a script doing
