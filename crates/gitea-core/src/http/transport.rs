@@ -25,6 +25,7 @@ use http::{HeaderMap, Method, StatusCode};
 
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
+use crate::config::hosts;
 use crate::error::{Error, ErrorKind, Phase, Result};
 
 /// A stream of response body chunks.
@@ -553,12 +554,12 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     parts.join(": ")
 }
 
+/// `host[:port]` as the host and the port, with `0` for no port or one that does not parse:
+/// the error names the host either way, and `0` reads as "not given".
 fn split_port(authority: &str) -> (String, u16) {
-    match authority.rsplit_once(':') {
-        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => {
-            (h.to_owned(), p.parse().unwrap_or(0))
-        }
-        _ => (authority.to_owned(), 0),
+    match hosts::split_port(authority) {
+        Ok((h, port)) => (h.to_owned(), port.unwrap_or(0)),
+        Err(_) => (authority.to_owned(), 0),
     }
 }
 
@@ -1027,5 +1028,7 @@ mod tests {
         assert_eq!(host_of("https://a:b@git.example.org/x"), "git.example.org");
         assert_eq!(split_port("localhost:3000"), ("localhost".to_owned(), 3000));
         assert_eq!(split_port("git.example.org"), ("git.example.org".to_owned(), 0));
+        assert_eq!(split_port("[::1]:3000"), ("[::1]".to_owned(), 3000));
+        assert_eq!(split_port("host:junk"), ("host:junk".to_owned(), 0));
     }
 }
