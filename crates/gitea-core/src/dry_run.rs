@@ -358,76 +358,278 @@ fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
-/// `git` subcommands that never change the repository, whatever their arguments.
-const READ_SUBCOMMANDS: &[&str] = &[
-    "cat-file",
-    "check-ref-format",
-    "describe",
-    "diff",
-    "for-each-ref",
-    "log",
-    "ls-files",
-    "ls-remote",
-    "merge-base",
-    "name-rev",
-    "rev-list",
-    "rev-parse",
-    "show",
-    "show-ref",
-    "status",
-    "var",
+/// What a read-only form of one `git` subcommand may carry.
+struct ReadForm {
+    sub: &'static str,
+    /// Options it may take. An entry ending in `=` matches any `--opt=value`; anything not
+    /// listed makes the invocation a write, however harmless it might be.
+    flags: &'static [&'static str],
+    positionals: Positionals,
+}
+
+/// Which non-option words a read-only form may carry.
+#[derive(Clone, Copy)]
+enum Positionals {
+    /// Revisions, ranges, paths, patterns: none of them writes.
+    Any,
+    /// At most this many (`symbolic-ref NAME` reads; `symbolic-ref NAME REF` writes).
+    AtMost(usize),
+    /// A remote and refspecs, none naming a local destination (`src:dst` writes `dst`).
+    NoLocalDestination,
+}
+
+/// Every read-only form gea, or anything built on its `GitCtx`, is allowed to run during a dry
+/// run. An allowlist of options per subcommand rather than a denylist of writing ones: git
+/// grows options (`diff --output`, `fetch --unshallow`) faster than a denylist could follow,
+/// and an unknown option costs a dry run its preview where a missed one would break its promise.
+const READ_FORMS: &[ReadForm] = &[
+    ReadForm {
+        sub: "rev-parse",
+        flags: &[
+            "--git-dir",
+            "--show-toplevel",
+            "--is-inside-work-tree",
+            "--verify",
+            "--quiet",
+            "-q",
+            "--abbrev-ref",
+            "--short",
+            "--short=",
+            "--symbolic-full-name",
+        ],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "symbolic-ref",
+        flags: &["--quiet", "-q", "--short"],
+        positionals: Positionals::AtMost(1),
+    },
+    ReadForm {
+        sub: "merge-base",
+        flags: &["--is-ancestor", "--all", "--fork-point", "--octopus", "--independent"],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "status",
+        flags: &[
+            "--porcelain",
+            "--porcelain=",
+            "-s",
+            "--short",
+            "-b",
+            "--branch",
+            "-z",
+            "--untracked-files=",
+        ],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "log",
+        flags: &[
+            "--reverse",
+            "--no-merges",
+            "--first-parent",
+            "--pretty=",
+            "--format=",
+            "--oneline",
+            "--max-count=",
+            "--abbrev-commit",
+            "--no-decorate",
+            "--no-color",
+            "--date=",
+            "-z",
+        ],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "diff",
+        flags: &[
+            "--name-only",
+            "--name-status",
+            "--stat",
+            "--numstat",
+            "--shortstat",
+            "--quiet",
+            "--exit-code",
+            "--no-color",
+            "--no-ext-diff",
+            "--patch",
+            "-p",
+            "--binary",
+            "--cached",
+            "--staged",
+            "-z",
+        ],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "show",
+        flags: &[
+            "--format=",
+            "--pretty=",
+            "--no-patch",
+            "-s",
+            "--stat",
+            "--name-only",
+            "--oneline",
+            "--quiet",
+            "--no-color",
+        ],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "rev-list",
+        flags: &[
+            "--count",
+            "--reverse",
+            "--no-merges",
+            "--first-parent",
+            "--max-count=",
+            "--left-right",
+        ],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "for-each-ref",
+        flags: &["--format=", "--sort=", "--count=", "--points-at=", "--contains=", "--merged="],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "ls-remote",
+        flags: &["--heads", "--tags", "--refs", "--quiet", "-q", "--exit-code", "--symref"],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "show-ref",
+        flags: &["--verify", "--quiet", "-q", "--heads", "--tags", "--hash", "-s"],
+        positionals: Positionals::Any,
+    },
+    ReadForm { sub: "cat-file", flags: &["-t", "-s", "-e", "-p"], positionals: Positionals::Any },
+    ReadForm {
+        sub: "ls-files",
+        flags: &["--cached", "-c", "--others", "-o", "--exclude-standard", "--error-unmatch", "-z"],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "describe",
+        flags: &["--tags", "--always", "--abbrev=", "--exact-match", "--long"],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "name-rev",
+        flags: &["--name-only", "--no-undefined"],
+        positionals: Positionals::Any,
+    },
+    ReadForm {
+        sub: "check-ref-format",
+        flags: &["--branch", "--normalize", "--allow-onelevel"],
+        positionals: Positionals::Any,
+    },
+    ReadForm { sub: "var", flags: &[], positionals: Positionals::Any },
+    ReadForm {
+        sub: "branch",
+        flags: &[
+            "--show-current",
+            "--list",
+            "-l",
+            "-a",
+            "--all",
+            "-r",
+            "--remotes",
+            "-v",
+            "-vv",
+            "--format=",
+            "--sort=",
+        ],
+        positionals: Positionals::AtMost(0),
+    },
+    // A fetch moves only remote-tracking refs, the way a GET moves only bytes — unless a refspec
+    // names a local destination. `--prune`, `--tags`, `--depth`, `--unshallow` and the rest are
+    // not listed, so each is a write.
+    ReadForm {
+        sub: "fetch",
+        flags: &["--quiet", "-q", "--no-tags", "--progress"],
+        positionals: Positionals::NoLocalDestination,
+    },
 ];
 
 /// Whether `argv` (the arguments after `git`) only reads.
 ///
-/// An allowlist: a subcommand this does not know is a write. Wrongly withholding a read costs a
-/// dry run its preview; wrongly running a write breaks the promise the flag makes.
+/// An allowlist all the way down: a subcommand, an option, or a shape of positional this does
+/// not know is a write. Wrongly withholding a read costs a dry run its preview; wrongly running
+/// a write breaks the promise the flag makes.
 pub fn git_reads_only(argv: &[OsString]) -> bool {
     let words: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let rest = skip_global_options(&words);
     let Some((sub, args)) = rest.split_first() else { return true };
-    let positional = || args.iter().filter(|a| !a.starts_with('-')).count();
-    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_str()));
     match sub.as_str() {
-        s if READ_SUBCOMMANDS.contains(&s) => true,
-        // `symbolic-ref NAME` reads; `symbolic-ref NAME REF` writes.
-        "symbolic-ref" => positional() <= 1 && !has(&["-d", "--delete"]),
-        "config" => {
-            has(&["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"])
-                || args.first().is_some_and(|a| a == "get" || a == "list")
+        "config" => config_reads_only(args),
+        "remote" => {
+            args.first().is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "get-url"))
+                && args.iter().skip(1).all(|a| !a.starts_with('-') || a == "--push" || a == "--all")
         }
-        "remote" => args
-            .first()
-            .is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "get-url" | "show")),
-        "branch" | "tag" => {
-            positional() == 0
-                && !has(&[
-                    "-d",
-                    "-D",
-                    "--delete",
-                    "-m",
-                    "-M",
-                    "--move",
-                    "-c",
-                    "-C",
-                    "--copy",
-                    "-f",
-                    "--force",
-                    "-u",
-                    "--set-upstream-to",
-                    "--unset-upstream",
-                    "--edit-description",
-                ])
+        "worktree" => {
+            args.first().is_some_and(|a| a == "list")
+                && args.iter().skip(1).all(|a| matches!(a.as_str(), "--porcelain" | "-v" | "-z"))
         }
-        "worktree" => args.first().is_some_and(|a| a == "list"),
-        // A fetch only moves remote-tracking refs, like a GET only moves bytes. A refspec with a
-        // destination writes a local ref, and `--prune` deletes some: both are writes.
-        "fetch" => {
-            !has(&["--prune", "-p"])
-                && !args.iter().skip(1).any(|a| a.contains(':') && !a.contains("://"))
+        "tag" => {
+            let listing = args.iter().any(|a| a == "-l" || a == "--list");
+            args.iter().all(|a| {
+                if a.starts_with('-') {
+                    matches!(a.as_str(), "-l" | "--list")
+                        || a.starts_with("--sort=")
+                        || a.starts_with("--format=")
+                } else {
+                    listing
+                }
+            })
         }
-        _ => false,
+        other => {
+            READ_FORMS.iter().find(|f| f.sub == other).is_some_and(|form| form_allows(form, args))
+        }
     }
+}
+
+fn form_allows(form: &ReadForm, args: &[String]) -> bool {
+    let (flags, positionals): (Vec<&String>, Vec<&String>) =
+        args.iter().partition(|a| a.starts_with('-') && a.len() > 1);
+    let flag_ok = |a: &str| {
+        form.flags.iter().any(|f| if f.ends_with('=') { a.starts_with(f) } else { a == *f })
+    };
+    if !flags.iter().all(|a| flag_ok(a)) {
+        return false;
+    }
+    match form.positionals {
+        Positionals::Any => true,
+        Positionals::AtMost(n) => positionals.len() <= n,
+        Positionals::NoLocalDestination => {
+            positionals.iter().skip(1).all(|p| !(p.contains(':') && !p.contains("://")))
+        }
+    }
+}
+
+/// `git config` reads only with a get or list action, and only read-only modifiers beside it.
+fn config_reads_only(args: &[String]) -> bool {
+    const GETS: &[&str] = &["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"];
+    const MODIFIERS: &[&str] = &[
+        "--local",
+        "--global",
+        "--system",
+        "--null",
+        "-z",
+        "--name-only",
+        "--includes",
+        "--show-origin",
+        "--show-scope",
+    ];
+    let mut flags = args.iter().filter(|a| a.starts_with('-'));
+    let has_get = args.iter().any(|a| GETS.contains(&a.as_str()));
+    has_get
+        && flags.all(|a| {
+            GETS.contains(&a.as_str())
+                || MODIFIERS.contains(&a.as_str())
+                || a.starts_with("--type=")
+        })
 }
 
 /// Drop `git`'s own options (`-C dir`, `-c k=v`, `--no-pager`, …) to reach the subcommand.
@@ -549,6 +751,14 @@ mod tests {
             &["fetch", "origin", "main"],
             &["fetch", "https://h/o/r.git", "main"],
             &["worktree", "list"],
+            &["status", "--porcelain"],
+            &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
+            &["merge-base", "--is-ancestor", "a", "b"],
+            &["rev-parse", "--verify", "--quiet", "abc^{commit}"],
+            &["config", "--get-regexp", "remote\\..*\\.url"],
+            &["remote", "get-url", "origin"],
+            &["fetch", "--quiet", "origin"],
+            &["tag", "--list", "v*"],
         ];
         let writes: &[&[&str]] = &[
             &["push", "origin", "main"],
@@ -566,6 +776,25 @@ mod tests {
             &["merge", "--ff-only", "x"],
             &["submodule", "update"],
             &["frobnicate"],
+            // Options that make a read-looking command write, each one a reason the classifier
+            // is an allowlist of options rather than of subcommands.
+            &["fetch", "-P", "origin"],
+            &["fetch", "--prune-tags", "origin"],
+            &["fetch", "--tags", "origin"],
+            &["fetch", "--depth=1", "origin"],
+            &["fetch", "--unshallow", "origin"],
+            &["fetch", "--deepen=2", "origin"],
+            &["fetch", "--shallow-since=2020-01-01", "origin"],
+            &["fetch", "--force", "origin", "main"],
+            &["diff", "--output=/tmp/x", "a", "b"],
+            &["diff", "--output", "/tmp/x"],
+            &["log", "--output=/tmp/x"],
+            &["config", "--get", "x", "--unset"],
+            &["config", "user.name", "x"],
+            &["remote", "set-url", "origin", "u"],
+            &["tag", "v1"],
+            &["worktree", "list", "--frob"],
+            &["symbolic-ref", "--delete", "HEAD"],
         ];
         for argv in reads {
             assert!(git_reads_only(&os(argv)), "{argv:?} reads");
