@@ -182,10 +182,19 @@ fn parse_wanted(raw: &str) -> Result<Version> {
     })
 }
 
+/// Printed when `--insecure-skip-tls-verify` is given to `gea upgrade`, which never honours it.
+const INSECURE_FLAG_IGNORED: &str = "note: gea upgrade always verifies GitHub's TLS certificate; \
+     --insecure-skip-tls-verify applies only to connections to a Gitea instance";
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Field discovery and a malformed version both answer before anything else is looked at.
     let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
     let wanted = args.version.as_deref().map(parse_wanted).transpose()?;
+    if globals.insecure_skip_tls_verify {
+        // Said, not silently ignored: the flag is for a self-hosted instance's certificate, and
+        // the binary this downloads and runs must come from a verified GitHub connection.
+        support::warn(INSECURE_FLAG_IGNORED);
+    }
 
     let exe = place::real_path(&std::env::current_exe()?)?;
     let job = Job {
