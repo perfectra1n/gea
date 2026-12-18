@@ -61,6 +61,40 @@ impl Error {
         self
     }
 
+    /// Re-point a 404 at the thing the user named, keeping the request and the server's words.
+    ///
+    /// The classifier only knows the path: it cannot know that `/releases/tags/v9` was a tag the
+    /// user typed. A [`ErrorKind::ResourceNotFound`] or [`ErrorKind::RouteNotFound`] becomes a
+    /// `ResourceNotFound` for `kind` and `id`, with its request context and any server message
+    /// intact; every other error, a missing repository included, passes through unchanged.
+    pub fn retarget_not_found(
+        mut self,
+        kind: Resource,
+        id: impl fmt::Display,
+        slug: Option<&RepoSlug>,
+    ) -> Self {
+        let server_message = match &mut *self.kind {
+            ErrorKind::ResourceNotFound { server_message, .. } => server_message.take(),
+            ErrorKind::RouteNotFound { .. } => None,
+            _ => return self,
+        };
+        *self.kind = ErrorKind::ResourceNotFound {
+            kind,
+            id: id.to_string(),
+            slug: slug.cloned(),
+            server_message,
+        };
+        self
+    }
+
+    /// Whether the server answered that the thing asked for, or its endpoint, is not there.
+    ///
+    /// A missing *repository* is not included: an explanation written for a missing object
+    /// would hide that the repository itself could not be reached.
+    pub fn is_not_found(&self) -> bool {
+        matches!(*self.kind, ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. })
+    }
+
     pub fn kind(&self) -> &ErrorKind {
         &self.kind
     }
@@ -1226,6 +1260,82 @@ mod tests {
     fn error_is_two_pointers_wide() {
         assert_eq!(std::mem::size_of::<Error>(), 2 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<Result<(), Error>>(), 2 * std::mem::size_of::<usize>());
+    }
+
+    fn served(kind: ErrorKind) -> Error {
+        Error::new(kind).with_ctx(RequestCtx {
+            host: Some("git.example.org".into()),
+            method: Some("GET".into()),
+            path: Some("/api/v1/repos/o/r/releases/tags/v9".into()),
+            status: Some(404),
+            ..RequestCtx::default()
+        })
+    }
+
+    /// Bug this prevents: re-pointing a 404 at what the user typed dropped the request, so the
+    /// message lost its `request:` line, and dropped the server's sentence with it.
+    #[test]
+    fn retargeting_a_not_found_keeps_the_request_and_the_servers_words() {
+        let e = served(ErrorKind::ResourceNotFound {
+            kind: Resource::Tag,
+            id: "v9".into(),
+            slug: None,
+            server_message: Some("release tag does not exist".into()),
+        })
+        .with_hint("check the tag.");
+        let slug = RepoSlug::new("o", "r");
+        let e = e.retarget_not_found(Resource::Release, "v9", Some(&slug));
+        let ErrorKind::ResourceNotFound { kind, id, slug: s, server_message } = e.kind() else {
+            panic!("expected ResourceNotFound, got {:?}", e.kind());
+        };
+        assert_eq!((*kind, id.as_str(), s.as_ref()), (Resource::Release, "v9", Some(&slug)));
+        assert_eq!(server_message.as_deref(), Some("release tag does not exist"));
+        assert_eq!(e.ctx.host.as_deref(), Some("git.example.org"));
+        assert_eq!(e.ctx.status, Some(404));
+        assert_eq!(e.ctx.hint.as_deref(), Some("check the tag."));
+        assert_eq!(e.exit_code(), 5);
+    }
+
+    #[test]
+    fn retargeting_a_missing_route_names_the_object_and_anything_else_passes_through() {
+        let route = served(ErrorKind::RouteNotFound {
+            method: "GET".into(),
+            path: "/x".into(),
+            instance: None,
+        });
+        assert!(route.is_not_found());
+        let e = route.retarget_not_found(Resource::Release, "v9", None);
+        assert!(matches!(
+            e.kind(),
+            ErrorKind::ResourceNotFound { kind: Resource::Release, server_message: None, .. }
+        ));
+        assert_eq!(e.ctx.status, Some(404));
+
+        let repo = served(ErrorKind::RepoNotFound {
+            slug: "o/r".into(),
+            host: "git.example.org".into(),
+            login: None,
+            probed: true,
+            server_message: None,
+        });
+        assert!(!repo.is_not_found(), "a missing repository is not a missing object");
+        let e = repo.retarget_not_found(Resource::Release, "v9", None);
+        assert!(matches!(e.kind(), ErrorKind::RepoNotFound { .. }), "{:?}", e.kind());
+
+        let other = served(ErrorKind::Forbidden { server_message: "no".into() });
+        let e = other.retarget_not_found(Resource::Release, "v9", None);
+        assert!(matches!(e.kind(), ErrorKind::Forbidden { .. }));
+    }
+
+    #[test]
+    fn a_hint_does_not_change_the_exit_code() {
+        let e = served(ErrorKind::ResourceNotFound {
+            kind: Resource::Issue,
+            id: "42".into(),
+            slug: None,
+            server_message: None,
+        });
+        assert_eq!(e.with_hint("time tracking may be off.").exit_code(), 5);
     }
 
     #[test]
