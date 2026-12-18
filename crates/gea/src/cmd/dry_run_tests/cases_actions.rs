@@ -1,9 +1,134 @@
 //! Dry-run cases for `run`, `ci`, `workflow`, `secret`, `variable` and `package`. See the module docs in `mod.rs`.
 
-#[allow(unused_imports)] // filled in group by group
 use super::{Case, checkout, no_checkout};
 
-pub const CASES: &[Case] = &[];
+/// Run 6442 of `o/r`: finished, failed, and so eligible for every kind of rerun.
+const RUN: &str = r#"{"id":6442,"run_number":12,"status":"completed","conclusion":"failure","path":"ci.yml@refs/heads/main","event":"push","head_sha":"f36d1a7c0ffee0000000000000000000000000aa"}"#;
+
+/// The jobs of run 6442, for `--job`.
+const JOBS: &str = r#"{"total_count":1,"jobs":[{"id":901,"run_id":6442,"name":"build","status":"completed","conclusion":"failure"}]}"#;
+
+/// The full SHA `gea ci` resolves to, given as it is so no lookup is needed.
+const SHA: &str = "f36d1a7c0ffee0000000000000000000000000aa";
+
+/// The runs for [`SHA`], answering `gea ci`'s `head_sha` scan: one failed run.
+const RUNS_FOR_SHA: &str = r#"{"total_count":1,"workflow_runs":[{"id":6442,"run_number":12,"status":"completed","conclusion":"failure","path":"ci.yml@refs/heads/main","event":"push","head_sha":"f36d1a7c0ffee0000000000000000000000000aa"}]}"#;
+
+const PACKAGE: &str = r#"{"id":3,"name":"mycrate","version":"1.0.0","type":"cargo"}"#;
+
+pub const CASES: &[Case] = &[
+    // ---------------------------------------------------------------------------------- run
+    Case {
+        argv: &["run", "rerun", "6442", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6442", RUN)],
+        git: checkout,
+    },
+    Case {
+        argv: &["run", "rerun", "6442", "--failed", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6442", RUN)],
+        git: checkout,
+    },
+    Case {
+        argv: &["run", "rerun", "6442", "--job", "build", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/actions/runs/6442", RUN),
+            ("/api/v1/repos/o/r/actions/runs/6442/jobs", JOBS),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["run", "delete", "6442", "--yes", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6442", RUN)],
+        git: checkout,
+    },
+    // ----------------------------------------------------------------------------------- ci
+    Case {
+        argv: &["ci", "rerun", SHA, "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs", RUNS_FOR_SHA)],
+        git: checkout,
+    },
+    // ----------------------------------------------------------------------------- workflow
+    Case {
+        argv: &["workflow", "run", "ci.yml", "--ref", "main", "-f", "env=staging", "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
+    Case { argv: &["workflow", "enable", "ci.yml", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["workflow", "disable", "ci.yml", "-R", "o/r"], reads: &[], git: checkout },
+    // ------------------------------------------------------------------------------- secret
+    Case {
+        argv: &["secret", "set", "TOKEN", "--body", "s3cret", "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
+    Case {
+        argv: &["secret", "set", "TOKEN", "--body", "s3cret", "--org", "acme"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["secret", "set", "TOKEN", "--body", "s3cret", "--user"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case { argv: &["secret", "delete", "TOKEN", "--yes", "-R", "o/r"], reads: &[], git: checkout },
+    // ----------------------------------------------------------------------------- variable
+    Case {
+        argv: &["variable", "set", "REGION", "eu-west", "-R", "o/r"],
+        reads: &[(
+            "/api/v1/repos/o/r/actions/variables/REGION",
+            r#"{"name":"REGION","data":"us"}"#,
+        )],
+        git: checkout,
+    },
+    Case {
+        argv: &["variable", "set", "REGION", "eu-west", "--user"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["variable", "delete", "REGION", "--yes", "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
+    // ------------------------------------------------------------------------------ package
+    Case {
+        argv: &[
+            "package", "delete", "mycrate", "1.0.0", "--owner", "o", "--type", "cargo", "--yes",
+        ],
+        reads: &[("/api/v1/packages/o/cargo/mycrate/1.0.0", PACKAGE)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["package", "delete", "mycrate", "--owner", "o", "--yes"],
+        reads: &[(
+            "/api/v1/packages/o",
+            "[{\"id\":3,\"name\":\"mycrate\",\"version\":\"1.0.0\",\"type\":\"cargo\"}]",
+        )],
+        git: no_checkout,
+    },
+];
 
 /// Leaves in these groups that never write.
-pub const READS: &[&str] = &[];
+pub const READS: &[&str] = &[
+    "ci logs",
+    "ci status",
+    "ci watch",
+    "package files",
+    "package list",
+    "package view",
+    "run artifacts",
+    "run jobs",
+    "run list",
+    "run logs",
+    "run runners",
+    "run view",
+    "run watch",
+    // Always refuses: the API cannot return a secret's value.
+    "secret get",
+    "secret list",
+    "variable get",
+    "variable list",
+    "workflow list",
+    "workflow view",
+];
