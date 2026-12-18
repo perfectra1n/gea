@@ -1346,3 +1346,53 @@ fn a_registered_runner_is_visible_to_the_repository_until_it_is_deleted() {
         gone.stdout
     );
 }
+
+// ------------------------------------------------------------------ help, schema and man pages
+
+/// The three commands about gea itself, run where a user runs them: from the real binary, with a
+/// real instance configured (which they must not need, or touch).
+///
+/// `gea schema` is checked against the command it describes: the fields it claims for
+/// `issue list` are the ones `gea issue list --json` really returns from this server.
+#[test]
+fn help_schema_and_man_describe_the_commands_the_binary_really_has() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["schema", "man"]);
+    let repo = TestRepo::create_initialized(inst, "schema");
+    let (code, _) = repo.api("POST", "issues", Some(r#"{"title":"described"}"#));
+    assert_eq!(code, 201);
+
+    let topic = inst.gea(["help", "exit-codes"]);
+    topic.assert_ok("gea help exit-codes");
+    topic.assert_says("130");
+    inst.gea(["help", "issue", "list"]).assert_ok("gea help issue list").assert_says("--state");
+    inst.gea(["help", "nosuchtopic"]).assert_code(2, "an unknown help topic");
+
+    let schema = inst.gea(["schema", "issue", "list"]);
+    schema.assert_ok("gea schema issue list");
+    let doc = schema.json();
+    let names: Vec<String> = doc["commands"][0]["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .filter_map(|f| f["name"].as_str().map(str::to_owned))
+        .collect();
+    let listed = inst.gea(["issue", "list", "-R", &repo.slug(), "--json", &names.join(",")]);
+    listed.assert_ok("gea issue list --json <every field gea schema names>");
+    let issue = &listed.json()[0];
+    for name in &names {
+        assert!(
+            issue.get(name).is_some(),
+            "gea schema names {name}, which the server did not return"
+        );
+    }
+
+    let page = inst.gea(["man", "issue", "list"]);
+    page.assert_ok("gea man issue list");
+    page.assert_says(".TH gea-issue-list 1");
+    let dir = Scratch::new("man");
+    inst.gea(["man", "--dir", &dir.path().to_string_lossy()]).assert_ok("gea man --dir");
+    for page in ["gea.1", "gea-issue-list.1", "gea-schema.1"] {
+        assert!(dir.path().join(page).exists(), "gea man --dir did not write {page}");
+    }
+}
