@@ -76,7 +76,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
-use crate::args::{ActionsOutcome, Conclusion, RunStatusFilter, RunnerStatus};
+use crate::args::{ActionsOutcome, Conclusion, OwnerScope, RunStatusFilter, RunnerStatus};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 
@@ -926,19 +926,26 @@ async fn artifacts(
 
 async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersArgs) -> Result<()> {
     let limit = support::limit(None, globals);
-    let mut items: Vec<ActionRunner> = if args.admin {
-        let q = query::GetAdminRunnersQuery::default();
-        api.admin().get_admin_runners(&q).await?.runners
-    } else if args.user {
-        let q = query::GetUserRunnersQuery::default();
-        api.user().get_user_runners(&q).await?.runners
-    } else if let Some(org) = &args.org {
-        let q = query::GetOrgRunnersQuery::default();
-        api.org().get_org_runners(org, &q).await?.runners
-    } else {
-        let slug = slug(rt, globals)?;
-        let q = query::GetRepoRunnersQuery::default();
-        api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?.runners
+    let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
+        slug(rt, globals).cloned()
+    })?;
+    let mut items: Vec<ActionRunner> = match &scope {
+        OwnerScope::Global => {
+            let q = query::GetAdminRunnersQuery::default();
+            api.admin().get_admin_runners(&q).await?.runners
+        }
+        OwnerScope::Me => {
+            let q = query::GetUserRunnersQuery::default();
+            api.user().get_user_runners(&q).await?.runners
+        }
+        OwnerScope::Org(org) => {
+            let q = query::GetOrgRunnersQuery::default();
+            api.org().get_org_runners(org, &q).await?.runners
+        }
+        OwnerScope::Repo(slug) => {
+            let q = query::GetRepoRunnersQuery::default();
+            api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?.runners
+        }
     };
     items.truncate(limit);
 
@@ -962,7 +969,7 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
             ]);
         }
     })?;
-    if items.is_empty() && !args.admin && !args.user && args.org.is_none() {
+    if items.is_empty() && matches!(scope, OwnerScope::Repo(_)) {
         support::note(
             rt.term(),
             "no runner is registered against this repository. Gitea lists organization and \

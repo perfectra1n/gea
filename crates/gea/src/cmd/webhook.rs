@@ -65,9 +65,10 @@ use gitea_client::Api;
 use gitea_client::gitea_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
+use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
-use crate::args::{HookContentType, open_enum};
+use crate::args::{HookContentType, OwnerScope, open_enum};
 use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -245,38 +246,13 @@ pub struct Edit {
     pub scope: Scope,
 }
 
-/// The resolved collection, so the request builders below never re-read the flags.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
-    Repo { owner: String, name: String },
-    Org(String),
-    User,
-    Global,
-}
-
-impl Target {
-    fn resolve(scope: &Scope, rt: &Runtime, globals: &GlobalOpts) -> Result<Self> {
-        if let Some(org) = &scope.org {
-            return Ok(Self::Org(org.clone()));
-        }
-        if scope.user {
-            return Ok(Self::User);
-        }
-        if scope.global {
-            return Ok(Self::Global);
-        }
-        // Only the repository scope needs `git`, so `--global` works outside a checkout.
-        let slug = &rt.repo(globals)?.slug;
-        Ok(Self::Repo { owner: slug.owner.clone(), name: slug.name.clone() })
-    }
-
-    fn label(&self) -> String {
-        match self {
-            Self::Repo { owner, name } => format!("{owner}/{name}"),
-            Self::Org(org) => format!("organization {org}"),
-            Self::User => "your account".to_owned(),
-            Self::Global => "this instance".to_owned(),
-        }
+impl Scope {
+    /// The collection the flags name. Only the repository scope needs `git`, so `--global` works
+    /// outside a checkout.
+    fn resolve(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<OwnerScope> {
+        OwnerScope::from_flags(self.org.as_deref(), self.user, self.global, || {
+            Ok(rt.repo(globals)?.slug.clone())
+        })
     }
 }
 
@@ -315,20 +291,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 list(&api, &target, globals, &mut emit).await
             }
             Cmd::View(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 let hook = get(&api, &target, a.id).await?;
                 emit.one(&hook, |t| detail(t, &hook))
             }
             Cmd::Create(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 create(&api, &target, a, config, &mut emit).await
             }
             Cmd::Edit(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 let auth = authorization_for_edit(a, support::can_prompt(&rt))?;
                 let ask = || {
                     use support::interact::Needed;
@@ -345,11 +321,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 edit(&api, &target, a, auth, ask, config, &mut emit).await
             }
             Cmd::Delete(a) => {
-                let target = Target::resolve(&a.scope, &rt, globals)?;
+                let target = a.scope.resolve(&rt, globals)?;
                 support::confirm_term(
                     emit.term(),
                     a.yes,
-                    &format!("delete webhook {} on {}", a.id, target.label()),
+                    &format!("delete webhook {} on {}", a.id, target),
                 )?;
                 delete(&api, &target, a.id).await?;
                 emit.done(&format!("deleted webhook {}", a.id));
@@ -374,23 +350,28 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // --------------------------------------------------------------------------------- the calls
 
-async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<'_>) -> Result<()> {
+async fn list(
+    api: &Api,
+    target: &OwnerScope,
+    globals: &GlobalOpts,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let cap = support::item_cap(globals);
     let (hooks, total) = if globals.paginate {
         let hooks = match target {
-            Target::Repo { owner, name } => {
+            OwnerScope::Repo(RepoSlug { owner, name }) => {
                 let q = gitea_client::query::RepoListHooksQuery::default();
                 support::drain(api.repo().list_hooks(owner, name, &q), cap).await?
             }
-            Target::Org(org) => {
+            OwnerScope::Org(org) => {
                 let q = gitea_client::query::OrgListHooksQuery::default();
                 support::drain(api.org().list_hooks(org, &q), cap).await?
             }
-            Target::User => {
+            OwnerScope::Me => {
                 let q = gitea_client::query::UserListHooksQuery::default();
                 support::drain(api.user().list_hooks(&q), cap).await?
             }
-            Target::Global => {
+            OwnerScope::Global => {
                 let q = gitea_client::query::AdminListHooksQuery::default();
                 support::drain(api.admin().list_hooks(&q), cap).await?
             }
@@ -400,19 +381,19 @@ async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<
     } else {
         let paging = Paging { limit: cap, per_page: None };
         let (hooks, info) = match target {
-            Target::Repo { owner, name } => {
+            OwnerScope::Repo(RepoSlug { owner, name }) => {
                 let q = gitea_client::query::RepoListHooksQuery::default();
                 api.repo().list_hooks_page(owner, name, &q, paging).await?
             }
-            Target::Org(org) => {
+            OwnerScope::Org(org) => {
                 let q = gitea_client::query::OrgListHooksQuery::default();
                 api.org().list_hooks_page(org, &q, paging).await?
             }
-            Target::User => {
+            OwnerScope::Me => {
                 let q = gitea_client::query::UserListHooksQuery::default();
                 api.user().list_hooks_page(&q, paging).await?
             }
-            Target::Global => {
+            OwnerScope::Global => {
                 let q = gitea_client::query::AdminListHooksQuery::default();
                 api.admin().list_hooks_page(&q, paging).await?
             }
@@ -434,27 +415,31 @@ async fn list(api: &Api, target: &Target, globals: &GlobalOpts, emit: &mut Emit<
     })
 }
 
-async fn get(api: &Api, target: &Target, id: HookId) -> Result<Hook> {
+async fn get(api: &Api, target: &OwnerScope, id: HookId) -> Result<Hook> {
     match target {
-        Target::Repo { owner, name } => api.repo().get_hook(owner, name, id.get()).await,
-        Target::Org(org) => api.org().get_hook(org, id.get()).await,
-        Target::User => api.user().get_hook(id.get()).await,
-        Target::Global => api.admin().get_hook(id.get()).await,
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            api.repo().get_hook(owner, name, id.get()).await
+        }
+        OwnerScope::Org(org) => api.org().get_hook(org, id.get()).await,
+        OwnerScope::Me => api.user().get_hook(id.get()).await,
+        OwnerScope::Global => api.admin().get_hook(id.get()).await,
     }
 }
 
-async fn delete(api: &Api, target: &Target, id: HookId) -> Result<()> {
+async fn delete(api: &Api, target: &OwnerScope, id: HookId) -> Result<()> {
     match target {
-        Target::Repo { owner, name } => api.repo().delete_hook(owner, name, id.get()).await,
-        Target::Org(org) => api.org().delete_hook(org, id.get()).await,
-        Target::User => api.user().delete_hook(id.get()).await,
-        Target::Global => api.admin().delete_hook(id.get()).await,
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            api.repo().delete_hook(owner, name, id.get()).await
+        }
+        OwnerScope::Org(org) => api.org().delete_hook(org, id.get()).await,
+        OwnerScope::Me => api.user().delete_hook(id.get()).await,
+        OwnerScope::Global => api.admin().delete_hook(id.get()).await,
     }
 }
 
 async fn create(
     api: &Api,
-    target: &Target,
+    target: &OwnerScope,
     args: &Create,
     mut config: BTreeMap<String, String>,
     emit: &mut Emit<'_>,
@@ -477,12 +462,14 @@ async fn create(
     };
 
     let hook = match target {
-        Target::Repo { owner, name } => api.repo().create_hook(owner, name, &body).await?,
-        Target::Org(org) => api.org().create_hook(org, &body).await?,
-        Target::User => api.user().create_hook(&body).await?,
-        Target::Global => api.admin().create_hook(&body).await?,
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            api.repo().create_hook(owner, name, &body).await?
+        }
+        OwnerScope::Org(org) => api.org().create_hook(org, &body).await?,
+        OwnerScope::Me => api.user().create_hook(&body).await?,
+        OwnerScope::Global => api.admin().create_hook(&body).await?,
     };
-    emit.done(&format!("created webhook {} on {}", hook.id, target.label()));
+    emit.done(&format!("created webhook {} on {}", hook.id, target));
     emit.one(&hook, |t| detail(t, &hook))
 }
 
@@ -501,7 +488,7 @@ async fn create(
 /// missing permission is reported before anyone types a secret.
 async fn edit(
     api: &Api,
-    target: &Target,
+    target: &OwnerScope,
     args: &Edit,
     auth: AuthChoice,
     ask: impl FnOnce() -> Result<EditAuthorization>,
@@ -545,12 +532,12 @@ async fn edit(
     };
 
     let hook = match target {
-        Target::Repo { owner, name } => {
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
             api.repo().edit_hook(owner, name, args.id.get(), &body).await?
         }
-        Target::Org(org) => api.org().edit_hook(org, args.id.get(), &body).await?,
-        Target::User => api.user().edit_hook(args.id.get(), &body).await?,
-        Target::Global => api.admin().edit_hook(args.id.get(), &body).await?,
+        OwnerScope::Org(org) => api.org().edit_hook(org, args.id.get(), &body).await?,
+        OwnerScope::Me => api.user().edit_hook(args.id.get(), &body).await?,
+        OwnerScope::Global => api.admin().edit_hook(args.id.get(), &body).await?,
     };
     emit.done(&format!("updated webhook {}", hook.id));
     emit.one(&hook, |t| detail(t, &hook))
@@ -685,8 +672,8 @@ mod tests {
         Scope { org: org.map(str::to_owned), user, global }
     }
 
-    fn repo_target() -> Target {
-        Target::Repo { owner: "acme".into(), name: "widget".into() }
+    fn repo_target() -> OwnerScope {
+        OwnerScope::Repo(RepoSlug::new("acme", "widget"))
     }
 
     const ONE_HOOK: &str = r#"[{"id":4,"type":"gitea","active":true,
@@ -699,9 +686,9 @@ mod tests {
     async fn each_scope_reaches_its_own_collection() {
         for (target, path) in [
             (repo_target(), "/api/v1/repos/acme/widget/hooks"),
-            (Target::Org("acme".into()), "/api/v1/orgs/acme/hooks"),
-            (Target::User, "/api/v1/user/hooks"),
-            (Target::Global, "/api/v1/admin/hooks"),
+            (OwnerScope::Org("acme".into()), "/api/v1/orgs/acme/hooks"),
+            (OwnerScope::Me, "/api/v1/user/hooks"),
+            (OwnerScope::Global, "/api/v1/admin/hooks"),
         ] {
             let fake = Arc::new(testing::on(
                 FakeTransport::new(),
@@ -785,7 +772,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
         let config = config_from(&args.field).unwrap();
-        create(&api, &Target::User, &args, config, &mut emit).await.unwrap();
+        create(&api, &OwnerScope::Me, &args, config, &mut emit).await.unwrap();
 
         let body: serde_json::Value = serde_json::from_str(&fake.calls()[0].body_str()).unwrap();
         assert_eq!(body["config"]["url"], serde_json::json!("https://real.example/hook"));
