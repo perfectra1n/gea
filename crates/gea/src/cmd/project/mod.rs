@@ -17,7 +17,7 @@ pub mod ops;
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::Result;
 use gitea_core::types::HexColor;
 use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
