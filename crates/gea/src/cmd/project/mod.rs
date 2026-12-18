@@ -18,6 +18,7 @@ use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::types::HexColor;
 
 pub use model::{Board, Card, Column, ProjectRef};
 
@@ -207,7 +208,7 @@ pub struct ColumnEditArgs {
     pub title: Option<String>,
     /// New colour, as `#rrggbb` (see `column add --hex` for why it is not `--color`)
     #[arg(long = "hex", value_name = "RRGGBB")]
-    pub color: Option<String>,
+    pub color: Option<HexColor>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -251,8 +252,8 @@ pub struct ColumnAddArgs {
     /// already owns that name, and a duplicate long name makes clap **panic** rather than error.
     /// `quota rules create --bytes` names the value type for the same reason; see
     /// docs/porcelain-conventions.md.
-    #[arg(long = "hex", value_name = "RRGGBB", default_value = "")]
-    pub color: String,
+    #[arg(long = "hex", value_name = "RRGGBB")]
+    pub color: Option<HexColor>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -523,7 +524,7 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
             let found = ops::find(api, &scope, &a.project, None).await?;
-            ops::add_column(api, &scope, found.id, &a.title, &a.color).await?;
+            ops::add_column(api, &scope, found.id, &a.title, a.color.as_ref()).await?;
             println!("✓ added column {:?} to {:?}", a.title, found.title);
             Ok(())
         }
@@ -536,7 +537,7 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
             let (scope, board) =
                 board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
             let column = ops::column_of(&board, &a.column)?;
-            let (title, color) = (a.title.as_deref(), a.color.as_deref());
+            let (title, color) = (a.title.as_deref(), a.color.as_ref());
             ops::edit_column(api, &scope, board.id, column, title, color).await?;
             println!("✓ updated column {:?} on {:?}", a.column, board.title);
             Ok(())
@@ -718,6 +719,27 @@ mod tests {
             }
         }
         insta::assert_snapshot!(report);
+    }
+
+    /// Bug this prevents: `--hex red` reaching the server, which stored it as the column's
+    /// colour, rather than being refused with the format.
+    #[test]
+    fn a_column_colour_that_is_not_hex_is_a_usage_error_naming_the_format() {
+        use clap::Parser;
+        let parse = |argv: &[&str]| crate::cli::Cli::try_parse_from(argv);
+        for argv in [
+            ["gea", "project", "column", "add", "Roadmap", "Done", "--hex", "red"],
+            ["gea", "project", "column", "edit", "Roadmap", "Done", "--hex", "red"],
+        ] {
+            let Err(e) = parse(&argv) else { panic!("{argv:?} parsed") };
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("RRGGBB"), "{e}");
+        }
+        assert!(
+            parse(&["gea", "project", "column", "add", "Roadmap", "Done", "--hex", "#0E8A16"])
+                .is_ok()
+        );
+        assert!(parse(&["gea", "project", "column", "add", "Roadmap", "Done"]).is_ok());
     }
 
     /// Bug this prevents: `--json titel` printing `[{},{}]` — a board list with nothing in it —

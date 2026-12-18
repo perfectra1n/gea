@@ -21,6 +21,7 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::types::HexColor;
 use gitea_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
@@ -232,10 +233,16 @@ pub async fn delete(api: &Api, scope: &Scope, id: i64) -> Result<()> {
     at!(api, scope, delete_project / current_delete_project(id))
 }
 
-pub async fn add_column(api: &Api, scope: &Scope, id: i64, title: &str, color: &str) -> Result<()> {
+pub async fn add_column(
+    api: &Api,
+    scope: &Scope,
+    id: i64,
+    title: &str,
+    color: Option<&HexColor>,
+) -> Result<()> {
     let body = CreateProjectColumnOption {
         title: title.to_owned(),
-        color: Some(color.to_owned()).filter(|c| !c.is_empty()),
+        color: color.map(HexColor::to_string),
     };
     let _: gitea_model::ProjectColumn =
         at!(api, scope, create_project_column / current_create_project_column(id, &body))?;
@@ -250,11 +257,11 @@ pub async fn edit_column(
     id: i64,
     column: i64,
     title: Option<&str>,
-    color: Option<&str>,
+    color: Option<&HexColor>,
 ) -> Result<()> {
     let body = EditProjectColumnOption {
         title: title.map(str::to_owned),
-        color: color.map(str::to_owned),
+        color: color.map(HexColor::to_string),
         sorting: None,
     };
     let _: gitea_model::ProjectColumn =
