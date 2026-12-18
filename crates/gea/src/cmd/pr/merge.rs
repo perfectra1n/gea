@@ -29,7 +29,7 @@
 use clap::Args as ClapArgs;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use gitea_core::Result;
-use gitea_core::context::git::{Checkout, GitCtx};
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
@@ -323,7 +323,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Strategy::Merge { style, when: When::Now, delete_head, .. } => {
                 support::note(rt.term(), &format!("Merged #{number} with {style}"));
                 if *delete_head {
-                    prune_local(rt.git(), rt.term(), &found.pr);
+                    let remote = crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten();
+                    prune_local(rt.git(), rt.term(), &found.pr, remote.as_deref());
                 }
             }
             Strategy::ManuallyMerged(commit) => {
@@ -363,9 +364,11 @@ pub(crate) fn style_of(args: &Args) -> MergeStyle {
 ///
 /// The local branch is force-deleted (`-D`, since a squash or rebase leaves it "unmerged" as far
 /// as git can tell) only when its tip is the pull request's head commit or an ancestor of it —
-/// that is, when everything on it reached the server. Commits made locally and never pushed
-/// keep the branch, with a warning; nothing is switched or deleted.
-fn prune_local(git: &dyn GitCtx, term: &Term, pr: &PullRequest) {
+/// that is, when everything on it reached the server. The head commit is fetched from `remote`
+/// (as `refs/pull/<n>/head`) when this clone does not have it. Commits made locally and never
+/// pushed keep the branch, with a warning; so does a head commit that cannot be had to compare
+/// against, with a warning that says so instead. Nothing is switched or deleted in either case.
+fn prune_local(git: &dyn GitCtx, term: &Term, pr: &PullRequest, remote: Option<&str>) {
     if common::is_agit(pr) {
         return;
     }
@@ -375,7 +378,15 @@ fn prune_local(git: &dyn GitCtx, term: &Term, pr: &PullRequest) {
     if !git.rev_exists(&local).unwrap_or(false) {
         return;
     }
-    if head.sha.is_empty() || !git.is_ancestor(&local, &head.sha).unwrap_or(false) {
+    if !head_commit_available(git, pr, remote) {
+        support::warn(&format!(
+            "warning: kept local branch {branch}: could not fetch the pull request's head commit \
+             to check it against; delete it with `git branch -D {branch}` if nothing on it is \
+             unpushed"
+        ));
+        return;
+    }
+    if !git.is_ancestor(&local, &head.sha).unwrap_or(false) {
         support::warn(&format!(
             "warning: kept local branch {branch}: it has commits that are not in the merged pull \
              request; delete it with `git branch -D {branch}` once they are safe"
@@ -402,6 +413,22 @@ fn prune_local(git: &dyn GitCtx, term: &Term, pr: &PullRequest) {
     if git.delete_branch(branch, true).unwrap_or(false) {
         support::note(term, &format!("deleted local branch {branch}"));
     }
+}
+
+/// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
+/// it is not. `<sha>^{commit}` rather than the bare id, because `rev-parse --verify` accepts any
+/// well-formed full id without looking for the object.
+fn head_commit_available(git: &dyn GitCtx, pr: &PullRequest, remote: Option<&str>) -> bool {
+    let Some(sha) = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let present = || git.rev_exists(&format!("{sha}^{{commit}}")).unwrap_or(false);
+    if present() {
+        return true;
+    }
+    let Some(remote) = remote else { return false };
+    let pull_ref = format!("refs/pull/{}/head", pr.number.get());
+    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref).quiet()).is_ok() && present()
 }
 
 #[cfg(test)]
@@ -793,6 +820,7 @@ mod tests {
     fn merged_pr() -> PullRequest {
         use gitea_model::PrBranchInfo;
         PullRequest {
+            number: gitea_core::types::ids::IssueIndex::new(7),
             head: Some(PrBranchInfo {
                 r#ref: "topic".into(),
                 label: "topic".into(),
@@ -814,8 +842,9 @@ mod tests {
     fn a_local_branch_with_nothing_unpushed_is_deleted() {
         let git = gitea_core::context::git::FakeGit::repo()
             .with_rev("refs/heads/topic")
+            .with_rev(&format!("{HEAD_SHA}^{{commit}}"))
             .with_ancestor("refs/heads/topic", HEAD_SHA);
-        prune_local(&git, &testing::term(), &merged_pr());
+        prune_local(&git, &testing::term(), &merged_pr(), Some("origin"));
         assert!(deleted(&git), "{:?}", git.command_lines());
     }
 
@@ -825,13 +854,34 @@ mod tests {
     fn a_local_branch_with_unpushed_commits_is_kept() {
         let git = gitea_core::context::git::FakeGit::repo()
             .with_branch("topic")
-            .with_rev("refs/heads/topic");
-        prune_local(&git, &testing::term(), &merged_pr());
+            .with_rev("refs/heads/topic")
+            .with_rev(&format!("{HEAD_SHA}^{{commit}}"));
+        prune_local(&git, &testing::term(), &merged_pr(), Some("origin"));
         assert!(!deleted(&git), "{:?}", git.command_lines());
         assert!(
             git.action_starting_with(&["checkout"]).is_none(),
             "nothing switched either: {:?}",
             git.command_lines()
         );
+    }
+
+    /// Bug this prevents: a head commit this clone never fetched read as "the branch has unpushed
+    /// commits". It is fetched as the pull ref first; when it still cannot be had, the branch is
+    /// kept without deleting anything, and the warning says the check could not be made.
+    #[test]
+    fn a_head_commit_missing_locally_is_fetched_before_judging() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD_SHA);
+        prune_local(&git, &testing::term(), &merged_pr(), Some("origin"));
+        assert!(
+            git.action_starting_with(&["fetch"])
+                .is_some_and(|a| a.line().contains("refs/pull/7/head")),
+            "{:?}",
+            git.command_lines()
+        );
+        assert!(!deleted(&git), "not verified, so kept: {:?}", git.command_lines());
+
+        assert!(!head_commit_available(&git, &merged_pr(), None), "no remote to fetch from");
     }
 }
