@@ -41,7 +41,9 @@ use gitea_core::config::secrets::{CredStore, EnvStore, Slot};
 use gitea_core::config::{ColorPref, Config, Env, HostKey, Hosts, SystemEnv};
 use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
-use gitea_core::http::{Auth, Client, Credentials as HttpCredentials, RetryPolicy, WaitNotice};
+use gitea_core::http::{
+    Auth, Client, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
+};
 use gitea_core::oauth::StoredOauth;
 use gitea_core::web::{WebClient, WebCredential};
 
@@ -69,6 +71,9 @@ pub struct Runtime {
     term: Term,
     git: GitCli,
     debug: bool,
+    /// Certificate verification for every client this invocation builds — the API client
+    /// above and each [`Runtime::web_client`] — so one flag governs both.
+    tls: TlsPolicy,
     /// Pre-filled by [`Runtime::new`] when resolution succeeded — it had to resolve the
     /// repository to know which host to build the client for — and resolved on first use
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
@@ -83,18 +88,9 @@ impl Runtime {
         let color = exit::color();
         let mut warnings: Vec<ErrorKind> = Vec::new();
 
-        if globals.insecure_skip_tls_verify {
-            // Honest refusal beats silently verifying anyway. `reqwest` is not a dependency of
-            // this crate and `ReqwestTransport` exposes no way to relax verification, so the
-            // flag cannot currently be honoured — and a security flag that is accepted and
-            // ignored is worse than one that is rejected.
-            // One line, because the renderer restates a `Usage` message as both the headline and
-            // the `problem:` fact; a paragraph here would be printed twice.
-            return Err(Error::new(ErrorKind::Usage(
-                "--insecure-skip-tls-verify is not supported by this build; add the instance's \
-                 CA certificate to your operating system trust store instead, which gea reads"
-                    .to_owned(),
-            )));
+        let tls = tls_policy(globals);
+        if tls == TlsPolicy::AcceptInvalidCerts {
+            warnings.push(ErrorKind::TlsVerificationDisabled);
         }
 
         let config = Config::load(env)?;
@@ -192,6 +188,7 @@ impl Runtime {
         let mut builder = Client::builder(&entry.url, http_creds)
             .user_agent(user_agent())
             .retry(retry_policy(globals))
+            .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
             .on_wait(|n: &WaitNotice| eprintln!("{}", wait_line(n)));
@@ -216,6 +213,7 @@ impl Runtime {
             term,
             git,
             debug: globals.debug,
+            tls,
             repo: seeded(resolved),
         };
 
@@ -308,7 +306,7 @@ impl Runtime {
     pub fn web_client(&self) -> Result<WebClient> {
         let entry =
             self.hosts.get(&self.host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        WebClient::new(&entry.url, &user_agent())
+        WebClient::with_tls(&entry.url, &user_agent(), self.tls)
     }
 
     /// The login `gea web` stores and looks up its session under. Web credentials are
@@ -522,9 +520,22 @@ pub fn diagnostic_color() -> render::Color {
     exit::color()
 }
 
+/// `--insecure-skip-tls-verify` as a policy. The flag is the only way to turn verification off;
+/// nothing in the configuration or the environment does it implicitly.
+fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
+    if globals.insecure_skip_tls_verify { TlsPolicy::AcceptInvalidCerts } else { TlsPolicy::Verify }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_verification_is_off_only_when_the_flag_is_given() {
+        assert_eq!(tls_policy(&GlobalOpts::default()), TlsPolicy::Verify);
+        let g = GlobalOpts { insecure_skip_tls_verify: true, ..GlobalOpts::default() };
+        assert_eq!(tls_policy(&g), TlsPolicy::AcceptInvalidCerts);
+    }
 
     #[test]
     fn max_retries_counts_retries_not_attempts() {

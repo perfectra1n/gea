@@ -260,6 +260,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
+        TlsVerificationDisabled => {
+            "TLS certificate verification is off for this command".to_owned()
+        }
 
         OauthNotSupported { host, .. } => format!("{host} does not offer OAuth login"),
         OauthAuthorizationDenied { host, .. } => format!("{host} did not authorize gea"),
@@ -751,9 +754,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     "check for an expired certificate or a hostname mismatch.",
                 ))
                 .todo(Line::text("1. inspect the server certificate:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!(
-                    "openssl s_client -connect {host}:443 -servername {host} </dev/null | head -20"
-                )))
+                .todo(Line::text("   ").and_cmd(s_client_command(host)))
                 .todo(
                     Line::text(
                         "2. ask the server administrator to renew or correct the certificate",
@@ -1079,6 +1080,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("restrict the token file to your account:"))
             .todo(Line::step(1, format!("chmod 600 {}", path.display())))
             .todo(Line::note("gea will not read the file until its permissions are restricted.")),
+
+        TlsVerificationDisabled => a
+            .fact("risk", "anything on the network path can read your token")
+            .todo(Line::text(
+                "add the instance's CA certificate to your operating system's trust store, then \
+                 drop --insecure-skip-tls-verify.",
+            ))
+            .todo(Line::step(1, "gea api version").and_text("  (check it connects without the flag)"))
+            .todo(Line::note("gea reads the operating system's trust store.")),
 
         // ------------------------------------------------------------------ git context
         NotAGitRepo => a
@@ -1943,6 +1953,18 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
     }
 }
 
+/// `openssl s_client` aimed at the server's TLS endpoint. `host` is the authority the request
+/// went to, so it may already carry a port: `localhost:8443` must not become
+/// `localhost:8443:443`, and `-servername` takes the bare name.
+fn s_client_command(host: &str) -> String {
+    let (name, port) = match crate::config::hosts::split_port(host) {
+        Ok((name, Some(port))) => (name, port),
+        Ok((name, None)) => (name, 443),
+        Err(_) => (host, 443),
+    };
+    format!("openssl s_client -connect {name}:{port} -servername {name} </dev/null | head -20")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1993,6 +2015,7 @@ mod tests {
             TwoFactorRequired { .. } => "TwoFactorRequired",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
+            TlsVerificationDisabled => "TlsVerificationDisabled",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
@@ -2240,6 +2263,7 @@ mod tests {
                 path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
                 mode: 0o644,
             },
+            TlsVerificationDisabled,
             NotAGitRepo,
             RepoNotResolved {
                 tried: vec![
@@ -3400,6 +3424,26 @@ mod tests {
             ErrorKind::KeyringUnavailable { cause: KeyringCause::NoBackend },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: a host with an explicit port rendered as `localhost:8443:443`, a
+    /// command that cannot run.
+    #[test]
+    fn the_s_client_hint_keeps_an_explicit_port_and_adds_443_otherwise() {
+        assert_eq!(
+            s_client_command("localhost:8443"),
+            "openssl s_client -connect localhost:8443 -servername localhost </dev/null | head -20"
+        );
+        assert_eq!(
+            s_client_command("git.example.org"),
+            "openssl s_client -connect git.example.org:443 -servername git.example.org \
+             </dev/null | head -20"
+        );
+    }
+
+    #[test]
+    fn snapshot_tls_verification_disabled() {
+        insta::assert_snapshot!(snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default()));
     }
 
     #[test]

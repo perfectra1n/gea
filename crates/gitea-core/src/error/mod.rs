@@ -443,6 +443,9 @@ pub enum ErrorKind {
         path: PathBuf,
         mode: u32,
     },
+    /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
+    /// off for this invocation, so the token travels over a connection nothing authenticates.
+    TlsVerificationDisabled,
 
     // ------------------------------------------------------------------- OAuth2
     /// The instance answers nothing at the OAuth2 endpoints. Usually an older Gitea, or an
