@@ -67,7 +67,7 @@ use gitea_core::error::Result;
 use gitea_core::http::Paging;
 use gitea_core::types::ids::HookId;
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -519,13 +519,9 @@ async fn edit(
         merged.insert("content_type".to_owned(), ct.clone());
     }
 
-    let mut events = current.events.clone();
-    for e in &args.add_event {
-        if !events.contains(e) {
-            events.push(e.clone());
-        }
-    }
-    events.retain(|e| !args.remove_event.contains(e));
+    // Event names are matched exactly by the server, so they are compared exactly here.
+    let events = SetEdit::new(&args.add_event, &args.remove_event)
+        .apply(current.events.clone(), Compare::Exact);
 
     let active = match (args.active, args.inactive) {
         (true, _) => true,

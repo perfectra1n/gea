@@ -34,7 +34,7 @@ use super::{
     Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
     PinArgs, TargetArgs, ViewArgs,
 };
-use crate::cmd::support;
+use crate::cmd::support::{self, Compare, SetEdit};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
@@ -532,14 +532,14 @@ async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
+    let labels = SetEdit::new(&a.add_label, &a.remove_label);
+    let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
         && !a.editor
-        && a.add_label.is_empty()
-        && a.remove_label.is_empty()
-        && a.add_assignee.is_empty()
-        && a.remove_assignee.is_empty()
+        && labels.is_empty()
+        && assignees.is_empty()
         && a.milestone.is_none()
         && !a.remove_milestone;
     if nothing {
@@ -550,7 +550,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
         ));
     }
 
-    let needs_current = a.editor || !a.add_assignee.is_empty() || !a.remove_assignee.is_empty();
+    let needs_current = a.editor || !assignees.is_empty();
     let current =
         if needs_current { Some(shared::get_issue(cx, a.target.number).await?) } else { None };
 
@@ -590,18 +590,12 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
 
     // Assignees are a replace-only field on the API, so "add one" has to read first. This is
     // the one place `edit` is racy, and it is racy because the endpoint offers nothing better.
-    if !a.add_assignee.is_empty() || !a.remove_assignee.is_empty() {
+    if !assignees.is_empty() {
         let issue = current.as_ref().expect("needs_current covers assignee flags");
-        let mut who: Vec<String> = issue.assignees.iter().map(|u| u.login.clone()).collect();
-        for user in cx.resolve_users(&a.add_assignee).await? {
-            if !who.iter().any(|w| w.eq_ignore_ascii_case(&user)) {
-                who.push(user);
-            }
-        }
-        for user in cx.resolve_users(&a.remove_assignee).await? {
-            who.retain(|w| !w.eq_ignore_ascii_case(&user));
-        }
-        patch.assignees = Some(who);
+        let add = cx.resolve_users(assignees.add).await?;
+        let remove = cx.resolve_users(assignees.remove).await?;
+        let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
+        patch.assignees = Some(SetEdit::new(&add, &remove).apply(who, Compare::IgnoreCase));
     }
 
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is

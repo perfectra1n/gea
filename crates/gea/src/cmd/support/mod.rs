@@ -59,6 +59,7 @@ pub mod interact;
 pub mod listing;
 pub mod machine;
 pub mod page;
+pub mod set_edit;
 pub mod size;
 #[cfg(test)]
 pub mod testing;
@@ -75,6 +76,7 @@ pub use page::{
     DEFAULT_LIMIT, Window, banner, drain, item_cap, limit, plural_s, total_if_truncated,
     truncation_banner,
 };
+pub use set_edit::{Compare, SetEdit};
 
 /// A usage error: exit 2, and the message is the whole content.
 pub fn usage(message: impl Into<String>) -> Error {

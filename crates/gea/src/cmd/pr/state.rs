@@ -27,7 +27,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
-use crate::cmd::support::{self, BodyOpts};
+use crate::cmd::support::{self, BodyOpts, Compare, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -303,6 +303,8 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
     if matches!(wanted, support::machine::Wanted::Listed) {
         return Ok(());
     }
+    let labels = SetEdit::new(&args.add_label, &args.remove_label);
+    let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
@@ -339,28 +341,27 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             }
         };
         let resolve_labels = async {
-            if args.add_label.is_empty() && args.remove_label.is_empty() {
+            if labels.is_empty() {
                 return Ok(None);
             }
-            let names = mutate(
+            let names = labels.apply(
                 found.pr.labels.iter().map(|l| l.name.clone()).collect(),
-                &args.add_label,
-                &args.remove_label,
+                Compare::IgnoreCase,
             );
             common::label_ids(&api, &found.slug, &names).await.map(Some)
         };
         let resolve_assignees = async {
-            if args.add_assignee.is_empty() && args.remove_assignee.is_empty() {
+            if assignees.is_empty() {
                 return Ok::<_, Error>(None);
             }
             let (add, remove) = futures::join!(
-                support::resolve_me(&api, &args.add_assignee),
-                support::resolve_me(&api, &args.remove_assignee)
+                support::resolve_me(&api, assignees.add),
+                support::resolve_me(&api, assignees.remove)
             );
-            let names = mutate(
+            let (add, remove) = (add?, remove?);
+            let names = SetEdit::new(&add, &remove).apply(
                 found.pr.assignees.iter().map(|u| u.login.clone()).collect(),
-                &add?,
-                &remove?,
+                Compare::IgnoreCase,
             );
             Ok(Some(names))
         };
@@ -398,22 +399,6 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
     })
 }
 
-/// The `--add-X` / `--remove-X` set operation, order-preserving and case-insensitive.
-///
-/// Order is preserved so an edit does not reshuffle a list for no reason, and comparison is
-/// case-insensitive because Gitea treats logins and label names that way — `--remove-assignee
-/// Alice` must remove `alice`.
-pub(crate) fn mutate(current: Vec<String>, add: &[String], remove: &[String]) -> Vec<String> {
-    let mut out = current;
-    out.retain(|existing| !remove.iter().any(|r| r.eq_ignore_ascii_case(existing)));
-    for name in add {
-        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
-            out.push(name.clone());
-        }
-    }
-    out
-}
-
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.
 async fn patch(rt: &Runtime, slug: &RepoSlug, index: i64, body: Value) -> Result<PullRequest> {
     let path =
@@ -440,22 +425,6 @@ mod tests {
         };
         let sent = serde_json::to_value(&model).expect("serialisable");
         assert_eq!(sent, serde_json::json!({"title": "new title"}));
-    }
-
-    /// Bug this prevents: replace-semantics on an edit. `--add-label bug` must not discard the
-    /// `needs-review` label a colleague added thirty seconds ago.
-    #[test]
-    fn add_and_remove_mutate_the_existing_set() {
-        let current = vec!["needs-review".to_owned(), "bug".to_owned()];
-        assert_eq!(
-            mutate(current.clone(), &["docs".to_owned()], &[]),
-            ["needs-review", "bug", "docs"]
-        );
-        assert_eq!(mutate(current.clone(), &[], &["bug".to_owned()]), ["needs-review"]);
-        // Case-insensitive, as Gitea compares them.
-        assert_eq!(mutate(current.clone(), &[], &["BUG".to_owned()]), ["needs-review"]);
-        // Idempotent: adding what is already there must not duplicate it.
-        assert_eq!(mutate(current.clone(), &["bug".to_owned()], &[]), ["needs-review", "bug"]);
     }
 
     /// `ready` is a title edit, in both directions, and must be a no-op when nothing would change —
