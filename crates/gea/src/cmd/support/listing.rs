@@ -54,7 +54,8 @@ pub fn discover(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     let Some(raw) = globals.json.as_deref() else { return Ok(false) };
     let specs = fields.specs();
     if specs.is_empty() {
-        return Err(usage("this command has no selectable --json fields. Remove --json."));
+        let flag = globals.fields_flag();
+        return Err(usage(format!("this command has no selectable {flag} fields. Remove {flag}.")));
     }
     match project::resolve(raw, &specs)? {
         Selection::Discover => {

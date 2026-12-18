@@ -91,12 +91,13 @@ pub enum Fields {
 }
 
 impl Fields {
-    fn resolve(self) -> std::result::Result<Vec<project::FieldSpec>, Error> {
+    /// The fields, or why there are none, naming `flag` (`--json` or `--csv`) as typed.
+    fn resolve(self, flag: &str) -> std::result::Result<Vec<project::FieldSpec>, Error> {
         match self {
             Self::Generated(f) => Ok(specs(f)),
             Self::Local(f) => Ok(f.iter().copied().map(LocalField::to_spec).collect()),
             Self::None(why) => Err(usage(format!(
-                "{why}, so there are no --json fields to select; drop --json to see it"
+                "{why}, so there are no {flag} fields to select; drop {flag} to see it"
             ))),
         }
     }
@@ -112,7 +113,7 @@ impl Fields {
 /// would send a user to fix the wrong thing.
 pub fn discovery(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     let Some(raw) = globals.json.as_deref() else { return Ok(false) };
-    let table = fields.resolve()?;
+    let table = fields.resolve(globals.fields_flag())?;
     match project::resolve(raw, &table)? {
         Selection::Discover => {
             let term = Term::detect();
@@ -145,7 +146,7 @@ impl Machine {
         }
         let selected = match globals.json.as_deref() {
             None => None,
-            Some(raw) => match project::resolve(raw, &fields.resolve()?)? {
+            Some(raw) => match project::resolve(raw, &fields.resolve(globals.fields_flag())?)? {
                 // `discovery` already handled and printed this; reaching here means a caller
                 // forgot to call it, so behave as if no fields were named rather than
                 // printing the listing a second time from inside the async body.

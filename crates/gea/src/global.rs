@@ -267,6 +267,15 @@ impl GlobalOpts {
         Ok(())
     }
 
+    /// The flag that selected fields, as a message to the user should name it: `--csv` when the
+    /// selection came from `--csv` (which [`GlobalOpts::validate`] moves into `json`).
+    pub fn fields_flag(&self) -> &'static str {
+        match self.encoding {
+            Encoding::Csv => "--csv",
+            Encoding::Json => "--json",
+        }
+    }
+
     /// The `--json`/`--jq`/`--template` triad, for deciding whether a command should print its
     /// human table.
     pub fn wants_machine_output(&self) -> bool {

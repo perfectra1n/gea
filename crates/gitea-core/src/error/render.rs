@@ -371,7 +371,8 @@ pub fn headline(kind: &ErrorKind) -> String {
 
         Usage(msg) => msg.clone(),
         UnknownJsonField { given, .. } => {
-            format!("unknown --json field: {given}")
+            // Not "--json": the same selection is made by --csv, and the message must fit both.
+            format!("unknown output field: {given}")
         }
         JqCompile { .. } => "invalid --jq expression".to_owned(),
         Template { .. } => "invalid --template syntax".to_owned(),

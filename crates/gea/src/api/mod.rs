@@ -197,10 +197,10 @@ fn compile_output(globals: &GlobalOpts) -> Result<Triad> {
     if globals.json.as_deref() == Some("") {
         // One line, because the renderer restates a `Usage` message as both the headline and
         // the `problem:` fact; a paragraph here would be printed twice.
-        return Err(usage(
-            "gea api cannot list fields for arbitrary endpoints. Specify --json id,name, inspect with --jq keys, or list fields with `gea raw <group> <op> --json`."
-                .to_owned(),
-        ));
+        let flag = globals.fields_flag();
+        return Err(usage(format!(
+            "gea api cannot list fields for arbitrary endpoints. Specify {flag} id,name, inspect with --jq keys, or list fields with `gea raw <group> <op> {flag}`."
+        )));
     }
     Triad::untabled(globals)
 }
