@@ -169,7 +169,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
                  line is the title)",
             ));
         }
-        draft.title = cx.ask("Title")?;
+        draft.title = cx.ask("--title", "Title")?;
         if draft.title.trim().is_empty() {
             return Err(support::usage("an issue needs a title"));
         }
@@ -496,7 +496,7 @@ async fn comment(cx: &Cx, a: &CommentArgs) -> Result<()> {
                 "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
             ));
         }
-        body = cx.ask("Comment")?;
+        body = cx.ask("--body", "Comment")?;
         if body.trim().is_empty() {
             return Err(support::usage("a comment needs a body"));
         }

@@ -297,9 +297,10 @@ impl Cx {
         support::confirm_action(self.can_prompt(), yes, what)
     }
 
-    /// Ask for one line of text. Callers must check [`Cx::can_prompt`] first.
-    pub fn ask(&self, message: &str) -> Result<String> {
-        support::interact::ask(message, None)
+    /// Ask for one line of text, which `flag` supplies otherwise. Callers must check
+    /// [`Cx::can_prompt`] first.
+    pub fn ask(&self, flag: &str, message: &str) -> Result<String> {
+        support::interact::ask(support::interact::Needed::Flag(flag), message, None)
     }
 
     /// Resolve `@me` against the authenticated user, for any user-valued flag.

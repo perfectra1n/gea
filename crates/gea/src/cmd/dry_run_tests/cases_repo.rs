@@ -209,30 +209,3 @@ pub const CASES: &[Case] = &[
     Case { argv: &["transfer", "reject", "--yes", "-R", "o/r"], reads: &[], git: checkout },
     Case { argv: &["transfer", "start", "bob", "--yes", "-R", "o/r"], reads: &[], git: checkout },
 ];
-
-/// Leaves in these groups that never write.
-pub const READS: &[&str] = &[
-    "deploy-key list",
-    "deploy-key view",
-    "git-hook delete",
-    "git-hook list",
-    "git-hook view",
-    "label list",
-    "milestone issues",
-    "milestone list",
-    "mirror list",
-    "mirror status",
-    "project list",
-    "project view",
-    "release list",
-    "release view",
-    "repo list",
-    "repo view",
-    "topic list",
-    "transfer status",
-    "webhook list",
-    "webhook view",
-    "wiki list",
-    "wiki revisions",
-    "wiki view",
-];

@@ -110,27 +110,3 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
 ];
-
-/// Leaves in these groups that never write.
-pub const READS: &[&str] = &[
-    "ci logs",
-    "ci status",
-    "ci watch",
-    "package files",
-    "package list",
-    "package view",
-    "run artifacts",
-    "run jobs",
-    "run list",
-    "run logs",
-    "run runners",
-    "run view",
-    "run watch",
-    // Always refuses: the API cannot return a secret's value.
-    "secret get",
-    "secret list",
-    "variable get",
-    "variable list",
-    "workflow list",
-    "workflow view",
-];

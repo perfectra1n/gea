@@ -20,7 +20,8 @@ their literals, null as an empty cell, and arrays and objects as compact JSON. C
 holding a comma, a quote or a line break are quoted. A text cell starting with `=`, `+`,
 `-`, `@`, a tab or a carriage return is written with a leading `'`, so a spreadsheet shows it
 as text instead of running it as a formula; numbers are written as they are. Bare `--csv` lists the fields.
-`--csv` cannot be combined with `--json`, `--jq`, `--template` or `--dry-run`.
+`--csv` cannot be combined with `--json`, `--jq` or `--template`, nor with `--dry-run` on a
+command that can write.
 
 ## --jq EXPR
 
@@ -58,4 +59,7 @@ URLs are masked. With `--json` or `--jq` the report is JSON instead:
 A JSON body is shown as JSON, a form as a list of `[name, value]` pairs (a form can repeat a
 name), and an upload as a sentence describing it.
 
-A command that only reads prints its ordinary output under `--dry-run`.
+The report goes to stdout, or into the file `--output` names.
+
+A command that only reads prints its ordinary output under `--dry-run`, and its `--json` keeps
+its ordinary meaning: a bare `--json` still lists its fields.

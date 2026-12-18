@@ -255,7 +255,7 @@ pub fn write_bytes(
     guard_binary(mime, term, dest, force)?;
     match dest {
         Dest::File(path) => {
-            let mut file = std::fs::File::create(path)?;
+            let mut file = open_output_file(path)?;
             let n = io::copy(body, &mut file)?;
             file.flush()?;
             Ok(n)
@@ -274,7 +274,17 @@ pub fn write_bytes(
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
         Dest::Stdout => Ok(Box::new(io::stdout())),
-        Dest::File(path) => Ok(Box::new(std::fs::File::create(path)?)),
+        Dest::File(path) => Ok(Box::new(open_output_file(path)?)),
+    }
+}
+
+/// `--output`'s file: created (truncating) the first time this invocation opens it, appended to
+/// after that, so a dry run's report written after a command's own output keeps both.
+fn open_output_file(path: &Path) -> io::Result<std::fs::File> {
+    if crate::session::claim_output() {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
+    } else {
+        std::fs::File::create(path)
     }
 }
 

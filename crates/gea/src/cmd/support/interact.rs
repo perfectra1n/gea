@@ -120,17 +120,47 @@ pub fn can_prompt(rt: &Runtime) -> bool {
     may_prompt_for(rt.config(), Some(rt.host().as_str()))
 }
 
+/// What a question supplies, as a refusal or a failed prompt names it — never the prompt's own
+/// wording, which reads wrongly in a sentence ("could not prompt for Gitea instance::").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needed<'a> {
+    /// The flag that answers the question without a prompt, e.g. `--host`.
+    Flag(&'a str),
+    /// A value no flag carries, described for a sentence, e.g. "the redirect URL".
+    Value(&'a str),
+}
+
+impl std::fmt::Display for Needed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Flag(s) | Self::Value(s) => f.write_str(s),
+        }
+    }
+}
+
+impl Needed<'_> {
+    /// The usage error for a question that may not be asked.
+    fn refused(self, why: Why) -> Error {
+        match self {
+            Self::Flag(flag) => usage(format!("pass {flag}: gea cannot ask for it, as {why}")),
+            Self::Value(what) => {
+                usage(format!("{what} is needed, and gea cannot ask for it: {why}"))
+            }
+        }
+    }
+}
+
 /// Turn an `inquire` outcome into the taxonomy. See the module docs.
-pub fn prompted<T>(what: &str, r: inquire::error::InquireResult<T>) -> Result<T> {
-    r.map_err(|e| prompt_error(what, e))
+pub fn prompted<T>(needed: Needed<'_>, r: inquire::error::InquireResult<T>) -> Result<T> {
+    r.map_err(|e| prompt_error(needed, e))
 }
 
 /// Classify an `inquire` failure.
-pub fn prompt_error(what: &str, e: inquire::InquireError) -> Error {
+pub fn prompt_error(needed: Needed<'_>, e: inquire::InquireError) -> Error {
     use inquire::InquireError as E;
     match e {
         E::OperationCanceled | E::OperationInterrupted => Error::new(ErrorKind::Cancelled),
-        other => usage(format!("could not prompt for {what}: {other}")),
+        other => usage(format!("could not prompt for {needed}: {other}")),
     }
 }
 
@@ -156,7 +186,7 @@ pub fn confirm(may_prompt: bool, yes: bool, question: &str, refusal: String) -> 
         return Err(usage(refusal));
     }
     let answered =
-        prompted("confirmation", inquire::Confirm::new(question).with_default(false).prompt())?;
+        prompted(CONFIRMATION, inquire::Confirm::new(question).with_default(false).prompt())?;
     if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
 }
 
@@ -201,23 +231,30 @@ pub fn confirm_runtime(rt: &Runtime, yes: bool, action: &str) -> Result<()> {
 ///
 /// Only the process-wide reasons are checked (`--no-input`, a dry run, the environment, the
 /// terminal); a caller holding a configuration still checks [`may_prompt_for`] first.
-fn ensure_allowed(what: &str) -> Result<()> {
+fn ensure_allowed(needed: Needed<'_>) -> Result<()> {
     match prompting(None) {
         Prompting::Allowed => Ok(()),
-        Prompting::Disabled(why) => {
-            Err(usage(format!("{what} is needed, and gea cannot ask for it: {why}")))
-        }
+        Prompting::Disabled(why) => Err(needed.refused(why)),
     }
 }
 
-/// A free-text question with an optional default.
-pub fn ask(prompt: &str, default: Option<&str>) -> Result<String> {
-    ask_with_help(prompt, default, None)
+/// What a confirmation supplies, for the rare failure to show one.
+const CONFIRMATION: Needed<'static> = Needed::Value("a confirmation");
+
+/// A free-text question with an optional default. `needed` is how an error names what was being
+/// asked for.
+pub fn ask(needed: Needed<'_>, prompt: &str, default: Option<&str>) -> Result<String> {
+    ask_with_help(needed, prompt, default, None)
 }
 
 /// [`ask`], with a help line under the question.
-pub fn ask_with_help(prompt: &str, default: Option<&str>, help: Option<&str>) -> Result<String> {
-    ensure_allowed(prompt)?;
+pub fn ask_with_help(
+    needed: Needed<'_>,
+    prompt: &str,
+    default: Option<&str>,
+    help: Option<&str>,
+) -> Result<String> {
+    ensure_allowed(needed)?;
     let mut q = inquire::Text::new(prompt);
     if let Some(d) = default {
         q = q.with_default(d);
@@ -225,7 +262,7 @@ pub fn ask_with_help(prompt: &str, default: Option<&str>, help: Option<&str>) ->
     if let Some(h) = help {
         q = q.with_help_message(h);
     }
-    prompted(prompt, q.prompt())
+    prompted(needed, q.prompt())
 }
 
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
@@ -293,7 +330,7 @@ pub fn confirm_typed(may_prompt: bool, yes: bool, expected: &str, refusal: Strin
     if !may_prompt || !prompting(None).allowed() {
         return Err(usage(refusal));
     }
-    let typed = ask(&format!("Type {expected} to confirm"), None)?;
+    let typed = ask(CONFIRMATION, &format!("Type {expected} to confirm"), None)?;
     if typed.trim() == expected { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
 }
 
@@ -302,9 +339,9 @@ pub fn confirm_typed(may_prompt: bool, yes: bool, expected: &str, refusal: Strin
 /// The index and not the label, because callers pick from a list of structured things whose
 /// labels are for reading — matching the answer back by string comparison would break the moment
 /// two of them rendered the same way.
-pub fn select(prompt: &str, options: &[String]) -> Result<usize> {
-    ensure_allowed(prompt)?;
-    prompted(prompt, inquire::Select::new(prompt, options.to_vec()).raw_prompt())
+pub fn select(needed: Needed<'_>, prompt: &str, options: &[String]) -> Result<usize> {
+    ensure_allowed(needed)?;
+    prompted(needed, inquire::Select::new(prompt, options.to_vec()).raw_prompt())
         .map(|chosen| chosen.index)
 }
 
@@ -327,25 +364,25 @@ pub fn choose(
                     options.join(", ")
                 )));
             }
-            prompted(flag, inquire::Select::new(question, options).prompt())
+            prompted(Needed::Flag(flag), inquire::Select::new(question, options).prompt())
         }
     }
 }
 
 /// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
 /// cancellation: the caller decides what it means. Callers check the gate first.
-pub fn ask_yes_no(question: &str) -> Result<bool> {
-    prompted(question, inquire::Confirm::new(question).with_default(false).prompt())
+pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
+    prompted(needed, inquire::Confirm::new(question).with_default(false).prompt())
 }
 
 /// Read a secret that will be stored and can never be read back, entered twice and compared, so
 /// a typo is caught here rather than discovered when the receiver rejects it. Empty is returned
 /// as-is after one entry: what emptiness means is the caller's question to ask. Callers check
 /// the gate first.
-pub fn secret_confirmed(prompt: &str) -> Result<String> {
+pub fn secret_confirmed(needed: Needed<'_>, prompt: &str) -> Result<String> {
     loop {
-        let first = secret(prompt)?;
-        if first.is_empty() || secret("Enter it again to confirm:")? == first {
+        let first = secret(needed, prompt)?;
+        if first.is_empty() || secret(needed, "Enter it again to confirm:")? == first {
             return Ok(first);
         }
         super::warn("the two entries differ; enter it again");
@@ -353,13 +390,13 @@ pub fn secret_confirmed(prompt: &str) -> Result<String> {
 }
 
 /// Read a secret from the terminal without echoing it.
-pub fn secret(prompt: &str) -> Result<String> {
-    secret_with_help(prompt, None)
+pub fn secret(needed: Needed<'_>, prompt: &str) -> Result<String> {
+    secret_with_help(needed, prompt, None)
 }
 
 /// [`secret`], with a help line under the question.
-pub fn secret_with_help(prompt: &str, help: Option<&str>) -> Result<String> {
-    ensure_allowed(prompt)?;
+pub fn secret_with_help(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
+    ensure_allowed(needed)?;
     let mut q = inquire::Password::new(prompt)
         // The value is being sent to a server, not chosen: a confirmation prompt would ask
         // the user to type a secret they are copy-pasting twice.
@@ -368,7 +405,7 @@ pub fn secret_with_help(prompt: &str, help: Option<&str>) -> Result<String> {
     if let Some(h) = help {
         q = q.with_help_message(h);
     }
-    prompted(prompt, q.prompt())
+    prompted(needed, q.prompt())
 }
 
 /// A secret the command line did not carry: a hidden prompt when one may be shown, else stdin
@@ -380,12 +417,13 @@ pub fn secret_with_help(prompt: &str, help: Option<&str>) -> Result<String> {
 /// `printf '%s\n' "$TOKEN" |` adds one; `missing` must name the flag or the pipe to use.
 pub fn secret_or_stdin(
     may_prompt: bool,
+    needed: Needed<'_>,
     prompt: &str,
     missing: &str,
     piped: Piped,
 ) -> Result<String> {
     if may_prompt && prompting(None).allowed() {
-        return secret(prompt);
+        return secret(needed, prompt);
     }
     let value = match piped {
         Piped::Whole => strip_one_newline(&piped_stdin(missing)?),
@@ -464,11 +502,25 @@ mod tests {
     /// Ctrl-C is a cancellation (exit 130), not a failure of the command.
     #[test]
     fn an_interrupted_prompt_is_cancelled_and_anything_else_is_a_usage_error() {
-        let cancelled = prompt_error("a name", inquire::InquireError::OperationInterrupted);
+        let cancelled =
+            prompt_error(Needed::Value("a name"), inquire::InquireError::OperationInterrupted);
         assert_eq!(cancelled.exit_code(), 130);
-        let broken = prompt_error("a name", inquire::InquireError::NotTTY);
+        let broken = prompt_error(Needed::Flag("--name"), inquire::InquireError::NotTTY);
         assert_eq!(broken.exit_code(), 2);
-        assert!(broken.to_string().contains("a name"), "{broken}");
+        assert!(broken.to_string().contains("could not prompt for --name: "), "{broken}");
+    }
+
+    /// Bug this prevents: errors built from the prompt's own text — "could not prompt for Gitea
+    /// instance::" — that no longer named the flag that answers the question.
+    #[test]
+    fn a_refused_question_names_the_flag_or_the_value_not_the_prompt() {
+        let flag = Needed::Flag("--host").refused(Why::NoInput).to_string();
+        assert!(flag.starts_with("pass --host: "), "{flag}");
+        assert!(flag.contains("--no-input"), "{flag}");
+        let value = Needed::Value("the redirect URL").refused(Why::DryRun).to_string();
+        assert!(value.starts_with("the redirect URL is needed"), "{value}");
+        let failed = prompt_error(Needed::Flag("--host"), inquire::InquireError::NotTTY);
+        assert!(!failed.to_string().contains("::"), "{failed}");
     }
 
     /// Bug this prevents: `choose` prompting when there is exactly one candidate (which trains
@@ -535,8 +587,14 @@ mod tests {
     #[test]
     fn a_missing_secret_with_no_prompt_is_read_from_a_pipe_or_refused() {
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
-        let e = secret_or_stdin(true, "Password", "pass --password or pipe it", Piped::Line)
-            .unwrap_err();
+        let e = secret_or_stdin(
+            true,
+            Needed::Flag("--password"),
+            "Password",
+            "pass --password or pipe it",
+            Piped::Line,
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("pass --password or pipe it"), "{e}");
         crate::session::begin(&crate::global::GlobalOpts::default());
         assert_eq!(strip_one_newline("hunter2\r\n"), "hunter2");
@@ -559,7 +617,8 @@ mod tests {
         let e = confirm_action(true, false, "delete webhook 4").unwrap_err();
         assert!(e.to_string().contains("--yes"), "{e}");
         assert!(confirm_typed(true, false, "o/r", "pass --yes".into()).is_err());
-        assert!(ask("Title", None).unwrap_err().to_string().contains("--no-input"));
+        let refused = ask(Needed::Flag("--title"), "Title", None).unwrap_err().to_string();
+        assert!(refused.contains("--no-input") && refused.contains("--title"), "{refused}");
         assert!(edit_text("true", "", "md").unwrap_err().to_string().contains("--no-input"));
 
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });

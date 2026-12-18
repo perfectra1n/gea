@@ -311,7 +311,8 @@ impl Draft {
                     "a pull request title",
                 ));
             }
-            draft.title = support::interact::ask("Title", None)?;
+            draft.title =
+                support::interact::ask(support::interact::Needed::Flag("--title"), "Title", None)?;
         }
         if draft.title.trim().is_empty() {
             return Err(Error::new(ErrorKind::Cancelled));

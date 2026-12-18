@@ -87,6 +87,125 @@ const EDITOR: Flag = Flag {
     elsewhere: &[],
 };
 
+/// Leaves that never write: there is nothing for a dry run to withhold, so `--dry-run` leaves
+/// their globals as it found them — a bare `--json` still lists fields. Every other leaf either
+/// writes (and has a case in the dry-run tests) or is in [`DRY_RUN_REFUSED`]; a test holds the
+/// whole command tree to that.
+pub const READ_ONLY: &[&str] = &[
+    "admin adopt list",
+    "admin cron list",
+    "admin email search",
+    "admin org list",
+    "admin repo list",
+    "admin runner list",
+    "admin user list",
+    "alias list",
+    "auth export",
+    "auth status",
+    "auth token",
+    "block list",
+    "ci logs",
+    "ci status",
+    "ci watch",
+    "completion",
+    "config get",
+    "config list",
+    "deploy-key list",
+    "deploy-key view",
+    // A hidden spelling that only explains why there is no delete, then fails.
+    "git-hook delete",
+    "git-hook list",
+    "git-hook view",
+    "issue depends list",
+    "issue list",
+    "issue view",
+    "label list",
+    // `man --dir` writes files, and refuses a dry run itself; without it, it only prints.
+    "man",
+    "milestone issues",
+    "milestone list",
+    "mirror list",
+    "mirror status",
+    "nodeinfo limits",
+    "notification list",
+    "org list",
+    "org member list",
+    "org view",
+    "package files",
+    "package list",
+    "package view",
+    "pr checks",
+    "pr diff",
+    "pr files",
+    "pr list",
+    "pr status",
+    "pr threads",
+    "pr view",
+    "project list",
+    "project view",
+    "reaction list",
+    "release list",
+    "release view",
+    "repo list",
+    "repo view",
+    "run artifacts",
+    "run jobs",
+    "run list",
+    "run logs",
+    "run runners",
+    "run view",
+    "run watch",
+    "schema",
+    "search code",
+    "search issues",
+    "search prs",
+    "search repos",
+    "search topics",
+    "search users",
+    // Always refuses: the API cannot return a secret's value.
+    "secret get",
+    "secret list",
+    "status",
+    "stopwatch status",
+    "team list",
+    "team member list",
+    "team repo list",
+    "team view",
+    "times list",
+    "topic list",
+    "transfer status",
+    "user gpg-key list",
+    "user list",
+    "user ssh-key list",
+    "user stars",
+    "user token list",
+    "user view",
+    "variable get",
+    "variable list",
+    "webhook list",
+    "webhook view",
+    "wiki list",
+    "wiki revisions",
+    "wiki view",
+    "workflow list",
+    "workflow view",
+];
+
+/// What a leaf does, as far as a dry run is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Listed in [`READ_ONLY`].
+    ReadOnly,
+    /// Anything else: a porcelain write, `gea api`, a raw operation.
+    MayWrite,
+}
+
+impl Effect {
+    pub fn of(leaf: &str) -> Self {
+        if READ_ONLY.contains(&leaf) { Self::ReadOnly } else { Self::MayWrite }
+    }
+}
+
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
 pub const PAGED: &[&str] = &[
@@ -143,7 +262,7 @@ mod tests {
         let argv: Vec<std::ffi::OsString> = words.iter().map(Into::into).collect();
         let parsed = Parsed::from_argv(&argv).unwrap_or_else(|_| panic!("{words:?} parses"));
         let mut globals = parsed.globals();
-        globals.validate()?;
+        globals.validate(Effect::of(&parsed.leaf_path()))?;
         check(&parsed.leaf_path(), parsed.leaf(), &globals)
     }
 

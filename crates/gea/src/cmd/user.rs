@@ -713,6 +713,7 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
 fn read_password(rt: &Runtime, username: &str) -> Result<String> {
     support::interact::secret_or_stdin(
         support::can_prompt(rt),
+        support::interact::Needed::Value("the password"),
         &format!("Password for {username}"),
         &format!(
             "this endpoint needs {username}'s password (a token is refused there by design), and \

@@ -9,7 +9,7 @@
 //!    (1) is not true merely because it failed early.
 //!
 //! [`every_porcelain_leaf_is_classified`] is what makes the first test exhaustive: every leaf of
-//! the real command tree must be a [`Case`], a `READS` entry in its group's file, or refused by
+//! the real command tree must be a [`Case`], listed in `policy::READ_ONLY`, or refused by
 //! `policy::DRY_RUN_REFUSED`. A new command fails here until its author decides which.
 //!
 //! Cases live in one file per group so that groups can be worked on independently.
@@ -55,18 +55,6 @@ fn all_cases() -> Vec<&'static Case> {
         .chain(cases_repo::CASES)
         .chain(cases_actions::CASES)
         .chain(cases_misc::CASES)
-        .collect()
-}
-
-/// Leaves that never write, so there is nothing for a dry run to withhold. Each group's file
-/// lists its own.
-fn all_reads() -> Vec<&'static str> {
-    cases_issue_pr::READS
-        .iter()
-        .chain(cases_repo::READS)
-        .chain(cases_actions::READS)
-        .chain(cases_misc::READS)
-        .copied()
         .collect()
 }
 
@@ -173,7 +161,7 @@ fn every_porcelain_leaf_is_classified() {
         })
         .collect();
     let refused: Vec<&str> = crate::cmd::policy::DRY_RUN_REFUSED.iter().map(|(l, _)| *l).collect();
-    let reads = all_reads();
+    let reads = crate::cmd::policy::READ_ONLY;
     let mut problems = Vec::new();
     for leaf in porcelain_leaves() {
         let n = usize::from(cases.contains(&leaf))
@@ -181,8 +169,9 @@ fn every_porcelain_leaf_is_classified() {
             + usize::from(refused.contains(&leaf.as_str()));
         match n {
             1 => {}
-            0 => problems
-                .push(format!("{leaf}: not classified (add a Case, a READS entry, or a refusal)")),
+            0 => problems.push(format!(
+                "{leaf}: not classified (add a Case, a policy::READ_ONLY entry, or a refusal)"
+            )),
             _ => problems.push(format!("{leaf}: classified more than once")),
         }
     }

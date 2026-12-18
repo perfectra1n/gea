@@ -145,17 +145,3 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
 ];
-
-/// Leaves in these groups that never write.
-pub const READS: &[&str] = &[
-    "issue depends list",
-    "issue list",
-    "issue view",
-    "pr checks",
-    "pr diff",
-    "pr files",
-    "pr list",
-    "pr status",
-    "pr threads",
-    "pr view",
-];

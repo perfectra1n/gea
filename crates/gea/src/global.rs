@@ -33,6 +33,8 @@ use gitea_core::config::ColorPref;
 use gitea_core::error::{Result, usage};
 use gitea_core::types::RepoRef;
 
+pub use crate::cmd::policy::Effect;
+
 pub use crate::output::Encoding;
 
 // Argument ids are prefixed so they cannot collide with layer 2's (`path:`, `query:`,
@@ -164,8 +166,38 @@ impl FromStr for WorkDir {
         if !path.is_dir() {
             return Err(format!("{s} is not a directory"));
         }
-        std::fs::canonicalize(&path).map(Self).map_err(|e| format!("{s}: {e}"))
+        // Not `canonicalize`: on Windows it answers with a `\\?\` verbatim path, which `git`
+        // and most programs given it as a working directory mishandle, and it resolves symlinks
+        // the user may have chosen deliberately. Absolute and lexically tidy is all that is
+        // needed for a relative path to be joined onto it only once.
+        std::path::absolute(&path)
+            .map(|p| Self(lexically_normal(&p)))
+            .map_err(|e| format!("{s}: {e}"))
     }
+}
+
+/// `path` with `.` dropped and each `..` folded into the component before it, without touching
+/// the filesystem. A `..` with nothing left to fold (above a root) is dropped, as the operating
+/// system would.
+fn lexically_normal(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::ParentDir) | None => out.push(".."),
+                Some(Component::RootDir | Component::Prefix(_) | Component::CurDir) => {}
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(part.as_os_str());
+            }
+        }
+    }
+    out
 }
 
 impl GlobalOpts {
@@ -252,10 +284,11 @@ impl GlobalOpts {
     }
 
     /// Refuse the combinations that cannot mean anything, and settle `--csv` into the shared
-    /// field selection. Called once, before any command runs.
+    /// field selection. Called once, before any command runs, with what the leaf about to run
+    /// does ([`Effect::of`] its path).
     ///
     /// Idempotent: `--csv` is consumed, so a second call finds nothing left to move.
-    pub fn validate(&mut self) -> Result<()> {
+    pub fn validate(&mut self, effect: Effect) -> Result<()> {
         if let Some(fields) = self.csv.take() {
             if self.json.is_some() || self.jq.is_some() || self.template.is_some() {
                 return Err(usage(
@@ -263,7 +296,7 @@ impl GlobalOpts {
                      format",
                 ));
             }
-            if self.dry_run {
+            if self.dry_run && effect == Effect::MayWrite {
                 return Err(usage(
                     "--dry-run reports what it would send as text, or as JSON with --json; \
                      --csv cannot describe it",
@@ -277,15 +310,18 @@ impl GlobalOpts {
                 "--page fetches one page and --paginate fetches them all; use one of them",
             ));
         }
-        if self.dry_run && self.template.is_some() {
+        if self.dry_run && effect == Effect::MayWrite && self.template.is_some() {
             return Err(usage(
                 "--template cannot format a dry run's report; use --json or --jq to read it",
             ));
         }
-        // Under a dry run, `--json` or `--jq` asks for the report as JSON. A bare `--json` means
-        // only that — not "list the fields" — so it is consumed here, once, and no command sees
-        // it: field discovery and `gea api`'s refusal of a bare `--json` never fire.
-        if self.dry_run && (self.json.is_some() || self.jq.is_some()) {
+        // Under a dry run of a leaf that may write, `--json` or `--jq` asks for the report as
+        // JSON. A bare `--json` means only that — not "list the fields" — so it is consumed here,
+        // once, and no command sees it: field discovery and `gea api`'s refusal of a bare
+        // `--json` never fire. A read-only leaf has no report to format; its `--json` keeps its
+        // usual meaning.
+        if self.dry_run && effect == Effect::MayWrite && (self.json.is_some() || self.jq.is_some())
+        {
             self.report = ReportFormat::Json;
             if self.json.as_deref() == Some("") {
                 self.json = None;
@@ -683,8 +719,8 @@ mod tests {
             parse(&["gea", "--dry-run", "--page", "3", "--no-input", "--cwd", &dir, "--csv", "a"]);
         assert!(g.dry_run && g.no_input);
         assert_eq!(g.page.map(Page::get), Some(3));
-        let canonical = std::fs::canonicalize(dir.as_ref()).unwrap();
-        assert_eq!(g.cwd.as_ref().map(WorkDir::path), Some(canonical.as_path()), "made absolute");
+        let absolute = std::path::absolute(dir.as_ref()).unwrap();
+        assert_eq!(g.cwd.as_ref().map(WorkDir::path), Some(absolute.as_path()), "made absolute");
         assert_eq!(g.csv.as_deref(), Some("a"));
         assert_eq!(parse(&["gea", "--csv"]).csv.as_deref(), Some(""), "bare --csv lists fields");
     }
@@ -706,10 +742,10 @@ mod tests {
     #[test]
     fn csv_moves_into_the_shared_field_selection() {
         let mut g = parse(&["gea", "--csv", "number,title"]);
-        g.validate().unwrap();
+        g.validate(Effect::MayWrite).unwrap();
         assert_eq!(g.json.as_deref(), Some("number,title"));
         assert_eq!(g.encoding, Encoding::Csv);
-        g.validate().expect("validating twice is harmless");
+        g.validate(Effect::MayWrite).expect("validating twice is harmless");
         assert_eq!(g.encoding, Encoding::Csv);
     }
 
@@ -722,7 +758,7 @@ mod tests {
             &["gea", "--page", "2", "--paginate"],
             &["gea", "--dry-run", "--template", "{{.}}"],
         ] {
-            let e = parse(words).validate().expect_err("refused");
+            let e = parse(words).validate(Effect::MayWrite).expect_err("refused");
             assert_eq!(e.exit_code(), 2, "{words:?}");
         }
     }
@@ -732,24 +768,77 @@ mod tests {
     #[test]
     fn a_bare_json_under_a_dry_run_asks_for_the_json_report() {
         let mut g = parse(&["gea", "--dry-run", "--json"]);
-        g.validate().unwrap();
+        g.validate(Effect::MayWrite).unwrap();
         assert_eq!(g.report, ReportFormat::Json);
         assert_eq!(g.json, None, "no command sees a bare --json to answer");
 
         let mut g = parse(&["gea", "--dry-run", "--json", "number"]);
-        g.validate().unwrap();
+        g.validate(Effect::MayWrite).unwrap();
         assert_eq!((g.report, g.json.as_deref()), (ReportFormat::Json, Some("number")));
 
         let mut g = parse(&["gea", "--json"]);
-        g.validate().unwrap();
+        g.validate(Effect::MayWrite).unwrap();
         assert_eq!((g.report, g.json.as_deref()), (ReportFormat::Text, Some("")));
+    }
+
+    /// Bug this prevents: `gea pr view 1 --dry-run --json` printing the human view, because the
+    /// bare `--json` was taken as a request for a report that a read never produces.
+    #[test]
+    fn a_read_only_leaf_keeps_its_json_under_a_dry_run() {
+        for words in [&["gea", "--dry-run", "--json"][..], &["gea", "--dry-run", "--jq", "."]] {
+            let mut g = parse(words);
+            g.validate(Effect::ReadOnly).unwrap();
+            assert_eq!(g.report, ReportFormat::Text, "{words:?}");
+        }
+        let mut g = parse(&["gea", "--dry-run", "--json"]);
+        g.validate(Effect::ReadOnly).unwrap();
+        assert_eq!(g.json.as_deref(), Some(""), "field discovery still answers");
+        // Nor is any other output format refused: a read has no report for it to conflict with.
+        parse(&["gea", "--dry-run", "--csv", "a"]).validate(Effect::ReadOnly).expect("--csv");
+        parse(&["gea", "--dry-run", "-t", "{{.}}"]).validate(Effect::ReadOnly).expect("-t");
+    }
+
+    #[test]
+    fn a_working_directory_is_absolute_normal_and_never_verbatim() {
+        let dotted = Path::new(".").join("..");
+        let here = WorkDir::from_str(&dotted.to_string_lossy()).expect("the parent of . exists");
+        let shown = here.path().to_string_lossy().into_owned();
+        assert!(here.path().is_absolute(), "{shown}");
+        assert!(!shown.starts_with(r"\\?\"), "a verbatim path leaks: {shown}");
+        assert!(
+            here.path().components().all(|c| !matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )),
+            "{shown}"
+        );
+        let parent = std::env::current_dir().unwrap();
+        assert_eq!(Some(here.path()), parent.parent().or(Some(parent.as_path())));
+    }
+
+    #[test]
+    fn lexical_normalisation_folds_dots_without_the_filesystem() {
+        let n = |p: &str| lexically_normal(Path::new(p));
+        assert_eq!(n("/a/./b/../c"), PathBuf::from("/a/c"));
+        assert_eq!(n("/../a"), PathBuf::from("/a"));
+        assert_eq!(n("a/../../b"), PathBuf::from("../b"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_working_directory_keeps_its_drive_and_drops_the_dots() {
+        assert_eq!(lexically_normal(Path::new(r"C:\a\.\b\..\c")), PathBuf::from(r"C:\a\c"));
+        let here = WorkDir::from_str(".").unwrap();
+        let shown = here.path().to_string_lossy().into_owned();
+        assert!(!shown.starts_with(r"\\?\"), "{shown}");
+        assert!(shown.as_bytes().get(1) == Some(&b':'), "a drive-letter path: {shown}");
     }
 
     /// A refusal of machine output names the flag the user typed, not all four.
     #[test]
     fn the_machine_flag_is_the_one_given() {
         let mut csv = parse(&["gea", "--csv", "a"]);
-        csv.validate().unwrap();
+        csv.validate(Effect::MayWrite).unwrap();
         assert_eq!(csv.machine_flag(), "--csv");
         assert_eq!(parse(&["gea", "--json", "a"]).machine_flag(), "--json");
         assert_eq!(parse(&["gea", "--jq", "."]).machine_flag(), "--jq");

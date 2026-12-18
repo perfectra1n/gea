@@ -13,7 +13,7 @@
 //! two must not. They are a last resort, read by [`fallback_host`] only when nothing else names
 //! a host.
 
-use gitea_core::config::{Env, EnvValue, SystemEnv};
+use gitea_core::config::{Env, EnvValue, Presence, SystemEnv};
 
 /// The real environment, with the fallbacks above. What every part of gea reads.
 pub static PROCESS: CompatEnv<SystemEnv> = CompatEnv(SystemEnv);
@@ -23,6 +23,17 @@ pub static PROCESS: CompatEnv<SystemEnv> = CompatEnv(SystemEnv);
 pub struct CompatEnv<E>(pub E);
 
 impl<E: Env> Env for CompatEnv<E> {
+    /// `key` itself when it is set at all, even to nothing; only an unset `GEA_X` consults
+    /// `GITEA_CLI_X`. Someone who exported `GEA_PAGER=` meant gea's own name.
+    fn presence(&self, key: &str) -> Presence {
+        match self.0.presence(key) {
+            Presence::Unset => key
+                .strip_prefix("GEA_")
+                .map_or(Presence::Unset, |rest| self.0.presence(&format!("GITEA_CLI_{rest}"))),
+            set => set,
+        }
+    }
+
     fn get(&self, key: &str) -> Option<String> {
         self.lookup(key).map(|v| v.value)
     }
@@ -69,12 +80,15 @@ pub fn var(key: &str) -> Option<String> {
 /// and each switch's failure mode — a hung prompt, an upgrade that clobbers an image — makes "on"
 /// the safe reading; `0` is the one way to say off.
 pub fn switch(key: &str) -> bool {
-    let raw = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
-    switch_in(key, raw)
+    switch_in(&PROCESS, key)
 }
 
-fn switch_in(key: &str, raw: impl Fn(&str) -> Option<String>) -> bool {
-    lookup(key, raw).is_some_and(|v| v.value != "0")
+fn switch_in(env: &dyn Env, key: &str) -> bool {
+    match env.presence(key) {
+        Presence::Unset => false,
+        Presence::Empty => true,
+        Presence::Value(v) => v != "0",
+    }
 }
 
 #[cfg(test)]
@@ -99,14 +113,23 @@ mod tests {
 
     #[test]
     fn a_switch_is_on_when_set_to_anything_but_zero_even_empty() {
-        let raw = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
-        };
-        assert!(switch_in("GEA_X", raw(&[("GEA_X", "")])));
-        assert!(switch_in("GEA_X", raw(&[("GEA_X", "1")])));
-        assert!(!switch_in("GEA_X", raw(&[("GEA_X", "0")])));
-        assert!(!switch_in("GEA_X", raw(&[])));
-        assert!(switch_in("GEA_X", raw(&[("GITEA_CLI_X", "yes")])), "the gt spelling counts");
+        let on = |env: MapEnv| switch_in(&CompatEnv(env), "GEA_X");
+        assert!(on(MapEnv::new().with("GEA_X", "")));
+        assert!(on(MapEnv::new().with("GEA_X", "1")));
+        assert!(!on(MapEnv::new().with("GEA_X", "0")));
+        assert!(!on(MapEnv::new()));
+        assert!(on(MapEnv::new().with("GITEA_CLI_X", "yes")), "the gt spelling counts");
+        assert!(on(MapEnv::new().with("GEA_X", "").with("GITEA_CLI_X", "0")), "gea's name wins");
+    }
+
+    #[test]
+    fn presence_keeps_set_but_empty_and_falls_back_only_when_unset() {
+        let env = CompatEnv(MapEnv::new().with("GEA_PAGER", "").with("GITEA_CLI_PAGER", "less"));
+        assert_eq!(env.presence("GEA_PAGER"), Presence::Empty);
+        assert_eq!(env.get("GEA_PAGER").as_deref(), Some("less"), "get still skips the empty");
+        let env = CompatEnv(MapEnv::new().with("GITEA_CLI_PAGER", ""));
+        assert_eq!(env.presence("GEA_PAGER"), Presence::Empty);
+        assert_eq!(CompatEnv(MapEnv::new()).presence("GEA_PAGER"), Presence::Unset);
     }
 
     #[test]

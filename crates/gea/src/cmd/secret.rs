@@ -305,6 +305,7 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
     }
     support::interact::secret_or_stdin(
         may_prompt,
+        support::interact::Needed::Flag("-b/--body"),
         &format!("Value for {}", args.name),
         &format!(
             "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",

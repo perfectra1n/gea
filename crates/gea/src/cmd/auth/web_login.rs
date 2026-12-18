@@ -217,6 +217,7 @@ fn paste_back(ctx: &Ctx<'_>, url: &str) -> Result<Params> {
     drop(err);
 
     let pasted = support::interact::ask_with_help(
+        support::interact::Needed::Value("the redirect URL"),
         "Redirect URL:",
         None,
         Some("the whole URL, starting http://127.0.0.1:"),

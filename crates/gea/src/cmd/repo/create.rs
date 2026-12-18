@@ -226,7 +226,11 @@ fn visibility(rt: &Runtime, args: &Args) -> Result<bool> {
         )));
     }
     let labels: Vec<String> = VISIBILITY.iter().map(|s| (*s).to_owned()).collect();
-    Ok(support::interact::select("Visibility", &labels)? == 1)
+    Ok(support::interact::select(
+        support::interact::Needed::Flag("--public or --private"),
+        "Visibility",
+        &labels,
+    )? == 1)
 }
 
 /// The repository to create: the argument, the `--source` directory's name, or a prompt.
@@ -251,7 +255,11 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
     if !support::can_prompt(rt) {
         return Err(support::missing("a name (or -s/--source)", "the repository name"));
     }
-    let name = support::interact::ask("Repository name", None)?;
+    let name = support::interact::ask(
+        support::interact::Needed::Value("the repository name"),
+        "Repository name",
+        None,
+    )?;
     match super::split_owner(&name) {
         Some((owner, name)) => Ok(RepoSlug::new(owner, name)),
         None => Ok(RepoSlug::new(support::me(api).await?, name.trim())),

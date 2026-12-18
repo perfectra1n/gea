@@ -68,7 +68,7 @@ Five global flags change what a command does without the command asking for them
 
 | Behaviour | What a new command does | Enforced by |
 | --- | --- | --- |
-| `--dry-run` | **Nothing**, if every change it makes is an API request through `Runtime` (or `runtime::client_builder`) or a `git` command through `rt.git()` / `runtime::git_at`. Both seams withhold writes and the command stops at its first one. | `cmd/dry_run_tests`: every porcelain leaf must be a write with a `Case`, a `READS` entry, or refused |
+| `--dry-run` | **Nothing**, if every change it makes is an API request through `Runtime` (or `runtime::client_builder`) or a `git` command through `rt.git()` / `rt.git_in(dir)`. Both seams withhold writes and the command stops at its first one. | `cmd/dry_run_tests`: every porcelain leaf must be a write with a `Case`, listed in `cmd::policy::READ_ONLY`, or refused |
 | `--csv` | **Nothing**, if its JSON output goes through the shared triad (`support::machine::Triad`, `Emit`, `listing`). CSV is an encoding of the `--json` pipeline over the same field table. | `tests/globals.rs`, `output::csv` |
 | `--page` | A list drains through `support::page::Window` and is added to `cmd::policy::PAGED`. | `cmd::policy::check` refuses `--page` on every other leaf |
 | `--no-input` | Ask whether it may prompt through `support::can_prompt(rt)` / `support::may_prompt()` (both go through `interact::prompting`, which returns a typed `Prompting` with the reason). Never test a TTY yourself. | `interact::prompting`; an explicit `--editor` is refused by `cmd::policy` |
@@ -78,17 +78,17 @@ Five global flags change what a command does without the command asking for them
 
 ### Writing a command that honours `--dry-run`
 
-- **API writes and `git` writes need no code.** Build clients only with `Runtime::new` or `runtime::client_builder`, and run `git` only through `rt.git()` or `runtime::git_at(dir)`. A client built with `Client::builder` directly bypasses the dry run; the only one that may is the OAuth refresh, which is credential upkeep a read-only command performs too.
+- **API writes and `git` writes need no code.** Build clients only with `Runtime::new` or `runtime::client_builder`, and run `git` only through `rt.git()` or `rt.git_in(dir)`. A client built with `Client::builder` directly bypasses the dry run. The one exception is the OAuth refresh, which builds with `runtime::upkeep_client_builder`: renewing a token is credential upkeep a read-only command performs too. Nothing that changes what a command acts on may use it.
 - **Do not write local state before the first API write** (a draft file, a config entry), or skip it when `crate::session::dry_run()` is `Some` — `pr create`'s recovery draft is the example.
 - **An error handler around a write must let a withheld write through untouched**: match `gitea_core::dry_run::withheld(&err)` first and return it, rather than treating it as a failure to report or recover from (`issue create`'s draft rescue is the example).
 - **A loop over independent targets may carry on past a withheld write** — check `withheld(&err)`, print nothing for that target, and continue — so the report lists every write the run would have made.
 - **A side effect that is neither HTTP nor `git`** (`config.toml`, the keyring, a file download, a browser) cannot be withheld: add the leaf to `cmd::policy::DRY_RUN_REFUSED` with the reason. A flag with that kind of effect (`--web`, `--editor`, `--follow`) is refused for every leaf there too.
-- Add a `Case` (or a `READS` entry) for the leaf in `crates/gea/src/cmd/dry_run_tests/`.
+- Add a `Case` for the leaf in `crates/gea/src/cmd/dry_run_tests/`, or, if it never writes, list it in `cmd::policy::READ_ONLY` — which is also what keeps a bare `--json` meaning field discovery on it under `--dry-run`.
 
 ## Interaction rules
 
 - **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`--no-input`, `--dry-run`, `GEA_PROMPT_DISABLED`, or `prompt = "disabled"` in config). `support::interact::prompting` is the one place that decides.
-- When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess.
+- When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess. Every `support::interact` question takes a `Needed` (`Needed::Flag("--host")`, or `Needed::Value("the redirect URL")` where no flag exists), and both the refusal and a failed prompt name that, not the prompt's wording.
 - Destructive actions confirm on a terminal and require `--yes` otherwise.
 - `@me` is resolved for any user-valued flag.
 

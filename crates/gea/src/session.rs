@@ -20,6 +20,7 @@ use std::sync::Arc;
 use gitea_core::dry_run::DryRunLog;
 
 use crate::global::{GlobalOpts, ReportFormat};
+use crate::output::Dest;
 
 thread_local! {
     static CURRENT: RefCell<Session> = RefCell::new(Session::default());
@@ -31,6 +32,8 @@ struct Session {
     no_input: bool,
     /// `--cwd`: the directory git runs in, and the base a checkout path is relative to.
     work_dir: Option<PathBuf>,
+    /// Whether `--output`'s file has been opened yet in this invocation. See [`claim_output`].
+    output_opened: bool,
 }
 
 /// An active dry run: where its withheld writes go, and how they are reported.
@@ -38,6 +41,8 @@ struct Session {
 pub struct DryRun {
     log: Arc<DryRunLog>,
     report: Report,
+    /// `--output`, which the report honours like any other output.
+    dest: Dest,
 }
 
 /// How a dry run's report is written.
@@ -59,6 +64,11 @@ impl DryRun {
     pub fn report(&self) -> &Report {
         &self.report
     }
+
+    /// Where the report goes: `--output`'s file, or stdout.
+    pub fn dest(&self) -> &Dest {
+        &self.dest
+    }
 }
 
 /// Install the modes `globals` asks for, replacing whatever this thread had before.
@@ -69,9 +79,20 @@ pub fn begin(globals: &GlobalOpts) {
             ReportFormat::Json => Report::Json { jq: globals.jq.clone() },
             ReportFormat::Text => Report::Text,
         },
+        dest: crate::output::dest_for(globals.output.as_deref()),
     });
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
-    CURRENT.with(|s| *s.borrow_mut() = Session { dry_run, no_input: globals.no_input, work_dir });
+    CURRENT.with(|s| {
+        *s.borrow_mut() =
+            Session { dry_run, no_input: globals.no_input, work_dir, output_opened: false }
+    });
+}
+
+/// Record that `--output`'s file is being opened, answering whether it was opened before in
+/// this invocation. The first opening truncates the file; a later one — a dry run's report
+/// after the command's own output — appends, so neither overwrites the other.
+pub fn claim_output() -> bool {
+    CURRENT.with(|s| std::mem::replace(&mut s.borrow_mut().output_opened, true))
 }
 
 /// The active dry run, if this invocation is one.
@@ -120,6 +141,15 @@ pub fn no_input() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_is_truncated_once_then_appended_to() {
+        begin(&GlobalOpts::default());
+        assert!(!claim_output(), "the first opening truncates");
+        assert!(claim_output(), "later ones append");
+        begin(&GlobalOpts::default());
+        assert!(!claim_output(), "a new invocation starts over");
+    }
 
     #[test]
     fn begin_installs_and_replaces_the_modes() {

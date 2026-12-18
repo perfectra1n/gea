@@ -13,6 +13,8 @@
 use std::io::{self, Write};
 use std::process::{Child, Command, Stdio};
 
+use gitea_core::config::Presence;
+
 use super::tty::{Env, Term};
 
 /// Resolve the pager command, or `None` when output should not be paged.
@@ -25,14 +27,31 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
         // inject terminal control sequences into machine-read output.
         return None;
     }
-    let raw =
-        env.get("GEA_PAGER").or_else(|| env.get("PAGER")).or_else(|| config.map(str::to_string))?;
+    // Set-but-empty is an answer here, not an absence: `PAGER=` (or `GEA_PAGER=`) turns paging
+    // off rather than falling through to the next source.
+    let raw = match (env.presence("GEA_PAGER"), env.presence("PAGER")) {
+        (Presence::Value(v), _) | (Presence::Unset, Presence::Value(v)) => v,
+        (Presence::Empty, _) | (Presence::Unset, Presence::Empty) => return None,
+        (Presence::Unset, Presence::Unset) => config?.to_owned(),
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "cat" {
         return None;
     }
     let argv = split_command(trimmed);
     argv.first().is_some_and(|p| !p.is_empty()).then_some(argv)
+}
+
+/// The pager options gea sets for the child, each only where the user has not set its variable.
+///
+/// `F` quits if the content fits on one screen, `R` passes our SGR escapes through instead of
+/// showing `ESC[32m`, and `X` suppresses the alt-screen switch so short output stays visible
+/// after exit. "Not set" means unset: `LESS=` is a user choosing no options, and is kept.
+fn injected_env(env: &dyn Env) -> Vec<(&'static str, &'static str)> {
+    [("LESS", "FRX"), ("LV", "-c")]
+        .into_iter()
+        .filter(|(name, _)| env.presence(name).is_unset())
+        .collect()
 }
 
 /// Split a command string into argv, honouring single and double quotes and backslash
@@ -106,16 +125,7 @@ impl Pager {
         // `delta`, `bat`) does not recursively re-page and hang on a second nested pager.
         cmd.env_remove("PAGER");
 
-        // `F` quits if the content fits on one screen, `R` passes our SGR escapes through
-        // instead of showing `ESC[32m`, and `X` suppresses the alt-screen switch so short
-        // output stays visible after exit. Only injected when unset: a user who configured
-        // LESS deliberately gets to keep it.
-        if env.get("LESS").is_none() {
-            cmd.env("LESS", "FRX");
-        }
-        if env.get("LV").is_none() {
-            cmd.env("LV", "-c");
-        }
+        cmd.envs(injected_env(env));
 
         Self { child: cmd.spawn().ok() }
     }
@@ -215,6 +225,30 @@ mod tests {
         // ...but `cat -v` is a real request for a real program.
         let env = MapEnv::new().with("PAGER", "cat -v");
         assert_eq!(resolve(&env, &tty(), None), Some(vec!["cat".into(), "-v".into()]));
+    }
+
+    /// Bug this prevents: an empty `PAGER=` or `GEA_PAGER=` counted as unset, so paging fell
+    /// through to the next source (`PAGER`, then the config file) instead of turning off.
+    #[test]
+    fn set_but_empty_turns_paging_off_rather_than_falling_through() {
+        let env = MapEnv::new().with("PAGER", "");
+        assert_eq!(resolve(&env, &tty(), Some("bat")), None, "PAGER= beats the config");
+        let env = MapEnv::new().with("GEA_PAGER", "").with("PAGER", "less");
+        assert_eq!(resolve(&env, &tty(), Some("bat")), None, "GEA_PAGER= beats PAGER");
+        let env = MapEnv::new().with("GEA_PAGER", "").with("GITEA_CLI_PAGER", "less");
+        let env = crate::env::CompatEnv(env);
+        assert_eq!(resolve(&env, &tty(), None), None, "and its gt spelling");
+    }
+
+    /// Bug this prevents: `LESS=` (a deliberate empty option set) read as unset, and `FRX`
+    /// injected over it.
+    #[test]
+    fn less_and_lv_are_injected_only_when_unset() {
+        assert_eq!(injected_env(&MapEnv::new()), vec![("LESS", "FRX"), ("LV", "-c")]);
+        let env = MapEnv::new().with("LESS", "").with("LV", "");
+        assert_eq!(injected_env(&env), vec![]);
+        let env = MapEnv::new().with("LESS", "-R");
+        assert_eq!(injected_env(&env), vec![("LV", "-c")]);
     }
 
     /// Bug this prevents: `split_whitespace`, which turns `/opt/my pager/p` into two

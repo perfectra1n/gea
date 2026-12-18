@@ -162,7 +162,9 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
             Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => support::interact::ask("Reply", None)?,
+            _ if support::can_prompt(&rt) => {
+                support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
+            }
             _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
         };
         if body.trim().is_empty() {

@@ -327,9 +327,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let target = Target::resolve(&a.scope, &rt, globals)?;
                 let auth = authorization_for_edit(a, support::can_prompt(&rt))?;
                 let ask = || {
+                    use support::interact::Needed;
                     prompt_authorization(
-                        support::interact::secret_confirmed,
-                        support::interact::ask_yes_no,
+                        |p| {
+                            support::interact::secret_confirmed(
+                                Needed::Flag("--authorization-header"),
+                                p,
+                            )
+                        },
+                        |q| support::interact::ask_yes_no(Needed::Flag("--clear-authorization"), q),
                     )
                 };
                 edit(&api, &target, a, auth, ask, config, &mut emit).await

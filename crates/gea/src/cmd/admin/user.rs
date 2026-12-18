@@ -441,7 +441,7 @@ fn prompt_password(emit: &Emit<'_>) -> Result<String> {
              be prompted for one",
         ));
     }
-    support::interact::secret("Initial password:")
+    support::interact::secret(support::interact::Needed::Flag("--password"), "Initial password:")
 }
 
 /// The words an operator scans for: whether the account can sign in at all.

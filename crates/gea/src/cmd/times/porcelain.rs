@@ -278,7 +278,8 @@ pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
     if !may_prompt(rt.config(), Some(rt.host().as_str())) {
         return Err(usage(format!("{question}; pass {flag}")));
     }
-    crate::cmd::support::interact::secret(question)
+    use crate::cmd::support::interact::{Needed, secret};
+    secret(Needed::Flag(flag), question)
 }
 
 // --------------------------------------------------------------------------------- pagination

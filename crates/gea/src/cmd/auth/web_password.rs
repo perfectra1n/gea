@@ -67,9 +67,11 @@ async fn sign_in(client: &WebClient, user: &str, ctx: &Ctx<'_>) -> Result<WebCre
         LoginStep::TotpRequired { state } => {
             let code = match ctx.otp {
                 Some(c) => c.to_owned(),
-                None if ctx.interactive => {
-                    crate::cmd::support::interact::ask("Two-factor code:", None)?
-                }
+                None if ctx.interactive => crate::cmd::support::interact::ask(
+                    crate::cmd::support::interact::Needed::Flag("--otp"),
+                    "Two-factor code:",
+                    None,
+                )?,
                 None => {
                     return Err(Error::new(ErrorKind::Usage(
                         "this account needs a two-factor code: pass it with --otp <CODE>"
@@ -102,13 +104,19 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
                 .to_owned(),
         )));
     }
-    crate::cmd::support::interact::ask("Username:", None).map(|s| s.trim().to_owned())
+    crate::cmd::support::interact::ask(
+        crate::cmd::support::interact::Needed::Flag("--login"),
+        "Username:",
+        None,
+    )
+    .map(|s| s.trim().to_owned())
 }
 
 /// Hidden on a terminal, a line from stdin otherwise, so CI can pipe one in.
 fn read_password(ctx: &Ctx<'_>) -> Result<String> {
     crate::cmd::support::interact::secret_or_stdin(
         ctx.interactive,
+        crate::cmd::support::interact::Needed::Value("the password"),
         "Password:",
         "no password: pipe one in, or run this on a terminal",
         crate::cmd::support::interact::Piped::Line,

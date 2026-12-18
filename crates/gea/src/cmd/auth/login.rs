@@ -220,6 +220,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// answer for anyone trying `gea` out; a self-hosted user types over it.
 fn ask_host() -> Result<String> {
     support::interact::ask_with_help(
+        support::interact::Needed::Flag("--host"),
         "Gitea instance:",
         Some("codeberg.org"),
         Some("a hostname, host:port, or a URL for a subpath install"),
@@ -263,7 +264,11 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
     );
     drop(err);
 
-    let t = support::interact::secret_with_help("Paste your token:", Some("input is masked"))?;
+    let t = support::interact::secret_with_help(
+        support::interact::Needed::Flag("--token"),
+        "Paste your token:",
+        Some("input is masked"),
+    )?;
     let t = t.trim().to_owned();
     if t.is_empty() {
         return Err(support::usage("no token was entered"));

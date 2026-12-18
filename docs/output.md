@@ -28,7 +28,7 @@ Environment:
 - `NO_COLOR` (any non-empty value) or `CLICOLOR=0` disables colour.
 - `CLICOLOR_FORCE` (set and not `0`) forces it even when piped.
 - `GEA_FORCE_TTY`: an integer is an absolute width; a value ending in `%` is a percentage of the real width; any other non-empty value forces terminal behaviour with no width override.
-- `GEA_PAGER` → `PAGER` → `gea config get pager`. Skipped when not a terminal, when empty, or when the command is literally `cat`. `LESS=FRX` is injected if unset.
+- `GEA_PAGER` → `PAGER` → `gea config get pager`. Skipped when not a terminal, when the variable that answers is set but empty (`PAGER=` turns paging off rather than falling through to the config), or when the command is literally `cat`. `LESS=FRX` is injected only if `LESS` is unset; an empty `LESS=` is kept.
 - `GEA_NO_COMPAT_NOTES=1` silences the "your server sent a value this build does not know" note.
 
 ## Divergence 1: field names are snake_case
@@ -159,7 +159,7 @@ The same holds for `gea ci status` on a commit with no Actions runs: it notes th
 
 ## `--dry-run`
 
-The report of a dry run goes to stdout, after the command stops: one `Dry run: would send METHOD URL` block per withheld request with its body indented, and `Dry run: would run git …` per withheld `git` command. With `--json` or `--jq` it is `{"dry_run":true,"requests":[…]}` instead (each request `{method,url,body}` or `{command}`), filtered by `--jq` when given. Secret values in bodies and `?token=` in URLs are masked. A command that made no write prints its ordinary output. See `gea help formatting`.
+The report of a dry run goes to stdout (or into the `--output` file, like any other output), after the command stops: one `Dry run: would send METHOD URL` block per withheld request with its body indented, and `Dry run: would run git …` per withheld `git` command. With `--json` or `--jq` on a command that can write, it is `{"dry_run":true,"requests":[…]}` instead (each request `{method,url,body}` or `{command}`), filtered by `--jq` when given. Secret values in bodies and `?token=` in URLs are masked. A command that never writes keeps its ordinary output, and its ordinary `--json`. See `gea help formatting`.
 
 ## `GEA_ERROR_FORMAT=json`
 

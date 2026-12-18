@@ -11,8 +11,21 @@ use gitea_core::dry_run::{Withheld, WithheldBody};
 use gitea_core::error::Result;
 use serde_json::{Value, json};
 
-use crate::output::{Filter, Term, jq, write_json};
+use crate::output::{Dest, Filter, Term, jq, open_dest, write_json};
 use crate::session::{DryRun, Report};
+
+/// Write the report for `dry_run` where the invocation's output goes: `--output`'s file when one
+/// was given (plain, as for any other output written to a file), else stdout. Opens nothing when
+/// there is nothing to report, so `--output` is not truncated by a dry run that withheld nothing.
+pub fn write_report_to_dest(dry_run: &DryRun) -> Result<()> {
+    if dry_run.log().entries().is_empty() {
+        return Ok(());
+    }
+    match dry_run.dest() {
+        Dest::Stdout => write_report(dry_run, &Term::detect(), &mut std::io::stdout().lock()),
+        dest @ Dest::File(_) => write_report(dry_run, &Term::piped(), &mut open_dest(dest)?),
+    }
+}
 
 /// Write the report for `dry_run` to `out`. Nothing at all when nothing was withheld: the
 /// command's own output, if any, already said everything.
@@ -122,7 +135,7 @@ mod tests {
     /// Through `validate`, as `main` does: that is where `--json` becomes the report format.
     fn render(globals: &GlobalOpts) -> String {
         let mut globals = globals.clone();
-        globals.validate().unwrap();
+        globals.validate(crate::global::Effect::MayWrite).unwrap();
         let dr = sample(&globals);
         let mut buf = Vec::new();
         write_report(&dr, &Term::piped(), &mut buf).unwrap();

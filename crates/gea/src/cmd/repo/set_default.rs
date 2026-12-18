@@ -198,8 +198,11 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     let mut labels: Vec<String> = candidates.iter().map(Candidate::label).collect();
     labels.push("none (disable automatic repository selection)".to_owned());
 
-    let chosen =
-        support::interact::select("Which repository should gea commands act on?", &labels)?;
+    let chosen = support::interact::select(
+        support::interact::Needed::Value("the repository to use (pass it as `owner/name`)"),
+        "Which repository should gea commands act on?",
+        &labels,
+    )?;
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.

@@ -44,8 +44,20 @@ pub const HOSTS_FILE: &str = "hosts.toml";
 /// cannot set them for real without being both unsafe and order-dependent under
 /// `cargo test`'s thread pool. Injecting a [`MapEnv`] instead makes every test hermetic and
 /// parallel-safe.
+///
+/// Most variables treat **empty as unset** ([`Env::get`]): `GITEA_TOKEN=` in a CI script is one
+/// someone forgot to populate, not a request to authenticate with the empty string. A few mean
+/// something by being set to nothing — `PAGER=` turns paging off, `LESS=` is a deliberate empty
+/// option set — and ask [`Env::presence`] instead, which keeps the difference.
 pub trait Env {
-    fn get(&self, key: &str) -> Option<String>;
+    /// Whether `key` is unset, set to nothing, or set to a value. The one method an
+    /// implementation provides; the others are derived from it.
+    fn presence(&self, key: &str) -> Presence;
+
+    /// `key`'s value, with an empty variable counted as unset.
+    fn get(&self, key: &str) -> Option<String> {
+        self.presence(key).into_value()
+    }
 
     /// `key`'s value together with the name it was actually found under.
     ///
@@ -54,6 +66,38 @@ pub trait Env {
     /// a message naming where a value came from names the variable the user really set.
     fn lookup(&self, key: &str) -> Option<EnvValue> {
         self.get(key).map(|value| EnvValue { name: key.to_owned(), value })
+    }
+}
+
+/// What [`Env::presence`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    Unset,
+    /// Set, to the empty string.
+    Empty,
+    /// Set, to something non-empty.
+    Value(String),
+}
+
+impl Presence {
+    fn of(value: Option<String>) -> Self {
+        match value {
+            None => Self::Unset,
+            Some(v) if v.is_empty() => Self::Empty,
+            Some(v) => Self::Value(v),
+        }
+    }
+
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+
+    /// The value, if there is a non-empty one.
+    pub fn into_value(self) -> Option<String> {
+        match self {
+            Self::Value(v) => Some(v),
+            Self::Unset | Self::Empty => None,
+        }
     }
 }
 
@@ -69,11 +113,10 @@ pub struct EnvValue {
 pub struct SystemEnv;
 
 impl Env for SystemEnv {
-    /// An empty variable counts as unset, matching `gh`. `GITEA_TOKEN=` in a CI script is
-    /// a variable someone forgot to populate, not a request to authenticate with the empty
-    /// string — and treating it as set produces a 401 whose cause is invisible.
-    fn get(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok().filter(|v| !v.is_empty())
+    /// A value that is not valid UTF-8 is read lossily: it is still *set*, which is what a switch
+    /// or a pager override cares about, and no meaningful token or URL contains such bytes.
+    fn presence(&self, key: &str) -> Presence {
+        Presence::of(std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()))
     }
 }
 
@@ -94,8 +137,8 @@ impl MapEnv {
 }
 
 impl Env for MapEnv {
-    fn get(&self, key: &str) -> Option<String> {
-        self.0.get(key).filter(|v| !v.is_empty()).cloned()
+    fn presence(&self, key: &str) -> Presence {
+        Presence::of(self.0.get(key).cloned())
     }
 }
 

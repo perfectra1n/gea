@@ -77,6 +77,39 @@ fn a_bare_json_under_a_dry_run_is_the_json_report() {
     assert_eq!(v["requests"][0]["method"], "DELETE");
 }
 
+/// Bug this prevents: a read under `--dry-run --json` printing its human output, because the
+/// bare `--json` was taken as a request for a report a read never produces.
+#[test]
+fn a_read_under_a_dry_run_keeps_its_bare_json() {
+    let dir = tmp();
+    let plain = cmd(dir.path()).args(["issue", "list", "--json"]).output().expect("runs");
+    let dry =
+        cmd(dir.path()).args(["issue", "list", "--json", "--dry-run"]).output().expect("runs");
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(!plain.stdout.is_empty());
+    assert_eq!(plain.stdout, dry.stdout, "the same field list");
+}
+
+/// Bug this prevents: `--output FILE` ignored by a dry run, its report printed on stdout while
+/// the file the user named stayed empty.
+#[test]
+fn a_dry_run_report_honours_output() {
+    let dir = tmp();
+    let file = dir.path().join("report.json");
+    std::fs::write(&file, "stale").unwrap();
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--json", "--output"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout("");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).expect("the JSON report");
+    assert_eq!(v["requests"][0]["method"], "DELETE");
+}
+
 #[test]
 fn a_dry_run_report_is_json_with_jq() {
     let dir = tmp();

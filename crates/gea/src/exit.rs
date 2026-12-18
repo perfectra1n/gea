@@ -48,18 +48,15 @@ pub fn color() -> render::Color {
 
 /// Print whatever went wrong, drain the compatibility notes, and produce the process's status.
 ///
-/// A dry run's report is printed here too, on stdout and before any error, because the command
-/// stopped at its first withheld write and never had the chance to.
+/// A dry run's report is printed here too — on stdout, or into `--output`'s file, and before any
+/// error — because the command stopped at its first withheld write and never had the chance to.
 pub fn report(result: Result<(), Fail>) -> ExitCode {
     let color = color();
     let dry_run = crate::session::dry_run();
     // A report that could not be written (a `--jq` that fails on it, a full disk) is the
     // command's failure: exit 0 would claim a preview nobody saw. A broken pipe stays silent.
     let report_failed = dry_run.as_ref().and_then(|dr| {
-        let mut out = io::stdout().lock();
-        crate::dry_run::write_report(dr, &crate::output::Term::detect(), &mut out)
-            .err()
-            .filter(|e| !is_broken_pipe(e))
+        crate::dry_run::write_report_to_dest(dr).err().filter(|e| !is_broken_pipe(e))
     });
     let settled = match (settle(result, dry_run.is_some()), report_failed) {
         (Settled::Quiet(_), Some(e)) => Settled::Printed(Printed::Run(e)),
