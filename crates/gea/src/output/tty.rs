@@ -37,7 +37,7 @@ pub struct SysEnv;
 
 impl Env for SysEnv {
     fn var(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok()
+        crate::env::lookup(key, |k| std::env::var(k).ok())
     }
 }
 

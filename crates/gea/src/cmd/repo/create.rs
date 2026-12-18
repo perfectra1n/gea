@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::context::git::{CloneSpec, GitCtx, PushSpec};
+use gitea_core::context::git::{CloneSpec, PushSpec};
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{
@@ -240,6 +240,8 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
     // `--source .` is the common shape, and `.` has no useful basename, so the *canonical* path
     // is what gets read. Without this the repository would be called ".".
     if let Some(source) = &args.source {
+        // Relative to `--cwd`, like every path that names a checkout.
+        let source = crate::session::checkout_path(Some(source)).unwrap_or_else(|| source.clone());
         let canonical = source.canonicalize().unwrap_or_else(|_| source.clone());
         if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
             return Ok(RepoSlug::new(support::me(api).await?, name));

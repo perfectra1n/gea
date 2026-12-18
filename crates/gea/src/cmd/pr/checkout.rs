@@ -147,7 +147,7 @@ fn checkout(
         // why the branch is left where it is and the worktree gets a detached copy of its tip.
         git.worktree_add(Path::new(path), &branch, true)?;
         support::note(rt.term(), &format!("worktree for #{index} at {path}"));
-        return post(rt, &rt.git_in(path), args);
+        return post(rt, rt.git_in(path).as_ref(), args);
     }
 
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));

@@ -75,10 +75,12 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         },
     };
 
-    // `--dry-run` sends nothing, so it must not demand a configured host either: "show me what
-    // this would send" is exactly the question someone asks *before* running `auth login`, and
-    // answering it with `no Gitea host is set up yet` would be perverse.
-    if m.try_get_one::<bool>(gea_raw::build::ID_DRY_RUN).ok().flatten().copied().unwrap_or(false) {
+    // A dry run of one operation describes it and sends nothing at all, reads included: the
+    // operation *is* the request, so there is nothing to look up first. It must not demand a
+    // configured host either: "show me what this would send" is exactly the question someone
+    // asks *before* running `auth login`, and answering it with `no Gitea host is set up yet`
+    // would be perverse.
+    if crate::session::dry_run().is_some() {
         let plan =
             gea_raw::bind(op, m, best_effort_slug(globals, op).as_ref(), &mut std::io::stdin())?;
         let mut out = std::io::stdout().lock();

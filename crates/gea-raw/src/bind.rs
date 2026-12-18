@@ -28,8 +28,7 @@ use gitea_core::types::RepoSlug;
 use serde_json::{Map, Value};
 
 use crate::build::{
-    ID_BODY_FILE, ID_DRY_RUN, ID_LIMIT, ID_PAGINATE, body_id, form_id, path_flag_id, path_pos_id,
-    query_id,
+    ID_BODY_FILE, ID_LIMIT, ID_PAGINATE, body_id, form_id, path_flag_id, path_pos_id, query_id,
 };
 
 /// A request, fully described and not yet sent.
@@ -55,7 +54,6 @@ pub struct PlannedRequest {
     pub paginate: bool,
     /// `--limit`: a cap on total items across pages, never a per-page size.
     pub limit: Option<u64>,
-    pub dry_run: bool,
 }
 
 impl PlannedRequest {
@@ -75,7 +73,8 @@ impl PlannedRequest {
         format!("{}?{}", self.path, encode::query_string(self.query.iter().map(|(k, v)| (k, v))))
     }
 
-    /// What `--dry-run` prints: the assembled method, URL, and body.
+    /// What the global `--dry-run` prints for a layer-2 operation: the assembled method, URL,
+    /// and body.
     pub fn describe(&self) -> String {
         let mut s = format!("{} {}\n", self.method(), self.path_and_query());
         for (name, path) in &self.uploads {
@@ -141,7 +140,6 @@ pub fn bind(
         uploads,
         paginate: matched_one::<bool>(m, ID_PAGINATE).unwrap_or(false),
         limit: matched_one::<u64>(m, ID_LIMIT),
-        dry_run: matched_one::<bool>(m, ID_DRY_RUN).unwrap_or(false),
     })
 }
 
@@ -549,9 +547,7 @@ mod tests {
 
     #[test]
     fn dry_run_describes_the_whole_request() {
-        let r =
-            plan("repo", "create-pull-request", &["o", "r", "--title", "hi", "--dry-run"]).unwrap();
-        assert!(r.dry_run);
+        let r = plan("repo", "create-pull-request", &["o", "r", "--title", "hi"]).unwrap();
         let d = r.describe();
         assert!(d.starts_with("POST /repos/o/r/pulls\n"), "{d}");
         assert!(d.contains("\"title\": \"hi\""), "{d}");

@@ -133,10 +133,6 @@ pub struct CreateArgs {
     /// Restore a draft written by an earlier failed run
     #[arg(long, value_name = "FILE")]
     pub recover: Option<std::path::PathBuf>,
-
-    /// Print what would be created and send nothing
-    #[arg(long)]
-    pub dry_run: bool,
 }
 
 #[derive(Debug, ClapArgs)]

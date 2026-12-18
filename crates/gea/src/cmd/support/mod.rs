@@ -152,8 +152,7 @@ pub async fn me(api: &gitea_client::Api) -> gitea_core::error::Result<String> {
 /// browser exits — which for a `firefox` that was not already running is the difference between
 /// a prompt coming back and a hung terminal.
 pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> gitea_core::error::Result<()> {
-    let browser =
-        rt.config().resolved_browser(Some(rt.host().as_str()), &gitea_core::config::SystemEnv);
+    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
     open_url(rt.term(), browser, url)
 }
 

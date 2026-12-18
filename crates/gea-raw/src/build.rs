@@ -39,7 +39,6 @@ use gitea_client::meta_types::{
 /// Engine flags. These are the same on all 506 commands, so they claim their long names
 /// first and a colliding *generated* flag is the one that moves (see [`unique_long`]).
 pub const ID_BODY_FILE: &str = "gea:body-file";
-pub const ID_DRY_RUN: &str = "gea:dry-run";
 pub const ID_PAGINATE: &str = "gea:paginate";
 pub const ID_LIMIT: &str = "gea:limit";
 
@@ -274,7 +273,6 @@ pub fn leaf_command(op: &'static OpMeta) -> Command {
     let paged = op.pagination == Pagination::Paged;
     let mut longs: BTreeSet<String> = BTreeSet::new();
     longs.insert("body-file".to_owned());
-    longs.insert("dry-run".to_owned());
     if paged {
         longs.insert("paginate".to_owned());
         longs.insert("limit".to_owned());
@@ -310,7 +308,7 @@ pub fn leaf_command(op: &'static OpMeta) -> Command {
         }
     }
 
-    cmd = cmd.arg(body_file_arg()).arg(dry_run_arg());
+    cmd = cmd.arg(body_file_arg());
     if paged {
         cmd = cmd.arg(paginate_arg()).arg(limit_arg());
     }
@@ -484,13 +482,6 @@ fn body_file_arg() -> Arg {
         .help("Read the JSON request body from PATH; `-` reads stdin. Body flags override it")
 }
 
-fn dry_run_arg() -> Arg {
-    Arg::new(ID_DRY_RUN)
-        .long("dry-run")
-        .action(ArgAction::SetTrue)
-        .help("Print the method, URL, and body that would be sent, and exit")
-}
-
 fn paginate_arg() -> Arg {
     Arg::new(ID_PAGINATE)
         .long("paginate")
@@ -608,12 +599,11 @@ mod tests {
         let g = cmd.find_subcommand("raw").unwrap().find_subcommand("repo").unwrap();
         assert_eq!(g.get_subcommands().count(), 1);
         let leaf = g.find_subcommand("get").unwrap();
-        // owner and repo, each positional + flag, plus --body-file and --dry-run.
+        // owner and repo, each positional + flag, plus --body-file. (`--dry-run` is global.)
         let ids: Vec<String> = leaf.get_arguments().map(|a| a.get_id().to_string()).collect();
         assert!(ids.contains(&path_pos_id("owner")));
         assert!(ids.contains(&path_flag_id("owner")));
         assert!(ids.contains(&ID_BODY_FILE.to_owned()));
-        assert!(ids.contains(&ID_DRY_RUN.to_owned()));
     }
 
     /// An unknown group must still produce the stub list, so clap answers with its own
@@ -654,7 +644,6 @@ mod tests {
                 .clone();
             let leaf_help = leaf.render_long_help().to_string();
             assert!(leaf_help.contains("--body-file"), "{} lacks --body-file", op.op_id);
-            assert!(leaf_help.contains("--dry-run"), "{} lacks --dry-run", op.op_id);
             assert!(leaf_help.contains(op.path), "{} lacks its HTTP path", op.op_id);
         }
     }
@@ -742,7 +731,6 @@ mod generated_table {
                 .clone();
             let help = leaf.render_long_help().to_string();
             assert!(help.contains("--body-file"), "{} lacks --body-file", op.op_id);
-            assert!(help.contains("--dry-run"), "{} lacks --dry-run", op.op_id);
 
             // Every path parameter supplied as a flag, then bound: proves each of the 326 real
             // path templates renders, including the two dotted ones.

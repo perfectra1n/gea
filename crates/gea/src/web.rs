@@ -24,6 +24,7 @@
 
 use clap::{ArgMatches, Args as ClapArgs};
 use gitea_core::ErrorKind;
+use gitea_core::dry_run::{Withheld, WithheldRequest};
 use gitea_core::error::{Error, Result};
 use gitea_core::http::Method;
 use gitea_core::web::session;
@@ -195,6 +196,19 @@ pub(crate) async fn request(
     body: WebBody,
 ) -> Result<WebResponse> {
     let client = rt.web_client()?;
+    // Withheld before the session is touched, so a dry run of a board move neither moves the
+    // card nor spends a sign-in on finding out it would have. A read still goes through, and
+    // still signs in if it has to: credential upkeep is what any read-only command does.
+    if let Some(dry_run) = crate::session::dry_run()
+        && !gitea_core::dry_run::is_read(&method)
+    {
+        let url = client.url_for(path)?;
+        return Err(dry_run.log().withhold(Withheld::Request(WithheldRequest {
+            method,
+            url: gitea_core::http::redact::url(&url).into_owned(),
+            body: gitea_core::dry_run::describe_web_body(&body),
+        })));
+    }
     let mut cred = rt
         .load_web_credential()?
         .ok_or_else(|| Error::new(ErrorKind::WebSessionMissing { host: rt.host().to_string() }))?;

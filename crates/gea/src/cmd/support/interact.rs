@@ -29,13 +29,77 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use super::usage;
 use crate::runtime::Runtime;
 
+/// Whether this invocation may ask a question, and if not, why not.
+///
+/// The one answer to "may I prompt?". Every gate below — [`may_prompt`], [`may_prompt_for`],
+/// [`can_prompt`] — is this with fewer inputs, so a new reason not to ask (`--no-input` was the
+/// last one) is added here once and holds everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prompting {
+    Allowed,
+    Disabled(Why),
+}
+
+/// Why a prompt is not allowed. Ordered by precedence: the first that applies is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// `--dry-run`: the command is previewed exactly as it was typed.
+    DryRun,
+    /// `--no-input`.
+    NoInput,
+    /// `GEA_PROMPT_DISABLED` (or `GITEA_CLI_PROMPT_DISABLED`) is set.
+    Env,
+    /// `prompt = "disabled"` in the configuration.
+    Config,
+    /// stdin or stdout is not a terminal.
+    NotATerminal,
+}
+
+impl Prompting {
+    pub fn allowed(self) -> bool {
+        self == Self::Allowed
+    }
+}
+
+impl std::fmt::Display for Why {
+    /// The clause a refusal appends: "…, and prompting is off because of --no-input".
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DryRun => "--dry-run previews the command as typed",
+            Self::NoInput => "--no-input was given",
+            Self::Env => "GEA_PROMPT_DISABLED is set",
+            Self::Config => "prompt = \"disabled\" is configured",
+            Self::NotATerminal => "stdin or stdout is not a terminal",
+        })
+    }
+}
+
+/// Decide, from the session, the environment, the terminal and (when there is one) the
+/// configuration for `host`.
+pub fn prompting(config: Option<(&Config, Option<&str>)>) -> Prompting {
+    let why = if crate::session::dry_run().is_some() {
+        Some(Why::DryRun)
+    } else if crate::session::no_input() {
+        Some(Why::NoInput)
+    } else if prompting_disabled() {
+        Some(Why::Env)
+    } else if config.is_some_and(|(c, host)| c.prompt(host) == Prompt::Disabled) {
+        Some(Why::Config)
+    } else if !streams_are_terminals() {
+        Some(Why::NotATerminal)
+    } else {
+        None
+    };
+    why.map_or(Prompting::Allowed, Prompting::Disabled)
+}
+
 /// Whether prompting has been switched off by the environment.
 ///
 /// Presence, not a truthy value: someone who exported `GEA_PROMPT_DISABLED=` meant to disable
 /// prompting, and for a flag whose failure mode is a hung command, erring towards "fail fast" is
 /// the safe direction.
 pub fn prompting_disabled() -> bool {
-    std::env::var_os("GEA_PROMPT_DISABLED").is_some()
+    crate::env::present("GEA_PROMPT_DISABLED")
 }
 
 /// Both streams are terminals. See the module docs for why both.
@@ -46,12 +110,12 @@ pub fn streams_are_terminals() -> bool {
 /// The gate, for a command that has no [`Config`] to hand (`auth login` runs before one exists
 /// for the host, and the unit-testable helpers take only a terminal description).
 pub fn may_prompt() -> bool {
-    !prompting_disabled() && streams_are_terminals()
+    prompting(None).allowed()
 }
 
 /// The gate, honouring `prompt = "disabled"` for this host as well.
 pub fn may_prompt_for(config: &Config, host: Option<&str>) -> bool {
-    config.prompt(host) != Prompt::Disabled && may_prompt()
+    prompting(Some((config, host))).allowed()
 }
 
 /// The gate, for a command that has a [`Runtime`].
@@ -82,8 +146,11 @@ pub fn prompt_error(what: &str, e: inquire::InquireError) -> Error {
 /// `may_prompt` is passed in rather than computed: the callers hold four different things that
 /// can answer the question (a `Term`, a `Config`, a `Runtime`, a command context), and threading
 /// any one of them through here would make the rest reach for it artificially.
+///
+/// A dry run is answered yes without asking: nothing it confirms will be sent, and the point of
+/// the preview is to show the request the confirmation guards.
 pub fn confirm(may_prompt: bool, yes: bool, question: &str, refusal: String) -> Result<()> {
-    if yes {
+    if yes || crate::session::dry_run().is_some() {
         return Ok(());
     }
     if !may_prompt {
@@ -256,5 +323,21 @@ mod tests {
         let mut config = Config::empty_at(dir.path());
         config.set(None, "prompt", "disabled").unwrap();
         assert!(!may_prompt_for(&config, None));
+    }
+
+    /// `--no-input` and `--dry-run` turn prompting off with a reason a refusal can quote, and a
+    /// dry run accepts a confirmation it would otherwise have to refuse.
+    #[test]
+    fn no_input_and_dry_run_switch_prompting_off_and_say_why() {
+        use crate::global::GlobalOpts;
+        crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
+        assert_eq!(prompting(None), Prompting::Disabled(Why::NoInput));
+        assert!(confirm_action(false, false, "delete webhook 4").is_err());
+
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        assert_eq!(prompting(None), Prompting::Disabled(Why::DryRun));
+        assert!(confirm_action(false, false, "delete webhook 4").is_ok());
+
+        crate::session::begin(&GlobalOpts::default());
     }
 }

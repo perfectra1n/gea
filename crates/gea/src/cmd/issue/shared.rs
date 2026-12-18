@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_client::gitea_core::config::{Prompt, SystemEnv};
+use gitea_client::gitea_core::config::Prompt;
 use gitea_client::meta_types::FieldSpec as GenSpec;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::Request;
@@ -207,7 +207,7 @@ impl Cx {
 
     /// For a command that works without one — `gea label list --org acme`.
     pub fn global(rt: &Runtime, _globals: &GlobalOpts, out: Out) -> Self {
-        let env = &SystemEnv;
+        let env = &crate::env::PROCESS;
         let host = Some(rt.host().as_str());
         Self {
             api: Api::new(rt.client().clone()),

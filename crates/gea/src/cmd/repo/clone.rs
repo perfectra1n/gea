@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use gitea_core::context::git::{CloneSpec, FetchSpec, GitCtx};
+use gitea_core::context::git::{CloneSpec, FetchSpec};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::{Result, types::RepoSlug};
 use gitea_model::Repository;

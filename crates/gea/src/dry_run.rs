@@ -1,0 +1,171 @@
+//! What `--dry-run` prints when the command is done.
+//!
+//! The mechanism lives in [`gitea_core::dry_run`] and the per-invocation state in
+//! [`crate::session`]; this module only turns the log into text or JSON. It runs from
+//! [`crate::exit::report`], after the command returns, because the command stops at the first
+//! withheld write and has no chance to print anything itself.
+
+use std::io::Write;
+
+use gitea_core::dry_run::{Withheld, WithheldBody};
+use gitea_core::error::Result;
+use serde_json::{Value, json};
+
+use crate::output::{Filter, Term, jq, write_json};
+use crate::session::{DryRun, Report};
+
+/// Write the report for `dry_run` to `out`. Nothing at all when nothing was withheld: the
+/// command's own output, if any, already said everything.
+pub fn write_report(dry_run: &DryRun, term: &Term, out: &mut impl Write) -> Result<()> {
+    let entries = dry_run.log().entries();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    match dry_run.report() {
+        Report::Text => {
+            for entry in &entries {
+                write_text(entry, out)?;
+            }
+        }
+        Report::Json { jq: None } => write_json(&to_json(&entries), term, out)?,
+        Report::Json { jq: Some(expr) } => {
+            let results = Filter::compile(expr)?.run(&to_json(&entries))?;
+            jq::write_results(&results, out)?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_text(entry: &Withheld, out: &mut impl Write) -> std::io::Result<()> {
+    match entry {
+        Withheld::Request(r) => {
+            writeln!(out, "Dry run: would send {} {}", r.method, r.url)?;
+            match &r.body {
+                WithheldBody::None => Ok(()),
+                WithheldBody::Json(v) => {
+                    let pretty = serde_json::to_string_pretty(v).map_err(std::io::Error::other)?;
+                    pretty.lines().try_for_each(|line| writeln!(out, "  {line}"))
+                }
+                WithheldBody::Form(pairs) => {
+                    pairs.iter().try_for_each(|(k, v)| writeln!(out, "  {k}={v}"))
+                }
+                WithheldBody::Described(text) => writeln!(out, "  ({text})"),
+                // `WithheldBody` is `#[non_exhaustive]`: a form this build does not know is
+                // still announced rather than dropped.
+                other => writeln!(out, "  ({other:?})"),
+            }
+        }
+        Withheld::Command(c) => writeln!(out, "Dry run: would run {c}"),
+        other => writeln!(out, "Dry run: would {other}"),
+    }
+}
+
+/// `{"dry_run":true,"requests":[…]}`: a request is `{method,url,body?}`, a command is
+/// `{command}`.
+pub fn to_json(entries: &[Withheld]) -> Value {
+    let requests: Vec<Value> = entries
+        .iter()
+        .map(|entry| match entry {
+            Withheld::Request(r) => {
+                let mut v = json!({ "method": r.method.as_str(), "url": r.url });
+                if let Some(body) = body_json(&r.body) {
+                    v["body"] = body;
+                }
+                v
+            }
+            Withheld::Command(c) => json!({ "command": c.to_string() }),
+            other => json!({ "command": other.to_string() }),
+        })
+        .collect();
+    json!({ "dry_run": true, "requests": requests })
+}
+
+fn body_json(body: &WithheldBody) -> Option<Value> {
+    match body {
+        WithheldBody::None => None,
+        WithheldBody::Json(v) => Some(v.clone()),
+        WithheldBody::Form(pairs) => Some(Value::Object(
+            pairs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect(),
+        )),
+        WithheldBody::Described(text) => Some(Value::String(text.clone())),
+        other => Some(Value::String(format!("{other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::global::GlobalOpts;
+    use gitea_core::dry_run::{WithheldCommand, WithheldRequest};
+    use gitea_core::http::Method;
+
+    fn sample(globals: &GlobalOpts) -> DryRun {
+        crate::session::begin(globals);
+        let dr = crate::session::dry_run().expect("a dry run");
+        let log = dr.log();
+        log.withhold(Withheld::Request(WithheldRequest {
+            method: Method::POST,
+            url: "https://forge.test/api/v1/repos/o/r/issues".into(),
+            body: WithheldBody::Json(json!({"title": "x", "labels": [3]})),
+        }));
+        log.withhold(Withheld::Command(WithheldCommand {
+            program: "git".into(),
+            dir: None,
+            args: vec!["push".into(), "origin".into(), "HEAD:refs/for/main/t".into()],
+        }));
+        dr
+    }
+
+    fn render(globals: &GlobalOpts) -> String {
+        let dr = sample(globals);
+        let mut buf = Vec::new();
+        write_report(&dr, &Term::piped(), &mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn the_text_report_names_each_write_and_shows_its_body() {
+        let text = render(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        insta::assert_snapshot!(text, @r#"
+        Dry run: would send POST https://forge.test/api/v1/repos/o/r/issues
+          {
+            "title": "x",
+            "labels": [
+              3
+            ]
+          }
+        Dry run: would run git push origin HEAD:refs/for/main/t
+        "#);
+    }
+
+    #[test]
+    fn json_or_jq_asks_for_the_json_report() {
+        let text = render(&GlobalOpts {
+            dry_run: true,
+            json: Some(String::new()),
+            ..GlobalOpts::default()
+        });
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["requests"][0]["method"], "POST");
+        assert_eq!(v["requests"][0]["body"]["title"], "x");
+        assert_eq!(v["requests"][1]["command"], "git push origin HEAD:refs/for/main/t");
+
+        let text = render(&GlobalOpts {
+            dry_run: true,
+            jq: Some(".requests[].method // empty".into()),
+            ..GlobalOpts::default()
+        });
+        assert_eq!(text, "POST\n");
+    }
+
+    #[test]
+    fn nothing_withheld_prints_nothing() {
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        let dr = crate::session::dry_run().unwrap();
+        let mut buf = Vec::new();
+        write_report(&dr, &Term::piped(), &mut buf).unwrap();
+        assert!(buf.is_empty());
+    }
+}

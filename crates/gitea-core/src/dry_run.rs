@@ -249,6 +249,24 @@ fn describe_bytes(mime: &str, data: &[u8], secret_data: bool) -> WithheldBody {
     WithheldBody::Described(format!("{} bytes of {mime}", data.len()))
 }
 
+/// Describe a web-route request body, as [`crate::web::WebClient`] would have sent it.
+pub fn describe_web_body(body: &crate::web::client::WebBody) -> WithheldBody {
+    use crate::web::client::WebBody;
+    match body {
+        WebBody::None => WithheldBody::None,
+        WebBody::Form(fields) => WithheldBody::Form(
+            fields
+                .iter()
+                .map(|(k, v)| {
+                    let v = if redact::is_sensitive_body_key(k) { redact::MASK } else { v };
+                    (k.clone(), v.to_owned())
+                })
+                .collect(),
+        ),
+        WebBody::Json(data) => describe_bytes("application/json", data, false),
+    }
+}
+
 /// Decode one half of a form pair, with the same rules the query string uses. A value that does
 /// not decode to UTF-8 is shown as sent rather than dropped.
 fn form_decode(s: &str) -> String {

@@ -1,0 +1,9 @@
+//! Dry-run cases for `run`, `ci`, `workflow`, `secret`, `variable` and `package`. See the module docs in `mod.rs`.
+
+#[allow(unused_imports)] // filled in group by group
+use super::{Case, checkout, no_checkout};
+
+pub const CASES: &[Case] = &[];
+
+/// Leaves in these groups that never write.
+pub const READS: &[&str] = &[];

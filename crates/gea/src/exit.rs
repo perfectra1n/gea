@@ -47,21 +47,60 @@ pub fn color() -> render::Color {
 }
 
 /// Print whatever went wrong, drain the compatibility notes, and produce the process's status.
+///
+/// A dry run's report is printed here too, on stdout and before any error, because the command
+/// stopped at its first withheld write and never had the chance to.
 pub fn report(result: Result<(), Fail>) -> ExitCode {
     let color = color();
+    let (format, result) = match ErrorFormat::from_env() {
+        Ok(f) => (f, result),
+        // A bad GEA_ERROR_FORMAT is reported as text: there is no other format it could mean.
+        Err(e) => (ErrorFormat::Text, Err(Fail::Run(e))),
+    };
+    let dry_run = crate::session::dry_run();
+    if let Some(dr) = &dry_run {
+        let mut out = io::stdout().lock();
+        if let Err(e) = crate::dry_run::write_report(dr, &crate::output::Term::detect(), &mut out)
+            && !is_broken_pipe(&e)
+        {
+            let _ = writeln!(io::stderr(), "{}", render::render(&e, color));
+        }
+    }
     let code = match result {
         Ok(()) => 0,
         Err(Fail::Clap(e)) => {
-            let _ = e.print();
             // clap uses stderr for real errors and stdout for `--help`/`--version`; the latter
             // is a successful request for information, not a failure.
-            if e.use_stderr() { 2 } else { 0 }
+            if !e.use_stderr() {
+                let _ = e.print();
+                0
+            } else {
+                match format {
+                    ErrorFormat::Text => {
+                        let _ = e.print();
+                    }
+                    ErrorFormat::Json => write_json_line(&clap_json(&e)),
+                }
+                2
+            }
         }
         // Nothing is printed for a broken pipe: the reader is gone, and a message about it on
         // stderr is noise in exactly the pipelines where this happens.
         Err(Fail::Run(e)) if is_broken_pipe(&e) => 0,
+        // The dry run reached a write and stopped there; the report above is the output.
+        Err(Fail::Run(e)) if dry_run.is_some() && gitea_core::dry_run::withheld(&e) => {
+            if io::stderr().is_terminal() {
+                let _ = writeln!(io::stderr(), "Dry run: nothing was sent.");
+            }
+            0
+        }
         Err(Fail::Run(e)) => {
-            let _ = writeln!(io::stderr(), "{}", render::render(&e, color));
+            match format {
+                ErrorFormat::Text => {
+                    let _ = writeln!(io::stderr(), "{}", render::render(&e, color));
+                }
+                ErrorFormat::Json => write_json_line(&error_json(&e)),
+            }
             u8::try_from(e.exit_code()).unwrap_or(1)
         }
     };
@@ -70,6 +109,120 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
     // A failed flush here is almost always the same broken pipe; the status is already decided.
     let _ = io::stdout().flush();
     ExitCode::from(code)
+}
+
+/// How a failure is written to stderr, from `GEA_ERROR_FORMAT` (or `GITEA_CLI_ERROR_FORMAT`).
+///
+/// JSON is for a program driving gea: one line it can parse, carrying the exit code it will also
+/// see, so it never has to scrape the human text. The exit code itself does not change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ErrorFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl ErrorFormat {
+    /// Read the environment. Unset or empty is [`ErrorFormat::Text`]; anything but `text` and
+    /// `json` is a usage error, because a typo silently giving text would break the parser it
+    /// was set for.
+    pub fn from_env() -> Result<Self, Error> {
+        crate::env::var("GEA_ERROR_FORMAT").map_or(Ok(Self::Text), |v| v.parse())
+    }
+}
+
+impl std::str::FromStr for ErrorFormat {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "" | "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            other => Err(gitea_core::error::usage(format!(
+                "GEA_ERROR_FORMAT={other:?} is not a format; use text or json"
+            ))),
+        }
+    }
+}
+
+/// The broad class of a failure, named in the JSON error report. One per exit code in
+/// `docs/output.md`, so a program can branch on either and get the same answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    Failure,
+    Usage,
+    UpdateAvailable,
+    Authentication,
+    NotFound,
+    Network,
+    Server,
+    Pending,
+    Cancelled,
+}
+
+impl ErrorClass {
+    pub fn from_exit_code(code: i32) -> Self {
+        match code {
+            2 => Self::Usage,
+            3 => Self::UpdateAvailable,
+            4 => Self::Authentication,
+            5 => Self::NotFound,
+            6 => Self::Network,
+            7 => Self::Server,
+            8 => Self::Pending,
+            130 => Self::Cancelled,
+            // 1, and any code a future variant invents before this table learns it.
+            _ => Self::Failure,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Failure => "failure",
+            Self::Usage => "usage",
+            Self::UpdateAvailable => "update_available",
+            Self::Authentication => "authentication",
+            Self::NotFound => "not_found",
+            Self::Network => "network",
+            Self::Server => "server",
+            Self::Pending => "pending",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// `{"error":{"code":…,"kind":…,"message":…,"status"?,"request"?,"detail":…}}`.
+pub fn error_json(e: &Error) -> serde_json::Value {
+    let code = e.exit_code();
+    let mut body = serde_json::json!({
+        "code": code,
+        "kind": ErrorClass::from_exit_code(code).as_str(),
+        "message": render::headline(e.kind()),
+        "detail": render::render(e, render::Color::Never),
+    });
+    if let Some(status) = e.ctx.status {
+        body["status"] = status.into();
+    }
+    if let (Some(method), Some(path)) = (&e.ctx.method, &e.ctx.path) {
+        body["request"] = format!("{method} {path}").into();
+    }
+    serde_json::json!({ "error": body })
+}
+
+/// The same shape for clap's own refusals, which are always usage errors.
+fn clap_json(e: &clap::Error) -> serde_json::Value {
+    let text = e.render().to_string();
+    let message = text.lines().next().unwrap_or_default().trim_start_matches("error: ").to_owned();
+    serde_json::json!({ "error": {
+        "code": 2,
+        "kind": ErrorClass::Usage.as_str(),
+        "message": message,
+        "detail": text.trim_end(),
+    }})
+}
+
+fn write_json_line(v: &serde_json::Value) {
+    let _ = writeln!(io::stderr(), "{v}");
 }
 
 /// Report a non-fatal problem: a keyring we could not reach, an unreadable `hosts.toml` entry.
@@ -187,6 +340,39 @@ mod tests {
         let e = Error::new(ErrorKind::Io(io::Error::from(io::ErrorKind::BrokenPipe)));
         assert!(is_broken_pipe(&e));
         assert_eq!(format!("{:?}", report(Err(Fail::Run(e)))), format!("{:?}", ExitCode::from(0)));
+    }
+
+    #[test]
+    fn the_error_format_is_text_or_json_and_nothing_else() {
+        assert_eq!("json".parse::<ErrorFormat>().unwrap(), ErrorFormat::Json);
+        assert_eq!("".parse::<ErrorFormat>().unwrap(), ErrorFormat::Text);
+        assert_eq!("text".parse::<ErrorFormat>().unwrap(), ErrorFormat::Text);
+        assert_eq!("yaml".parse::<ErrorFormat>().unwrap_err().exit_code(), 2);
+    }
+
+    /// The contract a script parses: the exit code it also sees, a stable class, the one-line
+    /// headline, and the HTTP status and request when there was one.
+    #[test]
+    fn a_json_error_carries_the_code_class_status_and_request() {
+        let mut e = Error::new(ErrorKind::RouteNotFound {
+            method: "GET".into(),
+            path: "/api/v1/x".into(),
+            instance: None,
+        });
+        e.ctx.status = Some(404);
+        e.ctx.method = Some("GET".into());
+        e.ctx.path = Some("/api/v1/x".into());
+        let v = error_json(&e);
+        assert_eq!(v["error"]["code"], 5);
+        assert_eq!(v["error"]["kind"], "not_found");
+        assert_eq!(v["error"]["status"], 404);
+        assert_eq!(v["error"]["request"], "GET /api/v1/x");
+        assert_eq!(v["error"]["message"], render::headline(e.kind()));
+        assert!(v["error"]["detail"].as_str().is_some_and(|d| d.contains("what to do")));
+
+        let usage = error_json(&gitea_core::error::usage("nope"));
+        assert_eq!(usage["error"]["kind"], "usage");
+        assert!(usage["error"].get("status").is_none());
     }
 
     #[test]

@@ -22,7 +22,6 @@
 use std::io::Read;
 use std::path::Path;
 
-use gitea_core::config::SystemEnv;
 use gitea_core::error::Result;
 
 use crate::runtime::Runtime;
@@ -161,7 +160,7 @@ pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
         Some(e) => e,
         None => match rt.git().config_get("core.editor")? {
             Some(e) if !e.trim().is_empty() => e,
-            _ => rt.config().resolved_editor(Some(&host), &SystemEnv),
+            _ => rt.config().resolved_editor(Some(&host), &crate::env::PROCESS),
         },
     };
     // Bound to a local: `with_editor_command` borrows for the builder's lifetime.

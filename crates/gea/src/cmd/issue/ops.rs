@@ -208,25 +208,10 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         body.milestone = Some(m.id.get());
     }
 
-    if a.dry_run {
-        // Reads happened (labels and the milestone were validated); nothing was written.
-        let mut text = format!("Would create in {}:\n", cx.repo()?);
-        text.push_str(&format!("  title      {}\n", body.title));
-        text.push_str(&format!("  labels     {}\n", or_dash(&draft.labels.join(", "))));
-        text.push_str(&format!("  assignees  {}\n", or_dash(&assignees.join(", "))));
-        text.push_str(&format!(
-            "  milestone  {}\n",
-            or_dash(milestone.as_ref().map(|m| m.title.as_str()).unwrap_or(""))
-        ));
-        text.push_str(&format!(
-            "  body       {} byte(s)\n",
-            body.body.as_deref().unwrap_or_default().len()
-        ));
-        return cx.out.text(&text);
-    }
-
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
+        // A dry run's withheld request is not a failure: there is no draft to rescue.
+        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
@@ -241,10 +226,6 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         }
     };
     emit_issue(cx, &issue, "Created")
-}
-
-fn or_dash(s: &str) -> &str {
-    if s.is_empty() { "—" } else { s }
 }
 
 /// Save a draft next to the temporary directory, returning where.

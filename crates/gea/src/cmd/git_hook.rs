@@ -46,7 +46,6 @@
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{EditGitHookOption, GitHook};
-use gitea_core::config::SystemEnv;
 use gitea_core::error::Result;
 
 use crate::cmd::support::{self, Emit, Json};
@@ -214,8 +213,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     Source::Editor => {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
-                        let editor =
-                            rt.config().resolved_editor(Some(rt.host().as_str()), &SystemEnv);
+                        let editor = rt
+                            .config()
+                            .resolved_editor(Some(rt.host().as_str()), &crate::env::PROCESS);
                         open_editor(&editor, &seed(&current))?
                     }
                 };
@@ -275,7 +275,7 @@ impl Source {
             return Ok(Self::Text(support::editor::read_source(path, stdin)?));
         }
         if args.editor {
-            if terminals_attached() {
+            if support::interact::streams_are_terminals() {
                 return Ok(Self::Editor);
             }
             // Kept separate from the message below so that `-e` in a pipe says why `-e` in
@@ -285,7 +285,7 @@ impl Source {
                  reads stdin)",
             ));
         }
-        if can_prompt() {
+        if support::may_prompt() {
             return Ok(Self::Editor);
         }
         Err(support::usage(format!(
@@ -339,19 +339,6 @@ fn open_editor(editor: &str, initial: &str) -> Result<String> {
     let text = std::fs::read_to_string(&path)?;
     let _ = std::fs::remove_file(&path);
     Ok(text)
-}
-
-/// Whether an interactive fallback is allowed: both streams are terminals and prompting has not
-/// been switched off.
-fn can_prompt() -> bool {
-    terminals_attached() && std::env::var_os("GEA_PROMPT_DISABLED").is_none()
-}
-
-/// Both stdin and stdout are terminals. Stdout matters as much as stdin: an editor that paints
-/// over a pipe leaves the user staring at a command that looks hung.
-fn terminals_attached() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 /// Write a hook's script to `out` exactly as the server holds it, with a trailing newline added
@@ -576,7 +563,7 @@ mod tests {
     fn edit_with_no_script_fails_from_the_flags_alone_and_names_them() {
         // Under `cargo test` neither stream is a terminal, so the interactive fallback is off —
         // which is exactly the CI case this rule exists for.
-        if terminals_attached() {
+        if support::interact::streams_are_terminals() {
             return;
         }
         let args = Edit { hook: "update".into(), body: None, body_file: None, editor: false };

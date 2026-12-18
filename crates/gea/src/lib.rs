@@ -25,13 +25,17 @@
 #![allow(clippy::result_large_err)]
 
 pub mod api;
+pub mod cli;
 pub mod cmd;
+pub mod dry_run;
+pub mod env;
 pub mod exit;
 pub mod global;
 pub mod oauth_refresh;
 pub mod output;
 pub mod raw;
 pub mod runtime;
+pub mod session;
 pub mod web;
 
 /// The one-line description, shared by both parse phases so `gea --help` and

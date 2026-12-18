@@ -24,10 +24,13 @@
 //! meant, and `-R owner/name` still supplies context.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use gitea_core::config::ColorPref;
+use gitea_core::error::{Result, usage};
 use gitea_core::types::RepoRef;
 
 // Argument ids are prefixed so they cannot collide with layer 2's (`path:`, `query:`,
@@ -49,6 +52,11 @@ pub const PAGINATE: &str = "g:paginate";
 pub const LIMIT: &str = "g:limit";
 pub const OUTPUT: &str = "g:output";
 pub const FORCE: &str = "g:force";
+pub const DRY_RUN: &str = "g:dry-run";
+pub const CSV: &str = "g:csv";
+pub const PAGE: &str = "g:page";
+pub const NO_INPUT: &str = "g:no-input";
+pub const CWD: &str = "g:cwd";
 
 /// The heading global flags are grouped under in `--help`.
 const HEADING: &str = "Global options";
@@ -75,6 +83,82 @@ pub struct GlobalOpts {
     pub limit: Option<usize>,
     pub output: Option<PathBuf>,
     pub force: bool,
+    /// `--dry-run`. Read it through [`crate::session::dry_run`], which is where the log it
+    /// fills lives; this is only the flag.
+    pub dry_run: bool,
+    /// `--csv` as typed. [`GlobalOpts::validate`] moves it into [`GlobalOpts::json`] and sets
+    /// [`GlobalOpts::encoding`], so nothing downstream reads this.
+    pub csv: Option<String>,
+    /// How machine output is written once `--json`'s field selection has been applied.
+    pub encoding: Encoding,
+    /// `--page N`. Only list commands that opted in accept it; see `cmd::policy::PAGED`.
+    pub page: Option<Page>,
+    /// `--no-input`. Read it through `cmd::support::interact::prompting`, which folds in
+    /// every other reason not to ask.
+    pub no_input: bool,
+    /// `--cwd DIR`: where to look for the git repository.
+    pub cwd: Option<WorkDir>,
+}
+
+/// How a machine-readable document is written.
+///
+/// `--json` and `--csv` select fields from the same table and differ only here, which is why
+/// CSV is an encoding of the `--json` pipeline rather than a second output path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Json,
+    Csv,
+}
+
+/// `--page N`: a 1-based page number, parsed at the command line so `0` and `-1` never get
+/// further than clap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page(NonZeroU32);
+
+impl Page {
+    pub fn new(n: NonZeroU32) -> Self {
+        Self(n)
+    }
+
+    /// The 1-based number the user typed.
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// How many whole pages of `per_page` items come before this one.
+    pub fn items_before(self, per_page: usize) -> usize {
+        usize::try_from(self.get() - 1).unwrap_or(usize::MAX).saturating_mul(per_page)
+    }
+}
+
+impl FromStr for Page {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        s.parse::<NonZeroU32>()
+            .map(Self)
+            .map_err(|_| format!("{s:?} is not a page number; pages start at 1"))
+    }
+}
+
+/// `--cwd DIR`: a directory that existed when the command line was parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkDir(PathBuf);
+
+impl WorkDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl FromStr for WorkDir {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let path = PathBuf::from(s);
+        if path.is_dir() { Ok(Self(path)) } else { Err(format!("{s} is not a directory")) }
+    }
 }
 
 impl GlobalOpts {
@@ -104,6 +188,12 @@ impl GlobalOpts {
             limit: one::<u64>(m, LIMIT).map(|n| n as usize),
             output: one::<PathBuf>(m, OUTPUT),
             force: flag(m, FORCE),
+            dry_run: flag(m, DRY_RUN),
+            csv: one::<String>(m, CSV),
+            encoding: Encoding::Json,
+            page: one::<Page>(m, PAGE),
+            no_input: flag(m, NO_INPUT),
+            cwd: one::<WorkDir>(m, CWD),
         }
     }
 
@@ -143,7 +233,47 @@ impl GlobalOpts {
             limit: self.limit.or(other.limit),
             output: self.output.or(other.output),
             force: self.force || other.force,
+            dry_run: self.dry_run || other.dry_run,
+            csv: self.csv.or(other.csv),
+            encoding: if self.encoding == Encoding::Csv { self.encoding } else { other.encoding },
+            page: self.page.or(other.page),
+            no_input: self.no_input || other.no_input,
+            cwd: self.cwd.or(other.cwd),
         }
+    }
+
+    /// Refuse the combinations that cannot mean anything, and settle `--csv` into the shared
+    /// field selection. Called once, before any command runs.
+    ///
+    /// Idempotent: `--csv` is consumed, so a second call finds nothing left to move.
+    pub fn validate(&mut self) -> Result<()> {
+        if let Some(fields) = self.csv.take() {
+            if self.json.is_some() || self.jq.is_some() || self.template.is_some() {
+                return Err(usage(
+                    "--csv cannot be combined with --json, --jq or --template; pick one output \
+                     format",
+                ));
+            }
+            if self.dry_run {
+                return Err(usage(
+                    "--dry-run reports what it would send as text, or as JSON with --json; \
+                     --csv cannot describe it",
+                ));
+            }
+            self.json = Some(fields);
+            self.encoding = Encoding::Csv;
+        }
+        if self.page.is_some() && self.paginate {
+            return Err(usage(
+                "--page fetches one page and --paginate fetches them all; use one of them",
+            ));
+        }
+        if self.dry_run && self.template.is_some() {
+            return Err(usage(
+                "--template cannot format a dry run's report; use --json or --jq to read it",
+            ));
+        }
+        Ok(())
     }
 
     /// The `--json`/`--jq`/`--template` triad, for deciding whether a command should print its
@@ -391,6 +521,60 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
         taken,
     ));
 
+    push(named(
+        Arg::new(DRY_RUN)
+            .action(ArgAction::SetTrue)
+            .help("Show the writes the command would make, and make none of them"),
+        "dry-run",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(CSV)
+            .value_name("FIELDS")
+            .action(ArgAction::Set)
+            // Bare `--csv` lists the fields, exactly as bare `--json` does.
+            .num_args(0..=1)
+            .default_missing_value("")
+            .help("Comma-separated fields to output as CSV; bare --csv lists the fields"),
+        "csv",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(PAGE)
+            .value_name("N")
+            .action(ArgAction::Set)
+            .value_parser(value_parser!(Page))
+            .help("Show page N of a list, --limit items per page"),
+        "page",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(NO_INPUT)
+            .action(ArgAction::SetTrue)
+            .help("Never prompt or open an editor; fail with what to pass instead"),
+        "no-input",
+        None,
+        taken,
+    ));
+
+    push(named(
+        Arg::new(CWD)
+            .value_name("DIR")
+            .action(ArgAction::Set)
+            .value_parser(value_parser!(WorkDir))
+            .value_hint(clap::builder::ValueHint::DirPath)
+            .help("Find the git repository in DIR instead of the current directory"),
+        "cwd",
+        None,
+        taken,
+    ));
+
     out
 }
 
@@ -450,6 +634,65 @@ mod tests {
         assert_eq!(g.jq.as_deref(), Some(".[0]"));
         assert_eq!(g.template.as_deref(), Some("{{.}}"));
         assert_eq!(g.limit, Some(7));
+    }
+
+    #[test]
+    fn the_foundation_flags_round_trip() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_string_lossy();
+        let g =
+            parse(&["gea", "--dry-run", "--page", "3", "--no-input", "--cwd", &dir, "--csv", "a"]);
+        assert!(g.dry_run && g.no_input);
+        assert_eq!(g.page.map(Page::get), Some(3));
+        assert_eq!(g.cwd.as_ref().map(WorkDir::path), Some(Path::new(dir.as_ref())));
+        assert_eq!(g.csv.as_deref(), Some("a"));
+        assert_eq!(parse(&["gea", "--csv"]).csv.as_deref(), Some(""), "bare --csv lists fields");
+    }
+
+    /// Bug this prevents: `--page 0` or `--cwd /nonexistent` getting past the command line and
+    /// failing somewhere deep inside a command, or not failing at all.
+    #[test]
+    fn a_bad_page_or_working_directory_is_refused_by_clap() {
+        for words in [
+            &["gea", "--page", "0"][..],
+            &["gea", "--page", "x"],
+            &["gea", "--cwd", "/no/such/dir"],
+        ] {
+            let e = root(&BTreeSet::new()).try_get_matches_from(words).expect_err("refused");
+            assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn csv_moves_into_the_shared_field_selection() {
+        let mut g = parse(&["gea", "--csv", "number,title"]);
+        g.validate().unwrap();
+        assert_eq!(g.json.as_deref(), Some("number,title"));
+        assert_eq!(g.encoding, Encoding::Csv);
+        g.validate().expect("validating twice is harmless");
+        assert_eq!(g.encoding, Encoding::Csv);
+    }
+
+    #[test]
+    fn combinations_that_mean_nothing_are_usage_errors() {
+        for words in [
+            &["gea", "--csv", "a", "--json", "a"][..],
+            &["gea", "--csv", "a", "--jq", "."],
+            &["gea", "--csv", "a", "--dry-run"],
+            &["gea", "--page", "2", "--paginate"],
+            &["gea", "--dry-run", "--template", "{{.}}"],
+        ] {
+            let e = parse(words).validate().expect_err("refused");
+            assert_eq!(e.exit_code(), 2, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn page_counts_the_items_before_it() {
+        let page = |n| Page::from_str(n).unwrap();
+        assert_eq!(page("1").items_before(30), 0);
+        assert_eq!(page("3").items_before(30), 60);
+        assert!(Page::from_str("0").is_err());
     }
 
     #[test]
