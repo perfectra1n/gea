@@ -298,6 +298,11 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
             ))
         });
     }
+    // The value a dry run would send is withheld with the request, so it is not asked for — as
+    // with `admin user create`'s password. The report shows the field masked either way.
+    if crate::session::dry_run().is_some() {
+        return Ok(gitea_core::http::redact::MASK.to_owned());
+    }
     support::interact::secret_or_stdin(
         may_prompt,
         &format!("Value for {}", args.name),

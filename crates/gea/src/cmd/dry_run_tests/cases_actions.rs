@@ -17,6 +17,8 @@ const RUNS_FOR_SHA: &str = r#"{"total_count":1,"workflow_runs":[{"id":6442,"run_
 const PACKAGE: &str = r#"{"id":3,"name":"mycrate","version":"1.0.0","type":"cargo"}"#;
 
 pub const CASES: &[Case] = &[
+    // No value at all: a dry run does not ask for one, and previews it masked.
+    Case { argv: &["secret", "set", "TOKEN", "-R", "o/r"], reads: &[], git: checkout },
     // ---------------------------------------------------------------------------------- run
     Case {
         argv: &["run", "rerun", "6442", "-R", "o/r"],
