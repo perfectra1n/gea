@@ -573,15 +573,36 @@ fn authorization_for_edit(args: &Edit, may_prompt: bool) -> Result<EditAuthoriza
     match (&args.authorization_header, args.clear_authorization) {
         (Some(value), _) => Ok(EditAuthorization::Send(value.clone())),
         (None, true) => Ok(EditAuthorization::Clear),
-        (None, false) if may_prompt => support::interact::secret(
-            "Gitea clears this hook's Authorization header on every edit and never shows it. \
-             Re-enter it, or leave empty if the hook has none:",
-        )
-        .map(EditAuthorization::from_entry),
+        (None, false) if may_prompt => {
+            prompt_authorization(support::interact::secret_confirmed, support::interact::ask_yes_no)
+        }
         (None, false) => Err(support::usage(
             "editing a webhook clears its Authorization header unless you re-send it; pass \
              --authorization-header to keep one, or --clear-authorization if the hook has none",
         )),
+    }
+}
+
+/// Ask for the header at the terminal: a value entered twice, or an empty entry confirmed as
+/// "clear it". Declining to clear asks again; Ctrl-C cancels as any prompt does. A slipped Enter
+/// must not silently remove the credential a receiver checks.
+fn prompt_authorization(
+    mut ask_secret: impl FnMut(&str) -> Result<String>,
+    mut ask_yes_no: impl FnMut(&str) -> Result<bool>,
+) -> Result<EditAuthorization> {
+    loop {
+        let entered = ask_secret(
+            "Gitea clears this hook's Authorization header on every edit and never shows it. \
+             Re-enter it, or leave empty if the hook has none:",
+        )?;
+        match EditAuthorization::from_entry(entered) {
+            EditAuthorization::Clear => {
+                if ask_yes_no("Clear the hook's Authorization header?")? {
+                    return Ok(EditAuthorization::Clear);
+                }
+            }
+            send => return Ok(send),
+        }
     }
 }
 
@@ -918,5 +939,29 @@ mod tests {
         ])
         .expect_err("contradictory");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// Bug this prevents: an Enter pressed by mistake at the hidden prompt clearing the header.
+    /// An empty entry is confirmed; declining asks again.
+    #[test]
+    fn an_empty_entry_must_be_confirmed_and_declining_asks_again() {
+        let mut entries = vec![String::new(), String::new()].into_iter();
+        let mut answers = vec![false, true].into_iter();
+        let mut asked = 0;
+        let got = prompt_authorization(
+            |_| Ok(entries.next().expect("asked at most twice")),
+            |q| {
+                asked += 1;
+                assert!(q.contains("Clear"), "{q}");
+                Ok(answers.next().expect("asked at most twice"))
+            },
+        )
+        .expect("answered");
+        assert_eq!(got, EditAuthorization::Clear);
+        assert_eq!(asked, 2, "declined once, so asked again");
+
+        let got = prompt_authorization(|_| Ok("Bearer t".into()), |_| panic!("not asked"))
+            .expect("answered");
+        assert_eq!(got, EditAuthorization::Send("Bearer t".into()));
     }
 }
