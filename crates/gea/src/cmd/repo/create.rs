@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::context::git::{CloneSpec, PushSpec};
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoSlug, same_name};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
@@ -178,7 +178,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
 /// Compared ignoring case, as Gitea compares user names: `Alice` is the account `alice`.
 async fn post(api: &Api, named_owner: Option<&str>, body: &CreateRepoOption) -> Result<Repository> {
     if let Some(owner) = named_owner
-        && !owner.eq_ignore_ascii_case(&support::me(api).await?)
+        && !same_name(owner, &support::me(api).await?)
     {
         return api.org().create_org_repo(owner, body).await;
     }

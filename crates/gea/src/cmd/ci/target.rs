@@ -258,9 +258,7 @@ fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
     if base_id != 0 && head_id != 0 {
         return base_id == head_id;
     }
-    head.repo
-        .as_ref()
-        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&format!("{}/{}", slug.owner, slug.name)))
+    head.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
 }
 
 /// Whether the repository was inferred from the current checkout's remotes, so that the

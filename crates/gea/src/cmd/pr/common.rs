@@ -177,8 +177,7 @@ pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
     pr.head
         .as_ref()
         .and_then(|h| h.repo.as_ref())
-        .and_then(|repo| repo.full_name.parse::<RepoSlug>().ok())
-        .is_some_and(|head| crate::cmd::run_ref::same_repo(&head, slug))
+        .is_some_and(|repo| slug.is_full_name(&repo.full_name))
 }
 
 /// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.

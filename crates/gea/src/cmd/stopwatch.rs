@@ -356,8 +356,7 @@ async fn target(
 
 fn is_same(w: &StopWatch, slug: &RepoSlug, index: IssueIndex) -> bool {
     w.issue_index == index.get()
-        && w.repo_name.eq_ignore_ascii_case(&slug.name)
-        && w.repo_owner_name.eq_ignore_ascii_case(&slug.owner)
+        && slug.same_repo(&RepoSlug::new(w.repo_owner_name.as_str(), w.repo_name.as_str()))
 }
 
 /// `owner/repo#42`.

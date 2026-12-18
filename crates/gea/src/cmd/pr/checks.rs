@@ -45,7 +45,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CombinedStatus, CommitStatus};
 
 use super::common;
-use crate::cmd::run_ref::{parse_run_url, same_repo};
+use crate::cmd::run_ref::parse_run_url;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -404,7 +404,7 @@ fn tally(check: &CommitStatus) -> Tally {
 /// config` or `$GEA_REPO` — is the one the pull request lives in. `-R` itself does not survive
 /// into the next command, and a pull request named by URL can live anywhere.
 fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug) -> bool {
-    context.is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !same_repo(&ctx.slug, slug))
+    context.is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !ctx.slug.same_repo(slug))
 }
 
 /// Whether a check is a Gitea Actions run of `slug` — the only kind `gea ci` can follow.
@@ -413,7 +413,7 @@ fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug) -> bool {
 /// which URLs are runs. A run of a *different* repository (a fork's, or a reusable workflow
 /// elsewhere) is not this pull request's CI as `gea ci <pr>` sees it.
 fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
-    parse_run_url(&check.target_url).is_some_and(|u| same_repo(&u.slug, slug))
+    parse_run_url(&check.target_url).is_some_and(|u| u.slug.same_repo(slug))
 }
 
 /// What the human view prints after the table: the summary line and, when `gea ci` can help,

@@ -188,16 +188,6 @@ pub(crate) fn parse_run_url(raw: &str) -> Option<RunUrl> {
     Some(RunUrl { slug: RepoSlug::new(*owner, *name), run, job })
 }
 
-/// Whether two slugs name the same repository.
-///
-/// Gitea's owner and repository names are case-insensitive: `Them/Proj` in a URL is `them/proj`.
-/// Bug this prevents: a URL copied from a page whose owner is capitalised differently from the
-/// remote warning that it names a *different* repository, or (in `gea pr checks`) an Actions run
-/// of the pull request's own repository being treated as external CI.
-pub(crate) fn same_repo(a: &RepoSlug, b: &RepoSlug) -> bool {
-    a.owner.eq_ignore_ascii_case(&b.owner) && a.name.eq_ignore_ascii_case(&b.name)
-}
-
 /// Whether a bare number that is not a run id may be retried as a run number. See the module
 /// docs for why the answer differs by command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +228,7 @@ pub(crate) async fn resolve_run(
         }
         RunRef::Bare(n) => *n,
         RunRef::Url { run, slug: named, .. } => {
-            if !same_repo(named, slug) {
+            if !named.same_repo(slug) {
                 support::warn(&format!(
                     "note: the URL names {named}, but this command is working in {slug}; \
                          looking run {run} up in {slug} (pass -R {named} to use the URL's)"
@@ -511,13 +501,6 @@ mod tests {
     /// Bug this prevents: a URL copied from `https://h/Them/Proj/…` warning that it names a
     /// different repository from the `them/proj` the command resolved — Gitea treats the two as
     /// one.
-    #[test]
-    fn repositories_compare_case_insensitively() {
-        assert!(same_repo(&RepoSlug::new("Them", "Proj"), &RepoSlug::new("them", "proj")));
-        assert!(!same_repo(&RepoSlug::new("them", "proj"), &RepoSlug::new("them", "proj2")));
-        assert!(!same_repo(&RepoSlug::new("alice", "proj"), &RepoSlug::new("them", "proj")));
-    }
-
     #[test]
     fn job_references_are_ids_when_all_digits_and_names_otherwise() {
         assert_eq!("33898".parse::<JobRef>(), Ok(JobRef::Id(33898)));

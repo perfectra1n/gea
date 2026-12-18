@@ -237,11 +237,8 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
     if args.linked {
         // The API has no "linked to this repository" filter, so it is applied here. Named
         // `--linked` rather than `--repo` because `-R/--repo` is a global with a different job.
-        let slug = rt.repo(globals)?.slug.clone();
-        let full = slug.to_string();
-        packages.retain(|p| {
-            p.repository.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full))
-        });
+        let slug = &rt.repo(globals)?.slug;
+        packages.retain(|p| p.repository.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name)));
     }
 
     let machine = Machine::compile(globals, PACKAGE_FIELDS)?;
