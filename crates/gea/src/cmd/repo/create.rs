@@ -167,16 +167,22 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     }
 
     let body = repo_option(args, &slug.name, private);
-    // The owner decides the endpoint: `POST /user/repos` for your own account, `POST /orgs/{org}/
-    // repos` for anyone else's. Asking who we are costs one request and is only paid when an
-    // owner was actually named — `gea repo create thing` never reaches this branch.
     let named_owner = args.name.as_deref().and_then(super::split_owner).map(|(owner, _)| owner);
+    post(api, named_owner.as_deref(), &body).await
+}
+
+/// Create from scratch. The owner decides the endpoint: `POST /user/repos` for your own account,
+/// `POST /orgs/{org}/repos` for anyone else's. Asking who we are costs one request and is only
+/// paid when an owner was actually named — `gea repo create thing` never asks.
+///
+/// Compared ignoring case, as Gitea compares user names: `Alice` is the account `alice`.
+async fn post(api: &Api, named_owner: Option<&str>, body: &CreateRepoOption) -> Result<Repository> {
     if let Some(owner) = named_owner
-        && owner != support::me(api).await?
+        && !owner.eq_ignore_ascii_case(&support::me(api).await?)
     {
-        return api.org().create_org_repo(&owner, &body).await;
+        return api.org().create_org_repo(owner, body).await;
     }
-    api.repo().create_current_user_repo(&body).await
+    api.repo().create_current_user_repo(body).await
 }
 
 /// The `CreateRepoOption` for a from-scratch repository.
@@ -342,6 +348,31 @@ mod tests {
 
     fn parse(words: &[&str]) -> Args {
         Harness::try_parse_from(words).unwrap_or_else(|e| panic!("{words:?}: {e}")).args
+    }
+
+    /// Bug this prevents: `gea repo create Alice/thing`, signed in as `alice`, going to the
+    /// organisation endpoint and failing, because the owner differed from the login only in
+    /// case. Gitea's user names are case-insensitive.
+    #[tokio::test]
+    async fn your_own_name_in_another_case_creates_in_your_account() {
+        use crate::cmd::support::testing;
+        let repo = r#"{"id":1,"name":"thing","full_name":"alice/thing"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/user",
+            gitea_core::http::transport::Canned::json(200, r#"{"id":1,"login":"alice"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/user/repos",
+            gitea_core::http::transport::Canned::json(201, repo),
+        );
+        let api = testing::api(std::sync::Arc::new(fake));
+        let body = repo_option(&parse(&["gea", "Alice/thing"]), "thing", false);
+        let made = post(&api, Some("Alice"), &body).await.expect("created in the account");
+        assert_eq!(made.full_name, "alice/thing");
     }
 
     /// Bug this prevents: `--license MIT` being accepted and producing a repository with no
