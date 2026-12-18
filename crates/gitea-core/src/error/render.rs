@@ -1781,7 +1781,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // The command that would have run, verbatim for git and as its `gea api` equivalent for
         // a request: either is what "do it for real" means, one step at a time.
         DryRunWithheld { what } => a
-            .todo(Line::text("nothing was sent. Run the command again without --dry-run, or this step on its own:"))
+            .todo(Line::text("no write was sent. Run the command again without --dry-run, or this step on its own:"))
             .todo(Line::step(
                 1,
                 if what.starts_with("git ") { what.clone() } else { api_command(ctx) },
