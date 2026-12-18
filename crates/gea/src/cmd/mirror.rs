@@ -787,7 +787,7 @@ mod tests {
     fn a_missing_remote_name_explains_where_the_name_comes_from() {
         let e = explain_named(
             with_status(Error::new(ErrorKind::ResourceNotFound {
-                kind: "push mirror",
+                kind: gitea_core::error::Resource::PushMirror,
                 id: "origin".to_owned(),
                 slug: None,
                 server_message: None,

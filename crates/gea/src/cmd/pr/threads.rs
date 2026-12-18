@@ -34,6 +34,7 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_core::error::Resource;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 use gitea_core::{Error, ErrorKind, Result};
@@ -294,7 +295,11 @@ async fn set_resolved(
 }
 
 fn not_a_thread(id: CommentId, found: &common::Found) -> Error {
-    support::not_found("review comment", format!("{id} on #{}", found.pr.number), &found.slug)
+    support::not_found(
+        Resource::ReviewComment,
+        format!("{id} on #{}", found.pr.number),
+        &found.slug,
+    )
 }
 
 // ---------------------------------------------------------------------------------- the grouping

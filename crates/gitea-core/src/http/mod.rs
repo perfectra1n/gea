@@ -1761,7 +1761,7 @@ mod tests {
         let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
         };
-        assert_eq!((*kind, id.as_str()), ("pull request", "4212"));
+        assert_eq!((*kind, id.as_str()), (crate::error::Resource::PullRequest, "4212"));
         assert_eq!(t.calls_to(&Method::GET, "/api/v1/repos/o/r").len(), 1, "exactly one probe");
     }
 

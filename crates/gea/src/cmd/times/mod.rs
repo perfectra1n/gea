@@ -825,9 +825,9 @@ mod tests {
     fn a_404_names_time_tracking_as_a_possible_cause() {
         let e = explain_not_found(
             Error::new(ErrorKind::ResourceNotFound {
-                kind: "issue",
+                kind: gitea_core::error::Resource::Issue,
                 id: "42".to_owned(),
-                slug: Some("them/proj".to_owned()),
+                slug: Some(gitea_core::types::RepoSlug::new("them", "proj")),
                 server_message: None,
             })
             .with_ctx(gitea_core::error::RequestCtx { status: Some(404), ..Default::default() }),

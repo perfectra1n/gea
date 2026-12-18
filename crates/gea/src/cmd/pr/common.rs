@@ -26,6 +26,7 @@
 
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_core::error::Resource;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_core::{Error, ErrorKind, Result};
@@ -200,9 +201,9 @@ fn pick_best(
     });
     candidates.into_iter().next().ok_or_else(|| {
         Error::new(ErrorKind::ResourceNotFound {
-            kind: "pull request",
+            kind: Resource::PullRequest,
             id: format!("head branch {branch}"),
-            slug: Some(slug.to_string()),
+            slug: Some(slug.clone()),
             // Discovered locally: the listing succeeded and nothing in it matched.
             server_message: None,
         })

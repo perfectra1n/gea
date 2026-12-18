@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_client::meta_types::FieldSpec as GenSpec;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
@@ -774,7 +774,7 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
         .repo()
         .get_release_by_tag(cx.owner()?, cx.name()?, tag)
         .await
-        .map_err(|e| retarget_404(e, "release", tag, cx.repo().ok()))
+        .map_err(|e| retarget_404(e, Resource::Release, tag, cx.repo().ok()))
 }
 
 /// An asset of a release, by name.
@@ -794,7 +794,7 @@ pub fn comment_id(comment: &Comment) -> CommentId {
 ///
 /// The client's classifier only knows the path; it cannot know that `/releases/tags/v9` was a
 /// tag the user typed. Never swallows the server's own message — a non-404 is returned as-is.
-fn retarget_404(e: Error, kind: &'static str, id: &str, slug: Option<&RepoSlug>) -> Error {
+fn retarget_404(e: Error, kind: Resource, id: &str, slug: Option<&RepoSlug>) -> Error {
     match &*e.kind {
         // The server's own words are carried across, not dropped: Gitea answers some 404s with
         // a body that is the entire diagnosis, and re-pointing the error at the tag the user
@@ -803,14 +803,14 @@ fn retarget_404(e: Error, kind: &'static str, id: &str, slug: Option<&RepoSlug>)
             Error::new(ErrorKind::ResourceNotFound {
                 kind,
                 id: id.to_owned(),
-                slug: slug.map(RepoSlug::to_string),
+                slug: slug.cloned(),
                 server_message: server_message.clone(),
             })
         }
         ErrorKind::RouteNotFound { .. } => Error::new(ErrorKind::ResourceNotFound {
             kind,
             id: id.to_owned(),
-            slug: slug.map(RepoSlug::to_string),
+            slug: slug.cloned(),
             server_message: None,
         }),
         _ => e,

@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ContentsResponse;
 use serde_json::Value;
@@ -624,9 +624,9 @@ async fn resolve_file(
         return Ok(hit.clone());
     }
     Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: "workflow",
+        kind: Resource::Workflow,
         id: given.to_owned(),
-        slug: Some(slug.to_string()),
+        slug: Some(slug.clone()),
         // Discovered locally: there was no server reply to quote.
         server_message: None,
     }))

@@ -35,7 +35,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_model::Package;
 
 use crate::args::{PackageType, open_enum};
@@ -513,7 +513,7 @@ async fn resolve(
     match candidates.len() {
         0 => Err(explain_missing(
             Error::new(ErrorKind::ResourceNotFound {
-                kind: "package",
+                kind: Resource::Package,
                 id: name.to_owned(),
                 slug: None,
                 // Discovered locally: there was no server reply to quote.
@@ -798,7 +798,7 @@ mod tests {
     fn a_missing_package_says_where_packages_live() {
         let e = explain_missing(
             served_404(ErrorKind::ResourceNotFound {
-                kind: "package",
+                kind: Resource::Package,
                 id: "x".to_owned(),
                 slug: None,
                 server_message: None,
@@ -822,7 +822,7 @@ mod tests {
     fn a_missing_owner_or_registry_stays_a_not_found() {
         let owner = explain(
             served_404(ErrorKind::ResourceNotFound {
-                kind: "user",
+                kind: Resource::User,
                 id: "acme".to_owned(),
                 slug: None,
                 server_message: None,

@@ -15,6 +15,8 @@ pub mod render;
 
 use std::fmt;
 use std::path::PathBuf;
+
+use crate::types::RepoSlug;
 use std::time::Duration;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -418,6 +420,112 @@ pub enum UpgradeProblem {
     Replace { path: PathBuf, cause: String },
 }
 
+/// What a [`ErrorKind::ResourceNotFound`] was about.
+///
+/// The renderer chooses its remedy from this — `gea pr list` for a pull request, `gea label list`
+/// for a label — so it is an enum rather than the display string, which a typo would have turned
+/// into the generic advice without a word of complaint.
+///
+/// `#[non_exhaustive]` for the same reason as [`ErrorKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Resource {
+    Asset,
+    Attachment,
+    Branch,
+    BranchProtection,
+    Collaborator,
+    Comment,
+    Commit,
+    /// A path in the repository's tree.
+    File,
+    GpgKey,
+    Issue,
+    /// A job of a workflow run.
+    Job,
+    /// An SSH or deploy key.
+    Key,
+    Label,
+    Member,
+    Milestone,
+    Org,
+    Package,
+    PullRequest,
+    PushMirror,
+    /// A git reference, `refs/heads/main`.
+    Ref,
+    Release,
+    Review,
+    ReviewComment,
+    Runner,
+    Secret,
+    Tag,
+    Team,
+    /// An access token.
+    Token,
+    Topic,
+    TrackedTime,
+    User,
+    Variable,
+    Webhook,
+    WikiPage,
+    Workflow,
+    WorkflowRun,
+    /// Anything else, by the name the message should use.
+    Other(&'static str),
+}
+
+impl Resource {
+    /// The name a message uses: `pull request`, `release asset`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Asset => "release asset",
+            Self::Attachment => "attachment",
+            Self::Branch => "branch",
+            Self::BranchProtection => "branch protection rule",
+            Self::Collaborator => "collaborator",
+            Self::Comment => "comment",
+            Self::Commit => "commit",
+            Self::File => "file",
+            Self::GpgKey => "GPG key",
+            Self::Issue => "issue",
+            Self::Job => "workflow job",
+            Self::Key => "key",
+            Self::Label => "label",
+            Self::Member => "member",
+            Self::Milestone => "milestone",
+            Self::Org => "organization",
+            Self::Package => "package",
+            Self::PullRequest => "pull request",
+            Self::PushMirror => "push mirror",
+            Self::Ref => "ref",
+            Self::Release => "release",
+            Self::Review => "review",
+            Self::ReviewComment => "review comment",
+            Self::Runner => "runner",
+            Self::Secret => "secret",
+            Self::Tag => "tag",
+            Self::Team => "team",
+            Self::Token => "token",
+            Self::Topic => "topic",
+            Self::TrackedTime => "tracked time",
+            Self::User => "user",
+            Self::Variable => "variable",
+            Self::Webhook => "webhook",
+            Self::WikiPage => "wiki page",
+            Self::Workflow => "workflow",
+            Self::WorkflowRun => "workflow run",
+            Self::Other(name) => name,
+        }
+    }
+}
+
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// `#[non_exhaustive]` because this crate is published: adding a variant on a spec bump
 /// must not be a breaking change for downstream matches.
 #[derive(Debug)]
@@ -629,10 +737,10 @@ pub enum ErrorKind {
     /// wrong. The renderer says so rather than reporting a nameless object, because advice to go
     /// and list pull requests is advice about the thing the user was trying to create.
     ResourceNotFound {
-        kind: &'static str,
+        kind: Resource,
         /// The identifier from the path, or empty when the path named only the collection.
         id: String,
-        slug: Option<String>,
+        slug: Option<RepoSlug>,
         /// What the server said, when it said anything beyond "not found".
         ///
         /// Without this the message is discarded **by construction**, which is the rule the whole
@@ -1127,7 +1235,7 @@ mod tests {
             what: "release asset",
         };
         let remote = ErrorKind::ResourceNotFound {
-            kind: "release",
+            kind: Resource::Release,
             id: "v1".into(),
             slug: None,
             server_message: None,

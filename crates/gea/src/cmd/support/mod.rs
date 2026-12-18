@@ -46,7 +46,7 @@
 
 use std::io::Write;
 
-use gitea_core::error::{Error, ErrorKind};
+use gitea_core::error::{Error, ErrorKind, Resource};
 use gitea_core::types::RepoSlug;
 
 use crate::output::Term;
@@ -84,11 +84,11 @@ pub fn usage(message: impl Into<String>) -> Error {
 }
 
 /// A local "there is no such thing here" that reads like the server's own 404.
-pub fn not_found(kind: &'static str, id: impl std::fmt::Display, slug: &RepoSlug) -> Error {
+pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
         kind,
         id: id.to_string(),
-        slug: Some(slug.to_string()),
+        slug: Some(slug.clone()),
         // Discovered locally: there was no server reply to quote.
         server_message: None,
     })

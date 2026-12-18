@@ -841,7 +841,7 @@ mod tests {
     fn a_404_offers_both_explanations() {
         let e = explain(
             Error::new(ErrorKind::ResourceNotFound {
-                kind: "wiki page",
+                kind: gitea_core::error::Resource::WikiPage,
                 id: "Home".to_owned(),
                 slug: None,
                 // Discovered locally: there was no server reply to quote.

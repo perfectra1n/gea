@@ -955,7 +955,7 @@ mod tests {
         })));
         // A missing user, or a rate limit, is not something a password fixes.
         assert!(!needs_basic_auth(&Error::new(ErrorKind::ResourceNotFound {
-            kind: "token",
+            kind: gitea_core::error::Resource::Token,
             id: "ci".to_owned(),
             slug: None,
             // Discovered locally: there was no server reply to quote.

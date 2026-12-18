@@ -265,7 +265,7 @@ fn is_miss(e: &Error) -> bool {
 }
 
 fn number_not_found(slug: &RepoSlug, n: RunNumber) -> Error {
-    support::not_found("workflow run", format!("#{n}"), slug)
+    support::not_found(gitea_core::error::Resource::WorkflowRun, format!("#{n}"), slug)
 }
 
 /// The run numbered `n`, scanning newest first. `Ok(None)` when it provably does not exist.
@@ -401,7 +401,7 @@ pub(crate) fn pick_job<'a, T>(
 fn job_not_found(what: &str, have: Vec<String>) -> Error {
     let have = if have.is_empty() { "none yet".to_owned() } else { have.join(", ") };
     Error::new(ErrorKind::ResourceNotFound {
-        kind: "job",
+        kind: gitea_core::error::Resource::Other("job"),
         id: format!("{what} (the jobs are: {have})"),
         slug: None,
         // Discovered locally: the job listing succeeded and nothing in it matched.

@@ -26,9 +26,10 @@ use anstyle::{AnsiColor, Style};
 
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, TokenSource,
-    UpgradeProblem,
+    FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, Resource,
+    TokenSource, UpgradeProblem,
 };
+use crate::types::RepoSlug;
 
 /// Whether to emit ANSI styling.
 ///
@@ -652,19 +653,47 @@ fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
 }
 
 /// A porcelain command that lists things of this kind, for a `ResourceNotFound` remedy.
-fn list_command(kind: &str, slug: Option<&str>) -> String {
+fn list_command(kind: Resource, slug: Option<&RepoSlug>) -> String {
     let scope = slug.map(|s| format!(" -R {s}")).unwrap_or_default();
     match kind {
-        "pull request" => format!("gea pr list --state all{scope}"),
-        "issue" => format!("gea issue list --state all{scope}"),
-        "release" => format!("gea release list{scope}"),
-        "label" => format!("gea label list{scope}"),
-        "milestone" => format!("gea milestone list{scope}"),
-        "workflow run" => format!("gea run list{scope}"),
-        "team" => "gea team list".to_owned(),
-        "user" => "gea api users/search --jq '.data[].login'".to_owned(),
-        "organization" => "gea org list".to_owned(),
-        _ => match slug {
+        Resource::PullRequest => format!("gea pr list --state all{scope}"),
+        Resource::Issue => format!("gea issue list --state all{scope}"),
+        Resource::Release => format!("gea release list{scope}"),
+        Resource::Label => format!("gea label list{scope}"),
+        Resource::Milestone => format!("gea milestone list{scope}"),
+        Resource::WorkflowRun => format!("gea run list{scope}"),
+        Resource::Team => "gea team list".to_owned(),
+        Resource::User => "gea api users/search --jq '.data[].login'".to_owned(),
+        Resource::Org => "gea org list".to_owned(),
+        // No porcelain lists these on its own, so point at what does exist.
+        Resource::Asset
+        | Resource::Attachment
+        | Resource::Branch
+        | Resource::BranchProtection
+        | Resource::Collaborator
+        | Resource::Comment
+        | Resource::Commit
+        | Resource::File
+        | Resource::GpgKey
+        | Resource::Job
+        | Resource::Key
+        | Resource::Member
+        | Resource::Package
+        | Resource::PushMirror
+        | Resource::Ref
+        | Resource::Review
+        | Resource::ReviewComment
+        | Resource::Runner
+        | Resource::Secret
+        | Resource::Tag
+        | Resource::Token
+        | Resource::Topic
+        | Resource::TrackedTime
+        | Resource::Variable
+        | Resource::Webhook
+        | Resource::WikiPage
+        | Resource::Workflow
+        | Resource::Other(_) => match slug {
             Some(s) => format!("gea api repos/{s}"),
             None => "gea auth status".to_owned(),
         },
@@ -1244,12 +1273,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         ResourceNotFound { kind, id, slug, server_message } => {
             let a = a
                 .fact("repository", slug.clone().map(|s| format!("{s}  (found)")).unwrap_or_default())
-                .fact(kind, id)
+                .fact(kind.name(), id)
                 .fact("server says", server_message.clone().unwrap_or_default());
             a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
             )))
-            .todo(Line::step(1, list_command(kind, slug.as_deref())))
+            .todo(Line::step(1, list_command(*kind, slug.as_ref())))
             .todo(Line::note(
                 "most issue and pull request paths use the number shown in the web UI, not the database ID.",
             ))
@@ -2368,16 +2397,16 @@ mod tests {
                 server_message: None,
             },
             ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: "4212".into(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             // The collection: no identifier in the path, and the server said why.
             ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: Some(
                     "could not find 'no-such-branch' to be a commit, branch or tag".into(),
                 ),
@@ -2385,13 +2414,13 @@ mod tests {
             // The same, with a server that said nothing usable — the remedy must not claim a
             // message is printed above when none is.
             ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             ResourceNotFound {
-                kind: "package",
+                kind: Resource::Package,
                 id: String::new(),
                 slug: None,
                 server_message: None,
@@ -2856,9 +2885,9 @@ mod tests {
     #[test]
     fn a_hint_is_the_last_note_and_keeps_the_kind_and_the_request() {
         let kind = || ErrorKind::ResourceNotFound {
-            kind: "issue",
+            kind: Resource::Issue,
             id: "42".into(),
-            slug: Some("perf3ct/gea".into()),
+            slug: Some(RepoSlug::new("perf3ct", "gea")),
             server_message: None,
         };
         let hinted = Error::new(kind()).with_ctx(ctx()).with_hint("time tracking may be off.");
@@ -3013,9 +3042,9 @@ mod tests {
         c.status = Some(404);
         insta::assert_snapshot!(snap(
             ErrorKind::ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: "4212".into(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             c
@@ -3033,9 +3062,9 @@ mod tests {
         c.status = Some(404);
         insta::assert_snapshot!(snap(
             ErrorKind::ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: Some(
                     "could not find 'no-such-branch' to be a commit, branch or tag".into(),
                 ),
@@ -3054,9 +3083,9 @@ mod tests {
         c.status = Some(404);
         insta::assert_snapshot!(snap(
             ErrorKind::ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             c

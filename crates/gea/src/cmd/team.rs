@@ -30,7 +30,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoRef;
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
@@ -257,7 +257,7 @@ pub(crate) async fn resolve(api: &Api, org: &str, name: &str) -> Result<Team> {
     // `ResourceNotFound` rather than a `Usage` string: it exits 5, and its renderer already knows
     // to suggest `gea team list`.
     Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: "team",
+        kind: Resource::Team,
         // The organization goes in the identifier: `slug` is a repository, and filling it with
         // an organization's name printed `repository: acme  (found)`.
         id: format!("{name} in {org}"),

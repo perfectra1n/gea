@@ -211,12 +211,14 @@ async fn resolve_branch(
     }
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(b) => b,
-        Err(e) if is_missing(&e) => return Err(support::not_found("branch", branch, slug)),
+        Err(e) if is_missing(&e) => {
+            return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
+        }
         Err(e) => return Err(e),
     };
     let sha = found.commit.map(|c| c.id.to_ascii_lowercase()).unwrap_or_default();
     if !is_full_sha(&sha) {
-        return Err(support::not_found("branch", branch, slug));
+        return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
     }
     Ok(Resolved { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
 }
@@ -293,7 +295,9 @@ async fn resolve_commit(
                 return match resolve_branch(api, slug, given, Some(given.to_owned())).await {
                     Ok(r) => Ok(r),
                     // Neither: report the commit, which is what the input looked like.
-                    Err(b) if is_missing(&b) => Err(support::not_found("commit", given, slug)),
+                    Err(b) if is_missing(&b) => {
+                        Err(support::not_found(gitea_core::error::Resource::Commit, given, slug))
+                    }
                     Err(b) => Err(b),
                 };
             }
@@ -345,7 +349,11 @@ async fn expand_sha(
     };
     let commit = api.repo().get_single_commit(&slug.owner, &slug.name, short, &q).await?;
     let full = commit.sha.to_ascii_lowercase();
-    if expands(&full) { Ok(full) } else { Err(support::not_found("commit", short, slug)) }
+    if expands(&full) {
+        Ok(full)
+    } else {
+        Err(support::not_found(gitea_core::error::Resource::Commit, short, slug))
+    }
 }
 
 /// Where "here" is, locally, before anything is asked of the server.
