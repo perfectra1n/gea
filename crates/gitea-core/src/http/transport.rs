@@ -282,6 +282,7 @@ impl ReqwestTransport {
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(30))
             .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
+            .redirect(redirect_policy(tls))
             .build()
             .map_err(|e| {
                 Error::new(ErrorKind::Usage(format!("could not initialise the HTTP client: {e}")))
@@ -293,6 +294,66 @@ impl ReqwestTransport {
         Self { inner }
     }
 }
+
+/// How many redirects one request follows, the same as reqwest's own default.
+const MAX_REDIRECTS: usize = 10;
+
+/// Redirects under `tls`.
+///
+/// With verification on, reqwest's default: up to [`MAX_REDIRECTS`], anywhere. With it off, a
+/// redirect is followed only to the same origin (scheme, host and port) the request started at.
+/// `--insecure-skip-tls-verify` is a statement about one instance's certificate; following a
+/// redirect elsewhere with checks still off would extend it — and the token sent with the
+/// request — to a host nobody vouched for.
+fn redirect_policy(tls: TlsPolicy) -> reqwest::redirect::Policy {
+    match tls {
+        TlsPolicy::Verify => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
+        TlsPolicy::AcceptInvalidCerts => reqwest::redirect::Policy::custom(|attempt| {
+            let start = attempt.previous().first().map(origin_of);
+            let next = origin_of(attempt.url());
+            match start {
+                Some(start) if start != next => {
+                    let refused = CrossOriginRedirect { from: start, to: next };
+                    attempt.error(refused)
+                }
+                _ if attempt.previous().len() > MAX_REDIRECTS => {
+                    attempt.error(format!("more than {MAX_REDIRECTS} redirects"))
+                }
+                _ => attempt.follow(),
+            }
+        }),
+    }
+}
+
+/// `scheme://host:port`, with the port made explicit so `https://h` and `https://h:443` agree.
+fn origin_of(url: &reqwest::Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default()
+    )
+}
+
+/// A redirect refused by [`redirect_policy`]; found again in the error chain by
+/// [`classify_reqwest`], which turns it into [`ErrorKind::InsecureRedirectRefused`].
+#[derive(Debug)]
+struct CrossOriginRedirect {
+    from: String,
+    to: String,
+}
+
+impl fmt::Display for CrossOriginRedirect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "refused a redirect from {} to {} with certificate checks off",
+            self.from, self.to
+        )
+    }
+}
+
+impl std::error::Error for CrossOriginRedirect {}
 
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
@@ -364,6 +425,17 @@ fn host_of(url: &str) -> String {
 /// a user behind a corporate CA "connection failed", which sends them to debug their network
 /// instead of their trust store.
 fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = source {
+        if let Some(refused) = err.downcast_ref::<CrossOriginRedirect>() {
+            return Error::new(ErrorKind::InsecureRedirectRefused {
+                from: refused.from.clone(),
+                to: refused.to.clone(),
+            });
+        }
+        source = err.source();
+    }
+
     let chain = error_chain(e);
     let lower = chain.to_ascii_lowercase();
 
@@ -728,6 +800,65 @@ fn split_path_query(url: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain-HTTP server on `127.0.0.1` that redirects `/start` to `location` (with `{port}`
+    /// filled in) and answers anything else `200 ok`. Plain HTTP is enough: the redirect policy
+    /// is chosen by the TLS policy, not by the scheme of the request.
+    fn redirecting_server(location: &'static str) -> u16 {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let reply = if first.contains("/start") {
+                    let to = location.replace("{port}", &port.to_string());
+                    format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()
+                };
+                let mut out = stream;
+                let _ = out.write_all(reply.as_bytes());
+            }
+        });
+        port
+    }
+
+    async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {
+        let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
+        t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
+    }
+
+    /// Bug this prevents: `--insecure-skip-tls-verify` following a redirect to another host with
+    /// certificate checks still off, extending the relaxation — and the token — to a host the
+    /// user never named. `localhost` and `127.0.0.1` are different origins, which is the point.
+    #[tokio::test]
+    async fn with_verification_off_a_redirect_to_another_origin_is_refused() {
+        let port = redirecting_server("http://localhost:{port}/next");
+        let err = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect_err("refused");
+        let ErrorKind::InsecureRedirectRefused { from, to } = err.kind() else {
+            panic!("{:?}", err.kind())
+        };
+        assert_eq!(from, &format!("http://127.0.0.1:{port}"));
+        assert_eq!(to, &format!("http://localhost:{port}"));
+
+        // With verification on, the same redirect is followed as before.
+        let ok = fetch(TlsPolicy::Verify, port).await.expect("followed");
+        assert_eq!(ok.status, 200);
+    }
+
+    #[tokio::test]
+    async fn with_verification_off_a_redirect_within_the_instance_is_followed() {
+        let port = redirecting_server("http://127.0.0.1:{port}/next");
+        let ok = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect("same origin");
+        assert_eq!(ok.status, 200);
+    }
 
     fn get(url: &str) -> HttpRequest {
         HttpRequest {

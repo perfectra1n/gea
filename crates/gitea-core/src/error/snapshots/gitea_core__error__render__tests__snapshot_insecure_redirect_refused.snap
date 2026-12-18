@@ -1,0 +1,15 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: "snap(ErrorKind::InsecureRedirectRefused\n{\n    from: \"https://git.example.org:443\".into(), to:\n    \"https://elsewhere.example:443\".into(),\n}, RequestCtx::default())"
+---
+error: refused to follow a redirect to https://elsewhere.example:443 with certificate verification off
+
+  from: https://git.example.org:443
+  to:   https://elsewhere.example:443
+
+what to do:
+  --insecure-skip-tls-verify covers the instance you named, not a host it
+  redirects to.
+  1. gea --host https://elsewhere.example:443 api version  (if that is the instance, use its address directly)
+  note: a redirect to another host usually means the configured URL is out
+        of date.

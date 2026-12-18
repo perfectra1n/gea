@@ -43,6 +43,20 @@
 //! there is nothing to round-trip. `edit` therefore makes the choice explicit — re-send it with
 //! `--authorization-header`, drop it with `--clear-authorization`, or type it at a prompt — and
 //! refuses rather than guess when it can do none of those.
+//!
+//! Gitea's development branch changes this, after 28.5.0: `EditHookOption.AuthorizationHeader`
+//! becomes a `*string` (`modules/structs/hook.go`), `editHook` sets the header only when the
+//! field is present (`if form.AuthorizationHeader != nil`), and clears it when the URL changes
+//! (`w.HeaderAuthorizationEncrypted = ""`, because the API never reveals the header and it
+//! must not follow the hook to a new URL). No released version behaves that way yet; every
+//! release through 28.5.0 clears on every edit.
+//!
+//! `edit` keeps requiring the choice on every server rather than detecting which behaviour it
+//! is talking to. Nothing observable tells them apart: the GET returns no header on either, and
+//! this codebase feature-detects from what an instance reports rather than comparing version
+//! strings (see `gitea_core::capabilities`). Requiring the choice is correct on both: an
+//! explicit value or an explicit clear means the same thing to old and new servers, and only
+//! "leave it out" differs.
 
 use std::collections::BTreeMap;
 

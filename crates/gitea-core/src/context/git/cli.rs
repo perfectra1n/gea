@@ -11,12 +11,35 @@ use crate::http::TlsPolicy;
 use super::spec::{GitIo, GitOutput};
 use super::{GitCtx, Remote};
 
-/// Set on every git process run with TLS verification relaxed, to the instance URL it is relaxed
-/// for. git does not pass `-c` settings to a credential helper, but the helper inherits the
+/// Set on every git process run with TLS verification relaxed, to an [`InsecureTlsAnnouncement`].
+///
+/// git does not pass `-c` settings to a credential helper, but the helper inherits the
 /// environment, so this is how `gea auth git-credential` — run by that git, not by gea — learns
 /// that the gea invocation behind it was given `--insecure-skip-tls-verify`, and for which
-/// instance. The helper honours it only for that instance.
+/// instance. The variable alone proves nothing (anyone can export it), so it names the gea
+/// process that set it, and the helper trusts it only after checking that process: see the
+/// helper for how.
 pub const INSECURE_TLS_ENV: &str = "GEA_INSECURE_SKIP_TLS_VERIFY";
+
+/// What [`INSECURE_TLS_ENV`] carries: the gea process that relaxed verification, and the
+/// instance it relaxed it for. Written as `<pid> <instance-root>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsecureTlsAnnouncement {
+    pub pid: u32,
+    pub instance: String,
+}
+
+impl InsecureTlsAnnouncement {
+    pub fn to_env_value(&self) -> String {
+        format!("{} {}", self.pid, self.instance)
+    }
+
+    /// `None` for anything not written by [`InsecureTlsAnnouncement::to_env_value`].
+    pub fn parse(value: &str) -> Option<Self> {
+        let (pid, instance) = value.split_once(' ')?;
+        Some(Self { pid: pid.parse().ok()?, instance: instance.to_owned() })
+    }
+}
 
 /// The instance root of a Gitea URL: no trailing slash, no `/api/v1`. The form both
 /// [`GitCli::with_tls`] scopes git to and [`INSECURE_TLS_ENV`] carries, so the two compare.
@@ -72,7 +95,11 @@ impl GitCli {
             cmd.current_dir(dir);
         }
         if let Some(url) = &self.insecure_for {
-            cmd.arg("-c").arg(format!("http.{url}/.sslVerify=false")).env(INSECURE_TLS_ENV, url);
+            let announcement =
+                InsecureTlsAnnouncement { pid: std::process::id(), instance: url.clone() };
+            cmd.arg("-c")
+                .arg(format!("http.{url}/.sslVerify=false"))
+                .env(INSECURE_TLS_ENV, announcement.to_env_value());
         }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -265,8 +292,14 @@ mod tests {
             env_of(
                 &GitCli::new().with_tls(TlsPolicy::AcceptInvalidCerts, "https://git.example.org/")
             ),
-            Some("https://git.example.org".to_owned())
+            Some(format!("{} https://git.example.org", std::process::id()))
         );
+        let parsed = InsecureTlsAnnouncement::parse("42 https://git.example.org/x");
+        assert_eq!(
+            parsed,
+            Some(InsecureTlsAnnouncement { pid: 42, instance: "https://git.example.org/x".into() })
+        );
+        assert_eq!(InsecureTlsAnnouncement::parse("https://git.example.org"), None);
         assert_eq!(
             env_of(&GitCli::new().with_tls(TlsPolicy::Verify, "https://git.example.org")),
             None

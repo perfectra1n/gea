@@ -260,6 +260,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
+        InsecureRedirectRefused { to, .. } => {
+            format!("refused to follow a redirect to {to} with certificate verification off")
+        }
         TlsVerificationDisabled => {
             "TLS certificate verification is off for this command".to_owned()
         }
@@ -1080,6 +1083,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("restrict the token file to your account:"))
             .todo(Line::step(1, format!("chmod 600 {}", path.display())))
             .todo(Line::note("gea will not read the file until its permissions are restricted.")),
+
+        InsecureRedirectRefused { from, to } => a
+            .fact("from", from)
+            .fact("to", to)
+            .todo(Line::text(
+                "--insecure-skip-tls-verify covers the instance you named, not a host it \
+                 redirects to.",
+            ))
+            .todo(
+                Line::step(1, format!("gea --host {to} api version"))
+                    .and_text("  (if that is the instance, use its address directly)"),
+            )
+            .todo(Line::note(
+                "a redirect to another host usually means the configured URL is out of date.",
+            )),
 
         TlsVerificationDisabled => a
             .fact("risk", "anything on the network path can read your token")
@@ -2019,6 +2037,7 @@ mod tests {
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             TlsVerificationDisabled => "TlsVerificationDisabled",
+            InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
@@ -2267,6 +2286,10 @@ mod tests {
                 mode: 0o644,
             },
             TlsVerificationDisabled,
+            InsecureRedirectRefused {
+                from: "https://git.example.org:443".into(),
+                to: "https://elsewhere.example:443".into(),
+            },
             NotAGitRepo,
             RepoNotResolved {
                 tried: vec![
@@ -3455,6 +3478,17 @@ mod tests {
             s_client_command("[2001:db8::1]"),
             "openssl s_client -connect [2001:db8::1]:443 </dev/null | head -20"
         );
+    }
+
+    #[test]
+    fn snapshot_insecure_redirect_refused() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::InsecureRedirectRefused {
+                from: "https://git.example.org:443".into(),
+                to: "https://elsewhere.example:443".into(),
+            },
+            RequestCtx::default()
+        ));
     }
 
     #[test]

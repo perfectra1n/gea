@@ -446,6 +446,12 @@ pub enum ErrorKind {
     /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
     /// off for this invocation, so the token travels over a connection nothing authenticates.
     TlsVerificationDisabled,
+    /// With certificate verification off, the server redirected to a different origin, and the
+    /// redirect was not followed: the relaxation covers the instance, not wherever it points.
+    InsecureRedirectRefused {
+        from: String,
+        to: String,
+    },
 
     // ------------------------------------------------------------------- OAuth2
     /// The instance answers nothing at the OAuth2 endpoints. Usually an older Gitea, or an

@@ -945,13 +945,13 @@ mod tests {
     /// refuses with "Wrong commit ID". It is expanded through the server first.
     #[tokio::test]
     async fn an_abbreviated_commit_is_expanded_to_the_full_id_before_it_is_sent() {
-        let (expanded, t) = expand_with(Canned::json(200, &format!(r#"{{"sha":"{SHA}"}}"#))).await;
+        let (expanded, t) = expand_with(Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#))).await;
         assert_eq!(
             expanded.expect("resolved"),
             Strategy::ManuallyMerged(SHA.parse().expect("full"))
         );
         let call = &testing::calls(&t, "GET", COMMIT_ROUTE)[0];
-        assert_eq!(call.query_param("stat").as_deref(), Some("false"), "the cheap form");
+        assert_eq!(call.query_param("stat"), Some("false"), "the cheap form");
     }
 
     #[tokio::test]
@@ -972,7 +972,7 @@ mod tests {
         for (reply, says) in [
             (Canned::json(404, r#"{"message":"commit doesn't exist"}"#), "is not a commit"),
             (Canned::json(500, r#"{"message":"internal"}"#), "more than one commit"),
-            (Canned::json(200, &format!(r#"{{"sha":"{}"}}"#, "f".repeat(40))), "branch or tag"),
+            (Canned::json(200, format!(r#"{{"sha":"{}"}}"#, "f".repeat(40))), "branch or tag"),
         ] {
             let (expanded, _) = expand_with(reply).await;
             let err = expanded.expect_err(says);
