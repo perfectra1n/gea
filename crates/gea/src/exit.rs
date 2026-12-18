@@ -53,15 +53,19 @@ pub fn color() -> render::Color {
 pub fn report(result: Result<(), Fail>) -> ExitCode {
     let color = color();
     let dry_run = crate::session::dry_run();
-    if let Some(dr) = &dry_run {
+    // A report that could not be written (a `--jq` that fails on it, a full disk) is the
+    // command's failure: exit 0 would claim a preview nobody saw. A broken pipe stays silent.
+    let report_failed = dry_run.as_ref().and_then(|dr| {
         let mut out = io::stdout().lock();
-        if let Err(e) = crate::dry_run::write_report(dr, &crate::output::Term::detect(), &mut out)
-            && !is_broken_pipe(&e)
-        {
-            let _ = writeln!(io::stderr(), "{}", render::render(&e, color));
-        }
-    }
-    let code = match settle(result, dry_run.is_some()) {
+        crate::dry_run::write_report(dr, &crate::output::Term::detect(), &mut out)
+            .err()
+            .filter(|e| !is_broken_pipe(e))
+    });
+    let settled = match (settle(result, dry_run.is_some()), report_failed) {
+        (Settled::Quiet(_), Some(e)) => Settled::Printed(Printed::Run(e)),
+        (settled, _) => settled,
+    };
+    let code = match settled {
         Settled::Quiet(code) => code,
         Settled::Help(e) => {
             let _ = e.print();
@@ -71,8 +75,12 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
         // cannot turn a success, a withheld dry-run write or a broken pipe into an error.
         Settled::Printed(failure) => match ErrorFormat::from_env() {
             Ok(format) => print_failure(&failure, format, color),
-            // A bad value is reported as text: there is no other format it could mean.
-            Err(e) => print_failure(&Printed::Run(e), ErrorFormat::Text, color),
+            // A bad value must not hide the failure it was meant to format: say so, then report
+            // the failure as text, with its own exit code.
+            Err(bad) => {
+                warn(bad.kind(), color);
+                print_failure(&failure, ErrorFormat::Text, color)
+            }
         },
     };
 
