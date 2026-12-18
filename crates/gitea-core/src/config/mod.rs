@@ -46,6 +46,22 @@ pub const HOSTS_FILE: &str = "hosts.toml";
 /// parallel-safe.
 pub trait Env {
     fn get(&self, key: &str) -> Option<String>;
+
+    /// `key`'s value together with the name it was actually found under.
+    ///
+    /// The same as [`Env::get`] for a plain environment. An environment that answers one name
+    /// from another — a CLI accepting `GITEA_CLI_TOKEN` for `GEA_TOKEN` — overrides this, so that
+    /// a message naming where a value came from names the variable the user really set.
+    fn lookup(&self, key: &str) -> Option<EnvValue> {
+        self.get(key).map(|value| EnvValue { name: key.to_owned(), value })
+    }
+}
+
+/// A variable's value and the name it was found under. See [`Env::lookup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvValue {
+    pub name: String,
+    pub value: String,
 }
 
 /// The real process environment.

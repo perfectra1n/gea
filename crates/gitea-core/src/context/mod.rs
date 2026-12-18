@@ -228,11 +228,13 @@ pub fn resolve_repo(
 
     // The host the user asked for, and where they asked for it — the label is needed so a
     // conflict can name both sides.
-    let host_pref: Option<(String, &'static str)> = opts
+    // Labelled with the name the value was found under, which is not always the one asked for.
+    let from_env = |key: &str| env.lookup(key).map(|v| (v.value, format!("${}", v.name)));
+    let host_pref: Option<(String, String)> = opts
         .host
-        .map(|h| (h.to_owned(), "--host"))
-        .or_else(|| env.get("GEA_HOST").map(|v| (v, "$GEA_HOST")))
-        .or_else(|| env.get("GITEA_HOST").map(|v| (v, "$GITEA_HOST")));
+        .map(|h| (h.to_owned(), "--host".to_owned()))
+        .or_else(|| from_env("GEA_HOST"))
+        .or_else(|| from_env("GITEA_HOST"));
 
     let login_pref: Option<String> = opts
         .login
@@ -267,12 +269,12 @@ pub fn resolve_repo(
 
     // ------------------------------------------------------- 2. $GEA_REPO, $GITEA_REPO
     for (var, label) in [("GEA_REPO", "$GEA_REPO"), ("GITEA_REPO", "$GITEA_REPO")] {
-        let Some(value) = env.get(var) else {
+        let Some(found) = env.lookup(var) else {
             tried.push(Attempt::new(label, "not set"));
             continue;
         };
-        let r: RepoRef = value.parse().map_err(|e| {
-            Error::new(ErrorKind::Usage(format!("${var} is not a repository: {e}")))
+        let r: RepoRef = found.value.parse().map_err(|e| {
+            Error::new(ErrorKind::Usage(format!("${} is not a repository: {e}", found.name)))
         })?;
         let host = match &r.host {
             Some(h) => HostKey::parse(h)?,
@@ -465,7 +467,7 @@ pub fn resolve_repo(
 /// exists to prevent, and a field that is right only sometimes is worse than no field at all.
 fn explicit_or(
     hosts: &Hosts,
-    pref: &Option<(String, &'static str)>,
+    pref: &Option<(String, String)>,
     matched: &HostKey,
 ) -> Result<HostKey> {
     match pref {
@@ -490,7 +492,7 @@ fn explicit_or(
 /// whichever host `gea auth switch` last made active.
 fn host_from_pref(
     hosts: &Hosts,
-    pref: &Option<(String, &'static str)>,
+    pref: &Option<(String, String)>,
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<HostKey> {

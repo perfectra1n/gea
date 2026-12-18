@@ -118,7 +118,9 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
         // The dry run reached a write and stopped there; the report is the output.
         Err(Fail::Run(e)) if dry_run && gitea_core::dry_run::withheld(&e) => {
             if io::stderr().is_terminal() {
-                let _ = writeln!(io::stderr(), "Dry run: nothing was sent.");
+                // Not "nothing was sent": the reads were, and so was any OAuth token refresh or
+                // web sign-in the reads needed.
+                let _ = writeln!(io::stderr(), "Dry run: no write was sent.");
             }
             Settled::Quiet(0)
         }
@@ -316,7 +318,7 @@ pub fn is_broken_pipe(e: &Error) -> bool {
 /// Never changes the exit code: an unknown enum value round-tripped verbatim is not a failure,
 /// it is a newer server, and a CI job must not go red for it.
 fn notes(color: render::Color) {
-    if compat::is_suppressed() {
+    if crate::env::switch("GEA_NO_COMPAT_NOTES") {
         return;
     }
     let notes = compat::drain();

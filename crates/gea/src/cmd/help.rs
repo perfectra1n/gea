@@ -175,7 +175,13 @@ mod tests {
             for path in rust_files(&root.join(krate)) {
                 let text = std::fs::read_to_string(&path).unwrap();
                 for name in env_literals(&text) {
-                    if !NOT_FOR_USERS.iter().any(|p| name.starts_with(p)) && !doc.contains(&name) {
+                    // `GITEA_CLI_X` is documented by the prefix rule, as `GEA_X`.
+                    let documented_as = name
+                        .strip_prefix("GITEA_CLI_")
+                        .map_or_else(|| name.clone(), |rest| format!("GEA_{rest}"));
+                    if !NOT_FOR_USERS.iter().any(|p| name.starts_with(p))
+                        && !doc.contains(&documented_as)
+                    {
                         missing.insert(name);
                     }
                 }

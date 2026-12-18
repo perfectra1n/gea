@@ -13,7 +13,7 @@
 //! two must not. They are a last resort, read by [`fallback_host`] only when nothing else names
 //! a host.
 
-use gitea_core::config::{Env, SystemEnv};
+use gitea_core::config::{Env, EnvValue, SystemEnv};
 
 /// The real environment, with the fallbacks above. What every part of gea reads.
 pub static PROCESS: CompatEnv<SystemEnv> = CompatEnv(SystemEnv);
@@ -24,20 +24,21 @@ pub struct CompatEnv<E>(pub E);
 
 impl<E: Env> Env for CompatEnv<E> {
     fn get(&self, key: &str) -> Option<String> {
+        self.lookup(key).map(|v| v.value)
+    }
+
+    fn lookup(&self, key: &str) -> Option<EnvValue> {
         lookup(key, |k| self.0.get(k))
     }
 }
 
-/// Read `key` through `raw`, applying the fallbacks. Shared with the terminal-detection
-/// environment, which has its own trait for its own reasons (see `output::tty`).
-pub fn lookup(key: &str, raw: impl Fn(&str) -> Option<String>) -> Option<String> {
-    if let Some(v) = raw(key) {
-        return Some(v);
-    }
-    if let Some(rest) = key.strip_prefix("GEA_") {
-        return raw(&format!("GITEA_CLI_{rest}"));
-    }
-    None
+/// Read `key` through `raw`, applying the fallbacks, and say which name answered. Shared with
+/// the terminal-detection environment, which has its own trait for its own reasons (see
+/// `output::tty`).
+pub fn lookup(key: &str, raw: impl Fn(&str) -> Option<String>) -> Option<EnvValue> {
+    let found = |name: String| raw(&name).map(|value| EnvValue { name, value });
+    found(key.to_owned())
+        .or_else(|| key.strip_prefix("GEA_").and_then(|rest| found(format!("GITEA_CLI_{rest}"))))
 }
 
 /// The instance to use when the flags, `GEA_HOST`/`GITEA_HOST`, the checkout's remote and
@@ -54,18 +55,26 @@ pub fn fallback_host(env: &dyn Env) -> Option<String> {
     })
 }
 
-/// One variable from the real environment, fallbacks applied. Empty counts as unset.
+/// One value from the real environment, fallbacks applied. **An empty variable counts as
+/// unset**, so an empty `GEA_X` falls through to `GITEA_CLI_X`.
 pub fn var(key: &str) -> Option<String> {
     PROCESS.get(key)
 }
 
-/// Whether a variable is set at all, even to the empty string, fallbacks applied.
+/// An on/off switch from the real environment, fallbacks applied: on when the variable is set
+/// to anything but `0`, **including the empty string**.
 ///
-/// For switches where presence is the signal (`GEA_PROMPT_DISABLED=`): somebody who exported it
-/// empty still meant to set it, and for a switch whose failure mode is a hung command, erring
-/// towards "set" is the safe direction.
-pub fn present(key: &str) -> bool {
-    lookup(key, |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())).is_some()
+/// The one rule for every switch gea reads (`GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTES`,
+/// `GEA_CONTAINER`). Empty counts as on because someone who exported a switch meant to set it,
+/// and each switch's failure mode — a hung prompt, an upgrade that clobbers an image — makes "on"
+/// the safe reading; `0` is the one way to say off.
+pub fn switch(key: &str) -> bool {
+    let raw = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    switch_in(key, raw)
+}
+
+fn switch_in(key: &str, raw: impl Fn(&str) -> Option<String>) -> bool {
+    lookup(key, raw).is_some_and(|v| v.value != "0")
 }
 
 #[cfg(test)]
@@ -75,6 +84,29 @@ mod tests {
 
     fn get(env: MapEnv, key: &str) -> Option<String> {
         CompatEnv(env).get(key)
+    }
+
+    /// Bug this prevents: a 401 blaming `$GEA_TOKEN` for a token the user exported as
+    /// `GITEA_CLI_TOKEN`. The lookup names the variable that answered.
+    #[test]
+    fn a_lookup_names_the_variable_that_answered() {
+        let env = CompatEnv(MapEnv::new().with("GITEA_CLI_TOKEN", "t"));
+        let found = env.lookup("GEA_TOKEN").expect("found");
+        assert_eq!(found.name, "GITEA_CLI_TOKEN");
+        assert_eq!(found.value, "t");
+        assert_eq!(env.lookup("GITEA_HOST"), None);
+    }
+
+    #[test]
+    fn a_switch_is_on_when_set_to_anything_but_zero_even_empty() {
+        let raw = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
+        };
+        assert!(switch_in("GEA_X", raw(&[("GEA_X", "")])));
+        assert!(switch_in("GEA_X", raw(&[("GEA_X", "1")])));
+        assert!(!switch_in("GEA_X", raw(&[("GEA_X", "0")])));
+        assert!(!switch_in("GEA_X", raw(&[])));
+        assert!(switch_in("GEA_X", raw(&[("GITEA_CLI_X", "yes")])), "the gt spelling counts");
     }
 
     #[test]

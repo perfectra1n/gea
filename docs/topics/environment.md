@@ -39,7 +39,11 @@ run's own reads need them; nothing else is sent.
 
 Every `GEA_` variable below can also be spelled `GITEA_CLI_` (the official Gitea CLI's
 prefix): `GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, and so on. The `GEA_` name wins
-when both are set. An empty variable counts as unset.
+when both are set, and messages name the variable that was actually used.
+
+An empty variable counts as unset, so an empty `GEA_X` falls through to `GITEA_CLI_X`.
+The three switches are the exception: `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTES` and
+`GEA_CONTAINER` are on when set to anything but `0`, the empty string included.
 
     GEA_HOST, GITEA_HOST     the instance, overriding the checkout and hosts.toml
     GITEA_INSTANCE_URL       a last resort: the instance when no flag, GEA_HOST/GITEA_HOST,
@@ -54,11 +58,11 @@ when both are set. An empty variable counts as unset.
     GEA_WEB_SESSION          a web session exported with `gea auth export --web`, for CI
     GEA_EDITOR               the editor, overriding config.toml
     GEA_PAGER                the pager, overriding config.toml
-    GEA_PROMPT_DISABLED      when set (even empty), never prompt, like --no-input
+    GEA_PROMPT_DISABLED      switch: never prompt, like --no-input
     GEA_FORCE_TTY            format for a terminal even when piped; a number sets the width
     GEA_ERROR_FORMAT         how failures are reported on stderr: text or json
-    GEA_NO_COMPAT_NOTES      when set, hide notes about values newer than this build
-    GEA_CONTAINER            set by the container image; `gea upgrade` then says to pull
+    GEA_NO_COMPAT_NOTES      switch: hide notes about values newer than this build
+    GEA_CONTAINER            switch, set by the container image: `gea upgrade` says to pull
     XDG_CONFIG_HOME          the configuration directory's parent, when GEA_CONFIG_DIR is unset
     XDG_DATA_HOME            where `gea upgrade` installs shell completions
     NO_COLOR                 no colour
