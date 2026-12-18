@@ -92,9 +92,10 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
         Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })
     })?;
 
-    let mut raw = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut raw)
-        .map_err(|e| usage(format!("could not read the session from stdin: {e}")))?;
+    let raw = crate::cmd::support::interact::piped_stdin(
+        "pipe the session document in: `gea auth export --web | gea auth import --web` on the \
+         same machine, or from a file with `< session.json`",
+    )?;
     let cred = WebCredential::parse(raw.trim()).ok_or_else(|| {
         usage(
             "that does not look like a session document. Produce one with \

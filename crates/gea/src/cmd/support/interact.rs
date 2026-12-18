@@ -336,6 +336,40 @@ pub fn secret_with_help(prompt: &str, help: Option<&str>) -> Result<String> {
     prompted(prompt, q.prompt())
 }
 
+/// A secret the command line did not carry: a hidden prompt when one may be shown, else stdin
+/// when something is piped into it, else a usage error saying how to supply it.
+///
+/// The one place a command falls back to stdin for a missing value. Reading stdin "to EOF" when
+/// it is a terminal looks exactly like a hang — which is what `--no-input` and `--dry-run` used to
+/// produce in every command that hand-rolled this fallback. One trailing newline is removed, as
+/// `printf '%s\n' "$TOKEN" |` adds one; `missing` must name the flag or the pipe to use.
+pub fn secret_or_stdin(may_prompt: bool, prompt: &str, missing: &str) -> Result<String> {
+    if may_prompt && prompting(None).allowed() {
+        return secret(prompt);
+    }
+    let text = piped_stdin(missing)?;
+    let value = strip_one_newline(&text);
+    if value.is_empty() { Err(usage(missing)) } else { Ok(value) }
+}
+
+/// Everything piped into stdin, or a usage error saying `missing` when stdin is a terminal (so
+/// nobody is left waiting on a read that only Ctrl-D would end).
+pub fn piped_stdin(missing: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        return Err(usage(missing));
+    }
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+        .map_err(|e| usage(format!("could not read stdin: {e}")))?;
+    String::from_utf8(buf).map_err(|_| usage("stdin is not UTF-8 text"))
+}
+
+/// Remove exactly one trailing newline (and its `\r`), never more.
+pub fn strip_one_newline(s: &str) -> String {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_suffix('\r').unwrap_or(s).to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +457,20 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "ask through support::interact:\n{}", offenders.join("\n"));
+    }
+
+    /// Bug this prevents: `--no-input` or `--dry-run` making a command that needs a secret read
+    /// a terminal's stdin to EOF, which looks like a hang. Under `cargo nextest` stdin is not a
+    /// terminal, so this checks the prompt is never shown and an empty pipe is a usage error
+    /// naming the way to supply the value.
+    #[test]
+    fn a_missing_secret_with_no_prompt_is_read_from_a_pipe_or_refused() {
+        crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
+        let e = secret_or_stdin(true, "Password", "pass --password or pipe it").unwrap_err();
+        assert!(e.to_string().contains("pass --password or pipe it"), "{e}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert_eq!(strip_one_newline("hunter2\r\n"), "hunter2");
+        assert_eq!(strip_one_newline("a\n\n"), "a\n");
     }
 
     /// `--no-input` and `--dry-run` turn prompting off with a reason a refusal can quote, and a

@@ -107,19 +107,11 @@ fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
 
 /// Hidden on a terminal, a line from stdin otherwise, so CI can pipe one in.
 fn read_password(ctx: &Ctx<'_>) -> Result<String> {
-    if ctx.interactive {
-        return crate::cmd::support::interact::secret("Password:");
-    }
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)
-        .map_err(|e| Error::new(ErrorKind::Usage(format!("could not read a password: {e}"))))?;
-    let trimmed = line.trim_end_matches(['\n', '\r']);
-    if trimmed.is_empty() {
-        return Err(Error::new(ErrorKind::Usage(
-            "no password on stdin; pipe one in, or run this on a terminal".to_owned(),
-        )));
-    }
-    Ok(trimmed.to_owned())
+    crate::cmd::support::interact::secret_or_stdin(
+        ctx.interactive,
+        "Password:",
+        "no password: pipe one in, or run this on a terminal",
+    )
 }
 
 pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> Result<()> {

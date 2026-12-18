@@ -298,28 +298,18 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
             ))
         });
     }
-    if may_prompt {
-        return support::interact::secret(&format!("Value for {}", args.name));
-    }
-    let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-        .map_err(|e| support::usage(format!("could not read the value from stdin: {e}")))?;
-    if buf.is_empty() {
-        return Err(support::usage(format!(
+    support::interact::secret_or_stdin(
+        may_prompt,
+        &format!("Value for {}", args.name),
+        &format!(
             "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
             args.name
-        )));
-    }
-    Ok(strip_one_newline(&buf))
+        ),
+    )
 }
 
-/// Remove exactly one trailing newline (and its `\r`), never more.
-///
 /// Shared with [`crate::cmd::variable`] so the two commands treat a piped value identically.
-pub(crate) fn strip_one_newline(s: &str) -> String {
-    let s = s.strip_suffix('\n').unwrap_or(s);
-    s.strip_suffix('\r').unwrap_or(s).to_owned()
-}
+pub(crate) use crate::cmd::support::interact::strip_one_newline;
 
 fn encode_failed(e: serde_json::Error) -> Error {
     Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
