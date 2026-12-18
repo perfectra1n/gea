@@ -60,12 +60,12 @@ pub struct Args {
     pub default_branch: Option<String>,
 
     /// public or private
-    #[arg(long, value_name = "WHEN", value_parser = ["public", "private"])]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "WHEN", value_enum)]
+    pub visibility: Option<Visibility>,
 
     /// Merge style Gitea offers first
-    #[arg(long, value_name = "STYLE", value_parser = MERGE_STYLES.to_vec())]
-    pub default_merge_style: Option<String>,
+    #[arg(long, value_name = "STYLE", value_enum)]
+    pub default_merge_style: Option<DefaultMergeStyle>,
 
     /// Delete the head branch after a merge, by default
     #[arg(long, conflicts_with = "keep_branch_on_merge")]
@@ -120,20 +120,43 @@ pub struct Args {
     pub no_template: bool,
 }
 
-/// The merge styles `default_merge_style` accepts.
+/// `--visibility`: whether the repository is private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Visibility {
+    Public,
+    Private,
+}
+
+/// The merge styles `--default-merge-style` accepts.
 ///
-/// Not `MergeStyle::KNOWN`: `PATCH /repos/{owner}/{repo}` documents two values that the merge
-/// endpoint's enum does not carry — `rebase-update-only`, and `manually-merged` — so the two lists
-/// are genuinely different and sharing them would reject a value the server accepts.
-const MERGE_STYLES: &[&str] = &[
-    "merge",
-    "rebase",
-    "rebase-merge",
-    "squash",
-    "fast-forward-only",
-    "manually-merged",
-    "rebase-update-only",
-];
+/// Not `MergeStyle`: `PATCH /repos/{owner}/{repo}` documents a value the merge endpoint's enum
+/// does not carry (`rebase-update-only`), so the two lists are genuinely different and sharing
+/// them would reject a value the server accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DefaultMergeStyle {
+    Merge,
+    Rebase,
+    RebaseMerge,
+    Squash,
+    FastForwardOnly,
+    ManuallyMerged,
+    RebaseUpdateOnly,
+}
+
+impl DefaultMergeStyle {
+    /// The wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::RebaseMerge => "rebase-merge",
+            Self::Squash => "squash",
+            Self::FastForwardOnly => "fast-forward-only",
+            Self::ManuallyMerged => "manually-merged",
+            Self::RebaseUpdateOnly => "rebase-update-only",
+        }
+    }
+}
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
@@ -223,8 +246,8 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
         description: args.description.clone(),
         website: args.website.clone(),
         default_branch: args.default_branch.clone(),
-        private: args.visibility.as_ref().map(|v| v == "private"),
-        default_merge_style: args.default_merge_style.clone(),
+        private: args.visibility.map(|v| v == Visibility::Private),
+        default_merge_style: args.default_merge_style.map(|s| s.as_str().to_owned()),
         default_delete_branch_after_merge: toggle(
             args.delete_branch_on_merge,
             args.keep_branch_on_merge,
@@ -273,6 +296,40 @@ mod tests {
         <Harness as clap::Parser>::try_parse_from(words)
             .unwrap_or_else(|e| panic!("{words:?}: {e}"))
             .args
+    }
+
+    /// The typed flags accept exactly the words the string lists did, send them verbatim, and
+    /// still reject anything else.
+    #[test]
+    fn visibility_and_merge_style_keep_their_vocabulary() {
+        let styles = [
+            "merge",
+            "rebase",
+            "rebase-merge",
+            "squash",
+            "fast-forward-only",
+            "manually-merged",
+            "rebase-update-only",
+        ];
+        for style in styles {
+            let body = build(&args(&["gea", "--default-merge-style", style])).unwrap();
+            assert_eq!(body.default_merge_style.as_deref(), Some(style));
+        }
+        let body = build(&args(&["gea", "--visibility", "private"])).unwrap();
+        assert_eq!(body.private, Some(true));
+        let body = build(&args(&["gea", "--visibility", "public"])).unwrap();
+        assert_eq!(body.private, Some(false));
+
+        #[derive(Debug, clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            _args: Args,
+        }
+        for bad in [["gea", "--visibility", "limited"], ["gea", "--default-merge-style", "octopus"]]
+        {
+            let err = <Harness as clap::Parser>::try_parse_from(bad).map(|_| ()).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{bad:?}");
+        }
     }
 
     /// The body `build` produced by hand used to exist because the generated model sent every
