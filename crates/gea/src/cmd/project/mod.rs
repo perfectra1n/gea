@@ -415,7 +415,7 @@ fn write_boards(
             b.id.to_string(),
         ]);
     }
-    table.render(out).map_err(|e| usage(format!("could not write the table: {e}")))
+    Ok(table.render(out)?)
 }
 
 async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -> Result<()> {
@@ -457,7 +457,7 @@ fn write_board(
         }
     }
     table.banner(format!("{} — {} columns", board.title, board.columns.len()));
-    table.render(out).map_err(|e| usage(format!("could not write the table: {e}")))
+    Ok(table.render(out)?)
 }
 
 async fn set_state(
@@ -740,6 +740,27 @@ mod tests {
                 .is_ok()
         );
         assert!(parse(&["gea", "project", "column", "add", "Roadmap", "Done"]).is_ok());
+    }
+
+    /// Bug this prevents: `gea project list | head -1` failing with a usage error (exit 2).
+    /// A reader that stops early is not a mistake on the command line; a closed pipe is an I/O
+    /// error, which the binary treats as success like every other listing.
+    #[test]
+    fn a_closed_pipe_is_an_io_error_not_a_usage_error() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let globals = GlobalOpts::default();
+        let err = write_boards(&mut Closed, &Term::piped(), &globals, &boards()).unwrap_err();
+        assert!(crate::exit::is_broken_pipe(&err), "{:?}", err.kind());
+        let err = write_board(&mut Closed, &Term::piped(), &globals, &board()).unwrap_err();
+        assert!(crate::exit::is_broken_pipe(&err), "{:?}", err.kind());
     }
 
     /// Bug this prevents: `--json titel` printing `[{},{}]` — a board list with nothing in it —
