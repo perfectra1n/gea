@@ -1,9 +1,198 @@
 //! Dry-run cases for everything else: `admin`, `org`, `team`, `user`, `notification`, `reaction`, `block`, `stopwatch`, `times`, `search`, `status`, `nodeinfo`, `auth`, `alias`, `config`, `completion`, `upgrade` and `browse`. See the module docs in `mod.rs`.
 
-#[allow(unused_imports)] // filled in group by group
 use super::{Case, checkout, no_checkout};
 
-pub const CASES: &[Case] = &[];
+/// Key files for `user ssh-key add` and `user gpg-key add`, which read their material from disk.
+const SSH_KEY: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/id_ed25519.pub");
+const GPG_KEY: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/key.asc");
+
+const ME: &str = r#"{"id":1,"login":"tester","username":"tester"}"#;
+const TEAM: &str = r#"[{"id":7,"name":"devs","permission":"write"}]"#;
+const ISSUE: &str =
+    r#"{"number":4,"title":"t","state":"open","html_url":"https://forge.test/o/r/issues/4"}"#;
+
+const CRON: &str = r#"[{"name":"update_mirrors","schedule":"@every 10m","exec_times":1}]"#;
+const RUNNING: &str = r#"[{"issue_index":4,"issue_title":"t","repo_name":"r","repo_owner_name":"o","seconds":60,"duration":"1m0s","created":"2026-01-01T00:00:00Z"}]"#;
+
+pub const CASES: &[Case] = &[
+    // admin
+    Case { argv: &["admin", "adopt", "adopt", "o/r"], reads: &[], git: no_checkout },
+    Case { argv: &["admin", "adopt", "delete", "o/r", "--yes"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["admin", "cron", "run", "update_mirrors", "--yes"],
+        reads: &[("/api/v1/admin/cron", CRON)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["admin", "org", "create", "--owner", "u", "acme"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case { argv: &["admin", "repo", "create", "--owner", "u", "r"], reads: &[], git: no_checkout },
+    Case { argv: &["admin", "runner", "delete", "3", "--yes"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["admin", "user", "create", "--email", "u@forge.test", "--password", "pw", "u"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case { argv: &["admin", "user", "delete", "u", "--yes"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["admin", "user", "edit", "u", "--full-name", "U"],
+        reads: &[],
+        git: no_checkout,
+    },
+    // org
+    Case { argv: &["org", "create", "acme"], reads: &[], git: no_checkout },
+    Case { argv: &["org", "delete", "acme", "--yes"], reads: &[], git: no_checkout },
+    Case { argv: &["org", "edit", "acme", "-d", "d"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["org", "member", "add", "acme", "u", "--team", "devs"],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        git: no_checkout,
+    },
+    Case { argv: &["org", "member", "remove", "acme", "u", "--yes"], reads: &[], git: no_checkout },
+    // team
+    Case { argv: &["team", "create", "acme", "devs"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["team", "delete", "acme", "devs", "--yes"],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["team", "edit", "acme", "devs", "-d", "d"],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["team", "member", "add", "acme", "devs", "u"],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["team", "member", "remove", "acme", "devs", "u"],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["team", "repo", "add", "acme", "devs", "r"],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["team", "repo", "remove", "acme", "devs", "r"],
+        reads: &[("/api/v1/orgs/acme/teams", TEAM)],
+        git: no_checkout,
+    },
+    // user
+    Case { argv: &["user", "follow", "u"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "unfollow", "u"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "star", "o/r"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "unstar", "o/r"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "watch", "o/r"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "unwatch", "o/r"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "gpg-key", "add", GPG_KEY], reads: &[], git: no_checkout },
+    Case { argv: &["user", "gpg-key", "delete", "3", "--yes"], reads: &[], git: no_checkout },
+    Case { argv: &["user", "ssh-key", "add", SSH_KEY], reads: &[], git: no_checkout },
+    Case { argv: &["user", "ssh-key", "delete", "3", "--yes"], reads: &[], git: no_checkout },
+    // Needs the account's password (prompt, or stdin with no terminal) before its POST; with
+    // nothing on stdin it stops at a usage error and never reaches the write.
+    Case {
+        argv: &["user", "token", "create", "ci", "--username", "tester"],
+        reads: &[],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["user", "token", "delete", "ci", "--yes"],
+        reads: &[("/api/v1/user", ME)],
+        git: no_checkout,
+    },
+    // notification
+    Case { argv: &["notification", "pin", "5"], reads: &[], git: no_checkout },
+    Case { argv: &["notification", "unpin", "5"], reads: &[], git: no_checkout },
+    Case { argv: &["notification", "read", "5"], reads: &[], git: no_checkout },
+    Case { argv: &["notification", "unread", "5"], reads: &[], git: no_checkout },
+    // reaction
+    Case {
+        argv: &["reaction", "add", "--issue", "4", "+1", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
+        git: checkout,
+    },
+    Case {
+        argv: &["reaction", "remove", "--issue", "4", "+1", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
+        git: checkout,
+    },
+    // block
+    Case { argv: &["block", "add", "u"], reads: &[], git: no_checkout },
+    Case { argv: &["block", "remove", "u"], reads: &[], git: no_checkout },
+    // stopwatch
+    Case {
+        argv: &["stopwatch", "start", "4", "-R", "o/r"],
+        reads: &[("/api/v1/user/stopwatches", "[]")],
+        git: checkout,
+    },
+    Case {
+        argv: &["stopwatch", "stop"],
+        reads: &[("/api/v1/user/stopwatches", RUNNING)],
+        git: no_checkout,
+    },
+    Case {
+        argv: &["stopwatch", "cancel", "--yes"],
+        reads: &[("/api/v1/user/stopwatches", RUNNING)],
+        git: no_checkout,
+    },
+    // times
+    Case { argv: &["times", "add", "4", "1h", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["times", "delete", "4", "9", "--yes", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["times", "reset", "4", "--yes", "-R", "o/r"], reads: &[], git: checkout },
+    // auth
+    // Loads the real `config.toml`/`hosts.toml` (not the test seam), so it needs a configured
+    // host on the machine running the test.
+    Case { argv: &["auth", "setup-git"], reads: &[], git: no_checkout },
+];
 
 /// Leaves in these groups that never write.
-pub const READS: &[&str] = &[];
+pub const READS: &[&str] = &[
+    "admin adopt list",
+    "admin cron list",
+    "admin email search",
+    "admin org list",
+    "admin repo list",
+    "admin runner list",
+    "admin user list",
+    "alias list",
+    "auth export",
+    "auth status",
+    "auth token",
+    "block list",
+    "completion",
+    "config get",
+    "config list",
+    "nodeinfo limits",
+    "notification list",
+    "org list",
+    "org member list",
+    "org view",
+    "reaction list",
+    "search code",
+    "search issues",
+    "search prs",
+    "search repos",
+    "search topics",
+    "search users",
+    "status",
+    "stopwatch status",
+    "team list",
+    "team member list",
+    "team repo list",
+    "team view",
+    "times list",
+    "user gpg-key list",
+    "user list",
+    "user ssh-key list",
+    "user stars",
+    "user token list",
+    "user view",
+];
