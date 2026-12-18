@@ -32,7 +32,7 @@ use gitea_core::Error;
 use gitea_core::Result;
 use gitea_core::context::git::Checkout;
 use gitea_core::types::ids::IssueIndex;
-use gitea_core::types::{CommitSha, RepoSlug};
+use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
@@ -106,7 +106,7 @@ pub struct Args {
     /// The commit on the base branch that already contains this pull request's changes
     /// (required with -s manually-merged)
     #[arg(long, value_name = "SHA")]
-    pub commit: Option<CommitSha>,
+    pub commit: Option<AbbrevSha>,
 }
 
 /// What the merge request asks the server to do, resolved and checked before any request.
@@ -120,12 +120,16 @@ pub struct Args {
 /// the message only in the other: "manually merged with no commit", "squash with a commit",
 /// "manually merged once checks pass" and "manually merged with a subject" cannot be represented
 /// past this point.
+///
+/// `C` is the commit as far as it is known: an [`AbbrevSha`] as typed, then a [`CommitSha`]
+/// after [`Strategy::expand`]. Only a `Strategy<CommitSha>` can become a request body, so an
+/// abbreviated id can never be sent — Gitea up to 1.26 refuses one (see [`CommitSha`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Strategy {
+enum Strategy<C = CommitSha> {
     /// The server merges, with this style.
     Merge { style: MergeStyle, when: When, message: Message },
     /// The change already landed on the base branch, in this commit; the server only records it.
-    ManuallyMerged(CommitSha),
+    ManuallyMerged(C),
 }
 
 /// `--subject` and `--body`: the merge commit's message, when the server writes one.
@@ -143,7 +147,7 @@ enum When {
     ChecksPass,
 }
 
-impl Strategy {
+impl Strategy<AbbrevSha> {
     /// `-s` or its alias, `--commit`, `--auto`, `--subject` and `--body` as one value — or a
     /// usage error naming the fix.
     fn resolve(args: &Args) -> Result<Self> {
@@ -173,6 +177,66 @@ impl Strategy {
                 message: Message { subject: args.subject.clone(), body: args.body.clone() },
             }),
         }
+    }
+
+    /// Replace the typed commit with the full id it names in `slug`.
+    async fn expand(self, api: &gitea_client::Api, slug: &RepoSlug) -> Result<Strategy> {
+        match self {
+            Self::Merge { style, when, message } => Ok(Strategy::Merge { style, when, message }),
+            Self::ManuallyMerged(typed) => {
+                Ok(Strategy::ManuallyMerged(full_commit(api, slug, &typed).await?))
+            }
+        }
+    }
+}
+
+/// The full id of `typed` in `slug`: itself when it already is one, otherwise asked of the
+/// server with `GET /repos/{owner}/{repo}/git/commits/{sha}`, which resolves an abbreviation on
+/// every Gitea version and needs no local checkout.
+///
+/// The answer is checked to start with what was typed, because that route resolves any revision:
+/// a branch or tag that happens to be named `abc1234` would otherwise stand in for the commit.
+async fn full_commit(
+    api: &gitea_client::Api,
+    slug: &RepoSlug,
+    typed: &AbbrevSha,
+) -> Result<CommitSha> {
+    if let Some(full) = typed.full() {
+        return Ok(full);
+    }
+    let cheap = gitea_client::query::RepoGetSingleCommitQuery::default()
+        .with_stat(false)
+        .with_verification(false)
+        .with_files(false);
+    let commit = match api
+        .repo()
+        .get_single_commit(&slug.owner, &slug.name, typed.as_str(), &cheap)
+        .await
+    {
+        Ok(commit) => commit,
+        Err(e) if e.ctx.status == Some(404) => {
+            return Err(support::usage(format!(
+                "--commit {typed} is not a commit in {slug}; push it first, or pass the full id \
+                 from `git rev-parse {typed}`"
+            )));
+        }
+        // Gitea answers an abbreviation that matches several objects with an internal error
+        // rather than a 404, so that is the likely cause; more digits settle it either way.
+        Err(e) if e.ctx.status.is_some_and(|s| s >= 500) => {
+            return Err(support::usage(format!(
+                "{slug} could not resolve --commit {typed}, which may match more than one commit; \
+                 pass the full id from `git rev-parse {typed}`"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    match commit.sha.parse::<CommitSha>() {
+        Ok(full) if typed.is_prefix_of(&full) => Ok(full),
+        _ => Err(support::usage(format!(
+            "--commit {typed} resolved to {:?} in {slug}, which is not a commit starting with \
+             {typed} (a branch or tag of that name?); pass the full id from `git rev-parse`",
+            commit.sha
+        ))),
     }
 }
 
@@ -205,9 +269,9 @@ fn merge_body(args: &Args, strategy: &Strategy) -> MergePullRequestOption {
 /// AGit pull request, which has no head branch. A head in another repository is refused rather
 /// than deleted there: `-d` means "the branch this pull request came from, here", and reaching
 /// into somebody's fork is not something to do as a side effect.
-fn head_to_delete(
+fn head_to_delete<C>(
     args: &Args,
-    strategy: &Strategy,
+    strategy: &Strategy<C>,
     found: &common::Found,
 ) -> Result<Option<String>> {
     let Strategy::ManuallyMerged(_) = strategy else { return Ok(None) };
@@ -284,7 +348,8 @@ async fn others_with_head(
         .collect())
 }
 
-/// Report a [`HeadCleanup`] and say whether the local branch may go too.
+/// Report a [`HeadCleanup`] and say whether the local branch may go too: only when the remote
+/// one is gone.
 fn report_cleanup(term: &Term, slug: &RepoSlug, head: &str, outcome: HeadCleanup) -> bool {
     match outcome {
         HeadCleanup::Deleted => {
@@ -303,12 +368,15 @@ fn report_cleanup(term: &Term, slug: &RepoSlug, head: &str, outcome: HeadCleanup
             );
             false
         }
+        // The local branch is kept too: the remote one survived, so the local one may be the
+        // only place commits that never reached the server still exist.
         HeadCleanup::Failed(e) => {
             support::warn(&format!(
                 "warning: the merge is recorded, but branch {head} on {slug} was not deleted: {e}\n\
-                 delete it with: gea api -X DELETE repos/{slug}/branches/{head}"
+                 the local branch {head} is kept as well; delete the remote one with: \
+                 gea api -X DELETE repos/{slug}/branches/{head}"
             ));
-            true
+            false
         }
     }
 }
@@ -327,6 +395,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
         let doomed_head = head_to_delete(args, &strategy, &found)?;
+        // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
+        let strategy = strategy.expand(&api, &found.slug).await?;
+        if let Strategy::ManuallyMerged(commit) = &strategy {
+            rt.trace(&format!("merge_commit_id {commit}"));
+        }
 
         // Said before the request, because the server's refusal for a draft is technically correct
         // and completely unhelpful ("Not mergeable") when the cause is a `WIP:` prefix the user
@@ -580,13 +653,22 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    /// `Strategy::resolve` then, for a full `--commit`, the expansion that needs no request.
+    fn resolved(a: &Args) -> Strategy {
+        match Strategy::resolve(a).expect("valid") {
+            Strategy::Merge { style, when, message } => Strategy::Merge { style, when, message },
+            Strategy::ManuallyMerged(typed) => {
+                Strategy::ManuallyMerged(typed.full().expect("tests pass a full id here"))
+            }
+        }
+    }
+
     /// Bug this prevents: `-s manually-merged` reaching the server with no `merge_commit_id`,
     /// which Gitea refuses — the style was unusable from `gea`.
     #[tokio::test]
     async fn manually_merged_sends_merge_commit_id() {
         let a = args(&["gea", "7", "-s", "manually-merged", "--commit", SHA]);
-        let strategy = Strategy::resolve(&a).expect("a commit was given");
-        assert_eq!(strategy, Strategy::ManuallyMerged(SHA.parse().expect("a full sha")));
+        let strategy: Strategy = Strategy::ManuallyMerged(SHA.parse().expect("a full sha"));
 
         let t = Arc::new(testing::on(
             testing::transport(),
@@ -673,8 +755,7 @@ mod tests {
     #[test]
     fn a_manual_merge_body_carries_no_flags_the_server_ignores() {
         let a = args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]);
-        let json = serde_json::to_value(merge_body(&a, &Strategy::resolve(&a).expect("valid")))
-            .expect("serialisable");
+        let json = serde_json::to_value(merge_body(&a, &resolved(&a))).expect("serialisable");
         assert_eq!(json["do"], "manually-merged");
         for ignored in
             ["delete_branch_after_merge", "merge_when_checks_succeed", "merge_title_field"]
@@ -746,7 +827,7 @@ mod tests {
     #[test]
     fn an_ordinary_merge_sends_no_merge_commit_id() {
         let a = args(&["gea", "--squash"]);
-        let body = merge_body(&a, &Strategy::resolve(&a).expect("plain squash"));
+        let body = merge_body(&a, &resolved(&a));
         let json = serde_json::to_value(&body).expect("serialisable");
         assert_eq!(json["do"], "squash");
         assert!(json.get("merge_commit_id").is_none_or(serde_json::Value::is_null), "{json}");
@@ -837,13 +918,65 @@ mod tests {
 
     /// Bug this prevents: a refused delete (protected branch, no permission) failing the whole
     /// command after the merge was recorded, so a retry fails on "already merged". The failure
-    /// is a warning; the local branch is still pruned.
+    /// is a warning, and the local branch is kept: it may hold commits the server never saw.
     #[tokio::test]
     async fn a_refused_delete_is_a_warning_not_a_failure() {
         let (outcome, _) =
             cleanup_with("[]", Canned::json(403, r#"{"message":"branch is protected"}"#)).await;
         assert!(matches!(outcome, HeadCleanup::Failed(_)), "{outcome:?}");
         let term = testing::term();
-        assert!(report_cleanup(&term, &RepoSlug::new("them", "proj"), "topic", outcome));
+        assert!(
+            !report_cleanup(&term, &RepoSlug::new("them", "proj"), "topic", outcome),
+            "the local branch is not pruned"
+        );
+    }
+
+    const COMMIT_ROUTE: &str = "/api/v1/repos/them/proj/git/commits/0123456";
+
+    async fn expand_with(reply: Canned) -> (Result<Strategy>, Arc<FakeTransport>) {
+        let t = Arc::new(testing::on(testing::transport(), "GET", COMMIT_ROUTE, reply));
+        let api = testing::api_at(testing::EXAMPLE, t.clone());
+        let a = args(&["gea", "-s", "manually-merged", "--commit", "0123456"]);
+        let strategy = Strategy::resolve(&a).expect("valid");
+        (strategy.expand(&api, &RepoSlug::new("them", "proj")).await, t)
+    }
+
+    /// Bug this prevents: sending an abbreviated `merge_commit_id`, which Gitea up to 1.26
+    /// refuses with "Wrong commit ID". It is expanded through the server first.
+    #[tokio::test]
+    async fn an_abbreviated_commit_is_expanded_to_the_full_id_before_it_is_sent() {
+        let (expanded, t) = expand_with(Canned::json(200, &format!(r#"{{"sha":"{SHA}"}}"#))).await;
+        assert_eq!(
+            expanded.expect("resolved"),
+            Strategy::ManuallyMerged(SHA.parse().expect("full"))
+        );
+        let call = &testing::calls(&t, "GET", COMMIT_ROUTE)[0];
+        assert_eq!(call.query_param("stat").as_deref(), Some("false"), "the cheap form");
+    }
+
+    #[tokio::test]
+    async fn a_full_commit_needs_no_request() {
+        let t = Arc::new(testing::transport());
+        let api = testing::api_at(testing::EXAMPLE, t.clone());
+        let a = args(&["gea", "-s", "manually-merged", "--commit", SHA]);
+        let slug = RepoSlug::new("them", "proj");
+        let expanded = Strategy::resolve(&a).expect("valid").expand(&api, &slug).await;
+        assert!(matches!(expanded, Ok(Strategy::ManuallyMerged(_))));
+        assert!(t.calls().is_empty());
+    }
+
+    /// An unknown id, an ambiguous one (Gitea answers a 500), and an answer that is not the
+    /// commit typed (a branch named like an id) are all refused, with nothing merged.
+    #[tokio::test]
+    async fn an_unknown_ambiguous_or_mismatched_commit_is_refused() {
+        for (reply, says) in [
+            (Canned::json(404, r#"{"message":"commit doesn't exist"}"#), "is not a commit"),
+            (Canned::json(500, r#"{"message":"internal"}"#), "more than one commit"),
+            (Canned::json(200, &format!(r#"{{"sha":"{}"}}"#, "f".repeat(40))), "branch or tag"),
+        ] {
+            let (expanded, _) = expand_with(reply).await;
+            let err = expanded.expect_err(says);
+            assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains(says)), "{err:?}");
+        }
     }
 }

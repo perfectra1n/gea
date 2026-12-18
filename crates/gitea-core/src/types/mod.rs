@@ -7,6 +7,6 @@ pub mod slug;
 pub mod timestamp;
 
 pub use scope::{Access, Scope};
-pub use sha::{CommitSha, ParseShaError};
+pub use sha::{AbbrevSha, CommitSha, ParseShaError};
 pub use slug::{RepoRef, RepoSlug};
 pub use timestamp::{Timestamp, opt_timestamp};

@@ -602,6 +602,21 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
     git(scratch.path(), &["push", "--quiet", "origin", "manual:main"]);
     let number = index.to_string();
 
+    // An id that is not in the repository is refused before the merge request.
+    inst.gea([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        "0000000dead",
+        "-R",
+        &repo.slug(),
+    ])
+    .assert_code(2, "an unknown --commit")
+    .assert_says("is not a commit");
+
     // Refused locally, before any request: the style has nothing to record without a commit,
     // and nothing to wait for with --auto.
     inst.gea(["pr", "merge", &number, "-s", "manually-merged", "-R", &repo.slug()])
@@ -625,8 +640,9 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
     assert_eq!(before["merged"], false, "the refusals sent nothing");
     assert_eq!(before["draft"], true, "the WIP prefix makes it a draft: {before}");
 
-    // An abbreviated id: the server resolves it and records the full one. `-d` deletes the head
-    // branch, which Gitea's manual path does not do itself.
+    // An abbreviated id: gea expands it through the commits route before sending, because Gitea
+    // up to 1.26 refuses anything but a full id. `-d` deletes the head branch, which Gitea's
+    // manual path does not do itself.
     let merged = inst.gea([
         "pr",
         "merge",
@@ -636,11 +652,17 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
         "--commit",
         &head[..10],
         "-d",
+        "--debug",
         "-R",
         &repo.slug(),
     ]);
     merged.assert_ok("gea pr merge -s manually-merged --commit -d");
     assert!(!merged.stderr.contains("is a draft"), "no draft warning: {}", merged.stderr);
+    assert!(
+        merged.stderr.contains(&format!("merge_commit_id {head}")),
+        "the full id is what was sent: {}",
+        merged.stderr
+    );
 
     let pr = pull(&repo, index);
     assert_eq!(pr["merged"], true, "the pull request is recorded as merged: {pr}");
