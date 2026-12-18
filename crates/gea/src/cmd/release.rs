@@ -311,8 +311,10 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if let Some(v) = a.prerelease {
         query = query.with_pre_release(v);
     }
-    let cap = support::limit(a.limit, globals);
-    let mut stream = cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query).take(cap);
+    let window = support::Window::new(a.limit, globals);
+    let cap = window.cap();
+    let mut stream =
+        std::pin::pin!(window.apply(cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query)));
 
     let mut releases: Vec<Release> = Vec::new();
     while let Some(item) = stream.next().await {

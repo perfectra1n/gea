@@ -57,7 +57,15 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
 
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
-pub const PAGED: &[&str] = &[];
+pub const PAGED: &[&str] = &[
+    "issue list",
+    "label list",
+    "milestone issues",
+    "milestone list",
+    "org list",
+    "org member list",
+    "release list",
+];
 
 /// Refuse what `globals` asks of `leaf` that it cannot do. Called once, before the command runs.
 pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<()> {

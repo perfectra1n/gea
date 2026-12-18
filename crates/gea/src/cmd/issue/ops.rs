@@ -288,19 +288,18 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         query = query.with_q(q);
     }
 
-    // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`.
-    let cap = if globals.paginate && a.limit.is_none() && globals.limit.is_none() {
-        usize::MAX
-    } else {
-        support::limit(a.limit, globals)
-    };
+    // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
+    // starting `--page`'s worth in.
+    let window = support::Window::new(a.limit, globals);
+    let cap = window.cap();
 
     // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
     // terminating on the `Link` header rather than on a short page — which matters because
     // Gitea silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
     // page size is 50 would otherwise stop at 50 and exit 0. See
     // `gitea_core::http::paginate`.
-    let mut stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).take(cap);
+    let mut stream =
+        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
 
     let mut issues: Vec<Issue> = Vec::new();
     while let Some(item) = stream.next().await {

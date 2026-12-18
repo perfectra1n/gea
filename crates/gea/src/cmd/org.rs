@@ -24,7 +24,7 @@
 //! `docs/porcelain-conventions.md` and asserted by a test in `tests/porcelain.rs`.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
@@ -212,17 +212,17 @@ fn fields_for(cmd: &Cmd) -> Fields {
 // ------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let orgs: Vec<Organization> = if args.all {
         let q = query::OrgGetAllQuery::default();
-        api.org().get_all(&q).take(limit).try_collect().await?
+        window.apply(api.org().get_all(&q)).try_collect().await?
     } else if let Some(user) = &args.user {
         let q = query::OrgListUserOrgsQuery::default();
-        api.org().list_user_orgs(user, &q).take(limit).try_collect().await?
+        window.apply(api.org().list_user_orgs(user, &q)).try_collect().await?
     } else {
         // `/user/orgs`: the ones *you* are in, which is what `gh org list` shows.
         let q = query::OrgListCurrentUserOrgsQuery::default();
-        api.org().list_current_user_orgs(&q).take(limit).try_collect().await?
+        window.apply(api.org().list_current_user_orgs(&q)).try_collect().await?
     };
 
     let listing = Listing {
@@ -335,13 +335,13 @@ async fn member_list(
     api: &Api,
     args: &MemberListArgs,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let members: Vec<User> = if args.public {
         let q = query::OrgListPublicMembersQuery::default();
-        api.org().list_public_members(&args.org, &q).take(limit).try_collect().await?
+        window.apply(api.org().list_public_members(&args.org, &q)).try_collect().await?
     } else {
         let q = query::OrgListMembersQuery::default();
-        api.org().list_members(&args.org, &q).take(limit).try_collect().await?
+        window.apply(api.org().list_members(&args.org, &q)).try_collect().await?
     };
 
     let listing = Listing {

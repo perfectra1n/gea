@@ -167,8 +167,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query =
         gitea_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_str());
-    let cap = support::limit(a.limit, globals);
-    let mut stream = cx.api.issue().get_milestones_list(cx.owner()?, cx.name()?, &query).take(cap);
+    let window = support::Window::new(a.limit, globals);
+    let cap = window.cap();
+    let mut stream = std::pin::pin!(window.apply(cx.api.issue().get_milestones_list(
+        cx.owner()?,
+        cx.name()?,
+        &query
+    )));
 
     let mut milestones: Vec<Milestone> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -297,8 +302,9 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
         .with_state(a.state.as_str())
         .with_type("issues")
         .with_milestones(&milestone.title);
-    let cap = support::limit(a.limit, globals);
-    let mut stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).take(cap);
+    let window = support::Window::new(a.limit, globals);
+    let mut stream =
+        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
 
     let mut found = Vec::new();
     while let Some(item) = stream.next().await {

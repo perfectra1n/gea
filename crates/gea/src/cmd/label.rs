@@ -247,8 +247,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
     // Counted before the cap is applied: `all_labels` walks the whole collection, so the total
     // the banner needs is already here and costs no second request.
     let total = rows.len() as u64;
-    let cap = support::limit(a.limit, globals);
-    rows.truncate(cap);
+    support::Window::new(a.limit, globals).apply_vec(&mut rows);
 
     if cx.out.is_machine() {
         let labels: Vec<&Label> = rows.iter().map(|(_, l)| l).collect();

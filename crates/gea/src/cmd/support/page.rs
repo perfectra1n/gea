@@ -43,6 +43,70 @@ pub async fn drain<T>(stream: ItemStream<T>, cap: Option<usize>) -> Result<Vec<T
     Ok(out)
 }
 
+/// The slice of a collection a list command shows: `--page N` of `--limit` items, or the first
+/// `--limit`, or (with `--paginate` and no limit) all of it.
+///
+/// The one place a list decides how much to fetch, so `--page` means the same thing on every
+/// list that accepts it (see `cmd::policy::PAGED`, which refuses it elsewhere).
+///
+/// # Skipping items, not requesting a page
+///
+/// `--page 3` skips the first `2 × limit` items of the collection rather than asking the server
+/// for `?page=3&limit=…`. Gitea clamps `limit` to `max_response_items` without saying so, so a
+/// server-side page 3 of "30" can be items 101–150 on one instance and 61–90 on another. Walking
+/// the collection with [`ItemStream`] (which follows `Link` headers) costs the earlier pages and
+/// is right everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    skip: usize,
+    /// `None` is "to the end": `--paginate` with no limit.
+    take: Option<usize>,
+}
+
+impl Window {
+    /// The window for a list whose own `-L` is `local`.
+    pub fn new(local: Option<usize>, globals: &GlobalOpts) -> Self {
+        let take = if globals.paginate && local.is_none() && globals.limit.is_none() {
+            None
+        } else {
+            Some(limit(local, globals))
+        };
+        let skip = match (globals.page, take) {
+            (Some(page), Some(per_page)) => page.items_before(per_page),
+            // `--page` with `--paginate` is refused before any command runs.
+            (Some(_), None) | (None, _) => 0,
+        };
+        Self { skip, take }
+    }
+
+    /// The most items this window holds, for a banner or a truncation probe; `usize::MAX` when it
+    /// runs to the end.
+    pub fn cap(self) -> usize {
+        self.take.unwrap_or(usize::MAX)
+    }
+
+    /// Narrow a stream to the window.
+    pub fn apply<S: futures::Stream>(self, stream: S) -> impl futures::Stream<Item = S::Item> {
+        stream.skip(self.skip).take(self.cap())
+    }
+
+    /// Drain a stream through the window.
+    pub async fn drain<T>(self, stream: ItemStream<T>) -> Result<Vec<T>> {
+        let mut stream = std::pin::pin!(self.apply(stream));
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Narrow a list already in memory to the window.
+    pub fn apply_vec<T>(self, items: &mut Vec<T>) {
+        items.drain(..self.skip.min(items.len()));
+        items.truncate(self.cap());
+    }
+}
+
 /// `Showing 2 of 40 webhooks`, or `Showing 2 webhooks` when the server did not send
 /// `x-total-count`.
 ///
@@ -120,6 +184,7 @@ pub fn plural_s(n: u64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitea_core::http::transport::Canned;
 
     #[test]
     fn the_default_limit_is_one_page_and_paginate_lifts_it() {
@@ -130,6 +195,59 @@ mod tests {
         assert_eq!(item_cap(&g), None, "--paginate with no --limit means everything");
         let g = GlobalOpts { paginate: true, limit: Some(5), ..GlobalOpts::default() };
         assert_eq!(item_cap(&g), Some(5));
+    }
+
+    #[test]
+    fn a_window_is_page_n_of_limit_items() {
+        use crate::global::Page;
+        let page = |n: &str| n.parse::<Page>().ok();
+        let w = Window::new(None, &GlobalOpts::default());
+        assert_eq!((w.skip, w.take), (0, Some(DEFAULT_LIMIT)));
+
+        let g = GlobalOpts { page: page("3"), ..GlobalOpts::default() };
+        assert_eq!(Window::new(None, &g), Window { skip: 60, take: Some(30) });
+        assert_eq!(Window::new(Some(10), &g), Window { skip: 20, take: Some(10) });
+
+        let g = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        assert_eq!(Window::new(None, &g), Window { skip: 0, take: None });
+        assert_eq!(Window::new(Some(5), &g).cap(), 5, "-L still caps a --paginate walk");
+
+        let mut items: Vec<u32> = (1..=100).collect();
+        Window::new(Some(10), &GlobalOpts { page: page("2"), ..GlobalOpts::default() })
+            .apply_vec(&mut items);
+        assert_eq!(items, (11..=20).collect::<Vec<_>>());
+
+        let mut short = vec![1, 2, 3];
+        Window::new(Some(10), &GlobalOpts { page: page("2"), ..GlobalOpts::default() })
+            .apply_vec(&mut short);
+        assert!(short.is_empty(), "a page past the end is empty, not an error");
+    }
+
+    /// Bug this prevents: `--page 2` asking the server for its page 2, which is items 51–100 on an
+    /// instance that clamps every page to 50 and 31–60 on one that honours `limit=30`. The window
+    /// counts items, so page 2 of 30 is 31–60 whatever the server's page size.
+    #[tokio::test]
+    async fn page_two_is_the_second_slice_of_items_whatever_the_server_page_size() {
+        use crate::cmd::support::testing;
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/labels", |call| {
+                // A server that ignores `limit` and serves 50 a page, 100 in all.
+                let page: usize =
+                    call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let ids: Vec<String> = ((page - 1) * 50 + 1..=page * 50)
+                    .filter(|n| *n <= 100)
+                    .map(|n| format!(r#"{{"id":{n}}}"#))
+                    .collect();
+                Canned::json(200, format!("[{}]", ids.join(",")))
+            });
+        let api = testing::api(std::sync::Arc::new(fake));
+        let g = GlobalOpts { page: "2".parse().ok(), ..GlobalOpts::default() };
+        let labels = Window::new(None, &g)
+            .drain(api.issue().list_labels("o", "r", &Default::default()))
+            .await
+            .unwrap();
+        let ids: Vec<i64> = labels.iter().map(|l| l.id.get()).collect();
+        assert_eq!(ids, (31..=60).collect::<Vec<i64>>());
     }
 
     #[test]
