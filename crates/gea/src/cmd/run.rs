@@ -652,12 +652,7 @@ pub(crate) async fn print_logs(
     only: Option<JobId>,
     failed_only: bool,
 ) -> Result<()> {
-    let wanted: Vec<&ActionWorkflowJob> = jobs
-        .iter()
-        .filter(|j| only.is_none_or(|id| j.id == id))
-        .filter(|j| !failed_only || j.conclusion == "failure")
-        .collect();
-
+    let wanted = logged_jobs(jobs, only, failed_only);
     if wanted.is_empty() {
         let why = match (only, failed_only) {
             (Some(id), true) => format!("job {id} did not fail"),
@@ -680,6 +675,19 @@ pub(crate) async fn print_logs(
         .zip(&logs)
         .map(|(job, text)| (headed.then(|| job_header(job)), text.as_str()));
     emit::text(rt, globals, &concat_logs(sections))
+}
+
+/// The jobs whose logs `run logs` prints: `only` that one, and with `failed_only` just the ones
+/// that ended badly — by the same rule that makes the run itself a failure.
+fn logged_jobs(
+    jobs: &[ActionWorkflowJob],
+    only: Option<JobId>,
+    failed_only: bool,
+) -> Vec<&ActionWorkflowJob> {
+    jobs.iter()
+        .filter(|j| only.is_none_or(|id| j.id == id))
+        .filter(|j| !failed_only || job_failed(j))
+        .collect()
 }
 
 /// `run logs`' per-job header: `==> build (job 11, failure)`. Prefixed with `==>` like `tail -f`
@@ -1821,6 +1829,25 @@ mod tests {
             out,
             "==> build (job 11, failure)\nno newline at the end\n==> next\nline\nbare\n"
         );
+    }
+
+    /// Bug this prevents: `run logs --failed` answering "no job in this run failed" for a run
+    /// whose only bad job was cancelled or timed out — the very command the failed run's advice
+    /// tells the user to run.
+    #[test]
+    fn failed_logs_include_cancelled_and_timed_out_jobs() {
+        let jobs = [
+            job_ended("build", "failure"),
+            job_ended("lint", "success"),
+            job_ended("deploy", "cancelled"),
+            job_ended("e2e", "timed_out"),
+            job_ended("docs", "skipped"),
+        ];
+        let names = |picked: Vec<&ActionWorkflowJob>| -> Vec<String> {
+            picked.into_iter().map(|j| j.name.clone()).collect()
+        };
+        assert_eq!(names(logged_jobs(&jobs, None, true)), ["build", "deploy", "e2e"]);
+        assert_eq!(names(logged_jobs(&jobs, None, false)).len(), jobs.len());
     }
 
     #[test]
