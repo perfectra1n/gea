@@ -647,3 +647,58 @@ fn variable_and_secret_scope_help_name_neither_noun_wrongly() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("--org") && help.contains("--user"), "secret list: {help}");
 }
+/// Every leaf whose flags are parsed into typed values rather than strings.
+///
+/// Typing a flag is meant to be invisible on the command line: the same names, the same
+/// `[possible values: ..]` list, the same defaults. A snapshot of each leaf's `--help` is what
+/// proves it, because clap renders a `ValueEnum`, a string list and a custom parser through three
+/// different paths and any one of them can quietly reorder, drop or add a value.
+const TYPED_LEAVES: &[&[&str]] = &[
+    &["admin", "org", "create"],
+    &["admin", "repo", "list"],
+    &["admin", "runner", "list"],
+    &["admin", "user", "create"],
+    &["admin", "user", "edit"],
+    &["admin", "user", "list"],
+    &["issue", "list"],
+    &["milestone", "edit"],
+    &["milestone", "issues"],
+    &["milestone", "list"],
+    &["notification", "list"],
+    &["org", "create"],
+    &["org", "edit"],
+    &["package", "delete"],
+    &["package", "files"],
+    &["package", "list"],
+    &["package", "view"],
+    &["pr", "list"],
+    &["pr", "merge"],
+    &["project", "list"],
+    &["repo", "create"],
+    &["repo", "edit"],
+    &["run", "list"],
+    &["search", "issues"],
+    &["search", "prs"],
+    &["search", "repos"],
+    &["team", "create"],
+    &["team", "edit"],
+    &["webhook", "create"],
+    &["webhook", "edit"],
+];
+
+/// Bug this prevents: retyping a flag changing what `--help` says about it.
+#[test]
+fn typed_leaves_keep_their_help() {
+    let dir = tmp();
+    for leaf in TYPED_LEAVES {
+        let out = cmd(dir.path())
+            .args(leaf.iter())
+            .arg("--help")
+            .env("COLUMNS", "100")
+            .output()
+            .expect("gea runs");
+        assert!(out.status.success(), "{leaf:?} --help failed: {out:?}");
+        let help = String::from_utf8(out.stdout).expect("help is UTF-8");
+        insta::assert_snapshot!(format!("help__{}", leaf.join("_")), help);
+    }
+}
