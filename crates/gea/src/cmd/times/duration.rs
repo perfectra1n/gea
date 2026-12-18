@@ -27,7 +27,8 @@
 //!   back. A formatter whose output its own parser rejects is a trap for anyone scripting
 //!   `gea times list --json time` into `gea times add`.
 
-use gitea_core::error::{Error, ErrorKind, Result};
+use crate::cmd::support::usage;
+use gitea_core::error::{Error, Result};
 
 /// One second, in nanoseconds — the unit everything below is accumulated in, so that `1.5h` and
 /// `500ms` are both exact before the final rounding.
@@ -185,9 +186,9 @@ fn first_word(s: &str) -> &str {
 }
 
 fn bad(input: &str, why: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "invalid duration {input:?}: {why}. Use units, such as 1h25m, 90m, 2h, 45s, 1.5h, or 3d. Spaces between parts are allowed."
-    )))
+    ))
 }
 
 #[cfg(test)]

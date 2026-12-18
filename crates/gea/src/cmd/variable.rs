@@ -17,12 +17,13 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -258,7 +259,7 @@ fn read_value(args: &SetArgs) -> Result<String> {
 }
 
 fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

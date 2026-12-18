@@ -27,7 +27,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
-use crate::cmd::support::{self, BodyOpts, Compare, SetEdit};
+use crate::cmd::support::{self, BodyOpts, Compare, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -75,10 +75,10 @@ pub fn run_close(globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
         if found.pr.merged {
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "#{} is merged, so there is nothing to close",
                 found.pr.number
-            ))));
+            )));
         }
         // The comment goes first, so a failure to close does not leave an explanation for something
         // that is still open — and so the explanation is never lost to a failed close.
@@ -104,10 +104,10 @@ pub fn run_reopen(globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
         if found.pr.merged {
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "#{} was merged, and a merged pull request cannot be reopened; open a new one",
                 found.pr.number
-            ))));
+            )));
         }
         patch(&rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
         support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
@@ -384,9 +384,9 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
         }
 
         if body.is_empty() {
-            return Err(Error::new(ErrorKind::Usage(
+            return Err(usage(
                 "no changes specified; see `gea pr edit --help` for settings".to_owned(),
-            )));
+            ));
         }
 
         let updated = patch(&rt, &found.slug, found.index(), Value::Object(body)).await?;

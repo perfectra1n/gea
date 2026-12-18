@@ -24,11 +24,12 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::Result;
 use gitea_core::types::RepoSlug;
-use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{EditRepoOption, Repository};
 
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -205,9 +206,9 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
         None => (None, args.first.clone()),
     };
     if name.contains('/') {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "repository name {name:?} cannot contain '/'. To change owners, use `gea transfer`."
-        ))));
+        )));
     }
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
@@ -262,9 +263,9 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
     };
 
     if body == EditRepoOption::default() {
-        return Err(Error::new(ErrorKind::Usage(
+        return Err(usage(
             "no changes specified; see `gea repo edit --help` for settings".to_owned(),
-        )));
+        ));
     }
     Ok(body)
 }

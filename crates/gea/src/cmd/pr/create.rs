@@ -63,7 +63,8 @@ use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions
 
 use super::common;
 use crate::args::StateFilter;
-use crate::cmd::support::{self, BodyOpts};
+
+use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -343,14 +344,10 @@ fn recovery_path(rt: &Runtime, slug: &RepoSlug) -> PathBuf {
 fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
     let path = recovery_path(rt, slug);
     let text = std::fs::read_to_string(&path).map_err(|e| {
-        Error::new(ErrorKind::Usage(format!(
-            "--recover found nothing saved for {slug} at {}: {e}",
-            path.display()
-        )))
+        usage(format!("--recover found nothing saved for {slug} at {}: {e}", path.display()))
     })?;
-    serde_json::from_str(&text).map_err(|e| {
-        Error::new(ErrorKind::Usage(format!("{} is not a saved draft: {e}", path.display())))
-    })
+    serde_json::from_str(&text)
+        .map_err(|e| usage(format!("{} is not a saved draft: {e}", path.display())))
 }
 
 /// `--fill` / `--fill-first`: a title and body from the commits on this branch.
@@ -380,9 +377,7 @@ struct Filled {
 }
 
 fn empty_range(range: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
-        "no commits in {range} to use for --fill. Add a commit or pass --title."
-    )))
+    usage(format!("no commits in {range} to use for --fill. Add a commit or pass --title."))
 }
 
 /// The revision range `--fill` reads: everything on HEAD that the base does not have.
@@ -429,10 +424,10 @@ fn fill_range(
                 return Ok(found);
             }
         }
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "--fill needs {base} as the server has it ({short}) to know which commits are new, \
              and this checkout does not have that commit; fetch {base}, or pass --title"
-        ))));
+        )));
     }
 
     let mut tried = Vec::new();
@@ -445,11 +440,11 @@ fn fill_range(
             return Ok(FillRange { revs: format!("{candidate}..HEAD"), label: candidate.clone() });
         }
     }
-    Err(Error::new(ErrorKind::Usage(format!(
+    Err(usage(format!(
         "--fill needs to know which commits are new, and none of {} exists in this checkout; \
          fetch the base branch, or pass --title",
         tried.join(", ")
-    ))))
+    )))
 }
 
 // ------------------------------------------------------------------------------- the classic path
@@ -505,9 +500,9 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     if let Some(head) = &args.head {
         return Ok(head.clone());
     }
-    rt.git().current_branch()?.ok_or_else(|| {
-        Error::new(ErrorKind::Usage("HEAD is detached; specify a branch with -H/--head".to_owned()))
-    })
+    rt.git()
+        .current_branch()?
+        .ok_or_else(|| usage("HEAD is detached; specify a branch with -H/--head".to_owned()))
 }
 
 async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {
@@ -539,10 +534,10 @@ async fn agit(
 ) -> Result<PullRequest> {
     let topic = topic_for(rt, args)?;
     let remote = remote.ok_or_else(|| {
-        Error::new(ErrorKind::Usage(format!(
+        usage(format!(
             "an AGit pull request is created by pushing, and no git remote in this checkout points \
              at {slug}; add one, or pass --remote"
-        )))
+        ))
     })?;
     // The refspec, the push options and the three rules above all live in
     // `gitea_core::context::git::agit`, so the shape of an AGit push is described in one place
@@ -631,19 +626,19 @@ fn topic_for(rt: &Runtime, args: &Args) -> Result<String> {
     if let Some(topic) = &args.topic {
         let topic = topic.trim();
         if topic.is_empty() {
-            return Err(Error::new(ErrorKind::Usage(
+            return Err(usage(
                 "an AGit topic cannot be empty: Gitea refuses refs/for/<base> with no topic"
                     .to_owned(),
-            )));
+            ));
         }
         return Ok(topic.to_owned());
     }
     rt.git().current_branch()?.ok_or_else(|| {
-        Error::new(ErrorKind::Usage(
+        usage(
             "an AGit pull request needs a topic, and HEAD is detached so there is no branch name \
              to use as one; pass --topic. Use the same topic again to update the pull request"
                 .to_owned(),
-        ))
+        )
     })
 }
 

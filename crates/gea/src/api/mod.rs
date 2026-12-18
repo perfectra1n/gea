@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Result, usage};
 use gitea_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
@@ -567,10 +567,6 @@ fn trace_response(resp: &RawResponse) {
 /// "the response is text/plain, not JSON".
 fn looks_like_json(body: &[u8]) -> bool {
     matches!(body.iter().find(|b| !b.is_ascii_whitespace()), Some(b'{' | b'['))
-}
-
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_model::Package;
 
 use crate::args::{PackageType, open_enum};
+use crate::cmd::support::usage;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -546,11 +547,11 @@ fn ambiguous(name: &str, candidates: &[Package]) -> Error {
     if candidates.len() > 20 {
         lines.push_str(&format!("\n  … and {} more", candidates.len() - 20));
     }
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "{name:?} matches {} package versions, so it is not clear which one you mean. Name the \
          version (and --type if the name exists in more than one registry):{lines}",
         candidates.len()
-    )))
+    ))
 }
 
 fn explain_missing(

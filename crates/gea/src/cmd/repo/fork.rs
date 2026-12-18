@@ -20,11 +20,12 @@ use gitea_client::Api;
 use gitea_core::context::git::{CloneSpec, FetchSpec};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::types::RepoSlug;
-use gitea_core::{Error, ErrorKind, Result};
+use gitea_core::{ErrorKind, Result};
 use gitea_model::{CreateForkOption, Repository};
 
 use super::clone::clone_url;
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -211,11 +212,11 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
         Some(existing) if existing == *upstream => {}
         Some(existing) => {
             if git.remote_exists(upstream)? {
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "remote {existing} points at {source} and should become {upstream}, but a \
                      remote called {upstream} already exists; sort the remotes out by hand, or \
                      pass --upstream-name"
-                ))));
+                )));
             }
             git.remote_rename(&existing, upstream)?;
             support::note(rt.term(), &format!("renamed remote {existing} to {upstream}"));

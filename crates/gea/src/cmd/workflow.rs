@@ -44,6 +44,7 @@ use serde_json::Value;
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -744,7 +745,7 @@ fn read_input(source: &str) -> Result<Vec<u8>> {
 }
 
 fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

@@ -26,12 +26,13 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
 use crate::args::known_enum;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -379,14 +380,14 @@ async fn member_list(
 async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()> {
     let Some(team_name) = &args.team else {
         let teams = crate::cmd::team::names(api, &args.org).await.unwrap_or_default();
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "organization membership requires joining a team. Select one with --team.{}",
             if teams.is_empty() {
                 String::new()
             } else {
                 format!(" {} has: {}", args.org, teams.join(", "))
             }
-        ))));
+        )));
     };
     let team = crate::cmd::team::resolve(api, &args.org, team_name).await?;
     api.org().add_team_member(team.id.get(), &args.user).await?;
@@ -409,7 +410,7 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
 }
 
 fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

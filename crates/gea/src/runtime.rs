@@ -43,7 +43,7 @@ use gitea_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use gitea_core::context::git::TrustedRoots;
 use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use gitea_core::dry_run::DryRunGit;
-use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
+use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render, usage};
 use gitea_core::http::{
     Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
 };
@@ -327,11 +327,11 @@ impl Runtime {
     /// The current branch, for `{branch}` substitution.
     pub fn branch(&self) -> Result<String> {
         self.git.current_branch()?.ok_or_else(|| {
-            Error::new(ErrorKind::Usage(
+            usage(
                 "{branch} needs a checked-out branch, and HEAD is detached (or this is not a \
                  git repository); name the branch in the path instead"
                     .to_owned(),
-            ))
+            )
         })
     }
 
@@ -637,9 +637,10 @@ fn term_for(globals: &GlobalOpts, config: &Config, host: &HostKey) -> Term {
 /// needs work-stealing, and the multi-thread flavour spends milliseconds spawning worker
 /// threads that then sit idle — measurable against a 25 ms startup budget.
 pub fn block_on<F: std::future::Future<Output = Result<()>>>(f: F) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
-        Error::new(ErrorKind::Usage(format!("could not start the async runtime: {e}")))
-    })?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| usage(format!("could not start the async runtime: {e}")))?;
     let out = rt.block_on(f);
     // Do not let a lingering connection pool keep the process alive after the command is done.
     rt.shutdown_timeout(Duration::from_millis(50));

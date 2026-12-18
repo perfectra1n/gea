@@ -30,11 +30,12 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_model::StopWatch;
 
+use crate::cmd::support::usage;
 use crate::cmd::times::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -186,13 +187,13 @@ async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) 
 /// The taxonomy has no variant for "the instance's state makes this impossible, and here is what
 /// to do about it"; one would be worth adding.
 fn already_running(running: &StopWatch) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "a stopwatch is already running on {} ({} so far), and Gitea allows only one at a \
          time. Stop it and record the time with `gea stopwatch stop`, or discard it with \
          `gea stopwatch cancel`.",
         label(running),
         elapsed(running)
-    )))
+    ))
 }
 
 // -------------------------------------------------------------------------------- stop/cancel

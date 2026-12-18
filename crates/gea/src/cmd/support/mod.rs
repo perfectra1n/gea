@@ -79,9 +79,7 @@ pub use page::{
 pub use set_edit::{Compare, SetEdit};
 
 /// A usage error: exit 2, and the message is the whole content.
-pub fn usage(message: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(message.into()))
-}
+pub use gitea_core::error::usage;
 
 /// A local "there is no such thing here" that reads like the server's own 404.
 pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) -> Error {

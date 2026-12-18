@@ -20,7 +20,7 @@ use gitea_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
     IssueListIssuesQuery,
 };
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_core::http::encode;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 use gitea_model::{Comment, Issue};
@@ -35,7 +35,7 @@ use super::{
     Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
     PinArgs, TargetArgs, ViewArgs,
 };
-use crate::cmd::support::{self, Compare, SetEdit};
+use crate::cmd::support::{self, Compare, SetEdit, usage};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
@@ -813,9 +813,7 @@ fn emit_issue(cx: &Cx, issue: &Issue, verb: &str) -> Result<()> {
 /// raised.
 #[allow(dead_code, reason = "used by tests and by future verbs that reject a pull request")]
 fn not_an_issue(index: IssueIndex) -> Error {
-    Error::new(ErrorKind::Usage(format!(
-        "#{index} is a pull request, not an issue; use `gea pr` for it"
-    )))
+    usage(format!("#{index} is a pull request, not an issue; use `gea pr` for it"))
 }
 
 /// Write a line to stderr. Used for progress, never for results.

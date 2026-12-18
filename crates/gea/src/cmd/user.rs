@@ -39,6 +39,7 @@ use gitea_model::{
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -843,7 +844,7 @@ fn read_key(path: &str) -> Result<String> {
 }
 
 fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

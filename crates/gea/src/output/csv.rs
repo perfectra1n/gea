@@ -17,7 +17,8 @@
 
 use std::io::Write;
 
-use gitea_core::{Error, ErrorKind};
+use gitea_core::Error;
+use gitea_core::error::usage;
 use serde_json::Value;
 
 /// Write `value` — an object, or an array of objects — as CSV with the columns `fields`.
@@ -36,11 +37,11 @@ pub fn write(value: &Value, fields: &[String], out: &mut impl Write) -> Result<(
 
 fn as_object(v: &Value) -> Result<&serde_json::Map<String, Value>, Error> {
     v.as_object().ok_or_else(|| {
-        Error::new(ErrorKind::Usage(
+        usage(
             "--csv needs an object or a list of objects, and this command's output is neither; \
              use --json instead"
                 .to_owned(),
-        ))
+        )
     })
 }
 

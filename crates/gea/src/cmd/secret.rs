@@ -28,12 +28,13 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::CreateOrUpdateSecretOption;
 
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
@@ -176,17 +177,16 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 /// The one honest answer to `gea secret get`.
 fn cannot_read(name: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "secret {name} cannot be read back. Use `gea secret list` to list names or `gea secret set {name}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `gea variable` for readable values."
-    )))
+    ))
 }
 
 /// Why `secret list --user` cannot work.
 fn user_list_unsupported() -> Error {
-    Error::new(ErrorKind::Usage(
+    usage(
         "user-level secrets cannot be listed. Use `gea secret set --user` or `gea secret delete --user` to manage them. To list repository or organization secrets, run in a checkout or pass --org <name>."
-            .to_owned(),
-    ))
+            .to_owned())
 }
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
@@ -319,7 +319,7 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
 pub(crate) use crate::cmd::support::interact::strip_one_newline;
 
 fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

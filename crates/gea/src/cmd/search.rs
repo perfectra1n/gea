@@ -18,13 +18,14 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
 use crate::args::{RepoSort, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
@@ -335,9 +336,9 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
 
 /// Why `search code` cannot search.
 fn no_code_api(query: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "Gitea code search is only available in the web interface. Open it with:\n  gea search code {query} --web\nor search repository names and descriptions:\n  gea search repos {query}"
-    )))
+    ))
 }
 
 fn visibility(r: &Repository) -> String {
@@ -351,7 +352,7 @@ fn visibility(r: &Repository) -> String {
 }
 
 fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

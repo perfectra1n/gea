@@ -70,6 +70,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::{ActionRunner, ActionWorkflowJob, ActionWorkflowRun};
 
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::color;
 use crate::runtime::Runtime;
@@ -1173,7 +1174,7 @@ fn open_url(rt: &Runtime, url: &str) -> Result<()> {
 }
 
 fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
+    usage(format!("could not serialise the response: {e}"))
 }
 
 #[cfg(test)]

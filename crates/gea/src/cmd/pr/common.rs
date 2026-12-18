@@ -34,6 +34,7 @@ use gitea_model::{PullRequest, StateType};
 
 use crate::args::{PrState, StateFilter};
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{autocolor, paint, style_by_name};
@@ -112,11 +113,11 @@ async fn locate(
 
     let slug = context?.slug.clone();
     let branch = rt.git().current_branch()?.ok_or_else(|| {
-        Error::new(ErrorKind::Usage(
+        usage(
             "no pull request was named and HEAD is detached, so there is no branch to look one up \
              by; pass a number, a URL, or a branch name"
                 .to_owned(),
-        ))
+        )
     })?;
     let pr = by_branch(api, &slug, &branch).await?;
     Ok(Found { slug, pr })
@@ -355,19 +356,19 @@ pub async fn milestone_id(api: &Api, slug: &RepoSlug, title: &str) -> Result<i64
     }
     match hits.as_slice() {
         [id] => Ok(*id),
-        [] => Err(Error::new(ErrorKind::Usage(format!(
+        [] => Err(usage(format!(
             "{slug} has no milestone called {title:?}.\nit has: {}",
             if titles.is_empty() { "none at all".to_owned() } else { titles.join(", ") }
-        )))),
+        ))),
         // Gitea does not require titles to be unique. Guessing attaches the wrong milestone and
         // reports success, so refuse, and name the ids: `-m <id>` is the way to pick one.
-        many => Err(Error::new(ErrorKind::Usage(format!(
+        many => Err(usage(format!(
             "{slug} has {} milestones titled {title:?} (ids {}); Gitea does not require titles \
              to be unique, so pass one of the ids with -m <id>, or rename or delete one — gea \
              will not guess which you meant",
             many.len(),
             many.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
-        )))),
+        ))),
     }
 }
 

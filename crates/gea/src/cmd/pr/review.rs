@@ -26,7 +26,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 
 use super::common;
-use crate::cmd::support::{self, BodyOpts};
+use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -125,11 +125,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 None,
             )?,
             None => {
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "Gitea requires a body for a {} review; pass -b/--body, -F/--body-file, or \
                      -e/--editor",
                     event.as_str()
-                ))));
+                )));
             }
         };
         if needs_body && body.trim().is_empty() {
@@ -222,10 +222,10 @@ pub(crate) fn event_of(args: &Args) -> Result<ReviewStateType> {
         (true, _, _) => Ok(ReviewStateType::Approved),
         (_, true, _) => Ok(ReviewStateType::Comment),
         (_, _, true) => Ok(ReviewStateType::RequestChanges),
-        _ => Err(Error::new(ErrorKind::Usage(
+        _ => Err(usage(
             "say what the review is: -a/--approve, -c/--comment, or -r/--request-changes"
                 .to_owned(),
-        ))),
+        )),
     }
 }
 

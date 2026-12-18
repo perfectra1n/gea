@@ -19,13 +19,14 @@
 use std::path::Path;
 
 use clap::Args as ClapArgs;
+use gitea_core::Result;
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
-use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::PullRequest;
 
 use super::common;
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -74,12 +75,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
         let remote =
             crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten().ok_or_else(|| {
-                Error::new(ErrorKind::Usage(format!(
+                usage(format!(
                     "no git remote in this checkout points at {}, and that is where \
                      refs/pull/{}/head lives; add one with `git remote add upstream <url>`",
                     found.slug,
                     found.index()
-                )))
+                ))
             })?;
         checkout(&rt, args, &remote, &found.slug, &found.pr)
     })
@@ -182,11 +183,11 @@ fn fetch_head_commit(
                 return Ok(commit);
             }
         }
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "could not resolve the pull request's head commit (it may have just been \
              force-pushed); retry `gea pr checkout {}`",
             pr.number.get()
-        ))));
+        )));
     }
     let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
     if let Some(sha) = from_api {
@@ -195,11 +196,11 @@ fn fetch_head_commit(
             return Ok(commit);
         }
     }
-    Err(Error::new(ErrorKind::Usage(format!(
+    Err(usage(format!(
         "could not resolve the pull request's head commit: {remote} advertises no {pull_ref}, and \
          the commit the server reports for #{} is not in this checkout after fetching",
         pr.number.get()
-    ))))
+    )))
 }
 
 /// Fetching over an existing branch that has diverged loses commits. So the head is fetched
@@ -209,10 +210,10 @@ fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64)
     if git.is_ancestor(branch, head)? {
         return Ok(());
     }
-    Err(Error::new(ErrorKind::Usage(format!(
+    Err(usage(format!(
         "local branch {branch} already exists and has commits #{index} does not; pass -f to reset \
          it to the pull request's tip, or -b <name> to check out under another name"
-    ))))
+    )))
 }
 
 fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {

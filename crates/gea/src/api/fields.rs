@@ -27,7 +27,7 @@
 
 use std::io::Read;
 
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result, usage};
 use serde_json::{Map, Value};
 
 /// Which flag a field came from, i.e. whether its value is typed.
@@ -229,10 +229,6 @@ fn insert(root: &mut Value, name: &str, segments: &[Seg], value: Value, key: &st
 
 fn conflict(key: &str, name: &str) -> Error {
     usage(format!("{key:?} conflicts with an earlier field that set {name:?} to a different shape"))
-}
-
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
 }
 
 #[cfg(test)]

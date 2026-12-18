@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
-use gitea_core::error::Result;
+use gitea_core::error::{Result, usage};
 
 use crate::global::{self, GlobalOpts};
 use crate::{ABOUT, LONG_ABOUT};
@@ -234,12 +234,12 @@ fn remote_nudge_arg() -> clap::Arg {
 fn remote_nudge(given: Option<&str>) -> gitea_core::Error {
     let named = given.filter(|g| !g.is_empty());
     let example = named.map(|g| format!(" (you gave {g:?}, which is a git remote name)"));
-    gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+    usage(format!(
         "--remote is not supported here{}. -R/--repo takes owner/name, for example \
          `gea -R myorg/myrepo pr list`. To select a remote for this checkout, run \
          `gea repo set-default`. --remote is available on pr create, repo create, and repo fork.",
         example.unwrap_or_default()
-    )))
+    ))
 }
 
 /// True when clap refused the command line because of a `--remote` the command does not have.

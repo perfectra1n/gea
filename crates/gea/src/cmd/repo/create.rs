@@ -13,9 +13,9 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::Result;
 use gitea_core::context::git::{CloneSpec, PushSpec};
 use gitea_core::types::{RepoSlug, same_name};
-use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
     ObjectFormatName, Repository,
@@ -23,6 +23,7 @@ use gitea_model::{
 
 use crate::args::known_enum;
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -146,11 +147,8 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     }
 
     if let Some(template) = &args.from_template {
-        let (owner, name) = super::split_owner(template).ok_or_else(|| {
-            Error::new(ErrorKind::Usage(format!(
-                "--from-template wants owner/name, not {template:?}"
-            )))
-        })?;
+        let (owner, name) = super::split_owner(template)
+            .ok_or_else(|| usage(format!("--from-template wants owner/name, not {template:?}")))?;
         let body = GenerateRepoOption {
             name: slug.name.clone(),
             owner: slug.owner.clone(),
@@ -226,10 +224,10 @@ fn visibility(rt: &Runtime, args: &Args) -> Result<bool> {
         return Ok(false);
     }
     if !support::can_prompt(rt) {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "visibility is not guessed, and gea cannot ask ({}); pass --public or --private",
             support::interact::why_not_asked_rt(rt)
-        ))));
+        )));
     }
     let labels: Vec<String> = VISIBILITY.iter().map(|s| (*s).to_owned()).collect();
     Ok(support::interact::select(
@@ -281,10 +279,10 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
         // directory is a mess to undo, and a directory the user believed was a repository not
         // being one is worth knowing about.
         if git.git_dir()?.is_none() {
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "{} is not a git repository; run `git init` and make a commit there first",
                 source.display()
-            ))));
+            )));
         }
         if git.remote_exists(&args.remote)? {
             support::note(

@@ -23,7 +23,7 @@ use clap::ArgMatches;
 use futures::StreamExt;
 use gea_raw::PlannedRequest;
 use gitea_client::meta_types::{self, OpMeta, Produces};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Result, usage};
 use gitea_core::http::{Accept, Body, Part, Request};
 use gitea_core::types::RepoSlug;
 use serde_json::Value;
@@ -333,10 +333,6 @@ fn inner_of(kind: &'static meta_types::FieldKind) -> &'static project::FieldKind
         G::DateTime => &O::DateTime,
         _ => &O::Json,
     }
-}
-
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
 }
 
 #[cfg(test)]

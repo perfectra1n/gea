@@ -35,11 +35,12 @@ pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
+use gitea_core::Result;
 use gitea_core::context::git::GitCtx;
 use gitea_core::types::{RepoRef, RepoSlug};
-use gitea_core::{Error, ErrorKind, Result};
 
 use crate::cmd::support;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -126,11 +127,11 @@ pub async fn slug_from_arg(rt: &Runtime, api: &Api, arg: &str) -> Result<RepoSlu
             if let Some(host) = &r.host
                 && !host.eq_ignore_ascii_case(rt.host().as_str())
             {
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "{arg} names host {host}, but this command is talking to {}; add \
                      --host {host}",
                     rt.host()
-                ))));
+                )));
             }
             Ok(r.slug)
         }
@@ -138,7 +139,7 @@ pub async fn slug_from_arg(rt: &Runtime, api: &Api, arg: &str) -> Result<RepoSlu
         Err(_) if !arg.contains('/') && !arg.trim().is_empty() => {
             Ok(RepoSlug::new(support::me(api).await?, arg.trim()))
         }
-        Err(e) => Err(Error::new(ErrorKind::Usage(format!("{e}")))),
+        Err(e) => Err(usage(format!("{e}"))),
     }
 }
 

@@ -25,7 +25,7 @@
 use clap::{ArgMatches, Args as ClapArgs};
 use gitea_core::ErrorKind;
 use gitea_core::dry_run::{Withheld, WithheldRequest};
-use gitea_core::error::{Error, Result};
+use gitea_core::error::{Error, Result, usage};
 use gitea_core::http::Method;
 use gitea_core::web::session;
 use gitea_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential, WebResponse};
@@ -398,10 +398,6 @@ fn classify(resp: &WebResponse, path: &str) -> Result<()> {
         Some(m) => format!("{} {path}: {m}", resp.status.as_u16()),
         None => format!("{} {path}", resp.status),
     }))
-}
-
-fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
 }
 
 #[cfg(test)]
