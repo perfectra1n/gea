@@ -377,9 +377,6 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         JqCompile { .. } => "invalid --jq expression".to_owned(),
         Template { .. } => "invalid --template syntax".to_owned(),
-        PathNotFound { path, what } => {
-            format!("there is no {what} at {}", path.display())
-        }
         GitFailed { command, .. } => {
             format!("Git command failed: {}", first_words(command))
         }
@@ -1691,23 +1688,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(Line::note("tablerender prints buffered rows; remaining rows are printed automatically at the end.")),
 
-        PathNotFound { path, what } => a
-            .fact("path", path.display().to_string())
-            .fact("wanted for", *what)
-            .todo(Line::text(format!(
-                "check the path to the {what}."
-            )))
-            .todo(Line::step(1, format!("ls -l {}", path.display())))
-            .todo(
-                Line::text(
-                    "2. relative paths start at the current directory, not the repository root",
-                )
-                .hang(3),
-            )
-            .todo(Line::note(
-                "check wildcard matches; some shells pass an unmatched pattern as a literal filename.",
-            )),
-
         // git's stderr goes in whole, one physical line per physical line, rather than being
         // summarised. It is the only account of what happened, and the same rule that forbids
         // discarding a server message forbids discarding this.
@@ -2119,7 +2099,6 @@ mod tests {
             UnknownJsonField { .. } => "UnknownJsonField",
             JqCompile { .. } => "JqCompile",
             Template { .. } => "Template",
-            PathNotFound { .. } => "PathNotFound",
             GitFailed { .. } => "GitFailed",
             AgitRefused { .. } => "AgitRefused",
             UpdateAvailable { .. } => "UpdateAvailable",
@@ -2564,10 +2543,6 @@ mod tests {
                 col: Some(6),
             },
             Template { message: "unknown helper \"tablerowx\"".into(), line: 3 },
-            PathNotFound {
-                path: PathBuf::from("dist/gea-v1.2.3-linux.tar.gz"),
-                what: "release asset",
-            },
             GitFailed {
                 command: "git push origin HEAD:refs/for/main/my-topic".into(),
                 stderr: "remote: Permission to perf3ct/gea.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/gea.git/': The requested URL returned error: 403"
@@ -3399,19 +3374,6 @@ mod tests {
         assert!(!out.contains(" -R "), "{out}");
         assert!(!out.contains("--workflow names"), "{out}");
         insta::assert_snapshot!(out);
-    }
-
-    /// A local miss, next to `ResourceNotFound` above: they must not read alike, because they do
-    /// not mean alike.
-    #[test]
-    fn snapshot_path_not_found_is_local() {
-        insta::assert_snapshot!(snap(
-            ErrorKind::PathNotFound {
-                path: PathBuf::from("dist/gea-v1.2.3-linux.tar.gz"),
-                what: "release asset",
-            },
-            RequestCtx::default()
-        ));
     }
 
     /// Every line of git's stderr survives, one physical line each.

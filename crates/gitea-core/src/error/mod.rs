@@ -182,7 +182,6 @@ impl std::error::Error for Error {
             | UnknownJsonField { .. }
             | JqCompile { .. }
             | Template { .. }
-            | PathNotFound { .. }
             | GitFailed { .. }
             | AgitRefused { .. }
             | UpdateAvailable { .. }
@@ -980,18 +979,6 @@ pub enum ErrorKind {
         message: String,
         line: usize,
     },
-    /// A path the user named does not exist **on this machine**.
-    ///
-    /// Deliberately separate from [`ErrorKind::ResourceNotFound`], which is an API 404. The two
-    /// read almost identically and have nothing else in common: one is fixed with `ls`, the
-    /// other with `gea pr list`, and a script that treats "not on the server" and "not on my
-    /// disk" as the same condition will do the wrong thing with at least one of them. They also
-    /// carry different exit codes for exactly that reason.
-    PathNotFound {
-        path: PathBuf,
-        /// What it was wanted for — `release asset`, `--body-file`. Display only.
-        what: &'static str,
-    },
     /// A shelled-out `git` command failed.
     ///
     /// gea runs the real `git` rather than linking libgit2, so that a user's `insteadOf`
@@ -1063,13 +1050,7 @@ impl ErrorKind {
     /// against `gh` keep working: 0 success, 1 generic, 2 usage, 4 auth. Beyond that:
     /// 3 update available, 5 not found, 6 network, 7 server, 8 rate limited, 130 interrupted.
     ///
-    /// Four of these deserve their reasoning written down.
-    ///
-    /// [`ErrorKind::PathNotFound`] is **2, not 5**. 5 has one job — "the server does not have
-    /// it" — and a caller uses it to decide whether to create the thing. A local path that does
-    /// not exist is a mistake in the command line, caught before anything is sent, so it belongs
-    /// with `Usage` and friends. Collapsing the two would make 5 useless for the decision it
-    /// exists to support.
+    /// Several of these deserve their reasoning written down.
     ///
     /// [`ErrorKind::PaginationDidNotTerminate`] is **7, the server bucket**, even though the
     /// remedy on offer is `--limit N`. 7 and 2 answer different questions, and the one a script
@@ -1128,11 +1109,7 @@ impl ErrorKind {
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
-            Usage(_)
-            | UnknownJsonField { .. }
-            | JqCompile { .. }
-            | Template { .. }
-            | PathNotFound { .. } => 2,
+            Usage(_) | UnknownJsonField { .. } | JqCompile { .. } | Template { .. } => 2,
 
             NotAuthenticated { .. }
             | TokenRejected { .. }
@@ -1356,22 +1333,6 @@ mod tests {
         assert_eq!(e.exit_code(), 1);
         assert!(matches!(e.kind(), ErrorKind::Io(_)));
         assert!(e.to_string().contains("could not store the session: key must be a string"), "{e}");
-    }
-
-    #[test]
-    fn a_local_path_miss_is_a_usage_error_not_a_404() {
-        let local = ErrorKind::PathNotFound {
-            path: PathBuf::from("dist/gea.tar.gz"),
-            what: "release asset",
-        };
-        let remote = ErrorKind::ResourceNotFound {
-            kind: Resource::Release,
-            id: "v1".into(),
-            slug: None,
-            server_message: None,
-        };
-        assert_eq!(local.exit_code(), 2);
-        assert_eq!(remote.exit_code(), 5);
     }
 
     /// Bug this prevents: `gea upgrade --check` being unscriptable. "There is an update" has to

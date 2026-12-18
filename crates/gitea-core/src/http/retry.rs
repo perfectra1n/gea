@@ -279,7 +279,6 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | UnknownJsonField { .. }
         | JqCompile { .. }
         | Template { .. }
-        | PathNotFound { .. }
         | GitFailed { .. }
         | AgitRefused { .. }
         | UpdateAvailable { .. }
