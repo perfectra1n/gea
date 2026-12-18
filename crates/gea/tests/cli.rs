@@ -534,3 +534,20 @@ fn insecure_skip_tls_verify_is_accepted_and_warns_on_stderr_only() {
     );
     assert!(out.stdout.is_empty(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
 }
+
+/// `gea variable` shares its `--org`/`--user` flags with `gea secret`, so their help must name
+/// neither noun: a variable is not a secret, and help that says otherwise sends people looking
+/// for the wrong thing.
+#[test]
+fn variable_and_secret_scope_help_name_neither_noun_wrongly() {
+    let dir = tmp();
+    for verb in ["list", "set", "get", "delete"] {
+        let out = cmd(dir.path()).args(["variable", verb, "--help"]).output().expect("gea runs");
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(help.contains("--org") && help.contains("--user"), "variable {verb}: {help}");
+        assert!(!help.to_lowercase().contains("secret"), "variable {verb} says secret: {help}");
+    }
+    let out = cmd(dir.path()).args(["secret", "list", "--help"]).output().expect("gea runs");
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--org") && help.contains("--user"), "secret list: {help}");
+}
