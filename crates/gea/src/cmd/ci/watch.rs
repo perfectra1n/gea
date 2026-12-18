@@ -22,7 +22,8 @@ use gitea_model::ActionWorkflowRun;
 use super::target::{self, Resolved};
 use super::view::names;
 use super::{WatchArgs, no_runs_error, no_runs_message, report, select, sha7};
-use crate::cmd::run::{is_finished, outcome, warn_if_actions_disabled};
+use crate::args::ActionsOutcome;
+use crate::cmd::run::{outcome, warn_if_actions_disabled};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -128,7 +129,7 @@ where
                 }
             }
             seen = Some(now);
-            if selected.iter().all(|r| is_finished(&r.status)) {
+            if selected.iter().all(|r| r.run_status().is_finished()) {
                 return Ok(runs);
             }
         }

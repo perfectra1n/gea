@@ -76,22 +76,9 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
-use crate::cmd::ci::job_failed;
+use crate::args::{ActionsOutcome, Conclusion, RunStatusFilter};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
-
-/// Values the runs and jobs endpoints accept for `status`. Gitea maps each onto its own internal
-/// states, and anything else is a 400 — so this list is the server's, not a guess at it.
-const STATUSES: &[&str] = &[
-    "queued",
-    "waiting",
-    "in_progress",
-    "completed",
-    "success",
-    "failure",
-    "cancelled",
-    "skipped",
-];
 
 /// How many job logs [`print_logs`] fetches at once.
 ///
@@ -141,8 +128,8 @@ pub struct ListArgs {
     #[arg(long, value_name = "FILE")]
     pub workflow: Option<String>,
     /// Only runs with this status or conclusion
-    #[arg(long, value_name = "STATUS", value_parser = STATUSES.to_vec())]
-    pub status: Option<String>,
+    #[arg(long, value_name = "STATUS", value_enum)]
+    pub status: Option<RunStatusFilter>,
     /// Only runs triggered by this event, e.g. `push`, `workflow_dispatch`
     #[arg(long, value_name = "EVENT")]
     pub event: Option<String>,
@@ -317,7 +304,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
             support::note(rt.term(), &note);
         }
     }
-    if runs.iter().any(|r| is_queued(&r.status)) {
+    if runs.iter().any(|r| r.run_status().is_queued()) {
         support::note(
             rt.term(),
             "some runs are waiting for a runner. `gea run view <id>` names the labels each job \
@@ -377,7 +364,7 @@ async fn fetch_runs(
                 branch: args.branch.clone(),
                 event: args.event.clone(),
                 head_sha: args.commit.clone(),
-                status: args.status.clone(),
+                status: args.status.map(|s| s.as_query().to_owned()),
                 limit: page_size,
                 ..Default::default()
             };
@@ -389,7 +376,7 @@ async fn fetch_runs(
                 branch: args.branch.clone(),
                 event: args.event.clone(),
                 head_sha: args.commit.clone(),
-                status: args.status.clone(),
+                status: args.status.map(|s| s.as_query().to_owned()),
                 limit: page_size,
                 ..Default::default()
             };
@@ -464,7 +451,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     )?;
 
     // Only when something is actually stuck, because it costs requests.
-    if jobs.iter().any(|j| is_queued(&j.status)) {
+    if jobs.iter().any(|j| j.run_status().is_queued()) {
         for line in diagnose_waiting(api, slug, &jobs).await {
             support::note(rt.term(), &line);
         }
@@ -481,10 +468,10 @@ fn exit_status(
     run: &ActionWorkflowRun,
     jobs: &[ActionWorkflowJob],
 ) -> Result<()> {
-    if !wanted || run.conclusion == "success" {
+    if !wanted || run.conclusion() == Conclusion::Success {
         return Ok(());
     }
-    if !is_finished(&run.status) {
+    if !run.run_status().is_finished() {
         return Err(support::usage(format!(
             "run {} has not finished yet (status {}); --exit-status reports a conclusion, so \
              either wait for it with `gea run watch {} --exit-status` or drop the flag",
@@ -495,7 +482,11 @@ fn exit_status(
         slug: Some(slug.to_string()),
         run: run.id.to_string(),
         conclusion: run.conclusion.clone(),
-        failed_jobs: jobs.iter().filter(|j| job_failed(j)).map(|j| j.name.clone()).collect(),
+        failed_jobs: jobs
+            .iter()
+            .filter(|j| j.conclusion().is_failure())
+            .map(|j| j.name.clone())
+            .collect(),
         url: Some(run.html_url.clone()).filter(|u| !u.is_empty()),
     }))
 }
@@ -686,7 +677,7 @@ fn logged_jobs(
 ) -> Vec<&ActionWorkflowJob> {
     jobs.iter()
         .filter(|j| only.is_none_or(|id| j.id == id))
-        .filter(|j| !failed_only || job_failed(j))
+        .filter(|j| !failed_only || j.conclusion().is_failure())
         .collect()
 }
 
@@ -830,7 +821,7 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
     let mut announced_wait = false;
 
     loop {
-        if is_finished(&run.status) {
+        if run.run_status().is_finished() {
             support::note(
                 rt.term(),
                 &format!(
@@ -846,7 +837,7 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 
         // Diagnose once, not every poll: a run waiting on a label nobody offers will still be
         // waiting on the next poll, and repeating the explanation every three seconds is noise.
-        if !announced_wait && is_queued(&run.status) {
+        if !announced_wait && run.run_status().is_queued() {
             let jobs = fetch_jobs(api, slug, run.id).await?;
             for line in diagnose_waiting(api, slug, &jobs).await {
                 support::note(rt.term(), &line);
@@ -884,7 +875,7 @@ async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> 
             ]);
         }
     })?;
-    if jobs.iter().any(|j| is_queued(&j.status)) {
+    if jobs.iter().any(|j| j.run_status().is_queued()) {
         for line in diagnose_waiting(api, slug, &jobs).await {
             support::note(rt.term(), &line);
         }
@@ -1052,8 +1043,11 @@ pub(crate) async fn diagnose_waiting(
     jobs: &[ActionWorkflowJob],
 ) -> Vec<String> {
     let (runners, unseen) = candidate_runners(api, slug).await;
-    let mut lines: Vec<String> =
-        jobs.iter().filter(|j| is_queued(&j.status)).map(|j| explain_job(j, &runners)).collect();
+    let mut lines: Vec<String> = jobs
+        .iter()
+        .filter(|j| j.run_status().is_queued())
+        .map(|j| explain_job(j, &runners))
+        .collect();
     // Only worth saying when nothing matched: if a runner could take the job, what we could not
     // see does not change the answer.
     if !unseen.is_empty() && lines.iter().any(|l| l.contains("no runner matches")) {
@@ -1124,20 +1118,6 @@ pub(crate) async fn warn_if_actions_disabled(rt: &Runtime, api: &Api, slug: &Rep
 }
 
 // ----------------------------------------------------------------------------------- helpers
-
-/// The run or job has reached an end state. Gitea says so with `status: completed`; the
-/// conclusion then says which end.
-pub(crate) fn is_finished(status: &str) -> bool {
-    status == "completed"
-}
-
-/// Statuses that mean "nothing has picked this up yet" — the state a missing runner label
-/// produces, and the one this module goes out of its way to explain. `queued` is Gitea's name
-/// for a job waiting on a runner; `waiting` is one blocked on something else (an approval, a
-/// `needs:`), which is still worth a diagnosis because it is still not moving.
-pub(crate) fn is_queued(status: &str) -> bool {
-    matches!(status, "queued" | "waiting" | "pending")
-}
 
 /// What to print in a STATUS column: how it ended when it has ended, where it is otherwise.
 pub(crate) fn outcome<'a>(status: &'a str, conclusion: &'a str) -> &'a str {
@@ -1266,7 +1246,7 @@ mod tests {
             Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9,"status":"queued"}]}"#),
         ));
         let args = ListArgs {
-            status: Some("queued".into()),
+            status: Some(RunStatusFilter::Queued),
             event: Some("push".into()),
             branch: Some("main".into()),
             commit: Some("deadbeef".into()),
@@ -1456,7 +1436,7 @@ mod tests {
         ));
         let api = api_for(fake.clone());
         let run = api.run().view("o", "r", 7).await.unwrap();
-        assert!(is_finished(&run.status));
+        assert!(run.run_status().is_finished());
         let err = exit_status(true, &RepoSlug::new("o", "r"), &run, &[]).unwrap_err();
         assert_eq!(err.exit_code(), 1, "{err}");
         assert_eq!(fake.call_count(), 1);
@@ -1863,7 +1843,6 @@ mod tests {
         assert_eq!(outcome("queued", ""), "queued");
         assert_eq!(workflow_file("ci.yml@refs/heads/main"), "ci.yml");
         assert_eq!(workflow_file("ci.yml"), "ci.yml");
-        assert!(is_queued("queued") && is_queued("waiting") && !is_queued("in_progress"));
     }
 
     #[test]

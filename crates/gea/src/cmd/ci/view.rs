@@ -11,8 +11,9 @@ use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::target::{CiState, Resolved, ci_state};
 use super::{select, sha7};
+use crate::args::ActionsOutcome;
 use crate::cmd::run::{
-    LOG_CONCURRENCY, diagnose_waiting, duration, fetch_jobs, is_queued, outcome, workflow_file,
+    LOG_CONCURRENCY, diagnose_waiting, duration, fetch_jobs, outcome, workflow_file,
 };
 use crate::output::Term;
 use crate::output::color::{display_width, paint};
@@ -37,11 +38,6 @@ impl<'a> RunView<'a> {
     pub(crate) fn bare(run: &'a ActionWorkflowRun) -> Self {
         Self { run, failed_jobs: Vec::new(), waiting: Vec::new(), superseded: false }
     }
-}
-
-/// A job that ended badly — the same three words that make a run [`CiState::Failed`].
-pub(crate) fn job_failed(job: &ActionWorkflowJob) -> bool {
-    matches!(job.conclusion.as_str(), "failure" | "cancelled" | "timed_out")
 }
 
 /// Fetch what the view prints under each run, [`LOG_CONCURRENCY`] runs at a time and in
@@ -72,11 +68,11 @@ async fn detail<'a>(
     match ci_state(run) {
         CiState::Failed => {
             let jobs = fetch_jobs(api, slug, run.id).await?;
-            view.failed_jobs = jobs.into_iter().filter(job_failed).collect();
+            view.failed_jobs = jobs.into_iter().filter(|j| j.conclusion().is_failure()).collect();
         }
         CiState::Pending if diagnose => {
             let jobs = fetch_jobs(api, slug, run.id).await?;
-            if jobs.iter().any(|j| is_queued(&j.status)) {
+            if jobs.iter().any(|j| j.run_status().is_queued()) {
                 view.waiting = diagnose_waiting(api, slug, &jobs).await;
             }
         }

@@ -42,7 +42,7 @@ use gitea_core::context::{RepoContext, RepoSource};
 use gitea_core::error::FailedCheck;
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{CombinedStatus, CommitStatus};
+use gitea_model::{CombinedStatus, CommitStatus, CommitStatusState};
 
 use super::common;
 use crate::cmd::run_ref::parse_run_url;
@@ -298,10 +298,10 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
     }
     let mut pending = false;
     for check in &status.statuses {
-        match check.status.as_str() {
-            "failure" | "error" => return Verdict::Failed,
-            "pending" | "" => pending = true,
-            _ => {}
+        match tally(check) {
+            Tally::Failed => return Verdict::Failed,
+            Tally::Pending => pending = true,
+            Tally::Passed | Tally::Skipped => {}
         }
     }
     if pending { Verdict::Pending } else { Verdict::Passed }
@@ -343,19 +343,14 @@ fn failed_checks(status: &CombinedStatus) -> Vec<FailedCheck> {
     status
         .statuses
         .iter()
-        .filter(|c| matches!(c.status.as_str(), "failure" | "error"))
+        .filter(|c| tally(c) == Tally::Failed)
         .map(|c| FailedCheck::new(display_name(c), Some(c.target_url.clone())))
         .collect()
 }
 
 /// The checks still running, by name — what `ChecksPending` prints under `still running`.
 fn pending_names(status: &CombinedStatus) -> Vec<String> {
-    status
-        .statuses
-        .iter()
-        .filter(|c| matches!(c.status.as_str(), "pending" | ""))
-        .map(display_name)
-        .collect()
+    status.statuses.iter().filter(|c| tally(c) == Tally::Pending).map(display_name).collect()
 }
 
 pub(crate) fn render(status: &CombinedStatus, term: &Term) -> String {
@@ -389,11 +384,13 @@ enum Tally {
     Skipped,
 }
 
+/// How one check counts. An empty status is Gitea's "queued but not started", so it is pending.
 fn tally(check: &CommitStatus) -> Tally {
-    match check.status.as_str() {
-        "failure" | "error" => Tally::Failed,
-        "pending" | "" => Tally::Pending,
-        "skipped" => Tally::Skipped,
+    match &check.status {
+        CommitStatusState::Failure | CommitStatusState::Error => Tally::Failed,
+        CommitStatusState::Pending => Tally::Pending,
+        CommitStatusState::Unknown(s) if s.is_empty() => Tally::Pending,
+        CommitStatusState::Skipped => Tally::Skipped,
         _ => Tally::Passed,
     }
 }
@@ -465,20 +462,18 @@ fn display_name(check: &CommitStatus) -> String {
 
 /// The state as a word `autocolor` recognises.
 fn state_word(check: &CommitStatus) -> String {
-    match check.status.as_str() {
+    match tally(check) {
         // An empty status is Gitea's "queued but not started", and printing nothing there makes
         // the row look truncated.
-        "" => "pending".to_owned(),
-        other => other.to_owned(),
+        Tally::Pending => CommitStatusState::Pending.to_string(),
+        Tally::Passed | Tally::Failed | Tally::Skipped => check.status.to_string(),
     }
 }
 
 fn summary(status: &CombinedStatus) -> String {
     let total = status.statuses.len();
-    let failed =
-        status.statuses.iter().filter(|c| matches!(c.status.as_str(), "failure" | "error")).count();
-    let pending =
-        status.statuses.iter().filter(|c| matches!(c.status.as_str(), "pending" | "")).count();
+    let failed = status.statuses.iter().filter(|c| tally(c) == Tally::Failed).count();
+    let pending = status.statuses.iter().filter(|c| tally(c) == Tally::Pending).count();
     match verdict(status) {
         Verdict::None => "none configured".to_owned(),
         Verdict::Passed => format!("all {total} passed"),

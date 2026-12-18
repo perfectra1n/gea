@@ -38,9 +38,10 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{ActionWorkflowRun, PullRequest};
 
+use crate::args::ActionsOutcome;
 use crate::args::StateFilter;
 use crate::cmd::pr::common;
-use crate::cmd::run::{is_finished, workflow_file};
+use crate::cmd::run::workflow_file;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -497,13 +498,16 @@ pub(crate) enum CiState {
 /// Classify one run. The exit-code mapping (`CiFailed`/`CiPending`) and the listing order both
 /// read this, so they cannot disagree about what "failed" means.
 pub(crate) fn ci_state(run: &ActionWorkflowRun) -> CiState {
-    if !is_finished(&run.status) {
+    if !run.run_status().is_finished() {
         return CiState::Pending;
     }
-    match run.conclusion.as_str() {
-        "failure" | "cancelled" | "timed_out" => CiState::Failed,
-        "success" | "skipped" => CiState::Passed,
-        _ => CiState::Other,
+    let conclusion = run.conclusion();
+    if conclusion.is_failure() {
+        CiState::Failed
+    } else if conclusion.is_passing() {
+        CiState::Passed
+    } else {
+        CiState::Other
     }
 }
 

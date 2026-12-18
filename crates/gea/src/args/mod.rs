@@ -9,6 +9,8 @@
 //! Values that mean something to the API itself (ids, `RepoSlug`, `HexColor`) live in
 //! `gitea_core::types` instead; this module holds the grammar of `gea`'s own flags.
 
+pub mod actions;
 pub mod state;
 
+pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter};

@@ -33,8 +33,6 @@ pub(crate) mod target;
 mod view;
 mod watch;
 
-pub(crate) use view::job_failed;
-
 use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};

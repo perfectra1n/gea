@@ -13,8 +13,9 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::target::{self, CiState, Resolved, ci_state};
-use super::view::{self, RunView, job_failed};
+use super::view::{self, RunView};
 use super::{LogsArgs, advice_slug, no_runs, select, sha7};
+use crate::args::ActionsOutcome;
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support;
@@ -99,7 +100,7 @@ pub(crate) async fn pick<'a>(
         Some(r) => Ok(vec![pick_job(&pairs, job_of, describe, r)?.clone()]),
         None if all => Ok(pairs),
         None => {
-            pairs.retain(|(_, j)| job_failed(j));
+            pairs.retain(|(_, j)| j.conclusion().is_failure());
             Ok(pairs)
         }
     }
