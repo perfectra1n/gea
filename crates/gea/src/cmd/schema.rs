@@ -76,6 +76,7 @@ pub const SCHEMA: &[(&str, Fields)] = &[
     ("issue reopen", Fields::Table(f::FIELDS_ISSUE)),
     ("issue unpin", Fields::Table(f::FIELDS_ISSUE)),
     ("issue view", Fields::Table(f::FIELDS_ISSUE)),
+    ("label clone", Fields::Table(f::FIELDS_LABEL)),
     ("label create", Fields::Table(f::FIELDS_LABEL)),
     ("label delete", Fields::Table(f::FIELDS_LABEL)),
     ("label edit", Fields::Table(f::FIELDS_LABEL)),

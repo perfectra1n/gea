@@ -5,11 +5,11 @@ use std::str::FromStr;
 
 use gitea_client::Api;
 use gitea_core::Result;
+use gitea_core::config::HostKey;
 use gitea_core::error::usage;
 use gitea_core::types::{RepoRef, RepoSlug};
 
 use super::Refusal;
-use crate::runtime::Runtime;
 
 /// A repository argument: `name`, `owner/name`, `host/owner/name`, or a URL, as typed.
 ///
@@ -48,24 +48,23 @@ impl RepoArg {
         &self.name
     }
 
-    /// The repository this names, on the host `rt` talks to.
+    /// The repository this names, on `host`, the host the command talks to.
     ///
     /// A bare `name` belongs to `default`, and only [`DefaultOwner::Me`] costs a request. A host
     /// that is not the one the client is pointed at is a usage error rather than a silent request
     /// to the wrong instance: one client speaks to one host.
     pub async fn complete(
         &self,
-        rt: &Runtime,
+        host: &HostKey,
         api: &Api,
         default: DefaultOwner<'_>,
     ) -> Result<RepoSlug> {
-        if let Some(host) = &self.host
-            && !host.eq_ignore_ascii_case(rt.host().as_str())
+        if let Some(named) = &self.host
+            && !named.eq_ignore_ascii_case(host.as_str())
         {
             return Err(usage(format!(
-                "{} names host {host}, but this command is talking to {}; add --host {host}",
-                self.typed,
-                rt.host()
+                "{} names host {named}, but this command is talking to {host}; add --host {named}",
+                self.typed
             )));
         }
         let owner = match (&self.owner, default) {
@@ -89,12 +88,9 @@ impl FromStr for RepoArg {
                 name: r.slug.name,
             }),
             // No `/` at all: a bare repository name, whose owner `complete` supplies.
-            Err(_) if !s.contains('/') && !s.trim().is_empty() => Ok(Self {
-                typed: s.to_owned(),
-                host: None,
-                owner: None,
-                name: s.trim().to_owned(),
-            }),
+            Err(_) if !s.contains('/') && !s.trim().is_empty() => {
+                Ok(Self { typed: s.to_owned(), host: None, owner: None, name: s.trim().to_owned() })
+            }
             Err(e) => Err(Refusal::new(e.to_string())),
         }
     }
@@ -131,6 +127,34 @@ mod tests {
             parts("https://h.example/me/gea.git"),
             (some("h.example"), some("me"), "gea".to_owned())
         );
+    }
+
+    async fn complete(arg: &str, default: DefaultOwner<'_>) -> Result<RepoSlug> {
+        let arg: RepoArg = arg.parse().expect("a repository");
+        let host = HostKey::parse("git.example.org").expect("a host");
+        // No request is answered: a test that needed `GET /user` would fail.
+        let api = crate::cmd::support::testing::api(std::sync::Arc::new(
+            gitea_core::http::FakeTransport::new(),
+        ));
+        arg.complete(&host, &api, default).await
+    }
+
+    #[tokio::test]
+    async fn a_bare_name_takes_the_default_owner_and_a_named_one_is_kept() {
+        let org = DefaultOwner::Org("acme");
+        assert_eq!(complete("anvil", org).await.unwrap(), RepoSlug::new("acme", "anvil"));
+        assert_eq!(complete("them/anvil", org).await.unwrap(), RepoSlug::new("them", "anvil"));
+        let here = complete("GIT.example.org/them/anvil", DefaultOwner::Me).await.unwrap();
+        assert_eq!(here, RepoSlug::new("them", "anvil"));
+    }
+
+    /// Bug this prevents: a repository named on another instance quietly read as the same
+    /// `owner/name` on this one.
+    #[tokio::test]
+    async fn another_host_is_refused() {
+        let e = complete("other.example/them/anvil", DefaultOwner::Me).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("add --host other.example"), "{e}");
     }
 
     #[test]

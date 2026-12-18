@@ -23,8 +23,8 @@ pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::Refusal;
 pub use repo::{DefaultOwner, RepoArg};
 pub use select::{PrRef, PrSelector};
-pub use user::{UserArg, resolve_users};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
+pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
 
 #[cfg(test)]

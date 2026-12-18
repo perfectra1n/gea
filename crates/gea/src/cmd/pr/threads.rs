@@ -41,8 +41,8 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 
 use super::common;
-use crate::args::{PrRef, PrSelector};
 use super::diff::sanitize;
+use crate::args::{PrRef, PrSelector};
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -612,7 +612,10 @@ mod tests {
         );
         let url = CommentRef::parse("https://git.example.org/o/r/pulls/42#issuecomment-7").unwrap();
         assert_eq!(url.id, CommentId::new(7));
-        assert_eq!(url.pr_url.as_ref().map(PrSelector::as_str), Some("https://git.example.org/o/r/pulls/42"));
+        assert_eq!(
+            url.pr_url.as_ref().map(PrSelector::as_str),
+            Some("https://git.example.org/o/r/pulls/42")
+        );
         for bad in ["abc", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"] {
             assert_eq!(CommentRef::parse(bad).unwrap_err().exit_code(), 2, "{bad}");
         }

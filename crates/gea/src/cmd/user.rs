@@ -31,13 +31,13 @@ use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::{Auth, Credentials, RetryPolicy};
-use gitea_core::types::{RepoRef, RepoSlug};
+use gitea_core::types::RepoSlug;
 use gitea_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
     Repository, User,
 };
 
-use crate::args::UserArg;
+use crate::args::{DefaultOwner, RepoArg, UserArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
@@ -205,7 +205,7 @@ pub struct UserArgs {
 pub struct RepoArgs {
     /// The repository as `owner/name`; defaults to the one you are in
     #[arg(value_name = "REPO")]
-    pub repo: Option<RepoRef>,
+    pub repo: Option<RepoArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -731,7 +731,7 @@ async fn star(
     args: &RepoArgs,
     add: bool,
 ) -> Result<()> {
-    let slug = target_repo(rt, globals, args)?;
+    let slug = target_repo(rt, globals, api, args).await?;
     if add {
         api.user().current_put_star(&slug.owner, &slug.name).await?;
         support::note(rt.term(), &format!("starred {slug}"));
@@ -782,7 +782,7 @@ async fn watch(
     args: &RepoArgs,
     add: bool,
 ) -> Result<()> {
-    let slug = target_repo(rt, globals, args)?;
+    let slug = target_repo(rt, globals, api, args).await?;
     if add {
         let info = api.user().current_put_subscription(&slug.owner, &slug.name).await?;
         support::note(
@@ -804,9 +804,14 @@ async fn watch(
 }
 
 /// The repository a star/watch acts on: the argument, then `-R`, then the checkout.
-fn target_repo(rt: &Runtime, globals: &GlobalOpts, args: &RepoArgs) -> Result<RepoSlug> {
+async fn target_repo(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RepoArgs,
+) -> Result<RepoSlug> {
     match &args.repo {
-        Some(r) => Ok(r.slug.clone()),
+        Some(r) => r.complete(rt.host(), api, DefaultOwner::Me).await,
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }
@@ -860,8 +865,8 @@ mod tests {
         testing::clear();
         crate::session::begin(&GlobalOpts::default());
     }
-    use gitea_core::http::transport::Canned;
     use gitea_core::http::FakeTransport;
+    use gitea_core::http::transport::Canned;
     use gitea_core::types::ids::KeyId;
     use std::sync::Arc;
 

@@ -295,7 +295,6 @@ impl Cx {
     pub fn ask(&self, flag: &str, message: &str) -> Result<String> {
         support::interact::ask(support::interact::Needed::Flag(flag), message, None)
     }
-
 }
 
 /// Where a title and a body came from on the command line.

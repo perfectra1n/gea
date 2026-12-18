@@ -84,7 +84,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                             .to_owned(),
                     ));
                 }
-                let slug = dest.complete(&rt, &api, DefaultOwner::Me).await?;
+                let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
                 remote_sync(&rt, &api, &slug, args.branch.as_deref(), args.merge).await
             }
             None => local_sync(&rt, globals, &api, args).await,
@@ -154,7 +154,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     // is — which in a fork clone is `upstream`, thanks to remote-name scoring. That is exactly the
     // repository a `gea pr create` here would target, so the two commands agree by construction.
     let base = match &args.source {
-        Some(s) => s.complete(rt, api, DefaultOwner::Me).await?,
+        Some(s) => s.complete(rt.host(), api, DefaultOwner::Me).await?,
         None => rt.repo(globals)?.slug.clone(),
     };
     let remote = super::remote_for(rt, &base)?.ok_or_else(|| {
@@ -306,7 +306,10 @@ mod tests {
         let h =
             <Harness as clap::Parser>::try_parse_from(["gea", "me/proj", "-f"]).expect("parses");
         assert!(h.args.force);
-        assert_eq!(h.args.destination.as_ref().map(ToString::to_string).as_deref(), Some("me/proj"));
+        assert_eq!(
+            h.args.destination.as_ref().map(ToString::to_string).as_deref(),
+            Some("me/proj")
+        );
         // `--merge` only makes sense on the server.
         assert!(<Harness as clap::Parser>::try_parse_from(["gea", "--merge"]).is_err());
     }

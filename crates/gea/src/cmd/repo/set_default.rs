@@ -92,7 +92,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.repo {
             Some(arg) => {
                 let api = support::api(&rt);
-                let slug = arg.complete(&rt, &api, DefaultOwner::Me).await?;
+                let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
                 record(&rt, &candidates, &slug)
             }
             None => pick(&rt, &candidates),

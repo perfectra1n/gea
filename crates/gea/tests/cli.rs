@@ -810,3 +810,29 @@ fn refused_values_keep_their_error() {
         }
     }
 }
+
+/// Bug this prevents: `gea user star other.example/o/r` dropping the host it was given and starring
+/// `o/r` on whichever instance the command talks to. A repository named on another host is refused
+/// before any request, as `repo view` always refused it.
+#[test]
+fn a_repository_on_another_host_is_refused() {
+    let dir = tmp();
+    let commands: &[&[&str]] = &[
+        &["user", "star", "other.example/o/r"],
+        &["user", "unwatch", "https://other.example/o/r"],
+        &["label", "clone", "other.example/o/r"],
+        &["team", "repo", "add", "acme", "devs", "other.example/acme/anvil"],
+    ];
+    for argv in commands {
+        let out = cmd(dir.path())
+            .env("GEA_HOST", "http://127.0.0.1:1")
+            .env("GEA_TOKEN", "t")
+            .args(["-R", "o/r"])
+            .args(argv.iter())
+            .output()
+            .expect("gea runs");
+        let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+        assert_eq!(out.status.code(), Some(2), "{argv:?}:\n{stderr}");
+        assert!(stderr.contains("names host other.example"), "{argv:?}:\n{stderr}");
+    }
+}

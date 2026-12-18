@@ -158,7 +158,6 @@ pub fn missing(flag: &str, what: &str) -> Error {
     usage(format!("{what} is required; pass {flag} when prompting is unavailable"))
 }
 
-
 /// Open a URL in the user's browser, honouring `gea config get browser` and `$BROWSER`.
 ///
 /// **Detached**, so `gea pr view --web` returns immediately instead of blocking until the

@@ -22,9 +22,10 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::Result;
-use gitea_core::types::{HexColor, RepoRef, RepoSlug};
+use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
 
+use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::issue::shared::{self, Cx, LabelPatch, LabelScope, Out, label_chip};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -158,8 +159,8 @@ pub struct DeleteArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CloneArgs {
     /// Repository to copy labels from
-    #[arg(value_name = "OWNER/NAME", value_parser = clap::value_parser!(RepoRef))]
-    pub source: RepoRef,
+    #[arg(value_name = "OWNER/NAME")]
+    pub source: RepoArg,
 
     #[command(flatten)]
     pub scope: ScopeArgs,
@@ -196,7 +197,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(&cx, &scope, a).await,
             Cmd::Edit(a) => edit(&cx, &scope, a).await,
             Cmd::Delete(a) => delete(&cx, &scope, a).await,
-            Cmd::Clone(a) => clone_from(&cx, &scope, a).await,
+            Cmd::Clone(a) => {
+                let source = a.source.complete(rt.host(), &cx.api, DefaultOwner::Me).await?;
+                clone_from(&cx, &scope, &source, a).await
+            }
         }
     })
 }
@@ -367,8 +371,7 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- clone
 
-async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
-    let source = RepoSlug::new(a.source.slug.owner.clone(), a.source.slug.name.clone());
+async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArgs) -> Result<()> {
     let from = shared::all_labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
     if from.is_empty() {
         support::note(&cx.term, &format!("{source} has no labels to copy"));
@@ -703,7 +706,8 @@ mod tests {
             scope: ScopeArgs { org: None },
             overwrite: false,
         };
-        clone_from(&cx, &LabelScope::Repo(slug()), &args).await.unwrap();
+        let source = RepoSlug::new("gitea", "gitea");
+        clone_from(&cx, &LabelScope::Repo(slug()), &source, &args).await.unwrap();
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/labels");
         assert_eq!(posts.len(), 1, "only the label that did not already exist");

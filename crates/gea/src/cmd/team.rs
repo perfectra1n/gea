@@ -31,11 +31,11 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
-use gitea_core::types::RepoRef;
+use gitea_core::types::{RepoSlug, same_name};
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
-use crate::args::known_enum;
+use crate::args::{DefaultOwner, RepoArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
@@ -201,7 +201,7 @@ pub struct TeamRepoArgs {
     pub team: String,
     /// The repository, as `name` or `owner/name`
     #[arg(value_name = "REPO")]
-    pub repo: String,
+    pub repo: RepoArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -546,11 +546,14 @@ async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArg
 }
 
 async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
     // `PUT /teams/{id}/repos/{org}/{repo}` names the owner separately, and a team can only reach
     // repositories of its *own* organization — so a bare `name` is completed with the org, and an
-    // `owner/name` that disagrees is a mistake worth catching here rather than as a 404.
-    let (owner, name) = split_repo(&args.repo, &args.org)?;
+    // `owner/name` that disagrees is a mistake worth catching here rather than as a 404. Checked
+    // before the team is looked up, since it needs nothing but the command line.
+    let slug = args.repo.complete(rt.host(), api, DefaultOwner::Org(&args.org)).await?;
+    in_org(&slug, &args.repo, &args.org)?;
+    let (owner, name) = (slug.owner, slug.name);
+    let team = resolve(api, &args.org, &args.team).await?;
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));
@@ -561,20 +564,16 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     Ok(())
 }
 
-/// `name` or `owner/name`, where the owner must be the organization.
-fn split_repo(given: &str, org: &str) -> Result<(String, String)> {
-    if !given.contains('/') {
-        return Ok((org.to_owned(), given.to_owned()));
+/// Refuse a repository from outside the organization: a team can only be given its own.
+fn in_org(slug: &RepoSlug, given: &RepoArg, org: &str) -> Result<()> {
+    if same_name(&slug.owner, org) {
+        return Ok(());
     }
-    let repo_ref: RepoRef = given.parse().map_err(|e| support::usage(format!("{e}")))?;
-    if !repo_ref.slug.owner.eq_ignore_ascii_case(org) {
-        return Err(support::usage(format!(
-            "{given} belongs to {}, but a team can only be given access to its own \
-             organization's repositories ({org})",
-            repo_ref.slug.owner
-        )));
-    }
-    Ok((repo_ref.slug.owner, repo_ref.slug.name))
+    Err(support::usage(format!(
+        "{given} belongs to {}, but a team can only be given access to its own \
+         organization's repositories ({org})",
+        slug.owner
+    )))
 }
 
 #[cfg(test)]
@@ -729,12 +728,15 @@ mod tests {
     /// different owner — which the API would answer with a bare 404.
     #[test]
     fn a_team_repository_must_belong_to_the_teams_organization() {
-        assert_eq!(split_repo("anvil", "acme").unwrap(), ("acme".to_owned(), "anvil".to_owned()));
-        assert_eq!(
-            split_repo("acme/anvil", "acme").unwrap(),
-            ("acme".to_owned(), "anvil".to_owned())
-        );
-        let e = split_repo("other/anvil", "acme").unwrap_err();
+        let check = |given: &str| {
+            let given: RepoArg = given.parse().expect("a repository");
+            // An owner on the command line is used as given, and a bare name takes the org's.
+            let owner = given.owner().unwrap_or("acme");
+            in_org(&RepoSlug::new(owner, given.name()), &given, "acme")
+        };
+        assert!(check("anvil").is_ok());
+        assert!(check("ACME/anvil").is_ok());
+        let e = check("other/anvil").unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("its own"), "{e}");
     }

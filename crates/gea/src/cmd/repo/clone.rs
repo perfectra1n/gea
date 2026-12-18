@@ -61,7 +61,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = args.repo.complete(&rt, &api, DefaultOwner::Me).await?;
+        let slug = args.repo.complete(rt.host(), &api, DefaultOwner::Me).await?;
         let repo = api.repo().get(&slug.owner, &slug.name).await?;
         clone(&rt, args, &slug, &repo)
     })
