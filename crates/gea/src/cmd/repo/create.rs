@@ -21,6 +21,7 @@ use gitea_model::{
     ObjectFormatName, Repository,
 };
 
+use crate::args::known_enum;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -95,12 +96,12 @@ pub struct Args {
     pub mirror_from: Option<String>,
 
     /// Git object format. Gitea-only, and permanent
-    #[arg(long, value_name = "FORMAT", value_parser = ObjectFormatName::KNOWN.to_vec())]
-    pub object_format: Option<String>,
+    #[arg(long, value_name = "FORMAT", value_parser = known_enum::<ObjectFormatName>())]
+    pub object_format: Option<ObjectFormatName>,
 
     /// Signature trust model. Gitea-only, and permanent
-    #[arg(long, value_name = "MODEL", value_parser = CreateRepoOptionTrustModel::KNOWN.to_vec())]
-    pub trust_model: Option<String>,
+    #[arg(long, value_name = "MODEL", value_parser = known_enum::<CreateRepoOptionTrustModel>())]
+    pub trust_model: Option<CreateRepoOptionTrustModel>,
 
     /// Name of the initial branch
     #[arg(long, value_name = "BRANCH")]
@@ -206,8 +207,8 @@ pub(crate) fn repo_option(args: &Args, name: &str, private: bool) -> CreateRepoO
         gitignores: args.gitignore.clone(),
         license: args.license.clone(),
         default_branch: args.default_branch.clone(),
-        object_format_name: args.object_format.as_deref().map(ObjectFormatName::from),
-        trust_model: args.trust_model.as_deref().map(CreateRepoOptionTrustModel::from),
+        object_format_name: args.object_format.clone(),
+        trust_model: args.trust_model.clone(),
         ..CreateRepoOption::default()
     }
 }

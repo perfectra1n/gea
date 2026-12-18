@@ -29,6 +29,7 @@ use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
+use crate::args::known_enum;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
@@ -96,8 +97,8 @@ pub struct CreateArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// Who can see it
-    #[arg(long, value_name = "WHEN", value_parser = VisibilityMode::KNOWN.to_vec())]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "WHEN", value_parser = known_enum::<VisibilityMode>())]
+    pub visibility: Option<VisibilityMode>,
     /// Website
     #[arg(long, value_name = "URL")]
     pub website: Option<String>,
@@ -121,8 +122,8 @@ pub struct EditArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// Who can see it
-    #[arg(long, value_name = "WHEN", value_parser = VisibilityMode::KNOWN.to_vec())]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "WHEN", value_parser = known_enum::<VisibilityMode>())]
+    pub visibility: Option<VisibilityMode>,
     /// Website
     #[arg(long, value_name = "URL")]
     pub website: Option<String>,
@@ -283,7 +284,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
         website: args.website.clone(),
         location: args.location.clone(),
         email: args.email.clone(),
-        visibility: args.visibility.as_deref().map(VisibilityMode::from),
+        visibility: args.visibility.clone(),
         // Gitea's own default. Sent explicitly because the field is not an `Option` in the
         // generated model, so "not set" and "false" are the same bytes on the wire either way.
         repo_admin_change_team_access: Some(false),
@@ -313,9 +314,11 @@ fn merge_edit(args: &EditArgs, current: &Organization) -> EditOrgOption {
         website: Some(args.website.clone().unwrap_or_else(|| current.website.clone())),
         location: Some(args.location.clone().unwrap_or_else(|| current.location.clone())),
         email: Some(args.email.clone().unwrap_or_else(|| current.email.clone())),
-        visibility: Some(VisibilityMode::from(
-            args.visibility.as_deref().unwrap_or(current.visibility.as_str()),
-        )),
+        visibility: Some(
+            args.visibility
+                .clone()
+                .unwrap_or_else(|| VisibilityMode::from(current.visibility.as_str())),
+        ),
         repo_admin_change_team_access: Some(current.repo_admin_change_team_access),
     }
 }

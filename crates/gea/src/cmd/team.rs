@@ -32,9 +32,10 @@ use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoRef;
-use gitea_model::{CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
+use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
+use crate::args::known_enum;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
@@ -123,8 +124,8 @@ pub struct CreateArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// What members may do in the team's repositories
-    #[arg(long, value_name = "LEVEL", value_parser = PermissionLevel::KNOWN.to_vec())]
-    pub permission: Option<String>,
+    #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
+    pub permission: Option<PermissionLevel>,
     /// A unit the team can reach, e.g. `repo.code`; repeatable
     #[arg(long = "unit", value_name = "UNIT")]
     pub units: Vec<String>,
@@ -151,8 +152,8 @@ pub struct EditArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// What members may do in the team's repositories
-    #[arg(long, value_name = "LEVEL", value_parser = PermissionLevel::KNOWN.to_vec())]
-    pub permission: Option<String>,
+    #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
+    pub permission: Option<PermissionLevel>,
     /// Replace the team's units, e.g. `--unit repo.code --unit repo.issues`
     #[arg(long = "unit", value_name = "UNIT")]
     pub units: Vec<String>,
@@ -360,7 +361,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
     let units_map = if args.units.is_empty() {
         None
     } else {
-        let level = args.permission.as_deref().ok_or_else(|| {
+        let level = args.permission.as_ref().map(PermissionLevel::as_str).ok_or_else(|| {
             gitea_core::error::usage(
                 "--unit needs --permission, to say what the team may do in those units",
             )
@@ -370,7 +371,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
     let body = CreateTeamOption {
         name: args.name.clone(),
         description: args.description.clone(),
-        permission: args.permission.as_deref().map(PermissionLevel::from),
+        permission: args.permission.clone(),
         includes_all_repositories: Some(args.all_repositories),
         can_create_org_repo: Some(args.can_create_repos),
         units_map,
@@ -408,8 +409,9 @@ async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) ->
 /// re-levelling the units the team can already reach. Units at `none` stay at `none`: changing a
 /// level must not quietly grant access to a unit the team was kept out of.
 fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
-    let team_level = Some(current.permission.as_str()).filter(|p| *p != "none");
-    let level = args.permission.as_deref().or(team_level);
+    let team_level =
+        Some(&current.permission).filter(|p| **p != AccessMode::None).map(AccessMode::as_str);
+    let level = args.permission.as_ref().map(PermissionLevel::as_str).or(team_level);
     let units_map = if !args.units.is_empty() {
         let level = level.ok_or_else(|| {
             gitea_core::error::usage(format!(
@@ -421,7 +423,7 @@ fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
         Some(units_at(&args.units, level))
     } else if current.units_map.is_empty() {
         None
-    } else if let Some(new) = args.permission.as_deref() {
+    } else if let Some(new) = args.permission.as_ref().map(PermissionLevel::as_str) {
         Some(
             current
                 .units_map
@@ -713,7 +715,7 @@ mod tests {
         assert!(wire.get("permission").is_none(), "{wire}");
 
         // --permission re-levels the reachable units and leaves the excluded one excluded.
-        let relevel = EditArgs { permission: Some("read".into()), ..args };
+        let relevel = EditArgs { permission: Some(PermissionLevel::Read), ..args };
         let body = merge_edit(&relevel, &current).unwrap();
         assert_eq!(body.units_map.unwrap()["repo.code"], "read");
         let body = merge_edit(&relevel, &current).unwrap();
@@ -722,7 +724,7 @@ mod tests {
         // --unit replaces the set; with no level anywhere to take it from, it is a usage error.
         let replace = EditArgs { permission: None, units: vec!["repo.issues".into()], ..relevel };
         assert_eq!(merge_edit(&replace, &current).unwrap_err().exit_code(), 2);
-        let replace = EditArgs { permission: Some("write".into()), ..replace };
+        let replace = EditArgs { permission: Some(PermissionLevel::Write), ..replace };
         let body = merge_edit(&replace, &current).unwrap();
         assert_eq!(body.units_map, Some(units_at(&["repo.issues".into()], "write")));
     }

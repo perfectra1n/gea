@@ -10,7 +10,9 @@
 //! `gitea_core::types` instead; this module holds the grammar of `gea`'s own flags.
 
 pub mod actions;
+pub mod open_enum;
 pub mod state;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
+pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter};

@@ -27,13 +27,13 @@
 //! has somewhere to put it.
 
 use clap::Args as ClapArgs;
-use clap::builder::{PossibleValuesParser, TypedValueParser};
 use gitea_core::Result;
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
 use super::common;
+use crate::args::known_enum;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -61,12 +61,7 @@ pub struct Args {
     pub pr: Option<String>,
 
     /// Merge style
-    #[arg(
-        short = 's',
-        long,
-        value_name = "STYLE",
-        value_parser = PossibleValuesParser::new(STYLES).map(|s| MergeStyle::from(s.as_str())),
-    )]
+    #[arg(short = 's', long, value_name = "STYLE", value_parser = known_enum::<MergeStyle>())]
     pub style: Option<MergeStyle>,
 
     /// Alias for `-s merge`
@@ -280,12 +275,6 @@ fn merge_body(strategy: &Strategy) -> MergePullRequestOption {
         },
     }
 }
-
-/// The styles `-s` accepts, taken from the generated enum so a spec bump grows the list.
-///
-/// `MergeStyle::KNOWN` rather than a hand-written array: the values are the API's own, and a
-/// hand-written copy is a list that goes stale silently.
-const STYLES: &[&str] = MergeStyle::KNOWN;
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so a contradiction is refused without a credential lookup or a request.
