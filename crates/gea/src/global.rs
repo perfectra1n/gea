@@ -145,7 +145,8 @@ impl FromStr for Page {
     }
 }
 
-/// `--cwd DIR`: a directory that existed when the command line was parsed.
+/// `--cwd DIR`: a directory that existed when the command line was parsed, held as an absolute
+/// path, so joining a relative path onto it can only ever happen once to any effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkDir(PathBuf);
 
@@ -160,7 +161,10 @@ impl FromStr for WorkDir {
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         let path = PathBuf::from(s);
-        if path.is_dir() { Ok(Self(path)) } else { Err(format!("{s} is not a directory")) }
+        if !path.is_dir() {
+            return Err(format!("{s} is not a directory"));
+        }
+        std::fs::canonicalize(&path).map(Self).map_err(|e| format!("{s}: {e}"))
     }
 }
 
@@ -679,7 +683,8 @@ mod tests {
             parse(&["gea", "--dry-run", "--page", "3", "--no-input", "--cwd", &dir, "--csv", "a"]);
         assert!(g.dry_run && g.no_input);
         assert_eq!(g.page.map(Page::get), Some(3));
-        assert_eq!(g.cwd.as_ref().map(WorkDir::path), Some(Path::new(dir.as_ref())));
+        let canonical = std::fs::canonicalize(dir.as_ref()).unwrap();
+        assert_eq!(g.cwd.as_ref().map(WorkDir::path), Some(canonical.as_path()), "made absolute");
         assert_eq!(g.csv.as_deref(), Some("a"));
         assert_eq!(parse(&["gea", "--csv"]).csv.as_deref(), Some(""), "bare --csv lists fields");
     }

@@ -79,18 +79,36 @@ pub fn dry_run() -> Option<DryRun> {
     CURRENT.with(|s| s.borrow().dry_run.clone())
 }
 
+/// A path naming a checkout, already resolved against `--cwd`.
+///
+/// Only [`checkout_path`] makes one, so a path cannot be resolved twice: a function that wants a
+/// checkout's location takes this type, and a raw `Path` does not fit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPath(PathBuf);
+
+impl ResolvedPath {
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
 /// Where a path naming a checkout — a clone's directory, a worktree, `--source` — really is.
 ///
 /// git runs in `--cwd`, so a relative path it is given or hands back is relative to `--cwd`,
-/// not to the shell. Every path that reaches [`crate::runtime::Runtime::git_in`] goes through here, so
-/// no command can resolve one against the wrong directory. `None` is the work directory itself.
-pub fn checkout_path(path: Option<&Path>) -> Option<PathBuf> {
+/// not to the shell. Every path that reaches [`crate::runtime::Runtime::git_in`] goes through
+/// here, once. `None` is the work directory itself: `--cwd`, or `None` for the current directory.
+pub fn checkout_path(path: Option<&Path>) -> Option<ResolvedPath> {
     let base = CURRENT.with(|s| s.borrow().work_dir.clone());
-    match (path, base) {
+    let resolved = match (path, base) {
         (Some(p), Some(base)) if p.is_relative() => Some(base.join(p)),
         (Some(p), _) => Some(p.to_path_buf()),
         (None, base) => base,
-    }
+    };
+    resolved.map(ResolvedPath)
 }
 
 /// `--no-input` was given. Prefer `cmd::support::interact::prompting`, which also accounts for
@@ -133,11 +151,13 @@ mod tests {
         let base = std::env::temp_dir();
         let cwd = base.to_string_lossy().parse().ok();
         begin(&GlobalOpts { cwd, ..GlobalOpts::default() });
-        assert_eq!(checkout_path(Some(Path::new("clone"))), Some(base.join("clone")));
-        assert_eq!(checkout_path(Some(Path::new("/abs"))), Some(PathBuf::from("/abs")));
-        assert_eq!(checkout_path(None), Some(base.clone()));
+        let at = |p: Option<&str>| checkout_path(p.map(Path::new)).map(ResolvedPath::into_path_buf);
+        let base = std::fs::canonicalize(&base).unwrap();
+        assert_eq!(at(Some("clone")), Some(base.join("clone")));
+        assert_eq!(at(Some("/abs")), Some(PathBuf::from("/abs")));
+        assert_eq!(at(None), Some(base.clone()));
         begin(&GlobalOpts::default());
-        assert_eq!(checkout_path(Some(Path::new("clone"))), Some(PathBuf::from("clone")));
-        assert_eq!(checkout_path(None), None);
+        assert_eq!(at(Some("clone")), Some(PathBuf::from("clone")));
+        assert_eq!(at(None), None);
     }
 }

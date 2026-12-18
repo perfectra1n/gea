@@ -241,7 +241,8 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
     // is what gets read. Without this the repository would be called ".".
     if let Some(source) = &args.source {
         // Relative to `--cwd`, like every path that names a checkout.
-        let source = crate::session::checkout_path(Some(source)).unwrap_or_else(|| source.clone());
+        let source = crate::session::checkout_path(Some(source))
+            .map_or_else(|| source.clone(), crate::session::ResolvedPath::into_path_buf);
         let canonical = source.canonicalize().unwrap_or_else(|_| source.clone());
         if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
             return Ok(RepoSlug::new(support::me(api).await?, name));
