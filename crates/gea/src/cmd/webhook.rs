@@ -326,7 +326,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Edit(a) => {
                 let target = Target::resolve(&a.scope, &rt, globals)?;
                 let auth = authorization_for_edit(a, support::can_prompt(&rt))?;
-                edit(&api, &target, a, auth, config, &mut emit).await
+                let ask = || {
+                    prompt_authorization(
+                        support::interact::secret_confirmed,
+                        support::interact::ask_yes_no,
+                    )
+                };
+                edit(&api, &target, a, auth, ask, config, &mut emit).await
             }
             Cmd::Delete(a) => {
                 let target = Target::resolve(&a.scope, &rt, globals)?;
@@ -480,15 +486,23 @@ async fn create(
 /// The exception is `authorization_header`, which cannot be seeded: the server never returns
 /// it, and replaces it with whatever the PATCH carries. The caller decides it up front; see
 /// [`EditAuthorization`] and the module docs.
+///
+/// The hook is fetched before `ask` is called for [`AuthChoice::Ask`], so a wrong id or a
+/// missing permission is reported before anyone types a secret.
 async fn edit(
     api: &Api,
     target: &Target,
     args: &Edit,
-    auth: EditAuthorization,
+    auth: AuthChoice,
+    ask: impl FnOnce() -> Result<EditAuthorization>,
     config: BTreeMap<String, String>,
     emit: &mut Emit<'_>,
 ) -> Result<()> {
     let current = get(api, target, args.id).await?;
+    let auth = match auth {
+        AuthChoice::Decided(auth) => auth,
+        AuthChoice::Ask => ask()?,
+    };
 
     let mut merged = current.config.clone();
     merged.extend(config);
@@ -565,17 +579,23 @@ impl EditAuthorization {
     }
 }
 
-/// Decide the header before any request: from the flags, else at a prompt, else refuse.
+/// How the header will be decided: already, by a flag, or at a prompt once the hook is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthChoice {
+    Decided(EditAuthorization),
+    Ask,
+}
+
+/// Decide the header before any request: from the flags, else at a prompt (after the hook has
+/// been fetched), else refuse.
 ///
 /// Refusing is what keeps a script that only meant to change the URL from silently removing the
 /// credential a receiver checks. Exit 2, naming both flags.
-fn authorization_for_edit(args: &Edit, may_prompt: bool) -> Result<EditAuthorization> {
+fn authorization_for_edit(args: &Edit, may_prompt: bool) -> Result<AuthChoice> {
     match (&args.authorization_header, args.clear_authorization) {
-        (Some(value), _) => Ok(EditAuthorization::Send(value.clone())),
-        (None, true) => Ok(EditAuthorization::Clear),
-        (None, false) if may_prompt => {
-            prompt_authorization(support::interact::secret_confirmed, support::interact::ask_yes_no)
-        }
+        (Some(value), _) => Ok(AuthChoice::Decided(EditAuthorization::Send(value.clone()))),
+        (None, true) => Ok(AuthChoice::Decided(EditAuthorization::Clear)),
+        (None, false) if may_prompt => Ok(AuthChoice::Ask),
         (None, false) => Err(support::usage(
             "editing a webhook clears its Authorization header unless you re-send it; pass \
              --authorization-header to keep one, or --clear-authorization if the hook has none",
@@ -810,7 +830,8 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-        edit(&api, &repo_target(), &args, EditAuthorization::Clear, BTreeMap::new(), &mut emit)
+        let clear = AuthChoice::Decided(EditAuthorization::Clear);
+        edit(&api, &repo_target(), &args, clear, never_asked, BTreeMap::new(), &mut emit)
             .await
             .unwrap();
 
@@ -883,7 +904,9 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-        edit(&api, &repo_target(), args, auth, BTreeMap::new(), &mut emit).await.unwrap();
+        edit(&api, &repo_target(), args, auth, never_asked, BTreeMap::new(), &mut emit)
+            .await
+            .unwrap();
         serde_json::from_str(&fake.calls_to_patch()).unwrap()
     }
 
@@ -963,5 +986,38 @@ mod tests {
         let got = prompt_authorization(|_| Ok("Bearer t".into()), |_| panic!("not asked"))
             .expect("answered");
         assert_eq!(got, EditAuthorization::Send("Bearer t".into()));
+    }
+
+    fn never_asked() -> Result<EditAuthorization> {
+        panic!("the prompt must not be reached")
+    }
+
+    /// Bug this prevents: typing a secret twice for a hook id that does not exist. The hook is
+    /// fetched first, and its 404 ends the command before the prompt.
+    #[tokio::test]
+    async fn the_hook_is_fetched_before_the_secret_is_asked_for() {
+        let fake = Arc::new(testing::on(
+            FakeTransport::new(),
+            "GET",
+            "/api/v1/repos/acme/widget/hooks/4",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        ));
+        let api = testing::api(fake);
+        let globals = GlobalOpts::default();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let args = url_only_edit(None, false);
+        let err = edit(
+            &api,
+            &repo_target(),
+            &args,
+            AuthChoice::Ask,
+            never_asked,
+            BTreeMap::new(),
+            &mut emit,
+        )
+        .await
+        .expect_err("no such hook");
+        assert_eq!(err.exit_code(), 5);
     }
 }
