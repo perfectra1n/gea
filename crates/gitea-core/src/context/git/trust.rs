@@ -1,0 +1,195 @@
+//! Which instance roots git may reach with certificate verification off.
+//!
+//! One rule, for every git process gea runs under `--insecure-skip-tls-verify`: certificate
+//! checks are skipped for URLs under an [`InstanceRoot`] of the instance, and for nothing else.
+//! git's own `http.<url>.*` configuration does the matching — by scheme, host, port and path
+//! prefix — so one `-c http.<root>.sslVerify=false` per root covers every repository URL on the
+//! instance (`origin`, `upstream`, a fork, a remote found for a pull request) and nothing on
+//! another host or outside the instance's path prefix.
+//!
+//! # The two roots
+//!
+//! 1. The configured instance URL, the one the API client talks to.
+//! 2. The root of the instance's `ROOT_URL`, which is what its clone URLs are built from and can
+//!    name another host or port (an internal name behind a proxy, say). No API route reports
+//!    `ROOT_URL` itself (`/settings/api` does not; checked against the v28.4.0 specification), so
+//!    it is derived from a `clone_url` the API returned, by removing the `owner/name.git` the
+//!    URL ends with.
+//!
+//! Trusting (2) adds no trust the flag had not already given: the API answer it comes from
+//! arrived over the very connection whose certificate the flag told gea not to check.
+//!
+//! # Never a credential in argv
+//!
+//! A root is built from a parsed URL with userinfo, query and fragment removed, so a token
+//! embedded in a remote or clone URL can never reach the `-c` argument every git process gets —
+//! and with it `ps` and shell history.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// `scheme://host[:port]/path-prefix/` of a Gitea instance: no userinfo, query or fragment, and
+/// always ending in `/` so that, as a git `http.<url>` key, it matches only paths under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceRoot(String);
+
+impl InstanceRoot {
+    /// The root of a configured instance URL (`https://host/sub`, with or without `/api/v1`).
+    /// `None` for anything that is not an `http(s)` URL.
+    pub fn from_instance_url(url: &str) -> Option<Self> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let path = parsed.path().trim_end_matches('/').trim_end_matches("/api/v1");
+        Self::build(&parsed, path)
+    }
+
+    /// The root a `clone_url` was built from, given the repository's `full_name` (`owner/name`):
+    /// the URL with the trailing `/owner/name.git` removed, compared case-insensitively as Gitea
+    /// names are. `None` when the URL does not end that way, or is not `http(s)` — an SSH clone
+    /// URL says nothing about HTTPS.
+    pub fn from_clone_url(clone_url: &str, full_name: &str) -> Option<Self> {
+        let parsed = reqwest::Url::parse(clone_url).ok()?;
+        let path = parsed.path().trim_end_matches('/');
+        let suffix = format!("/{full_name}.git");
+        let cut = path.len().checked_sub(suffix.len())?;
+        let (prefix, tail) = (path.get(..cut)?, path.get(cut..)?);
+        if !tail.eq_ignore_ascii_case(&suffix) {
+            return None;
+        }
+        Self::build(&parsed, prefix)
+    }
+
+    fn build(parsed: &reqwest::Url, path_prefix: &str) -> Option<Self> {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let prefix = path_prefix.trim_matches('/');
+        let path = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
+        Some(Self(format!("{}://{host}{port}/{path}", parsed.scheme())))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The roots one gea invocation relaxes git for. Cheap to clone and shared: every [`super::GitCli`]
+/// the runtime hands out holds the same set, so a root learned partway through a command — from
+/// the first repository the API returns — reaches git processes started afterwards by any of them.
+///
+/// Empty means verify everything, which is what a default `GitCli` has.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedRoots(Arc<Mutex<Vec<InstanceRoot>>>);
+
+impl TrustedRoots {
+    /// A set holding the configured instance's root.
+    pub fn for_instance(instance_url: &str) -> Self {
+        let roots = Self::default();
+        if let Some(root) = InstanceRoot::from_instance_url(instance_url) {
+            roots.add(root);
+        }
+        roots
+    }
+
+    /// Add `root`, once.
+    pub fn add(&self, root: InstanceRoot) {
+        let mut roots = self.lock();
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+
+    /// Learn the instance's `ROOT_URL` root from a repository the API returned. A no-op on an
+    /// empty set: with verification on there is nothing to widen.
+    pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) {
+        if self.lock().is_empty() {
+            return;
+        }
+        if let Some(root) = InstanceRoot::from_clone_url(clone_url, full_name) {
+            self.add(root);
+        }
+    }
+
+    /// The `-c` arguments for a git process, two per root.
+    pub fn git_args(&self) -> Vec<String> {
+        self.lock()
+            .iter()
+            .flat_map(|root| ["-c".to_owned(), format!("http.{}.sslVerify=false", root.as_str())])
+            .collect()
+    }
+
+    /// A poisoned lock still holds a valid list — pushing a `String` cannot leave it half
+    /// written — so it is recovered rather than turned into a panic.
+    fn lock(&self) -> MutexGuard<'_, Vec<InstanceRoot>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(s: &str) -> Option<String> {
+        InstanceRoot::from_instance_url(s).map(|r| r.0)
+    }
+
+    #[test]
+    fn an_instance_root_keeps_its_path_and_drops_the_api_suffix() {
+        assert_eq!(root("https://git.example.org"), Some("https://git.example.org/".into()));
+        assert_eq!(
+            root("https://example.org/gitea/api/v1/"),
+            Some("https://example.org/gitea/".into())
+        );
+        assert_eq!(root("http://h:3000/"), Some("http://h:3000/".into()));
+        assert_eq!(root("ssh://git@h/x"), None);
+    }
+
+    /// Bug this prevents: a token in a URL reaching the argv of every git process.
+    #[test]
+    fn userinfo_query_and_fragment_never_reach_a_root() {
+        let r = InstanceRoot::from_clone_url(
+            "https://bot:s3cr3t-token@gitea.internal:3000/sub/them/proj.git?x=1#frag",
+            "them/proj",
+        )
+        .expect("a root");
+        assert_eq!(r.as_str(), "https://gitea.internal:3000/sub/");
+        assert!(!r.as_str().contains("s3cr3t"));
+        assert_eq!(
+            root("https://user:pw@git.example.org/?a=b"),
+            Some("https://git.example.org/".into())
+        );
+    }
+
+    #[test]
+    fn a_clone_url_gives_its_root_only_when_it_ends_in_the_repository() {
+        assert_eq!(
+            InstanceRoot::from_clone_url("https://h/Them/Proj.git", "them/proj").map(|r| r.0),
+            Some("https://h/".into()),
+            "names compare case-insensitively"
+        );
+        assert_eq!(InstanceRoot::from_clone_url("https://h/other/x.git", "them/proj"), None);
+        assert_eq!(InstanceRoot::from_clone_url("git@h:them/proj.git", "them/proj"), None);
+    }
+
+    #[test]
+    fn learning_widens_only_a_relaxation_already_in_effect_and_only_once() {
+        let off = TrustedRoots::default();
+        off.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        assert!(off.git_args().is_empty(), "verification on: nothing learned");
+
+        let on = TrustedRoots::for_instance("https://git.example.org/api/v1");
+        let shared = on.clone();
+        on.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        on.learn_from_clone_url("https://int:3000/them/other.git", "them/other");
+        assert_eq!(
+            shared.git_args(),
+            [
+                "-c",
+                "http.https://git.example.org/.sslVerify=false",
+                "-c",
+                "http.https://int:3000/.sslVerify=false"
+            ],
+            "shared between clones, each root once"
+        );
+    }
+}

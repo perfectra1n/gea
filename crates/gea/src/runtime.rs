@@ -39,7 +39,8 @@ use std::time::Duration;
 
 use gitea_core::config::secrets::{CredStore, EnvStore, Slot};
 use gitea_core::config::{ColorPref, Config, Env, HostKey, Hosts, SystemEnv};
-use gitea_core::context::{GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo};
+use gitea_core::context::git::TrustedRoots;
+use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use gitea_core::http::{
     Auth, Client, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
@@ -74,6 +75,10 @@ pub struct Runtime {
     /// Certificate verification for every client this invocation builds — the API client
     /// above and each [`Runtime::web_client`] — so one flag governs both.
     tls: TlsPolicy,
+    /// The instance roots git skips certificate checks for, shared by every `GitCli` this
+    /// runtime hands out; empty unless `--insecure-skip-tls-verify`. See
+    /// [`Runtime::learn_instance_root`].
+    trusted: TrustedRoots,
     /// Pre-filled by [`Runtime::new`] when resolution succeeded — it had to resolve the
     /// repository to know which host to build the client for — and resolved on first use
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
@@ -197,12 +202,14 @@ impl Runtime {
             builder = builder.login(l.clone());
         }
         let client = builder.build()?;
-        // Only now is the instance known, and git's TLS relaxation is scoped to it — and to the
-        // exact URLs of the remote the repository was resolved from, which may name the instance
-        // by its ROOT_URL rather than by the configured address.
-        let git = resolved_remote_urls(&git, resolved.as_ref())
-            .iter()
-            .fold(git.with_tls(tls, client.web_base()), |git, url| git.relaxing_also(url));
+        // Only now is the instance known, and git's TLS relaxation is scoped to its root; the
+        // ROOT_URL root joins the same shared set once a repository from the API reveals it.
+        let trusted = if tls == TlsPolicy::AcceptInvalidCerts {
+            TrustedRoots::for_instance(client.web_base())
+        } else {
+            TrustedRoots::default()
+        };
+        let git = git.with_trusted_roots(trusted.clone());
 
         let term = term_for(globals, &config, &host);
         let rt = Self {
@@ -215,6 +222,7 @@ impl Runtime {
             git,
             debug: globals.debug,
             tls,
+            trusted,
             repo: seeded(resolved),
         };
 
@@ -265,19 +273,18 @@ impl Runtime {
     /// the same TLS policy as [`Runtime::git`]. The one place such a `GitCli` is made, so a git
     /// call in a new directory cannot forget `--insecure-skip-tls-verify`.
     pub fn git_in(&self, dir: impl Into<std::path::PathBuf>) -> GitCli {
-        GitCli::in_dir(dir).with_tls(self.tls, self.client.web_base())
+        GitCli::in_dir(dir).with_trusted_roots(self.trusted.clone())
     }
 
-    /// Git for traffic with `remote_url`, a URL this instance handed out (a `clone_url`), in
-    /// `dir` or the current directory. As [`Runtime::git_in`], with the TLS relaxation widened
-    /// to exactly that URL, which Gitea derives from its ROOT_URL and which may not name the
-    /// configured address. See [`GitCli::relaxing_also`].
-    pub fn git_for_remote(&self, dir: Option<&std::path::Path>, remote_url: &str) -> GitCli {
-        let git = match dir {
-            Some(dir) => GitCli::in_dir(dir),
-            None => GitCli::new(),
-        };
-        git.with_tls(self.tls, self.client.web_base()).relaxing_also(remote_url)
+    /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that git
+    /// reaches repositories by the address the instance names them with — which can differ from
+    /// the configured one — under `--insecure-skip-tls-verify`. A no-op without the flag. Call it
+    /// with the first repository a command gets from the API, before running git.
+    ///
+    /// No new trust: the repository came over the API connection the flag already stopped
+    /// verifying. See [`TrustedRoots`].
+    pub fn learn_instance_root(&self, repo: &gitea_model::Repository) {
+        self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
     }
 
     pub fn git(&self) -> &dyn GitCtx {
@@ -458,23 +465,6 @@ fn resolve_options(globals: &GlobalOpts) -> ResolveOptions<'_> {
 
 /// A cell already holding `ctx`, so the `git` subprocesses resolution just spent are not spent
 /// again by the first command that asks for the repository.
-/// The fetch and push URLs of the remote `ctx` was resolved from, when it came from one.
-fn resolved_remote_urls(git: &dyn GitCtx, ctx: Option<&RepoContext>) -> Vec<String> {
-    let name = match ctx.map(|c| &c.source) {
-        Some(RepoSource::Remote { remote, .. } | RepoSource::GitConfig { remote, .. }) => remote,
-        Some(RepoSource::Flag | RepoSource::Env { .. }) | None => return Vec::new(),
-    };
-    let mut urls: Vec<String> = git
-        .remotes()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| &r.name == name)
-        .flat_map(|r| r.urls().map(str::to_owned).collect::<Vec<_>>())
-        .collect();
-    urls.dedup();
-    urls
-}
-
 fn seeded(ctx: Option<RepoContext>) -> OnceCell<RepoContext> {
     let cell = OnceCell::new();
     if let Some(ctx) = ctx {
@@ -605,32 +595,6 @@ pub fn web_client(url: &str, tls: TlsPolicy) -> Result<WebClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Bug this prevents: `git fetch` in a clone whose remote names the instance by its
-    /// ROOT_URL failing on the certificate the flag accepted. The resolved remote's URLs are
-    /// relaxed; another remote's, or a repository named with -R, are not.
-    #[test]
-    fn the_remote_a_repository_was_resolved_from_supplies_its_urls() {
-        use gitea_core::context::git::FakeGit;
-        let git = FakeGit::repo()
-            .with_remote("origin", "https://gitea.internal:3000/them/proj.git")
-            .with_remote("upstream", "https://github.com/them/proj.git");
-        let ctx = |source| RepoContext {
-            host: gitea_core::config::HostKey::parse("git.example.org").expect("a host"),
-            login: None,
-            slug: gitea_core::types::RepoSlug::new("them", "proj"),
-            source,
-        };
-        assert_eq!(
-            resolved_remote_urls(
-                &git,
-                Some(&ctx(RepoSource::Remote { remote: "origin".into(), score: 1 }))
-            ),
-            ["https://gitea.internal:3000/them/proj.git"]
-        );
-        assert!(resolved_remote_urls(&git, Some(&ctx(RepoSource::Flag))).is_empty());
-        assert!(resolved_remote_urls(&git, None).is_empty());
-    }
 
     #[test]
     fn tls_verification_is_off_only_when_the_flag_is_given() {

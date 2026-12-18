@@ -5,31 +5,20 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::trust::TrustedRoots;
 use crate::error::{Error, ErrorKind, Result};
-use crate::http::TlsPolicy;
 
 use super::spec::{GitIo, GitOutput};
 use super::{GitCtx, Remote};
-
-/// The instance root of a Gitea URL, path included, ending in `/` and without `/api/v1`:
-/// `https://example.org/gitea/`. As a git `http.<url>` key it covers that instance's paths only.
-fn instance_root(url: &str) -> String {
-    format!("{}/", url.trim_end_matches('/').trim_end_matches("/api/v1"))
-}
-
-fn is_http(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
-}
 
 /// The real thing: `git` on `$PATH`.
 #[derive(Debug, Clone, Default)]
 pub struct GitCli {
     /// Directory to run in. `None` means the process's current directory.
     cwd: Option<PathBuf>,
-    /// The exact URLs whose certificates git's own HTTPS traffic — `clone`, `fetch`, `push` —
-    /// does not verify, when `--insecure-skip-tls-verify` is in effect. Empty verifies
-    /// everything. See [`GitCli::with_tls`] and [`GitCli::relaxing_also`].
-    insecure_for: Vec<String>,
+    /// The instance roots git skips certificate checks for under `--insecure-skip-tls-verify`;
+    /// empty verifies everything. See [`TrustedRoots`].
+    trusted: TrustedRoots,
 }
 
 impl GitCli {
@@ -39,40 +28,15 @@ impl GitCli {
 
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(dir.into()), insecure_for: Vec::new() }
+        Self { cwd: Some(dir.into()), trusted: TrustedRoots::default() }
     }
 
-    /// Applies `tls` to git's traffic with the instance at `instance_url`, and to nothing else.
-    ///
-    /// With [`TlsPolicy::AcceptInvalidCerts`] each invocation carries
-    /// `-c http.<instance root>.sslVerify=false`: git's per-URL configuration, which matches by
-    /// scheme, host, port and path prefix. The root keeps its path, so an instance at
-    /// `https://example.org/gitea/` relaxes nothing else on that host, and a `github.com`
-    /// upstream or a submodule hosted elsewhere is still verified. The setting lives on that one
-    /// git process's command line and is never written to a configuration file.
-    pub fn with_tls(mut self, tls: TlsPolicy, instance_url: &str) -> Self {
-        self.insecure_for = match tls {
-            TlsPolicy::Verify => Vec::new(),
-            TlsPolicy::AcceptInvalidCerts => vec![instance_root(instance_url)],
-        };
-        self
-    }
-
-    /// Also relax for exactly `repo_url`: a repository URL that names this instance by another
-    /// address — the `clone_url` the API returned, which Gitea builds from its `ROOT_URL`, or the
-    /// URL of the remote the repository was resolved from. As an `http.<url>` key it covers that
-    /// one repository's paths and nothing else on its host.
-    ///
-    /// Only widens a relaxation already in effect, and only for an `http(s)` URL; with
-    /// verification on, or for an SSH remote, it changes nothing.
-    pub fn relaxing_also(mut self, repo_url: &str) -> Self {
-        let url = repo_url.trim_end_matches('/');
-        if !self.insecure_for.is_empty()
-            && is_http(url)
-            && !self.insecure_for.iter().any(|known| known == url)
-        {
-            self.insecure_for.push(url.to_owned());
-        }
+    /// Run every command under `trusted`: each git process carries
+    /// `-c http.<root>.sslVerify=false` for each root in it, and nothing else is relaxed. The
+    /// setting lives on that one process's command line and is never written to a configuration
+    /// file.
+    pub fn with_trusted_roots(mut self, trusted: TrustedRoots) -> Self {
+        self.trusted = trusted;
         self
     }
 
@@ -86,9 +50,7 @@ impl GitCli {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
-        for url in &self.insecure_for {
-            cmd.arg("-c").arg(format!("http.{url}.sslVerify=false"));
-        }
+        cmd.args(self.trusted.git_args());
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
             // `git status` and can make an `gea` invocation fail for no reason. Harmless on a
@@ -266,40 +228,6 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 mod tests {
     use super::*;
 
-    /// Bug this prevents: relaxing a whole host — or one the server named — when the flag is
-    /// about one instance. The instance root keeps its path, a clone URL is relaxed exactly,
-    /// and nothing changes with verification on or for an SSH remote.
-    #[test]
-    fn relaxation_covers_exact_urls_only() {
-        let clone = "https://gitea.internal:3000/them/proj.git";
-        let git = GitCli::new()
-            .with_tls(TlsPolicy::AcceptInvalidCerts, "https://git.example.org/gitea/api/v1")
-            .relaxing_also(clone)
-            .relaxing_also(clone)
-            .relaxing_also("git@gitea.internal:them/proj.git");
-        assert_eq!(
-            args_of(&git),
-            [
-                "-c",
-                "http.https://git.example.org/gitea/.sslVerify=false",
-                "-c",
-                "http.https://gitea.internal:3000/them/proj.git.sslVerify=false",
-                "fetch",
-                "origin"
-            ],
-            "once each, and nothing for an SSH remote"
-        );
-        assert_eq!(
-            args_of(
-                &GitCli::new()
-                    .with_tls(TlsPolicy::Verify, "https://git.example.org")
-                    .relaxing_also(clone)
-            ),
-            ["fetch", "origin"],
-            "nothing to widen when verification is on"
-        );
-    }
-
     fn args_of(git: &GitCli) -> Vec<String> {
         git.command(&[OsString::from("fetch"), OsString::from("origin")])
             .get_args()
@@ -308,25 +236,15 @@ mod tests {
     }
 
     /// Bug this prevents: `--insecure-skip-tls-verify` reaching the API client but not the
-    /// `git clone`/`fetch`/`push` the same command runs, which then fails on the certificate the
-    /// user had just told gea to accept.
+    /// `git clone`/`fetch`/`push` the same command runs. The roots precede the subcommand, or
+    /// git reads them as the subcommand's own options; with none, nothing is added.
     #[test]
-    fn skipping_tls_verification_reaches_every_git_invocation_and_only_when_asked() {
+    fn trusted_roots_reach_every_git_invocation_before_the_subcommand() {
         assert_eq!(args_of(&GitCli::new()), ["fetch", "origin"]);
+        let roots = TrustedRoots::for_instance("https://git.example.org/gitea/api/v1");
         assert_eq!(
-            args_of(
-                &GitCli::in_dir("/tmp").with_tls(
-                    TlsPolicy::AcceptInvalidCerts,
-                    "https://git.example.org/gitea/api/v1"
-                )
-            ),
-            ["-c", "http.https://git.example.org/gitea/.sslVerify=false", "fetch", "origin"],
-            "scoped to the instance, and before the subcommand, or git reads it as the \
-             subcommand's own"
-        );
-        assert_eq!(
-            args_of(&GitCli::new().with_tls(TlsPolicy::Verify, "https://git.example.org")),
-            ["fetch", "origin"]
+            args_of(&GitCli::in_dir("/tmp").with_trusted_roots(roots)),
+            ["-c", "http.https://git.example.org/gitea/.sslVerify=false", "fetch", "origin"]
         );
     }
 

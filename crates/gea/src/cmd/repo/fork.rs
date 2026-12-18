@@ -172,8 +172,9 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
     // same for the same reason.
     let url = clone_url(fork, args.ssh);
     let spec = CloneSpec::new(&url).into_dir(&fork.name);
-    let dir = rt.git_for_remote(None, &url).clone_repo(&spec)?;
-    let git = rt.git_for_remote(Some(&dir), &url);
+    rt.learn_instance_root(fork);
+    let dir = rt.git().clone_repo(&spec)?;
+    let git = rt.git_in(&dir);
     let upstream = &args.upstream_name;
     if !git.remote_exists(upstream)? {
         git.remote_add(upstream, &clone_url(source, args.ssh))?;

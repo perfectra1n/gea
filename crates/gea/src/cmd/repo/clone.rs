@@ -75,8 +75,9 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     let spec = CloneSpec::new(&url)
         .into_dir(args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name)))
         .with_extra(args.git_args.iter().cloned());
-    let dir = rt.git_for_remote(None, &url).clone_repo(&spec)?;
-    let git = rt.git_for_remote(Some(&dir), &url);
+    rt.learn_instance_root(repo);
+    let dir = rt.git().clone_repo(&spec)?;
+    let git = rt.git_in(&dir);
 
     if !repo.fork {
         return Ok(());

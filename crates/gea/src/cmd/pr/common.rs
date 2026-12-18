@@ -69,7 +69,24 @@ impl Found {
 }
 
 /// Resolve the selector. See the module docs for the four shapes.
+///
+/// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so
+/// that the git fetches that commonly follow (`pr checkout`, `pr merge -d`) reach it under
+/// `--insecure-skip-tls-verify`; see [`Runtime::learn_instance_root`].
 pub async fn find(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    selector: Option<&str>,
+) -> Result<Found> {
+    let found = locate(rt, globals, api, selector).await?;
+    if let Some(base) = found.pr.base.as_ref().and_then(|b| b.repo.as_ref()) {
+        rt.learn_instance_root(base);
+    }
+    Ok(found)
+}
+
+async fn locate(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
