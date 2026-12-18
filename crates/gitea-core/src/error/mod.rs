@@ -1245,6 +1245,16 @@ pub fn usage(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::Usage(msg.into()))
 }
 
+/// A local failure that nothing on the command line caused: the HTTP client would not build, a
+/// document gea wrote itself would not serialise.
+///
+/// Filed as [`ErrorKind::Io`] (exit 1), never as [`ErrorKind::Usage`] (exit 2): 2 tells a
+/// script its invocation was wrong, and here it was not. `what` leads the cause, as in
+/// `could not store the session: …`.
+pub fn local_failure(what: &str, cause: impl fmt::Display) -> Error {
+    Error::new(ErrorKind::Io(std::io::Error::other(format!("{what}: {cause}"))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1336,6 +1346,16 @@ mod tests {
             server_message: None,
         });
         assert_eq!(e.with_hint("time tracking may be off.").exit_code(), 5);
+    }
+
+    /// Bug this prevents: an internal failure (a client that would not build, a config that
+    /// would not serialise) exiting 2, which tells a script to fix an invocation that was fine.
+    #[test]
+    fn a_local_failure_is_not_a_usage_error() {
+        let e = local_failure("could not store the session", "key must be a string");
+        assert_eq!(e.exit_code(), 1);
+        assert!(matches!(e.kind(), ErrorKind::Io(_)));
+        assert!(e.to_string().contains("could not store the session: key must be a string"), "{e}");
     }
 
     #[test]

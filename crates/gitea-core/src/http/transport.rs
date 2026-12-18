@@ -26,7 +26,7 @@ use http::{HeaderMap, Method, StatusCode};
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
 use crate::config::hosts;
-use crate::error::{Error, ErrorKind, Phase, Result};
+use crate::error::{Error, ErrorKind, Phase, Result, local_failure};
 
 /// A stream of response body chunks.
 ///
@@ -285,9 +285,7 @@ impl ReqwestTransport {
             .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
             .redirect(redirect_policy(tls))
             .build()
-            .map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("could not initialise the HTTP client: {e}")))
-            })?;
+            .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
         Ok(Self { inner })
     }
 

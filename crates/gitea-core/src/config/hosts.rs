@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, local_failure};
 use crate::types::Scope;
 
 // ------------------------------------------------------------------------------ HostKey
@@ -455,7 +455,7 @@ impl Hosts {
     /// that touches the file).
     pub fn save(&mut self) -> Result<()> {
         let text = toml::to_string_pretty(&self.data)
-            .map_err(|e| Error::new(ErrorKind::Usage(format!("cannot serialize hosts: {e}"))))?;
+            .map_err(|e| local_failure("cannot serialize hosts", e))?;
         write_atomic(&self.path, &text, Some(0o600))?;
         self.dirty = false;
         Ok(())

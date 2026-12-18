@@ -24,7 +24,7 @@ pub mod secrets;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, local_failure};
 
 pub use hosts::{HostEntry, HostKey, Hosts, Login};
 pub use secrets::{CredStore, CredentialStore, Credentials, Slot, Token};
@@ -350,7 +350,7 @@ impl Config {
 
     pub fn save(&self) -> Result<()> {
         let text = toml::to_string_pretty(&self.table)
-            .map_err(|e| Error::new(ErrorKind::Usage(format!("cannot serialize config: {e}"))))?;
+            .map_err(|e| local_failure("cannot serialize config", e))?;
         write_atomic(&self.path, &text, None)
     }
 

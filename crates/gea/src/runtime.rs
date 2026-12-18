@@ -640,7 +640,7 @@ pub fn block_on<F: std::future::Future<Output = Result<()>>>(f: F) -> Result<()>
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| usage(format!("could not start the async runtime: {e}")))?;
+        .map_err(|e| gitea_core::error::local_failure("could not start the async runtime", e))?;
     let out = rt.block_on(f);
     // Do not let a lingering connection pool keep the process alive after the command is done.
     rt.shutdown_timeout(Duration::from_millis(50));
