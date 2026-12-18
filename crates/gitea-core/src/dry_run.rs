@@ -564,10 +564,7 @@ pub fn git_reads_only(argv: &[OsString]) -> bool {
     let Some((sub, args)) = rest.split_first() else { return true };
     match sub.as_str() {
         "config" => config_reads_only(args),
-        "remote" => {
-            args.first().is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "get-url"))
-                && args.iter().skip(1).all(|a| !a.starts_with('-') || a == "--push" || a == "--all")
-        }
+        "remote" => remote_reads_only(args),
         "worktree" => {
             args.first().is_some_and(|a| a == "list")
                 && args.iter().skip(1).all(|a| matches!(a.as_str(), "--porcelain" | "-v" | "-z"))
@@ -605,6 +602,19 @@ fn form_allows(form: &ReadForm, args: &[String]) -> bool {
         Positionals::NoLocalDestination => {
             positionals.iter().skip(1).all(|p| !(p.contains(':') && !p.contains("://")))
         }
+    }
+}
+
+/// `git remote` reads only as `remote`, `remote -v`, or `remote get-url [--push|--all] NAME`.
+/// `remote -v add …` is an `add`, whatever came before it.
+fn remote_reads_only(args: &[String]) -> bool {
+    match args.split_first() {
+        None => true,
+        Some((first, rest)) if first == "-v" || first == "--verbose" => rest.is_empty(),
+        Some((first, rest)) if first == "get-url" => {
+            rest.iter().all(|a| !a.starts_with('-') || a == "--push" || a == "--all")
+        }
+        Some(_) => false,
     }
 }
 
@@ -792,6 +802,8 @@ mod tests {
             &["config", "--get", "x", "--unset"],
             &["config", "user.name", "x"],
             &["remote", "set-url", "origin", "u"],
+            &["remote", "-v", "add", "fork", "u"],
+            &["remote", "--verbose", "remove", "fork"],
             &["tag", "v1"],
             &["worktree", "list", "--frob"],
             &["symbolic-ref", "--delete", "HEAD"],
