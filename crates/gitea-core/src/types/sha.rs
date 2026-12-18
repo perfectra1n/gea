@@ -50,19 +50,14 @@ impl FromStr for CommitSha {
 /// A commit id as a user types it, full or abbreviated: 7 to 64 hex digits. Stored lowercase.
 ///
 /// An id rather than any revision: a branch name would name wherever that branch points *now*.
-/// Turn it into a [`CommitSha`] with [`AbbrevSha::full`] when it already is one, or by asking
-/// the server, and check the answer with [`AbbrevSha::is_prefix_of`].
+/// Turn it into a [`CommitSha`] by asking the server, even at 40 digits (an abbreviation in a
+/// SHA-256 repository), and check the answer with [`AbbrevSha::is_prefix_of`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AbbrevSha(String);
 
 impl AbbrevSha {
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// The full id, when this already is one.
-    pub fn full(&self) -> Option<CommitSha> {
-        self.0.parse().ok()
     }
 
     /// Whether `full` is the commit this abbreviates. A server asked to resolve `abc1234` may
@@ -128,12 +123,19 @@ mod tests {
     }
 
     #[test]
-    fn abbreviated_ids_parse_and_know_whether_they_are_already_full() {
+    fn abbreviated_ids_parse_lowercased() {
         let short: AbbrevSha = "ABC1234".parse().expect("seven hex digits");
         assert_eq!(short.as_str(), "abc1234");
-        assert_eq!(short.full(), None);
-        let full: AbbrevSha = "a".repeat(40).parse().expect("forty hex digits");
-        assert_eq!(full.full().map(String::from), Some("a".repeat(40)));
+        let forty: AbbrevSha = "A".repeat(40).parse().expect("forty hex digits");
+        assert_eq!(forty.as_str(), "a".repeat(40));
+    }
+
+    /// A 40-digit id may abbreviate a SHA-256 commit; the prefix check accepts that answer.
+    #[test]
+    fn forty_digits_are_a_prefix_of_a_sha256_id() {
+        let forty: AbbrevSha = "a".repeat(40).parse().expect("valid");
+        let full: CommitSha = format!("{}{}", "a".repeat(40), "b".repeat(24)).parse().expect("64");
+        assert!(forty.is_prefix_of(&full));
     }
 
     /// Bug this prevents: trusting a server that resolved `abc1234` as a branch name.

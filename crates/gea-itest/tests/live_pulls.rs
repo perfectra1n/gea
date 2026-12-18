@@ -636,13 +636,28 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
     ])
     .assert_code(2, "-s manually-merged --auto")
     .assert_says("--auto");
+    // And no -d: Gitea deletes nothing on the manual path, and deleting the head any other way
+    // skips the retargeting of pull requests stacked on it.
+    inst.gea([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        &head,
+        "-d",
+        "-R",
+        &repo.slug(),
+    ])
+    .assert_code(2, "-s manually-merged -d")
+    .assert_says("git push origin --delete");
     let before = pull(&repo, index);
     assert_eq!(before["merged"], false, "the refusals sent nothing");
     assert_eq!(before["draft"], true, "the WIP prefix makes it a draft: {before}");
 
     // An abbreviated id: gea expands it through the commits route before sending, because Gitea
-    // up to 1.26 refuses anything but a full id. `-d` deletes the head branch, which Gitea's
-    // manual path does not do itself.
+    // up to 1.26 refuses anything but a full id.
     let merged = inst.gea([
         "pr",
         "merge",
@@ -651,12 +666,11 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
         "manually-merged",
         "--commit",
         &head[..10],
-        "-d",
         "--debug",
         "-R",
         &repo.slug(),
     ]);
-    merged.assert_ok("gea pr merge -s manually-merged --commit -d");
+    merged.assert_ok("gea pr merge -s manually-merged --commit");
     assert!(!merged.stderr.contains("is a draft"), "no draft warning: {}", merged.stderr);
     assert!(
         merged.stderr.contains(&format!("merge_commit_id {head}")),
@@ -668,11 +682,11 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
     assert_eq!(pr["merged"], true, "the pull request is recorded as merged: {pr}");
     assert_eq!(pr["merge_commit_sha"], head.as_str(), "by the commit given, in full: {pr}");
     let (code, body) = repo.api("GET", "branches/manual", None);
-    assert_eq!(code, 404, "-d deleted the head branch: {body}");
+    assert_eq!(code, 200, "a manual merge leaves the head branch where it is: {body}");
 }
 
-/// Why `gea` refuses `--auto` and carries out `-d` itself for a manual merge, pinned against the
-/// server rather than remembered: Gitea's manual path records the merge and returns at once —
+/// Why `gea` refuses `--auto` and `-d` with a manual merge, pinned against the server rather than
+/// remembered: Gitea's manual path records the merge and returns at once —
 /// before the auto-merge schedule and before the branch deletion — whatever else the request
 /// asks for.
 #[test]
