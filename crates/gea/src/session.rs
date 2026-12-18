@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use gitea_core::dry_run::DryRunLog;
 
-use crate::global::GlobalOpts;
+use crate::global::{GlobalOpts, ReportFormat};
 
 thread_local! {
     static CURRENT: RefCell<Session> = RefCell::new(Session::default());
@@ -65,10 +65,9 @@ impl DryRun {
 pub fn begin(globals: &GlobalOpts) {
     let dry_run = globals.dry_run.then(|| DryRun {
         log: DryRunLog::new(),
-        report: if globals.json.is_some() || globals.jq.is_some() {
-            Report::Json { jq: globals.jq.clone() }
-        } else {
-            Report::Text
+        report: match globals.report {
+            ReportFormat::Json => Report::Json { jq: globals.jq.clone() },
+            ReportFormat::Text => Report::Text,
         },
     });
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
@@ -111,7 +110,12 @@ mod tests {
         assert_eq!(dr.report(), &Report::Text);
         assert!(no_input());
 
-        begin(&GlobalOpts { dry_run: true, jq: Some(".requests".into()), ..GlobalOpts::default() });
+        begin(&GlobalOpts {
+            dry_run: true,
+            jq: Some(".requests".into()),
+            report: ReportFormat::Json,
+            ..GlobalOpts::default()
+        });
         assert_eq!(
             dry_run().map(|d| d.report().clone()),
             Some(Report::Json { jq: Some(".requests".into()) })

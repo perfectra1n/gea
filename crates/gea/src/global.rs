@@ -100,6 +100,18 @@ pub struct GlobalOpts {
     pub no_input: bool,
     /// `--cwd DIR`: where to look for the git repository.
     pub cwd: Option<WorkDir>,
+    /// How a dry run's report is written, decided once by [`GlobalOpts::validate`].
+    pub report: ReportFormat,
+}
+
+/// How `--dry-run` writes what it withheld.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReportFormat {
+    /// `Dry run: would send …` lines.
+    #[default]
+    Text,
+    /// `{"dry_run":true,"requests":[…]}`, chosen by `--json` or `--jq`.
+    Json,
 }
 
 /// `--page N`: a 1-based page number, parsed at the command line so `0` and `-1` never get
@@ -185,6 +197,7 @@ impl GlobalOpts {
             page: one::<Page>(m, PAGE),
             no_input: flag(m, NO_INPUT),
             cwd: one::<WorkDir>(m, CWD),
+            report: ReportFormat::Text,
         }
     }
 
@@ -230,6 +243,7 @@ impl GlobalOpts {
             page: self.page.or(other.page),
             no_input: self.no_input || other.no_input,
             cwd: self.cwd.or(other.cwd),
+            report: if self.report == ReportFormat::Json { self.report } else { other.report },
         }
     }
 
@@ -263,6 +277,15 @@ impl GlobalOpts {
             return Err(usage(
                 "--template cannot format a dry run's report; use --json or --jq to read it",
             ));
+        }
+        // Under a dry run, `--json` or `--jq` asks for the report as JSON. A bare `--json` means
+        // only that — not "list the fields" — so it is consumed here, once, and no command sees
+        // it: field discovery and `gea api`'s refusal of a bare `--json` never fire.
+        if self.dry_run && (self.json.is_some() || self.jq.is_some()) {
+            self.report = ReportFormat::Json;
+            if self.json.as_deref() == Some("") {
+                self.json = None;
+            }
         }
         Ok(())
     }
@@ -685,6 +708,24 @@ mod tests {
             let e = parse(words).validate().expect_err("refused");
             assert_eq!(e.exit_code(), 2, "{words:?}");
         }
+    }
+
+    /// Bug this prevents: `--dry-run --json` listing a command's fields, or `gea api …
+    /// --dry-run --json` refusing a bare `--json`, instead of printing the JSON report.
+    #[test]
+    fn a_bare_json_under_a_dry_run_asks_for_the_json_report() {
+        let mut g = parse(&["gea", "--dry-run", "--json"]);
+        g.validate().unwrap();
+        assert_eq!(g.report, ReportFormat::Json);
+        assert_eq!(g.json, None, "no command sees a bare --json to answer");
+
+        let mut g = parse(&["gea", "--dry-run", "--json", "number"]);
+        g.validate().unwrap();
+        assert_eq!((g.report, g.json.as_deref()), (ReportFormat::Json, Some("number")));
+
+        let mut g = parse(&["gea", "--json"]);
+        g.validate().unwrap();
+        assert_eq!((g.report, g.json.as_deref()), (ReportFormat::Text, Some("")));
     }
 
     #[test]

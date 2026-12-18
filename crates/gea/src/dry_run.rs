@@ -117,8 +117,11 @@ mod tests {
         dr
     }
 
+    /// Through `validate`, as `main` does: that is where `--json` becomes the report format.
     fn render(globals: &GlobalOpts) -> String {
-        let dr = sample(globals);
+        let mut globals = globals.clone();
+        globals.validate().unwrap();
+        let dr = sample(&globals);
         let mut buf = Vec::new();
         write_report(&dr, &Term::piped(), &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
