@@ -202,6 +202,9 @@ impl Strategy<AbbrevSha> {
     }
 }
 
+/// Hex digits in a full SHA-1 id; anything shorter is an abbreviation.
+const FULL_SHA1: usize = 40;
+
 /// The full id of `typed` in `slug`, asked of the server with
 /// `GET /repos/{owner}/{repo}/git/commits/{sha}`, which resolves an abbreviation on every Gitea
 /// version and needs no local checkout.
@@ -213,9 +216,6 @@ impl Strategy<AbbrevSha> {
 ///
 /// The answer is checked to start with what was typed, because that route resolves any revision:
 /// a branch or tag that happens to be named `abc1234` would otherwise stand in for the commit.
-/// Hex digits in a full SHA-1 id; anything shorter is an abbreviation.
-const FULL_SHA1: usize = 40;
-
 async fn full_commit(
     api: &gitea_client::Api,
     slug: &RepoSlug,
@@ -385,6 +385,12 @@ fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Opt
     let branch = head.r#ref.as_str();
     let local = format!("refs/heads/{branch}");
     if !git.rev_exists(&local).unwrap_or(false) {
+        return;
+    }
+    // Not a clone of this repository at all (no remote points at it) and without the head
+    // commit: there is nothing to compare against, and the same-named branch here is most likely
+    // unrelated. Leave it, and say nothing — advising `git branch -D` would be advising a guess.
+    if remote.is_none() && !head_commit_available(git, pr, None) {
         return;
     }
     if !head_commit_available(git, pr, remote) {
@@ -931,5 +937,16 @@ mod tests {
         let err = Strategy::resolve(&a).expect("valid").expand(&api, &slug).await.expect_err("500");
         assert!(!matches!(err.kind(), ErrorKind::Usage(_)), "{err:?}");
         assert_eq!(err.exit_code(), 7);
+    }
+
+    /// Bug this prevents: in a checkout that is not a clone of this repository, `pr merge -d`
+    /// warning about a same-named local branch and suggesting `git branch -D` for it. With no
+    /// remote and no head commit there is nothing to judge by, so nothing is said or done.
+    #[test]
+    fn outside_a_clone_of_the_repository_the_branch_is_left_quietly() {
+        let git = gitea_core::context::git::FakeGit::repo().with_rev("refs/heads/topic");
+        prune_local(&git, &testing::term(), &merged_pr(), None);
+        assert!(!deleted(&git), "{:?}", git.command_lines());
+        assert!(git.action_starting_with(&["fetch"]).is_none(), "{:?}", git.command_lines());
     }
 }

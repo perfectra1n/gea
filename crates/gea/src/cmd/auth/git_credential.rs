@@ -146,9 +146,9 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
     let credential = common::Credential::new(token);
 
-    // Renew before answering, if it is an OAuth session that is about to lapse. A failure is
-    // swallowed on purpose (see above): the old access token may still have minutes left, and
-    // if it does not, git's own 401 handling is a better outcome than a failed push.
+    // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
+    // one-line warning on stderr, not an error (see above): the old access token may still have
+    // minutes left, and if it does not, git's own 401 handling beats a failed push.
     let credential = match credential.session() {
         Some(s)
             if s.can_refresh()
