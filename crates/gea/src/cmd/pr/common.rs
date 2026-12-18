@@ -29,8 +29,9 @@ use gitea_client::Api;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::PullRequest;
+use gitea_model::{PullRequest, StateType};
 
+use crate::args::{PrState, StateFilter};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -136,7 +137,8 @@ pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
 /// it anyway.
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
     let mut candidates: Vec<PullRequest> = Vec::new();
-    let all = gitea_client::query::RepoListPullRequestsQuery::default().with_state("all");
+    let all = gitea_client::query::RepoListPullRequestsQuery::default()
+        .with_state(StateFilter::All.as_query());
     let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &all).take(BRANCH_SCAN);
     while let Some(item) = stream.next().await {
         let pr = item?;
@@ -193,7 +195,7 @@ fn pick_best(
 ) -> Result<PullRequest> {
     candidates.retain(|pr| head_matches(pr, branch));
     candidates.sort_by_key(|pr| {
-        let openness = if pr.state.as_str() == "open" { 0 } else { 1 };
+        let openness = if pr.state == StateType::Open { 0 } else { 1 };
         (openness, -pr.number.get())
     });
     candidates.into_iter().next().ok_or_else(|| {
@@ -208,23 +210,6 @@ fn pick_best(
 }
 
 // -------------------------------------------------------------------------------------- vocabulary
-
-/// `open`, `draft`, `merged` or `closed`.
-///
-/// **`merged` is not a state Gitea has.** `PullRequest.state` is `open`/`closed`, and a merged
-/// pull request is a closed one with `merged: true`. Collapsing that into one word here is what lets
-/// the table column, `-s/--state merged`, and the detail view all agree.
-pub fn state_of(pr: &PullRequest) -> &'static str {
-    if pr.merged {
-        "merged"
-    } else if pr.state.as_str() == "closed" {
-        "closed"
-    } else if pr.draft {
-        "draft"
-    } else {
-        "open"
-    }
-}
 
 /// Whether a title carries a work-in-progress prefix.
 pub fn is_wip(title: &str) -> bool {
@@ -255,7 +240,7 @@ pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
         format!("#{}", pr.number),
         pr.title.clone(),
         pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default(),
-        autocolor(term, state_of(pr)),
+        autocolor(term, PrState::from(pr).as_str()),
         pr.updated_at.map(|ts| timeago(&ts.to_string())).unwrap_or_default(),
     ]
 }
@@ -278,7 +263,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
         dim,
         &format!(
             "{} • {author} wants to merge into {base} from {head} • +{} -{}\n",
-            state_of(pr),
+            PrState::from(pr),
             pr.additions,
             pr.deletions
         ),
@@ -354,7 +339,8 @@ pub async fn milestone_id(api: &Api, slug: &RepoSlug, title: &str) -> Result<i64
     if let Ok(id) = title.parse::<i64>() {
         return Ok(id);
     }
-    let query = gitea_client::query::IssueGetMilestonesListQuery::default().with_state("all");
+    let query = gitea_client::query::IssueGetMilestonesListQuery::default()
+        .with_state(StateFilter::All.as_query());
     let mut stream = api.issue().get_milestones_list(&slug.owner, &slug.name, &query);
     let mut hits: Vec<i64> = Vec::new();
     let mut titles: Vec<String> = Vec::new();
@@ -475,17 +461,6 @@ mod tests {
         }
         assert_eq!(parse_url("them/proj"), None);
         assert_eq!(parse_url("https://git.example.org/them/proj"), None);
-    }
-
-    /// Bug this prevents: `merged` being reported as `closed`, which is technically what Gitea
-    /// stores and completely wrong for a human reading a list.
-    #[test]
-    fn merged_is_distinguished_from_closed() {
-        assert_eq!(state_of(&pr(1, "closed", true, "b")), "merged");
-        assert_eq!(state_of(&pr(1, "closed", false, "b")), "closed");
-        assert_eq!(state_of(&pr(1, "open", false, "b")), "open");
-        let draft = PullRequest { draft: true, ..pr(1, "open", false, "b") };
-        assert_eq!(state_of(&draft), "draft");
     }
 
     /// Bug this prevents: `pr create/edit -m 1.0` attaching whichever of two milestones called

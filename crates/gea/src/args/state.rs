@@ -3,6 +3,7 @@
 use std::fmt;
 
 use clap::ValueEnum;
+use gitea_model::{PullRequest, StateType};
 use serde::Serialize;
 
 /// Which items a list shows: `open` (the default), `closed`, or `all`.
@@ -71,6 +72,115 @@ impl TryFrom<StateFilter> for OpenClosed {
     }
 }
 
+/// Which pull requests `pr list` shows: `open` (the default), `closed`, `merged`, or `all`.
+///
+/// `merged` is not a state Gitea has: a merged pull request is a closed one with `merged: true`.
+/// So `merged` asks the server for `closed` and keeps the merged ones, and `closed` asks for
+/// `closed` and keeps the rest; see [`PrStateFilter::server_state`] and
+/// [`PrStateFilter::admits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum PrStateFilter {
+    #[default]
+    Open,
+    Closed,
+    Merged,
+    All,
+}
+
+impl PrStateFilter {
+    /// The `state` the list endpoint understands: `merged` lives under `closed`.
+    pub fn server_state(self) -> StateFilter {
+        match self {
+            Self::Open => StateFilter::Open,
+            Self::Closed | Self::Merged => StateFilter::Closed,
+            Self::All => StateFilter::All,
+        }
+    }
+
+    /// Whether the server's answer needs filtering here, because [`Self::server_state`] is
+    /// broader than the filter.
+    pub fn filters_locally(self) -> bool {
+        match self {
+            Self::Closed | Self::Merged => true,
+            Self::Open | Self::All => false,
+        }
+    }
+
+    /// Whether a pull request in state `s` belongs in the list.
+    ///
+    /// `closed` means "closed *and not merged*": the only reading that makes `closed` and
+    /// `merged` two useful, disjoint answers rather than one being a superset of the other.
+    pub fn admits(self, s: PrState) -> bool {
+        match self {
+            Self::Open => matches!(s, PrState::Open | PrState::Draft),
+            Self::Closed => s == PrState::Closed,
+            Self::Merged => s == PrState::Merged,
+            Self::All => true,
+        }
+    }
+
+    /// The word, as typed.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+            Self::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for PrStateFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where a pull request is: `open`, `draft`, `merged` or `closed`.
+///
+/// **`merged` is not a state Gitea has.** `PullRequest.state` is `open`/`closed`, and a merged
+/// pull request is a closed one with `merged: true`. Collapsing that into one word here is what
+/// lets the table column, `-s/--state merged`, and the detail view all agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+impl PrState {
+    /// The word the table and the detail view print.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Draft => "draft",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+impl From<&PullRequest> for PrState {
+    fn from(pr: &PullRequest) -> Self {
+        if pr.merged {
+            Self::Merged
+        } else if pr.state == StateType::Closed {
+            Self::Closed
+        } else if pr.draft {
+            Self::Draft
+        } else {
+            Self::Open
+        }
+    }
+}
+
+impl fmt::Display for PrState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Ascending or descending, as a search endpoint's `order` takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SortOrder {
@@ -105,6 +215,10 @@ mod tests {
             assert_eq!(name.as_deref(), Some(v.as_str()));
             assert_eq!(serde_json::to_value(v).ok(), Some(serde_json::json!(v.as_str())));
         }
+        for v in PrStateFilter::value_variants() {
+            let name = v.to_possible_value().map(|p| p.get_name().to_owned());
+            assert_eq!(name.as_deref(), Some(v.as_str()));
+        }
         for v in SortOrder::value_variants() {
             let name = v.to_possible_value().map(|p| p.get_name().to_owned());
             assert_eq!(name.as_deref(), Some(v.as_query()));
@@ -123,5 +237,34 @@ mod tests {
     fn an_unknown_state_is_still_rejected() {
         assert!(StateFilter::from_str("merged", false).is_err());
         assert!(SortOrder::from_str("up", false).is_err());
+        assert!(PrStateFilter::from_str("draft", false).is_err());
+    }
+
+    fn pr(state: StateType, merged: bool, draft: bool) -> PullRequest {
+        PullRequest { state, merged, draft, ..PullRequest::default() }
+    }
+
+    #[test]
+    fn a_pull_request_reads_as_one_of_four_states() {
+        assert_eq!(PrState::from(&pr(StateType::Closed, true, false)), PrState::Merged);
+        assert_eq!(PrState::from(&pr(StateType::Closed, false, false)), PrState::Closed);
+        assert_eq!(PrState::from(&pr(StateType::Open, false, false)), PrState::Open);
+        assert_eq!(PrState::from(&pr(StateType::Open, false, true)), PrState::Draft);
+        assert_eq!(PrState::Draft.to_string(), "draft");
+    }
+
+    /// Bug this prevents: `-s merged` sent to the server, which answers an empty list.
+    #[test]
+    fn merged_is_asked_for_as_closed_and_filtered_here() {
+        assert_eq!(PrStateFilter::Merged.server_state(), StateFilter::Closed);
+        assert_eq!(PrStateFilter::Closed.server_state(), StateFilter::Closed);
+        assert_eq!(PrStateFilter::Open.server_state(), StateFilter::Open);
+        assert_eq!(PrStateFilter::All.server_state(), StateFilter::All);
+        assert!(PrStateFilter::Merged.admits(PrState::Merged));
+        assert!(!PrStateFilter::Merged.admits(PrState::Closed));
+        assert!(PrStateFilter::Closed.admits(PrState::Closed));
+        assert!(!PrStateFilter::Closed.admits(PrState::Merged));
+        assert!(PrStateFilter::Open.admits(PrState::Draft));
+        assert!(PrStateFilter::All.admits(PrState::Merged));
     }
 }

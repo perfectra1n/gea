@@ -38,6 +38,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{ActionWorkflowRun, PullRequest};
 
+use crate::args::StateFilter;
 use crate::cmd::pr::common;
 use crate::cmd::run::{is_finished, workflow_file};
 use crate::cmd::support;
@@ -229,7 +230,7 @@ async fn open_pr_for_branch(
     slug: &RepoSlug,
     branch: &str,
 ) -> Result<Option<PullRequest>> {
-    let open = query::RepoListPullRequestsQuery::default().with_state("open");
+    let open = query::RepoListPullRequestsQuery::default().with_state(StateFilter::Open.as_query());
     let mut stream =
         api.repo().list_pull_requests(&slug.owner, &slug.name, &open).take(OPEN_PR_SCAN);
     let mut best: Option<PullRequest> = None;

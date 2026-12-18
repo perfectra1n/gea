@@ -20,6 +20,7 @@ use gitea_core::types::RepoSlug;
 use gitea_model::PullRequest;
 
 use super::common;
+use crate::args::{PrState, PrStateFilter};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -46,9 +47,9 @@ Piped output is tab-separated. Use -L or --limit to cap the result count.
   gea pr list -B main -l bug")]
 pub struct Args {
     /// open, closed, merged, or all
-    #[arg(short = 's', long, value_name = "STATE", default_value = "open",
-          value_parser = ["open", "closed", "merged", "all"])]
-    pub state: String,
+    #[arg(short = 's', long, value_name = "STATE", value_enum,
+          default_value_t = PrStateFilter::Open)]
+    pub state: PrStateFilter,
 
     /// Only pull requests targeting this branch
     #[arg(short = 'B', long, value_name = "BRANCH")]
@@ -98,7 +99,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 "{}/{slug}/pulls?state={}",
                 rt.client().web_base().trim_end_matches('/'),
                 // The web UI has no `merged` tab either; `closed` is where merged ones live.
-                if args.state == "merged" { "closed" } else { args.state.as_str() }
+                args.state.server_state().as_query()
             );
             return support::open_web(&rt, &url);
         }
@@ -123,7 +124,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<Vec<PullRequest>> {
     let mut query = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state(server_state(&args.state));
+        .with_state(args.state.server_state().as_query());
     if let Some(base) = &args.base {
         query = query.with_base_branch(base);
     }
@@ -169,8 +170,7 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
     let client_side = assignee.is_some()
         || args.head.is_some()
         || args.search.is_some()
-        || args.state == "merged"
-        || args.state == "closed";
+        || args.state.filters_locally();
     let scan = if client_side { limit.saturating_mul(SCAN_FACTOR) } else { limit };
 
     let mut out = Vec::new();
@@ -187,24 +187,10 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
     Ok(out)
 }
 
-/// The `state` value the API understands.
-///
-/// `merged` is not one of them. See the module docs.
-pub(crate) fn server_state(state: &str) -> &str {
-    match state {
-        "merged" => "closed",
-        other => other,
-    }
-}
-
 /// The client-side half of the filter.
 pub(crate) fn keep(pr: &PullRequest, args: &Args, assignee: Option<&str>) -> bool {
-    match args.state.as_str() {
-        "merged" if !pr.merged => return false,
-        // `-s closed` meaning "closed *and not merged*" is the only reading that makes `closed` and
-        // `merged` two useful, disjoint answers rather than one being a superset of the other.
-        "closed" if pr.merged => return false,
-        _ => {}
+    if !args.state.admits(PrState::from(pr)) {
+        return false;
     }
     if let Some(who) = assignee {
         let assigned = pr.assignees.iter().any(|u| u.login.eq_ignore_ascii_case(who))
@@ -268,10 +254,6 @@ mod tests {
     /// error — so the command reports "no pull requests matched" for a repository full of them.
     #[test]
     fn merged_is_translated_for_the_server_and_filtered_here() {
-        assert_eq!(server_state("merged"), "closed");
-        assert_eq!(server_state("open"), "open");
-        assert_eq!(server_state("all"), "all");
-
         let merged = pr(1, "closed", true);
         let abandoned = pr(2, "closed", false);
         assert!(keep(&merged, &args(&["gea", "-s", "merged"]), None));
@@ -318,6 +300,6 @@ mod tests {
 
     #[test]
     fn the_default_state_is_open() {
-        assert_eq!(args(&["gea"]).state, "open");
+        assert_eq!(args(&["gea"]).state, PrStateFilter::Open);
     }
 }

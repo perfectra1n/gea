@@ -62,6 +62,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
 use super::common;
+use crate::args::StateFilter;
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -663,7 +664,7 @@ async fn locate(
         return api.repo().get_pull_request(&slug.owner, &slug.name, index).await.map(Some);
     }
     let query = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state("open")
+        .with_state(StateFilter::Open.as_query())
         .with_base_branch(base);
     let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(50);
     let mut best: Option<PullRequest> = None;

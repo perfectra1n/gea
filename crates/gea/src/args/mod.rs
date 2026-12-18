@@ -11,4 +11,4 @@
 
 pub mod state;
 
-pub use state::{OpenClosed, SortOrder, StateFilter};
+pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter};

@@ -39,6 +39,7 @@ use gitea_core::http::{Client, Request};
 use serde_json::{Value, json};
 
 use crate::api::paginate;
+use crate::args::StateFilter;
 use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
@@ -203,7 +204,7 @@ async fn fetch(client: &Client, org: Option<&str>, limit: usize) -> Result<Dashb
     use gitea_client::query::{IssueSearchIssuesQuery, NotifyGetListQuery};
 
     let search = |q: IssueSearchIssuesQuery| {
-        let mut q = q.with_state("open");
+        let mut q = q.with_state(StateFilter::Open.as_query());
         if let Some(owner) = org {
             q = q.with_owner(owner);
         }
