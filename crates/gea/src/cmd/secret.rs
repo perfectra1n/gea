@@ -305,6 +305,7 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
             "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
             args.name
         ),
+        support::interact::Piped::Whole,
     )
 }
 

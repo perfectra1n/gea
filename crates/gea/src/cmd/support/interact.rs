@@ -93,13 +93,10 @@ pub fn prompting(config: Option<(&Config, Option<&str>)>) -> Prompting {
     why.map_or(Prompting::Allowed, Prompting::Disabled)
 }
 
-/// Whether prompting has been switched off by the environment.
-///
-/// Presence, not a truthy value: someone who exported `GEA_PROMPT_DISABLED=` meant to disable
-/// prompting, and for a flag whose failure mode is a hung command, erring towards "fail fast" is
-/// the safe direction.
+/// Whether prompting has been switched off by the environment: `GEA_PROMPT_DISABLED` read as a
+/// switch (see [`crate::env::switch`]), so even an empty value disables prompting.
 pub fn prompting_disabled() -> bool {
-    crate::env::present("GEA_PROMPT_DISABLED")
+    crate::env::switch("GEA_PROMPT_DISABLED")
 }
 
 /// Both streams are terminals. See the module docs for why both.
@@ -343,13 +340,47 @@ pub fn secret_with_help(prompt: &str, help: Option<&str>) -> Result<String> {
 /// it is a terminal looks exactly like a hang — which is what `--no-input` and `--dry-run` used to
 /// produce in every command that hand-rolled this fallback. One trailing newline is removed, as
 /// `printf '%s\n' "$TOKEN" |` adds one; `missing` must name the flag or the pipe to use.
-pub fn secret_or_stdin(may_prompt: bool, prompt: &str, missing: &str) -> Result<String> {
+pub fn secret_or_stdin(
+    may_prompt: bool,
+    prompt: &str,
+    missing: &str,
+    piped: Piped,
+) -> Result<String> {
     if may_prompt && prompting(None).allowed() {
         return secret(prompt);
     }
-    let text = piped_stdin(missing)?;
-    let value = strip_one_newline(&text);
+    let value = match piped {
+        Piped::Whole => strip_one_newline(&piped_stdin(missing)?),
+        Piped::Line => piped_line(missing)?,
+    };
     if value.is_empty() { Err(usage(missing)) } else { Ok(value) }
+}
+
+/// How much of a pipe a secret is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piped {
+    /// The first line, without its line ending: a password, which cannot contain one, and which
+    /// may be followed by more input meant for something else.
+    Line,
+    /// Everything up to end of file, less one trailing newline: a secret's value, which may span
+    /// lines (a key, a certificate) and must otherwise arrive byte for byte.
+    Whole,
+}
+
+/// The first line piped into stdin, without its line ending; a usage error saying `missing`
+/// when stdin is a terminal.
+fn piped_line(missing: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        return Err(usage(missing));
+    }
+    first_line(&mut std::io::stdin().lock())
+}
+
+/// The first line of `input`, every trailing `\r` and `\n` removed.
+fn first_line(input: &mut impl std::io::BufRead) -> Result<String> {
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| usage(format!("could not read stdin: {e}")))?;
+    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
 }
 
 /// Everything piped into stdin, or a usage error saying `missing` when stdin is a terminal (so
@@ -466,10 +497,14 @@ mod tests {
     #[test]
     fn a_missing_secret_with_no_prompt_is_read_from_a_pipe_or_refused() {
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
-        let e = secret_or_stdin(true, "Password", "pass --password or pipe it").unwrap_err();
+        let e = secret_or_stdin(true, "Password", "pass --password or pipe it", Piped::Line)
+            .unwrap_err();
         assert!(e.to_string().contains("pass --password or pipe it"), "{e}");
         crate::session::begin(&crate::global::GlobalOpts::default());
         assert_eq!(strip_one_newline("hunter2\r\n"), "hunter2");
+        // A password is one line: what follows it, and any line ending, is not the password.
+        let mut piped = std::io::Cursor::new("hunter2\r\n\nnext input\n");
+        assert_eq!(first_line(&mut piped).unwrap(), "hunter2");
         assert_eq!(strip_one_newline("a\n\n"), "a\n");
     }
 
