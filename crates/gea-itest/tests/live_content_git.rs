@@ -1413,6 +1413,13 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
         viewed.stdout
     );
 
+    // Gitea replaces the stored Authorization header with whatever an edit carries and never
+    // returns it, so with no choice made and nobody to ask the edit is refused, before any
+    // request, rather than silently clearing it.
+    inst.gea(["webhook", "edit", &id, "-R", &repo.slug(), "--branch-filter", "main"])
+        .assert_code(2, "gea webhook edit with no Authorization header choice")
+        .assert_says("--authorization-header");
+
     inst.gea([
         "webhook",
         "edit",
@@ -1423,8 +1430,19 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
         "main",
         "--add-event",
         "issues",
+        "--clear-authorization",
     ])
     .assert_ok("gea webhook edit");
+    inst.gea([
+        "webhook",
+        "edit",
+        &id,
+        "-R",
+        &repo.slug(),
+        "--authorization-header",
+        "Bearer itest",
+    ])
+    .assert_ok("gea webhook edit --authorization-header");
 
     let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
     assert_eq!(code, 200, "{body}");

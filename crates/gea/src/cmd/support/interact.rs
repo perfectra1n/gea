@@ -172,6 +172,26 @@ pub fn choose(
     }
 }
 
+/// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
+/// cancellation: the caller decides what it means. Callers check the gate first.
+pub fn ask_yes_no(question: &str) -> Result<bool> {
+    prompted(question, inquire::Confirm::new(question).with_default(false).prompt())
+}
+
+/// Read a secret that will be stored and can never be read back, entered twice and compared, so
+/// a typo is caught here rather than discovered when the receiver rejects it. Empty is returned
+/// as-is after one entry: what emptiness means is the caller's question to ask. Callers check
+/// the gate first.
+pub fn secret_confirmed(prompt: &str) -> Result<String> {
+    loop {
+        let first = secret(prompt)?;
+        if first.is_empty() || secret("Enter it again to confirm:")? == first {
+            return Ok(first);
+        }
+        super::warn("the two entries differ; enter it again");
+    }
+}
+
 /// Read a secret from the terminal without echoing it.
 pub fn secret(prompt: &str) -> Result<String> {
     prompted(

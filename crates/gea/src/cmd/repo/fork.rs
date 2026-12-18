@@ -17,7 +17,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::context::git::{CloneSpec, FetchSpec, GitCli, GitCtx};
+use gitea_core::context::git::{CloneSpec, FetchSpec, GitCtx};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
@@ -170,9 +170,11 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
     // The directory is named explicitly rather than left to git, so that the remotes below are
     // wired into the directory the clone actually landed in — see `repo clone`, which does the
     // same for the same reason.
-    let spec = CloneSpec::new(clone_url(fork, args.ssh)).into_dir(&fork.name);
+    let url = clone_url(fork, args.ssh);
+    let spec = CloneSpec::new(&url).into_dir(&fork.name);
+    rt.learn_instance_root(fork);
     let dir = rt.git().clone_repo(&spec)?;
-    let git = GitCli::in_dir(&dir);
+    let git = rt.git_in(&dir);
     let upstream = &args.upstream_name;
     if !git.remote_exists(upstream)? {
         git.remote_add(upstream, &clone_url(source, args.ssh))?;

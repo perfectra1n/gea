@@ -69,7 +69,24 @@ impl Found {
 }
 
 /// Resolve the selector. See the module docs for the four shapes.
+///
+/// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so
+/// that the git fetches that commonly follow (`pr checkout`, `pr merge -d`) reach it under
+/// `--insecure-skip-tls-verify`; see [`Runtime::learn_instance_root`].
 pub async fn find(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    selector: Option<&str>,
+) -> Result<Found> {
+    let found = locate(rt, globals, api, selector).await?;
+    if let Some(base) = found.pr.base.as_ref().and_then(|b| b.repo.as_ref()) {
+        rt.learn_instance_root(base);
+    }
+    Ok(found)
+}
+
+async fn locate(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
@@ -146,6 +163,22 @@ async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullReque
 /// request whose branch was since deleted keeps its `label`, which is what tells the two apart.
 pub fn is_agit(pr: &PullRequest) -> bool {
     pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
+}
+
+/// Whether the pull request's head branch lives in `slug`, the repository it targets.
+///
+/// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
+/// fork is foreign, the conservative direction for every caller — configuring a push, or
+/// deleting a branch.
+pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
+    if is_agit(pr) {
+        return false;
+    }
+    pr.head
+        .as_ref()
+        .and_then(|h| h.repo.as_ref())
+        .and_then(|repo| repo.full_name.parse::<RepoSlug>().ok())
+        .is_some_and(|head| crate::cmd::run_ref::same_repo(&head, slug))
 }
 
 /// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
