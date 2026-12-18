@@ -120,21 +120,13 @@ async fn locate(
     Ok(Found { slug, pr })
 }
 
-/// `https://host/owner/name/pulls/42`, in any of the shapes people paste.
-///
-/// Parsed here rather than through `RepoRef` because a pull request URL has three path segments
-/// after the slug and `RepoRef` would read `pulls` as the repository name.
+/// `https://host/owner/name/pulls/42`, in any of the shapes people paste: under a subpath
+/// install, with `/files` or `/commits` on the end, with a `?query` or a `#comment` anchor, or
+/// GitHub's `/pull/` out of habit.
 pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
-    let rest = raw.split_once("://")?.1;
-    let (_authority, path) = rest.split_once('/')?;
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    // `owner/name/pulls/42`, possibly with a subpath install in front of it, and possibly with
-    // `/files` or `/commits` on the end.
-    let at = segments.iter().position(|s| *s == "pulls" || *s == "pull")?;
-    let index: IssueIndex = segments.get(at + 1)?.parse().ok()?;
-    let owner = segments.get(at.checked_sub(2)?)?;
-    let name = segments.get(at - 1)?;
-    Some((RepoSlug::new(*owner, *name), index))
+    let (slug, rest) = RepoSlug::from_web_path(raw, &["pulls", "pull"])?;
+    let index = rest.split('/').next()?.parse().ok()?;
+    Some((slug, index))
 }
 
 /// The pull request whose head branch is `branch`.
@@ -470,6 +462,11 @@ mod tests {
             "https://example.org/gitea/them/proj/pulls/42",
             // GitHub's spelling, because somebody will paste it out of habit.
             "https://git.example.org/them/proj/pull/42",
+            // Bug this prevents: a link to a comment, or with a query, read as no pull request
+            // at all and then looked up as a branch.
+            "https://git.example.org/them/proj/pulls/42#issuecomment-7",
+            "https://git.example.org/them/proj/pulls/42?style=split",
+            "https://git.example.org/them/proj/pulls/42/files?style=split#diff-1",
         ];
         for raw in cases {
             let (slug, index) = parse_url(raw).unwrap_or_else(|| panic!("{raw}"));
