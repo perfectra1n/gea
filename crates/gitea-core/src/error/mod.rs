@@ -16,7 +16,7 @@ pub mod render;
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::types::RepoSlug;
+use crate::types::{CommitSha, RepoSlug};
 use std::time::Duration;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -881,7 +881,7 @@ pub enum ErrorKind {
         /// the branch of the current checkout, and the advice then omits the positional.
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
-        sha: String,
+        sha: CommitSha,
         /// The runs that failed, one entry per workflow.
         failed: Vec<FailedRun>,
     },
@@ -895,7 +895,7 @@ pub enum ErrorKind {
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
-        sha: String,
+        sha: CommitSha,
         /// The workflow files whose runs are still queued or in progress.
         pending: Vec<String>,
     },
@@ -917,7 +917,7 @@ pub enum ErrorKind {
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
-        sha: String,
+        sha: CommitSha,
         /// The workflow file the user restricted to with `--workflow`, if any.
         workflow: Option<String>,
     },
@@ -1236,6 +1236,10 @@ pub fn local_failure(what: &str, cause: impl fmt::Display) -> Error {
 mod tests {
     use super::*;
 
+    fn full_sha() -> CommitSha {
+        "a".repeat(40).parse().expect("a whole commit id")
+    }
+
     /// The boxing invariant, asserted rather than commented.
     ///
     /// `Error` is the error half of every one of the 506 generated client functions, so its size
@@ -1429,11 +1433,11 @@ mod tests {
         let failed = ErrorKind::CiFailed {
             slug: None,
             target: Some("42".into()),
-            sha: "f36d1a7".repeat(5) + "ab0de",
+            sha: ("f36d1a7".repeat(5) + "ab0de").parse().expect("a whole commit id"),
             failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
         };
         let pending =
-            ErrorKind::CiPending { slug: None, target: None, sha: "a".repeat(40), pending: vec![] };
+            ErrorKind::CiPending { slug: None, target: None, sha: full_sha(), pending: vec![] };
         assert_eq!(failed.exit_code(), 1);
         assert_eq!(pending.exit_code(), 8);
         assert!(!failed.is_transient() && !pending.is_transient());
@@ -1446,7 +1450,7 @@ mod tests {
         let none = ErrorKind::CiNoRuns {
             slug: None,
             target: Some("main".into()),
-            sha: "a".repeat(40),
+            sha: full_sha(),
             workflow: None,
         };
         assert_eq!(none.exit_code(), 8);

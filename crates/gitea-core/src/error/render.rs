@@ -346,17 +346,17 @@ pub fn headline(kind: &ErrorKind) -> String {
             c => format!("workflow run {run} ended in {c}"),
         },
         CiFailed { sha, failed, .. } => match failed.len() {
-            0 => format!("CI did not pass for commit {}", short_sha(sha)),
-            1 => format!("1 workflow run failed for commit {}", short_sha(sha)),
-            n => format!("{n} workflow runs failed for commit {}", short_sha(sha)),
+            0 => format!("CI did not pass for commit {}", sha.short()),
+            1 => format!("1 workflow run failed for commit {}", sha.short()),
+            n => format!("{n} workflow runs failed for commit {}", sha.short()),
         },
         CiPending { sha, pending, .. } => match pending.len() {
-            0 | 1 => format!("CI is still running for commit {}", short_sha(sha)),
-            n => format!("{n} workflow runs are still running for commit {}", short_sha(sha)),
+            0 | 1 => format!("CI is still running for commit {}", sha.short()),
+            n => format!("{n} workflow runs are still running for commit {}", sha.short()),
         },
         CiNoRuns { sha, workflow, .. } => match workflow.as_deref() {
-            Some(w) => format!("no Actions run of {w} appeared for commit {}", short_sha(sha)),
-            None => format!("no Actions run appeared for commit {}", short_sha(sha)),
+            Some(w) => format!("no Actions run of {w} appeared for commit {}", sha.short()),
+            None => format!("no Actions run appeared for commit {}", sha.short()),
         },
         PaginationDidNotTerminate { pages, .. } => {
             format!("pagination stopped after {pages} pages without reaching the end")
@@ -562,14 +562,6 @@ fn web_base(ctx: &RequestCtx) -> String {
 
 fn settings_hint(ctx: &RequestCtx) -> String {
     format!("{}/user/settings/applications", web_base(ctx))
-}
-
-/// The first seven characters of a commit SHA, as git abbreviates one in a one-line log.
-///
-/// Character-based rather than a byte slice: the SHA reached here from outside, and slicing a
-/// string that is not the hex it should be at a non-boundary would be a panic in an error path.
-fn short_sha(sha: &str) -> String {
-    sha.chars().take(7).collect()
 }
 
 /// The arguments after `gea ci <verb>` that re-address what the user asked about: the target
@@ -1471,7 +1463,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         CiFailed { slug, target, sha, failed } => {
             let args = ci_args(target.as_deref(), slug.as_ref());
             let mut a = a
-                .fact("commit", sha)
+                .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
                 .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, run) in failed.iter().enumerate() {
@@ -1494,7 +1486,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         CiPending { slug, target, sha, pending } => {
             let args = ci_args(target.as_deref(), slug.as_ref());
-            a.fact("commit", sha)
+            a.fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
                 .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
@@ -1518,7 +1510,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         CiNoRuns { slug, target, sha, workflow } => {
             let args = ci_args(target.as_deref(), slug.as_ref());
             let mut a = a
-                .fact("commit", sha)
+                .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
                 .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact("workflow", workflow.clone().unwrap_or_default())
@@ -2478,7 +2470,7 @@ mod tests {
             CiFailed {
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("2626".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![FailedRun::new(
                     6442,
                     "ci.yml",
@@ -2491,31 +2483,31 @@ mod tests {
             CiFailed {
                 slug: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![],
             },
             CiPending {
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("main".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "release.yml".into()],
             },
             CiPending {
                 slug: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec![],
             },
             CiNoRuns {
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("main".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: Some("ci.yml".into()),
             },
             CiNoRuns {
                 slug: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
             },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
@@ -3304,7 +3296,7 @@ mod tests {
             ErrorKind::CiFailed {
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("2626".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![
                     FailedRun::new(
                         6442,
@@ -3328,7 +3320,7 @@ mod tests {
             ErrorKind::CiFailed {
                 slug: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
             },
             RequestCtx::default(),
@@ -3345,7 +3337,7 @@ mod tests {
             ErrorKind::CiPending {
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
                 target: Some("main".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "claude-code-review.yml".into()],
             },
             RequestCtx::default(),
@@ -3364,7 +3356,7 @@ mod tests {
             ErrorKind::CiNoRuns {
                 slug: None,
                 target: Some("feature/x".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
             },
             RequestCtx::default(),

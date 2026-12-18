@@ -135,7 +135,7 @@ pub(crate) fn verdict(
             )
         })
         .collect();
-    let (target, sha) = (resolved.selector.clone(), resolved.sha.to_string());
+    let (target, sha) = (resolved.selector.clone(), resolved.sha.clone());
     if !failed.is_empty() {
         return Err(Error::new(ErrorKind::CiFailed { slug, target, sha, failed }));
     }

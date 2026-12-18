@@ -296,7 +296,7 @@ pub(crate) fn no_runs_error(
     Error::new(ErrorKind::CiNoRuns {
         slug: advice_slug(resolved, globals),
         target: resolved.selector.clone(),
-        sha: resolved.sha.to_string(),
+        sha: resolved.sha.clone(),
         workflow: workflow.map(str::to_owned),
     })
 }
