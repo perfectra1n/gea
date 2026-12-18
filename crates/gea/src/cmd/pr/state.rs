@@ -125,8 +125,7 @@ async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullR
         return;
     }
     let Some(head) = pr.head.as_ref() else { return };
-    let in_base = head.repo.as_ref().is_some_and(|r| r.full_name == slug.to_string());
-    if !in_base {
+    if !super::common::head_in_repo(slug, pr) {
         support::note(rt.term(), "the head branch is in another repository, so it was left alone");
         return;
     }
