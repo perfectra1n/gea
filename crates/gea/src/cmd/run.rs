@@ -76,6 +76,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
+use crate::cmd::ci::job_failed;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 
@@ -421,7 +422,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     if args.log || args.log_failed {
         let only = chosen_job(&jobs, &args.run, args.job.as_ref())?;
         print_logs(rt, globals, api, slug, run.id, &jobs, only, args.log_failed).await?;
-        return exit_status(args.exit_status, &run);
+        return exit_status(args.exit_status, slug, &run, &jobs);
     }
 
     let mut rows = vec![
@@ -468,18 +469,18 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             support::note(rt.term(), &line);
         }
     }
-    exit_status(args.exit_status, &run)
+    exit_status(args.exit_status, slug, &run, &jobs)
 }
 
-/// `--exit-status`.
-///
-/// **Known wart.** A run that finished with `failure` is not an `gea` error, and the taxonomy in
-/// `gitea-core` has no variant for "the thing you asked about failed" — so this degrades to
-/// `Usage`, which exits **2** where `gh` exits 1. The message is exact, and scripts testing for
-/// "non-zero" are unaffected, but a `RunFailed` variant (exit 1) belongs in `ErrorKind`. It is
-/// deliberately *not* mapped onto `Conflict` or `Io`, both of which would print a headline that is
-/// simply untrue.
-fn exit_status(wanted: bool, run: &ActionWorkflowRun) -> Result<()> {
+/// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run that finished
+/// unsuccessfully, naming the `jobs` that failed. `jobs` may be empty when the caller did not
+/// fetch them; the advice then names the run alone.
+fn exit_status(
+    wanted: bool,
+    slug: &RepoSlug,
+    run: &ActionWorkflowRun,
+    jobs: &[ActionWorkflowJob],
+) -> Result<()> {
     if !wanted || run.conclusion == "success" {
         return Ok(());
     }
@@ -490,12 +491,13 @@ fn exit_status(wanted: bool, run: &ActionWorkflowRun) -> Result<()> {
             run.id, run.status, run.id
         )));
     }
-    Err(support::usage(format!(
-        "run {} ({}) concluded with {}",
-        run.id,
-        workflow_file(&run.path),
-        outcome(&run.status, &run.conclusion)
-    )))
+    Err(Error::new(ErrorKind::RunFailed {
+        slug: Some(slug.to_string()),
+        run: run.id.to_string(),
+        conclusion: run.conclusion.clone(),
+        failed_jobs: jobs.iter().filter(|j| job_failed(j)).map(|j| j.name.clone()).collect(),
+        url: Some(run.html_url.clone()).filter(|u| !u.is_empty()),
+    }))
 }
 
 // -------------------------------------------------------------------------- rerun / delete
@@ -832,7 +834,8 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
                     outcome(&run.status, &run.conclusion)
                 ),
             );
-            return exit_status(args.exit_status, &run);
+            // The jobs are not fetched here: a finished watch should cost one request.
+            return exit_status(args.exit_status, slug, &run, &[]);
         }
 
         // Diagnose once, not every poll: a run waiting on a label nobody offers will still be
@@ -1229,6 +1232,11 @@ mod tests {
         }
     }
 
+    /// A finished job that ended with `conclusion`.
+    fn job_ended(name: &str, conclusion: &str) -> ActionWorkflowJob {
+        ActionWorkflowJob { conclusion: conclusion.to_owned(), ..job(name, &[], "completed") }
+    }
+
     fn no_filters() -> ListArgs {
         ListArgs {
             workflow: None,
@@ -1386,28 +1394,44 @@ mod tests {
 
     /// `--exit-status` must be non-zero for a failed run and zero for a successful one, and must
     /// not claim a still-running run failed.
+    ///
+    /// Bug this prevents: a failed run exiting 2, which reads as a usage error. It is 1, as `gh`
+    /// exits, and the advice names the jobs that failed — cancelled and timed out ones included.
     #[test]
     fn exit_status_reflects_the_conclusion() {
+        let slug = RepoSlug::new("o", "r");
         let failed = ActionWorkflowRun {
             status: "completed".into(),
             conclusion: "failure".into(),
             ..Default::default()
         };
-        let err = exit_status(true, &failed).unwrap_err();
-        assert_ne!(err.exit_code(), 0);
+        let jobs = [
+            job_ended("build", "failure"),
+            job_ended("lint", "success"),
+            job_ended("deploy", "timed_out"),
+        ];
+        let err = exit_status(true, &slug, &failed, &jobs).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
         assert!(err.to_string().contains("failure"), "{err}");
+        match &*err.kind {
+            ErrorKind::RunFailed { failed_jobs, slug, .. } => {
+                assert_eq!(failed_jobs, &["build", "deploy"]);
+                assert_eq!(slug.as_deref(), Some("o/r"));
+            }
+            other => panic!("expected RunFailed, got {other:?}"),
+        }
         // Without the flag, a failed run is still a successful *command*.
-        assert!(exit_status(false, &failed).is_ok());
+        assert!(exit_status(false, &slug, &failed, &jobs).is_ok());
 
         let ok = ActionWorkflowRun {
             status: "completed".into(),
             conclusion: "success".into(),
             ..Default::default()
         };
-        assert!(exit_status(true, &ok).is_ok());
+        assert!(exit_status(true, &slug, &ok, &[]).is_ok());
 
         let running = ActionWorkflowRun { status: "in_progress".into(), ..Default::default() };
-        let err = exit_status(true, &running).unwrap_err();
+        let err = exit_status(true, &slug, &running, &[]).unwrap_err();
         assert!(err.to_string().contains("has not finished"), "{err}");
     }
 
@@ -1426,10 +1450,8 @@ mod tests {
         let api = api_for(fake.clone());
         let run = api.run().view("o", "r", 7).await.unwrap();
         assert!(is_finished(&run.status));
-        let err = exit_status(true, &run).unwrap_err();
-        assert_ne!(err.exit_code(), 0);
-        // The file, not `ci.yml@refs/heads/main`.
-        assert!(err.to_string().contains("(ci.yml)"), "{err}");
+        let err = exit_status(true, &RepoSlug::new("o", "r"), &run, &[]).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
         assert_eq!(fake.call_count(), 1);
     }
 
