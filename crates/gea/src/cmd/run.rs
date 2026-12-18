@@ -766,19 +766,17 @@ pub(crate) async fn fetch_view(
     r: &RunRef,
 ) -> Result<(ActionWorkflowRun, Vec<ActionWorkflowJob>)> {
     let guess = match r {
-        RunRef::Bare(n) | RunRef::Url { run: n, .. } => *n,
+        RunRef::Bare(id) | RunRef::Url { run: id, .. } => *id,
         RunRef::Number(_) => {
             let run = resolve_run(api, slug, r, Fallback::ToNumber).await?;
             let jobs = fetch_jobs(api, slug, run.id).await?;
             return Ok((run, jobs));
         }
     };
-    let (run, jobs) = futures::join!(
-        resolve_run(api, slug, r, Fallback::ToNumber),
-        fetch_jobs(api, slug, RunId::new(guess))
-    );
+    let (run, jobs) =
+        futures::join!(resolve_run(api, slug, r, Fallback::ToNumber), fetch_jobs(api, slug, guess));
     let run = run?;
-    if run.id.get() == guess {
+    if run.id == guess {
         return Ok((run, jobs?));
     }
     let jobs = fetch_jobs(api, slug, run.id).await?;
@@ -1204,6 +1202,7 @@ mod tests {
     use crate::output::Term;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use gitea_core::types::ids::RunNumber;
     use gitea_model::ActionRunnerLabel;
     use std::sync::Arc;
 
@@ -1500,10 +1499,13 @@ mod tests {
                     Canned::json(200, r#"{"total_count":1,"jobs":[{"id":11,"name":"build"}]}"#),
                 ),
         );
-        let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &RunRef::Bare(7))
-                .await
-                .unwrap();
+        let (run, jobs) = fetch_view(
+            &api_for(fake.clone()),
+            &RepoSlug::new("o", "r"),
+            &RunRef::Bare(RunId::new(7)),
+        )
+        .await
+        .unwrap();
         assert_eq!(run.id.get(), 7);
         assert_eq!(jobs.len(), 1);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
@@ -1586,10 +1588,13 @@ mod tests {
                     Canned::json(200, JOBS_6442),
                 ),
         );
-        let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &RunRef::Bare(3623))
-                .await
-                .unwrap();
+        let (run, jobs) = fetch_view(
+            &api_for(fake.clone()),
+            &RepoSlug::new("o", "r"),
+            &RunRef::Bare(RunId::new(3623)),
+        )
+        .await
+        .unwrap();
         assert_eq!(run.id.get(), 6442);
         assert_eq!(jobs.iter().map(|j| j.id.get()).collect::<Vec<_>>(), [21, 22, 23]);
         // The run itself is never read a second time by its resolved id.
@@ -1604,12 +1609,13 @@ mod tests {
     #[test]
     fn logs_job_picks_the_job_by_name() {
         let jobs = jobs_6442();
-        let pick = |s: &str| chosen_job(&jobs, &RunRef::Bare(6442), Some(&s.parse().unwrap()));
+        let pick =
+            |s: &str| chosen_job(&jobs, &RunRef::Bare(RunId::new(6442)), Some(&s.parse().unwrap()));
         assert_eq!(pick("lint").unwrap(), Some(JobId::new(23)));
         assert_eq!(pick("MACOS").unwrap(), Some(JobId::new(22)));
         assert_eq!(pick("21").unwrap(), Some(JobId::new(21)));
         // No `--job` and no job URL: every job.
-        assert_eq!(chosen_job(&jobs, &RunRef::Bare(6442), None).unwrap(), None);
+        assert_eq!(chosen_job(&jobs, &RunRef::Bare(RunId::new(6442)), None).unwrap(), None);
     }
 
     /// Bug this prevents: `--job build` silently printing one of a matrix's two `build` jobs.
@@ -1617,7 +1623,8 @@ mod tests {
     fn an_ambiguous_job_name_is_refused_naming_the_candidates() {
         let jobs = jobs_6442();
         let err =
-            chosen_job(&jobs, &RunRef::Bare(6442), Some(&"build".parse().unwrap())).unwrap_err();
+            chosen_job(&jobs, &RunRef::Bare(RunId::new(6442)), Some(&"build".parse().unwrap()))
+                .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("build (linux) (id 21)"), "{msg}");
@@ -1691,7 +1698,7 @@ mod tests {
         let err = delete_run(
             &api_for(fake.clone()),
             &RepoSlug::new("o", "r"),
-            &RunRef::Bare(6442),
+            &RunRef::Bare(RunId::new(6442)),
             |_| Ok(()),
         )
         .await
@@ -1703,7 +1710,7 @@ mod tests {
         let run = delete_run(
             &api_for(fake.clone()),
             &RepoSlug::new("o", "r"),
-            &RunRef::Number(6442),
+            &RunRef::Number(RunNumber::new(6442)),
             |_| Ok(()),
         )
         .await
@@ -1717,7 +1724,7 @@ mod tests {
     async fn rerun_never_falls_back_from_a_missing_id_to_a_run_number() {
         let fake = id_6442_gone_but_numbered_6442_exists();
         for failed in [false, true] {
-            let args = RerunArgs { run: RunRef::Bare(6442), failed, job: None };
+            let args = RerunArgs { run: RunRef::Bare(RunId::new(6442)), failed, job: None };
             let err = rerun_run(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args)
                 .await
                 .unwrap_err();
@@ -1753,7 +1760,7 @@ mod tests {
         }
         let m = Harness::try_parse_from(["gea", "view", "#3623", "--log", "-j", "lint"]).unwrap();
         let Cmd::View(v) = m.cmd else { panic!("view") };
-        assert_eq!(v.run, RunRef::Number(3623));
+        assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
         assert_eq!(v.job, Some(JobRef::Name("lint".into())));
         for sub in ["view", "rerun", "delete", "logs", "watch", "jobs", "artifacts"] {
             let ok = Harness::try_parse_from(["gea", sub, "https://h/o/r/actions/runs/7"]);

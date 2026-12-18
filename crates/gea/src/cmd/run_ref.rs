@@ -44,6 +44,7 @@ use std::str::FromStr;
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::{JobId, RunId, RunNumber};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use crate::cmd::run::int;
@@ -72,17 +73,17 @@ const NUMBER_SCAN_PAGE_SIZE: i32 = 50;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunRef {
     /// `6442`: an id, falling back to the run number on a 404 when [`Fallback::ToNumber`].
-    Bare(i64),
+    Bare(RunId),
     /// `#3623`: explicitly the per-repository run number.
-    Number(i64),
+    Number(RunNumber),
     /// A run's web URL. `run` is an id and only an id: it never falls back to a run number.
     Url {
         /// The run segment of the URL.
-        run: i64,
+        run: RunId,
         /// `…/jobs/<n>`: the job with that **id**. Gitea 1.27 puts the job's id there, not its
         /// position (measured: a run whose jobs are ids 3 and 4 links them as `jobs/3` and
         /// `jobs/4`), and so do the `target_url`s of the commit statuses Actions posts.
-        job: Option<i64>,
+        job: Option<JobId>,
         /// The repository the URL names. **Not** used to switch repository — `-R` does that —
         /// only to warn when it differs from the one the command resolved.
         slug: RepoSlug,
@@ -91,7 +92,7 @@ pub enum RunRef {
 
 impl RunRef {
     /// The URL's job id, when the reference was a job URL.
-    pub(crate) fn url_job(&self) -> Option<i64> {
+    pub(crate) fn url_job(&self) -> Option<JobId> {
         match self {
             RunRef::Url { job, .. } => *job,
             RunRef::Bare(_) | RunRef::Number(_) => None,
@@ -103,7 +104,7 @@ impl std::fmt::Display for RunRef {
     /// The reference as the user could type it back — what an error or a hint should quote.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RunRef::Bare(n) | RunRef::Url { run: n, .. } => write!(f, "{n}"),
+            RunRef::Bare(id) | RunRef::Url { run: id, .. } => write!(f, "{id}"),
             RunRef::Number(n) => write!(f, "#{n}"),
         }
     }
@@ -118,10 +119,12 @@ impl FromStr for RunRef {
     fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
         let s = raw.trim();
         if let Some(n) = s.strip_prefix('#') {
-            return positive(n).map(RunRef::Number).ok_or_else(|| reject(raw));
+            return positive(n)
+                .map(|n| RunRef::Number(RunNumber::new(n)))
+                .ok_or_else(|| reject(raw));
         }
         if let Some(n) = positive(s) {
-            return Ok(RunRef::Bare(n));
+            return Ok(RunRef::Bare(RunId::new(n)));
         }
         if let Some(u) = parse_run_url(s) {
             return Ok(RunRef::Url { run: u.run, job: u.job, slug: u.slug });
@@ -151,9 +154,9 @@ pub(crate) struct RunUrl {
     /// The repository in the URL's path.
     pub slug: RepoSlug,
     /// The run segment: the run's id on Gitea 1.27.
-    pub run: i64,
+    pub run: RunId,
     /// The `jobs/<n>` segment, when there was one: the job's id on Gitea 1.27.
-    pub job: Option<i64>,
+    pub job: Option<JobId>,
 }
 
 /// `https://host[/subpath]/owner/name/actions/runs/6442[/jobs/33898|/attempts/3][/][?…][#…]`,
@@ -167,9 +170,9 @@ pub(crate) struct RunUrl {
 pub(crate) fn parse_run_url(raw: &str) -> Option<RunUrl> {
     let (slug, rest) = RepoSlug::from_web_path(raw, &["actions/runs"])?;
     let mut segs = rest.split('/').filter(|s| !s.is_empty());
-    let run = positive(segs.next()?)?;
+    let run = RunId::new(positive(segs.next()?)?);
     let job = match segs.next() {
-        Some("jobs") => Some(positive(segs.next()?)?),
+        Some("jobs") => Some(JobId::new(positive(segs.next()?)?)),
         _ => None,
     };
     Some(RunUrl { slug, run, job })
@@ -213,7 +216,7 @@ pub(crate) async fn resolve_run(
         RunRef::Number(n) => {
             return run_by_number(api, slug, *n).await?.ok_or_else(|| number_not_found(slug, *n));
         }
-        RunRef::Bare(n) => *n,
+        RunRef::Bare(id) => *id,
         RunRef::Url { run, slug: named, .. } => {
             if !named.same_repo(slug) {
                 support::warn(&format!(
@@ -221,11 +224,11 @@ pub(crate) async fn resolve_run(
                          looking run {run} up in {slug} (pass -R {named} to use the URL's)"
                 ));
             }
-            return api.run().view(&slug.owner, &slug.name, int(*run)?).await;
+            return api.run().view(&slug.owner, &slug.name, int(run.get())?).await;
         }
     };
 
-    let miss = match api.run().view(&slug.owner, &slug.name, int(id)?).await {
+    let miss = match api.run().view(&slug.owner, &slug.name, int(id.get())?).await {
         Ok(run) => return Ok(run),
         Err(e) if is_miss(&e) => e,
         Err(e) => return Err(e),
@@ -235,8 +238,9 @@ pub(crate) async fn resolve_run(
         return Err(miss);
     }
     // A failed scan is not reported in place of the 404: the 404 is the answer to what was
-    // asked, and the scan was only ever a courtesy on top of it.
-    if let Ok(Some(run)) = run_by_number(api, slug, id).await {
+    // asked, and the scan was only ever a courtesy on top of it. The same digits, read as the
+    // other kind of number.
+    if let Ok(Some(run)) = run_by_number(api, slug, RunNumber::new(id.get())).await {
         support::warn(&format!("note: no run has id {id}; using run #{id} (id {})", run.id));
         return Ok(run);
     }
@@ -260,7 +264,7 @@ fn is_miss(e: &Error) -> bool {
     )
 }
 
-fn number_not_found(slug: &RepoSlug, n: i64) -> Error {
+fn number_not_found(slug: &RepoSlug, n: RunNumber) -> Error {
     support::not_found("workflow run", format!("#{n}"), slug)
 }
 
@@ -270,7 +274,11 @@ fn number_not_found(slug: &RepoSlug, n: i64) -> Error {
 /// been on this page or an earlier one); an empty page or the collection's end. Past
 /// [`NUMBER_SCAN_PAGES`] it fails with a usage error suggesting the id, rather than reading the
 /// whole history of a busy repository one page at a time.
-async fn run_by_number(api: &Api, slug: &RepoSlug, n: i64) -> Result<Option<ActionWorkflowRun>> {
+async fn run_by_number(
+    api: &Api,
+    slug: &RepoSlug,
+    n: RunNumber,
+) -> Result<Option<ActionWorkflowRun>> {
     let mut seen: i64 = 0;
     for page in 1..=NUMBER_SCAN_PAGES {
         let q = query::GetWorkflowRunsQuery {
@@ -281,11 +289,11 @@ async fn run_by_number(api: &Api, slug: &RepoSlug, n: i64) -> Result<Option<Acti
         let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
         let got = resp.workflow_runs.len() as i64;
         let oldest = resp.workflow_runs.iter().map(|r| r.run_number).min();
-        if let Some(run) = resp.workflow_runs.into_iter().find(|r| r.run_number == n) {
+        if let Some(run) = resp.workflow_runs.into_iter().find(|r| r.run_number == n.get()) {
             return Ok(Some(run));
         }
         seen += got;
-        if got == 0 || oldest.is_some_and(|o| o < n) || seen >= resp.total_count {
+        if got == 0 || oldest.is_some_and(|o| o < n.get()) || seen >= resp.total_count {
             return Ok(None);
         }
     }
@@ -303,7 +311,7 @@ async fn run_by_number(api: &Api, slug: &RepoSlug, n: i64) -> Result<Option<Acti
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobRef {
     /// All digits: a job id.
-    Id(i64),
+    Id(JobId),
     /// Anything else: matched against job names, see [`pick_job`].
     Name(String),
 }
@@ -327,7 +335,10 @@ impl FromStr for JobRef {
             return Err("expected a job id (`33898`) or a job name (`build`)".to_owned());
         }
         if s.bytes().all(|b| b.is_ascii_digit()) {
-            return s.parse::<i64>().map(JobRef::Id).map_err(|_| format!("{s} is not a job id"));
+            return s
+                .parse::<i64>()
+                .map(|id| JobRef::Id(JobId::new(id)))
+                .map_err(|_| format!("{s} is not a job id"));
         }
         Ok(JobRef::Name(s.to_owned()))
     }
@@ -361,7 +372,7 @@ pub(crate) fn pick_job<'a, T>(
     r: &JobRef,
 ) -> Result<&'a T> {
     let matches: Vec<&T> = match r {
-        JobRef::Id(id) => candidates.iter().filter(|c| job_of(c).id.get() == *id).collect(),
+        JobRef::Id(id) => candidates.iter().filter(|c| job_of(c).id == *id).collect(),
         JobRef::Name(name) => {
             let want = name.to_lowercase();
             let exact: Vec<&T> =
@@ -403,7 +414,6 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing::{self, on, on_fn};
     use gitea_core::http::transport::Canned;
-    use gitea_core::types::ids::JobId;
     use std::sync::Arc;
 
     fn slug() -> RepoSlug {
@@ -412,11 +422,15 @@ mod tests {
 
     #[test]
     fn every_run_reference_form_parses() {
-        let url = |run, job| RunRef::Url { run, job, slug: slug() };
+        let url = |run, job: Option<i64>| RunRef::Url {
+            run: RunId::new(run),
+            job: job.map(JobId::new),
+            slug: slug(),
+        };
         let cases: &[(&str, RunRef)] = &[
-            ("6442", RunRef::Bare(6442)),
-            (" 6442 ", RunRef::Bare(6442)),
-            ("#3623", RunRef::Number(3623)),
+            ("6442", RunRef::Bare(RunId::new(6442))),
+            (" 6442 ", RunRef::Bare(RunId::new(6442))),
+            ("#3623", RunRef::Number(RunNumber::new(3623))),
             ("https://git.example.org/o/r/actions/runs/6442", url(6442, None)),
             ("https://git.example.org/o/r/actions/runs/6442/", url(6442, None)),
             ("https://git.example.org/o/r/actions/runs/6442/jobs/33898", url(6442, Some(33898))),
@@ -461,16 +475,16 @@ mod tests {
 
     #[test]
     fn a_run_reference_prints_as_it_would_be_typed() {
-        assert_eq!(RunRef::Bare(6442).to_string(), "6442");
-        assert_eq!(RunRef::Number(3623).to_string(), "#3623");
+        assert_eq!(RunRef::Bare(RunId::new(6442)).to_string(), "6442");
+        assert_eq!(RunRef::Number(RunNumber::new(3623)).to_string(), "#3623");
         let u: RunRef = "https://h/o/r/actions/runs/7/jobs/1".parse().unwrap();
-        assert_eq!((u.to_string(), u.url_job()), ("7".to_owned(), Some(1)));
+        assert_eq!((u.to_string(), u.url_job()), ("7".to_owned(), Some(JobId::new(1))));
     }
 
     /// For `pr checks`: a check's `target_url` is a run only when it really is an Actions run.
     #[test]
     fn a_run_is_read_out_of_a_check_url_and_nothing_else_is() {
-        let run = |raw: &str| parse_run_url(raw).map(|u| u.run);
+        let run = |raw: &str| parse_run_url(raw).map(|u| u.run.get());
         assert_eq!(run("https://h/o/r/actions/runs/6442/jobs/1"), Some(6442));
         // Gitea 1.27 posts Actions statuses with a path-only `target_url`. Bug this prevents:
         // `gea pr checks` treating every real Actions check as external CI, and so never
@@ -490,7 +504,7 @@ mod tests {
     /// one.
     #[test]
     fn job_references_are_ids_when_all_digits_and_names_otherwise() {
-        assert_eq!("33898".parse::<JobRef>(), Ok(JobRef::Id(33898)));
+        assert_eq!("33898".parse::<JobRef>(), Ok(JobRef::Id(JobId::new(33898))));
         assert_eq!("Fast Checks".parse::<JobRef>(), Ok(JobRef::Name("Fast Checks".into())));
         assert_eq!("build-2".parse::<JobRef>(), Ok(JobRef::Name("build-2".into())));
         assert!("".parse::<JobRef>().is_err());
@@ -513,7 +527,7 @@ mod tests {
         let run = resolve_run(
             &testing::api(fake.clone()),
             &slug(),
-            &RunRef::Bare(6442),
+            &RunRef::Bare(RunId::new(6442)),
             Fallback::ToNumber,
         )
         .await
@@ -544,7 +558,7 @@ mod tests {
         let run = resolve_run(
             &testing::api(fake.clone()),
             &slug(),
-            &RunRef::Bare(3623),
+            &RunRef::Bare(RunId::new(3623)),
             Fallback::ToNumber,
         )
         .await
@@ -568,9 +582,14 @@ mod tests {
             "/api/v1/repos/o/r/actions/runs",
             Canned::json(200, format!(r#"{{"total_count":1,"workflow_runs":[{RUN_6442}]}}"#)),
         ));
-        let err = resolve_run(&testing::api(fake), &slug(), &RunRef::Bare(99), Fallback::ToNumber)
-            .await
-            .unwrap_err();
+        let err = resolve_run(
+            &testing::api(fake),
+            &slug(),
+            &RunRef::Bare(RunId::new(99)),
+            Fallback::ToNumber,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err:?}");
         assert!(
             err.ctx.path.as_deref().is_some_and(|p| p.ends_with("/actions/runs/99")),
@@ -591,7 +610,7 @@ mod tests {
         let err = resolve_run(
             &testing::api(fake.clone()),
             &slug(),
-            &RunRef::Bare(6442),
+            &RunRef::Bare(RunId::new(6442)),
             Fallback::ToNumber,
         )
         .await
@@ -626,16 +645,19 @@ mod tests {
         let api = testing::api(fake.clone());
 
         let run =
-            resolve_run(&api, &slug(), &RunRef::Number(117), Fallback::ToNumber).await.unwrap();
+            resolve_run(&api, &slug(), &RunRef::Number(RunNumber::new(117)), Fallback::ToNumber)
+                .await
+                .unwrap();
         assert_eq!(run.run_number, 117);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
 
         // Newer than any run: the very first page is already below it, so that page is the
         // whole scan.
         let before = fake.call_count();
-        let err = resolve_run(&api, &slug(), &RunRef::Number(1000), Fallback::ToNumber)
-            .await
-            .unwrap_err();
+        let err =
+            resolve_run(&api, &slug(), &RunRef::Number(RunNumber::new(1000)), Fallback::ToNumber)
+                .await
+                .unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err}");
         assert!(err.to_string().contains("#1000"), "{err}");
         assert_eq!(fake.call_count() - before, 1, "stopped after the first page");
@@ -663,7 +685,7 @@ mod tests {
         let err = resolve_run(
             &testing::api(fake.clone()),
             &slug(),
-            &RunRef::Number(5),
+            &RunRef::Number(RunNumber::new(5)),
             Fallback::ToNumber,
         )
         .await
@@ -712,10 +734,14 @@ mod tests {
     #[tokio::test]
     async fn without_the_fallback_a_missing_bare_id_is_the_original_404() {
         let fake = id_missing_but_number_exists(6442);
-        let err =
-            resolve_run(&testing::api(fake.clone()), &slug(), &RunRef::Bare(6442), Fallback::Never)
-                .await
-                .unwrap_err();
+        let err = resolve_run(
+            &testing::api(fake.clone()),
+            &slug(),
+            &RunRef::Bare(RunId::new(6442)),
+            Fallback::Never,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err:?}");
         assert!(
             err.ctx.path.as_deref().is_some_and(|p| p.ends_with("/actions/runs/6442")),
@@ -728,9 +754,14 @@ mod tests {
     #[tokio::test]
     async fn without_the_fallback_an_explicit_number_still_resolves() {
         let fake = id_missing_but_number_exists(6442);
-        let run = resolve_run(&testing::api(fake), &slug(), &RunRef::Number(6442), Fallback::Never)
-            .await
-            .unwrap();
+        let run = resolve_run(
+            &testing::api(fake),
+            &slug(),
+            &RunRef::Number(RunNumber::new(6442)),
+            Fallback::Never,
+        )
+        .await
+        .unwrap();
         assert_eq!(run.id.get(), 9001);
     }
 
@@ -773,7 +804,7 @@ mod tests {
         assert_eq!(resolve_job(&jobs, &name("BUILD")).unwrap().id.get(), 11);
         assert_eq!(resolve_job(&jobs, &name("fast checks")).unwrap().id.get(), 14);
         assert_eq!(resolve_job(&jobs, &name("macos")).unwrap().id.get(), 13);
-        assert_eq!(resolve_job(&jobs, &JobRef::Id(12)).unwrap().name, "build (linux)");
+        assert_eq!(resolve_job(&jobs, &JobRef::Id(JobId::new(12))).unwrap().name, "build (linux)");
     }
 
     /// Never guess: `build (` matches two jobs, and the refusal lists both with their ids.
@@ -789,7 +820,7 @@ mod tests {
 
     #[test]
     fn a_missing_job_is_not_found_and_lists_what_is_there() {
-        for r in [JobRef::Id(99), JobRef::Name("deploy".into())] {
+        for r in [JobRef::Id(JobId::new(99)), JobRef::Name("deploy".into())] {
             let err = resolve_job(&jobs(), &r).unwrap_err();
             assert_eq!(err.exit_code(), 5, "{err}");
             assert!(err.to_string().contains("Fast Checks (fmt + static lints) (id 14)"), "{err}");
@@ -818,7 +849,7 @@ mod tests {
     #[test]
     fn a_url_job_segment_is_a_job_id() {
         let u: RunRef = "https://h/o/r/actions/runs/7/jobs/13".parse().unwrap();
-        assert_eq!(u.url_job(), Some(13));
+        assert_eq!(u.url_job(), Some(JobId::new(13)));
         let jobs = jobs();
         assert_eq!(
             resolve_job(&jobs, &JobRef::Id(u.url_job().unwrap())).unwrap().name,

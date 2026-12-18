@@ -650,7 +650,9 @@ async fn a_job_name_ambiguous_across_workflows_is_refused_with_labelled_candidat
         .await
         .unwrap();
     assert_eq!((picked[0].0.id.get(), picked[0].1.id.get()), (6450, 22));
-    let picked = logs::pick(&api, &slug(), &selected, false, Some(&JobRef::Id(21))).await.unwrap();
+    let picked = logs::pick(&api, &slug(), &selected, false, Some(&JobRef::Id(JobId::new(21))))
+        .await
+        .unwrap();
     assert_eq!(picked[0].1.name, "build");
 }
 
