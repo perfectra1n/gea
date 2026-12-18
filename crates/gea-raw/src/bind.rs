@@ -91,7 +91,11 @@ impl PlannedRequest {
         if !self.uploads.is_empty() || !self.form.is_empty() {
             let uploads = self.uploads.iter().map(|(n, p)| format!("{n} = {}", p.display()));
             let fields = self.form.iter().map(|(n, v)| {
-                let v = if redact::is_sensitive_body_key(n) { redact::MASK } else { v.as_str() };
+                let v = if redact::is_sensitive_body_key(n) {
+                    std::borrow::Cow::Borrowed(redact::MASK)
+                } else {
+                    redact::url(v)
+                };
                 format!("{n}={v}")
             });
             return WithheldBody::Described(format!(
@@ -99,16 +103,13 @@ impl PlannedRequest {
                 uploads.chain(fields).collect::<Vec<_>>().join(", ")
             ));
         }
-        match (&self.body, self.content_type()) {
-            (None, _) => WithheldBody::None,
-            (Some(v), Some(ct)) if !ct.contains("json") => {
-                WithheldBody::Described(format!("{ct} body: {v}"))
-            }
-            (Some(v), _) => {
-                let mut v = v.clone();
-                redact::json_body(&mut v, secret_data);
-                WithheldBody::Json(v)
-            }
+        // Masked the same way whatever the content type: the body is built as a JSON value
+        // either way, and a secret is no less a secret for being sent as text.
+        let Some(mut v) = self.body.clone() else { return WithheldBody::None };
+        redact::json_body(&mut v, secret_data);
+        match self.content_type() {
+            Some(ct) if !ct.contains("json") => WithheldBody::Described(format!("{ct} body: {v}")),
+            Some(_) | None => WithheldBody::Json(v),
         }
     }
 }
@@ -562,6 +563,27 @@ mod tests {
         .to_string();
         assert!(e.contains("an array"), "{e}");
         assert!(e.contains("--title"), "{e}");
+    }
+
+    /// Bug this prevents: a form field or a non-JSON body reaching the dry-run report unmasked.
+    #[test]
+    fn a_non_json_body_and_form_fields_are_masked_too() {
+        let r = PlannedRequest {
+            op: plan("repo", "create-pull-request", &["o", "r", "--title", "hi"]).unwrap().op,
+            path: "/x".into(),
+            query: Vec::new(),
+            body: None,
+            form: vec![
+                ("password", "hunter2".into()),
+                ("url", "https://h/?token=s3cretvalue".into()),
+            ],
+            uploads: Vec::new(),
+            paginate: false,
+            limit: None,
+        };
+        let Withheld::Request(w) = r.withheld("") else { panic!("a request") };
+        let WithheldBody::Described(text) = w.body else { panic!("described") };
+        assert!(!text.contains("hunter2") && !text.contains("s3cretvalue"), "{text}");
     }
 
     #[test]
