@@ -22,6 +22,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::types::ids::NotificationId;
 use gitea_model::NotificationThread;
 
 use crate::cmd::support;
@@ -70,7 +71,7 @@ pub struct ListArgs {
 pub struct MarkArgs {
     /// Thread ids, as printed by `list`. Omit them to act on everything unread
     #[arg(value_name = "ID")]
-    pub ids: Vec<i64>,
+    pub ids: Vec<NotificationId>,
     /// Act on every thread, including ones already read
     #[arg(short = 'a', long)]
     pub all: bool,
@@ -80,7 +81,7 @@ pub struct MarkArgs {
 pub struct ThreadArgs {
     /// The thread's id
     #[arg(value_name = "ID")]
-    pub id: i64,
+    pub id: NotificationId,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -173,7 +174,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         // whichever request *finished* first, which is nondeterministic run to run. `buffered`
         // yields in input order, so the reported failure is the first listed thread that refused —
         // the same one the sequential loop reported.
-        mark_each(api, threads.iter().map(|n| n.id), "read").await?;
+        mark_each(api, threads.iter().map(|n| NotificationId::new(n.id)), "read").await?;
         support::note(rt.term(), &format!("marked {} thread(s) read", threads.len()));
     }
     Ok(())
@@ -196,7 +197,7 @@ const MARK_CONCURRENCY: usize = 6;
 /// for a mutation that cannot be repeated.
 async fn mark_each(
     api: &Api,
-    ids: impl Iterator<Item = i64>,
+    ids: impl Iterator<Item = NotificationId>,
     status: &str,
 ) -> Result<Vec<NotificationThread>> {
     // Both hoisted out of the closure: `Notify<'_>` and the query borrow, and a temporary built
@@ -272,7 +273,7 @@ async fn mark(
     Ok(())
 }
 
-async fn one(rt: &Runtime, api: &Api, id: i64, status: &str) -> Result<()> {
+async fn one(rt: &Runtime, api: &Api, id: NotificationId, status: &str) -> Result<()> {
     api.notify().read_thread(&id.to_string(), &to_status(status)).await?;
     support::note(rt.term(), &format!("thread {id} is now {status}"));
     Ok(())
@@ -427,7 +428,8 @@ mod tests {
         let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, r#"{"id":0}"#)));
         let api = api_for(fake.clone());
 
-        let marked = mark_each(&api, ids.iter().copied(), "read").await.unwrap();
+        let marked =
+            mark_each(&api, ids.iter().copied().map(NotificationId::new), "read").await.unwrap();
         assert_eq!(marked.len(), ids.len(), "every id must be answered for, not just awaited");
 
         // Matched on the path, never by index: `buffered` has six requests in flight, so the order
@@ -469,7 +471,7 @@ mod tests {
                 .fallback(Canned::json(200, r#"{"id":0}"#)),
         );
         let api = api_for(fake.clone());
-        assert!(mark_each(&api, 1..=8, "read").await.is_err());
+        assert!(mark_each(&api, (1..=8).map(NotificationId::new), "read").await.is_err());
     }
 
     #[test]
