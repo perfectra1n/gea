@@ -30,8 +30,9 @@ appear in .git/config and git remote -v output.
   gea auth setup-git --host git.example.org --dry-run   # show the git config commands";
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
-    let setup = Setup::load()?;
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
+    let mut setup = Setup::load()?;
+    let key =
+        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let entry = setup
         .hosts
         .get(&key)

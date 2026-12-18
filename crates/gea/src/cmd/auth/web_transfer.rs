@@ -132,7 +132,8 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 /// Host and login exactly as every other `auth` subcommand resolves them, so that
 /// `--host`/`--login` mean here what they mean in `gea auth token`.
 fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
-    let key = setup.hosts.resolve_host(globals.host.as_deref(), common::env())?;
+    let key =
+        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
     Ok((key, login))
 }

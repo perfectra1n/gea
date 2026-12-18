@@ -111,6 +111,7 @@ fn read_password(ctx: &Ctx<'_>) -> Result<String> {
         ctx.interactive,
         "Password:",
         "no password: pipe one in, or run this on a terminal",
+        crate::cmd::support::interact::Piped::Line,
     )
 }
 
