@@ -91,7 +91,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         if args.web {
             let who = match &owner {
                 Some(o) => o.clone(),
-                None => support::me(&api).await?,
+                None => crate::args::user::me(&api).await?,
             };
             let url =
                 format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));

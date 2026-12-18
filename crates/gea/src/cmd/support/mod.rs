@@ -158,24 +158,6 @@ pub fn missing(flag: &str, what: &str) -> Error {
     usage(format!("{what} is required; pass {flag} when prompting is unavailable"))
 }
 
-/// Resolve `@me` for any user-valued flag.
-///
-/// One resolver, deliberately: two of these is exactly how `-a @me` comes to mean two things.
-pub async fn resolve_me(
-    api: &gitea_client::Api,
-    values: &[String],
-) -> gitea_core::error::Result<Vec<String>> {
-    if !values.iter().any(|v| v == "@me") {
-        return Ok(values.to_vec());
-    }
-    let login = me(api).await?;
-    Ok(values.iter().map(|v| if v == "@me" { login.clone() } else { v.clone() }).collect())
-}
-
-/// The authenticated user's login, for a default owner or an `@me` in a scalar position.
-pub async fn me(api: &gitea_client::Api) -> gitea_core::error::Result<String> {
-    Ok(api.user().get_current().await?.login)
-}
 
 /// Open a URL in the user's browser, honouring `gea config get browser` and `$BROWSER`.
 ///

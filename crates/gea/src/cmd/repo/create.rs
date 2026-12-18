@@ -177,7 +177,7 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
 /// Compared ignoring case, as Gitea compares user names: `Alice` is the account `alice`.
 async fn post(api: &Api, named_owner: Option<&str>, body: &CreateRepoOption) -> Result<Repository> {
     if let Some(owner) = named_owner
-        && !same_name(owner, &support::me(api).await?)
+        && !same_name(owner, &crate::args::user::me(api).await?)
     {
         return api.org().create_org_repo(owner, body).await;
     }
@@ -242,7 +242,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
     if let Some(arg) = &args.name {
         return match super::split_owner(arg) {
             Some((owner, name)) => Ok(RepoSlug::new(owner, name)),
-            None => Ok(RepoSlug::new(support::me(api).await?, arg.trim())),
+            None => Ok(RepoSlug::new(crate::args::user::me(api).await?, arg.trim())),
         };
     }
     // `--source .` is the common shape, and `.` has no useful basename, so the *canonical* path
@@ -253,7 +253,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
             .map_or_else(|| source.clone(), crate::session::ResolvedPath::into_path_buf);
         let canonical = source.canonicalize().unwrap_or_else(|_| source.clone());
         if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
-            return Ok(RepoSlug::new(support::me(api).await?, name));
+            return Ok(RepoSlug::new(crate::args::user::me(api).await?, name));
         }
     }
     if !support::can_prompt(rt) {
@@ -266,7 +266,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
     )?;
     match super::split_owner(&name) {
         Some((owner, name)) => Ok(RepoSlug::new(owner, name)),
-        None => Ok(RepoSlug::new(support::me(api).await?, name.trim())),
+        None => Ok(RepoSlug::new(crate::args::user::me(api).await?, name.trim())),
     }
 }
 

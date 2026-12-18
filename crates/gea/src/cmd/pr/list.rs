@@ -20,7 +20,7 @@ use gitea_core::types::RepoSlug;
 use gitea_model::PullRequest;
 
 use super::common;
-use crate::args::{PrState, PrStateFilter};
+use crate::args::{PrState, PrStateFilter, UserArg};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -61,11 +61,11 @@ pub struct Args {
 
     /// Only pull requests assigned to this user; `@me` is you
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Option<String>,
+    pub assignee: Option<UserArg>,
 
     /// Only pull requests opened by this user; `@me` is you
     #[arg(short = 'A', long, value_name = "USER")]
-    pub author: Option<String>,
+    pub author: Option<UserArg>,
 
     /// Only pull requests carrying this label. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -135,9 +135,7 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
     // a command with two bad names reports the same one it always did.
     let resolve_author = async {
         match &args.author {
-            Some(a) => support::resolve_me(api, std::slice::from_ref(a))
-                .await
-                .map(|mut who| Some(who.remove(0))),
+            Some(a) => a.resolve(api).await.map(Some),
             None => Ok(None),
         }
     };
@@ -149,9 +147,7 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
     };
     let resolve_assignee = async {
         match &args.assignee {
-            Some(a) => support::resolve_me(api, std::slice::from_ref(a))
-                .await
-                .map(|mut who| Some(who.remove(0))),
+            Some(a) => a.resolve(api).await.map(Some),
             None => Ok(None),
         }
     };

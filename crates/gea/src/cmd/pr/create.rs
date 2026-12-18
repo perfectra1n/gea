@@ -62,7 +62,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
 use super::common;
-use crate::args::StateFilter;
+use crate::args::{StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
@@ -121,7 +121,7 @@ pub struct Args {
 
     /// Assign a user. Repeatable; `@me` is you
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Vec<String>,
+    pub assignee: Vec<UserArg>,
 
     /// Add a label by name. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -133,7 +133,7 @@ pub struct Args {
 
     /// Request a review. Repeatable; `@me` is you
     #[arg(short = 'r', long, value_name = "USER")]
-    pub reviewer: Vec<String>,
+    pub reviewer: Vec<UserArg>,
 
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
@@ -473,7 +473,7 @@ async fn classic(
     // `-a nobody -l nope` would report a different problem depending on which response the
     // network delivered first. Unwrapped in the order the requests used to be made in, the
     // command reports exactly what it always reported.
-    let resolve_assignees = support::resolve_me(api, &args.assignee);
+    let resolve_assignees = resolve_users(api, &args.assignee);
     let resolve_labels = common::label_ids(api, slug, &args.label);
     let resolve_milestone = async {
         match &args.milestone {
@@ -512,7 +512,7 @@ async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullReque
     // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
     // call that makes `-r` work at all — the kind of orchestration layer 3 exists for.
     let body = PullReviewRequestOptions {
-        reviewers: Some(support::resolve_me(api, &args.reviewer).await?),
+        reviewers: Some(resolve_users(api, &args.reviewer).await?),
         team_reviewers: Some(Vec::new()),
     };
     api.repo()

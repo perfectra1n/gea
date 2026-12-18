@@ -27,7 +27,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
-use crate::args::PrSelector;
+use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::support::{self, BodyOpts, Compare, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -288,10 +288,10 @@ pub struct EditArgs {
 
     /// Add an assignee. Repeatable; `@me` is you
     #[arg(long, value_name = "USER")]
-    pub add_assignee: Vec<String>,
+    pub add_assignee: Vec<UserArg>,
     /// Remove an assignee. Repeatable; `@me` is you
     #[arg(long, value_name = "USER")]
-    pub remove_assignee: Vec<String>,
+    pub remove_assignee: Vec<UserArg>,
 
     /// Milestone, by title. An empty value clears it
     #[arg(short = 'm', long, value_name = "TITLE")]
@@ -357,8 +357,8 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
                 return Ok::<_, Error>(None);
             }
             let (add, remove) = futures::join!(
-                support::resolve_me(&api, assignees.add),
-                support::resolve_me(&api, assignees.remove)
+                resolve_users(&api, assignees.add),
+                resolve_users(&api, assignees.remove)
             );
             let (add, remove) = (add?, remove?);
             // Again once `@me` is a login, since `@me` and your own login are one assignee.

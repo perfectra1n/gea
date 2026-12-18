@@ -35,6 +35,7 @@ use gitea_core::types::ids::{IssueIndex, TrackedTimeId};
 use gitea_model::TrackedTime;
 use serde_json::{Value, json};
 
+use crate::args::UserArg;
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
@@ -102,7 +103,7 @@ pub struct AddArgs {
 
     /// Record it for another user; needs issue-manager rights. `@me` is you
     #[arg(long, value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -131,7 +132,7 @@ pub struct ListArgs {
 
     /// Only this user's entries; `@me` is you
     #[arg(long, value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 
     /// Only entries updated at or after this point: 2026-09-01, an RFC 3339 instant, or a
     /// duration meaning "ago" (7d)
@@ -221,7 +222,7 @@ async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> R
     // lands on the token's own account. Sending an explicit `""` asks the server to look up a
     // user with no name, which is the same zero-value-for-unset mistake `repo fork` made.
     let user_name = match &args.user {
-        Some(u) => Some(porcelain::resolve_user(rt, u).await?),
+        Some(u) => Some(u.resolve(api).await?),
         None => None,
     };
 
@@ -276,7 +277,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
         // different message run to run. Resolving the login is what a sequential `list` attempted
         // first, so its error stays first.
         let (user, times) =
-            futures::join!(wanted_user(rt, args), collect(api, &scope, None, since, before, take));
+            futures::join!(wanted_user(api, args), collect(api, &scope, None, since, before, take));
         let user = user?;
         let mut times = times?;
         // Applied here rather than passed into `collect`, because the filter is the whole reason
@@ -284,7 +285,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
         retain_user(&mut times, user.as_deref());
         times
     } else {
-        let user = wanted_user(rt, args).await?;
+        let user = wanted_user(api, args).await?;
         let scope =
             Scope { all: false, slug: Some(rt.repo(globals)?.slug.clone()), issue: args.issue };
         collect(api, &scope, user.as_deref(), since, before, take).await?
@@ -314,10 +315,10 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
 ///
 /// `--user` wins over `--mine` because naming someone is the more specific request; `--mine` is
 /// spelled `@me` through the same resolver so both paths agree on what "me" means.
-async fn wanted_user(rt: &Runtime, args: &ListArgs) -> Result<Option<String>> {
+async fn wanted_user(api: &Api, args: &ListArgs) -> Result<Option<String>> {
     match (&args.user, args.mine) {
-        (Some(u), _) => Ok(Some(porcelain::resolve_user(rt, u).await?)),
-        (None, true) => Ok(Some(porcelain::me(rt).await?)),
+        (Some(u), _) => Ok(Some(u.resolve(api).await?)),
+        (None, true) => Ok(Some(UserArg::Me.resolve(api).await?)),
         (None, false) => Ok(None),
     }
 }

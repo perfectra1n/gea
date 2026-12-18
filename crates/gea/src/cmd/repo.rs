@@ -39,7 +39,6 @@ use gitea_core::Result;
 use gitea_core::context::git::GitCtx;
 use gitea_core::types::{RepoRef, RepoSlug};
 
-use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -137,7 +136,7 @@ pub async fn slug_from_arg(rt: &Runtime, api: &Api, arg: &str) -> Result<RepoSlu
         }
         // No `/` at all: a bare repository name in the user's own account.
         Err(_) if !arg.contains('/') && !arg.trim().is_empty() => {
-            Ok(RepoSlug::new(support::me(api).await?, arg.trim()))
+            Ok(RepoSlug::new(crate::args::user::me(api).await?, arg.trim()))
         }
         Err(e) => Err(usage(format!("{e}"))),
     }

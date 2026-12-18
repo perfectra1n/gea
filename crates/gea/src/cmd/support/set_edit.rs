@@ -11,6 +11,8 @@
 //!   only offers "replace the whole list". A command whose API has per-value routes (issue
 //!   labels) uses only the validation and keeps its routes.
 
+use std::fmt;
+
 use gitea_core::error::Result;
 
 use super::usage;
@@ -35,17 +37,28 @@ impl Compare {
 }
 
 /// The `--add-X` / `--remove-X` pair of one edit command, as given on the command line.
-#[derive(Debug, Clone, Copy)]
-pub struct SetEdit<'a> {
+///
+/// `T` is the flags' value type: a `String`, or a typed value such as
+/// [`crate::args::UserArg`] that compares by its text as typed.
+#[derive(Debug)]
+pub struct SetEdit<'a, T = String> {
     /// The `--add-X` values, in the order given.
-    pub add: &'a [String],
+    pub add: &'a [T],
     /// The `--remove-X` values, in the order given.
-    pub remove: &'a [String],
+    pub remove: &'a [T],
 }
 
-impl<'a> SetEdit<'a> {
+impl<T> Clone for SetEdit<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SetEdit<'_, T> {}
+
+impl<'a, T: AsRef<str> + fmt::Display> SetEdit<'a, T> {
     /// The pair, not yet validated.
-    pub fn new(add: &'a [String], remove: &'a [String]) -> Self {
+    pub fn new(add: &'a [T], remove: &'a [T]) -> Self {
         Self { add, remove }
     }
 
@@ -59,8 +72,9 @@ impl<'a> SetEdit<'a> {
     /// `flag` is the noun after `--add-`, such as `label`. Call it before any request, so a
     /// contradictory command line costs nothing and changes nothing.
     pub fn validate(&self, flag: &str, cmp: Compare) -> Result<()> {
-        let clash =
-            self.add.iter().find_map(|a| self.remove.iter().find(|r| cmp.eq(a, r)).map(|r| (a, r)));
+        let clash = self.add.iter().find_map(|a| {
+            self.remove.iter().find(|r| cmp.eq(a.as_ref(), r.as_ref())).map(|r| (a, r))
+        });
         match clash {
             None => Ok(()),
             Some((added, removed)) => Err(usage(format!(
@@ -68,7 +82,9 @@ impl<'a> SetEdit<'a> {
             ))),
         }
     }
+}
 
+impl SetEdit<'_, String> {
     /// The edited set: `current` minus the removals, then each addition not already present.
     ///
     /// Order-preserving, so an edit does not reshuffle a list for no reason, and idempotent:
@@ -142,7 +158,7 @@ mod tests {
     #[test]
     fn empty_means_neither_flag() {
         let some = owned(&["x"]);
-        assert!(SetEdit::new(&[], &[]).is_empty());
+        assert!(SetEdit::<String>::new(&[], &[]).is_empty());
         assert!(!SetEdit::new(&some, &[]).is_empty());
         assert!(!SetEdit::new(&[], &some).is_empty());
     }

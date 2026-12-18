@@ -25,7 +25,7 @@ use gitea_core::http::encode;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 use gitea_model::{Comment, Issue};
 
-use crate::args::OpenClosed;
+use crate::args::{OpenClosed, UserArg, resolve_users};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -82,7 +82,7 @@ struct Draft {
     #[serde(default)]
     labels: Vec<String>,
     #[serde(default)]
-    assignees: Vec<String>,
+    assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
 }
@@ -192,7 +192,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
             None => Ok(None),
         }
     };
-    let resolve_assignees = cx.resolve_users(&draft.assignees);
+    let resolve_assignees = resolve_users(&cx.api, &draft.assignees);
     let resolved = futures::join!(resolve_labels, resolve_milestone, resolve_assignees);
     let label_ids = resolved.0?;
     let milestone = resolved.1?;
@@ -279,10 +279,10 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         query = query.with_milestones(m);
     }
     if let Some(user) = &a.assignee {
-        query = query.with_assigned_by(&cx.resolve_user(user).await?);
+        query = query.with_assigned_by(&user.resolve(&cx.api).await?);
     }
     if let Some(user) = &a.author {
-        query = query.with_created_by(&cx.resolve_user(user).await?);
+        query = query.with_created_by(&user.resolve(&cx.api).await?);
     }
     if let Some(q) = &a.search {
         query = query.with_q(q);
@@ -595,8 +595,8 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     // the one place `edit` is racy, and it is racy because the endpoint offers nothing better.
     if !assignees.is_empty() {
         let issue = current.as_ref().expect("needs_current covers assignee flags");
-        let add = cx.resolve_users(assignees.add).await?;
-        let remove = cx.resolve_users(assignees.remove).await?;
+        let add = resolve_users(&cx.api, assignees.add).await?;
+        let remove = resolve_users(&cx.api, assignees.remove).await?;
         // Again once `@me` is a login, since `@me` and your own login are one assignee.
         let resolved = SetEdit::new(&add, &remove);
         resolved.validate("assignee", Compare::IgnoreCase)?;

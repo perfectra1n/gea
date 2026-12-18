@@ -157,7 +157,7 @@ pub(crate) async fn fork(api: &Api, args: &Args, source: &RepoSlug) -> Result<(R
         Err(e) if matches!(e.kind(), ErrorKind::Conflict { .. }) => {
             let owner = match &args.org {
                 Some(org) => org.clone(),
-                None => support::me(api).await?,
+                None => crate::args::user::me(api).await?,
             };
             let name = args.fork_name.clone().unwrap_or_else(|| source.name.clone());
             let existing = api.repo().get(&owner, &name).await.map_err(|_| e)?;

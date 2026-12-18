@@ -38,7 +38,7 @@ use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_model::Package;
 
-use crate::args::{PackageType, open_enum};
+use crate::args::{PackageType, UserArg, open_enum};
 use crate::cmd::support::usage;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -101,7 +101,7 @@ checkout. The selected owner is reported on stderr.
 pub struct ListArgs {
     /// User or organization; inferred from the repository, or you, when omitted
     #[arg(value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only this registry type: cargo, npm, container, generic, …
     #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
@@ -133,7 +133,7 @@ pub struct SelectArgs {
 
     /// User or organization; inferred as for `list`
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Registry type; inferred when unambiguous
     #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
@@ -157,7 +157,7 @@ pub struct DeleteArgs {
 
     /// User or organization; inferred as for `list`
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Registry type; inferred when unambiguous
     #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
@@ -199,7 +199,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // -------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
@@ -273,7 +273,7 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
 // ---------------------------------------------------------------------------- view / files
 
 async fn view(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
         globals,
@@ -333,7 +333,7 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
 }
 
 async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
         globals,
@@ -393,7 +393,7 @@ pub(crate) fn render_files(term: &Term, files: &[gitea_model::PackageFile]) -> S
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_deref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
         globals,
@@ -432,10 +432,10 @@ async fn owner_for(
     rt: &Runtime,
     api: &Api,
     globals: &GlobalOpts,
-    explicit: Option<&str>,
+    explicit: Option<&UserArg>,
 ) -> Result<String> {
     if let Some(o) = explicit {
-        return porcelain::resolve_user(rt, o).await;
+        return o.resolve(api).await;
     }
     if let Ok(ctx) = rt.repo(globals) {
         let owner = ctx.slug.owner.clone();

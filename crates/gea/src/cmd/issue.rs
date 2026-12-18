@@ -36,7 +36,7 @@ use gitea_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use crate::args::StateFilter;
+use crate::args::{StateFilter, UserArg};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -116,7 +116,7 @@ pub struct CreateArgs {
 
     /// Assign a user; '@me' is you. Repeatable
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Vec<String>,
+    pub assignee: Vec<UserArg>,
 
     /// Add a label by name. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -143,11 +143,11 @@ pub struct ListArgs {
 
     /// Only issues assigned to this user; '@me' is you
     #[arg(short = 'a', long, value_name = "USER")]
-    pub assignee: Option<String>,
+    pub assignee: Option<UserArg>,
 
     /// Only issues opened by this user; '@me' is you
     #[arg(short = 'A', long, value_name = "USER")]
-    pub author: Option<String>,
+    pub author: Option<UserArg>,
 
     /// Only issues with this label. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
@@ -252,11 +252,11 @@ pub struct EditArgs {
 
     /// Add an assignee; '@me' is you. Repeatable
     #[arg(long, value_name = "USER")]
-    pub add_assignee: Vec<String>,
+    pub add_assignee: Vec<UserArg>,
 
     /// Remove an assignee; '@me' is you. Repeatable
     #[arg(long, value_name = "USER")]
-    pub remove_assignee: Vec<String>,
+    pub remove_assignee: Vec<UserArg>,
 
     /// Set the milestone, by title
     #[arg(short = 'm', long, value_name = "TITLE")]

@@ -3,8 +3,9 @@
 //! What is left here is the part that is **about issues, labels, milestones and releases**: the
 //! sparse patch bodies, the newtyped API wrappers, and the name-to-id resolvers. The general
 //! plumbing this file used to carry — the stderr note, `usage`, the editor split, the limit
-//! chain, `@me` — moved to [`crate::cmd::support`] once `cmd/mod.rs` could be edited again. There
-//! is one `@me` resolver, which is what stops `-a @me` from coming to mean two things.
+//! chain — moved to [`crate::cmd::support`] once `cmd/mod.rs` could be edited again, and `@me` is
+//! [`crate::args::UserArg`]. There is one `@me` resolver, which is what stops `-a @me` from coming
+//! to mean two things.
 //!
 //! Three decisions here are worth reading before using any of it.
 //!
@@ -295,17 +296,6 @@ impl Cx {
         support::interact::ask(support::interact::Needed::Flag(flag), message, None)
     }
 
-    /// Resolve `@me` against the authenticated user, for any user-valued flag.
-    pub async fn resolve_user(&self, who: &str) -> Result<String> {
-        if who != "@me" {
-            return Ok(who.to_owned());
-        }
-        support::me(&self.api).await
-    }
-
-    pub async fn resolve_users(&self, who: &[String]) -> Result<Vec<String>> {
-        support::resolve_me(&self.api, who).await
-    }
 }
 
 /// Where a title and a body came from on the command line.
