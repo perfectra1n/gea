@@ -26,6 +26,7 @@ use gitea_core::context::{
 };
 use gitea_core::types::RepoSlug;
 
+use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -44,7 +45,7 @@ repository. The picker also lets you disable automatic selection for this checko
 pub struct Args {
     /// The repository to record. It should be one this checkout has a remote for
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Print what gea currently resolves, and why
     #[arg(long, conflicts_with_all = ["unset", "repo"])]
@@ -91,7 +92,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.repo {
             Some(arg) => {
                 let api = support::api(&rt);
-                let slug = super::slug_from_arg(&rt, &api, arg).await?;
+                let slug = arg.complete(&rt, &api, DefaultOwner::Me).await?;
                 record(&rt, &candidates, &slug)
             }
             None => pick(&rt, &candidates),

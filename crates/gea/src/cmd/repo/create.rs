@@ -147,8 +147,9 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     }
 
     if let Some(template) = &args.from_template {
-        let (owner, name) = super::split_owner(template)
-            .ok_or_else(|| usage(format!("--from-template wants owner/name, not {template:?}")))?;
+        let template = template
+            .parse::<RepoSlug>()
+            .map_err(|_| usage(format!("--from-template wants owner/name, not {template:?}")))?;
         let body = GenerateRepoOption {
             name: slug.name.clone(),
             owner: slug.owner.clone(),
@@ -162,12 +163,17 @@ async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
             topics: Some(true),
             ..GenerateRepoOption::default()
         };
-        return api.repo().generate_repo(&owner, &name, &body).await;
+        return api.repo().generate_repo(&template.owner, &template.name, &body).await;
     }
 
     let body = repo_option(args, &slug.name, private);
-    let named_owner = args.name.as_deref().and_then(super::split_owner).map(|(owner, _)| owner);
+    let named_owner = args.name.as_deref().and_then(owner_named);
     post(api, named_owner.as_deref(), &body).await
+}
+
+/// The owner an `owner/name` argument names; `None` for a bare name.
+fn owner_named(arg: &str) -> Option<String> {
+    arg.parse::<RepoSlug>().ok().map(|slug| slug.owner)
 }
 
 /// Create from scratch. The owner decides the endpoint: `POST /user/repos` for your own account,
@@ -240,9 +246,9 @@ fn visibility(rt: &Runtime, args: &Args) -> Result<bool> {
 /// The repository to create: the argument, the `--source` directory's name, or a prompt.
 async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
     if let Some(arg) = &args.name {
-        return match super::split_owner(arg) {
-            Some((owner, name)) => Ok(RepoSlug::new(owner, name)),
-            None => Ok(RepoSlug::new(crate::args::user::me(api).await?, arg.trim())),
+        return match arg.parse::<RepoSlug>() {
+            Ok(slug) => Ok(slug),
+            Err(_) => Ok(RepoSlug::new(crate::args::user::me(api).await?, arg.trim())),
         };
     }
     // `--source .` is the common shape, and `.` has no useful basename, so the *canonical* path
@@ -264,9 +270,9 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
         "Repository name",
         None,
     )?;
-    match super::split_owner(&name) {
-        Some((owner, name)) => Ok(RepoSlug::new(owner, name)),
-        None => Ok(RepoSlug::new(crate::args::user::me(api).await?, name.trim())),
+    match name.parse::<RepoSlug>() {
+        Ok(slug) => Ok(slug),
+        Err(_) => Ok(RepoSlug::new(crate::args::user::me(api).await?, name.trim())),
     }
 }
 

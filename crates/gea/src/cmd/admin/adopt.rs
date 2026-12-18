@@ -25,7 +25,9 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
+use gitea_core::types::RepoSlug;
 
+use crate::args::Refusal;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 
@@ -56,8 +58,8 @@ pub struct List {
 #[derive(Debug, ClapArgs)]
 pub struct One {
     /// The directory, as `gea admin adopt list` prints it: owner/name
-    #[arg(value_name = "OWNER/NAME")]
-    pub path: String,
+    #[arg(value_name = "OWNER/NAME", value_parser = owner_name)]
+    pub path: RepoSlug,
 
     /// Skip the confirmation
     #[arg(long)]
@@ -100,7 +102,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         }
 
         Cmd::Adopt(a) => {
-            let (owner, name) = split(&a.path)?;
+            let RepoSlug { owner, name } = &a.path;
             support::confirm_term(
                 emit.term(),
                 a.yes,
@@ -115,7 +117,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         }
 
         Cmd::Delete(a) => {
-            let (owner, name) = split(&a.path)?;
+            let RepoSlug { owner, name } = &a.path;
             support::confirm_term(
                 emit.term(),
                 a.yes,
@@ -135,17 +137,13 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 /// The API takes the two halves as separate path segments, so a value with no `/` — or with two —
 /// would be silently mis-routed. Refusing it by name is the difference between "that is not a
 /// repository path" and a 404 nobody can explain.
-fn split(path: &str) -> Result<(&str, &str)> {
-    let trimmed = path.trim().trim_matches('/');
-    match trimmed.split_once('/') {
-        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
-            Ok((owner, name))
-        }
-        _ => Err(support::usage(format!(
+fn owner_name(path: &str) -> std::result::Result<RepoSlug, Refusal> {
+    path.trim().trim_matches('/').parse().map_err(|_| {
+        Refusal::new(format!(
             "{path:?} is not an owner/name pair; `gea admin adopt list` prints them in exactly \
              the form this command wants"
-        ))),
-    }
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -158,10 +156,10 @@ mod tests {
 
     #[test]
     fn an_owner_name_pair_is_validated_before_anything_is_sent() {
-        assert_eq!(split("ada/widget").unwrap(), ("ada", "widget"));
-        assert_eq!(split(" /ada/widget/ ").unwrap(), ("ada", "widget"));
+        assert_eq!(owner_name("ada/widget").unwrap(), RepoSlug::new("ada", "widget"));
+        assert_eq!(owner_name(" /ada/widget/ ").unwrap(), RepoSlug::new("ada", "widget"));
         for bad in ["widget", "ada/", "/widget", "a/b/c", ""] {
-            let e = split(bad).unwrap_err();
+            let e = gitea_core::Error::from(owner_name(bad).unwrap_err());
             assert_eq!(e.exit_code(), 2, "{bad:?} should be a usage error");
         }
     }
@@ -206,7 +204,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
 
-        let one = |yes| One { path: "ada/restored".to_owned(), yes };
+        let one = |yes| One { path: RepoSlug::new("ada", "restored"), yes };
         run(&api, &globals, &mut emit, &Cmd::Adopt(one(true))).await.unwrap();
         run(&api, &globals, &mut emit, &Cmd::Delete(one(true))).await.unwrap();
 
@@ -229,7 +227,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-        let cmd = Cmd::Delete(One { path: "ada/restored".into(), yes: false });
+        let cmd = Cmd::Delete(One { path: RepoSlug::new("ada", "restored"), yes: false });
         let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("ada/restored"), "{e}");

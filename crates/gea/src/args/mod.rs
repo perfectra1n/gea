@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod open_enum;
 pub mod refusal;
+pub mod repo;
 pub mod select;
 pub mod state;
 pub mod user;
@@ -20,6 +21,7 @@ pub mod vocab;
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::Refusal;
+pub use repo::{DefaultOwner, RepoArg};
 pub use select::{PrRef, PrSelector};
 pub use user::{UserArg, resolve_users};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};

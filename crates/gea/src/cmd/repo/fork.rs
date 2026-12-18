@@ -24,6 +24,7 @@ use gitea_core::{ErrorKind, Result};
 use gitea_model::{CreateForkOption, Repository};
 
 use super::clone::clone_url;
+use crate::args::RepoArg;
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -45,7 +46,7 @@ to the new fork.
 pub struct Args {
     /// Repository to fork. Defaults to the resolved repository
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// Clone the fork after creating it
     #[arg(long)]
@@ -84,7 +85,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let source_slug = super::target(&rt, globals, &api, args.repo.as_deref()).await?;
+        let source_slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
         let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
         if adopted {
             support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));

@@ -28,6 +28,7 @@ use gitea_core::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{EditRepoOption, Repository};
 
+use crate::args::RepoArg;
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -46,7 +47,7 @@ and --disable-issues to turn features on or off.
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
-    pub repo: Option<String>,
+    pub repo: Option<RepoArg>,
 
     /// One-line description
     #[arg(long, value_name = "TEXT")]
@@ -186,7 +187,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_deref()).await?;
+        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
         let repo = patch_repo(&rt, &api, &slug, &body).await?;
         match &wanted {
             support::machine::Wanted::Machine(m) => {
@@ -210,10 +211,13 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
             "repository name {name:?} cannot contain '/'. To change owners, use `gea transfer`."
         )));
     }
+    // Parsed here rather than by clap: which positional names the repository depends on how many
+    // were given.
+    let repo = repo.map(|r| r.parse::<RepoArg>()).transpose()?;
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, repo.as_deref()).await?;
+        let slug = super::target(&rt, globals, &api, repo.as_ref()).await?;
         let body = EditRepoOption { name: Some(name.clone()), ..EditRepoOption::default() };
         let updated = patch_repo(&rt, &api, &slug, &body).await?;
         support::note(
