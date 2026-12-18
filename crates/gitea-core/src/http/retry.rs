@@ -183,7 +183,10 @@ impl RetryPolicy {
             return Decision::Fail;
         }
         let retryable = match kind {
-            ErrorKind::Dns { .. } | ErrorKind::Connect { .. } | ErrorKind::Tls { .. } => true,
+            ErrorKind::Dns { .. } | ErrorKind::Connect { .. } => true,
+            // A TLS failure is the certificate or the protocol, and neither changes between
+            // attempts: retrying only delays the same answer.
+            ErrorKind::Tls { .. } => false,
             ErrorKind::Timeout { phase, .. } => {
                 matches!(phase, Phase::Connect | Phase::Headers)
             }
@@ -353,6 +356,19 @@ mod tests {
         let p = RetryPolicy::default();
         let kind =
             ErrorKind::Timeout { host: "h".into(), after: Duration::ZERO, phase: Phase::Body };
+        assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
+    }
+
+    /// Bug this prevents: a certificate the client does not trust being retried with backoff,
+    /// which only delays the same answer — the certificate will not change between attempts.
+    #[test]
+    fn a_tls_failure_is_not_retried() {
+        let p = RetryPolicy::default();
+        let kind = ErrorKind::Tls {
+            host: "h".into(),
+            cause: "invalid peer certificate: UnknownIssuer".into(),
+            looks_like_private_ca: true,
+        };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
     }
 
