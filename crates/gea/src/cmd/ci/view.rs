@@ -9,8 +9,8 @@ use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
+use super::select;
 use super::target::{CiState, Resolved, ci_state};
-use super::{select, sha7};
 use crate::args::ActionsOutcome;
 use crate::cmd::run::{
     LOG_CONCURRENCY, diagnose_waiting, duration, fetch_jobs, outcome, workflow_file,
@@ -135,7 +135,7 @@ pub(crate) fn verdict(
             )
         })
         .collect();
-    let (target, sha) = (resolved.selector.clone(), resolved.sha.clone());
+    let (target, sha) = (resolved.selector.clone(), resolved.sha.to_string());
     if !failed.is_empty() {
         return Err(Error::new(ErrorKind::CiFailed { slug, target, sha, failed }));
     }
@@ -224,7 +224,7 @@ pub(crate) fn render(
     term: &Term,
     next: Option<&str>,
 ) -> String {
-    let mut out = format!("{} at {}\n", resolved.label, sha7(&resolved.sha));
+    let mut out = format!("{} at {}\n", resolved.label, resolved.sha.short());
     if !views.is_empty() {
         out.push('\n');
         out.push_str(&render_runs(views, term));

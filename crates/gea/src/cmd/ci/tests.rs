@@ -28,7 +28,7 @@ fn slug() -> RepoSlug {
 fn resolved(selector: Option<&str>) -> Resolved {
     Resolved {
         slug: slug(),
-        sha: SHA.into(),
+        sha: SHA.parse().expect("a whole commit id"),
         label: "PR #2626 (renovate/zip-9.x)".into(),
         selector: selector.map(str::to_owned),
     }

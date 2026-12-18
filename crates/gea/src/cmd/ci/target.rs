@@ -37,7 +37,7 @@ use gitea_client::{Api, query};
 use gitea_core::context::RepoSource;
 use gitea_core::context::git::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_model::{ActionWorkflowRun, PullRequest};
 
 use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
@@ -73,8 +73,8 @@ const RUNS_SCAN_PAGES: i32 = 10;
 pub enum Target {
     /// A pull request: `42`, `#42`, or a URL.
     Pr(PrSelector),
-    /// A commit SHA, lower-cased; 7 to 64 hex characters.
-    Commit(String),
+    /// A commit SHA, whole or abbreviated, with a letter in it: see [`AbbrevSha::looks_like`].
+    Commit(AbbrevSha),
     /// A branch name.
     Branch(String),
 }
@@ -101,29 +101,13 @@ impl FromStr for Target {
             let Ok(selector) = s.parse::<PrSelector>();
             return Ok(Target::Pr(selector));
         }
-        if looks_like_sha(s) {
-            return Ok(Target::Commit(s.to_ascii_lowercase()));
+        if AbbrevSha::looks_like(s)
+            && let Ok(sha) = s.parse::<AbbrevSha>()
+        {
+            return Ok(Target::Commit(sha));
         }
         Ok(Target::Branch(s.to_owned()))
     }
-}
-
-/// 7 to 64 hex characters, at least one of them a letter.
-fn looks_like_sha(s: &str) -> bool {
-    (7..=64).contains(&s.len())
-        && s.bytes().all(|b| b.is_ascii_hexdigit())
-        && s.bytes().any(|b| b.is_ascii_alphabetic())
-}
-
-/// A full SHA, 40 hex characters (SHA-1) or 64 (SHA-256) — the only thing the `head_sha`
-/// filter matches.
-fn is_full_sha(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// The first seven characters of a SHA, for labels and notes.
-fn short(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
 }
 
 /// A target, resolved to the commit whose runs answer it.
@@ -132,8 +116,8 @@ pub(crate) struct Resolved {
     /// The repository the runs live in — a pull request URL can name a different one from the
     /// checkout's.
     pub slug: RepoSlug,
-    /// The full 40-hex SHA.
-    pub sha: String,
+    /// The whole commit id.
+    pub sha: CommitSha,
     /// For humans: `PR #2626 (renovate/zip-9.x)`, `branch main`, `commit f36d1a7`.
     pub label: String,
     /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
@@ -185,13 +169,12 @@ pub(crate) async fn resolve_target(
 /// A pull request's head commit.
 fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result<Resolved> {
     let head = pr.head.as_ref();
-    let sha = head.map(|h| h.sha.to_ascii_lowercase()).unwrap_or_default();
-    if !is_full_sha(&sha) {
+    let Some(sha) = head.and_then(|h| h.sha.parse::<CommitSha>().ok()) else {
         return Err(support::usage(format!(
             "pull request #{} reports no head commit, so there is no CI to look up for it",
             pr.number
         )));
-    }
+    };
     // The branch as people know it. An AGit pull request has no branch, only `refs/pull/N/head`,
     // and a label of that reads worse than none.
     let branch = head
@@ -221,10 +204,9 @@ async fn resolve_branch(
         }
         Err(e) => return Err(e),
     };
-    let sha = found.commit.map(|c| c.id.to_ascii_lowercase()).unwrap_or_default();
-    if !is_full_sha(&sha) {
+    let Some(sha) = found.commit.and_then(|c| c.id.parse::<CommitSha>().ok()) else {
         return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
-    }
+    };
     Ok(Resolved { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
 }
 
@@ -289,15 +271,15 @@ async fn resolve_commit(
     git: Option<&dyn GitCtx>,
     api: &Api,
     slug: &RepoSlug,
-    given: &str,
+    given: &AbbrevSha,
 ) -> Result<Resolved> {
-    let full = if is_full_sha(given) {
-        given.to_owned()
-    } else {
-        match expand_sha(git, api, slug, given).await {
+    let full = match given.as_full() {
+        Some(full) => full,
+        None => match expand_sha(git, api, slug, given).await {
             Ok(full) => full,
             Err(e) if is_missing(&e) => {
-                return match resolve_branch(api, slug, given, Some(given.to_owned())).await {
+                let branch = given.as_str();
+                return match resolve_branch(api, slug, branch, Some(branch.to_owned())).await {
                     Ok(r) => Ok(r),
                     // Neither: report the commit, which is what the input looked like.
                     Err(b) if is_missing(&b) => {
@@ -307,13 +289,13 @@ async fn resolve_commit(
                 };
             }
             Err(e) => return Err(e),
-        }
+        },
     };
     Ok(Resolved {
         slug: slug.clone(),
-        label: format!("commit {}", short(&full)),
+        label: format!("commit {}", full.short()),
         sha: full,
-        selector: Some(given.to_owned()),
+        selector: Some(given.to_string()),
     })
 }
 
@@ -332,17 +314,17 @@ async fn expand_sha(
     git: Option<&dyn GitCtx>,
     api: &Api,
     slug: &RepoSlug,
-    short: &str,
-) -> Result<String> {
-    let short = short.to_ascii_lowercase();
-    let short = short.as_str();
-    let expands = |full: &str| is_full_sha(full) && full.starts_with(short);
+    short: &AbbrevSha,
+) -> Result<CommitSha> {
+    let expands =
+        |full: &str| full.parse::<CommitSha>().ok().filter(|full| short.is_prefix_of(full));
     if let Some(git) = git
         && git.git_dir()?.is_some()
     {
         let out = git.try_run(&["rev-parse", "--verify", &format!("{short}^{{commit}}")])?;
-        let full = out.stdout.trim().to_ascii_lowercase();
-        if out.ok && expands(&full) {
+        if out.ok
+            && let Some(full) = expands(&out.stdout)
+        {
             return Ok(full);
         }
     }
@@ -352,13 +334,9 @@ async fn expand_sha(
         stat: Some(false),
         verification: Some(false),
     };
-    let commit = api.repo().get_single_commit(&slug.owner, &slug.name, short, &q).await?;
-    let full = commit.sha.to_ascii_lowercase();
-    if expands(&full) {
-        Ok(full)
-    } else {
-        Err(support::not_found(gitea_core::error::Resource::Commit, short, slug))
-    }
+    let commit = api.repo().get_single_commit(&slug.owner, &slug.name, short.as_str(), &q).await?;
+    expands(&commit.sha)
+        .ok_or_else(|| support::not_found(gitea_core::error::Resource::Commit, short, slug))
 }
 
 /// Where "here" is, locally, before anything is asked of the server.
@@ -366,8 +344,8 @@ async fn expand_sha(
 enum Here {
     /// On a branch.
     Branch(String),
-    /// Detached, at this full SHA.
-    Detached(String),
+    /// Detached, at this commit.
+    Detached(CommitSha),
 }
 
 fn locate_here(git: &dyn GitCtx) -> Result<Here> {
@@ -390,10 +368,12 @@ fn locate_here(git: &dyn GitCtx) -> Result<Here> {
 }
 
 /// `git rev-parse HEAD`, when it names a commit — `None` in a repository with no commits yet.
-fn local_head(git: &dyn GitCtx) -> Option<String> {
+fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
     let out = git.try_run(&["rev-parse", "HEAD"]).ok()?;
-    let sha = out.stdout.trim().to_ascii_lowercase();
-    (out.ok && is_full_sha(&sha)).then_some(sha)
+    if !out.ok {
+        return None;
+    }
+    out.stdout.parse().ok()
 }
 
 async fn resolve_here(
@@ -409,15 +389,15 @@ async fn resolve_here(
                 support::warn(&format!(
                     "note: local HEAD {} is not what the server has for {branch} ({}); \
                          showing the server's. Push to run CI on your commits.",
-                    short(&local),
-                    short(&resolved.sha)
+                    local.short(),
+                    resolved.sha.short()
                 ));
             }
             Ok(resolved)
         }
         Here::Detached(sha) => Ok(Resolved {
             slug: slug.clone(),
-            label: format!("commit {} (detached HEAD)", short(&sha)),
+            label: format!("commit {} (detached HEAD)", sha.short()),
             sha,
             selector: None,
         }),
@@ -444,14 +424,14 @@ fn is_missing(e: &Error) -> bool {
 pub(crate) async fn runs_for_sha(
     api: &Api,
     slug: &RepoSlug,
-    sha: &str,
+    sha: &CommitSha,
 ) -> Result<Vec<ActionWorkflowRun>> {
     let scan = scan_runs_for_sha(api, slug, sha).await?;
     if scan.capped {
         support::warn(&format!(
             "warning: {slug} appears to ignore the head_sha filter; read {RUNS_SCAN_PAGES} pages \
              of runs and stopped, so runs for {} may be missing",
-            short(sha)
+            sha.short()
         ));
     }
     Ok(scan.runs)
@@ -470,12 +450,12 @@ struct RunScan {
 /// once one has been seen (runs are listed newest first, so a commit's runs are contiguous enough
 /// that a page past them means they are over — this is what keeps a filter-ignoring server cheap
 /// in the common case of a recent commit); [`RUNS_SCAN_PAGES`] pages, reported as `capped`.
-async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &str) -> Result<RunScan> {
+async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<RunScan> {
     let mut runs: Vec<ActionWorkflowRun> = Vec::new();
     let mut listed: i64 = 0;
     for page in 1..=RUNS_SCAN_PAGES {
         let q = query::GetWorkflowRunsQuery {
-            head_sha: Some(sha.to_owned()),
+            head_sha: Some(sha.to_string()),
             page: Some(page),
             limit: Some(RUNS_PAGE_SIZE),
             ..Default::default()
@@ -485,7 +465,9 @@ async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &str) -> Result<RunS
         listed += got as i64;
         let before = runs.len();
         runs.extend(
-            resp.workflow_runs.into_iter().filter(|r| r.head_sha.eq_ignore_ascii_case(sha)),
+            resp.workflow_runs
+                .into_iter()
+                .filter(|r| r.head_sha.eq_ignore_ascii_case(sha.as_str())),
         );
         let matched_here = runs.len() > before;
         if got == 0 || listed >= resp.total_count || (before > 0 && !matched_here) {
@@ -572,6 +554,14 @@ mod tests {
     const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
     const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    fn full(sha: &str) -> CommitSha {
+        sha.parse().expect("a whole commit id")
+    }
+
+    fn abbrev(sha: &str) -> AbbrevSha {
+        sha.parse().expect("a commit id")
+    }
+
     fn slug() -> RepoSlug {
         RepoSlug::new("o", "r")
     }
@@ -589,11 +579,11 @@ mod tests {
             // All digits is a pull request number even at SHA length: the letter rule exists so
             // a number never turns into a commit.
             ("1234567", pr("1234567")),
-            ("f36d1a7", Target::Commit("f36d1a7".into())),
-            ("F36D1A7", Target::Commit("f36d1a7".into())),
-            (SHA, Target::Commit(SHA.into())),
+            ("f36d1a7", Target::Commit(abbrev("f36d1a7"))),
+            ("F36D1A7", Target::Commit(abbrev("f36d1a7"))),
+            (SHA, Target::Commit(abbrev(SHA))),
             // A SHA-256 repository's id, whole.
-            (&"a".repeat(64), Target::Commit("a".repeat(64))),
+            (&"a".repeat(64), Target::Commit(abbrev(&"a".repeat(64)))),
             ("main", Target::Branch("main".into())),
             ("renovate/zip-9.x", Target::Branch("renovate/zip-9.x".into())),
             // Too short for a SHA, and hex: still a branch.
@@ -651,7 +641,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(r.sha, SHA);
+        assert_eq!(r.sha.as_str(), SHA);
         assert_eq!(r.label, "PR #2626 (renovate/zip-9.x)");
         assert_eq!(r.selector.as_deref(), Some("renovate/zip-9.x"));
         let listed = testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls");
@@ -735,10 +725,11 @@ mod tests {
         let git =
             FakeGit::repo().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
         let fake = Arc::new(testing::transport());
-        let r = resolve_commit(Some(&git), &testing::api(fake.clone()), &slug(), "f36d1a7")
-            .await
-            .unwrap();
-        assert_eq!(r.sha, SHA);
+        let r =
+            resolve_commit(Some(&git), &testing::api(fake.clone()), &slug(), &abbrev("f36d1a7"))
+                .await
+                .unwrap();
+        assert_eq!(r.sha.as_str(), SHA);
         assert_eq!(r.label, "commit f36d1a7");
         assert_eq!(r.selector.as_deref(), Some("f36d1a7"));
         assert_eq!(git.command_lines(), ["rev-parse --verify f36d1a7^{commit}"]);
@@ -757,11 +748,11 @@ mod tests {
             Some(&FakeGit::not_a_repo()),
             &testing::api(fake.clone()),
             &slug(),
-            "f36d1a7",
+            &abbrev("f36d1a7"),
         )
         .await
         .unwrap();
-        assert_eq!(r.sha, SHA);
+        assert_eq!(r.sha.as_str(), SHA);
         let q = &fake.calls()[0].query;
         assert!(q.contains("files=false") && q.contains("stat=false"), "{q}");
     }
@@ -786,7 +777,9 @@ mod tests {
             "/api/v1/repos/o/r/branches/deadbeef",
             Canned::json(200, format!(r#"{{"name":"deadbeef","commit":{{"id":"{SHA}"}}}}"#)),
         ));
-        let r = resolve_commit(Some(&git), &testing::api(fake), &slug(), "deadbeef").await.unwrap();
+        let r = resolve_commit(Some(&git), &testing::api(fake), &slug(), &abbrev("deadbeef"))
+            .await
+            .unwrap();
         // The server's commit lookup resolved the ref name as well; that is refused the same way.
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch deadbeef"));
     }
@@ -803,8 +796,9 @@ mod tests {
             "/api/v1/repos/o/r/git/commits/f36d1a7",
             Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
         ));
-        let r = resolve_commit(None, &testing::api(fake), &slug(), "f36d1a7").await.unwrap();
-        assert_eq!(r.sha, SHA);
+        let r =
+            resolve_commit(None, &testing::api(fake), &slug(), &abbrev("f36d1a7")).await.unwrap();
+        assert_eq!(r.sha.as_str(), SHA);
         assert!(git.command_lines().is_empty());
         assert!(!from_checkout(&RepoSource::Flag));
         assert!(!from_checkout(&RepoSource::Env { var: "GEA_REPO".to_owned() }));
@@ -816,9 +810,10 @@ mod tests {
     async fn a_full_sha_needs_no_lookup() {
         let git = FakeGit::repo();
         let fake = Arc::new(testing::transport());
-        let r =
-            resolve_commit(Some(&git), &testing::api(fake.clone()), &slug(), SHA).await.unwrap();
-        assert_eq!(r.sha, SHA);
+        let r = resolve_commit(Some(&git), &testing::api(fake.clone()), &slug(), &abbrev(SHA))
+            .await
+            .unwrap();
+        assert_eq!(r.sha.as_str(), SHA);
         assert!(git.command_lines().is_empty());
         assert_eq!(fake.call_count(), 0);
     }
@@ -840,10 +835,14 @@ mod tests {
             "/api/v1/repos/o/r/branches/defaced",
             Canned::json(200, format!(r#"{{"name":"defaced","commit":{{"id":"{SHA}"}}}}"#)),
         ));
-        let r =
-            resolve_commit(Some(&FakeGit::not_a_repo()), &testing::api(fake), &slug(), "defaced")
-                .await
-                .unwrap();
+        let r = resolve_commit(
+            Some(&FakeGit::not_a_repo()),
+            &testing::api(fake),
+            &slug(),
+            &abbrev("defaced"),
+        )
+        .await
+        .unwrap();
         assert_eq!(r.label, "branch defaced");
     }
 
@@ -858,7 +857,7 @@ mod tests {
     fn here_on_a_detached_head_is_the_local_commit() {
         let git =
             FakeGit::repo().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
-        assert_eq!(locate_here(&git).unwrap(), Here::Detached(SHA.into()));
+        assert_eq!(locate_here(&git).unwrap(), Here::Detached(full(SHA)));
         let git = FakeGit::repo().with_branch("main");
         assert_eq!(locate_here(&git).unwrap(), Here::Branch("main".into()));
     }
@@ -879,7 +878,7 @@ mod tests {
         ));
         let here = locate_here(&git).unwrap();
         let r = resolve_here(&git, &testing::api(fake), &slug(), here).await.unwrap();
-        assert_eq!(r.sha, SHA);
+        assert_eq!(r.sha.as_str(), SHA);
         assert_eq!(r.selector, None, "hints for here must not name a target");
         assert!(
             git.command_lines().iter().any(|l| l == "rev-parse HEAD"),
@@ -923,7 +922,7 @@ mod tests {
                 Canned::json(200, &body)
             },
         ));
-        let runs = runs_for_sha(&testing::api(fake.clone()), &slug(), SHA).await.unwrap();
+        let runs = runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [3, 1]);
         assert_eq!(fake.call_count(), 2);
         assert!(fake.calls()[0].query.contains(&format!("head_sha={SHA}")), "{:?}", fake.calls());
@@ -946,7 +945,8 @@ mod tests {
                 let page: i64 = c.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
                 Canned::json(200, foreign_page(page))
             }));
-        let scan = scan_runs_for_sha(&testing::api(fake.clone()), &slug(), SHA).await.unwrap();
+        let scan =
+            scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(scan.capped);
         assert!(scan.runs.is_empty());
         assert_eq!(fake.call_count(), RUNS_SCAN_PAGES as usize);
@@ -971,7 +971,8 @@ mod tests {
                 Canned::json(200, &body)
             },
         ));
-        let scan = scan_runs_for_sha(&testing::api(fake.clone()), &slug(), SHA).await.unwrap();
+        let scan =
+            scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(!scan.capped);
         assert_eq!(scan.runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [9]);
         assert_eq!(fake.call_count(), 2);

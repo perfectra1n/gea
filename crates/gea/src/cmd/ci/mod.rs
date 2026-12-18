@@ -228,11 +228,6 @@ fn fields_for(cmd: Option<&Cmd>) -> Fields {
     }
 }
 
-/// The first seven characters of a SHA.
-pub(crate) fn sha7(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
-}
-
 /// The runs a subcommand works on: the newest per workflow (or all of them), optionally one
 /// workflow's, in the order that puts what needs attention first.
 pub(crate) fn select<'a>(
@@ -301,7 +296,7 @@ pub(crate) fn no_runs_error(
     Error::new(ErrorKind::CiNoRuns {
         slug: advice_slug(resolved, globals),
         target: resolved.selector.clone(),
-        sha: resolved.sha.clone(),
+        sha: resolved.sha.to_string(),
         workflow: workflow.map(str::to_owned),
     })
 }
@@ -325,7 +320,7 @@ fn no_runs_message(
     runs: &[ActionWorkflowRun],
     workflow: Option<&str>,
 ) -> String {
-    let at = format!("{} ({})", sha7(&resolved.sha), resolved.label);
+    let at = format!("{} ({})", resolved.sha.short(), resolved.label);
     match workflow {
         Some(w) if !runs.is_empty() => {
             let mut have: Vec<&str> = runs.iter().map(|r| workflow_file(&r.path)).collect();
@@ -411,7 +406,7 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
     if reran == 0 {
         support::warn(&format!(
             "no run failed for {} ({}); there is nothing to rerun",
-            sha7(&resolved.sha),
+            resolved.sha.short(),
             resolved.label
         ));
         return Ok(());

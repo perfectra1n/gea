@@ -14,7 +14,7 @@ use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::target::{self, CiState, Resolved, ci_state};
 use super::view::{self, RunView};
-use super::{LogsArgs, advice_slug, no_runs, select, sha7};
+use super::{LogsArgs, advice_slug, no_runs, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
 use crate::cmd::run_ref::{JobRef, pick_job};
@@ -118,7 +118,7 @@ fn describe(p: &Picked<'_>) -> String {
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
 fn nothing_to_print(resolved: &Resolved, selected: &[&ActionWorkflowRun], all: bool) -> String {
-    let sha = sha7(&resolved.sha);
+    let sha = resolved.sha.short();
     let count = |s: CiState| selected.iter().filter(|r| ci_state(r) == s).count();
     if all {
         format!("the runs for {sha} have no jobs yet")

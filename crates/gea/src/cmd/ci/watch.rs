@@ -21,7 +21,7 @@ use gitea_model::ActionWorkflowRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{WatchArgs, no_runs_error, no_runs_message, report, select, sha7};
+use super::{WatchArgs, no_runs_error, no_runs_message, report, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::run::{outcome, warn_if_actions_disabled};
 use crate::cmd::support;
@@ -115,7 +115,7 @@ where
             if !announced {
                 say(&format!(
                     "no runs for {} ({}) yet; waiting up to {}s for them to appear …",
-                    sha7(&resolved.sha),
+                    resolved.sha.short(),
                     resolved.label,
                     poll.appear_timeout.as_secs()
                 ));
