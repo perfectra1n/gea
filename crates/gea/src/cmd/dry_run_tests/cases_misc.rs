@@ -96,8 +96,8 @@ pub const CASES: &[Case] = &[
     Case { argv: &["user", "gpg-key", "delete", "3", "--yes"], reads: &[], git: no_checkout },
     Case { argv: &["user", "ssh-key", "add", SSH_KEY], reads: &[], git: no_checkout },
     Case { argv: &["user", "ssh-key", "delete", "3", "--yes"], reads: &[], git: no_checkout },
-    // Needs the account's password (prompt, or stdin with no terminal) before its POST; with
-    // nothing on stdin it stops at a usage error and never reaches the write.
+    // Authenticates with the account's password, which a dry run does not ask for: the POST it
+    // would authenticate is withheld (see `user::basic_api`).
     Case {
         argv: &["user", "token", "create", "ci", "--username", "tester"],
         reads: &[],
@@ -148,8 +148,8 @@ pub const CASES: &[Case] = &[
     Case { argv: &["times", "delete", "4", "9", "--yes", "-R", "o/r"], reads: &[], git: checkout },
     Case { argv: &["times", "reset", "4", "--yes", "-R", "o/r"], reads: &[], git: checkout },
     // auth
-    // Loads the real `config.toml`/`hosts.toml` (not the test seam), so it needs a configured
-    // host on the machine running the test.
+    // Not an HTTP write: it records its `git config --global` steps in the dry-run log itself.
+    // Its configuration comes from the test seam (`auth::common::Setup::load`).
     Case { argv: &["auth", "setup-git"], reads: &[], git: no_checkout },
 ];
 

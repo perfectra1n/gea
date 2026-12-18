@@ -61,6 +61,22 @@ fn a_dry_run_write_prints_the_request_and_never_connects() {
         .stdout(contains("a-token-that-must-not-appear").not());
 }
 
+/// Bug this prevents: a bare `--json` under `--dry-run` being answered as field discovery (or,
+/// on `gea api`, refused) instead of asking for the report as JSON.
+#[test]
+fn a_bare_json_under_a_dry_run_is_the_json_report() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--json"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("the JSON report");
+    assert_eq!(v["requests"][0]["method"], "DELETE");
+}
+
 #[test]
 fn a_dry_run_report_is_json_with_jq() {
     let dir = tmp();
