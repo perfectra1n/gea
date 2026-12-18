@@ -791,9 +791,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .hang(3),
             )
+            // What is known about the request decides whether a retry can repeat a write, so each
+            // phase says exactly that and nothing more.
             .todo(Line::note(match phase {
+                Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
+                Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
-                _ => "a write may have completed despite the timeout. Read-only requests are safe to retry.",
             })),
 
         Proxy { proxy, cause } => a
@@ -2850,6 +2853,27 @@ mod tests {
 
     fn snap(kind: ErrorKind, ctx: RequestCtx) -> String {
         render(&Error { kind: Box::new(kind), ctx: Box::new(ctx) }, Color::Never)
+    }
+
+    /// One accurate sentence per phase. Bug this prevents: a connect timeout warning that "a
+    /// write may have completed" when the connection never opened, so nothing was sent — which
+    /// sends the user to check for a change that cannot have happened.
+    #[test]
+    fn timeout_advice_matches_the_phase() {
+        let mut report = String::new();
+        for phase in [Phase::Connect, Phase::Headers, Phase::Body] {
+            let kind = ErrorKind::Timeout {
+                host: "git.example.org".into(),
+                after: Duration::from_secs(30),
+                phase,
+            };
+            let text = snap(kind, ctx());
+            if phase == Phase::Connect {
+                assert!(!text.contains("may have completed"), "{text}");
+            }
+            report.push_str(&format!("== {phase:?}\n{text}\n"));
+        }
+        insta::assert_snapshot!(report);
     }
 
     /// The worked example from the plan. This snapshot *is* the specification of the voice: if it
