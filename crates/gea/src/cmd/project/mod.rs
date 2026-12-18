@@ -22,6 +22,12 @@ use gitea_core::error::{Error, ErrorKind, Result};
 pub use model::{Board, Card, Column, ProjectRef};
 
 use crate::global::GlobalOpts;
+use std::io::Write;
+
+use crate::cmd::support::listing::{self, Fields};
+use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{self};
+use crate::output::project::{FieldKind, FieldSpec};
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 use ops::Scope;
@@ -304,7 +310,69 @@ pub struct CardMoveArgs {
     pub scope: ScopeArgs,
 }
 
+/// `--json` selectable fields for `project list`: [`ProjectRef`] as it is printed.
+pub(crate) const LIST_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
+    FieldSpec { name: "closed", kind: FieldKind::Bool, doc: "whether the board is closed" },
+];
+
+const CARD_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "number", kind: FieldKind::Int, doc: "the issue's number, as in #42" },
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the issue's database id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the issue's title" },
+];
+
+const COLUMN_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the column's id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the column's title" },
+    FieldSpec { name: "color", kind: FieldKind::Str, doc: "its colour, or null for none" },
+    FieldSpec { name: "sorting", kind: FieldKind::Int, doc: "its position on the board" },
+    FieldSpec {
+        name: "default",
+        kind: FieldKind::Bool,
+        doc: "whether new cards land in this column",
+    },
+    FieldSpec {
+        name: "cards",
+        kind: FieldKind::Array(&FieldKind::Object(CARD_FIELDS)),
+        doc: "the issues in the column",
+    },
+];
+
+/// `--json` selectable fields for `project view`: [`Board`] as it is printed.
+pub(crate) const BOARD_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
+    FieldSpec {
+        name: "columns",
+        kind: FieldKind::Array(&FieldKind::Object(COLUMN_FIELDS)),
+        doc: "the board's columns, each with its cards",
+    },
+];
+
+/// The field table `--json` resolves against, for the leaves that print a document.
+fn fields_for(cmd: &Cmd) -> Option<&'static [FieldSpec]> {
+    match cmd {
+        Cmd::List(_) => Some(LIST_FIELDS),
+        Cmd::View(_) => Some(BOARD_FIELDS),
+        Cmd::Create(_)
+        | Cmd::Close(_)
+        | Cmd::Reopen(_)
+        | Cmd::Delete(_)
+        | Cmd::Column(_)
+        | Cmd::Card(_) => None,
+    }
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before the runtime, so a bare `gea project list --json` lists the fields with no host,
+    // no token and no request.
+    if let Some(table) = fields_for(&args.cmd)
+        && listing::discover(globals, Fields::Custom(table))?
+    {
+        return Ok(());
+    }
     // The output flags are checked before anything is sent: several of these commands write and
     // then print what they wrote, and a bare `--csv` refused after the write would be a change
     // made by a command that then exits 2.
@@ -336,18 +404,21 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) ->
 async fn cmd_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ListArgs) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
     let boards = ops::list(api, &scope, a.state.as_str()).await?;
-    write_boards(&mut std::io::stdout(), rt.term(), globals, &boards)
+    let mut out = support::writer(globals)?;
+    write_boards(&mut out, rt.term(), globals, &boards)?;
+    out.flush()?;
+    Ok(())
 }
 
 /// `project list`'s output: the boards, as a table or as machine output.
 fn write_boards(
-    out: &mut impl std::io::Write,
+    out: &mut impl Write,
     term: &Term,
     globals: &GlobalOpts,
     boards: &[ProjectRef],
 ) -> Result<()> {
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(out, term, globals, &boards);
+    if globals.wants_machine_output() {
+        return emit(out, term, globals, LIST_FIELDS, &boards);
     }
     let mut table = Table::new(term);
     table.headers(["TITLE", "STATE", "ID"]);
@@ -372,18 +443,21 @@ async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -
     }
 
     let board = ops::view(api, &scope, &found).await?;
-    write_board(&mut std::io::stdout(), rt.term(), globals, &board)
+    let mut out = support::writer(globals)?;
+    write_board(&mut out, rt.term(), globals, &board)?;
+    out.flush()?;
+    Ok(())
 }
 
 /// `project view`'s output: one board's columns and cards, as a table or as machine output.
 fn write_board(
-    out: &mut impl std::io::Write,
+    out: &mut impl Write,
     term: &Term,
     globals: &GlobalOpts,
     board: &Board,
 ) -> Result<()> {
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(out, term, globals, board);
+    if globals.wants_machine_output() {
+        return emit(out, term, globals, BOARD_FIELDS, board);
     }
 
     let mut table = Table::new(term);
@@ -572,18 +646,20 @@ async fn issue_id(rt: &Runtime, globals: &GlobalOpts, api: &Api, number: i64) ->
     Ok(issue.id.get())
 }
 
+/// Machine output of `value`, with `--json` resolved against `table`.
 fn emit<T: serde::Serialize>(
-    out: &mut impl std::io::Write,
+    out: &mut impl Write,
     term: &Term,
     globals: &GlobalOpts,
+    table: &[FieldSpec],
     value: &T,
 ) -> Result<()> {
-    let json = serde_json::to_value(value)
-        .map_err(|e| usage(format!("could not render that as JSON: {e}")))?;
-    // A bare `--json` must mean "the whole document" and not "project nothing" -- the latter
-    // renders `{}`, which looks like an empty board. `Triad::untabled` is that rule.
-    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
-    triad.render(json, term, out)
+    let json = support::to_value(value)?;
+    // `None` is a bare `--json`, whose field list is the whole answer and is already printed.
+    match Triad::for_local_table(globals, table)? {
+        Some(triad) => triad.render(json, term, out),
+        None => Ok(()),
+    }
 }
 
 fn usage(msg: impl Into<String>) -> Error {
@@ -643,5 +719,16 @@ mod tests {
             }
         }
         insta::assert_snapshot!(report);
+    }
+
+    /// Bug this prevents: `--json titel` printing `[{},{}]` — a board list with nothing in it —
+    /// instead of saying the field does not exist.
+    #[test]
+    fn an_unknown_json_field_is_a_usage_error() {
+        let globals = testing::json_globals("titel");
+        let err = write_boards(&mut Vec::new(), &Term::piped(), &globals, &boards()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let err = write_board(&mut Vec::new(), &Term::piped(), &globals, &board()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
     }
 }

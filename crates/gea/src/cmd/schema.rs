@@ -111,6 +111,8 @@ pub const SCHEMA: &[(&str, Fields)] = &[
     ("pr status", Fields::Table(f::FIELDS_PULL_REQUEST)),
     ("pr threads", Fields::Table(f::FIELDS_PULL_REVIEW_COMMENT)),
     ("pr view", Fields::Table(f::FIELDS_PULL_REQUEST)),
+    ("project list", Fields::Custom(super::project::LIST_FIELDS)),
+    ("project view", Fields::Custom(super::project::BOARD_FIELDS)),
     ("reaction add", Fields::Table(f::FIELDS_REACTION)),
     ("reaction list", Fields::Table(f::FIELDS_REACTION)),
     ("release create", Fields::Table(f::FIELDS_RELEASE)),

@@ -264,7 +264,7 @@ fn a_board_round_trips_through_the_porcelain() {
 
     // Assert on the structure rather than on a substring: a board that came back empty would
     // still "contain" very little and pass a laxer check.
-    let json = run(&["project", "view", "Roadmap", "--json"]);
+    let json = run(&["project", "view", "Roadmap", "--json", "id,title,columns"]);
     let board: serde_json::Value = serde_json::from_str(&json)
         .unwrap_or_else(|e| panic!("view --json is not JSON: {e}\n{json}"));
 
@@ -315,7 +315,7 @@ fn adding_a_card_to_a_second_board_leaves_it_on_the_first() {
         run(&["project", "card", "add", "1", "--project", board]);
     }
     for board in ["First", "Second"] {
-        let json = run(&["project", "view", board, "--json"]);
+        let json = run(&["project", "view", board, "--json", "id,title,columns"]);
         let view: serde_json::Value = serde_json::from_str(&json).expect("view --json is JSON");
         let cards: usize = view["columns"]
             .as_array()
@@ -422,7 +422,8 @@ fn a_raw_json_move_is_accepted_without_any_csrf_token() {
     inst.gea(["project", "card", "add", "1", "--project", "Raw", &r[0], &r[1]])
         .assert_ok("gea project card add");
 
-    let ids = inst.gea(["project", "view", "Raw", "--json", &r[0], &r[1]]).stdout.clone();
+    let ids =
+        inst.gea(["project", "view", "Raw", "--json", "id,columns", &r[0], &r[1]]).stdout.clone();
     let board: serde_json::Value = serde_json::from_str(&ids).unwrap_or_default();
     let project_id = board["id"].as_i64().unwrap_or(1);
     let column_id =
@@ -469,7 +470,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
 
     // Columns: rename, recolour, reorder, remove.
     run(&["project", "column", "edit", "Ops", "Backlog", "--title", "Icebox", "--hex", "#c320f6"]);
-    let json = run(&["project", "view", "Ops", "--json"]);
+    let json = run(&["project", "view", "Ops", "--json", "id,title,columns"]);
     let board: serde_json::Value = serde_json::from_str(&json).expect("a board");
     let icebox = board["columns"]
         .as_array()
@@ -480,7 +481,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
     assert_eq!(icebox["color"], "#c320f6", "the colour should have taken too:\n{json}");
 
     run(&["project", "column", "move", "Ops", "Icebox", "--last"]);
-    let json = run(&["project", "view", "Ops", "--json"]);
+    let json = run(&["project", "view", "Ops", "--json", "id,title,columns"]);
     let board: serde_json::Value = serde_json::from_str(&json).expect("a board");
     let titles: Vec<&str> = board["columns"]
         .as_array()
@@ -511,7 +512,7 @@ fn a_boards_state_and_its_columns_can_be_changed_and_removed() {
 
     // A non-default column deletes normally.
     run(&["project", "column", "delete", "Ops", "Done", "--yes"]);
-    let json = run(&["project", "view", "Ops", "--json"]);
+    let json = run(&["project", "view", "Ops", "--json", "id,title,columns"]);
     assert!(!json.contains("\"Done\""), "the column should be gone:\n{json}");
 
     // Closing must not make a board unreachable -- the rule `gea milestone` set.
