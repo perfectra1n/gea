@@ -265,12 +265,7 @@ async fn combined(api: &Api, slug: &RepoSlug, sha: &str) -> Result<CombinedStatu
     let query = gitea_client::query::RepoGetCombinedStatusByRefQuery::default();
     match api.repo().get_combined_status_by_ref(&slug.owner, &slug.name, sha, &query).await {
         Ok(status) => Ok(status),
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. }
-            ) =>
-        {
+        Err(e) if e.is_not_found() => {
             Ok(CombinedStatus { sha: sha.to_owned(), ..CombinedStatus::default() })
         }
         Err(e) => Err(e),

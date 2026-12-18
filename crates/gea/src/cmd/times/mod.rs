@@ -29,7 +29,7 @@ pub(crate) mod porcelain;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_core::types::Timestamp;
 use gitea_core::types::ids::{IssueIndex, TrackedTimeId};
 use gitea_model::TrackedTime;
@@ -551,22 +551,21 @@ fn parse_when(input: &str) -> Result<Timestamp> {
 /// unit disabled — indistinguishable, from the status alone, from a missing issue. `tea` reports
 /// "not found" here and users conclude they typed the wrong number.
 pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-            e.with_hint(format!(
-                "{slug} answered \"not found\" for a tracked-time request. Either the issue does \
-                 not exist, or time tracking is switched off for this repository — check \
-                 Settings ▸ Units ▸ Enable Time Tracking, or `gea repo view --json \
-                 has_issues`. Instance-wide it is [service] ENABLE_TIMETRACKING."
-            ))
-        }
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    e.with_hint(format!(
+        "{slug} answered \"not found\" for a tracked-time request. Either the issue does not \
+         exist, or time tracking is switched off for this repository — check Settings ▸ Units ▸ \
+         Enable Time Tracking, or `gea repo view --json has_issues`. Instance-wide it is \
+         [service] ENABLE_TIMETRACKING."
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use porcelain::testing;
     use std::sync::Arc;

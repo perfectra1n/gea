@@ -576,7 +576,7 @@ async fn discover(
                 entries.into_iter().filter(|e| e.r#type == "file" && is_workflow_file(&e.name)),
             ),
             // A repository without `.github/workflows` is the normal case, not a failure.
-            Err(e) if is_not_found(&e) => {}
+            Err(e) if e.is_not_found() => {}
             Err(e) => first_error = first_error.or(Some(e)),
         }
     }
@@ -731,10 +731,6 @@ fn file_name(given: &str) -> &str {
 
 fn join(values: &[String]) -> String {
     if values.is_empty() { "-".to_owned() } else { values.join(", ") }
-}
-
-fn is_not_found(e: &Error) -> bool {
-    matches!(e.kind(), ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. })
 }
 
 fn read_input(source: &str) -> Result<Vec<u8>> {

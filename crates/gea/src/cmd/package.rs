@@ -560,19 +560,17 @@ fn explain_missing(
     version: Option<&str>,
     r#type: Option<&str>,
 ) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-            let what = match (version, r#type) {
-                (Some(v), Some(t)) => format!("{name} {v} ({t})"),
-                (Some(v), None) => format!("{name} {v}"),
-                _ => name.to_owned(),
-            };
-            e.with_hint(format!(
-                "{owner} has no package {what}. Check the user or organization name, then run `gea package list {owner}`."
-            ))
-        }
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    let what = match (version, r#type) {
+        (Some(v), Some(t)) => format!("{name} {v} ({t})"),
+        (Some(v), None) => format!("{name} {v}"),
+        _ => name.to_owned(),
+    };
+    e.with_hint(format!(
+        "{owner} has no package {what}. Check the user or organization name, then run `gea package list {owner}`."
+    ))
 }
 
 fn explain(e: Error, owner: &str) -> Error {
