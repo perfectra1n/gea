@@ -216,7 +216,10 @@ impl Cx {
             repo: None,
             // The one gate, so --no-input, --dry-run and GEA_PROMPT_DISABLED hold here too.
             prompt: support::can_prompt(rt),
-            editor: rt.config().resolved_editor(host, env),
+            // The editor resolution every command shares; a broken `git config` read falls back
+            // to the configuration alone rather than failing a command that may never edit.
+            editor: support::editor::command(rt)
+                .unwrap_or_else(|_| rt.config().resolved_editor(host, env)),
             browser: rt.config().resolved_browser(host, env),
             debug: rt.is_debug(),
         }
@@ -282,39 +285,9 @@ impl Cx {
         })
     }
 
-    /// `$EDITOR` on a temporary file, returning what came back.
-    ///
-    /// The suffix is `.md` so an editor applies markdown highlighting and wrapping, which is
-    /// what the text actually is.
+    /// The editor on a temporary `.md` file, returning what came back.
     pub fn edit_text(&self, initial: &str) -> Result<String> {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "gea-{}-{}.md",
-            std::process::id(),
-            Timestamp::now().as_jiff().as_nanosecond()
-        ));
-        std::fs::write(&path, initial)?;
-
-        let mut parts = crate::output::pager::split_command(&self.editor);
-        if parts.is_empty() {
-            return Err(support::usage(
-                "no editor is configured; set $EDITOR or `gea config set editor <cmd>`",
-            ));
-        }
-        let program = parts.remove(0);
-        let status =
-            std::process::Command::new(&program).args(&parts).arg(&path).status().map_err(|e| {
-                support::usage(format!("could not run the editor {program:?}: {e}"))
-            })?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&path);
-            return Err(support::usage(format!(
-                "the editor {program:?} exited with {status}; nothing was sent"
-            )));
-        }
-        let text = std::fs::read_to_string(&path)?;
-        let _ = std::fs::remove_file(&path);
-        Ok(text)
+        support::interact::edit_text(&self.editor, initial, "md")
     }
 
     /// A destructive action's confirmation. `--yes` skips it; a non-terminal requires it.

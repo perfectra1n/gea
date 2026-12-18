@@ -146,26 +146,29 @@ impl BodyOpts {
     }
 }
 
-/// Open the configured editor on `seed` and return what came back.
-///
-/// The editor is `gea config get editor` → `$VISUAL` → `$EDITOR` → `git config core.editor` →
-/// `vi`. `core.editor` is consulted here rather than in `gitea_core::config` because it is the
-/// one link in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
+/// Open the configured editor on `seed` (a markdown body) and return what came back.
 pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
-    if !super::can_prompt(rt) {
-        return Err(usage("--editor needs a terminal; pass --body or --body-file instead"));
+    super::interact::edit_text(&command(rt)?, seed, "md")
+}
+
+/// The editor to run: `GEA_EDITOR` → `gea config get editor` → `git config core.editor` →
+/// `$VISUAL` → `$EDITOR` → `vi` (`notepad` on Windows). The one resolution every editor in gea
+/// uses.
+///
+/// `core.editor` is consulted here rather than in `gitea_core::config` because it is the one link
+/// in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
+pub fn command(rt: &Runtime) -> Result<String> {
+    if let Some(e) = crate::env::var("GEA_EDITOR").filter(|e| !e.trim().is_empty()) {
+        return Ok(e);
     }
     let host = rt.host().as_str().to_owned();
-    let editor = match rt.config().editor(Some(&host)) {
+    Ok(match rt.config().editor(Some(&host)) {
         Some(e) => e,
         None => match rt.git().config_get("core.editor")? {
             Some(e) if !e.trim().is_empty() => e,
             _ => rt.config().resolved_editor(Some(&host), &crate::env::PROCESS),
         },
-    };
-    // Bound to a local: `with_editor_command` borrows for the builder's lifetime.
-    let command = std::ffi::OsString::from(editor);
-    super::interact::edit_text(&command, seed)
+    })
 }
 
 #[cfg(test)]

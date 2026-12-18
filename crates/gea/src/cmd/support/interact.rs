@@ -228,19 +228,58 @@ pub fn ask_with_help(prompt: &str, default: Option<&str>, help: Option<&str>) ->
     prompted(prompt, q.prompt())
 }
 
-/// Ask for a line of text in an editor, starting from `seed`. `command` is the editor to run.
-pub fn edit_text(command: &std::ffi::OsStr, seed: &str) -> Result<String> {
-    ensure_allowed("the body")?;
-    prompted(
-        "the body",
-        inquire::Editor::new("Body")
-            .with_editor_command(command)
-            .with_predefined_text(seed)
-            // `.md` so the editor turns on markdown highlighting; a body is markdown everywhere
-            // in Gitea, and `Fixes #123` linking is a markdown-adjacent habit.
-            .with_file_extension(".md")
-            .prompt(),
-    )
+/// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
+/// shares.
+///
+/// An editor the user asked for is not an unsolicited prompt, so neither a redirected stdout nor
+/// `GEA_PROMPT_DISABLED` stops it. A dry run and `--no-input` do (a dry run previews the command
+/// as typed), and so does a stdin that is not a terminal — there is nothing for the editor to run
+/// on.
+pub fn editor_allowed() -> Result<()> {
+    if crate::session::dry_run().is_some() {
+        return Err(usage(format!("an editor cannot be opened: {}", Why::DryRun)));
+    }
+    if crate::session::no_input() {
+        return Err(usage(format!("an editor cannot be opened: {}", Why::NoInput)));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(usage(
+            "an editor needs a terminal; pass the text with -b/--body or -F/--body-file instead",
+        ));
+    }
+    Ok(())
+}
+
+/// Open `command` (an editor, with its arguments) on a temporary file holding `seed`, and return
+/// what came back. The one editor launcher.
+///
+/// `ext` is the file's extension, which is how an editor picks its highlighting: `md` for a body,
+/// `sh` for a hook. An editor that exits non-zero usually means the user aborted (`:cq`), and
+/// sending whatever was in the buffer would publish something they rejected, so that is a usage
+/// error saying nothing was sent.
+pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
+    editor_allowed()?;
+    let mut argv = crate::output::pager::split_command(command);
+    if argv.is_empty() {
+        return Err(usage("no editor is configured; set $EDITOR or `gea config set editor <cmd>`"));
+    }
+    let program = argv.remove(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!("gea-{}-{nanos}.{ext}", std::process::id()));
+    std::fs::write(&path, seed)?;
+    let status = std::process::Command::new(&program).args(&argv).arg(&path).status();
+    let text = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    let status = status.map_err(|e| usage(format!("could not run the editor {program:?}: {e}")))?;
+    if !status.success() {
+        return Err(usage(format!(
+            "the editor {program:?} exited with {status}; nothing was sent"
+        )));
+    }
+    Ok(text?)
 }
 
 /// Confirm by having the user type `expected` back, for the one action with no undo.
@@ -522,6 +561,7 @@ mod tests {
         assert!(e.to_string().contains("--yes"), "{e}");
         assert!(confirm_typed(true, false, "o/r", "pass --yes".into()).is_err());
         assert!(ask("Title", None).unwrap_err().to_string().contains("--no-input"));
+        assert!(edit_text("true", "", "md").unwrap_err().to_string().contains("--no-input"));
 
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
         assert_eq!(prompting(None), Prompting::Disabled(Why::DryRun));

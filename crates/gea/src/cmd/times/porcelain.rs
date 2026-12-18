@@ -33,7 +33,7 @@ use serde_json::Value;
 
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
-use crate::output::{self, Pipeline, Selection, Table, Term, project};
+use crate::output::{Pipeline, Selection, Table, Term, project};
 use crate::runtime::Runtime;
 
 /// The default for `-L/--limit`, from `docs/porcelain-conventions.md`.
@@ -339,79 +339,14 @@ pub fn read_file(path: &str) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| usage(format!("--body-file {path}: {e}")))
 }
 
-/// Open `$EDITOR` on a temporary file seeded with `initial`, and return what came back.
-///
-/// The suffix matters: editors pick their syntax highlighting and their wrapping from it, and
-/// a wiki page edited as `.md` gets markdown mode.
+/// Open the editor on `initial`, as a `.{ext}` file, and return what came back. The shared
+/// launcher and editor resolution; `ext` picks the editor's highlighting (`md` for a wiki page).
 pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
-    let argv = editor_argv(rt)?;
-    let dir = std::env::temp_dir();
-    let path = dir.join(format!("gea-{}-{}.{ext}", std::process::id(), nonce()));
-    std::fs::write(&path, initial)?;
-
-    let status = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .arg(&path)
-        .status()
-        .map_err(|e| usage(format!("could not run the editor {:?}: {e}", argv[0])));
-    let status = match status {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-    };
-    let out = std::fs::read_to_string(&path);
-    let _ = std::fs::remove_file(&path);
-    if !status.success() {
-        // An editor that exited non-zero usually means the user aborted (`:cq`), and using
-        // whatever happened to be in the buffer would publish something they rejected.
-        return Err(usage(format!(
-            "the editor {:?} exited with {status}; nothing was sent",
-            argv[0]
-        )));
-    }
-    Ok(out?)
-}
-
-/// `GEA_EDITOR` → `gea config get editor` → `VISUAL` → `EDITOR` → `vi`.
-///
-/// Same precedence as `gh`, and the same fallback: an unset `$EDITOR` is the normal state on a
-/// fresh machine, and refusing there would make `-e` unusable for exactly the people most
-/// likely to reach for it.
-fn editor_argv(rt: &Runtime) -> Result<Vec<String>> {
-    let from_env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let spec = from_env("GEA_EDITOR")
-        .or_else(|| rt.config().editor(Some(rt.host().as_str())))
-        .or_else(|| from_env("VISUAL"))
-        .or_else(|| from_env("EDITOR"))
-        .unwrap_or_else(|| default_editor().to_owned());
-    let argv = output::pager::split_command(&spec);
-    if argv.is_empty() {
-        return Err(usage(
-            "the configured editor is empty; set $EDITOR or `gea config set editor`",
-        ));
-    }
-    Ok(argv)
-}
-
-#[cfg(windows)]
-const fn default_editor() -> &'static str {
-    "notepad"
-}
-
-#[cfg(not(windows))]
-const fn default_editor() -> &'static str {
-    "vi"
-}
-
-/// A per-invocation suffix for the temporary file name.
-///
-/// Not security-relevant — the file lives in a directory the user already owns — but two `-e`
-/// invocations in the same second must not collide.
-fn nonce() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0)
+    crate::cmd::support::interact::edit_text(
+        &crate::cmd::support::editor::command(rt)?,
+        initial,
+        ext,
+    )
 }
 
 // ---------------------------------------------------------------------------------------- @me

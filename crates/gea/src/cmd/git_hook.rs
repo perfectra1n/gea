@@ -213,10 +213,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     Source::Editor => {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
-                        let editor = rt
-                            .config()
-                            .resolved_editor(Some(rt.host().as_str()), &crate::env::PROCESS);
-                        open_editor(&editor, &seed(&current))?
+                        // `.sh`, so the editor highlights what is, in fact, a shell script.
+                        let editor = support::editor::command(&rt)?;
+                        support::interact::edit_text(&editor, &seed(&current), "sh")?
                     }
                 };
                 let body = EditGitHookOption { content: Some(content) };
@@ -275,7 +274,7 @@ impl Source {
             return Ok(Self::Text(support::editor::read_source(path, stdin)?));
         }
         if args.editor {
-            if support::interact::streams_are_terminals() {
+            if support::interact::editor_allowed().is_ok() {
                 return Ok(Self::Editor);
             }
             // Kept separate from the message below so that `-e` in a pipe says why `-e` in
@@ -301,44 +300,6 @@ impl Source {
 /// between a hook that runs and one the server ignores, and it is not obvious that it matters.
 fn seed(current: &GitHook) -> String {
     if current.content.is_empty() { "#!/bin/sh\n".to_owned() } else { current.content.clone() }
-}
-
-/// `$EDITOR` on a temporary file holding `initial`, returning what came back.
-///
-/// The suffix is `.sh` — not the `.md` the issue and pull-request editors use — so that an editor
-/// applies shell highlighting to what is, in fact, a shell script.
-fn open_editor(editor: &str, initial: &str) -> Result<String> {
-    let path = std::env::temp_dir().join(format!(
-        "gea-hook-{}-{}.sh",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    ));
-    std::fs::write(&path, initial)?;
-
-    let mut parts = crate::output::pager::split_command(editor);
-    if parts.is_empty() {
-        return Err(support::usage(
-            "no editor is configured; set $EDITOR or `gea config set editor <cmd>`",
-        ));
-    }
-    let program = parts.remove(0);
-    let status = std::process::Command::new(&program)
-        .args(&parts)
-        .arg(&path)
-        .status()
-        .map_err(|e| support::usage(format!("could not run the editor {program:?}: {e}")))?;
-    if !status.success() {
-        let _ = std::fs::remove_file(&path);
-        return Err(support::usage(format!(
-            "the editor {program:?} exited with {status}; nothing was sent"
-        )));
-    }
-    let text = std::fs::read_to_string(&path)?;
-    let _ = std::fs::remove_file(&path);
-    Ok(text)
 }
 
 /// Write a hook's script to `out` exactly as the server holds it, with a trailing newline added
