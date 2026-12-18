@@ -25,14 +25,11 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::ids::NotificationId;
 use gitea_model::NotificationThread;
 
+use crate::args::ThreadState;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
-
-/// The `status-types` values Gitea knows. Passed through rather than validated as an enum, on
-/// the usual grounds: a newer server may learn another one.
-const STATES: &[&str] = &["unread", "read", "pinned"];
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -60,8 +57,8 @@ pub struct ListArgs {
     #[arg(short = 'a', long)]
     pub all: bool,
     /// Only threads in this state; repeatable
-    #[arg(short = 's', long = "state", value_name = "STATE", value_parser = STATES.to_vec())]
-    pub states: Vec<String>,
+    #[arg(short = 's', long = "state", value_name = "STATE", value_enum)]
+    pub states: Vec<ThreadState>,
     /// Mark everything that was listed as read, once it has been printed
     #[arg(long = "mark-read")]
     pub mark_read: bool,
@@ -93,11 +90,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = Api::new(rt.client().clone());
         match &args.command {
             Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::Read(a) => mark(&rt, globals, &api, a, "read").await,
-            Cmd::Unread(a) => mark(&rt, globals, &api, a, "unread").await,
-            Cmd::Pin(a) => one(&rt, &api, a.id, "pinned").await,
+            Cmd::Read(a) => mark(&rt, globals, &api, a, ThreadState::Read).await,
+            Cmd::Unread(a) => mark(&rt, globals, &api, a, ThreadState::Unread).await,
+            Cmd::Pin(a) => one(&rt, &api, a.id, ThreadState::Pinned).await,
             // The API has no `unpinned`; see the module docs.
-            Cmd::Unpin(a) => one(&rt, &api, a.id, "unread").await,
+            Cmd::Unpin(a) => one(&rt, &api, a.id, ThreadState::Unread).await,
         }
     })
 }
@@ -151,7 +148,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         for n in &threads {
             t.row([
                 n.id.to_string(),
-                state_of(n),
+                ThreadState::from(n).to_string(),
                 n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
                 n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default(),
                 n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
@@ -174,7 +171,8 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         // whichever request *finished* first, which is nondeterministic run to run. `buffered`
         // yields in input order, so the reported failure is the first listed thread that refused —
         // the same one the sequential loop reported.
-        mark_each(api, threads.iter().map(|n| NotificationId::new(n.id)), "read").await?;
+        mark_each(api, threads.iter().map(|n| NotificationId::new(n.id)), ThreadState::Read)
+            .await?;
         support::note(rt.term(), &format!("marked {} thread(s) read", threads.len()));
     }
     Ok(())
@@ -198,7 +196,7 @@ const MARK_CONCURRENCY: usize = 6;
 async fn mark_each(
     api: &Api,
     ids: impl Iterator<Item = NotificationId>,
-    status: &str,
+    status: ThreadState,
 ) -> Result<Vec<NotificationThread>> {
     // Both hoisted out of the closure: `Notify<'_>` and the query borrow, and a temporary built
     // per item would not outlive the future that reads it.
@@ -225,14 +223,15 @@ async fn mark_each(
 
 /// `-s/--state` wins over `-a/--all`, and `--all` means "every state".
 fn status_types(args: &ListArgs) -> Vec<String> {
-    if !args.states.is_empty() {
-        return args.states.clone();
-    }
-    if args.all {
-        return STATES.iter().map(|s| (*s).to_owned()).collect();
-    }
-    // Gitea's own default, spelled out so the request says what it means.
-    vec!["unread".to_owned()]
+    let states: &[ThreadState] = if !args.states.is_empty() {
+        &args.states
+    } else if args.all {
+        &[ThreadState::Unread, ThreadState::Read, ThreadState::Pinned]
+    } else {
+        // Gitea's own default, spelled out so the request says what it means.
+        &[ThreadState::Unread]
+    };
+    states.iter().map(|s| s.as_str().to_owned()).collect()
 }
 
 async fn mark(
@@ -240,7 +239,7 @@ async fn mark(
     globals: &GlobalOpts,
     api: &Api,
     args: &MarkArgs,
-    status: &str,
+    status: ThreadState,
 ) -> Result<()> {
     if !args.ids.is_empty() {
         // Named ids get one PATCH each — the collection route below would act on the whole inbox,
@@ -255,14 +254,14 @@ async fn mark(
     let q = query::NotifyReadListQuery {
         // Gitea declares this `all` a string, unlike the one on the list routes.
         all: Some(args.all.to_string()),
-        to_status: Some(status.to_owned()),
+        to_status: Some(status.as_str().to_owned()),
         ..Default::default()
     };
     let touched: Vec<NotificationThread> = match &globals.repo {
         Some(r) => {
             let q = query::NotifyReadRepoListQuery {
                 all: Some(args.all.to_string()),
-                to_status: Some(status.to_owned()),
+                to_status: Some(status.as_str().to_owned()),
                 ..Default::default()
             };
             api.notify().read_repo_list(&r.slug.owner, &r.slug.name, &q).await?
@@ -273,24 +272,14 @@ async fn mark(
     Ok(())
 }
 
-async fn one(rt: &Runtime, api: &Api, id: NotificationId, status: &str) -> Result<()> {
+async fn one(rt: &Runtime, api: &Api, id: NotificationId, status: ThreadState) -> Result<()> {
     api.notify().read_thread(&id.to_string(), &to_status(status)).await?;
     support::note(rt.term(), &format!("thread {id} is now {status}"));
     Ok(())
 }
 
-fn to_status(status: &str) -> query::NotifyReadThreadQuery {
-    query::NotifyReadThreadQuery { to_status: Some(status.to_owned()) }
-}
-
-/// The state as one word. `NotificationThread` reports two booleans rather than a state, and
-/// `pinned` is the interesting one — a pinned thread is also unread.
-fn state_of(n: &NotificationThread) -> String {
-    match (n.pinned, n.unread) {
-        (true, _) => "pinned".to_owned(),
-        (false, true) => "unread".to_owned(),
-        (false, false) => "read".to_owned(),
-    }
+fn to_status(status: ThreadState) -> query::NotifyReadThreadQuery {
+    query::NotifyReadThreadQuery { to_status: Some(status.as_str().to_owned()) }
 }
 
 fn encode_failed(e: serde_json::Error) -> Error {
@@ -318,8 +307,8 @@ mod tests {
         )
     }
 
-    fn list_args(all: bool, states: &[&str]) -> ListArgs {
-        ListArgs { all, states: states.iter().map(|s| (*s).to_owned()).collect(), mark_read: false }
+    fn list_args(all: bool, states: &[ThreadState]) -> ListArgs {
+        ListArgs { all, states: states.to_vec(), mark_read: false }
     }
 
     /// Default is unread only; `--all` is every state; `--state` overrides both. Bug this
@@ -329,7 +318,7 @@ mod tests {
     fn state_filters_compose_the_way_the_flags_say() {
         assert_eq!(status_types(&list_args(false, &[])), vec!["unread"]);
         assert_eq!(status_types(&list_args(true, &[])), vec!["unread", "read", "pinned"]);
-        assert_eq!(status_types(&list_args(true, &["pinned"])), vec!["pinned"]);
+        assert_eq!(status_types(&list_args(true, &[ThreadState::Pinned])), vec!["pinned"]);
     }
 
     /// The inbox is instance-wide unless `-R` was typed. Bug this prevents: standing in a
@@ -377,14 +366,13 @@ mod tests {
             Canned::json(200, r#"{"id":5}"#),
         ));
         let api = api_for(fake.clone());
-        for status in ["read", "unread", "pinned"] {
+        for status in [ThreadState::Read, ThreadState::Unread, ThreadState::Pinned] {
             api.notify().read_thread("5", &to_status(status)).await.unwrap();
         }
         let sent: Vec<String> = fake.calls().iter().map(|c| c.query.clone()).collect();
         assert_eq!(sent, vec!["to-status=read", "to-status=unread", "to-status=pinned"]);
-        assert!(STATES.contains(&"pinned"));
         // Unpin maps onto a state the API knows.
-        assert_eq!(to_status("unread").to_status.as_deref(), Some("unread"));
+        assert_eq!(to_status(ThreadState::Unread).to_status.as_deref(), Some("unread"));
     }
 
     /// Bug this prevents: `--mark-read` calling `PUT /notifications`, which also marks threads
@@ -407,7 +395,7 @@ mod tests {
         );
         let api = api_for(fake.clone());
         for id in [1, 2] {
-            api.notify().read_thread(&id.to_string(), &to_status("read")).await.unwrap();
+            api.notify().read_thread(&id.to_string(), &to_status(ThreadState::Read)).await.unwrap();
         }
         assert!(
             fake.calls().iter().all(|c| c.path.starts_with("/api/v1/notifications/threads/")),
@@ -429,7 +417,9 @@ mod tests {
         let api = api_for(fake.clone());
 
         let marked =
-            mark_each(&api, ids.iter().copied().map(NotificationId::new), "read").await.unwrap();
+            mark_each(&api, ids.iter().copied().map(NotificationId::new), ThreadState::Read)
+                .await
+                .unwrap();
         assert_eq!(marked.len(), ids.len(), "every id must be answered for, not just awaited");
 
         // Matched on the path, never by index: `buffered` has six requests in flight, so the order
@@ -471,15 +461,18 @@ mod tests {
                 .fallback(Canned::json(200, r#"{"id":0}"#)),
         );
         let api = api_for(fake.clone());
-        assert!(mark_each(&api, (1..=8).map(NotificationId::new), "read").await.is_err());
+        assert!(
+            mark_each(&api, (1..=8).map(NotificationId::new), ThreadState::Read).await.is_err()
+        );
     }
 
     #[test]
     fn a_pinned_thread_reports_pinned_rather_than_unread() {
         let pinned = NotificationThread { pinned: true, unread: true, ..Default::default() };
-        assert_eq!(state_of(&pinned), "pinned");
-        assert_eq!(state_of(&NotificationThread { unread: true, ..Default::default() }), "unread");
-        assert_eq!(state_of(&NotificationThread::default()), "read");
+        assert_eq!(ThreadState::from(&pinned), ThreadState::Pinned);
+        let unread = NotificationThread { unread: true, ..Default::default() };
+        assert_eq!(ThreadState::from(&unread), ThreadState::Unread);
+        assert_eq!(ThreadState::from(&NotificationThread::default()), ThreadState::Read);
     }
 
     #[test]
@@ -538,7 +531,7 @@ mod tests {
                 for n in &threads {
                     t.row([
                         n.id.to_string(),
-                        state_of(n),
+                        ThreadState::from(n).to_string(),
                         n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
                         n.subject
                             .as_ref()

@@ -15,4 +15,4 @@ pub mod state;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
-pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter};
+pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};

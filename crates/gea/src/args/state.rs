@@ -3,7 +3,7 @@
 use std::fmt;
 
 use clap::ValueEnum;
-use gitea_model::{PullRequest, StateType};
+use gitea_model::{NotificationThread, PullRequest, StateType};
 use serde::Serialize;
 
 /// Which items a list shows: `open` (the default), `closed`, or `all`.
@@ -181,6 +181,45 @@ impl fmt::Display for PrState {
     }
 }
 
+/// A notification thread's state: `unread`, `read` or `pinned` (a pinned thread is also unread).
+///
+/// These are the `status-types` and `to-status` values Gitea's notification routes take; there is
+/// no `unpinned`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ThreadState {
+    Unread,
+    Read,
+    Pinned,
+}
+
+impl ThreadState {
+    /// The wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unread => "unread",
+            Self::Read => "read",
+            Self::Pinned => "pinned",
+        }
+    }
+}
+
+impl fmt::Display for ThreadState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `NotificationThread` reports two booleans rather than a state, and `pinned` wins.
+impl From<&NotificationThread> for ThreadState {
+    fn from(n: &NotificationThread) -> Self {
+        match (n.pinned, n.unread) {
+            (true, _) => Self::Pinned,
+            (false, true) => Self::Unread,
+            (false, false) => Self::Read,
+        }
+    }
+}
+
 /// Ascending or descending, as a search endpoint's `order` takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SortOrder {
@@ -219,6 +258,10 @@ mod tests {
             let name = v.to_possible_value().map(|p| p.get_name().to_owned());
             assert_eq!(name.as_deref(), Some(v.as_str()));
         }
+        for v in ThreadState::value_variants() {
+            let name = v.to_possible_value().map(|p| p.get_name().to_owned());
+            assert_eq!(name.as_deref(), Some(v.as_str()));
+        }
         for v in SortOrder::value_variants() {
             let name = v.to_possible_value().map(|p| p.get_name().to_owned());
             assert_eq!(name.as_deref(), Some(v.as_query()));
@@ -238,6 +281,7 @@ mod tests {
         assert!(StateFilter::from_str("merged", false).is_err());
         assert!(SortOrder::from_str("up", false).is_err());
         assert!(PrStateFilter::from_str("draft", false).is_err());
+        assert!(ThreadState::from_str("unpinned", false).is_err());
     }
 
     fn pr(state: StateType, merged: bool, draft: bool) -> PullRequest {
