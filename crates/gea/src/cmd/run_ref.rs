@@ -161,31 +161,18 @@ pub(crate) struct RunUrl {
 ///
 /// The path-only form is not a nicety: it is what Gitea 1.27 puts in the `target_url` of every
 /// commit status its Actions post, so a parser that insisted on `://` recognised no real check
-/// as an Actions run, and `gea pr checks` never pointed at `gea ci`.
-///
-/// Parsed by hand, like `pr::common::parse_url`, rather than through `RepoRef`: the slug sits in
-/// front of three more segments, which `RepoRef` would read as the repository's name. Anything
-/// after the recognised segments is ignored rather than refused, so a link copied from a deeper
-/// page still names its run.
+/// as an Actions run, and `gea pr checks` never pointed at `gea ci`. Anything after the
+/// recognised segments is ignored rather than refused, so a link copied from a deeper page still
+/// names its run.
 pub(crate) fn parse_run_url(raw: &str) -> Option<RunUrl> {
-    let raw = raw.trim();
-    let path = match raw.split_once("://") {
-        Some((_scheme, rest)) => rest.split_once('/')?.1,
-        None => raw.strip_prefix('/')?,
-    };
-    // The query and the fragment are not part of the path, and a `#L12` anchor on a log line is
-    // exactly the kind of thing that gets pasted.
-    let path = path.split(['?', '#']).next()?;
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let at = segs.windows(2).position(|w| w == ["actions", "runs"])?;
-    let owner = segs.get(at.checked_sub(2)?)?;
-    let name = segs.get(at - 1)?;
-    let run = positive(segs.get(at + 2)?)?;
-    let job = match segs.get(at + 3) {
-        Some(&"jobs") => Some(positive(segs.get(at + 4)?)?),
+    let (slug, rest) = RepoSlug::from_web_path(raw, &["actions/runs"])?;
+    let mut segs = rest.split('/').filter(|s| !s.is_empty());
+    let run = positive(segs.next()?)?;
+    let job = match segs.next() {
+        Some("jobs") => Some(positive(segs.next()?)?),
         _ => None,
     };
-    Some(RunUrl { slug: RepoSlug::new(*owner, *name), run, job })
+    Some(RunUrl { slug, run, job })
 }
 
 /// Whether a bare number that is not a run id may be retried as a run number. See the module
