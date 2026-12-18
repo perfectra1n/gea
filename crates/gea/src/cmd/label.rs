@@ -22,7 +22,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::Result;
-use gitea_core::types::{RepoRef, RepoSlug};
+use gitea_core::types::{HexColor, RepoRef, RepoSlug};
 use gitea_model::Label;
 
 use crate::cmd::issue::shared::{self, Cx, LabelPatch, LabelScope, Out, label_chip};
@@ -100,7 +100,7 @@ pub struct CreateArgs {
     /// Short-only: the global `--color` (when to colourise output) already claims the long
     /// name, and clap answers a duplicate long name with a panic rather than an error.
     #[arg(short = 'c', value_name = "HEX")]
-    pub color: Option<String>,
+    pub color: Option<HexColor>,
 
     /// What the label means
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -126,7 +126,7 @@ pub struct EditArgs {
 
     /// New colour, as RRGGBB. Short-only; see `CreateArgs::color`
     #[arg(short = 'c', value_name = "HEX")]
-    pub color: Option<String>,
+    pub color: Option<HexColor>,
 
     /// New description
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -272,7 +272,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
             cells.push(where_.clone());
         }
         cells.push(label_chip(&cx.term, label));
-        cells.push(normalise_color(&label.color));
+        cells.push(shown(&label.color));
         cells.push(label.description.clone());
         table.row(cells);
     }
@@ -300,15 +300,10 @@ fn scope_word(scope: &LabelScope) -> String {
 const DEFAULT_COLOR: &str = "#ededed";
 
 async fn create(cx: &Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
-    let color = match &a.color {
-        Some(c) => normalise_color(c),
-        None => DEFAULT_COLOR.to_owned(),
-    };
-    validate_color(&color)?;
-
+    let color = a.color.as_ref().map_or(DEFAULT_COLOR, HexColor::as_api);
     let body = gitea_model::CreateLabelOption {
         name: a.name.clone(),
-        color,
+        color: color.to_owned(),
         description: a.description.clone(),
         exclusive: Some(a.exclusive),
         is_archived: Some(false),
@@ -325,18 +320,13 @@ async fn create(cx: &Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
 // ---------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
-    let mut patch = LabelPatch {
+    let patch = LabelPatch {
         name: a.new_name.clone(),
+        color: a.color.as_ref().map(HexColor::to_string),
         description: a.description.clone(),
         exclusive: a.exclusive,
         is_archived: a.archived,
-        ..LabelPatch::default()
     };
-    if let Some(c) = &a.color {
-        let color = normalise_color(c);
-        validate_color(&color)?;
-        patch.color = Some(color);
-    }
     if patch.is_empty() {
         return Err(support::usage(
             "nothing to change; pass --name, -c/--color, -d/--description, --exclusive or \
@@ -397,7 +387,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
             (Some(_), false) => skipped.push(label.name.clone()),
             (Some(target), true) => {
                 let patch = LabelPatch {
-                    color: Some(normalise_color(&label.color)),
+                    color: Some(shown(&label.color)),
                     description: Some(label.description.clone()),
                     exclusive: Some(label.exclusive),
                     ..LabelPatch::default()
@@ -407,7 +397,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
             (None, _) => {
                 let body = gitea_model::CreateLabelOption {
                     name: label.name.clone(),
-                    color: normalise_color(&label.color),
+                    color: shown(&label.color),
                     description: Some(label.description.clone()),
                     exclusive: Some(label.exclusive),
                     is_archived: Some(label.is_archived),
@@ -461,37 +451,21 @@ async fn by_name(cx: &Cx, scope: &LabelScope, name: &str) -> Result<Label> {
     )))
 }
 
-/// `e11d21` and `#e11d21` both become `#e11d21`.
+/// A colour the server sent, as `gea` prints and re-sends it: `e11d21` becomes `#e11d21`.
 ///
 /// Gitea accepts both on the way in and answers with the bare form, so normalising on the way
-/// out keeps `gea label list` stable whichever way the label was created — and keeps the value
-/// paste-able back into `-c`.
-fn normalise_color(color: &str) -> String {
-    let hex = color.trim().trim_start_matches('#');
-    if hex.is_empty() { String::new() } else { format!("#{}", hex.to_ascii_lowercase()) }
-}
-
-fn validate_color(color: &str) -> Result<()> {
-    let hex = color.trim_start_matches('#');
-    // Gitea accepts 3- and 6-digit hex. Checking here rather than letting the server refuse
-    // means the message can say what the format is; the server's is "color is not valid".
-    if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(());
-    }
-    Err(support::usage(format!(
-        "{color:?} is not a colour; write it as RRGGBB or RGB hex, e.g. -c e11d21"
-    )))
+/// out keeps `gea label list` stable whichever way the label was created, and keeps the value
+/// paste-able back into `-c`. A value that is not a colour at all is shown as the server sent
+/// it rather than dropped.
+fn shown(color: &str) -> String {
+    color.parse::<HexColor>().map_or_else(|_| color.trim().to_owned(), |c| c.to_string())
 }
 
 fn emit(cx: &Cx, label: &Label, verb: &str, scope: &LabelScope) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(label)?, &cx.term);
     }
-    cx.out.text(&format!(
-        "{verb} label {:?} ({}) in {scope}\n",
-        label.name,
-        normalise_color(&label.color)
-    ))
+    cx.out.text(&format!("{verb} label {:?} ({}) in {scope}\n", label.name, shown(&label.color)))
 }
 
 #[cfg(test)]
@@ -742,17 +716,33 @@ mod tests {
     }
 
     #[test]
-    fn colours_are_accepted_with_or_without_a_hash_and_in_three_digits() {
-        assert_eq!(normalise_color("E11D21"), "#e11d21");
-        assert_eq!(normalise_color("#e11d21"), "#e11d21");
-        assert_eq!(normalise_color(""), "");
-        assert!(validate_color("#e11d21").is_ok());
-        assert!(validate_color("fff").is_ok());
-        // A named colour is the mistake people actually make, and the message has to name the
-        // format rather than repeat the server's "color is not valid".
-        let e = validate_color("red").unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("RRGGBB"), "{e}");
+    fn server_colours_are_shown_with_a_hash_and_in_lowercase() {
+        assert_eq!(shown("E11D21"), "#e11d21");
+        assert_eq!(shown("#e11d21"), "#e11d21");
+        assert_eq!(shown("fff"), "#fff");
+        assert_eq!(shown(""), "");
+    }
+
+    /// A named colour is the mistake people actually make: it is refused while parsing the
+    /// command line, exit 2, with a message naming the format rather than the server's
+    /// "color is not valid".
+    #[test]
+    fn a_colour_flag_that_is_not_hex_is_a_usage_error_naming_the_format() {
+        use clap::Parser;
+        for argv in [
+            ["gea", "label", "create", "bug", "-c", "red"],
+            ["gea", "label", "edit", "bug", "-c", "red"],
+        ] {
+            let Err(e) = crate::cli::Cli::try_parse_from(argv) else {
+                panic!("red is not hex");
+            };
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("RRGGBB"), "{e}");
+        }
+        assert!(
+            crate::cli::Cli::try_parse_from(["gea", "label", "create", "bug", "-c", "#FFF"])
+                .is_ok()
+        );
     }
 
     #[tokio::test]
