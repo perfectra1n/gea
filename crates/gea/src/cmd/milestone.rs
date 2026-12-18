@@ -16,7 +16,7 @@ use futures::StreamExt;
 use gitea_core::error::Result;
 use gitea_model::Milestone;
 
-use crate::args::{Deadline, OpenClosed, StateFilter};
+use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
 use crate::cmd::issue::shared::{self, Cx, MilestonePatch, Out, label_chip, timeago};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -119,9 +119,8 @@ pub struct DeleteArgs {
     #[command(flatten)]
     pub target: TitleArgs,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -284,7 +283,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
             existing.open_issues,
             existing.closed_issues
         ),
-        a.yes,
+        a.yes.given(),
     )?;
     cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
     if cx.out.is_machine() {

@@ -36,7 +36,7 @@ use gitea_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use crate::args::{StateFilter, UserArg};
+use crate::args::{StateFilter, UserArg, YesArg};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -272,9 +272,8 @@ pub struct DeleteArgs {
     #[command(flatten)]
     pub target: TargetArgs,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]

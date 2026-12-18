@@ -76,7 +76,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
-use crate::args::{ActionsOutcome, Conclusion, OwnerScope, RunStatusFilter, RunnerStatus};
+use crate::args::{ActionsOutcome, Conclusion, OwnerScope, RunStatusFilter, RunnerStatus, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 
@@ -188,9 +188,8 @@ pub struct RerunArgs {
 pub struct DeleteArgs {
     /// The run: an id (6442), a run number (#3623), or the run's URL
     pub run: RunRef,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -577,9 +576,10 @@ pub(crate) async fn request_rerun(
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let run =
-        delete_run(api, slug, &args.run, |prompt| support::confirm_runtime(rt, args.yes, prompt))
-            .await?;
+    let run = delete_run(api, slug, &args.run, |prompt| {
+        support::confirm_runtime(rt, args.yes.given(), prompt)
+    })
+    .await?;
     support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
     Ok(())
 }

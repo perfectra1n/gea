@@ -30,6 +30,7 @@ use gitea_core::error::Result;
 use gitea_core::http::Paging;
 use gitea_core::types::ids::KeyId;
 
+use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -89,9 +90,8 @@ pub struct View {
 pub struct Delete {
     #[arg(value_name = "ID")]
     pub id: KeyId,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -175,7 +175,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Delete(a) => {
                 support::confirm_term(
                     emit.term(),
-                    a.yes,
+                    a.yes.given(),
                     &format!("delete deploy key {} from {slug}", a.id),
                 )?;
                 api.repo().delete_key(&slug.owner, &slug.name, a.id.get()).await?;

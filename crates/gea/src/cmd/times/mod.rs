@@ -35,7 +35,7 @@ use gitea_model::TrackedTime;
 use serde_json::{Value, json};
 
 use crate::args::duration::{self, WorkDuration};
-use crate::args::{TimeBound, UserArg};
+use crate::args::{TimeBound, UserArg, YesArg};
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
@@ -162,9 +162,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "ID")]
     pub id: TrackedTimeId,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -175,9 +174,8 @@ pub struct ResetArgs {
     #[arg(value_name = "ISSUE")]
     pub issue: IssueIndex,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 impl Cmd {
@@ -487,7 +485,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     porcelain::confirm(
         rt,
         &format!("Delete tracked-time entry {} on {slug}#{}?", args.id, args.issue),
-        args.yes,
+        args.yes.given(),
     )?;
     api.issue()
         .delete_time(&slug.owner, &slug.name, args.issue.get(), args.id.get())
@@ -505,7 +503,7 @@ async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) 
             "Delete ALL tracked time on {slug}#{} — every user's entries, not just yours?",
             args.issue
         ),
-        args.yes,
+        args.yes.given(),
     )?;
     api.issue()
         .reset_time(&slug.owner, &slug.name, args.issue.get())

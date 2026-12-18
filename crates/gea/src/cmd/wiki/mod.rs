@@ -30,6 +30,7 @@ use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 
+use crate::args::YesArg;
 use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -157,9 +158,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "PAGE")]
     pub page: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -473,7 +473,7 @@ async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> 
     porcelain::confirm(
         rt,
         &format!("Delete the wiki page {:?} from {slug}?", args.page),
-        args.yes,
+        args.yes.given(),
     )?;
     api.repo()
         .delete_wiki_page(&slug.owner, &slug.name, &wire_name(&args.page))

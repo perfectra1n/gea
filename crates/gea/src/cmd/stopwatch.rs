@@ -35,7 +35,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_model::StopWatch;
 
-use crate::args::duration;
+use crate::args::{YesArg, duration};
 use crate::cmd::support::usage;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -107,9 +107,8 @@ pub struct CancelArgs {
     #[arg(hide = true, value_name = "ISSUE")]
     pub issue: Option<IssueIndex>,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 impl Cmd {
@@ -234,7 +233,7 @@ async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs
         Some(w) => format!("Discard {} of untimed work on {}?", elapsed(w), label(w)),
         None => format!("Discard the running timer on {}?", target.describe()),
     };
-    porcelain::confirm(rt, &question, args.yes)?;
+    porcelain::confirm(rt, &question, args.yes.given())?;
 
     api.issue()
         .delete_stop_watch(&target.slug.owner, &target.slug.name, target.issue.get())

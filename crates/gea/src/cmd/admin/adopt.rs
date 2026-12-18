@@ -27,7 +27,7 @@ use gitea_core::error::Result;
 use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 
-use crate::args::Refusal;
+use crate::args::{Refusal, YesArg};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 
@@ -61,9 +61,8 @@ pub struct One {
     #[arg(value_name = "OWNER/NAME", value_parser = owner_name)]
     pub path: RepoSlug,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 /// Empty for every subcommand: the listing is untyped and the two mutations answer 204.
@@ -105,7 +104,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             let RepoSlug { owner, name } = &a.path;
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!(
                     "adopt the directory {}/{} as a repository owned by {}",
                     owner, name, owner
@@ -120,7 +119,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             let RepoSlug { owner, name } = &a.path;
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!(
                     "permanently delete the git directory {owner}/{name} from this server's disk"
                 ),
@@ -204,7 +203,7 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
 
-        let one = |yes| One { path: RepoSlug::new("ada", "restored"), yes };
+        let one = |yes| One { path: RepoSlug::new("ada", "restored"), yes: YesArg { yes } };
         run(&api, &globals, &mut emit, &Cmd::Adopt(one(true))).await.unwrap();
         run(&api, &globals, &mut emit, &Cmd::Delete(one(true))).await.unwrap();
 
@@ -227,7 +226,8 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut buf: Vec<u8> = Vec::new();
         let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-        let cmd = Cmd::Delete(One { path: RepoSlug::new("ada", "restored"), yes: false });
+        let cmd =
+            Cmd::Delete(One { path: RepoSlug::new("ada", "restored"), yes: YesArg::default() });
         let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("ada/restored"), "{e}");

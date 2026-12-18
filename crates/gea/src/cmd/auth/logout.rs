@@ -6,15 +6,15 @@ use clap::Args as ClapArgs;
 use gitea_core::Result;
 
 use super::common::{self, Setup};
+use crate::args::YesArg;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 const LONG_HELP: &str = "\
@@ -34,7 +34,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     support::confirm_question(
         support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
-        args.yes,
+        args.yes.given(),
         &format!("Log {login} out of {key}?"),
     )?;
 

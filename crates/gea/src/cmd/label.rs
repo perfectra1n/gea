@@ -25,7 +25,7 @@ use gitea_core::error::Result;
 use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
 
-use crate::args::{DefaultOwner, RepoArg};
+use crate::args::{DefaultOwner, RepoArg, YesArg};
 use crate::cmd::issue::shared::{self, Cx, LabelPatch, LabelScope, Out, label_chip};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -151,9 +151,8 @@ pub struct DeleteArgs {
     #[command(flatten)]
     pub scope: ScopeArgs,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -355,7 +354,7 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
             "Delete label {:?} from {scope} (it is removed from every issue using it)",
             existing.name
         ),
-        a.yes,
+        a.yes.given(),
     )?;
     match scope {
         LabelScope::Repo(slug) => {

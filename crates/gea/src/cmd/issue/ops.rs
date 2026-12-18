@@ -461,7 +461,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
     let issue = shared::get_issue(cx, a.target.number).await?;
     cx.confirm(
         &format!("Delete issue #{} ({}) from {}", issue.number, issue.title, cx.repo()?),
-        a.yes,
+        a.yes.given(),
     )?;
     cx.api.issue().delete(cx.owner()?, cx.name()?, a.target.number.get()).await?;
     if cx.out.is_machine() {

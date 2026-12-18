@@ -20,6 +20,7 @@ use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 
+use crate::args::YesArg;
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -81,9 +82,8 @@ pub struct DeleteArgs {
     pub name: String,
     #[command(flatten)]
     pub scope: ScopeArgs,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -199,7 +199,7 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
     let scope = args.scope.resolve(rt, globals)?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the variable {} from {scope}", args.name),
     )?;
     match &scope {

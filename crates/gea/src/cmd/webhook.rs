@@ -68,7 +68,7 @@ use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
-use crate::args::{HookContentType, OwnerScope, open_enum};
+use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
 use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -140,9 +140,8 @@ pub struct Delete {
     pub id: HookId,
     #[command(flatten)]
     pub scope: Scope,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -324,7 +323,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let target = a.scope.resolve(&rt, globals)?;
                 support::confirm_term(
                     emit.term(),
-                    a.yes,
+                    a.yes.given(),
                     &format!("delete webhook {} on {}", a.id, target),
                 )?;
                 delete(&api, &target, a.id).await?;

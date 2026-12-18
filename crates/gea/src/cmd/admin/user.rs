@@ -40,7 +40,7 @@ use gitea_core::error::Result;
 use gitea_core::http::{Paging, Request, encode};
 use serde_json::{Map, Value};
 
-use crate::args::{UserSort, open_enum};
+use crate::args::{UserSort, YesArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -245,9 +245,8 @@ pub struct Delete {
     #[arg(long)]
     pub purge: bool,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn op(cmd: &Cmd) -> &'static str {
@@ -371,7 +370,7 @@ async fn delete(api: &Api, emit: &mut Emit<'_>, args: &Delete) -> Result<()> {
     } else {
         format!("delete the account {}", args.username)
     };
-    support::confirm_term(emit.term(), args.yes, &what)?;
+    support::confirm_term(emit.term(), args.yes.given(), &what)?;
 
     let q = gitea_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
     api.admin().delete_user(&args.username, &q).await?;

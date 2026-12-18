@@ -29,7 +29,7 @@ use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
-use crate::args::known_enum;
+use crate::args::{YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::usage;
@@ -141,9 +141,8 @@ pub struct DeleteArgs {
     /// The organization's name
     #[arg(value_name = "ORG")]
     pub org: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -177,9 +176,8 @@ pub struct MemberRemoveArgs {
     /// The user to remove
     #[arg(value_name = "USER")]
     pub user: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -327,7 +325,7 @@ fn merge_edit(args: &EditArgs, current: &Organization) -> EditOrgOption {
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the organization {} and every repository in it", args.org),
     )?;
     api.org().delete(&args.org).await?;
@@ -401,7 +399,7 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
 async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Result<()> {
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("remove {} from {} (and from every team in it)", args.user, args.org),
     )?;
     api.org().delete_member(&args.org, &args.user).await?;

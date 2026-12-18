@@ -32,6 +32,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::ReleaseId;
 use gitea_model::{Attachment, Release};
 
+use crate::args::YesArg;
 use crate::cmd::issue::shared::{self, BodyFlags, Cx, Out, ReleasePatch};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -194,9 +195,8 @@ pub struct DeleteArgs {
     #[arg(long)]
     pub cleanup_tag: bool,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -274,9 +274,8 @@ pub struct DeleteAssetArgs {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -583,7 +582,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len(),
             cx.repo()?
         ),
-        a.yes,
+        a.yes.given(),
     )?;
     cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
     if a.cleanup_tag {
@@ -601,7 +600,7 @@ async fn delete_asset(cx: &Cx, a: &DeleteAssetArgs) -> Result<()> {
     let asset = shared::asset_by_name(&release, &a.name)
         .ok_or_else(|| unknown_asset(&release, &a.name))?
         .clone();
-    cx.confirm(&format!("Delete asset {:?} from {}", asset.name, release.tag_name), a.yes)?;
+    cx.confirm(&format!("Delete asset {:?} from {}", asset.name, release.tag_name), a.yes.given())?;
     cx.api
         .repo()
         .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())

@@ -37,7 +37,7 @@ use gitea_model::{
     Repository, User,
 };
 
-use crate::args::{DefaultOwner, RepoArg, UserArg};
+use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
@@ -156,9 +156,8 @@ pub struct KeyDeleteArgs {
     /// The key's id, as printed by `list`
     #[arg(value_name = "ID")]
     pub id: i64,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -189,9 +188,8 @@ pub struct TokenDeleteArgs {
     /// Whose account; defaults to you
     #[arg(long, value_name = "USER")]
     pub username: Option<UserArg>,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -436,7 +434,7 @@ fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> 
 }
 
 async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes, &format!("delete SSH key {}", args.id))?;
+    support::confirm_runtime(rt, args.yes.given(), &format!("delete SSH key {}", args.id))?;
     api.user().current_delete_key(args.id).await?;
     support::note(rt.term(), &format!("deleted SSH key {}", args.id));
     Ok(())
@@ -514,7 +512,7 @@ async fn gpg_add(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GpgAddArg
 }
 
 async fn gpg_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes, &format!("delete GPG key {}", args.id))?;
+    support::confirm_runtime(rt, args.yes.given(), &format!("delete GPG key {}", args.id))?;
     api.user().current_delete_gpg_key(args.id).await?;
     support::note(rt.term(), &format!("deleted GPG key {}", args.id));
     Ok(())
@@ -630,7 +628,7 @@ async fn token_delete(
     let username = UserArg::resolve_or_me(args.username.as_ref(), api).await?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the token {} from {}'s account", args.token, username),
     )?;
     // Same fallback as `list`: the route may or may not accept a token depending on the instance.

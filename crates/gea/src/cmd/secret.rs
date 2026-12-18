@@ -32,6 +32,7 @@ use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::CreateOrUpdateSecretOption;
 
+use crate::args::YesArg;
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::usage;
@@ -136,9 +137,8 @@ pub struct DeleteArgs {
     pub name: String,
     #[command(flatten)]
     pub scope: ScopeArgs,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -247,7 +247,7 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
     let scope = args.scope.resolve(rt, globals)?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the secret {} from {scope}", args.name),
     )?;
     match &scope {

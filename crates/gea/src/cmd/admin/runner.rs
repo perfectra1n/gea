@@ -15,7 +15,7 @@ use gitea_client::Api;
 use gitea_client::gitea_model::ActionRunner;
 use gitea_core::error::Result;
 
-use crate::args::{RunnerStatus, open_enum};
+use crate::args::{RunnerStatus, YesArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 
@@ -51,9 +51,8 @@ pub struct Delete {
     #[arg(value_name = "RUNNER-ID")]
     pub id: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn op(cmd: &Cmd) -> &'static str {
@@ -107,7 +106,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         Cmd::Delete(a) => {
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!("unregister runner {} from this instance", a.id),
             )?;
             api.admin().delete_admin_runner(&a.id).await?;

@@ -36,7 +36,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
-use crate::args::duration;
+use crate::args::{YesArg, duration};
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -124,9 +124,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "REMOTE")]
     pub remote: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -316,7 +315,11 @@ fn go_interval(text: &str) -> Result<String> {
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> Result<()> {
-    porcelain::confirm(rt, &format!("Stop mirroring {slug} to {}?", args.remote), args.yes)?;
+    porcelain::confirm(
+        rt,
+        &format!("Stop mirroring {slug} to {}?", args.remote),
+        args.yes.given(),
+    )?;
     api.repo()
         .delete_push_mirror(&slug.owner, &slug.name, &args.remote)
         .await

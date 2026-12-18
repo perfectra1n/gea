@@ -35,7 +35,7 @@ use gitea_core::types::{RepoSlug, same_name};
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
-use crate::args::{DefaultOwner, RepoArg, known_enum};
+use crate::args::{DefaultOwner, RepoArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
@@ -173,9 +173,8 @@ pub struct DeleteArgs {
     /// The team's name
     #[arg(value_name = "TEAM")]
     pub team: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -467,7 +466,7 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
     let team = resolve(api, &args.org, &args.team).await?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the team {} (id {}) from {}", team.name, team.id, args.org),
     )?;
     api.org().delete_team(team.id.get()).await?;

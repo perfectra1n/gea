@@ -38,7 +38,7 @@ use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_model::Package;
 
-use crate::args::{PackageType, UserArg, open_enum};
+use crate::args::{PackageType, UserArg, YesArg, open_enum};
 use crate::cmd::support::usage;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
@@ -163,9 +163,8 @@ pub struct DeleteArgs {
     #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
     pub r#type: Option<PackageType>,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 impl Cmd {
@@ -410,7 +409,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
              number again.",
             found.name, found.version, found.r#type
         ),
-        args.yes,
+        args.yes.given(),
     )?;
     api.package()
         .delete_package_version(&owner, &found.r#type, &found.name, &found.version)
