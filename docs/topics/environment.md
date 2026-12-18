@@ -8,7 +8,8 @@ Every global flag works with every command, before or after the command name:
     --host HOST            the Gitea instance (also --hostname)
     --login USER           the account on that instance
     -R, --repo OWNER/NAME  the repository: owner/name, host/owner/name, or a URL
-    --cwd DIR              find the git checkout in DIR instead of the current directory
+    --cwd DIR              run git in DIR: find the checkout there, and resolve a clone,
+                           worktree or --source directory against it
     --json [FIELDS]        machine output; bare --json lists the fields
     --csv [FIELDS]         the same fields as CSV; bare --csv lists them
     -q, --jq EXPR          filter the JSON with a jq expression

@@ -560,7 +560,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
             .action(ArgAction::Set)
             .value_parser(value_parser!(WorkDir))
             .value_hint(clap::builder::ValueHint::DirPath)
-            .help("Find the git repository in DIR instead of the current directory"),
+            .help("Run git in DIR: find the checkout there, and resolve checkout paths against it"),
         "cwd",
         None,
         taken,

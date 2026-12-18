@@ -14,6 +14,7 @@
 //! each on its own test thread — from seeing each other's dry runs.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gitea_core::dry_run::DryRunLog;
@@ -28,6 +29,8 @@ thread_local! {
 struct Session {
     dry_run: Option<DryRun>,
     no_input: bool,
+    /// `--cwd`: the directory git runs in, and the base a checkout path is relative to.
+    work_dir: Option<PathBuf>,
 }
 
 /// An active dry run: where its withheld writes go, and how they are reported.
@@ -68,12 +71,27 @@ pub fn begin(globals: &GlobalOpts) {
             Report::Text
         },
     });
-    CURRENT.with(|s| *s.borrow_mut() = Session { dry_run, no_input: globals.no_input });
+    let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
+    CURRENT.with(|s| *s.borrow_mut() = Session { dry_run, no_input: globals.no_input, work_dir });
 }
 
 /// The active dry run, if this invocation is one.
 pub fn dry_run() -> Option<DryRun> {
     CURRENT.with(|s| s.borrow().dry_run.clone())
+}
+
+/// Where a path naming a checkout — a clone's directory, a worktree, `--source` — really is.
+///
+/// git runs in `--cwd`, so a relative path it is given or hands back is relative to `--cwd`,
+/// not to the shell. Every path that reaches [`crate::runtime::git_at`] goes through here, so
+/// no command can resolve one against the wrong directory. `None` is the work directory itself.
+pub fn checkout_path(path: Option<&Path>) -> Option<PathBuf> {
+    let base = CURRENT.with(|s| s.borrow().work_dir.clone());
+    match (path, base) {
+        (Some(p), Some(base)) if p.is_relative() => Some(base.join(p)),
+        (Some(p), _) => Some(p.to_path_buf()),
+        (None, base) => base,
+    }
 }
 
 /// `--no-input` was given. Prefer `cmd::support::interact::prompting`, which also accounts for
@@ -102,5 +120,20 @@ mod tests {
 
         begin(&GlobalOpts::default());
         assert!(dry_run().is_none());
+    }
+
+    /// Bug this prevents: `gea --cwd ../other repo clone o/r dir` cloning into `../other/dir`
+    /// (git runs in --cwd) and then configuring `./dir`, which does not exist.
+    #[test]
+    fn a_checkout_path_is_relative_to_cwd() {
+        let base = std::env::temp_dir();
+        let cwd = base.to_string_lossy().parse().ok();
+        begin(&GlobalOpts { cwd, ..GlobalOpts::default() });
+        assert_eq!(checkout_path(Some(Path::new("clone"))), Some(base.join("clone")));
+        assert_eq!(checkout_path(Some(Path::new("/abs"))), Some(PathBuf::from("/abs")));
+        assert_eq!(checkout_path(None), Some(base.clone()));
+        begin(&GlobalOpts::default());
+        assert_eq!(checkout_path(Some(Path::new("clone"))), Some(PathBuf::from("clone")));
+        assert_eq!(checkout_path(None), None);
     }
 }
