@@ -16,14 +16,13 @@
 //! # What earns this a porcelain command over `gea raw`
 //!
 //! * **Durations.** The API takes an integer number of seconds. Nobody types 5100. See
-//!   [`duration`], which is also the only place in the tool that knows Go's syntax.
+//!   [`crate::args::duration`], which is also the only place in the tool that knows Go's syntax.
 //! * **Three endpoints, one verb.** `times list` reads
 //!   `/repos/{o}/{r}/issues/{n}/times`, `/repos/{o}/{r}/times`, or `/user/times` depending on
 //!   how much you named — and the last of those works outside a checkout.
 //! * **Totals.** A timesheet's question is "how long did this take", which is a sum the API
 //!   never returns.
 
-pub(crate) mod duration;
 pub(crate) mod porcelain;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -36,6 +35,7 @@ use gitea_model::TrackedTime;
 use serde_json::{Value, json};
 
 use crate::args::UserArg;
+use crate::args::duration::{self, WorkDuration};
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
@@ -99,7 +99,7 @@ pub struct AddArgs {
 
     /// How long: 1h25m, 90m, 2h, 1.5h, 3d
     #[arg(value_name = "DURATION")]
-    pub duration: String,
+    pub duration: WorkDuration,
 
     /// Record it for another user; needs issue-manager rights. `@me` is you
     #[arg(long, value_name = "USER")]
@@ -216,7 +216,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // ------------------------------------------------------------------------------------- add
 
 async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> Result<()> {
-    let seconds = duration::parse_seconds(&args.duration)?;
+    let seconds = args.duration.seconds();
     let slug = rt.repo(globals)?.slug.clone();
     // `None`, not `Some(String::new())`: no `--user` means the field is omitted and the entry
     // lands on the token's own account. Sending an explicit `""` asks the server to look up a

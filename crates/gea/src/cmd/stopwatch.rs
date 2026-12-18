@@ -35,8 +35,8 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_model::StopWatch;
 
+use crate::args::duration;
 use crate::cmd::support::usage;
-use crate::cmd::times::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;

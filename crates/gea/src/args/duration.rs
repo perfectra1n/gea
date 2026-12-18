@@ -27,12 +27,39 @@
 //!   back. A formatter whose output its own parser rejects is a trap for anyone scripting
 //!   `gea times list --json time` into `gea times add`.
 
-use crate::cmd::support::usage;
+use std::str::FromStr;
+
+use gitea_core::error::usage;
 use gitea_core::error::{Error, Result};
+
+use super::Refusal;
 
 /// One second, in nanoseconds — the unit everything below is accumulated in, so that `1.5h` and
 /// `500ms` are both exact before the final rounding.
 const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+/// A length of tracked work: a Go-style duration of at least one whole second.
+///
+/// The positional of `gea times add`, parsed by [`parse_seconds`]'s rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkDuration {
+    seconds: i64,
+}
+
+impl WorkDuration {
+    /// The duration in whole seconds, as the API records it.
+    pub fn seconds(self) -> i64 {
+        self.seconds
+    }
+}
+
+impl FromStr for WorkDuration {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        Ok(Self { seconds: parse_seconds(s)? })
+    }
+}
 
 /// Parse a Go-style duration into whole seconds.
 ///
@@ -194,6 +221,14 @@ fn bad(input: &str, why: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_work_duration_is_whole_seconds_and_refuses_what_parse_seconds_refuses() {
+        assert_eq!("1h25m".parse::<WorkDuration>().unwrap().seconds(), 5_100);
+        let e = gitea_core::Error::from("90".parse::<WorkDuration>().unwrap_err());
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("write 90m for minutes"), "{e}");
+    }
 
     #[test]
     fn the_shapes_people_actually_type_all_parse() {

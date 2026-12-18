@@ -10,6 +10,7 @@
 //! `gitea_core::types` instead; this module holds the grammar of `gea`'s own flags.
 
 pub mod actions;
+pub mod duration;
 pub mod open_enum;
 pub mod refusal;
 pub mod repo;

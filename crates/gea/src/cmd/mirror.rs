@@ -36,7 +36,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
-use crate::cmd::times::duration;
+use crate::args::duration;
 use crate::cmd::times::porcelain::{self, Fields, Machine};
 use crate::global::GlobalOpts;
 use crate::output::Term;
