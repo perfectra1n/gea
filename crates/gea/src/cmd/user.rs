@@ -30,7 +30,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::{Auth, Client, Credentials, RetryPolicy};
+use gitea_core::http::{Auth, Credentials, RetryPolicy};
 use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{
     AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
@@ -688,8 +688,7 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str) -> Result<Api> 
         // "two-factor authentication required".
         creds = creds.with_otp(code);
     }
-    let client = Client::builder(rt.client().web_base(), creds)
-        .user_agent(crate::runtime::user_agent())
+    let client = crate::runtime::client_builder(rt.client().web_base(), creds, rt.tls())
         .retry(RetryPolicy::none())
         .build()?;
     Ok(Api::new(client))

@@ -89,9 +89,6 @@ impl Runtime {
         let mut warnings: Vec<ErrorKind> = Vec::new();
 
         let tls = tls_policy(globals);
-        if tls == TlsPolicy::AcceptInvalidCerts {
-            warnings.push(ErrorKind::TlsVerificationDisabled);
-        }
 
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
@@ -151,7 +148,7 @@ impl Runtime {
                                     ) =>
                             {
                                 match oauth_refresh::refresh_blocking(
-                                    &stored, &mut hosts, &host, l, &mut creds, url,
+                                    &stored, &mut hosts, &host, l, &mut creds, url, tls,
                                 ) {
                                     Ok(fresh) => Some(fresh),
                                     // Not fatal. The command proceeds with whatever life the
@@ -185,10 +182,8 @@ impl Runtime {
         }
 
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let mut builder = Client::builder(&entry.url, http_creds)
-            .user_agent(user_agent())
+        let mut builder = client_builder(&entry.url, http_creds, tls)
             .retry(retry_policy(globals))
-            .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
             .on_wait(|n: &WaitNotice| eprintln!("{}", wait_line(n)));
@@ -240,6 +235,12 @@ impl Runtime {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// The TLS policy every client of this invocation is built with. A command that builds a
+    /// second client — with a different credential, say — passes this to [`client_builder`].
+    pub fn tls(&self) -> TlsPolicy {
+        self.tls
     }
 
     pub fn config(&self) -> &Config {
@@ -306,7 +307,7 @@ impl Runtime {
     pub fn web_client(&self) -> Result<WebClient> {
         let entry =
             self.hosts.get(&self.host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        WebClient::with_tls(&entry.url, &user_agent(), self.tls)
+        web_client(&entry.url, self.tls)
     }
 
     /// The login `gea web` stores and looks up its session under. Web credentials are
@@ -520,10 +521,39 @@ pub fn diagnostic_color() -> render::Color {
     exit::color()
 }
 
-/// `--insecure-skip-tls-verify` as a policy. The flag is the only way to turn verification off;
-/// nothing in the configuration or the environment does it implicitly.
-fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
-    if globals.insecure_skip_tls_verify { TlsPolicy::AcceptInvalidCerts } else { TlsPolicy::Verify }
+/// `--insecure-skip-tls-verify` as a policy, warning on stderr the first time it turns
+/// verification off.
+///
+/// The flag is the only way to turn verification off; nothing in the configuration or the
+/// environment does it implicitly. Every client gea builds takes its policy from here — through
+/// [`Runtime::new`], or directly for the commands that run before a runtime can exist (`auth
+/// login`, `auth status`, `nodeinfo` against an unconfigured host) — so the flag is never
+/// accepted and then silently ignored by one of them. The warning is printed once per process
+/// however many of them ask.
+pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if globals.insecure_skip_tls_verify {
+        WARNED.call_once(|| exit::warn(&ErrorKind::TlsVerificationDisabled, exit::color()));
+        TlsPolicy::AcceptInvalidCerts
+    } else {
+        TlsPolicy::Verify
+    }
+}
+
+/// An API client builder with gea's user agent and `tls`. The one place a [`Client`] starts.
+pub fn client_builder(
+    url: &str,
+    creds: impl Into<HttpCredentials>,
+    tls: TlsPolicy,
+) -> gitea_core::http::ClientBuilder {
+    Client::builder(url, creds)
+        .user_agent(user_agent())
+        .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
+}
+
+/// A web-route client with gea's user agent and `tls`. The one place a [`WebClient`] starts.
+pub fn web_client(url: &str, tls: TlsPolicy) -> Result<WebClient> {
+    WebClient::with_tls(url, &user_agent(), tls)
 }
 
 #[cfg(test)]

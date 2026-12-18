@@ -156,6 +156,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
                     &login,
                     &mut creds,
                     &u,
+                    crate::runtime::tls_policy(globals),
                 )
                 .ok()
             }) {
