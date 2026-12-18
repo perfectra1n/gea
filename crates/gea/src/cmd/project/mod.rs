@@ -19,6 +19,7 @@ use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::HexColor;
+use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 pub use model::{Board, Card, Column, ProjectRef};
 
@@ -139,7 +140,7 @@ pub struct NameArgs {
     pub title: String,
     /// Pick by id, when a title is ambiguous
     #[arg(long, value_name = "ID")]
-    pub id: Option<i64>,
+    pub id: Option<ProjectId>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -285,7 +286,7 @@ pub enum CardCmd {
 pub struct CardAddArgs {
     /// Issue number
     #[arg(value_name = "ISSUE")]
-    pub issue: i64,
+    pub issue: IssueIndex,
     /// Board title
     #[arg(long, value_name = "TITLE")]
     pub project: String,
@@ -300,7 +301,7 @@ pub struct CardAddArgs {
 pub struct CardMoveArgs {
     /// Issue number
     #[arg(value_name = "ISSUE")]
-    pub issue: i64,
+    pub issue: IssueIndex,
     /// Column to move it into
     #[arg(long, value_name = "COLUMN")]
     pub to: String,
@@ -610,7 +611,7 @@ async fn cmd_card(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &CardCmd) ->
 }
 
 /// The board an issue is already on, or the one the user named.
-async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: i64) -> Result<Board> {
+async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -> Result<Board> {
     if let Some(title) = named {
         let found = ops::find(api, scope, title, None).await?;
         return ops::view(api, scope, &found).await;
@@ -640,10 +641,15 @@ async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: i64) -> Re
 
 /// The global id of issue `#number` in the current repository — the id every project route
 /// takes, which differs from the number the user typed as soon as an issue is transferred.
-async fn issue_id(rt: &Runtime, globals: &GlobalOpts, api: &Api, number: i64) -> Result<i64> {
+async fn issue_id(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    number: IssueIndex,
+) -> Result<IssueId> {
     let repo = rt.repo(globals)?;
-    let issue = api.issue().get_issue(&repo.slug.owner, &repo.slug.name, number).await?;
-    Ok(issue.id.get())
+    let issue = api.issue().get_issue(&repo.slug.owner, &repo.slug.name, number.get()).await?;
+    Ok(issue.id)
 }
 
 /// Machine output of `value`, with `--json` resolved against `table`.
@@ -673,15 +679,29 @@ mod tests {
 
     fn boards() -> Vec<ProjectRef> {
         vec![
-            ProjectRef { id: 3, title: "Roadmap".into(), closed: false, html_url: String::new() },
-            ProjectRef { id: 4, title: "Old".into(), closed: true, html_url: String::new() },
+            ProjectRef {
+                id: ProjectId::new(3),
+                title: "Roadmap".into(),
+                closed: false,
+                html_url: String::new(),
+            },
+            ProjectRef {
+                id: ProjectId::new(4),
+                title: "Old".into(),
+                closed: true,
+                html_url: String::new(),
+            },
         ]
     }
 
     fn board() -> Board {
-        let card = |number, id, title: &str| Card { number, id, title: title.into() };
+        let card = |number, id, title: &str| Card {
+            number: IssueIndex::new(number),
+            id: IssueId::new(id),
+            title: title.into(),
+        };
         let column = |id, title: &str, default, cards| Column {
-            id,
+            id: gitea_core::types::ids::ColumnId::new(id),
             title: title.into(),
             color: None,
             sorting: id,
@@ -689,7 +709,7 @@ mod tests {
             cards,
         };
         Board {
-            id: 3,
+            id: ProjectId::new(3),
             title: "Roadmap".into(),
             columns: vec![
                 column(11, "To Do", true, vec![card(42, 942, "add the thing"), card(7, 907, "x")]),
