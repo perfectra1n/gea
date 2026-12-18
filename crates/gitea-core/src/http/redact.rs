@@ -48,6 +48,61 @@ pub const SENSITIVE_QUERY: &[&str] = &[
     "code_verifier",
 ];
 
+/// Words that mark a JSON or form key as holding a secret, matched case-insensitively as
+/// substrings: `password`, `new_password`, `authorization_header`, `client_secret`, …
+///
+/// A bare `key` is deliberately absent: an SSH or GPG *public* key is not a secret, and masking
+/// it would make the preview of `gea user ssh-key add` useless.
+pub const SENSITIVE_BODY_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "credential",
+    "private_key",
+    "api_key",
+    "apikey",
+    "authorization",
+];
+
+/// Whether a request-body key holds a secret. See [`SENSITIVE_BODY_WORDS`].
+pub fn is_sensitive_body_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SENSITIVE_BODY_WORDS.iter().any(|w| key.contains(w))
+}
+
+/// Mask every secret value in a JSON request body, in place, at any depth.
+///
+/// A boolean, a null and an empty string are left alone: `must_change_password: true` is a
+/// setting, not a secret, and masking it would hide the one thing the reader wanted to check.
+/// `data_is_secret` marks an Actions secret, whose payload sits under the innocuous key `data`.
+/// A string that is a URL carrying `?token=` is redacted as a URL, which covers a webhook's
+/// target.
+pub fn json_body(value: &mut serde_json::Value, data_is_secret: bool) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                let secret = is_sensitive_body_key(key) || (data_is_secret && key == "data");
+                let blank = matches!(item, Value::Bool(_) | Value::Null)
+                    || item.as_str().is_some_and(str::is_empty);
+                if secret && !blank {
+                    *item = Value::String(MASK.to_owned());
+                } else {
+                    json_body(item, data_is_secret);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| json_body(v, data_is_secret)),
+        Value::String(s) => {
+            if let Cow::Owned(scrubbed) = url(s) {
+                *s = scrubbed;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 pub fn is_sensitive_header(name: &str) -> bool {
     SENSITIVE_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
