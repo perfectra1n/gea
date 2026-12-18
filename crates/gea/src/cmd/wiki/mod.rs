@@ -26,7 +26,7 @@ pub(crate) mod markdown;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 
@@ -628,29 +628,31 @@ fn shell_word(title: &str) -> String {
 /// Gitea answers 404 both for "no such page" and for "this repository's wiki unit is disabled",
 /// and the remedies are completely different. Guessing one leaves half of all users checking the
 /// wrong thing.
+///
+/// The explanation is a hint on the 404, which stays a not-found (exit 5) with its request.
 fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-            Error::new(ErrorKind::Usage(match page {
-                Some(p) => format!(
-                    "{slug} has no wiki page {p:?} — check `gea wiki list`. If the list is also \
-                     empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
-                     or this may be a mirror whose wiki was never cloned."
-                ),
-                None => format!(
-                    "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
-                     `gea repo view --json has_wiki`."
-                ),
-            }))
-        }
-        _ => e,
+    if !e.is_not_found() {
+        return e;
     }
+    let hint = match page {
+        Some(p) => format!(
+            "{slug} has no wiki page {p:?} — check `gea wiki list`. If the list is also \
+             empty, the repository's wiki may be switched off (Settings ▸ Units ▸ Wiki), \
+             or this may be a mirror whose wiki was never cloned."
+        ),
+        None => format!(
+            "{slug} has no wiki. Enable it in Settings ▸ Units ▸ Wiki, or check \
+             `gea repo view --json has_wiki`."
+        ),
+    };
+    e.with_hint(hint)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cmd::times::porcelain::testing;
+    use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
@@ -850,7 +852,10 @@ mod tests {
             &RepoSlug::new("them", "proj"),
             Some("Home"),
         );
-        let msg = e.to_string();
+        // Still a not-found: exit 5, so a script testing for "not found" sees one.
+        assert_eq!(e.exit_code(), 5);
+        assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);
+        let msg = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(msg.contains("no wiki page"), "{msg}");
         assert!(msg.contains("switched off"), "{msg}");
     }

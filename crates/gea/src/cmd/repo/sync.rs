@@ -115,17 +115,17 @@ async fn remote_sync(
 
 /// A fast-forward-only sync of a diverged branch is a `400` ("fast-forward merge not possible"),
 /// which the generic classifier reports as a validation failure with no remedy. The remedy is
-/// specific and there are exactly two of them, so say both.
+/// specific and there are exactly two of them, so say both, as a hint on the server's refusal.
 fn diverged(e: Error, slug: &RepoSlug, branch: &str, merge: bool) -> Error {
     match &*e.kind {
         ErrorKind::Validation { server_message, .. }
             if !merge && server_message.as_deref().is_some_and(|m| m.contains("fast-forward")) =>
         {
-            Error::new(ErrorKind::Usage(format!(
-                "{slug} ({branch}) has diverged from its base, so it cannot be fast-forwarded.\n\
-                 pass --merge to let Gitea create a merge commit, or sync a checkout instead \
-                 (`gea repo sync -b {branch} -f`) and push"
-            )))
+            e.with_hint(format!(
+                "{slug} ({branch}) has diverged from its base, so it cannot be fast-forwarded. \
+                 Pass --merge to let Gitea create a merge commit, or sync a checkout instead \
+                 (`gea repo sync -b {branch} -f`) and push."
+            ))
         }
         _ => e,
     }
@@ -260,7 +260,13 @@ mod tests {
                 ),
             })
         };
-        let msg = diverged(e(), &slug, "main", false).to_string();
+        let refused = diverged(e(), &slug, "main", false);
+        // The server refused the request; nothing on the command line was wrong, so this is
+        // not a usage error.
+        assert_eq!(refused.exit_code(), 1);
+        assert!(matches!(refused.kind(), ErrorKind::Validation { .. }), "{:?}", refused.kind());
+        let msg =
+            gitea_core::error::render::render(&refused, gitea_core::error::render::Color::Never);
         assert!(msg.contains("--merge"), "{msg}");
         assert!(msg.contains("me/proj (main)"), "{msg}");
         // With --merge already given, the server's own error stands.
