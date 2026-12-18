@@ -18,6 +18,7 @@ pub mod select;
 pub mod state;
 pub mod user;
 pub mod vocab;
+pub mod when;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
@@ -27,6 +28,7 @@ pub use select::{PrRef, PrSelector};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
+pub use when::{Deadline, TimeBound};
 
 #[cfg(test)]
 mod tests {

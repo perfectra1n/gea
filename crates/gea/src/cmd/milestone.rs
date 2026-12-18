@@ -14,10 +14,9 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_core::error::Result;
-use gitea_core::types::Timestamp;
 use gitea_model::Milestone;
 
-use crate::args::{OpenClosed, StateFilter};
+use crate::args::{Deadline, OpenClosed, StateFilter};
 use crate::cmd::issue::shared::{self, Cx, MilestonePatch, Out, label_chip, timeago};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -86,7 +85,7 @@ pub struct CreateArgs {
 
     /// Due date: YYYY-MM-DD, or a full RFC 3339 timestamp
     #[arg(short = 'd', long, value_name = "DATE")]
-    pub deadline: Option<String>,
+    pub deadline: Option<Deadline>,
 
     /// What the milestone is for
     #[arg(long, value_name = "TEXT")]
@@ -104,7 +103,7 @@ pub struct EditArgs {
 
     /// New due date: YYYY-MM-DD, or a full RFC 3339 timestamp
     #[arg(short = 'd', long, value_name = "DATE")]
-    pub deadline: Option<String>,
+    pub deadline: Option<Deadline>,
 
     /// New description
     #[arg(long, value_name = "TEXT")]
@@ -227,8 +226,8 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         description: a.description.clone(),
         ..gitea_model::CreateMilestoneOption::default()
     };
-    if let Some(text) = &a.deadline {
-        body.due_on = Some(parse_deadline(text)?);
+    if let Some(Deadline(due)) = a.deadline {
+        body.due_on = Some(due);
     }
     let milestone = cx.api.issue().create_milestone(cx.owner()?, cx.name()?, &body).await?;
     emit(cx, &milestone, "Created")
@@ -248,8 +247,8 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
         state,
         ..MilestonePatch::default()
     };
-    if let Some(text) = &a.deadline {
-        patch.due_on = Some(parse_deadline(text)?);
+    if let Some(Deadline(due)) = a.deadline {
+        patch.due_on = Some(due);
     }
     if patch.is_empty() {
         return Err(support::usage(
@@ -350,29 +349,6 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
 }
 
 // ------------------------------------------------------------------------------- helpers
-
-/// `2026-12-31`, or a full RFC 3339 timestamp.
-///
-/// A bare date is what people type, and it is not a valid RFC 3339 timestamp — so without this
-/// the server answers `parsing time "2026-12-31" as "2006-01-02T15:04:05Z07:00": cannot parse`,
-/// which tells a user nothing about what to write instead. Midnight UTC is the interpretation
-/// Gitea's own web UI uses for a date picker.
-fn parse_deadline(text: &str) -> Result<Timestamp> {
-    let trimmed = text.trim();
-    if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
-        return Ok(Timestamp::from_jiff(ts));
-    }
-    if let Ok(date) = trimmed.parse::<jiff::civil::Date>() {
-        let zoned = date
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .map_err(|e| support::usage(format!("{trimmed:?} is not a date gea can use: {e}")))?;
-        return Ok(Timestamp::from_jiff(zoned.timestamp()));
-    }
-    Err(support::usage(format!(
-        "{trimmed:?} is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a full RFC \
-         3339 timestamp"
-    )))
-}
 
 fn emit(cx: &Cx, milestone: &Milestone, verb: &str) -> Result<()> {
     if cx.out.is_machine() {
@@ -590,21 +566,6 @@ mod tests {
         assert!(call.query.contains("milestones=1.0"), "{}", call.query);
         assert!(call.query.contains("type=issues"), "{}", call.query);
         insta::assert_snapshot!("issues_human", text(&buf));
-    }
-
-    #[test]
-    fn a_bare_date_is_accepted_as_midnight_utc() {
-        // Bug this prevents: passing `2026-12-31` straight to the API, which answers with a Go
-        // time-parsing error naming a layout string no user has ever seen.
-        let ts = parse_deadline("2026-12-31").unwrap();
-        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T00:00:00Z");
-        // A full timestamp still works, and keeps its time of day.
-        let ts = parse_deadline("2026-12-31T13:45:00Z").unwrap();
-        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T13:45:00Z");
-
-        let e = parse_deadline("next tuesday").unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("YYYY-MM-DD"), "{e}");
     }
 
     #[tokio::test]

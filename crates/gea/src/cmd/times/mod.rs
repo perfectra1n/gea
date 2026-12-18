@@ -34,8 +34,8 @@ use gitea_core::types::ids::{IssueIndex, TrackedTimeId};
 use gitea_model::TrackedTime;
 use serde_json::{Value, json};
 
-use crate::args::UserArg;
 use crate::args::duration::{self, WorkDuration};
+use crate::args::{TimeBound, UserArg};
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
@@ -137,11 +137,11 @@ pub struct ListArgs {
     /// Only entries updated at or after this point: 2026-09-01, an RFC 3339 instant, or a
     /// duration meaning "ago" (7d)
     #[arg(long, value_name = "WHEN")]
-    pub from: Option<String>,
+    pub from: Option<TimeBound>,
 
     /// Only entries updated before this point, same formats as --from
     #[arg(long, value_name = "WHEN")]
-    pub until: Option<String>,
+    pub until: Option<TimeBound>,
 
     /// Print the sum instead of the entries
     #[arg(long)]
@@ -253,8 +253,8 @@ async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> R
 // ------------------------------------------------------------------------------------ list
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) -> Result<()> {
-    let since = args.from.as_deref().map(parse_when).transpose()?;
-    let before = args.until.as_deref().map(parse_when).transpose()?;
+    let since = args.from.map(|TimeBound(at)| at);
+    let before = args.until.map(|TimeBound(at)| at);
 
     // `--total` has to sum every entry in scope, not the first page of them: a total that
     // silently covers 30 of 400 entries is worse than no total at all. So the default limit of
@@ -517,35 +517,6 @@ async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) 
 
 // ----------------------------------------------------------------------------------- shared
 
-/// `--from 2026-09-01`, `--from 2026-09-01T09:00:00Z`, or `--from 7d` meaning seven days ago.
-///
-/// The relative form is here because the question a timesheet answers is almost always "since
-/// when", and computing last Monday's date by hand to paste into a flag is exactly the friction
-/// a porcelain command exists to remove. It reuses [`duration`]'s grammar, so `--from 1w` works
-/// and `--from 7` is refused for the same reason `times add 90` is.
-fn parse_when(input: &str) -> Result<Timestamp> {
-    let text = input.trim();
-    if let Ok(t) = text.parse::<jiff::Timestamp>() {
-        return Ok(Timestamp::from_jiff(t));
-    }
-    // A bare civil date means local midnight, not UTC midnight: a user in UTC+13 asking for
-    // "since 2026-09-01" means their own first of September.
-    if let Ok(date) = text.parse::<jiff::civil::Date>() {
-        let zoned = date
-            .to_zoned(jiff::tz::TimeZone::system())
-            .map_err(|e| porcelain::usage(format!("{text:?} is not a usable date: {e}")))?;
-        return Ok(Timestamp::from_jiff(zoned.timestamp()));
-    }
-    if let Ok(seconds) = duration::parse_seconds(text) {
-        let ago = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(seconds);
-        return Ok(Timestamp::from_jiff(ago));
-    }
-    Err(porcelain::usage(format!(
-        "{input:?} is not a point in time; write a date (2026-09-01), an RFC 3339 instant \
-         (2026-09-01T09:00:00Z), or a duration meaning \"ago\" (7d, 12h)"
-    )))
-}
-
 /// Turn the 404 an instance with time tracking switched off returns into an explanation.
 ///
 /// Gitea answers *every* tracked-time endpoint with 404 when the repository has the timetracker
@@ -774,23 +745,6 @@ mod tests {
                 total_value(&entries())
             )
         );
-    }
-
-    #[test]
-    fn a_date_an_instant_and_a_duration_all_become_timestamps() {
-        assert!(parse_when("2026-09-01").is_ok());
-        assert!(parse_when("2026-09-01T09:00:00Z").is_ok());
-        let ago = parse_when("7d").unwrap();
-        let now = jiff::Timestamp::now();
-        let delta = now.as_second() - ago.as_jiff().as_second();
-        assert!((604_700..=604_900).contains(&delta), "7d ago was {delta}s ago");
-    }
-
-    #[test]
-    fn a_bare_number_is_not_a_point_in_time() {
-        let e = parse_when("7").unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("RFC 3339"), "{e}");
     }
 
     /// Bug this prevents: printing the deprecated `issue_id` — a database id — in a column
