@@ -321,7 +321,7 @@ async fn view(
 
     // A wiki page is the one thing in this wave long enough to want a pager.
     let pager = crate::output::pager::Pager::start(
-        &crate::output::SysEnv,
+        &crate::env::PROCESS,
         rt.term(),
         rt.config().pager(Some(rt.host().as_str())).as_deref(),
     );

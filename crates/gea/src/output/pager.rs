@@ -26,7 +26,7 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
         return None;
     }
     let raw =
-        env.var("GEA_PAGER").or_else(|| env.var("PAGER")).or_else(|| config.map(str::to_string))?;
+        env.get("GEA_PAGER").or_else(|| env.get("PAGER")).or_else(|| config.map(str::to_string))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "cat" {
         return None;
@@ -110,10 +110,10 @@ impl Pager {
         // instead of showing `ESC[32m`, and `X` suppresses the alt-screen switch so short
         // output stays visible after exit. Only injected when unset: a user who configured
         // LESS deliberately gets to keep it.
-        if env.var("LESS").is_none() {
+        if env.get("LESS").is_none() {
             cmd.env("LESS", "FRX");
         }
-        if env.var("LV").is_none() {
+        if env.get("LV").is_none() {
             cmd.env("LV", "-c");
         }
 

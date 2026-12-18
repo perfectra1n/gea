@@ -49,7 +49,7 @@ pub use jq::Filter;
 pub use project::{FieldKind, FieldSpec, Selection};
 pub use table::Table;
 pub use template::Template;
-pub use tty::{Env, MapEnv, SysEnv, Term};
+pub use tty::{Env, MapEnv, Term};
 
 /// What a command produced.
 ///
