@@ -148,6 +148,22 @@ pub fn is_agit(pr: &PullRequest) -> bool {
     pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
 }
 
+/// Whether the pull request's head branch lives in `slug`, the repository it targets.
+///
+/// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
+/// fork is foreign, the conservative direction for every caller — configuring a push, or
+/// deleting a branch.
+pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
+    if is_agit(pr) {
+        return false;
+    }
+    pr.head
+        .as_ref()
+        .and_then(|h| h.repo.as_ref())
+        .and_then(|repo| repo.full_name.parse::<RepoSlug>().ok())
+        .is_some_and(|head| crate::cmd::run_ref::same_repo(&head, slug))
+}
+
 /// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
 pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
     let Some(head) = &pr.head else { return false };

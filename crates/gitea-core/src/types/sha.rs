@@ -1,14 +1,15 @@
-//! A full commit id.
+//! A commit id.
 
 use std::fmt;
 use std::str::FromStr;
 
-/// A full commit id: 40 hex digits for a SHA-1 repository, 64 for SHA-256. Stored lowercase.
+/// A commit id, full or abbreviated: 7 to 64 hex digits (a full id is 40 for SHA-1, 64 for
+/// SHA-256). Stored lowercase.
 ///
-/// Full length on purpose. The places that take one — recording a pull request as merged by
-/// hand, for example — compare it against the server's own object ids, and Gitea refuses an
-/// abbreviated id there with an unhelpful message. Refusing it at the command line means the
-/// user is told how to get the full one before a request is sent.
+/// An id rather than any revision. Gitea resolves what it is given in the repository
+/// (`git.Repository.GetCommit`), so a branch name would be accepted too — and would name
+/// wherever that branch points *now*, which is not a fact worth recording about a merge. An
+/// abbreviated id is fine: the server expands it and stores the full one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommitSha(String);
 
@@ -41,7 +42,7 @@ impl fmt::Display for ParseShaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:?} is not a full commit id (40 or 64 hex digits); `git rev-parse <ref>` prints one",
+            "{:?} is not a commit id (7 to 64 hex digits); `git rev-parse <ref>` prints one",
             self.input
         )
     }
@@ -54,7 +55,7 @@ impl FromStr for CommitSha {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let t = s.trim();
-        if matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if (7..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit()) {
             Ok(Self(t.to_ascii_lowercase()))
         } else {
             Err(ParseShaError { input: s.to_owned() })
@@ -67,18 +68,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_sha1_and_sha256_ids_parse_and_are_lowercased() {
+    fn full_and_abbreviated_ids_parse_and_are_lowercased() {
         let sha1 = "ABCDEF0123456789abcdef0123456789ABCDEF01";
         assert_eq!(sha1.parse::<CommitSha>().map(String::from), Ok(sha1.to_ascii_lowercase()));
         let sha256 = "a".repeat(64);
         assert_eq!(sha256.parse::<CommitSha>().map(String::from), Ok(sha256));
+        assert_eq!("ABC1234".parse::<CommitSha>().map(String::from), Ok("abc1234".to_owned()));
     }
 
-    /// Bug this prevents: an abbreviated id reaching the server, which refuses it without
-    /// saying that the length was the problem.
+    /// Bug this prevents: a branch name or a typo reaching the server as a "commit", where a
+    /// branch name would silently record wherever that branch points now.
     #[test]
-    fn abbreviated_and_non_hex_ids_are_refused_with_a_way_to_get_a_full_one() {
-        for bad in ["abc1234", "", &"g".repeat(40), &"a".repeat(41)] {
+    fn branch_names_and_short_or_long_strings_are_refused_with_a_way_to_get_an_id() {
+        for bad in ["main", "abc123", "", &"g".repeat(40), &"a".repeat(65)] {
             let err = bad.parse::<CommitSha>().expect_err(bad);
             assert!(err.to_string().contains("git rev-parse"), "{err}");
         }

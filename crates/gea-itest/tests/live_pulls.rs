@@ -594,32 +594,93 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
     );
     assert_eq!(code, 200, "could not allow manual merges: {body}");
     let scratch = Scratch::new("manual");
-    let index = open_pull_request(&repo, scratch.path(), "manual", "m.txt", "landed by hand");
+    // A draft, on purpose: Gitea's manual path skips every merge check, the work-in-progress one
+    // included, so the merge succeeds and gea must not warn that the draft would be refused.
+    let index = open_pull_request(&repo, scratch.path(), "manual", "m.txt", "WIP: landed by hand");
     let head = git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
     // The merge, done outside Gitea: a fast-forward of `main` to the pull request's head.
     git(scratch.path(), &["push", "--quiet", "origin", "manual:main"]);
+    let number = index.to_string();
 
-    // Refused locally, before any request: the style has nothing to record without a commit.
-    inst.gea(["pr", "merge", &index.to_string(), "-s", "manually-merged", "-R", &repo.slug()])
+    // Refused locally, before any request: the style has nothing to record without a commit,
+    // and nothing to wait for with --auto.
+    inst.gea(["pr", "merge", &number, "-s", "manually-merged", "-R", &repo.slug()])
         .assert_code(2, "-s manually-merged without --commit")
         .assert_says("--commit");
-
     inst.gea([
         "pr",
         "merge",
-        &index.to_string(),
+        &number,
         "-s",
         "manually-merged",
         "--commit",
         &head,
+        "--auto",
         "-R",
         &repo.slug(),
     ])
-    .assert_ok("gea pr merge -s manually-merged --commit");
+    .assert_code(2, "-s manually-merged --auto")
+    .assert_says("--auto");
+    let before = pull(&repo, index);
+    assert_eq!(before["merged"], false, "the refusals sent nothing");
+    assert_eq!(before["draft"], true, "the WIP prefix makes it a draft: {before}");
+
+    // An abbreviated id: the server resolves it and records the full one. `-d` deletes the head
+    // branch, which Gitea's manual path does not do itself.
+    let merged = inst.gea([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        &head[..10],
+        "-d",
+        "-R",
+        &repo.slug(),
+    ]);
+    merged.assert_ok("gea pr merge -s manually-merged --commit -d");
+    assert!(!merged.stderr.contains("is a draft"), "no draft warning: {}", merged.stderr);
 
     let pr = pull(&repo, index);
     assert_eq!(pr["merged"], true, "the pull request is recorded as merged: {pr}");
-    assert_eq!(pr["merge_commit_sha"], head.as_str(), "by the commit given: {pr}");
+    assert_eq!(pr["merge_commit_sha"], head.as_str(), "by the commit given, in full: {pr}");
+    let (code, body) = repo.api("GET", "branches/manual", None);
+    assert_eq!(code, 404, "-d deleted the head branch: {body}");
+}
+
+/// Why `gea` refuses `--auto` and carries out `-d` itself for a manual merge, pinned against the
+/// server rather than remembered: Gitea's manual path records the merge and returns at once —
+/// before the auto-merge schedule and before the branch deletion — whatever else the request
+/// asks for.
+#[test]
+fn gitea_records_a_manual_merge_at_once_and_deletes_no_branch_whatever_else_is_asked() {
+    let inst = instance_or_skip!();
+    cover!(raw: ["repoMergePullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "pr-manual-raw");
+    let (code, body) = inst.api(
+        "PATCH",
+        &format!("repos/{}", repo.slug()),
+        Some(r#"{"allow_manual_merge":true}"#),
+    );
+    assert_eq!(code, 200, "could not allow manual merges: {body}");
+    let scratch = Scratch::new("manual-raw");
+    let index = open_pull_request(&repo, scratch.path(), "landed", "l.txt", "landed by hand");
+    let head = git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    git(scratch.path(), &["push", "--quiet", "origin", "landed:main"]);
+
+    let (code, body) = repo.api(
+        "POST",
+        &format!("pulls/{index}/merge"),
+        Some(&format!(
+            r#"{{"do":"manually-merged","merge_commit_id":"{head}",
+                "merge_when_checks_succeed":true,"delete_branch_after_merge":true}}"#
+        )),
+    );
+    assert_eq!(code, 200, "merged, not scheduled (a schedule answers 201): {body}");
+    assert_eq!(pull(&repo, index)["merged"], true, "recorded at once, no schedule");
+    let (code, body) = repo.api("GET", "branches/landed", None);
+    assert_eq!(code, 200, "the server left the head branch in place: {body}");
 }
 
 // --------------------------------------------------------------------------------------- reviews
