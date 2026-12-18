@@ -258,7 +258,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
 /// `--source`, `--push` and `--clone`, in the only order that works.
 fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     if let Some(source) = &args.source {
-        let git = rt.git_in(source);
+        let git = rt.git_for_remote(Some(std::path::Path::new(source)), &repo.clone_url);
         // Refusing here rather than running `git init` ourselves: `git init` in the wrong
         // directory is a mess to undo, and a directory the user believed was a repository not
         // being one is worth knowing about.
@@ -294,7 +294,8 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     }
 
     if args.clone {
-        rt.git().clone_repo(&CloneSpec::new(&repo.clone_url).into_dir(&repo.name))?;
+        rt.git_for_remote(None, &repo.clone_url)
+            .clone_repo(&CloneSpec::new(&repo.clone_url).into_dir(&repo.name))?;
     }
     Ok(())
 }

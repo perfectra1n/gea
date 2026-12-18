@@ -170,9 +170,10 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
     // The directory is named explicitly rather than left to git, so that the remotes below are
     // wired into the directory the clone actually landed in — see `repo clone`, which does the
     // same for the same reason.
-    let spec = CloneSpec::new(clone_url(fork, args.ssh)).into_dir(&fork.name);
-    let dir = rt.git().clone_repo(&spec)?;
-    let git = rt.git_in(&dir);
+    let url = clone_url(fork, args.ssh);
+    let spec = CloneSpec::new(&url).into_dir(&fork.name);
+    let dir = rt.git_for_remote(None, &url).clone_repo(&spec)?;
+    let git = rt.git_for_remote(Some(&dir), &url);
     let upstream = &args.upstream_name;
     if !git.remote_exists(upstream)? {
         git.remote_add(upstream, &clone_url(source, args.ssh))?;

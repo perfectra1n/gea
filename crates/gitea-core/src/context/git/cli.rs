@@ -21,23 +21,34 @@ use super::{GitCtx, Remote};
 /// helper for how.
 pub const INSECURE_TLS_ENV: &str = "GEA_INSECURE_SKIP_TLS_VERIFY";
 
-/// What [`INSECURE_TLS_ENV`] carries: the gea process that relaxed verification, and the
-/// instance it relaxed it for. Written as `<pid> <instance-root>`.
+/// What [`INSECURE_TLS_ENV`] carries: the gea process that relaxed verification, and the roots
+/// it relaxed it for (see [`GitCli::with_tls`] and [`GitCli::relaxing_also`]). Written as
+/// `<pid> <root> [<root>…]`; a root contains no space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsecureTlsAnnouncement {
     pub pid: u32,
-    pub instance: String,
+    pub roots: Vec<String>,
 }
 
 impl InsecureTlsAnnouncement {
     pub fn to_env_value(&self) -> String {
-        format!("{} {}", self.pid, self.instance)
+        std::iter::once(self.pid.to_string())
+            .chain(self.roots.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// `None` for anything not written by [`InsecureTlsAnnouncement::to_env_value`].
     pub fn parse(value: &str) -> Option<Self> {
-        let (pid, instance) = value.split_once(' ')?;
-        Some(Self { pid: pid.parse().ok()?, instance: instance.to_owned() })
+        let mut words = value.split(' ');
+        let pid = words.next()?.parse().ok()?;
+        let roots: Vec<String> = words.map(str::to_owned).collect();
+        (!roots.is_empty()).then_some(Self { pid, roots })
+    }
+
+    /// Whether `url`'s instance root is one of the announced roots.
+    pub fn covers(&self, url: &str) -> bool {
+        self.roots.iter().any(|root| root == instance_root(url))
     }
 }
 
@@ -47,15 +58,23 @@ pub fn instance_root(url: &str) -> &str {
     url.trim_end_matches('/').trim_end_matches("/api/v1")
 }
 
+/// `scheme://host[:port]` of an `http(s)` URL; `None` for anything else (an SSH remote, say).
+fn http_origin(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority_len = rest.find('/').unwrap_or(rest.len());
+    let end = url.len() - rest.len() + authority_len;
+    (authority_len > 0).then(|| &url[..end])
+}
+
 /// The real thing: `git` on `$PATH`.
 #[derive(Debug, Clone, Default)]
 pub struct GitCli {
     /// Directory to run in. `None` means the process's current directory.
     cwd: Option<PathBuf>,
-    /// The instance whose certificate git's own HTTPS traffic — `clone`, `fetch`, `push` — does
-    /// not verify, when `--insecure-skip-tls-verify` is in effect. `None` verifies everything.
-    /// See [`GitCli::with_tls`].
-    insecure_for: Option<String>,
+    /// The roots whose certificates git's own HTTPS traffic — `clone`, `fetch`, `push` — does
+    /// not verify, when `--insecure-skip-tls-verify` is in effect. Empty verifies everything.
+    /// See [`GitCli::with_tls`] and [`GitCli::relaxing_also`].
+    insecure_for: Vec<String>,
 }
 
 impl GitCli {
@@ -65,7 +84,7 @@ impl GitCli {
 
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(dir.into()), insecure_for: None }
+        Self { cwd: Some(dir.into()), insecure_for: Vec::new() }
     }
 
     /// Applies `tls` to git's traffic with the instance at `instance_url`, and to nothing else.
@@ -78,9 +97,26 @@ impl GitCli {
     /// is never written to a configuration file.
     pub fn with_tls(mut self, tls: TlsPolicy, instance_url: &str) -> Self {
         self.insecure_for = match tls {
-            TlsPolicy::Verify => None,
-            TlsPolicy::AcceptInvalidCerts => Some(instance_root(instance_url).to_owned()),
+            TlsPolicy::Verify => Vec::new(),
+            TlsPolicy::AcceptInvalidCerts => vec![instance_root(instance_url).to_owned()],
         };
+        self
+    }
+
+    /// Also relax for the origin of `remote_url`, a URL the instance itself handed out — a
+    /// repository's `clone_url`. Gitea builds those from its `ROOT_URL`, whose host can differ from
+    /// the address gea was configured with (an internal name, a different port), and a clone of
+    /// the instance's own repository should not fail on the certificate the user just accepted.
+    ///
+    /// Only widens a relaxation already in effect, and only to an `http(s)` origin; with
+    /// verification on, or for an SSH remote, it changes nothing.
+    pub fn relaxing_also(mut self, remote_url: &str) -> Self {
+        let widen = http_origin(remote_url)
+            .filter(|_| !self.insecure_for.is_empty())
+            .filter(|origin| !self.insecure_for.iter().any(|root| root == origin));
+        if let Some(origin) = widen {
+            self.insecure_for.push(origin.to_owned());
+        }
         self
     }
 
@@ -94,12 +130,15 @@ impl GitCli {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
-        if let Some(url) = &self.insecure_for {
-            let announcement =
-                InsecureTlsAnnouncement { pid: std::process::id(), instance: url.clone() };
-            cmd.arg("-c")
-                .arg(format!("http.{url}/.sslVerify=false"))
-                .env(INSECURE_TLS_ENV, announcement.to_env_value());
+        for root in &self.insecure_for {
+            cmd.arg("-c").arg(format!("http.{root}/.sslVerify=false"));
+        }
+        if !self.insecure_for.is_empty() {
+            let announcement = InsecureTlsAnnouncement {
+                pid: std::process::id(),
+                roots: self.insecure_for.clone(),
+            };
+            cmd.env(INSECURE_TLS_ENV, announcement.to_env_value());
         }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -294,15 +333,66 @@ mod tests {
             ),
             Some(format!("{} https://git.example.org", std::process::id()))
         );
-        let parsed = InsecureTlsAnnouncement::parse("42 https://git.example.org/x");
-        assert_eq!(
-            parsed,
-            Some(InsecureTlsAnnouncement { pid: 42, instance: "https://git.example.org/x".into() })
-        );
+        let parsed =
+            InsecureTlsAnnouncement::parse("42 https://git.example.org/x https://int:3000")
+                .expect("well formed");
+        assert_eq!(parsed.pid, 42);
+        assert!(parsed.covers("https://int:3000/"));
+        assert!(parsed.covers("https://git.example.org/x/api/v1"));
+        assert!(!parsed.covers("https://git.example.org"));
         assert_eq!(InsecureTlsAnnouncement::parse("https://git.example.org"), None);
+        assert_eq!(InsecureTlsAnnouncement::parse("42"), None);
         assert_eq!(
             env_of(&GitCli::new().with_tls(TlsPolicy::Verify, "https://git.example.org")),
             None
+        );
+    }
+
+    /// Bug this prevents: `repo clone` failing on the certificate the user accepted, because the
+    /// clone URL comes from Gitea's ROOT_URL (`https://gitea.internal:3000/…`) rather than the
+    /// configured address. The clone URL's origin is relaxed too — when, and only when, the
+    /// instance's is.
+    #[test]
+    fn a_clone_url_on_another_origin_is_relaxed_alongside_the_instance() {
+        let clone = "https://gitea.internal:3000/them/proj.git";
+        let git = GitCli::new()
+            .with_tls(TlsPolicy::AcceptInvalidCerts, "https://git.example.org")
+            .relaxing_also(clone)
+            .relaxing_also("https://git.example.org/them/other.git")
+            .relaxing_also("git@gitea.internal:them/proj.git");
+        assert_eq!(
+            args_of(&git),
+            [
+                "-c",
+                "http.https://git.example.org/.sslVerify=false",
+                "-c",
+                "http.https://gitea.internal:3000/.sslVerify=false",
+                "fetch",
+                "origin"
+            ],
+            "once each, and nothing for an SSH remote"
+        );
+        let env = git
+            .command(&[OsString::from("fetch")])
+            .get_envs()
+            .find(|(k, _)| *k == INSECURE_TLS_ENV)
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(
+            env,
+            Some(format!(
+                "{} https://git.example.org https://gitea.internal:3000",
+                std::process::id()
+            )),
+            "the helper is told the same set"
+        );
+        assert_eq!(
+            args_of(
+                &GitCli::new()
+                    .with_tls(TlsPolicy::Verify, "https://git.example.org")
+                    .relaxing_also(clone)
+            ),
+            ["fetch", "origin"],
+            "nothing to widen when verification is on"
         );
     }
 

@@ -71,11 +71,12 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     // would have chosen anyway. That is what makes the work tree's location *known* rather than
     // guessed: `-- --bare` and `-- --separate-git-dir` move where a clone lands, and wiring
     // remotes into the wrong directory would be worse than not wiring them at all.
-    let spec = CloneSpec::new(clone_url(repo, args.ssh))
+    let url = clone_url(repo, args.ssh);
+    let spec = CloneSpec::new(&url)
         .into_dir(args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name)))
         .with_extra(args.git_args.iter().cloned());
-    let dir = rt.git().clone_repo(&spec)?;
-    let git = rt.git_in(&dir);
+    let dir = rt.git_for_remote(None, &url).clone_repo(&spec)?;
+    let git = rt.git_for_remote(Some(&dir), &url);
 
     if !repo.fork {
         return Ok(());

@@ -264,6 +264,18 @@ impl Runtime {
         GitCli::in_dir(dir).with_tls(self.tls, self.client.web_base())
     }
 
+    /// Git for traffic with `remote_url`, a URL this instance handed out (a `clone_url`), in
+    /// `dir` or the current directory. As [`Runtime::git_in`], with the TLS relaxation widened
+    /// to that URL's origin, which Gitea derives from its ROOT_URL and which may not be the
+    /// configured address. See [`GitCli::relaxing_also`].
+    pub fn git_for_remote(&self, dir: Option<&std::path::Path>, remote_url: &str) -> GitCli {
+        let git = match dir {
+            Some(dir) => GitCli::in_dir(dir),
+            None => GitCli::new(),
+        };
+        git.with_tls(self.tls, self.client.web_base()).relaxing_also(remote_url)
+    }
+
     pub fn git(&self) -> &dyn GitCtx {
         &self.git
     }

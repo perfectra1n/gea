@@ -25,7 +25,7 @@ use std::io::{BufRead, Write};
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::{INSECURE_TLS_ENV, InsecureTlsAnnouncement, instance_root};
+use gitea_core::context::git::{INSECURE_TLS_ENV, InsecureTlsAnnouncement};
 use gitea_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -198,11 +198,11 @@ fn helper_tls(
 ) -> TlsPolicy {
     let Some(raw) = announced else { return crate::runtime::tls_policy(globals) };
     match InsecureTlsAnnouncement::parse(raw) {
-        Some(a) if a.instance == instance_root(instance_url) && vouch(a.pid) => {
+        Some(a) if a.covers(instance_url) && vouch(a.pid) => {
             common::warn(&gitea_core::ErrorKind::TlsVerificationDisabled);
             TlsPolicy::AcceptInvalidCerts
         }
-        Some(a) if a.instance != instance_root(instance_url) => crate::runtime::tls_policy(globals),
+        Some(a) if !a.covers(instance_url) => crate::runtime::tls_policy(globals),
         _ => {
             crate::cmd::support::warn(&format!(
                 "note: ignoring {INSECURE_TLS_ENV}: it was not set by a running \
