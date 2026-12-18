@@ -279,7 +279,8 @@ fn write_response(
 
     if pipeline.is_explicit() {
         return Err(usage(format!(
-            "response is {mime}, not JSON. Remove --json, --jq, and --template to print the body."
+            "response is {mime}, not JSON. Remove {} to print the body.",
+            globals.machine_flag()
         )));
     }
 

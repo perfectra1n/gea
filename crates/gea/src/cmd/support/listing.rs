@@ -170,9 +170,10 @@ pub fn detail_to(
 /// uses: a filter that silently does nothing is worse than one that says it cannot apply.
 pub fn text(rt: &Runtime, globals: &GlobalOpts, body: &str) -> Result<()> {
     if globals.wants_machine_output() {
-        return Err(usage(
-            "this command returns plain text; --json, --jq, and --template are not supported",
-        ));
+        return Err(usage(format!(
+            "this command returns plain text, so {} has nothing to work on; drop it",
+            globals.machine_flag()
+        )));
     }
     let dest = output::dest_for(globals.output.as_deref());
     let mut out = output::open_dest(&dest)?;

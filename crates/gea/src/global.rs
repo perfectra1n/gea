@@ -299,6 +299,18 @@ impl GlobalOpts {
         }
     }
 
+    /// The flag that asked for machine output, for a refusal to name: `--jq` or `--template` when
+    /// given, else [`GlobalOpts::fields_flag`].
+    pub fn machine_flag(&self) -> &'static str {
+        if self.jq.is_some() {
+            "--jq"
+        } else if self.template.is_some() {
+            "--template"
+        } else {
+            self.fields_flag()
+        }
+    }
+
     /// The `--json`/`--jq`/`--template` triad, for deciding whether a command should print its
     /// human table.
     pub fn wants_machine_output(&self) -> bool {
@@ -726,6 +738,17 @@ mod tests {
         let mut g = parse(&["gea", "--json"]);
         g.validate().unwrap();
         assert_eq!((g.report, g.json.as_deref()), (ReportFormat::Text, Some("")));
+    }
+
+    /// A refusal of machine output names the flag the user typed, not all four.
+    #[test]
+    fn the_machine_flag_is_the_one_given() {
+        let mut csv = parse(&["gea", "--csv", "a"]);
+        csv.validate().unwrap();
+        assert_eq!(csv.machine_flag(), "--csv");
+        assert_eq!(parse(&["gea", "--json", "a"]).machine_flag(), "--json");
+        assert_eq!(parse(&["gea", "--jq", "."]).machine_flag(), "--jq");
+        assert_eq!(parse(&["gea", "-t", "x"]).machine_flag(), "--template");
     }
 
     #[test]

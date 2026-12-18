@@ -160,11 +160,11 @@ async fn execute(
         Produces::Text | Produces::Html => {
             if pipeline.is_explicit() {
                 return Err(usage(format!(
-                    "gea raw {} {} answers with {}, not JSON, so --json/--jq/--template have \
-                     nothing to work on",
+                    "gea raw {} {} answers with {}, not JSON, so {} has nothing to work on",
                     plan.op.group,
                     plan.op.command,
-                    if plan.op.produces == Produces::Html { "HTML" } else { "plain text" }
+                    if plan.op.produces == Produces::Html { "HTML" } else { "plain text" },
+                    globals.machine_flag()
                 )));
             }
             let (_, mut body) = rt.client().bytes(req).await?;
