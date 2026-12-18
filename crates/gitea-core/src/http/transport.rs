@@ -833,9 +833,15 @@ mod tests {
                 }
                 let reply = if first.contains("/start") {
                     let to = location.replace("{port}", &port.to_string());
-                    format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+                    // `Connection: close` on every reply: the server answers one request per
+                    // connection, and without it the client may reuse a socket this thread has
+                    // already dropped, which fails intermittently with "connection reset".
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    )
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
                 };
                 let mut out = stream;
                 let _ = out.write_all(reply.as_bytes());
