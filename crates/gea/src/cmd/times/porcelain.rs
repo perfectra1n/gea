@@ -31,8 +31,9 @@ use gitea_core::config::Config;
 use gitea_core::error::{Error, Result};
 use serde_json::Value;
 
+use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
-use crate::output::{self, Filter, Pipeline, Selection, Table, Template, Term, project};
+use crate::output::{self, Pipeline, Selection, Table, Term, project};
 use crate::runtime::Runtime;
 
 /// The default for `-L/--limit`, from `docs/porcelain-conventions.md`.
@@ -132,9 +133,7 @@ pub fn discovery(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
 /// template are reused across pages instead of rebuilt per page.
 #[derive(Debug)]
 pub struct Machine {
-    fields: Option<Vec<String>>,
-    filter: Option<Filter>,
-    template: Option<Template>,
+    triad: Triad,
 }
 
 impl Machine {
@@ -154,18 +153,11 @@ impl Machine {
                 Selection::Fields(f) => Some(f),
             },
         };
-        Ok(Some(Self {
-            fields: selected,
-            filter: globals.jq.as_deref().map(Filter::compile).transpose()?,
-            template: globals.template.as_deref().map(Template::parse).transpose()?,
-        }))
+        Ok(Some(Self { triad: Triad::compile(globals, selected)? }))
     }
 
     fn pipeline(&self) -> Pipeline<'_> {
-        Pipeline::new()
-            .fields(self.fields.as_deref())
-            .jq(self.filter.as_ref())
-            .template(self.template.as_ref())
+        self.triad.pipeline()
     }
 
     /// Transform and write one JSON document.

@@ -32,7 +32,6 @@ use gitea_core::web::{Cookie, SESSION_COOKIE, WebBody, WebClient, WebCredential,
 
 use crate::api::fields::{self, Typing};
 use crate::global::GlobalOpts;
-use crate::output::{Filter, Pipeline, Template};
 use crate::runtime::Runtime;
 
 const ID_RAW_FIELD: &str = "web-raw-field";
@@ -360,21 +359,9 @@ fn write_response(
     if looks_json {
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        let fields = globals.json.as_deref().map(|list| {
-            list.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        });
-        let filter = globals.jq.as_deref().map(Filter::compile).transpose()?;
-        let template = globals.template.as_deref().map(Template::parse).transpose()?;
-        let pipeline = Pipeline::new()
-            .fields(fields.as_deref())
-            .jq(filter.as_ref())
-            .template(template.as_ref());
+        let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
         let mut out = std::io::stdout();
-        return pipeline.render(value, rt.term(), &mut out);
+        return triad.render(value, rt.term(), &mut out);
     }
 
     print!("{}", resp.text());

@@ -30,6 +30,7 @@
 //! algorithm.
 
 pub mod color;
+pub mod csv;
 pub mod jq;
 pub mod pager;
 pub mod project;
@@ -87,6 +88,18 @@ impl std::fmt::Debug for Payload {
     }
 }
 
+/// How a machine-readable document is written once `--json`'s field selection has been applied.
+///
+/// `--json` and `--csv` select fields from the same table and differ only here, which is why CSV
+/// is an encoding of the one pipeline rather than a second output path: a command that supports
+/// `--json` supports `--csv` without knowing it exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Json,
+    Csv,
+}
+
 /// Where a payload goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dest {
@@ -102,6 +115,7 @@ pub enum Dest {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Pipeline<'a> {
     pub fields: Option<&'a [String]>,
+    pub encoding: Encoding,
     pub jq: Option<&'a Filter>,
     pub template: Option<&'a Template>,
 }
@@ -114,6 +128,12 @@ impl<'a> Pipeline<'a> {
     #[must_use]
     pub fn fields(mut self, fields: Option<&'a [String]>) -> Self {
         self.fields = fields;
+        self
+    }
+
+    #[must_use]
+    pub fn encoding(mut self, encoding: Encoding) -> Self {
+        self.encoding = encoding;
         self
     }
 
@@ -161,6 +181,12 @@ impl<'a> Pipeline<'a> {
         if self.jq.is_some() {
             // jq's own output rules: strings raw, everything else compact JSON, one per line.
             jq::write_results(&results, out)?;
+            return Ok(());
+        }
+        if let (Encoding::Csv, Some(fields)) = (self.encoding, self.fields) {
+            for value in &results {
+                csv::write(value, fields, out)?;
+            }
             return Ok(());
         }
         for value in &results {

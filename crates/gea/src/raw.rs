@@ -29,8 +29,9 @@ use gitea_core::types::RepoSlug;
 use serde_json::Value;
 
 use crate::api::paginate;
+use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
-use crate::output::{self, Filter, Pipeline, Selection, Template, project};
+use crate::output::{self, Pipeline, Selection, project};
 use crate::runtime::Runtime;
 
 /// The layer-2 root: `gea` with the global flags and **only** the named subtree.
@@ -133,9 +134,8 @@ async fn execute(
     let req = build_request(plan)?;
     rt.trace(&format!("{} {}", plan.method(), plan.path_and_query()));
 
-    let filter = globals.jq.as_deref().map(Filter::compile).transpose()?;
-    let template = globals.template.as_deref().map(Template::parse).transpose()?;
-    let pipeline = Pipeline::new().fields(fields).jq(filter.as_ref()).template(template.as_ref());
+    let triad = Triad::compile(globals, fields.map(<[String]>::to_vec))?;
+    let pipeline = triad.pipeline();
 
     match plan.op.produces {
         Produces::Json | Produces::LdJson => {

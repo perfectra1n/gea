@@ -52,10 +52,14 @@ pub fn color() -> render::Color {
 /// stopped at its first withheld write and never had the chance to.
 pub fn report(result: Result<(), Fail>) -> ExitCode {
     let color = color();
-    let (format, result) = match ErrorFormat::from_env() {
-        Ok(f) => (f, result),
+    // Read only when there is a failure to format: `--version` and a successful command must not
+    // fail over a variable that only governs how failures look.
+    let (format, result) = match (&result, ErrorFormat::from_env()) {
+        (Ok(()), _) => (ErrorFormat::Text, result),
+        (Err(_), Ok(f)) => (f, result),
+        (Err(Fail::Clap(e)), Err(_)) if !e.use_stderr() => (ErrorFormat::Text, result),
         // A bad GEA_ERROR_FORMAT is reported as text: there is no other format it could mean.
-        Err(e) => (ErrorFormat::Text, Err(Fail::Run(e))),
+        (Err(_), Err(e)) => (ErrorFormat::Text, Err(Fail::Run(e))),
     };
     let dry_run = crate::session::dry_run();
     if let Some(dr) = &dry_run {

@@ -33,6 +33,8 @@ use gitea_core::config::ColorPref;
 use gitea_core::error::{Result, usage};
 use gitea_core::types::RepoRef;
 
+pub use crate::output::Encoding;
+
 // Argument ids are prefixed so they cannot collide with layer 2's (`path:`, `query:`,
 // `body:`, `form:`, `gea:`) whatever the generated tables contain.
 pub const HOST: &str = "g:host";
@@ -98,17 +100,6 @@ pub struct GlobalOpts {
     pub no_input: bool,
     /// `--cwd DIR`: where to look for the git repository.
     pub cwd: Option<WorkDir>,
-}
-
-/// How a machine-readable document is written.
-///
-/// `--json` and `--csv` select fields from the same table and differ only here, which is why
-/// CSV is an encoding of the `--json` pipeline rather than a second output path.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Encoding {
-    #[default]
-    Json,
-    Csv,
 }
 
 /// `--page N`: a 1-based page number, parsed at the command line so `0` and `-1` never get

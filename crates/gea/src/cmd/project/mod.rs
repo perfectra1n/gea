@@ -548,27 +548,11 @@ async fn issue_id(rt: &Runtime, globals: &GlobalOpts, api: &Api, number: i64) ->
 fn emit<T: serde::Serialize>(rt: &Runtime, globals: &GlobalOpts, value: &T) -> Result<()> {
     let json = serde_json::to_value(value)
         .map_err(|e| usage(format!("could not render that as JSON: {e}")))?;
-    // A bare `--json` has an empty field list, which must mean "the whole document" and not
-    // "project nothing" -- the latter renders `{}`, which looks like an empty board.
-    let fields = globals
-        .json
-        .as_deref()
-        .map(|l| {
-            l.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|f: &Vec<String>| !f.is_empty());
-    let filter = globals.jq.as_deref().map(crate::output::Filter::compile).transpose()?;
-    let template = globals.template.as_deref().map(crate::output::Template::parse).transpose()?;
-    let pipeline = crate::output::Pipeline::new()
-        .fields(fields.as_deref())
-        .jq(filter.as_ref())
-        .template(template.as_ref());
+    // A bare `--json` must mean "the whole document" and not "project nothing" -- the latter
+    // renders `{}`, which looks like an empty board. `Triad::untabled` is that rule.
+    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
     let mut out = std::io::stdout();
-    pipeline.render(json, rt.term(), &mut out)
+    triad.render(json, rt.term(), &mut out)
 }
 
 fn confirm(yes: bool, question: &str) -> Result<()> {

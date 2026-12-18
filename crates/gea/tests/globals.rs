@@ -1,0 +1,198 @@
+//! The global foundations, end to end through the real binary: `--dry-run`, `--csv`,
+//! `GEA_ERROR_FORMAT`, `--no-input`, `--cwd`, `--page` and the environment fallbacks.
+//!
+//! No test here reaches a server. The ones that need a host name `https://127.0.0.1:9`, a port
+//! nothing listens on: a dry run must never connect for a write, and the fallbacks are proven by
+//! the error naming the host they selected.
+
+use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
+use predicates::str::contains;
+
+/// An empty configuration, with every variable that could select a host or token removed —
+/// including the compatibility names, which would otherwise leak a developer's (or a Gitea
+/// Actions runner's) setup into the test.
+fn cmd(dir: &std::path::Path) -> Command {
+    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    c.env("GEA_CONFIG_DIR", dir).env("GEA_CREDENTIAL_STORE", "env");
+    for var in [
+        "GEA_HOST",
+        "GITEA_HOST",
+        "GITEA_CLI_HOST",
+        "GITEA_INSTANCE_URL",
+        "GITEA_SERVER_URL",
+        "GITEA_ACTIONS",
+        "GEA_TOKEN",
+        "GITEA_TOKEN",
+        "GEA_REPO",
+        "GITEA_REPO",
+        "GEA_USER",
+        "GITEA_USER",
+        "GEA_ERROR_FORMAT",
+        "GITEA_CLI_ERROR_FORMAT",
+        "XDG_CONFIG_HOME",
+        "NO_COLOR",
+        "CLICOLOR_FORCE",
+    ] {
+        c.env_remove(var);
+    }
+    c
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temporary directory")
+}
+
+const NOWHERE: &str = "https://127.0.0.1:9";
+
+/// The promise `--dry-run` makes, at the process boundary: a write to a host that does not
+/// exist exits 0 with the request on stdout, because nothing tried to connect.
+#[test]
+fn a_dry_run_write_prints_the_request_and_never_connects() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "a-token-that-must-not-appear")
+        .args(["api", "-X", "POST", "repos/o/r/labels", "-f", "name=bug", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("Dry run: would send POST https://127.0.0.1:9/api/v1/repos/o/r/labels"))
+        .stdout(contains("\"name\": \"bug\""))
+        .stdout(contains("a-token-that-must-not-appear").not());
+}
+
+#[test]
+fn a_dry_run_report_is_json_with_jq() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--jq", ".requests[0].method"])
+        .assert()
+        .success()
+        .stdout("DELETE\n");
+}
+
+#[test]
+fn a_dry_run_refuses_what_it_cannot_withhold() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["config", "set", "editor", "vi", "--dry-run"])
+        .assert()
+        .code(2)
+        .stderr(contains("--dry-run cannot preview `gea config set`"));
+    assert!(!dir.path().join("config.toml").exists(), "nothing was written");
+}
+
+#[test]
+fn bare_csv_lists_the_same_fields_as_bare_json() {
+    let dir = tmp();
+    let json = cmd(dir.path()).args(["issue", "list", "--json"]).output().expect("runs");
+    let csv = cmd(dir.path()).args(["issue", "list", "--csv"]).output().expect("runs");
+    assert!(json.status.success() && csv.status.success());
+    assert!(!json.stdout.is_empty());
+    assert_eq!(json.stdout, csv.stdout);
+}
+
+#[test]
+fn csv_cannot_be_combined_with_another_output_format() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["issue", "list", "--csv", "number", "--jq", "."])
+        .assert()
+        .code(2)
+        .stderr(contains("--csv cannot be combined"));
+    cmd(dir.path())
+        .args(["issue", "list", "--csv", "nosuchfield"])
+        .assert()
+        .code(2)
+        .stderr(contains("nosuchfield"));
+}
+
+/// The contract a program parses: one JSON line on stderr, the usual exit code, stdout clean.
+#[test]
+fn gea_error_format_json_reports_one_line_on_stderr() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GEA_ERROR_FORMAT", "json")
+        .args(["api", "user"])
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(4), "no host configured is an auth-class failure");
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).expect("utf-8");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stderr).expect("one JSON document");
+    assert_eq!(v["error"]["code"], 4);
+    assert_eq!(v["error"]["kind"], "authentication");
+
+    // clap's own refusals take the same shape, and the gt spelling of the variable works.
+    let out = cmd(dir.path())
+        .env("GITEA_CLI_ERROR_FORMAT", "json")
+        .args(["nosuchcommand"])
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&out.stderr).expect("JSON");
+    assert_eq!(v["error"]["kind"], "usage");
+}
+
+#[test]
+fn an_unknown_error_format_is_a_usage_error() {
+    let dir = tmp();
+    cmd(dir.path()).env("GEA_ERROR_FORMAT", "yaml").arg("--version").assert().success();
+    cmd(dir.path())
+        .env("GEA_ERROR_FORMAT", "yaml")
+        .args(["api", "user"])
+        .assert()
+        .code(2)
+        .stderr(contains("GEA_ERROR_FORMAT"));
+}
+
+/// `GITEA_INSTANCE_URL` names the host, and inside Gitea Actions so does `GITEA_SERVER_URL`:
+/// the connection failure naming 127.0.0.1 is the proof the variable was used.
+#[test]
+fn the_compatibility_variables_select_the_host() {
+    let dir = tmp();
+    for (var, value, actions) in [
+        ("GITEA_INSTANCE_URL", NOWHERE, false),
+        ("GITEA_CLI_HOST", NOWHERE, false),
+        ("GITEA_SERVER_URL", NOWHERE, true),
+    ] {
+        let mut c = cmd(dir.path());
+        c.env(var, value).env("GITEA_TOKEN", "t");
+        if actions {
+            c.env("GITEA_ACTIONS", "true");
+        }
+        c.args(["api", "version"]).assert().code(6).stderr(contains("127.0.0.1"));
+    }
+    // Outside Actions, GITEA_SERVER_URL is not trusted.
+    cmd(dir.path())
+        .env("GITEA_SERVER_URL", NOWHERE)
+        .env("GITEA_TOKEN", "t")
+        .args(["api", "version"])
+        .assert()
+        .stderr(contains("127.0.0.1").not());
+}
+
+#[test]
+fn cwd_must_be_a_directory_and_page_must_be_a_page() {
+    let dir = tmp();
+    cmd(dir.path()).args(["--cwd", "/no/such/dir", "repo", "view"]).assert().code(2);
+    cmd(dir.path()).args(["label", "list", "--page", "0"]).assert().code(2);
+    cmd(dir.path())
+        .args(["pr", "view", "1", "--page", "2"])
+        .assert()
+        .code(2)
+        .stderr(contains("does not take --page"));
+}
+
+#[test]
+fn no_input_refuses_an_explicit_editor() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["issue", "comment", "4", "-e", "--no-input"])
+        .assert()
+        .code(2)
+        .stderr(contains("--no-input cannot be combined with --editor"));
+}
