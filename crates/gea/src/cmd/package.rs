@@ -623,18 +623,18 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
         &format!("unlink {}", shell_word(&args.name)),
     )
     .await?;
-    let Some(current) = package.linked_to() else {
-        support::note(
-            rt.term(),
-            &format!("{} is not linked to a repository", defang_line(&package.name)),
-        );
-        return Ok(());
-    };
-    let current = current.to_owned();
+    // Sent even when no version shows a link: Gitea leaves the repository out of a package it
+    // links to one the caller cannot see, so "no link shown" is not "not linked". Unlinking an
+    // unlinked package is a no-op on the server.
+    let current = package.linked_to().map(defang_line);
     api.package().unlink_package(&owner, &package.r#type, &package.name).await?;
+    let shown = defang_line(&package.name);
     support::note(
         rt.term(),
-        &format!("Unlinked {} from {}", defang_line(&package.name), defang_line(&current)),
+        &match current {
+            Some(repo) => format!("Unlinked {shown} from {repo}"),
+            None => format!("Unlinked {shown} (it showed no repository you can see)"),
+        },
     );
     Ok(())
 }
@@ -646,6 +646,9 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
 /// repository of that name. Refused before any request instead.
 fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
     let name = match given.split_once('/') {
+        Some((repo_owner, name)) if repo_owner.is_empty() || name.is_empty() => {
+            return Err(usage(format!("{given:?} is not a repository; pass NAME or OWNER/NAME")));
+        }
         None => given,
         Some((repo_owner, name)) if repo_owner.eq_ignore_ascii_case(owner) => name,
         Some((repo_owner, _)) => {
@@ -1108,7 +1111,7 @@ async fn upload_failed(
              LIMIT_SIZE_GENERIC in app.ini), or the owner's quota is used up; check `gea quota \
              status`",
         ),
-        _ => e,
+        _ => explain(e, owner),
     }
 }
 
@@ -1878,6 +1881,20 @@ mod whole_package {
         assert!(t::requests(&fake).is_empty(), "{:?}", t::requests(&fake));
     }
 
+    /// An empty owner or name in OWNER/NAME is not a repository, whoever's.
+    #[test]
+    fn link_refuses_an_empty_owner_or_name() {
+        for repo in ["/thing", "acme/", "/"] {
+            let (result, fake) = run(
+                &["package", "link", "tool", repo, "--owner", "acme", "--type", "generic"],
+                t::transport(),
+            );
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("is not a repository"), "{repo}: {err}");
+            assert!(t::requests(&fake).is_empty());
+        }
+    }
+
     #[test]
     fn link_sends_the_repository_name_under_the_packages_owner() {
         let fake = t::on(
@@ -1927,10 +1944,19 @@ mod whole_package {
             "/api/v1/packages/acme/generic/tool",
             t::one_page(VERSIONS),
         );
+        // No link shown is not proof of none (Gitea hides a repository the caller cannot see),
+        // so the unlink is sent anyway.
+        let fake = t::on(fake, "POST", "/api/v1/packages/acme/generic/tool/-/unlink", t::empty());
         let (result, fake) =
             run(&["package", "unlink", "tool", "--owner", "acme", "--type", "generic"], fake);
         result.unwrap();
-        assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme/generic/tool"]);
+        assert_eq!(
+            t::requests(&fake),
+            [
+                "GET /api/v1/packages/acme/generic/tool",
+                "POST /api/v1/packages/acme/generic/tool/-/unlink"
+            ]
+        );
     }
 
     #[test]
@@ -2289,6 +2315,30 @@ mod whole_package {
             matches!(err.kind(), ErrorKind::InsufficientScope { needed, .. } if needed == &["write:package"]),
             "{err:?}"
         );
+    }
+
+    /// A 404 from the PUT (an owner typo, a registry switched off) is explained, not bare: the
+    /// files listing's 404 only meant "a new version".
+    #[test]
+    fn a_404_from_the_upload_names_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake = t::on(
+            fake,
+            "PUT",
+            "/api/packages/acme/generic/tool/1.0/a.bin",
+            Canned::json(404, r#"{"message":"user does not exist"}"#),
+        );
+        let (result, _) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        let hint = err.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("acme") || hint.contains("[packages] ENABLED"), "{err:?}");
     }
 
     /// Bug this prevents: a CI token scoped to packages only, which `GET /user` answers with a
