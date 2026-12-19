@@ -217,11 +217,16 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     }
     let repo = labels(api, &LabelScope::Repo(slug.clone())).await?;
     let in_repo = |name: &str| pick(&repo, name, label_name, Matching::IgnoreCase);
-    // Only pay for the organization's labels if a name is still unaccounted for: on a
-    // user-owned repository the `/orgs/{owner}` call is a guaranteed 404, so a failure here
-    // means "no organization labels", not an error.
+    // Only pay for the organization's labels if a name is still unaccounted for. On a
+    // user-owned repository the `/orgs/{owner}` call is a guaranteed 404, which means "no
+    // organization labels"; any other failure (a 401, a 500, a dropped connection) is reported,
+    // rather than passed off as a label that does not exist.
     let org = if names.iter().any(|n| matches!(in_repo(n), Err(Miss::None { .. }))) {
-        labels(api, &LabelScope::Org(slug.owner.clone())).await.unwrap_or_default()
+        match labels(api, &LabelScope::Org(slug.owner.clone())).await {
+            Ok(org) => org,
+            Err(e) if e.is_not_found() => Vec::new(),
+            Err(e) => return Err(e),
+        }
     } else {
         Vec::new()
     };
@@ -667,6 +672,39 @@ mod tests {
 
         let ids = label_ids(&api, &slug, &["bug".to_owned(), "org-only".to_owned()]).await.unwrap();
         assert_eq!(ids, [LabelId::new(1), LabelId::new(11)]);
+    }
+
+    /// Bug this prevents: every failure to read the organization's labels taken as "it has
+    /// none", so a 500 or an expired token surfaced as `no label named "x"`. Only a 404 (the
+    /// owner is a user, not an organization) means that.
+    #[tokio::test]
+    async fn only_a_missing_organization_means_no_organization_labels() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let with_org = |reply: Canned| {
+            let fake =
+                testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/labels", |c| {
+                    testing::paged(c, r#"[{"id":1,"name":"bug"}]"#)
+                });
+            testing::api(std::sync::Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/orgs/o/labels",
+                reply,
+            )))
+        };
+        let slug = RepoSlug::new("o", "r");
+        let names = ["nope".to_owned()];
+
+        let api = with_org(Canned::json(404, r#"{"message":"GetOrgByName"}"#));
+        let e = label_ids(&api, &slug, &names).await.unwrap_err();
+        assert!(e.to_string().contains(r#"no label named "nope""#), "{e}");
+
+        let api = with_org(Canned::json(500, r#"{"message":"database is locked"}"#));
+        let e = label_ids(&api, &slug, &names).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::ServerError { .. }), "{e:?}");
     }
 
     fn attached(labels: &[(i64, &str)]) -> Vec<Label> {
