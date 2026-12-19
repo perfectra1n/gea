@@ -681,12 +681,13 @@ impl Config {
         Ok(())
     }
 
-    pub fn remove_alias(&mut self, name: &str) -> bool {
-        self.table
-            .get_mut("aliases")
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.remove(name))
-            .is_some()
+    /// Removes every alias in `names`, returning how many there were. Names that are not
+    /// aliases are skipped; a caller that must refuse them checks [`Config::alias`] first.
+    pub fn remove_aliases<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> usize {
+        let Some(table) = self.table.get_mut("aliases").and_then(toml::Value::as_table_mut) else {
+            return 0;
+        };
+        names.into_iter().filter(|name| table.remove(*name).is_some()).count()
     }
 }
 
@@ -909,6 +910,18 @@ mod tests {
         assert_eq!(c.git_protocol(Some("codeberg.org")), GitProtocol::Ssh);
         assert_eq!(c.git_protocol(Some("git.example.org")), GitProtocol::Https);
         assert_eq!(c.get(None, "git_protocol").as_deref(), Some("ssh"), "stored normalised");
+    }
+
+    #[test]
+    fn remove_aliases_counts_what_was_there() {
+        let dir = tmp();
+        let mut c = Config::empty_at(dir.path());
+        assert_eq!(c.remove_aliases(["a"]), 0, "no aliases table at all");
+        c.set_alias("a", "pr list").unwrap();
+        c.set_alias("b", "issue list").unwrap();
+        c.set_alias("c", "repo view").unwrap();
+        assert_eq!(c.remove_aliases(["a", "nope", "c"]), 2);
+        assert_eq!(c.aliases().into_keys().collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]
