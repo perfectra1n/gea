@@ -57,6 +57,15 @@ fn run_with(
         return Ok(());
     }
     let Some((login, token)) = lookup(globals, &request) else { return Ok(()) };
+    // A signing login has no secret for git, which asks over HTTPS; git moves on to its next
+    // helper, or prompts. One line on stderr says why, since git shows it to the user.
+    let Some(secret) = token.secret() else {
+        crate::cmd::support::warn(&format!(
+            "gea: {login} signs API requests with an SSH key and has no token for git over \
+             HTTPS; use SSH remotes (gea config set git_protocol ssh), or log in with a token too"
+        ));
+        return Ok(());
+    };
 
     // Echoing protocol and host back is not required, but it lets git check that the helper
     // answered the question it was asked rather than a cached different one.
@@ -67,7 +76,7 @@ fn run_with(
         writeln!(out, "host={h}")?;
     }
     writeln!(out, "username={login}")?;
-    writeln!(out, "password={}", token.expose())?;
+    writeln!(out, "password={secret}")?;
     out.flush()?;
     Ok(())
 }

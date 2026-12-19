@@ -115,23 +115,33 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let helper = helper_command()?;
 
     let keys: Vec<HostKey> = if args.all {
-        let keys: Vec<HostKey> = setup
-            .hosts
-            .hosts()
-            .iter()
-            .filter(|h| !h.logins.is_empty())
-            .map(|h| h.name.clone())
-            .collect();
+        let mut keys = Vec::new();
+        for h in setup.hosts.hosts().iter().filter(|h| !h.logins.is_empty()) {
+            if only_signs(h) {
+                support::warn(&format!(
+                    "note: skipping {}: its logins sign requests with an SSH key, and git over \
+                     HTTPS needs a token",
+                    h.name
+                ));
+            } else {
+                keys.push(h.name.clone());
+            }
+        }
         if keys.is_empty() {
             return Err(Error::new(ErrorKind::NoHostConfigured));
         }
         keys
     } else {
-        vec![crate::runtime::resolve_host(
-            globals.host.as_deref(),
-            &mut setup.hosts,
-            common::env(),
-        )?]
+        let key =
+            crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+        if setup.hosts.get(&key).is_some_and(only_signs) {
+            return Err(support::usage(format!(
+                "the logins on {key} sign requests with an SSH key, and git over HTTPS needs a \
+                 token: use SSH remotes (gea config set git_protocol ssh --host {key}), or log in \
+                 with a token too (gea auth login --host {key} --with-token)"
+            )));
+        }
+        vec![key]
     };
 
     let hosts = &setup.hosts;
@@ -180,6 +190,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     }
     out.line(&format!("Helper: {helper}"))
+}
+
+/// Whether every login on the host signs its requests (by its advisory `kind`), so git has no
+/// token to ask the helper for.
+fn only_signs(entry: &HostEntry) -> bool {
+    !entry.logins.is_empty()
+        && entry.logins.iter().all(|l| l.kind.as_deref() == Some(common::SIGNED_KIND))
 }
 
 /// The checkout `--local` writes to: `--cwd`, or the current directory, which must be in a git

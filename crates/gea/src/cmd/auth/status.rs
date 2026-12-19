@@ -52,8 +52,13 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "scopes", kind: FieldKind::Array(&FieldKind::Str), doc: "recorded at login" },
     FieldSpec {
         name: "credential_kind",
-        kind: FieldKind::Enum(&["pat", "oauth2"]),
-        doc: "a personal access token, or an OAuth session",
+        kind: FieldKind::Enum(&["pat", "oauth2", "ssh-signature"]),
+        doc: "a personal access token, an OAuth session, or requests signed with an SSH key",
+    },
+    FieldSpec {
+        name: "ssh_key",
+        kind: FieldKind::Str,
+        doc: "for a login that signs with an SSH key: its fingerprint and where it is; else null",
     },
     FieldSpec {
         name: "expires_at",
@@ -123,6 +128,8 @@ struct Row {
     scopes: Vec<String>,
     kind: Option<&'static str>,
     expires_at: Option<String>,
+    /// `SHA256:… (path or ssh-agent)`, for a login that signs its requests.
+    ssh_key: Option<String>,
     /// The web session filed beside the API token, if any: where it lives, and the date its
     /// remember token lapses.
     ///
@@ -151,6 +158,7 @@ impl Row {
             "authenticated": self.outcome.is_ok(),
             "scopes": self.scopes,
             "credential_kind": self.kind,
+            "ssh_key": self.ssh_key,
             "expires_at": self.expires_at,
             "web_session": self.web.as_ref().map(|(src, until)| json!({
                 "source": common::source_label(src),
@@ -261,6 +269,8 @@ struct Pending {
     kind: Option<&'static str>,
     /// When an OAuth access token lapses, RFC 3339. `None` for a personal access token.
     expires_at: Option<String>,
+    /// `SHA256:… (path or ssh-agent)`, for a login that signs its requests.
+    ssh_key: Option<String>,
     /// The web session filed beside the API token, if any: where it lives, and the date its
     /// remember token lapses.
     ///
@@ -302,6 +312,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 scopes,
                 kind,
                 expires_at,
+                ssh_key,
                 web,
                 check,
             } = p;
@@ -320,6 +331,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 scopes,
                 kind,
                 expires_at,
+                ssh_key,
                 web,
                 outcome,
             }
@@ -394,9 +406,10 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
             common::warn(&gitea_core::Error::new(kind));
         }
 
-        let (source, kind, expires_at, check) = match token {
-            Err(e) => (None, None, None, Err(e)),
+        let (source, kind, expires_at, ssh_key, check) = match token {
+            Err(e) => (None, None, None, None, Err(e)),
             Ok(None) => (
+                None,
                 None,
                 None,
                 None,
@@ -410,15 +423,21 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
                 // OAuth session too, which is why only the expiry — not the document — is kept.
                 let credential = common::Credential::new(t);
                 let session = credential.session();
-                let kind = Some(if session.is_some() { "oauth2" } else { "pat" });
+                let kind = Some(credential.kind());
                 let expires_at = session.map(|s| s.expires_at.to_string());
+                let ssh_key = match &credential {
+                    common::Credential::Signed(s) => {
+                        Some(format!("{} ({})", s.key_id, s.describe()))
+                    }
+                    common::Credential::Pat(_) | common::Credential::Oauth(_) => None,
+                };
                 let check = match &conn {
                     Ok(conn) => HostEntry::from_input(&url).and_then(|e| {
                         common::client_for_kind(&e, &credential, source.clone(), conn)
                     }),
                     Err(e) => Err(again(e)),
                 };
-                (Some(source), kind, expires_at, check)
+                (Some(source), kind, expires_at, ssh_key, check)
             }
         };
 
@@ -433,6 +452,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
             scopes,
             kind,
             expires_at,
+            ssh_key,
             web,
             check,
         });
@@ -450,6 +470,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
             scopes: Vec::new(),
             kind: None,
             expires_at: None,
+            ssh_key: None,
             web: None,
             check: Err(Error::new(ErrorKind::NotAuthenticated { host: key.to_string() })),
         });
@@ -510,6 +531,10 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
                 "  - Web session: none (run `gea auth login --with-password` for gea web)"
             )?,
         }
+        if let Some(key) = &row.ssh_key {
+            writeln!(out, "  - Credential: ssh key {key}; requests are signed, no token is sent")?;
+            continue;
+        }
         // Never the token. `gea auth token` is the way to get the value, and this line says so
         // rather than leaving a reader to look for a flag that does not exist.
         writeln!(out, "  - Token: hidden; use `gea auth token` to print it")?;
@@ -538,6 +563,22 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
 mod tests {
     use super::*;
 
+    /// A signing login reports its key, never a token line, and its kind.
+    #[test]
+    fn status_names_the_key_id() {
+        let mut r = row(true);
+        r.kind = Some(common::SIGNED_KIND);
+        r.ssh_key = Some("SHA256:abc (ssh-agent)".to_owned());
+        let json = r.to_json().to_string();
+        assert!(json.contains("\"ssh_key\":\"SHA256:abc (ssh-agent)\""), "{json}");
+        assert!(json.contains("\"credential_kind\":\"ssh-signature\""), "{json}");
+        let mut out = Vec::new();
+        write_human(&[r], &Term::piped(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("ssh key SHA256:abc"), "{text}");
+        assert!(!text.contains("Token: hidden"), "{text}");
+    }
+
     fn row(ok: bool) -> Row {
         Row {
             host: HostKey::parse("git.example.org").unwrap(),
@@ -550,6 +591,7 @@ mod tests {
             scopes: vec!["read:repository".to_owned(), "write:issue".to_owned()],
             kind: Some("pat"),
             expires_at: None,
+            ssh_key: None,
             web: None,
             outcome: if ok {
                 Ok(false)

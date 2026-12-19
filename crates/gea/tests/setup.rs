@@ -1117,6 +1117,75 @@ fn setup_git_local_outside_a_checkout_names_cwd() {
         .stderr(contains("--cwd"));
 }
 
+/// A `hosts.toml` whose one login signs its requests: the file store holds the signer document
+/// where a token would be.
+fn with_signed_login(dir: &Path) {
+    std::fs::write(
+        dir.join("hosts.toml"),
+        "active = \"localhost:1\"\n\n[[hosts]]\nname = \"localhost:1\"\n\
+         url = \"http://localhost:1\"\nactive_login = \"perf3ct\"\ncredential_store = \"file\"\n\n\
+         [[hosts.logins]]\nuser = \"perf3ct\"\nkind = \"ssh-signature\"\n\
+         token = '{\"v\":1,\"kind\":\"ssh-signature\",\"key\":\"agent\",\"key_id\":\"SHA256:abc\"}'\n",
+    )
+    .expect("write hosts.toml");
+}
+
+#[test]
+fn auth_token_refuses_a_signed_login() {
+    let dir = tmp();
+    with_signed_login(dir.path());
+    cmd(dir.path())
+        .args(["auth", "token", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(contains("SSH key"));
+}
+
+/// git reads the helper's stdout as the protocol: a signing login answers nothing there, and
+/// says why on stderr, which git shows.
+#[test]
+fn git_credential_is_silent_for_a_signed_login() {
+    let dir = tmp();
+    with_signed_login(dir.path());
+    cmd(dir.path())
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=localhost:1\n\n")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(contains("SSH key"));
+    cmd(dir.path())
+        .args(["auth", "setup-git", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("git_protocol ssh"));
+}
+
+/// The signer is built before anything is sent: no agent, or a key that is not there, is
+/// reported at once and names what to do.
+#[test]
+fn a_signed_login_without_a_usable_key_fails_before_the_network() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env_remove("SSH_AUTH_SOCK")
+        .args(["auth", "login", "--host", "localhost:1", "--ssh-agent-key"])
+        .assert()
+        .code(4)
+        .stderr(contains("ssh-agent"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--ssh-key", "/nonexistent/id_ed25519"])
+        .assert()
+        .code(4)
+        .stderr(contains("/nonexistent/id_ed25519"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--ssh-agent-key", "id_rsa"])
+        .assert()
+        .code(2)
+        .stderr(contains("SHA256"));
+    assert!(!dir.path().join("hosts.toml").exists());
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `gea alias set X '<command>'` then `gea X`.

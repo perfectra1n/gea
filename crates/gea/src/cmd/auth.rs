@@ -26,6 +26,7 @@ pub(crate) mod login;
 pub(crate) mod logout;
 pub(crate) mod mint;
 mod setup_git;
+mod ssh_login;
 pub(crate) mod status;
 mod switch;
 mod token;
@@ -75,7 +76,7 @@ enforce scopes on an OAuth token. For CI, prefer a token, which does not expire.
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Store a token for a Gitea instance
-    Login(login::Args),
+    Login(Box<login::Args>),
     /// Remove a stored credential
     Logout(logout::Args),
     /// Who you are on each host, and whether the token still works

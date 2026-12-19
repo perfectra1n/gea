@@ -38,6 +38,7 @@ use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Duration;
 
+use gitea_core::config::StoredSigner;
 use gitea_core::config::secrets::{CredStore, EnvStore, Grant, Slot};
 use gitea_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use gitea_core::context::git::TrustedRoots;
@@ -179,7 +180,17 @@ impl Runtime {
                         let session = fresh.unwrap_or(stored);
                         (Auth::Bearer(session.access_token.clone()), source)
                     }
-                    None => (Auth::token(t.expose()), source),
+                    None => match StoredSigner::parse(t.expose()) {
+                        // A login that signs its requests: build the signer now, so a missing
+                        // agent or an unreadable key is reported before any request.
+                        Some(stored) => {
+                            let signer = stored.signer(host.as_str(), env, || {
+                                crate::cmd::auth::common::key_passphrase(support::may_prompt())
+                            })?;
+                            (Auth::Signed(signer), source)
+                        }
+                        None => (Auth::token(t.expose()), source),
+                    },
                 }
             }
             None => (Auth::None, None),

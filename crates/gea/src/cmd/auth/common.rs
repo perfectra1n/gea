@@ -18,7 +18,7 @@
 //! no local binding for a `grep` to find or a `Debug` to print.
 
 use gitea_core::config::secrets::{CredentialStore, Token};
-use gitea_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts};
+use gitea_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts, StoredSigner};
 use gitea_core::error::{Result, TokenSource};
 use gitea_core::http::{Auth, Client, Connection, Credentials as HttpCredentials};
 use gitea_core::oauth::StoredOauth;
@@ -105,8 +105,11 @@ pub fn client_for_kind(
     conn: &Connection,
 ) -> Result<Client> {
     let auth = match credential {
-        Credential::Pat(_) => Auth::token(credential.expose()),
-        Credential::Oauth(_) => Auth::bearer(credential.expose()),
+        Credential::Pat(t) => Auth::token(t.expose()),
+        Credential::Oauth(s) => Auth::bearer(s.expose_access()),
+        Credential::Signed(s) => {
+            Auth::Signed(s.signer(entry.name.as_str(), env(), || key_passphrase(false))?)
+        }
     };
     crate::runtime::client_builder(&entry.url, HttpCredentials::new(auth), conn)
         .token_source(source)
@@ -131,31 +134,63 @@ pub enum Credential {
     Pat(Token),
     /// Boxed: `StoredOauth` is much the larger variant, and this is returned by value.
     Oauth(Box<StoredOauth>),
+    /// The login signs its requests with an SSH key; there is no secret to hand out.
+    Signed(StoredSigner),
 }
 
 impl Credential {
-    /// Classify a stored value. A personal access token does not parse as a document.
+    /// Classify a stored value. A personal access token parses as neither document.
     pub fn new(token: Token) -> Self {
-        match StoredOauth::parse(token.expose()) {
-            Some(s) => Self::Oauth(Box::new(s)),
+        if let Some(s) = StoredOauth::parse(token.expose()) {
+            return Self::Oauth(Box::new(s));
+        }
+        match StoredSigner::parse(token.expose()) {
+            Some(s) => Self::Signed(s),
             None => Self::Pat(token),
         }
     }
 
     /// The secret to send, which for an OAuth session is the access token and nothing else.
-    pub fn expose(&self) -> &str {
+    /// `None` for a signing login: there is no secret to hand to git or to print.
+    pub fn secret(&self) -> Option<&str> {
         match self {
-            Self::Pat(t) => t.expose(),
-            Self::Oauth(s) => s.expose_access(),
+            Self::Pat(t) => Some(t.expose()),
+            Self::Oauth(s) => Some(s.expose_access()),
+            Self::Signed(_) => None,
         }
     }
 
     pub fn session(&self) -> Option<&StoredOauth> {
         match self {
             Self::Oauth(s) => Some(s),
-            Self::Pat(_) => None,
+            Self::Pat(_) | Self::Signed(_) => None,
         }
     }
+
+    /// The kind as `auth status` and `hosts.toml` name it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Pat(_) => "pat",
+            Self::Oauth(_) => "oauth2",
+            Self::Signed(_) => SIGNED_KIND,
+        }
+    }
+}
+
+/// `Login.kind` (advisory) and `auth status`'s `kind` for a login that signs its requests.
+pub const SIGNED_KIND: &str = "ssh-signature";
+
+/// The passphrase for an encrypted SSH key, asked on a terminal; `None` when nobody can be.
+pub fn key_passphrase(may_prompt: bool) -> Result<Option<secrecy::SecretString>> {
+    if !may_prompt {
+        return Ok(None);
+    }
+    crate::cmd::support::interact::secret_with_help(
+        crate::cmd::support::interact::Needed::Value("the SSH key passphrase"),
+        "SSH key passphrase:",
+        Some("input is masked"),
+    )
+    .map(|s| Some(secrecy::SecretString::from(s)))
 }
 
 /// A human label for a credential store, as `auth status` and `auth login` print it.

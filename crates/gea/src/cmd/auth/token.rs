@@ -50,6 +50,13 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // value is a document containing *both* tokens, and the refresh token is the one that must
     // never leave this machine — it is the session, where the access token is an hour of it.
     let credential = common::Credential::new(token);
+    let Some(secret) = credential.secret() else {
+        return Err(support::usage(format!(
+            "the login on {key} signs requests with an SSH key; it has no token to print. Log \
+             in with a token too (gea auth login --host {key} --with-token) for a tool that \
+             needs one"
+        )));
+    };
 
     let term = Term::detect();
     let out = Emit::plain(globals).bind(&term);
@@ -64,7 +71,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         );
     }
 
-    print(out, credential.expose())
+    print(out, secret)
 }
 
 /// The warning for a token about to land on a terminal, or `None` when `out` is a pipe or

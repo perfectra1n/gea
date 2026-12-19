@@ -216,6 +216,8 @@ gea config set client_cert ~/me.pem --host git.internal
 gea config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
 ```
 
+Instead of a token, a login can sign every API request with an SSH key already on your account: `gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519`, or `--ssh-agent-key` to let ssh-agent sign (RSA keys included).
+
 `gea auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `gea` login. `--all` configures every host you have a login for, `--local` writes the current repository's `.git/config` instead of your global one, and `--keep-helpers` keeps other helpers for the host (a password manager's, say) and adds gea's after them.
 
 ## Gitea features

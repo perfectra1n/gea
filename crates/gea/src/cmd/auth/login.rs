@@ -17,6 +17,7 @@ use gitea_model::AccessToken;
 use secrecy::SecretString;
 
 use super::mint::{self, Chosen, MintScopes, PasswordAsk, Then, TokenName};
+use super::ssh_login::{self, AgentChoice};
 use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
@@ -83,6 +84,25 @@ pub struct Args {
     #[arg(long, value_name = "NAME", requires = "create_token")]
     pub token_name: Option<TokenName>,
 
+    /// Sign API requests with this SSH private key (ed25519) instead of a token
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["with_token", "token", "web", "with_password", "ssh_agent_key"]
+    )]
+    pub ssh_key: Option<PathBuf>,
+
+    /// Sign API requests with a key held by ssh-agent (ed25519 or RSA); FINGERPRINT
+    /// (SHA256:…, as `ssh-add -l` prints it) picks one when the agent holds several
+    #[arg(
+        long,
+        value_name = "FINGERPRINT",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["with_token", "token", "web", "with_password"]
+    )]
+    pub ssh_agent_key: Option<AgentChoice>,
+
     /// Print the authorization URL instead of opening a browser, and paste the reply back
     #[arg(long, requires = "web")]
     pub no_browser: bool,
@@ -144,6 +164,14 @@ admin) and --token-name its name.
   printf '%s' \"$PASS\" | gea auth login --host git.example.org --with-password \\
       --create-token --login bot --scope write:repository --scope read:user
 
+--ssh-key or --ssh-agent-key logs in without a token: every API request is
+signed with an SSH key already on your account (ed25519 from a file; ed25519 or
+RSA through ssh-agent). It carries the account's full rights, so --scope does
+not apply, and there is no token for `gea auth token` or git over HTTPS.
+
+  gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+  gea auth login --host git.example.org --ssh-agent-key SHA256:…
+
 An instance behind a private CA, one that asks for a client certificate, or one
 behind an access proxy that wants headers: the settings are kept for the host
 and used by every later command (change them with `gea config set --host`).
@@ -194,13 +222,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 /// The host a login is for, as `run` settled it.
-struct Target {
-    key: HostKey,
-    url: String,
+pub(super) struct Target {
+    pub(super) key: HostKey,
+    pub(super) url: String,
     /// Where a token is created, for the paste prompt's hint.
-    settings_url: String,
-    interactive: bool,
-    connection: Connection,
+    pub(super) settings_url: String,
+    pub(super) interactive: bool,
+    pub(super) connection: Connection,
 }
 
 /// The login proper, by method, once the host and its connection are settled.
@@ -213,6 +241,9 @@ fn login_with(
 ) -> Result<()> {
     if args.create_token {
         return mint_and_store(globals, args, setup, &target);
+    }
+    if let Some(key) = ssh_login::KeyChoice::from_args(args) {
+        return ssh_login::run(globals, args, setup, &target, key);
     }
     let Target { key, url, settings_url, interactive, connection } = target;
 
@@ -586,6 +617,8 @@ mod tests {
             with_password: false,
             create_token: false,
             token_name: None,
+            ssh_key: None,
+            ssh_agent_key: None,
             no_browser: false,
             client_id: None,
             timeout: 120,

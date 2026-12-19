@@ -89,6 +89,7 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              the editor, in git's order; see "The editor" below
     PAGER                    the pager, when GEA_PAGER is unset; empty: no pager
     BROWSER                  the browser for --web, when config.toml names none
+    SSH_AUTH_SOCK            the ssh-agent a login made with --ssh-agent-key signs through
 
 ## Instance settings
 
