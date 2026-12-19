@@ -133,8 +133,15 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let mut setup = Setup::load().ok()?;
 
     // Every saved host on git's `host=` is a candidate, a root install among them, so a host
-    // that matches nothing here is not saved.
-    let key = setup.hosts.match_prefix(host, path).map(|(entry, _)| entry.name.clone())?;
+    // that matches nothing here is not saved. One saved under two names is answered with nothing,
+    // and the reason goes to stderr, where the user sees why git is asking for a password.
+    let key = match setup.hosts.match_prefix(host, path) {
+        Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
+        Err(e) => {
+            common::warn(&e.kind);
+            return None;
+        }
+    };
     let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
 
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;

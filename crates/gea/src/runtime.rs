@@ -559,9 +559,8 @@ pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Res
 
 fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
     let url = crate::env::fallback_host(env)?;
-    let key = HostKey::parse(&url).ok()?;
-    if hosts.contains(&key) {
-        return Some(key);
+    if let Some(saved) = hosts.find(&url).ok()? {
+        return Some(saved.name.clone());
     }
     hosts.adopt_env_host(Some(&url), env).ok().flatten()
 }

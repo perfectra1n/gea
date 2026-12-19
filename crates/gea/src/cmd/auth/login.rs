@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{HostEntry, HostKey};
+use gitea_core::config::HostEntry;
 use gitea_core::error::{Result, TokenSource};
 use gitea_core::types::Scope;
 
@@ -105,13 +105,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             ));
         }
     };
-    let key = HostKey::parse(&host_input)?;
-
-    // Registering the host now gives us its canonical URL for the token-creation hint. Nothing
+    // Registering the host now gives us its canonical URL for the token-creation hint, and the
+    // name it is saved under: a host already saved under another spelling keeps its name. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
-    let (url, settings_url) = {
+    let (key, url, settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
-        (entry.url.clone(), entry.token_settings_url())
+        (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
 
     if args.with_password {

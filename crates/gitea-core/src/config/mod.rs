@@ -442,19 +442,21 @@ impl Config {
     }
 
     fn lookup(&self, host: Option<&str>, key: &str) -> Option<&toml::Value> {
-        // Per-host override first. A parse failure on `host` is not worth an error here:
-        // an unnormalizable host simply has no overrides.
-        //
-        // A section is found by its name as written, then by any name that reads as the same
-        // host: one saved before the parser spelled internationalised names and IP addresses as
-        // it does now (`bücher.example`, `0x7f.1`) still applies.
+        // Per-host override first, from the section for `host` (a saved host's name as saved, or
+        // one typed): the section spelled as the parser spells that host, else any that reads as
+        // the same host, as `Hosts::find` matches a saved host, so one saved under an earlier
+        // spelling (`bücher.example`, `0x7f.1`) still applies. A name that does not read as a
+        // host has only a section spelled exactly as it is.
         if let Some(h) = host
-            && let Ok(k) = HostKey::parse(h)
             && let Some(sections) = self.table.get("hosts").and_then(toml::Value::as_table)
-            && let Some(v) = sections
-                .get(k.as_str())
+            && let Some(v) = HostKey::parse(h)
+                .ok()
+                .and_then(|k| sections.get(k.as_str()))
                 .or_else(|| {
-                    sections.iter().find(|(n, _)| k.same_host(n, HostPart::Site)).map(|(_, v)| v)
+                    sections
+                        .iter()
+                        .find(|(n, _)| HostKey::saved(n).same_host(h, HostPart::Site))
+                        .map(|(_, v)| v)
                 })
                 .and_then(toml::Value::as_table)
                 .and_then(|t| t.get(key))
@@ -684,7 +686,8 @@ mod tests {
         std::fs::write(
             dir.path().join("config.toml"),
             "editor = \"vim\"\n[hosts.\"bücher.example\"]\neditor = \"hx\"\n\
-             [hosts.\"0x7f.1\"]\neditor = \"nano\"\n[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n",
+             [hosts.\"0x7f.1\"]\neditor = \"nano\"\n[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n\
+             [hosts.\"not a host\"]\neditor = \"joe\"\n",
         )
         .unwrap();
         let c = Config::load_from_dir(dir.path()).unwrap();
@@ -692,6 +695,9 @@ mod tests {
         assert_eq!(c.editor(Some("xn--bcher-kva.example")).as_deref(), Some("hx"));
         // A section under the name as it is spelled now wins over an earlier spelling.
         assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("ed"));
+        // A saved name that no longer reads as a host still has its own section.
+        assert_eq!(c.editor(Some("not a host")).as_deref(), Some("joe"));
+        assert_eq!(c.editor(Some("not  a host")).as_deref(), Some("vim"));
     }
 
     #[test]

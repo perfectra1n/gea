@@ -912,3 +912,143 @@ fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
         assert_eq!(get(&format!("protocol=https\n{request}\n")), "", "{request}");
     }
 }
+
+/// `hosts.toml` holding `(name, url, user)` hosts, each with a file-store token `<user>-token`.
+fn saved_hosts(dir: &std::path::Path, hosts: &[(&str, &str, &str)]) -> String {
+    let text: String = hosts
+        .iter()
+        .map(|(name, url, user)| {
+            format!(
+                "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"{user}\"\n\
+                 [[hosts.logins]]\nuser = \"{user}\"\ntoken = \"{user}-token\"\n\n"
+            )
+        })
+        .collect();
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, &text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    text
+}
+
+/// Bug this prevents: a host saved before the parser spelled internationalised names and IP
+/// addresses as it does now (`bücher.example`, `0x7f.1`) answering to no spelling of itself, its
+/// credentials, filed under the name as saved, out of reach. `--host`, git's credential request,
+/// a checkout's remote and `-R host/owner/name` all find the one entry, under its saved name, and
+/// nothing is renamed.
+#[test]
+fn a_host_saved_under_an_earlier_spelling_is_found_however_it_is_reached() {
+    let dir = tmp();
+    let text = saved_hosts(
+        dir.path(),
+        &[
+            ("bücher.example/gitea", "https://bücher.example/gitea", "sub"),
+            ("0x7f.1:2", "http://127.0.0.1:2", "ip"),
+        ],
+    );
+    let file = |c: &mut Command| {
+        c.env("GEA_CREDENTIAL_STORE", "file");
+    };
+
+    for (typed, user) in [
+        ("127.0.0.1:2", "ip"),
+        ("http://0x7F.1:2/", "ip"),
+        ("0x7f.1:2", "ip"),
+        ("xn--bcher-kva.example/gitea", "sub"),
+        ("https://BÜCHER.example/gitea/", "sub"),
+    ] {
+        let mut c = cmd(dir.path());
+        file(&mut c);
+        let out = c.args(["auth", "token", "--host", typed]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{typed}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{user}-token"), "{typed}");
+    }
+
+    for (request, user) in [
+        ("host=127.0.0.1:2\npath=them/proj.git\n", "ip"),
+        ("host=xn--bcher-kva.example\npath=gitea/them/proj.git\n", "sub"),
+    ] {
+        let mut c = cmd(dir.path());
+        file(&mut c);
+        let out = c
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=https\n{request}\n"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(&format!("username={user}\npassword={user}-token\n")), "{said}");
+    }
+
+    let work = work_tree_with_remote("http://127.0.0.1:2/them/proj.git");
+    let elsewhere = tmp();
+    for (cwd, repo) in [(work.path(), None), (elsewhere.path(), Some("127.0.0.1:2/them/proj"))] {
+        let mut c = cmd(dir.path());
+        file(&mut c);
+        c.current_dir(cwd).args(["pr", "list", "--debug", "--no-retry"]);
+        if let Some(r) = repo {
+            c.args(["-R", r]);
+        }
+        let out = c.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = debug_host_line(&stderr);
+        assert!(line.starts_with("debug: host 0x7f.1:2 (login ip)"), "{repo:?}: {line}");
+    }
+
+    assert_eq!(std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap(), text);
+}
+
+/// Bug this prevents: two saved names for one instance resolving to whichever came first, so a
+/// command reached it with the other name's credentials. It is refused when it is looked up,
+/// naming both and the command that removes one, which takes the name exactly as saved; every
+/// other host still works.
+#[test]
+fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
+    let dir = tmp();
+    saved_hosts(
+        dir.path(),
+        &[
+            ("bücher.example", "https://bücher.example", "a"),
+            ("xn--bcher-kva.example", "https://xn--bcher-kva.example", "b"),
+            ("other.example", "https://other.example", "c"),
+        ],
+    );
+    let token = |host: &str| {
+        cmd(dir.path())
+            .env("GEA_CREDENTIAL_STORE", "file")
+            .args(["auth", "token", "--host", host])
+            .output()
+            .unwrap()
+    };
+
+    let out = token("other.example");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "c-token");
+
+    let out = token("bücher.example");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "hosts.toml has both 'bücher.example' and 'xn--bcher-kva.example' for the same \
+             instance; remove one with `gea auth logout --host 'bücher.example'`"
+        ),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+
+    let out = cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["auth", "logout", "--host", "bücher.example", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!after.contains("\"bücher.example\""), "{after}");
+    assert!(after.contains("\"xn--bcher-kva.example\""), "{after}");
+
+    let out = token("bücher.example");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "b-token");
+}

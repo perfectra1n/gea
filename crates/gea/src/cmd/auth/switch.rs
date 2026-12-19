@@ -4,7 +4,6 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_core::Result;
-use gitea_core::config::HostKey;
 
 use super::common::{self, Setup};
 use crate::cmd::support;
@@ -44,7 +43,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
                 "--host",
                 hosts,
             )?;
-            HostKey::parse(&chosen)?
+            setup.hosts.lookup(&chosen)?
         }
     };
 

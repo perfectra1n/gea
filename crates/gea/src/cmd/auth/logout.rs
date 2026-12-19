@@ -28,8 +28,15 @@ in your shell if needed.
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    // `--host` spelled exactly as `hosts.toml` saves a host is that host, before it is matched
+    // as an instance: how one of two names saved for the one instance, which every lookup
+    // refuses, is removed.
+    let key = match globals.host.as_deref().and_then(|h| setup.hosts.saved_as(h)) {
+        Some(saved) => saved,
+        None => {
+            crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?
+        }
+    };
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
     support::confirm_question(

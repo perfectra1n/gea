@@ -129,7 +129,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             RESOLVED_BASE => {
                 for url in remote.urls() {
                     if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                        return Ok(Some(host.clone()));
+                        return hosts.lookup(host.as_str()).map(Some);
                     }
                 }
             }
@@ -139,10 +139,9 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             other => {
                 if let Ok(r) = other.parse::<RepoRef>()
                     && let Some(h) = &r.host
-                    && let Ok(key) = HostKey::parse(h)
-                    && hosts.contains(&key)
+                    && let Some(saved) = hosts.find(h)?
                 {
-                    return Ok(Some(key));
+                    return Ok(Some(saved.name.clone()));
                 }
             }
         }
@@ -151,7 +150,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     for remote in &remotes {
         for url in remote.urls() {
             if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                return Ok(Some(host.clone()));
+                return hosts.lookup(host.as_str()).map(Some);
             }
         }
     }
@@ -477,14 +476,7 @@ fn explicit_or(
     matched: &HostKey,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => {
-            let key = HostKey::parse(h)?;
-            if hosts.contains(&key) {
-                Ok(key)
-            } else {
-                Err(Error::new(ErrorKind::UnknownHost { given: h.clone(), known: hosts.known() }))
-            }
-        }
+        Some((h, _)) => hosts.lookup(h),
         None => Ok(matched.clone()),
     }
 }
@@ -503,14 +495,7 @@ fn host_from_pref(
     env: &dyn Env,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => {
-            let key = HostKey::parse(h)?;
-            if hosts.contains(&key) {
-                Ok(key)
-            } else {
-                Err(Error::new(ErrorKind::UnknownHost { given: h.clone(), known: hosts.known() }))
-            }
-        }
+        Some((h, _)) => hosts.lookup(h),
         None => match host_from_remotes(hosts, git)? {
             Some(key) => Ok(key),
             None => hosts.resolve_host(None, env),
@@ -526,12 +511,8 @@ fn finish(
     slug: RepoSlug,
     source: RepoSource,
 ) -> Result<RepoContext> {
-    if !hosts.contains(&host) {
-        return Err(Error::new(ErrorKind::UnknownHost {
-            given: host.to_string(),
-            known: hosts.known(),
-        }));
-    }
+    // The saved host, under the name its credentials are filed under, however `host` spells it.
+    let host = hosts.lookup(host.as_str())?;
     // An explicitly requested login that does not exist is a usage error; an absent default
     // is not, because the auth layer reports that far better than we can here.
     let login = match login {

@@ -24,12 +24,12 @@
 use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
-use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
-use crate::error::{Error, ErrorKind, Result, local_failure};
+use crate::dry_run::shell_word;
+use crate::error::{Error, ErrorKind, Result, local_failure, usage};
 use crate::types::Scope;
 use crate::types::TypedUrl;
 
@@ -52,6 +52,13 @@ use crate::types::TypedUrl;
 ///   `host:3000` is a different one and must be kept;
 /// * a trailing `api/v1` is dropped, because pasting the API base URL into
 ///   `gea auth login --host` is the single most common way to get this wrong.
+///
+/// **A saved host's name is the exception.** [`HostEntry::name`] is the name as `hosts.toml`
+/// saves it, kept as written for good: it is what the host's keyring entries and file tokens are
+/// filed under, and a host saved before the parser spelled internationalised names and IP
+/// addresses as it does now (`bücher.example`, `0x7f.1`) keeps its earlier spelling. Nothing
+/// compares such a name as it is; [`HostKey::same_host`] reads it first, and [`Hosts::find`] is
+/// how anything typed or seen is matched to a saved host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostKey(String);
 
@@ -95,6 +102,11 @@ impl HostKey {
         Ok(Self(out))
     }
 
+    /// A name as `hosts.toml`, or a `config.toml` section, saves it: kept as written, unread.
+    pub(crate) fn saved(name: &str) -> Self {
+        Self(name.to_owned())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -130,11 +142,12 @@ impl HostKey {
     /// reading of a host (the WHATWG standard's: case-folded, IDNA-mapped, an IP address in its
     /// usual form, a default port dropped): `seen` because nothing has read it yet, and `self`
     /// again because a name kept as `hosts.toml` saves it was never read. So `bücher.example` is
-    /// `xn--bcher-kva.example`, and `0x7f.1` is `127.0.0.1`. `false` when `seen` does not read
-    /// as a host.
+    /// `xn--bcher-kva.example`, and `0x7f.1` is `127.0.0.1`. A saved name that no longer reads
+    /// as a host is the same host only as `seen` spelled exactly as it is saved.
     pub fn same_host(&self, seen: &str, part: HostPart) -> bool {
-        let Ok(seen) = Self::parse(seen) else { return false };
-        let saved = Self::parse(&self.0).unwrap_or_else(|_| self.clone());
+        let (Ok(saved), Ok(seen)) = (Self::parse(&self.0), Self::parse(seen)) else {
+            return self.0 == seen.trim();
+        };
         match part {
             HostPart::Hostname => saved.host() == seen.host(),
             HostPart::Authority => saved.authority() == seen.authority(),
@@ -175,13 +188,14 @@ impl Serialize for HostKey {
     }
 }
 
-impl<'de> Deserialize<'de> for HostKey {
-    /// Normalizes on the way in, so a hand-edited `hosts.toml` with
-    /// `name = "https://Git.Example.Org/"` still matches a remote URL.
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        Self::parse(&s).map_err(D::Error::custom)
-    }
+/// A saved name, read as written: see [`HostKey`]. A hand-edited `name = "https://Git.Example.Org/"`
+/// is still found by `git.example.org`, through [`Hosts::find`].
+fn saved_name<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<HostKey, D::Error> {
+    String::deserialize(d).map(|n| HostKey::saved(&n))
+}
+
+fn saved_active<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<HostKey>, D::Error> {
+    Option::<String>::deserialize(d).map(|o| o.map(|n| HostKey::saved(&n)))
 }
 
 /// Splits `host[:port]`, handling bracketed IPv6 literals.
@@ -314,6 +328,8 @@ mod opt_secret {
 /// A configured Gitea instance.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostEntry {
+    /// The name as saved, for good: see [`HostKey`].
+    #[serde(deserialize_with = "saved_name")]
     pub name: HostKey,
     /// The instance base URL including scheme, e.g. `https://example.org/gitea`. Stored
     /// rather than derived because the scheme is not recoverable from [`HostKey`], and
@@ -382,7 +398,7 @@ fn scheme_for(input: &str, key: &HostKey) -> &'static str {
 
 #[derive(Default, Serialize, Deserialize)]
 struct HostsFile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "saved_active")]
     active: Option<HostKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<HostEntry>,
@@ -424,6 +440,18 @@ impl Hosts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
         };
+        for h in &data.hosts {
+            if let Err(e) = HostKey::parse(h.name.as_str()) {
+                let word = shell_word(&crate::http::redact::typed(h.name.as_str()));
+                warnings.push(
+                    *usage(format!(
+                        "{e}; hosts.toml saves a host by that name, which only that exact name \
+                         selects. Remove it with `gea auth logout --host {word}`"
+                    ))
+                    .kind,
+                );
+            }
+        }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
 
@@ -516,15 +544,23 @@ impl Hosts {
 
     /// Adds a host, or returns the existing one. Idempotent, because `auth login` against a
     /// host you already have must add a login rather than a duplicate host.
+    ///
+    /// A host already saved under any spelling of `input` is that host, under the name it is
+    /// saved as; a new one is saved as [`HostKey::parse`] spells it.
     pub fn add_host(&mut self, input: &str) -> Result<&mut HostEntry> {
-        let entry = HostEntry::from_input(input)?;
-        let name = entry.name.clone();
+        let saved = self.find(input)?.map(|h| h.name.clone());
         self.dirty = true;
-        if !self.data.hosts.iter().any(|h| h.name == name) {
-            self.data.hosts.push(entry);
-            // Sorted so the file's diff is stable across `auth login` runs.
-            self.data.hosts.sort_by(|a, b| a.name.cmp(&b.name));
-        }
+        let name = match saved {
+            Some(name) => name,
+            None => {
+                let entry = HostEntry::from_input(input)?;
+                let name = entry.name.clone();
+                self.data.hosts.push(entry);
+                // Sorted so the file's diff is stable across `auth login` runs.
+                self.data.hosts.sort_by(|a, b| a.name.cmp(&b.name));
+                name
+            }
+        };
         if self.data.active.is_none() {
             self.data.active = Some(name.clone());
         }
@@ -724,13 +760,12 @@ impl Hosts {
             .or_else(|| env.get("GITEA_HOST"));
 
         if let Some(given) = given {
-            let key = HostKey::parse(&given)?;
-            return if self.contains(&key) { Ok(key) } else { Err(self.unknown_host(&given)) };
+            return self.lookup(&given);
         }
         if let Some(a) = &self.data.active
-            && self.contains(a)
+            && let Some(h) = self.find(a.as_str())?
         {
-            return Ok(a.clone());
+            return Ok(h.name.clone());
         }
         match self.data.hosts.as_slice() {
             [only] => Ok(only.name.clone()),
@@ -769,8 +804,7 @@ impl Hosts {
             return Ok(None);
         };
 
-        let key = HostKey::parse(&given)?;
-        if self.contains(&key) {
+        if self.find(&given)?.is_some() {
             return Ok(None);
         }
         if !super::secrets::TOKEN_VARS.iter().any(|v| env.get(v).is_some_and(|t| !t.is_empty())) {
@@ -780,6 +814,7 @@ impl Hosts {
         // `from_input` already chooses the scheme, and is tested for it, so that decision
         // stays in exactly one place.
         let mut entry = HostEntry::from_input(&given)?;
+        let key = entry.name.clone();
         // The login is unknown until we ask the API; the token carries its own identity.
         entry.active_login = None;
         entry.credential_store = Some(CredentialStore::Env);
@@ -798,11 +833,13 @@ impl Hosts {
     /// This runs **before** any `owner/name` split. The tempting shortcut — take the last
     /// two path segments — works by accident for subpath installs and breaks on trailing
     /// slashes and on nested groups.
+    ///
+    /// Refused, as [`Hosts::find`] refuses it, when the instance matched is saved twice.
     pub fn match_prefix<'a>(
         &'a self,
         authority: &str,
         path: &str,
-    ) -> Option<(&'a HostEntry, String)> {
+    ) -> Result<Option<(&'a HostEntry, String)>> {
         let segments: Vec<&str> = split_segments(path);
         let candidates = self
             .data
@@ -811,8 +848,57 @@ impl Hosts {
             .filter(|h| h.name.same_host(authority, HostPart::Authority))
             .map(|h| &h.name);
 
-        let (key, skip) = longest_subpath_prefix(candidates, &segments)?;
-        Some((self.get(key)?, segments[skip..].join("/")))
+        let Some((key, skip)) = longest_subpath_prefix(candidates, &segments) else {
+            return Ok(None);
+        };
+        Ok(self.find(key.as_str())?.map(|h| (h, segments[skip..].join("/"))))
+    }
+
+    /// The saved host `given` names, however either is spelled: `given` (a `--host`, a
+    /// `$GEA_HOST`, a remote's host, git's `host=`) and each saved name are compared through
+    /// [`HostKey::same_host`], so `bücher.example` finds a host saved as `xn--bcher-kva.example`
+    /// and `127.0.0.1` one saved as `0x7f.1`. The entry keeps its saved name, which is what
+    /// every credential is filed under. `Ok(None)` when no saved host is that one, `given`
+    /// unreadable as a host among them.
+    ///
+    /// Two saved names for the one instance are refused here, when that instance is looked up,
+    /// and not on load: every other host still works, and a usage error naming both says how to
+    /// remove one. Picking one would reach the instance with whichever credentials came first.
+    pub fn find(&self, given: &str) -> Result<Option<&HostEntry>> {
+        let mut found = self.data.hosts.iter().filter(|h| h.name.same_host(given, HostPart::Site));
+        let Some(first) = found.next() else { return Ok(None) };
+        match found.next() {
+            None => Ok(Some(first)),
+            Some(second) => {
+                let (a, b) = (
+                    crate::http::redact::typed(first.name.as_str()),
+                    crate::http::redact::typed(second.name.as_str()),
+                );
+                Err(usage(format!(
+                    "hosts.toml has both '{a}' and '{b}' for the same instance; remove one with \
+                     `gea auth logout --host {}`",
+                    shell_word(&a)
+                )))
+            }
+        }
+    }
+
+    /// [`Hosts::find`], with a host it does not find refused: as not a host when `given` does
+    /// not read as one, else as [`ErrorKind::UnknownHost`], which lists the saved ones.
+    pub fn lookup(&self, given: &str) -> Result<HostKey> {
+        match self.find(given)? {
+            Some(h) => Ok(h.name.clone()),
+            None => {
+                HostKey::parse(given)?;
+                Err(self.unknown_host(given))
+            }
+        }
+    }
+
+    /// The saved host named exactly `name`, as `hosts.toml` spells it, and by no other
+    /// spelling: how `gea auth logout` removes one of two names [`Hosts::find`] refuses.
+    pub fn saved_as(&self, name: &str) -> Option<HostKey> {
+        self.data.hosts.iter().find(|h| h.name.as_str() == name.trim()).map(|h| h.name.clone())
     }
 
     fn unknown_host(&self, given: &str) -> Error {
@@ -845,7 +931,9 @@ where
 {
     let mut best: Option<(&HostKey, usize)> = None;
     for key in candidates {
-        let prefix = split_segments(key.subpath());
+        // A saved name is read first, as `HostKey::same_host` reads it for the authority.
+        let read = HostKey::parse(key.as_str()).ok();
+        let prefix = split_segments(read.as_ref().unwrap_or(key).subpath());
         if segments.len() < prefix.len() || segments[..prefix.len()] != prefix[..] {
             continue;
         }
@@ -1165,15 +1253,15 @@ mod tests {
         h.add_host("https://example.org").unwrap();
         h.add_host("https://example.org/gitea").unwrap();
 
-        let (host, rest) = h.match_prefix("example.org", "/gitea/owner/repo").unwrap();
+        let (host, rest) = h.match_prefix("example.org", "/gitea/owner/repo").unwrap().unwrap();
         assert_eq!(host.name.as_str(), "example.org/gitea");
         assert_eq!(rest, "owner/repo");
 
-        let (host, rest) = h.match_prefix("example.org", "/owner/repo").unwrap();
+        let (host, rest) = h.match_prefix("example.org", "/owner/repo").unwrap().unwrap();
         assert_eq!(host.name.as_str(), "example.org");
         assert_eq!(rest, "owner/repo");
 
-        assert!(h.match_prefix("other.example", "/owner/repo").is_none());
+        assert!(h.match_prefix("other.example", "/owner/repo").unwrap().is_none());
     }
 
     /// Bug this prevents: git's `host=` compared with a saved host as typed, so a host git names
@@ -1193,15 +1281,126 @@ mod tests {
             ("0x7f.1:3000", "127.0.0.1:3000"),
             ("127.0.0.1:3000", "127.0.0.1:3000"),
         ] {
-            let (host, rest) = h.match_prefix(authority, "o/r.git").expect(authority);
+            let (host, rest) = h.match_prefix(authority, "o/r.git").unwrap().expect(authority);
             assert_eq!((host.name.as_str(), rest.as_str()), (saved, "o/r.git"), "{authority}");
         }
-        assert!(h.match_prefix("0x7f.1", "o/r").is_none(), "the port is part of the host");
+        assert!(h.match_prefix("0x7f.1", "o/r").unwrap().is_none(), "the port is part of the host");
 
-        let (host, rest) = h.match_prefix("h", "gitea/o/r.git").unwrap();
+        let (host, rest) = h.match_prefix("h", "gitea/o/r.git").unwrap().unwrap();
         assert_eq!((host.name.as_str(), rest.as_str()), ("h/gitea", "o/r.git"));
-        assert!(h.match_prefix("h", "o/r.git").is_none(), "only with the subpath");
-        assert!(h.match_prefix("h", "").is_none(), "only with the subpath");
+        assert!(h.match_prefix("h", "o/r.git").unwrap().is_none(), "only with the subpath");
+        assert!(h.match_prefix("h", "").unwrap().is_none(), "only with the subpath");
+    }
+
+    fn saved(dir: &Path, names: &[&str], active: Option<&str>) -> (PathBuf, String) {
+        let mut text = active.map(|a| format!("active = \"{a}\"\n\n")).unwrap_or_default();
+        for n in names {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        let path = dir.join(HOSTS_FILE);
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        (path, text)
+    }
+
+    /// Bug this prevents: a host saved before the parser spelled internationalised names and IP
+    /// addresses as it does now (`bücher.example`, `0x7f.1`) answering to neither spelling, its
+    /// credentials, filed under the name as saved, lost; and a saved name the parser no longer
+    /// reads failing the whole file. A saved name is kept as written, for good, and found by the
+    /// host it reads as; one that no longer reads as a host loads, with a warning, and answers
+    /// only to itself. Loading never rewrites the file.
+    #[test]
+    fn a_saved_name_is_kept_as_written_and_found_however_the_host_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["bücher.example/gitea", "0x7f.1:3000", "not a host"];
+        let (path, text) = saved(dir.path(), &names, Some("0x7f.1:3000"));
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let ErrorKind::Usage(warning) = &warnings[0] else { panic!("{warnings:?}") };
+        assert!(warning.contains("gea auth logout --host 'not a host'"), "{warning}");
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
+
+        let env = super::super::MapEnv::new();
+        for (typed, want) in [
+            ("https://xn--bcher-kva.example/gitea/", "bücher.example/gitea"),
+            ("BÜCHER.example/gitea", "bücher.example/gitea"),
+            ("bücher.example/gitea", "bücher.example/gitea"),
+            ("127.0.0.1:3000", "0x7f.1:3000"),
+            ("not a host", "not a host"),
+        ] {
+            assert_eq!(h.resolve_host(Some(typed), &env).expect(typed).as_str(), want, "{typed}");
+        }
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), "0x7f.1:3000");
+        assert!(h.resolve_host(Some("bücher.example"), &env).is_err(), "the subpath counts");
+        assert!(h.resolve_host(Some("not  a host"), &env).is_err(), "only the exact name");
+
+        let (entry, rest) =
+            h.match_prefix("xn--bcher-kva.example", "gitea/o/r.git").unwrap().unwrap();
+        assert_eq!((entry.name.as_str(), rest.as_str()), ("bücher.example/gitea", "o/r.git"));
+        let (entry, _) = h.match_prefix("127.0.0.1:3000", "o/r.git").unwrap().unwrap();
+        assert_eq!(entry.name.as_str(), "0x7f.1:3000");
+
+        h.save_if_dirty().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "a load writes nothing");
+        h.save().unwrap();
+        let after = Hosts::load_at(&path).unwrap();
+        assert_eq!(after.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
+        assert_eq!(after.active().map(HostKey::as_str), Some("0x7f.1:3000"));
+    }
+
+    /// Bug this prevents: two saved names that read as one instance silently resolving to
+    /// whichever came first, so a command reached the instance with the other name's
+    /// credentials. The instance is refused when it is looked up, naming both and how to remove
+    /// one; every other host still works, and the exact saved name still finds its entry for
+    /// that removal.
+    #[test]
+    fn two_names_for_one_instance_are_refused_only_when_it_is_looked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(
+            dir.path(),
+            &["bücher.example", "xn--bcher-kva.example", "other.example"],
+            Some("bücher.example"),
+        );
+        let mut h = Hosts::load_at(&path).unwrap();
+        assert!(h.take_warnings().is_empty(), "nothing is said until the host is looked up");
+        let env = super::super::MapEnv::new();
+
+        assert_eq!(h.resolve_host(Some("other.example"), &env).unwrap().as_str(), "other.example");
+        let (entry, _) = h.match_prefix("other.example", "o/r").unwrap().unwrap();
+        assert_eq!(entry.name.as_str(), "other.example");
+
+        let want = "hosts.toml has both 'bücher.example' and 'xn--bcher-kva.example' for the same \
+                    instance; remove one with `gea auth logout --host 'bücher.example'`";
+        for typed in
+            [Some("bücher.example"), Some("xn--bcher-kva.example"), Some("BÜCHER.example"), None]
+        {
+            let e = h.resolve_host(typed, &env).expect_err("refused");
+            assert!(matches!(*e.kind, ErrorKind::Usage(_)), "{e:?}");
+            assert_eq!(e.to_string(), want, "{typed:?}");
+        }
+        let e = h.match_prefix("bücher.example", "o/r").expect_err("refused");
+        assert_eq!(e.to_string(), want);
+        assert!(h.add_host("bücher.example").is_err(), "nor is a login added to either");
+
+        for name in ["bücher.example", "xn--bcher-kva.example"] {
+            assert_eq!(h.saved_as(name).as_ref().map(HostKey::as_str), Some(name));
+        }
+        assert!(h.saved_as("BÜCHER.example").is_none(), "only the name as saved");
+    }
+
+    /// A new host is saved as the parser spells it; a login on a host already saved under an
+    /// earlier spelling joins that entry rather than adding the instance a second time.
+    #[test]
+    fn a_new_host_is_saved_as_read_and_a_saved_one_is_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(dir.path(), &["0x7f.1"], None);
+        let mut h = Hosts::load_at(&path).unwrap();
+        assert_eq!(h.add_host("http://127.0.0.1/").unwrap().name.as_str(), "0x7f.1");
+        assert_eq!(h.add_host("BÜCHER.example").unwrap().name.as_str(), "xn--bcher-kva.example");
+        assert_eq!(h.keys().len(), 2);
     }
 
     #[test]
