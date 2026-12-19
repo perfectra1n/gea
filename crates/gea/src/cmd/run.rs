@@ -388,9 +388,8 @@ async fn fetch_runs(
     globals: &GlobalOpts,
 ) -> Result<(Vec<ActionWorkflowRun>, Option<i64>)> {
     // The route wraps each page in `{total_count, workflow_runs}`, so `support::pages` walks it
-    // for `--paginate` and trims the one page otherwise. The server clamps `limit` to
-    // `max_response_items` but never *below* what we asked for, so the trim only trims;
-    // `total_count` is the size of the collection, which the banner needs for `Showing 30 of 412`.
+    // until the limit is met; `total_count` is the size of the collection, which the banner
+    // needs for `Showing 30 of 412`.
     let actor = match &args.user {
         Some(user) => Some(user.resolve(api).await?),
         None => None,
@@ -404,7 +403,7 @@ async fn fetch_runs(
                     event: args.event.clone(),
                     head_sha: args.commit.clone(),
                     status: args.status.map(|s| s.as_query().to_owned()),
-                    page,
+                    page: Some(page),
                     limit: Some(size),
                     ..Default::default()
                 };
@@ -417,7 +416,7 @@ async fn fetch_runs(
                     event: args.event.clone(),
                     head_sha: args.commit.clone(),
                     status: args.status.map(|s| s.as_query().to_owned()),
-                    page,
+                    page: Some(page),
                     limit: Some(size),
                     ..Default::default()
                 };
@@ -1359,7 +1358,8 @@ mod tests {
         assert!(has("branch=main"), "{q}");
         assert!(has("head_sha=deadbeef"), "{q}");
         assert!(has("actor=alice"), "{q}");
-        assert!(has("limit=30"), "{q}");
+        // The page size, not the limit: `-L` only says when the walk stops.
+        assert!(has("limit=50") && has("page=1"), "{q}");
     }
 
     /// Bug this prevents: `run list -u @me` asking for runs by a user called `@me`.

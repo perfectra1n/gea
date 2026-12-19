@@ -95,6 +95,16 @@ pub fn method<T: std::str::FromStr>(name: &str) -> T {
     name.parse().unwrap_or_else(|_| panic!("{name} is a literal method name"))
 }
 
+/// A route that pages by number (a search or an Actions route) holding one page of items:
+/// `first` for `?page=1` (or no page), `empty` for every later page. For `on_fn`, so a walk
+/// through [`super::pages`] ends where the real route would rather than reading `first` for ever.
+pub fn numbered(call: &RecordedCall, first: &str, empty: &str) -> Canned {
+    match call.query_param("page") {
+        None | Some("1") => Canned::json(200, first.to_owned()),
+        Some(_) => Canned::json(200, empty.to_owned()),
+    }
+}
+
 /// A canned JSON page that the paginator can *terminate* on.
 ///
 /// A bare `Canned::json` repeats for ever, and `http::paginate` deliberately refuses to treat a

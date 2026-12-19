@@ -208,7 +208,9 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/admin/orgs", t::one_page(&orgs));
         let fake = t::on(fake, "POST", "/api/v1/admin/users/ada/orgs", Canned::json(201, ORG));
         let found = format!(r#"{{"ok":true,"data":[{REPO}]}}"#);
-        let fake = t::on(fake, "GET", "/api/v1/repos/search", t::one_page(&found));
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/search", move |c| {
+            t::numbered(c, &found, r#"{"ok":true,"data":[]}"#)
+        });
         let fake = t::on(fake, "POST", "/api/v1/admin/users/acme/repos", Canned::json(201, REPO));
         let fake = t::on(fake, "GET", "/api/v1/admin/cron", t::one_page(CRON));
         let fake = t::on(fake, "POST", "/api/v1/admin/cron/update_mirrors", t::empty());

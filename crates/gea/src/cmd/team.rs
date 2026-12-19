@@ -249,7 +249,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
                 let query = query::TeamSearchQuery {
                     q: Some(q.clone()),
                     include_desc: Some(true),
-                    page,
+                    page: Some(page),
                     limit: Some(size),
                 };
                 Ok((api.team().search(&args.org, &query).await?.data, None))
