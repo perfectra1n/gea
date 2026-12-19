@@ -1651,3 +1651,135 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    /// Issue #`n`, with no timestamps so the human view does not age.
+    fn issue(n: u64, state: &str, pin_order: u64) -> String {
+        format!(
+            r##"{{"id": 9{n}, "number": {n}, "title": "It broke", "state": "{state}",
+               "body": "# Steps\n\n- one\n", "comments": 1, "pin_order": {pin_order},
+               "html_url": "https://forge.test/o/r/issues/{n}",
+               "user": {{"login": "alice"}},
+               "labels": [{{"id": 4, "name": "bug", "color": "e11d21"}}],
+               "milestone": {{"id": 7, "title": "1.0"}},
+               "assignees": [{{"login": "bob"}}]}}"##
+        )
+    }
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let open = issue(42, "open", 0);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/issues", t::one_page(&format!("[{open}]")));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/issues", t::one_page("[]"));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/issues", Canned::json(201, &open));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/issues/42", Canned::json(200, &open));
+        let fake = t::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/issues/42",
+            Canned::json(200, issue(42, "closed", 0)),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/42", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/issues/42/comments", Canned::json(200, "[]"));
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/42/comments",
+            Canned::json(
+                201,
+                r#"{"id":555,"body":"hi","html_url":"https://forge.test/o/r/issues/42#issuecomment-555"}"#,
+            ),
+        );
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/issues/42/pin", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/42/pin", t::empty());
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/42/dependencies",
+            t::one_page(&format!("[{}]", issue(7, "open", 0))),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/42/blocks",
+            t::one_page(&format!("[{}]", issue(9, "closed", 0))),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/issues/43/dependencies", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/issues/43/blocks", t::one_page("[]"));
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/42/dependencies",
+            Canned::json(201, &open),
+        );
+        let fake =
+            t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/42/blocks", Canned::json(200, &open));
+
+        let runs: [&[&str]; 46] = [
+            &["issue", "list"],
+            &["issue", "list", "--json", "number,title"],
+            &["issue", "list", "--jq", ".[].title"],
+            &["issue", "list", "--json"],
+            &["issue", "list", "-R", "o/empty"],
+            &["issue", "list", "-R", "o/empty", "--json", "number"],
+            &["issue", "view", "42"],
+            &["issue", "view", "42", "-c"],
+            &["issue", "view", "42", "--json", "number,title"],
+            &["issue", "view", "42", "--jq", ".title"],
+            &["issue", "view", "42", "--json"],
+            &["issue", "create", "--title", "It broke"],
+            &["issue", "create", "--title", "It broke", "--json", "number"],
+            &["issue", "create", "--title", "It broke", "--jq", ".html_url"],
+            &["issue", "close", "42"],
+            &["issue", "close", "42", "--json", "state"],
+            &["issue", "close", "42", "--jq", ".state"],
+            &["issue", "reopen", "42"],
+            &["issue", "reopen", "42", "--json", "number"],
+            &["issue", "comment", "42", "-b", "hi"],
+            &["issue", "comment", "42", "-b", "hi", "--json", "id"],
+            &["issue", "comment", "42", "-b", "hi", "--jq", ".body"],
+            &["issue", "comment", "42", "--json"],
+            &["issue", "edit", "42", "--title", "It broke"],
+            &["issue", "edit", "42", "--title", "It broke", "--json", "title,state"],
+            &["issue", "edit", "42", "--title", "It broke", "--jq", ".number"],
+            &["issue", "delete", "42", "--yes"],
+            &["issue", "delete", "42", "--yes", "--json", "number"],
+            &["issue", "delete", "42", "--yes", "--jq", ".title"],
+            &["issue", "pin", "42"],
+            &["issue", "pin", "42", "--json", "number"],
+            &["issue", "pin", "42", "--jq", ".number"],
+            &["issue", "unpin", "42"],
+            &["issue", "unpin", "42", "--json", "number"],
+            &["issue", "unpin", "42", "--jq", ".title"],
+            &["issue", "depends", "list", "42"],
+            &["issue", "depends", "list", "42", "--json", "number,state"],
+            &["issue", "depends", "list", "42", "--jq", ".[] | [.number, .dependency]"],
+            &["issue", "depends", "list", "42", "--json"],
+            &["issue", "depends", "list", "43"],
+            &["issue", "depends", "list", "43", "--json", "number"],
+            &["issue", "depends", "add", "42", "--blocked-by", "7"],
+            &["issue", "depends", "add", "42", "--blocked-by", "7", "--json", "number"],
+            &["issue", "depends", "add", "42", "--blocked-by", "7", "--jq", ".title"],
+            &["issue", "depends", "remove", "42", "--blocks", "9"],
+            &["issue", "depends", "remove", "42", "--blocks", "9", "--json", "number"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
