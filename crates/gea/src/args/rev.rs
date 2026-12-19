@@ -83,9 +83,82 @@ impl FromStr for RevArg {
     }
 }
 
+/// A revision for a filter or a guard that names one commit (`run list --commit`,
+/// `run watch --expect-head`): in a checkout, anything `git rev-parse` resolves — `HEAD`,
+/// `HEAD~2`, `main^` — and on the server a [`RevArg`].
+///
+/// Unlike a [`RevArg`], `HEAD` and revision syntax are accepted here, because the checkout
+/// resolves them first; [`LocalRev::on_server`] refuses them when no checkout did. Refused at
+/// once is what git would read as a flag or could never hold: an empty value, a leading `-`,
+/// whitespace or a control character.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LocalRev(String);
+
+impl LocalRev {
+    /// The revision as typed.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// This revision as the server takes it, or why it cannot: `HEAD` and revision syntax mean
+    /// something only in a checkout.
+    pub fn on_server(&self) -> Result<RevArg, Refusal> {
+        self.0.parse::<RevArg>().map_err(|_| {
+            Refusal::new(format!(
+                "{:?} is resolved only in a checkout of this repository, and none resolved it; \
+                 run this in one, or pass a branch, a tag or a commit SHA",
+                self.0
+            ))
+        })
+    }
+}
+
+impl fmt::Display for LocalRev {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for LocalRev {
+    type Err = Refusal;
+
+    fn from_str(raw: &str) -> Result<Self, Refusal> {
+        if raw.is_empty() {
+            return Err(Refusal::new(
+                "the revision is empty; pass a branch, a tag, a commit SHA or HEAD",
+            ));
+        }
+        if raw.starts_with('-') {
+            return Err(Refusal::new(format!("{raw:?} starts with '-', which no revision does")));
+        }
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(Refusal::new(format!(
+                "{raw:?} holds whitespace or a control character, which no revision does"
+            )));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_rev_takes_git_syntax_and_refuses_it_for_the_server() {
+        for ok in ["HEAD", "@", "HEAD~2", "main^", "f36d1a7", "main"] {
+            assert!(ok.parse::<LocalRev>().is_ok(), "{ok}");
+        }
+        for bad in ["", "-x", "a b", "a\u{1b}b"] {
+            assert!(bad.parse::<LocalRev>().is_err(), "{bad:?}");
+        }
+        let head: LocalRev = "HEAD~1".parse().unwrap();
+        let err = gitea_core::Error::from(head.on_server().unwrap_err());
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("only in a checkout"), "{err}");
+        let main: LocalRev = "main".parse().unwrap();
+        assert_eq!(main.on_server().unwrap().as_str(), "main");
+    }
 
     #[test]
     fn rev_arg_refuses_empty_whitespace_and_leading_dash() {

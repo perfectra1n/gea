@@ -79,7 +79,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{JobRef, RunRef};
 
-use crate::args::{RevArg, RunStatusFilter, TimeBound, UserArg, YesArg};
+use crate::args::{LocalRev, RunStatusFilter, TimeBound, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::download::Destination;
 use crate::cmd::support::{Emit, FieldTable, Interval, Prepared, Timeout};
@@ -190,7 +190,7 @@ pub struct ListArgs {
     pub branch: Option<String>,
     /// Only runs of this commit: a SHA, short or whole, or a revision such as `HEAD`
     #[arg(long, value_name = "REV")]
-    pub commit: Option<RevArg>,
+    pub commit: Option<LocalRev>,
     /// Only runs triggered by this user; `@me` for yourself
     #[arg(short = 'u', long, value_name = "LOGIN")]
     pub user: Option<UserArg>,
@@ -301,7 +301,7 @@ pub struct WatchArgs {
     /// Refuse, exiting 1, unless the run is of this commit: a SHA, short or whole, or a revision
     /// such as `HEAD`
     #[arg(long = "expect-head", value_name = "REV")]
-    pub expect_head: Option<RevArg>,
+    pub expect_head: Option<LocalRev>,
     /// Exit non-zero unless the run passed (success, skipped or neutral)
     #[arg(long = "exit-status")]
     pub exit_status: bool,

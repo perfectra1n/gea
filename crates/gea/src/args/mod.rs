@@ -41,7 +41,7 @@ pub use refname::RefName;
 pub use refusal::{Refusal, refusing};
 pub use repo::{DefaultOwner, RepoArg};
 pub use repo_kind::{RepoKind, RepoKindArgs, Visibility, VisibilityArgs};
-pub use rev::RevArg;
+pub use rev::{LocalRev, RevArg};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
 pub use state::{

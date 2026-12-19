@@ -20,7 +20,7 @@ use gitea_core::context::git::GitCtx;
 use gitea_core::error::{Resource, Result};
 use gitea_core::types::{CommitSha, RepoSlug};
 
-use crate::args::RevArg;
+use crate::args::{LocalRev, RevArg};
 use crate::cmd::support::resolve::{self, Here};
 use crate::cmd::support::{self, not_found, usage};
 use crate::global::GlobalOpts;
@@ -160,9 +160,9 @@ pub async fn revision(
     git: Option<&dyn GitCtx>,
     api: &Api,
     slug: &RepoSlug,
-    rev: &RevArg,
+    local: &LocalRev,
 ) -> Result<CommitSha> {
-    let typed = rev.as_str();
+    let typed = local.as_str();
     if let Ok(full) = typed.parse::<CommitSha>() {
         return Ok(full);
     }
@@ -171,6 +171,7 @@ pub async fn revision(
         Some(_) | None => None,
     };
     if let Some(prefix) = short_sha(typed) {
+        let rev = &local.on_server()?;
         let as_commit = commit_prefix(git, api, slug, rev, &prefix).await?;
         // The ref lookup only guards against an ambiguity: when it fails (a token that may not
         // read branches, a proxy error) and the value is a commit, the commit stands, said aloud.
@@ -204,7 +205,7 @@ pub async fn revision(
     {
         return Ok(full);
     }
-    resolve::commit_of(api, slug, rev).await
+    resolve::commit_of(api, slug, &local.on_server()?).await
 }
 
 /// `git rev-parse --verify <rev>^{commit}`, when the checkout has it.
@@ -285,7 +286,7 @@ mod tests {
 
     const SHA: &str = "f36d1a7c2b9e4d8a1f0e3c5b7a9d2e4f6a8c0b1d";
 
-    fn rev(s: &str) -> RevArg {
+    fn rev(s: &str) -> LocalRev {
         s.parse().unwrap()
     }
 
@@ -438,6 +439,21 @@ mod tests {
             resolved(server("1234", None, Some(SHA)), "1234").await.unwrap_err().exit_code(),
             5
         );
+    }
+
+    /// Bug this prevents: `HEAD~1` outside a checkout sent to the server, which reads `HEAD` as
+    /// its default branch. Refused before any request.
+    #[tokio::test]
+    async fn checkout_syntax_outside_a_checkout_is_refused_unsent() {
+        let fake = Arc::new(testing::transport());
+        for typed in ["HEAD", "HEAD~1", "main^"] {
+            let err =
+                revision(None, &testing::api(fake.clone()), &RepoSlug::new("o", "r"), &rev(typed))
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{typed}: {err}");
+        }
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
     }
 
     /// A revision nothing has is "commit X not found" (exit 5), not a bare 404.
