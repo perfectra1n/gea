@@ -166,6 +166,16 @@ fn update_branch(
             }
             return git.reset_hard(&head);
         }
+        // Asked before merging, so each refusal says which of the two it is.
+        if !git.is_ancestor(branch, &head)? {
+            return Err(diverged(branch, index));
+        }
+        if !git.is_clean()? {
+            return Err(usage(format!(
+                "{branch} is checked out and has uncommitted changes; commit or stash them, then \
+                 run `gea pr checkout {index}` again to fast-forward it"
+            )));
+        }
         if git.merge_ff_only(&head)? {
             return Ok(());
         }
@@ -467,7 +477,13 @@ mod tests {
         );
     }
 
+    /// On `feature`, whose pull request's head `fresh` is ahead of it.
     fn current_feature() -> gitea_core::context::git::FakeGit {
+        diverged_feature().with_ancestor("feature", "fresh^{commit}")
+    }
+
+    /// On `feature`, which has commits its pull request's head `fresh` does not.
+    fn diverged_feature() -> gitea_core::context::git::FakeGit {
         gitea_core::context::git::FakeGit::repo()
             .with_branch("feature")
             .with_advertised("refs/pull/42/head", "fresh")
@@ -488,15 +504,31 @@ mod tests {
 
     #[test]
     fn a_diverged_current_branch_is_refused() {
-        let git = current_feature().with_diverged_branch();
+        let git = diverged_feature();
         let e =
             update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("pass -f"), "{e}");
+        assert!(
+            !git.command_lines().join("\n").contains("merge --ff-only"),
+            "refused before merging"
+        );
         // With -f, a clean checkout is reset to the pull request's tip.
-        let git = current_feature().with_diverged_branch();
+        let git = diverged_feature();
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("reset --hard fresh^{commit}"), "{lines}");
+    }
+
+    /// A dirty working tree on a branch that could fast-forward is its own refusal, not a
+    /// "diverged" one, and nothing is merged.
+    #[test]
+    fn a_dirty_current_branch_is_refused_as_dirty_not_diverged() {
+        let git = current_feature().with_status(" M f.txt\n");
+        let e =
+            update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap_err();
+        assert!(e.to_string().contains("uncommitted changes"), "{e}");
+        assert!(!e.to_string().contains("has commits"), "{e}");
+        assert!(!git.command_lines().join("\n").contains("merge --ff-only"), "nothing merged");
     }
 }
