@@ -144,8 +144,7 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// finding out would cost the `/settings/api` probe, which is dearer than the empty page. The
 /// body's `total_count` is the size of the page it came with, so it cannot end the walk either;
 /// and when more than one page held statuses, its
-/// `state` and `total_count` are recomputed over all of them, `state` from the same [`verdict`]
-/// the exit code comes from.
+/// `state` and `total_count` are recomputed over all of them ([`combined_state`]).
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
     let ops = api.repo();
     let mut first: Option<CombinedStatus> = None;
@@ -199,26 +198,38 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
             }
             None => none(),
         }),
-        Err(e) if e.is_not_found() => Ok(none()),
+        // Only an unknown commit: a 404 on a later page must not throw away what was read.
+        Err(e) if e.is_not_found() && first.is_none() => Ok(none()),
         Err(e) => Err(e),
     }
 }
 
-/// The combined state of statuses read over several pages, as the [`verdict`] reads them: `error`
-/// or `failure` when one failed (`error` when any errored), `pending` while one runs (including
-/// Gitea's empty "queued" state), `success` otherwise. `None` with no statuses.
+/// The combined state of statuses read over several pages, by the precedence Gitea combines one
+/// page's with, so the answer does not depend on how many pages the statuses took: `error`, then
+/// `failure`, `warning`, `pending` (Gitea's empty "queued" state too, as [`tally`] reads it),
+/// `success`, `skipped`. `None` with no statuses.
 fn combined_state(status: &CombinedStatus) -> Option<CommitStatusState> {
-    match verdict(status) {
-        Verdict::None => None,
-        Verdict::Failed => {
-            Some(if status.statuses.iter().any(|c| c.status == CommitStatusState::Error) {
-                CommitStatusState::Error
-            } else {
-                CommitStatusState::Failure
-            })
-        }
-        Verdict::Pending => Some(CommitStatusState::Pending),
-        Verdict::Passed => Some(CommitStatusState::Success),
+    let strongest = status.statuses.iter().map(|c| &c.status).min_by_key(|s| precedence(s))?;
+    Some(match strongest {
+        // Queued is pending, and says so.
+        CommitStatusState::Unknown(s) if s.is_empty() => CommitStatusState::Pending,
+        other => other.clone(),
+    })
+}
+
+/// How strongly one state colours the combined one, strongest first. A state this build does
+/// not know ranks last.
+fn precedence(state: &CommitStatusState) -> u8 {
+    match state {
+        CommitStatusState::Error => 0,
+        CommitStatusState::Failure => 1,
+        CommitStatusState::Warning => 2,
+        CommitStatusState::Pending => 3,
+        CommitStatusState::Unknown(s) if s.is_empty() => 3,
+        CommitStatusState::Success => 4,
+        CommitStatusState::Skipped => 5,
+        // The enum is open and non-exhaustive: any other state ranks last.
+        _ => 6,
     }
 }
 
@@ -530,6 +541,54 @@ mod tests {
         assert_eq!(verdict(&got), Verdict::Failed);
         assert_eq!((got.state, got.total_count), (CommitStatusState::Failure, 2), "--json agrees");
         assert_eq!(t::calls(&fake, "GET", &path).len(), 3, "until an empty page");
+    }
+
+    /// Bug this prevents: a 404 on page 2 read as "this commit has no checks", throwing away the
+    /// failure page 1 held and exiting 0.
+    #[tokio::test]
+    async fn a_404_after_the_first_page_is_an_error_not_no_checks() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let id = sha.to_string();
+        let fake = std::sync::Arc::new(t::on_fn(t::transport(), "GET", &path, move |c| {
+            match c.query_param("page") {
+                Some("1") | None => Canned::json(
+                    200,
+                    format!(
+                        r#"{{"sha":"{id}","statuses":[{{"id":1,"context":"ci","status":"failure"}}]}}"#
+                    ),
+                ),
+                Some(_) => Canned::json(404, r#"{"message":"not found"}"#),
+            }
+        }));
+        let api = t::api_at(t::EXAMPLE, fake);
+        assert!(combined(&api, &RepoSlug::new("them", "proj"), &sha).await.is_err());
+    }
+
+    /// Several pages combine by Gitea's precedence, with the empty "queued" state as pending, so
+    /// `--json state` agrees with the exit code and with what one page would have said.
+    #[test]
+    fn several_pages_combine_by_gitea_precedence() {
+        let state = |checks: Vec<CommitStatus>| combined_state(&status(checks));
+        assert_eq!(
+            state(vec![check("a", "success"), check("b", "")]),
+            Some(CommitStatusState::Pending)
+        );
+        assert_eq!(
+            state(vec![check("a", "warning"), check("b", "success")]),
+            Some(CommitStatusState::Warning)
+        );
+        assert_eq!(
+            state(vec![check("a", "skipped"), check("b", "skipped")]),
+            Some(CommitStatusState::Skipped)
+        );
+        assert_eq!(
+            state(vec![check("a", "failure"), check("b", "error")]),
+            Some(CommitStatusState::Error)
+        );
+        assert_eq!(state(Vec::new()), None);
     }
 
     /// A commit with no CI, which Gitea answers with a zero-valued document, still names its
