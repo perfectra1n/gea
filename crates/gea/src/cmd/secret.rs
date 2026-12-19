@@ -306,16 +306,35 @@ fn kept(known: &[(String, String)], name: &str) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
-/// The `NAME=value` pairs of an `--env-file`, every name checked before anything is sent.
+/// The `NAME=value` pairs of an `--env-file`, every one checked before anything is sent: a
+/// valid name, a value that is not empty (Gitea refuses one), named by its line when it is not.
+///
+/// A name given twice — Gitea's names are case-insensitive, so `token` and `TOKEN` are one —
+/// is set once, to its last value, as a shell sourcing the file would; a warning names it.
 pub(crate) fn read_env_file(file: &support::FileArg) -> Result<Vec<(String, String)>> {
     let text = support::value_file::read_value("--env-file", file, support::Shape::Verbatim)?;
-    let crate::args::DotEnv(pairs) =
+    let crate::args::DotEnv(entries) =
         crate::args::parse_dotenv(&text).map_err(|e| usage(format!("--env-file {file}: {e}")))?;
-    if pairs.is_empty() {
+    if entries.is_empty() {
         return Err(usage(format!("--env-file {file} sets nothing")));
     }
-    for (name, _) in &pairs {
-        check_name(name).map_err(|e| usage(format!("--env-file {file}: {e}")))?;
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let at = |why: String| usage(format!("--env-file {file}: line {}: {why}", entry.line));
+        check_name(&entry.name).map_err(at)?;
+        if entry.value.is_empty() {
+            return Err(at(format!("{} has an empty value", entry.name)));
+        }
+        match pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&entry.name)) {
+            Some(earlier) => {
+                support::warn(&format!(
+                    "warning: --env-file {file} sets {} more than once; line {} wins",
+                    entry.name, entry.line
+                ));
+                *earlier = (entry.name, entry.value);
+            }
+            None => pairs.push((entry.name, entry.value)),
+        }
     }
     Ok(pairs)
 }
@@ -602,7 +621,8 @@ mod output_contract {
 
     use gitea_core::http::transport::Canned;
 
-    use super::check_name;
+    use super::{check_name, read_env_file};
+    use crate::cmd::support;
     use crate::cmd::support::testing as t;
 
     const SECRETS: &str = r#"[{"name":"REGISTRY_TOKEN","created_at":"2020-01-01T00:00:00Z"}]"#;
@@ -658,7 +678,7 @@ mod output_contract {
         );
         let err = result.unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
-        assert!(err.to_string().contains("reserved by Gitea"), "{err}");
+        assert!(err.to_string().contains("line 2: GITHUB_TOKEN"), "{err}");
         assert!(fake.calls().is_empty(), "{:?}", t::requests(&fake));
     }
 
@@ -719,6 +739,25 @@ mod output_contract {
         assert_eq!(
             t::body(&fake, "PUT", "/api/v1/repos/o/r/actions/secrets/TOKEN")["description"],
             "new"
+        );
+    }
+
+    /// An empty value is refused by line before any request; a name given twice (in any case)
+    /// is set once, to its last value.
+    #[test]
+    fn env_file_refuses_empty_values_and_keeps_the_last_of_a_repeated_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.env");
+        std::fs::write(&empty, "A=1\nB=\n").unwrap();
+        let err = read_env_file(&support::FileArg::Path(empty)).unwrap_err();
+        assert!(err.to_string().contains("line 2: B has an empty value"), "{err}");
+
+        let twice = dir.path().join("twice.env");
+        std::fs::write(&twice, "TOKEN=first\nOTHER=x\ntoken=last\n").unwrap();
+        let pairs = read_env_file(&support::FileArg::Path(twice)).unwrap();
+        assert_eq!(
+            pairs,
+            [("token".to_owned(), "last".to_owned()), ("OTHER".to_owned(), "x".to_owned())]
         );
     }
 

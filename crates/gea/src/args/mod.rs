@@ -34,7 +34,7 @@ pub mod yes;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter, Verdict};
 pub use color::ColorEdit;
-pub use dotenv::{DotEnv, parse_dotenv};
+pub use dotenv::{DotEnv, Entry, parse_dotenv};
 pub use duration::MirrorInterval;
 pub use merge_style::MergeStyleUnit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};

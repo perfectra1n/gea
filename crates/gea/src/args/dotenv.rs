@@ -10,7 +10,16 @@ use super::Refusal;
 
 /// Every `NAME=value` of a file, in file order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DotEnv(pub Vec<(String, String)>);
+pub struct DotEnv(pub Vec<Entry>);
+
+/// One `NAME=value` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Its 1-based line number, for a message about it.
+    pub line: usize,
+    pub name: String,
+    pub value: String,
+}
 
 /// Read `text` as a dotenv file.
 pub fn parse_dotenv(text: &str) -> Result<DotEnv, Refusal> {
@@ -29,7 +38,8 @@ pub fn parse_dotenv(text: &str) -> Result<DotEnv, Refusal> {
         if name.is_empty() {
             return Err(refuse("the name before `=` is empty"));
         }
-        pairs.push((name.to_owned(), value(rest.trim()).map_err(|why| refuse(&why))?));
+        let value = value(rest.trim()).map_err(|why| refuse(&why))?;
+        pairs.push(Entry { line: n + 1, name: name.to_owned(), value });
     }
     Ok(DotEnv(pairs))
 }
@@ -95,12 +105,13 @@ DOUBLE=\"two\\nlines \\\"quoted\\\"\"
 EMPTY=
 ";
         let DotEnv(pairs) = parse_dotenv(text).unwrap();
-        let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let get = |k: &str| pairs.iter().find(|e| e.name == k).map(|e| e.value.as_str());
         assert_eq!(get("TOKEN"), Some("abc123"));
         assert_eq!(get("REGION"), Some("eu-west"));
         assert_eq!(get("LITERAL"), Some("a \\n stays"));
         assert_eq!(get("DOUBLE"), Some("two\nlines \"quoted\""));
         assert_eq!(get("EMPTY"), Some(""));
+        assert_eq!(pairs.iter().find(|e| e.name == "REGION").map(|e| e.line), Some(4));
 
         for (bad, line) in [
             ("A=1\nno equals here\n", "line 2"),
