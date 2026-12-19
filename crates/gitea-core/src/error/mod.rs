@@ -397,6 +397,9 @@ pub enum SignFailure {
     AgentUnsupported,
     /// The agent answered, but not with what was asked.
     AgentRefused,
+    /// The agent took the request and gave no answer in time: a key added with `ssh-add -c`
+    /// whose confirmation nobody gave, or an agent that is wedged.
+    AgentNoAnswer,
     /// The agent signed an RSA key with SHA-1 (`ssh-rsa`) rather than `rsa-sha2-512`: an
     /// OpenSSH older than 7.2, or an agent that ignores the flag asking for SHA-512.
     AgentNoRsaSha512,

@@ -35,6 +35,7 @@ InsufficientScope            4
 TwoFactorRequired            4
 BasicAuthRefused             4
 SshSigning                   4
+SshSigning                   4
 KeyringUnavailable           1
 KeyringUnavailable           1
 CredFilePermissions          1

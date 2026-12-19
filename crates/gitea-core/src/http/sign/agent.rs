@@ -182,14 +182,19 @@ fn exchange_within(
     frame.push(kind);
     frame.extend_from_slice(payload);
     stream.write_all(&frame).map_err(|_| SignFailure::AgentUnavailable)?;
+    // A read the timeout cut short is an agent that did not answer, not one that refused.
+    let unanswered = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => SignFailure::AgentNoAnswer,
+        _ => SignFailure::AgentRefused,
+    };
     let mut len = [0u8; 4];
-    stream.read_exact(&mut len).map_err(|_| SignFailure::AgentRefused)?;
+    stream.read_exact(&mut len).map_err(unanswered)?;
     let len = usize::try_from(u32::from_be_bytes(len)).map_err(|_| SignFailure::AgentRefused)?;
     if len > 256 * 1024 {
         return Err(SignFailure::AgentRefused);
     }
     let mut reply = vec![0u8; len];
-    stream.read_exact(&mut reply).map_err(|_| SignFailure::AgentRefused)?;
+    stream.read_exact(&mut reply).map_err(unanswered)?;
     Ok(reply)
 }
 
@@ -248,7 +253,7 @@ mod tests {
         let held = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
         let started = std::time::Instant::now();
         let got = exchange_within(&path, REQUEST_IDENTITIES, &[], Duration::from_millis(200));
-        assert_eq!(got, Err(SignFailure::AgentRefused));
+        assert_eq!(got, Err(SignFailure::AgentNoAnswer));
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         drop(held);
     }

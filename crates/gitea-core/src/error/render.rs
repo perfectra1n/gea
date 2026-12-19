@@ -426,6 +426,7 @@ pub fn headline(kind: &ErrorKind) -> String {
                 "ssh-agent signing is not available on this system".to_owned()
             }
             SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
+            SignFailure::AgentNoAnswer => "ssh-agent did not answer in time".to_owned(),
             SignFailure::AgentNoRsaSha512 => {
                 "ssh-agent signed with SHA-1, which Gitea does not accept".to_owned()
             }
@@ -1788,6 +1789,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::step(1, login("--ssh-key ~/.ssh/id_ed25519"))),
                 SignFailure::AgentRefused => a
                     .todo(Line::text("check that the agent still holds the key:"))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoAnswer => a
+                    .todo(Line::text(
+                        "a key added with ssh-add -c waits for you to confirm each signature; \
+                         confirm it when asked, or check the agent answers at all:",
+                    ))
                     .todo(Line::step(1, "ssh-add -l")),
                 SignFailure::AgentNoRsaSha512 => a
                     .todo(Line::text(
@@ -3442,6 +3449,11 @@ mod tests {
                 host: "git.example.org".into(),
                 key: "/home/u/.ssh/id_rsa".into(),
                 failure: SignFailure::RsaFile,
+            },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "/home/u/.ssh/id_rsa".into(),
+                failure: SignFailure::AgentNoAnswer,
             },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
