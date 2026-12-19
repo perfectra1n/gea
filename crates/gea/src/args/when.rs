@@ -119,6 +119,22 @@ impl FromStr for CalendarDay {
     }
 }
 
+impl Deadline {
+    /// 23:59:59 UTC on this deadline's UTC date.
+    ///
+    /// What Gitea stores for an issue or pull request due date set by an edit: it moves an
+    /// edited due date to the end of its day, but stores a created one as sent. Sending the end
+    /// of the day from both makes `create --deadline D` and `edit --deadline D` read back the
+    /// same. Milestones keep the instant itself.
+    pub fn day_end_utc(self) -> Timestamp {
+        let date = self.0.as_jiff().to_zoned(TimeZone::UTC).date();
+        // Cannot fail in UTC for any date jiff holds; the instant itself is the fallback.
+        date.at(23, 59, 59, 0)
+            .to_zoned(TimeZone::UTC)
+            .map_or(self.0, |end| Timestamp::from_jiff(end.timestamp()))
+    }
+}
+
 /// One end of a time window: an RFC 3339 instant, a bare date meaning local midnight, or a
 /// duration meaning that long ago (`7d`, `12h`).
 ///
@@ -260,6 +276,16 @@ mod tests {
         let e = gitea_core::Error::from("next tuesday".parse::<Deadline>().unwrap_err());
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("YYYY-MM-DD"), "{e}");
+    }
+
+    /// An issue due date is the end of the date's UTC day, whatever time of day was given.
+    #[test]
+    fn a_bare_date_is_the_end_of_that_utc_day() {
+        let end = |s: &str| s.parse::<Deadline>().unwrap().day_end_utc().as_jiff().to_string();
+        assert_eq!(end("2026-12-31"), "2026-12-31T23:59:59Z");
+        assert_eq!(end("2026-12-31T08:00:00Z"), "2026-12-31T23:59:59Z");
+        // 22:00 at UTC-5 is 03:00 UTC the next day.
+        assert_eq!(end("2026-12-31T22:00:00-05:00"), "2027-01-01T23:59:59Z");
     }
 
     fn bound(input: &str) -> Result<String, Refusal> {

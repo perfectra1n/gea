@@ -61,6 +61,7 @@ use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
+use super::meta::DueDate;
 use crate::args::OpenClosed;
 use crate::cmd::support;
 use crate::cmd::support::emit::Emit;
@@ -188,10 +189,10 @@ pub struct IssuePatch {
     pub assignees: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_date: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unset_due_date: Option<bool>,
+    /// A date or a clear, never both; see [`DueDate`].
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub due: Option<DueDate>,
+    /// The branch or tag the issue refers to; `""` clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
 }

@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use super::common;
 use crate::args::{OpenClosed, PrSelector, UserArg, resolve_users};
+use crate::cmd::issue::meta::DeadlineEdit;
 use crate::cmd::issue::{lock, shared, timeline};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
@@ -580,6 +581,9 @@ pub struct EditArgs {
     /// Milestone, by title. An empty value clears it
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
+
+    #[command(flatten)]
+    pub deadline: DeadlineEdit,
 }
 
 /// `pr edit`'s label and assignee changes, each checked for a value both added and removed.
@@ -721,6 +725,12 @@ async fn edit(
     }
     if let Some(names) = resolved.2? {
         body.insert("assignees".to_owned(), Value::from(names));
+    }
+    // The same `due_date` / `unset_due_date` an issue edit sends: one serialisation.
+    if let Some(Value::Object(due)) =
+        args.deadline.change().map(|due| support::to_value(&due)).transpose()?
+    {
+        body.extend(due);
     }
 
     if body.is_empty() {
@@ -1135,6 +1145,45 @@ mod tests {
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);
         assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);
+    }
+
+    /// `pr edit` sends the same due-date fields `issue edit` does.
+    #[test]
+    fn pr_edit_sends_the_same_due_date_fields() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        for (flag, want) in [
+            (
+                &["--deadline", "2026-12-31"][..],
+                serde_json::json!({"due_date": "2026-12-31T23:59:59Z"}),
+            ),
+            (&["--remove-deadline"][..], serde_json::json!({"unset_due_date": true})),
+        ] {
+            let mut argv = vec!["pr", "edit", "7", "-R", "o/r"];
+            argv.extend_from_slice(flag);
+            testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+            let calls = testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7");
+            let sent: serde_json::Value =
+                serde_json::from_str(&calls.last().expect("a patch").body_str()).unwrap();
+            assert_eq!(sent, want);
+        }
     }
 
     /// `pr lock` and `pr timeline` use the issue routes, addressed by the pull request's

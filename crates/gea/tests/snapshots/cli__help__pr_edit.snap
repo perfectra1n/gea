@@ -42,6 +42,12 @@ Options:
   -m, --milestone <TITLE>
           Milestone, by title. An empty value clears it
 
+      --deadline <DATE>
+          Set the due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
+
+      --remove-deadline
+          Clear the due date
+
   -h, --help
           Print help (see a summary with '-h')
 

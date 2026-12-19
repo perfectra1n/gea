@@ -1800,3 +1800,59 @@ fn checking_out_a_pull_request_fetches_the_servers_pull_ref() {
         "--detach must leave a detached HEAD rather than a branch"
     );
 }
+
+/// One commit on a new `branch` off `main`, through the contents route: no clone.
+fn branch_with_a_commit(repo: &TestRepo<'_>, branch: &str) {
+    let (code, body) = repo.api(
+        "POST",
+        &format!("contents/{branch}.txt"),
+        Some(&format!(r#"{{"content":"eAo=","branch":"main","new_branch":"{branch}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "committing to {branch} failed: HTTP {code}: {body}");
+}
+
+/// `pr create --deadline` and `pr edit --deadline` / `--remove-deadline` send the fields an issue
+/// does, and they land on the pull request.
+#[test]
+fn a_pull_request_takes_and_clears_a_deadline() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr create", "pr edit"], hits: ["repoCreatePullRequest", "repoEditPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "prdeadline");
+    let slug = repo.slug();
+    branch_with_a_commit(&repo, "due");
+    let n = inst
+        .gea([
+            "pr",
+            "create",
+            "--title",
+            "due",
+            "-b",
+            "",
+            "-H",
+            "due",
+            "-B",
+            "main",
+            "--deadline",
+            "2026-12-31",
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea pr create --deadline")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    let due = |p: &serde_json::Value| p["due_date"].as_str().map(str::to_owned);
+    assert!(
+        due(&pull(&repo, n)).is_some_and(|d| d.starts_with("2026-12-31")),
+        "the deadline did not land: {}",
+        pull(&repo, n)
+    );
+    inst.gea(["pr", "edit", &n.to_string(), "--deadline", "2027-01-15", "-R", &slug])
+        .assert_ok("gea pr edit --deadline");
+    assert!(due(&pull(&repo, n)).is_some_and(|d| d.starts_with("2027-01-15")));
+    inst.gea(["pr", "edit", &n.to_string(), "--remove-deadline", "-R", &slug])
+        .assert_ok("gea pr edit --remove-deadline");
+    assert_eq!(due(&pull(&repo, n)), None, "{}", pull(&repo, n));
+}

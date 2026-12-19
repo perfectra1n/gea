@@ -2631,3 +2631,65 @@ fn a_pull_request_locks_unlocks_and_shows_its_timeline() {
     inst.gea(["pr", "unlock", &n, "-R", &slug]).assert_ok("gea pr unlock");
     assert_eq!(read_issue(&repo, pr)["is_locked"], false);
 }
+
+// ---------------------------------------------------------------- fields on create and edit
+
+/// A due date set on create reads back the same as the same date set on edit: Gitea moves an
+/// edited due date to the end of its day and stores a created one as sent, so gea sends the end
+/// of the day from both. `--ref` lands, and `--remove-deadline` / `--remove-ref` clear.
+#[test]
+fn an_issue_deadline_set_on_create_matches_one_set_on_edit() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue create", "issue edit"],
+        hits: ["issueCreateIssue", "issueEditIssue"]
+    );
+    let repo = TestRepo::create_initialized(inst, "deadline");
+    let slug = repo.slug();
+    let created = inst
+        .gea([
+            "issue",
+            "create",
+            "--title",
+            "due",
+            "-b",
+            "",
+            "--deadline",
+            "2026-12-31",
+            "--ref",
+            "main",
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea issue create --deadline --ref")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    let edited = seed_issue(&repo, "due later");
+    inst.gea(["issue", "edit", &edited.to_string(), "--deadline", "2026-12-31", "-R", &slug])
+        .assert_ok("gea issue edit --deadline");
+
+    let (a, b) = (read_issue(&repo, created), read_issue(&repo, edited));
+    assert_eq!(a["due_date"], b["due_date"], "create and edit disagree: {a} / {b}");
+    assert!(
+        a["due_date"].as_str().is_some_and(|d| d.starts_with("2026-12-31")),
+        "the due date did not land on its day: {a}"
+    );
+    assert_eq!(a["ref"], "main", "--ref did not land: {a}");
+
+    inst.gea([
+        "issue",
+        "edit",
+        &created.to_string(),
+        "--remove-deadline",
+        "--remove-ref",
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue edit --remove-deadline --remove-ref");
+    let a = read_issue(&repo, created);
+    assert!(a["due_date"].is_null(), "--remove-deadline left {a}");
+    assert_eq!(a["ref"], "", "--remove-ref left {a}");
+}

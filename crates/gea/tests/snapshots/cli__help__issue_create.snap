@@ -34,6 +34,12 @@ Options:
   -T <NAME>
           Start from a repository issue template, by name or file name
 
+      --deadline <DATE>
+          Due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
+
+      --ref <REF>
+          The branch or tag the issue refers to
+
       --recover <FILE>
           Restore a draft written by an earlier failed run
 

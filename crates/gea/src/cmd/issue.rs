@@ -29,6 +29,7 @@
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
 pub mod lock;
+pub mod meta;
 pub mod ops;
 pub mod shared;
 pub mod timeline;
@@ -158,6 +159,13 @@ pub struct CreateArgs {
     /// Start from a repository issue template, by name or file name
     #[arg(short = 'T', value_name = "NAME")]
     pub template: Option<String>,
+
+    #[command(flatten)]
+    pub deadline: meta::DeadlineArg,
+
+    /// The branch or tag the issue refers to
+    #[arg(long = "ref", value_name = "REF")]
+    pub issue_ref: Option<meta::IssueRef>,
 
     /// Restore a draft written by an earlier failed run
     #[arg(long, value_name = "FILE")]
@@ -314,6 +322,12 @@ pub struct EditArgs {
     /// Clear the milestone
     #[arg(long, conflicts_with = "milestone")]
     pub remove_milestone: bool,
+
+    #[command(flatten)]
+    pub deadline: meta::DeadlineEdit,
+
+    #[command(flatten)]
+    pub issue_ref: meta::RefEdit,
 }
 
 #[derive(Debug, ClapArgs)]

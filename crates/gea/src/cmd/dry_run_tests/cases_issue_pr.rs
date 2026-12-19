@@ -68,6 +68,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["issue", "edit", "4", "-R", "o/r", "--deadline", "2026-12-31"],
+        reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
+        git: checkout,
+    },
+    Case {
         argv: &["issue", "lock", "4", "5", "-R", "o/r", "-r", "resolved"],
         reads: &[("/api/v1/repos/o/r/issues/4", ISSUE), ("/api/v1/repos/o/r/issues/5", ISSUE_5)],
         git: checkout,
@@ -143,6 +148,11 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["pr", "edit", "5", "-R", "o/r", "--title", "new"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "edit", "5", "-R", "o/r", "--remove-deadline"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
         git: checkout,
     },
