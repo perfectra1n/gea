@@ -45,6 +45,12 @@ Options:
       --remove-assignee <USER>
           Remove an assignee. Repeatable; `@me` is you
 
+      --add-reviewer <USER|ORG/TEAM>
+          Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
+
+      --remove-reviewer <USER|ORG/TEAM>
+          Withdraw a review request from a user or an ORG/TEAM team. Repeatable; `@me` is you
+
   -m, --milestone <TITLE>
           Milestone, by title. An empty value clears it
 

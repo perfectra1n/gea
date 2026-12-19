@@ -60,10 +60,10 @@ use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
+use gitea_model::{CreatePullRequestOption, PullRequest};
 
 use super::common;
-use crate::args::{StateFilter, UserArg, resolve_users};
+use crate::args::{Principal, StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, BodyOpts, Emit, usage};
@@ -137,9 +137,9 @@ pub struct Args {
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
 
-    /// Request a review. Repeatable; `@me` is you
-    #[arg(short = 'r', long, value_name = "USER")]
-    pub reviewer: Vec<UserArg>,
+    /// Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
+    #[arg(short = 'r', long, value_name = "USER|ORG/TEAM")]
+    pub reviewer: Vec<Principal>,
 
     /// Do not let the base repository's maintainers push to the head branch
     #[arg(long, conflicts_with = "agit")]
@@ -208,6 +208,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if args.web {
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
+    // A team that cannot review here is refused before the pull request is opened.
+    super::reviewers::check(&api, &slug, &args.reviewer.iter().collect::<Vec<_>>()).await?;
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
@@ -238,7 +240,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         let _ = std::fs::remove_file(path);
     }
 
-    request_reviews(&api, args, &slug, &pr).await?;
+    // A dry run's AGit preview has no pull request to ask reviews of.
+    if pr.number.get() != 0 {
+        super::reviewers::request(&api, &slug, pr.number, &args.reviewer).await?;
+    }
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
 }
 
@@ -549,22 +554,6 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
         return Ok(head.clone());
     }
     support::resolve::current_branch(rt.git(), "-H/--head")
-}
-
-async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {
-    if args.reviewer.is_empty() || pr.number.get() == 0 {
-        return Ok(());
-    }
-    // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
-    // call that makes `-r` work at all — the kind of orchestration layer 3 exists for.
-    let body = PullReviewRequestOptions {
-        reviewers: Some(resolve_users(api, &args.reviewer).await?),
-        team_reviewers: Some(Vec::new()),
-    };
-    api.repo()
-        .create_pull_review_requests(&slug.owner, &slug.name, pr.number.get(), &body)
-        .await
-        .map(|_| ())
 }
 
 // ------------------------------------------------------------------------------------------ AGit

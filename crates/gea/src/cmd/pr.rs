@@ -36,6 +36,7 @@ pub mod files;
 pub mod list;
 pub mod merge;
 pub mod review;
+pub mod reviewers;
 pub mod state;
 pub mod threads;
 pub mod view;

@@ -28,7 +28,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
-use crate::args::{PrSelector, Switch, UserArg, resolve_users};
+use crate::args::{PrSelector, Principal, Switch, UserArg, resolve_users};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
@@ -322,6 +322,13 @@ pub struct EditArgs {
     #[arg(long, value_name = "USER")]
     pub remove_assignee: Vec<UserArg>,
 
+    /// Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
+    #[arg(long, value_name = "USER|ORG/TEAM")]
+    pub add_reviewer: Vec<Principal>,
+    /// Withdraw a review request from a user or an ORG/TEAM team. Repeatable; `@me` is you
+    #[arg(long, value_name = "USER|ORG/TEAM")]
+    pub remove_reviewer: Vec<Principal>,
+
     /// Milestone, by title. An empty value clears it
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
@@ -334,16 +341,19 @@ pub struct EditArgs {
 pub struct EditSets<'a> {
     labels: SetEdit<'a>,
     assignees: SetEdit<'a, UserArg>,
+    reviewers: SetEdit<'a, Principal>,
 }
 
 impl<'a> EditSets<'a> {
-    /// Refuse `--add-X v --remove-X v`, for labels and for assignees.
+    /// Refuse `--add-X v --remove-X v`, for labels, assignees and reviewers.
     pub fn check(args: &'a EditArgs) -> Result<Self> {
         let labels = SetEdit::new(&args.add_label, &args.remove_label);
         let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
+        let reviewers = SetEdit::new(&args.add_reviewer, &args.remove_reviewer);
         labels.validate("label", Compare::IgnoreCase)?;
         assignees.validate("assignee", Compare::IgnoreCase)?;
-        Ok(Self { labels, assignees })
+        reviewers.validate("reviewer", Compare::IgnoreCase)?;
+        Ok(Self { labels, assignees, reviewers })
     }
 }
 
@@ -354,8 +364,7 @@ pub async fn run_edit(
     sets: EditSets<'_>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let EditSets { labels, assignees } = sets;
-    let (updated, notes) = edit(rt, globals, args, labels, assignees).await?;
+    let (updated, notes) = edit(rt, globals, args, sets).await?;
     for line in &notes {
         support::note(rt.term(), line);
     }
@@ -366,19 +375,24 @@ pub async fn run_edit(
     emit.line(&updated.html_url)
 }
 
-/// `pr edit`'s work: resolve every flag, send the one `PATCH`, and answer the pull request as it
-/// now is with the notes about the edit (a `--remove-label` naming a label that is not attached).
-/// The notes come back only once every lookup has succeeded and the `PATCH` has too, so a
-/// refused edit prints no note about a change it never made.
+/// `pr edit`'s work: resolve every flag, send the one `PATCH` and the review requests, and
+/// answer the pull request as it now is with the notes about the edit (a `--remove-label`
+/// naming a label that is not attached). The notes come back only once every lookup has
+/// succeeded and every write has too, so a refused edit prints no note about a change it
+/// never made.
 async fn edit(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
-    labels: SetEdit<'_>,
-    assignees: SetEdit<'_, UserArg>,
+    sets: EditSets<'_>,
 ) -> Result<(PullRequest, Vec<String>)> {
+    let EditSets { labels, assignees, reviewers } = sets;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Every team named is checked before anything is written.
+    let named: Vec<&Principal> = reviewers.add.iter().chain(reviewers.remove).collect();
+    super::reviewers::check(&api, &found.slug, &named).await?;
+
     // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
     // an editor that discards the existing description is a trap, not a convenience.
     let supplied = args.body.resolve(rt, &found.pr.body)?;
@@ -459,13 +473,25 @@ async fn edit(
         body.insert("assignees".to_owned(), Value::from(names));
     }
 
-    if body.is_empty() {
+    if body.is_empty() && reviewers.is_empty() {
         return Err(usage(
             "no changes specified; see `gea pr edit --help` for settings".to_owned(),
         ));
     }
 
-    let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
+    let index = found.pr.number;
+    let mut updated = if body.is_empty() {
+        found.pr
+    } else {
+        patch(rt, &found.slug, found.index(), Value::Object(body)).await?
+    };
+    if !reviewers.is_empty() {
+        super::reviewers::request(&api, &found.slug, index, reviewers.add).await?;
+        super::reviewers::withdraw(&api, &found.slug, index, reviewers.remove).await?;
+        // Read again: neither review-request route answers with the pull request.
+        updated =
+            api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index.get()).await?;
+    }
     Ok((updated, notes))
 }
 
@@ -562,17 +588,14 @@ mod tests {
             seam::install(seam::Seam { transport: fake, git: testing::checkout });
             let globals = GlobalOpts::default();
             let line = Line::try_parse_from(argv).expect("parses");
-            let (labels, assignees) = (
-                SetEdit::new(&line.edit.add_label, &line.edit.remove_label),
-                SetEdit::new(&line.edit.add_assignee, &line.edit.remove_assignee),
-            );
+            let sets = EditSets::check(&line.edit).expect("no contradiction");
             let tokio = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("a runtime");
             let result = tokio.block_on(async {
                 let rt = Runtime::new(&globals)?;
-                edit(&rt, &globals, &line.edit, labels, assignees).await
+                edit(&rt, &globals, &line.edit, sets).await
             });
             seam::clear();
             result

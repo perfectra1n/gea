@@ -12,4 +12,10 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
         git: checkout,
     },
+    // Review requests are their own route, beside the PATCH.
+    Case {
+        argv: &["pr", "edit", "5", "-R", "o/r", "--add-reviewer", "bob"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
 ];
