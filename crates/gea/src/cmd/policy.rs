@@ -221,6 +221,9 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("secret list"),
     Reads::only("status"),
     Reads::only("stopwatch status"),
+    Reads::only("tag list"),
+    Reads::only("tag protection list"),
+    Reads::only("tag view"),
     Reads::only("team list"),
     Reads::only("team member list"),
     Reads::only("team repo list"),
@@ -315,6 +318,7 @@ pub const PAGED: &[&str] = &[
     "release list",
     "reaction list",
     "repo list",
+    "tag list",
     "webhook list",
 ];
 

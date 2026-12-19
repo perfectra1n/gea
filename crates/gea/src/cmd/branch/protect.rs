@@ -25,8 +25,8 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{BranchProtection, CreateBranchProtectionOption, EditBranchProtectionOption};
 
 use super::read::{pushers, rule_rows, rules};
-use crate::args::{Principal, RefName, Switch, YesArg, resolve_users};
-use crate::cmd::protection::{self, Rule, RulePattern};
+use crate::args::{Principal, RefName, Switch, YesArg};
+use crate::cmd::protection::{self, AllowListEdit, Rule, RulePattern};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, usage};
@@ -127,15 +127,6 @@ pub struct ProtectionChange<'a> {
     dismiss_stale: Switch,
 }
 
-/// The pushers of a change with `@me` resolved: logins and team names, to add and to remove.
-#[derive(Debug, Default)]
-pub struct Pushers {
-    add_users: Vec<String>,
-    remove_users: Vec<String>,
-    add_teams: Vec<String>,
-    remove_teams: Vec<String>,
-}
-
 impl<'a> ProtectionChange<'a> {
     /// The change the flags describe. No BRANCH and no `--pattern`, or the same value added and
     /// removed, is a usage error.
@@ -182,36 +173,27 @@ impl<'a> ProtectionChange<'a> {
         self.pushers.add.iter().chain(self.pushers.remove).collect()
     }
 
-    /// The pushers with `@me` resolved (one `GET /user` however many say it).
-    pub async fn pushers(&self, api: &Api) -> Result<Pushers> {
-        let side = async |list: &[Principal]| -> Result<(Vec<String>, Vec<String>)> {
-            let (users, teams) = Principal::split(list);
-            let users: Vec<crate::args::UserArg> = users.into_iter().cloned().collect();
-            Ok((
-                resolve_users(api, &users).await?,
-                teams.iter().map(|t| t.team().to_owned()).collect(),
-            ))
-        };
-        let (add_users, add_teams) = side(self.pushers.add).await?;
-        let (remove_users, remove_teams) = side(self.pushers.remove).await?;
-        Ok(Pushers { add_users, remove_users, add_teams, remove_teams })
+    /// The pushers with `@me` resolved.
+    pub async fn pushers(&self, api: &Api) -> Result<AllowListEdit> {
+        AllowListEdit::resolve(api, self.pushers).await
     }
 
     /// The body that creates a rule for `pattern`, with the defaults the module docs give.
     pub fn create_body(
         &self,
-        pushers: &Pushers,
+        pushers: &AllowListEdit,
         pattern: &RulePattern,
     ) -> CreateBranchProtectionOption {
-        let may_push = !(pushers.add_users.is_empty() && pushers.add_teams.is_empty());
+        let (users, teams) = pushers.apply(&[], &[]);
+        let may_push = !(users.is_empty() && teams.is_empty());
         let checks = !self.checks.add.is_empty();
         CreateBranchProtectionOption {
             rule_name: Some(pattern.to_string()),
             required_approvals: Some(self.approvals.map_or(DEFAULT_APPROVALS, i64::from)),
             enable_push: Some(may_push),
             enable_push_whitelist: Some(may_push),
-            push_whitelist_usernames: may_push.then(|| pushers.add_users.clone()),
-            push_whitelist_teams: may_push.then(|| pushers.add_teams.clone()),
+            push_whitelist_usernames: may_push.then_some(users),
+            push_whitelist_teams: may_push.then_some(teams),
             enable_status_check: Some(checks),
             status_check_contexts: checks.then(|| self.checks.add.to_vec()),
             block_on_rejected_reviews: self.block_on_rejected.get(),
@@ -224,7 +206,7 @@ impl<'a> ProtectionChange<'a> {
     /// from the rule's current one.
     pub fn edit_body(
         &self,
-        pushers: &Pushers,
+        pushers: &AllowListEdit,
         current: &BranchProtection,
     ) -> EditBranchProtectionOption {
         let mut body = EditBranchProtectionOption {
@@ -234,10 +216,8 @@ impl<'a> ProtectionChange<'a> {
             ..Default::default()
         };
         if !self.pushers.is_empty() {
-            let users = SetEdit::new(&pushers.add_users, &pushers.remove_users)
-                .apply(current.push_whitelist_usernames.clone(), Compare::IgnoreCase);
-            let teams = SetEdit::new(&pushers.add_teams, &pushers.remove_teams)
-                .apply(current.push_whitelist_teams.clone(), Compare::IgnoreCase);
+            let (users, teams) =
+                pushers.apply(&current.push_whitelist_usernames, &current.push_whitelist_teams);
             let may_push = !(users.is_empty() && teams.is_empty());
             body.enable_push = Some(may_push);
             body.enable_push_whitelist = Some(may_push);
@@ -315,7 +295,7 @@ async fn apply_one(
     api: &Api,
     slug: &RepoSlug,
     change: &ProtectionChange<'_>,
-    pushers: &Pushers,
+    pushers: &AllowListEdit,
     t: Target,
     emit: &mut Emit,
 ) -> Result<()> {
