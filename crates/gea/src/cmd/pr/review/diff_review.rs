@@ -136,7 +136,7 @@ fn hunk_start(text: &str) -> Option<(i64, i64)> {
 /// The path of a `---`/`+++` line: `a/src/x.rs` → `src/x.rs`, `/dev/null` → none. git ends a
 /// name containing a space with a tab, and quotes an unusual one.
 fn file_name(raw: &str) -> Option<String> {
-    let raw = crate::cmd::diff_view::unquote_path(raw.trim_end_matches('\t'));
+    let raw = crate::cmd::diff_view::marker_path(raw);
     if raw == "/dev/null" {
         return None;
     }
@@ -372,7 +372,8 @@ deleted file mode 100644
     #[test]
     fn c_quoted_paths_are_decoded() {
         assert_eq!(file_name(r#""b/caf\303\251.txt""#).as_deref(), Some("café.txt"));
-        assert_eq!(file_name("b/plain.txt\t").as_deref(), Some("plain.txt"));
+        assert_eq!(file_name("b/with space.txt\t").as_deref(), Some("with space.txt"));
+        assert_eq!(file_name("\"b/caf\\303\\251 x.txt\"\t").as_deref(), Some("café x.txt"));
         assert_eq!(file_name("/dev/null"), None);
     }
 }
