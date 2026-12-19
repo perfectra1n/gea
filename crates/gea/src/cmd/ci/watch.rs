@@ -21,7 +21,7 @@ use gitea_model::ActionWorkflowRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{WatchArgs, no_runs_error, no_runs_message, report, select};
+use super::{Shown, WatchArgs, no_runs_error, no_runs_message, report, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::run::{outcome, warn_if_actions_disabled};
 use crate::cmd::support::{self, Emit};
@@ -56,7 +56,9 @@ pub(super) async fn run(
             return Err(e);
         }
     };
-    report(rt, emit, globals, api, &resolved, &runs, &selected, poll.workflow).await
+    let shown =
+        Shown { resolved: &resolved, runs: &runs, selected: &selected, workflow: poll.workflow };
+    report(rt, emit, globals, api, &shown).await
 }
 
 /// What [`follow`]'s answer selects, or `CiNoRuns` (exit 8) when it selects nothing — the
