@@ -28,7 +28,7 @@ use anstyle::{AnsiColor, Style};
 use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
-    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase,
+    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, Proof,
     RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SignFailure, StepFailure, TargetsPhase,
     TlsProblem, TokenSource, UpgradeProblem, WarningFix,
 };
@@ -1939,11 +1939,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_cmd(again),
             )
         }
-        Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
-            .todo(Line::text(format!(
-                "to log in as {asked}, use a token {asked} created, or a key on {asked}'s account:"
-            )))
-            .todo(Line::text("").and_cmd(command("auth login", Some(host), None))),
+        Warning { fix: WarningFix::LogInAs { asked, host, with }, .. } => {
+            let login = |extra: &str| command(&format!("auth login{extra}"), Some(host), None);
+            match with {
+                Proof::Token => a
+                    .todo(Line::text(format!("to log in as {asked}, use a token {asked} created:")))
+                    .todo(Line::text("").and_cmd(login(""))),
+                Proof::SshKey => a
+                    .todo(Line::text(format!(
+                        "to log in as {asked}, sign with a key on {asked}'s account:"
+                    )))
+                    .todo(Line::text("").and_cmd(login(" --ssh-key ~/.ssh/id_ed25519"))),
+            }
+        }
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
@@ -1961,6 +1969,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("")
                     .and_cmd(command("auth login", Some(host), None)),
             ),
+        Warning { fix: WarningFix::SetAgain { key, host }, .. } => a
+            .todo(Line::text("set it again, if you want it:"))
+            .todo(Line::text("").and_cmd(command(&format!("config set {key} VALUE"), Some(host), None))),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
             .todo(Line::text("").and_cmd(command(
@@ -3807,6 +3818,7 @@ mod tests {
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
             SaveAsHttps { .. } => "SaveAsHttps",
             SetOrDropHeader { .. } => "SetOrDropHeader",
+            SetAgain { .. } => "SetAgain",
         }
     }
 
@@ -3831,7 +3843,7 @@ mod tests {
             },
             ReplaceAlias { file: "my aliases.toml".into() },
             CorrectAlias { name: "co".into(), file: "-".into() },
-            LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
             SetOneOf {
                 var: "GEA_CREDENTIAL_STORE".into(),
@@ -3839,6 +3851,7 @@ mod tests {
             },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
+            SetAgain { key: crate::config::InstanceKey::CaFile, host: "git.example.org".into() },
             SetOrDropHeader {
                 var: "PROXY_TOKEN".into(),
                 header: "x-proxy".into(),
@@ -3853,7 +3866,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 11, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 12, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -4175,14 +4188,30 @@ mod tests {
             "  correct co in what was read from stdin, then gea alias import -",
         );
         ends(
-            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
-            "  to log in as alice, use a token alice created, or a key on alice's account:\n  \
-             gea auth login --host git.example.org",
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::Token,
+            },
+            "  to log in as alice, use a token alice created:\n  gea auth login --host git.example.org",
+        );
+        ends(
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::SshKey,
+            },
+            "  to log in as alice, sign with a key on alice's account:\n  \
+             gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519",
         );
         // The host as one shell word, so the command pastes whatever the saved name is.
         ends(
-            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org/my gitea".into() },
-            "  to log in as alice, use a token alice created, or a key on alice's account:\n  \
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org/my gitea".into(),
+                with: Proof::Token,
+            },
+            "  to log in as alice, use a token alice created:\n  \
              gea auth login --host 'git.example.org/my gitea'",
         );
         ends(

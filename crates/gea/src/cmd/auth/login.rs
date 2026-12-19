@@ -7,7 +7,7 @@ use clap::Args as ClapArgs;
 use gitea_core::config::{Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
 use gitea_core::dry_run::shell_word;
 use gitea_core::error::render::command;
-use gitea_core::error::{ErrorKind, Result, TokenSource, WarningFix};
+use gitea_core::error::{ErrorKind, Proof, Result, TokenSource, WarningFix};
 use gitea_core::http::Connection;
 use gitea_core::types::Scope;
 
@@ -466,6 +466,8 @@ fn store_token(
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 
+        // Compared as the saved logins are looked up, exactly: `--login Alice` for alice is
+        // filed under `alice`, which a later `--login Alice` would not find, so it is said.
         if let Some(asked) = globals.login.as_deref()
             && asked != me.login
         {
@@ -579,22 +581,6 @@ fn read_stdin_token() -> Result<String> {
     }
 }
 
-/// What a login authenticates with, as [`login_ignored`] names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Proof {
-    Token,
-    SshKey,
-}
-
-impl Proof {
-    const fn noun(self) -> &'static str {
-        match self {
-            Self::Token => "token",
-            Self::SshKey => "SSH key",
-        }
-    }
-}
-
 /// The warning for `--login asked` given a credential that authenticates as `actual`: it is
 /// filed under `actual`, and one filed under `asked` is a token `asked` created.
 pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, proof: Proof) -> ErrorKind {
@@ -604,7 +590,7 @@ pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, proof: Pr
             "--login {asked} was ignored: this {what} belongs to {actual}, and a login is always \
              filed under the account it actually authenticates as"
         ),
-        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string() },
+        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string(), with: proof },
     }
 }
 

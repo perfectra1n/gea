@@ -417,6 +417,23 @@ pub enum SignFailure {
     Unreadable(String),
 }
 
+/// What a login authenticates with: a token, or an SSH key that signs its requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    Token,
+    SshKey,
+}
+
+impl Proof {
+    /// The credential, named in a sentence.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::SshKey => "SSH key",
+        }
+    }
+}
+
 /// Why the server refused a password, as opposed to rejecting it: each has its own way out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasicRefusal {
@@ -465,9 +482,10 @@ pub enum WarningFix {
     ReplaceAlias { file: String },
     /// An imported alias was refused: correct `name` in `file`, then import it again.
     CorrectAlias { name: String, file: String },
-    /// `gea auth login --login asked` was given a token that authenticates as someone else:
-    /// a token filed under `asked` is one `asked` created, logged in with on `host`.
-    LogInAs { asked: String, host: String },
+    /// `gea auth login --login asked` was given a credential (`with`) that authenticates as
+    /// someone else: one filed under `asked` is a token `asked` created, or a key on `asked`'s
+    /// account, logged in with on `host`.
+    LogInAs { asked: String, host: String, with: Proof },
     /// Environment variables gea reads that only the shell that set them can clear.
     Unset(Vec<String>),
     /// The environment variable `var` holds a value gea does not read: set it to one of
@@ -482,6 +500,9 @@ pub enum WarningFix {
     /// A configured header's value is `$var`, unset in this environment, so the header was not
     /// sent to `host`: export `var`, or drop `header` from the host's settings.
     SetOrDropHeader { var: String, header: String, host: String },
+    /// An instance setting `hosts.toml` holds in a form gea cannot use was dropped on load: set
+    /// `key` again for `host` if it is wanted.
+    SetAgain { key: crate::config::InstanceKey, host: String },
 }
 
 /// A single field-level complaint from a 422 response.

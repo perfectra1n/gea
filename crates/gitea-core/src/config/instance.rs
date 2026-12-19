@@ -23,7 +23,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::error::{Error, ErrorKind, Result, usage};
+use crate::error::{Error, ErrorKind, Result, WarningFix, usage};
 
 // ---------------------------------------------------------------------------- InstanceKey
 
@@ -147,13 +147,12 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
         let name = host.get("name").and_then(toml::Value::as_str).unwrap_or("?").to_owned();
         let mut drop = |table: &mut toml::Table, key: &str, k: InstanceKey, reason: &str| {
             table.remove(key);
-            warnings.push(ErrorKind::ConnectionSetting {
-                host: name.clone(),
-                key: k,
-                path: None,
-                reason: format!(
-                    "{reason} in hosts.toml; it is ignored, and dropped on the next save"
+            warnings.push(ErrorKind::Warning {
+                problem: format!(
+                    "the {k} setting for {name} in hosts.toml is ignored, and dropped on the \
+                     next save: {reason}"
                 ),
+                fix: WarningFix::SetAgain { key: k, host: name.clone() },
             });
         };
         match host.get("insecure").cloned() {
@@ -172,12 +171,29 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
         }
         // `config set` stores a path absolute; a relative one, hand-written, would be read
         // against wherever gea runs, and by git against the checkout: two different files.
+        let mut pair_broken = false;
         for k in [InstanceKey::CaFile, InstanceKey::ClientCert, InstanceKey::ClientKey] {
-            match host.get(k.as_str()).map(toml::Value::as_str) {
-                None => {}
-                Some(Some(p)) if Path::new(p).is_absolute() => {}
-                Some(Some(_)) => drop(host, k.as_str(), k, "it is not an absolute path"),
-                Some(None) => drop(host, k.as_str(), k, "it is not a file path"),
+            let why = match host.get(k.as_str()).map(toml::Value::as_str) {
+                None => continue,
+                Some(Some(p)) if Path::new(p).is_absolute() => continue,
+                Some(Some(_)) => "it is not an absolute path",
+                Some(None) => "it is not a file path",
+            };
+            drop(host, k.as_str(), k, why);
+            pair_broken |= matches!(k, InstanceKey::ClientCert | InstanceKey::ClientKey);
+        }
+        // A certificate without its key, or a key without its certificate, is no identity: the
+        // pair goes together, so the connection is built without one rather than refused.
+        if pair_broken {
+            for k in [InstanceKey::ClientCert, InstanceKey::ClientKey] {
+                if host.contains_key(k.as_str()) {
+                    drop(
+                        host,
+                        k.as_str(),
+                        k,
+                        "the other half of the client certificate was dropped",
+                    );
+                }
             }
         }
         let ssh_host = InstanceKey::SshHost;
@@ -451,13 +467,21 @@ impl FromStr for HeaderKey {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
+        let key = Self::named(s)?;
+        key.check()?;
+        Ok(key)
+    }
+}
+
+impl HeaderKey {
+    /// `s` as a name, unchecked but for being there: what removing a header takes, so one a hand
+    /// edit got wrong (reserved, or no valid name at all) can still be removed by name.
+    fn named(s: &str) -> Result<Self> {
         let name = s.trim();
         if name.is_empty() {
             return Err(usage("a header needs a name: \"Name: value\""));
         }
-        let key = Self(name.to_ascii_lowercase());
-        key.check()?;
-        Ok(key)
+        Ok(Self(name.to_ascii_lowercase()))
     }
 }
 
@@ -565,13 +589,15 @@ impl FromStr for HeaderSpec {
                 "{s:?} is not a header; write \"Name: value\", or \"Name:\" to remove one"
             )));
         };
-        let key: HeaderKey = name.parse()?;
         let value = value.trim();
+        if value.is_empty() {
+            return Ok(Self { key: HeaderKey::named(name)?, value: None });
+        }
+        let key: HeaderKey = name.parse()?;
         if value.contains(['\r', '\n']) {
             return Err(usage(format!("the value for {key} contains a line break")));
         }
-        let value = (!value.is_empty()).then(|| HeaderValueSpec::parse(value));
-        Ok(Self { key, value })
+        Ok(Self { key, value: Some(HeaderValueSpec::parse(value)) })
     }
 }
 
@@ -602,6 +628,19 @@ impl Headers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a header a hand edit got wrong (reserved, or not a valid name) that
+    /// `config set headers 'Name:'` refuses to remove, as it refuses to set it, leaving the
+    /// user only `config unset headers`, which takes the working ones with it.
+    #[test]
+    fn any_named_header_can_be_removed_but_only_a_valid_one_set() {
+        for name in ["Authorization", "x bad", "user-agent"] {
+            let spec: HeaderSpec = format!("{name}:").parse().unwrap();
+            assert!(spec.value.is_none(), "{name}");
+            assert!(format!("{name}: v").parse::<HeaderSpec>().is_err(), "{name}");
+        }
+        assert!(":".parse::<HeaderSpec>().is_err(), "a name is still needed");
+    }
 
     #[test]
     fn reserved_header_names_are_refused() {

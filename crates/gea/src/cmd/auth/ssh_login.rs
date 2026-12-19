@@ -12,13 +12,13 @@ use std::sync::Arc;
 
 use gitea_core::config::{Grant, HostEntry, SignerKey, StoredSigner};
 use gitea_core::dry_run::shell_word;
-use gitea_core::error::{Error, ErrorKind, Result, SignFailure};
+use gitea_core::error::{Error, ErrorKind, Proof, Result, SignFailure};
 use gitea_core::http::sign::key::LoadError;
 use gitea_core::http::sign::{AgentSigner, FileSigner, KeyId, SshSigner};
 use gitea_core::http::{Auth, Credentials as HttpCredentials};
 
 use super::common::{self, Setup};
-use super::login::{Args, Proof, Target, login_ignored};
+use super::login::{Args, Target, login_ignored};
 use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;

@@ -2408,7 +2408,7 @@ kind = "pat"
             .warnings()
             .iter()
             .filter_map(|w| match w {
-                ErrorKind::ConnectionSetting { key, .. } => Some(*key),
+                ErrorKind::Warning { fix: WarningFix::SetAgain { key, .. }, .. } => Some(*key),
                 _ => None,
             })
             .collect();
@@ -2429,6 +2429,15 @@ kind = "pat"
         );
         let h = load_text(&dir, &relative);
         assert!(h.get(&key).unwrap().settings.ca_file.is_none());
+        // A client certificate's pair goes together: a relative certificate takes its key with
+        // it, so the host connects without one rather than failing on a lone key.
+        let half = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\nclient_cert = \"me.pem\"\nclient_key = \"/k/me.key\"\n",
+        );
+        let h = load_text(&dir, &half);
+        let settings = &h.get(&key).unwrap().settings;
+        assert!(settings.client_cert.is_none() && settings.client_key.is_none(), "{settings:?}");
         // Text that is not a host[:port] is dropped the same way.
         let unparsed = V026.replace(
             "credential_store = \"file\"\n",
@@ -2439,7 +2448,10 @@ kind = "pat"
         assert!(
             h.warnings().iter().any(|w| matches!(
                 w,
-                ErrorKind::ConnectionSetting { key: InstanceKey::SshHost, .. }
+                ErrorKind::Warning {
+                    fix: WarningFix::SetAgain { key: InstanceKey::SshHost, .. },
+                    ..
+                }
             )),
             "{:?}",
             h.warnings()

@@ -483,7 +483,7 @@ mod tests {
                 "alice",
                 "bob",
                 &host,
-                crate::cmd::auth::login::Proof::Token,
+                gitea_core::error::Proof::Token,
             ),
             crate::cmd::auth::logout::token_still_exported(vec!["GEA_TOKEN".into()]),
             crate::cmd::config::unknown_keys(std::path::Path::new("/h/config.toml"), &["x".into()]),
@@ -526,11 +526,11 @@ mod tests {
                 "alice",
                 "bob",
                 &host,
-                crate::cmd::auth::login::Proof::Token,
+                gitea_core::error::Proof::Token,
             )),
             "warning: --login alice was ignored: this token belongs to bob, and a login is \
              always filed under the account it actually authenticates as\n\nwhat to do:\n  \
-             to log in as alice, use a token alice created, or a key on alice's account:\n  \
+             to log in as alice, use a token alice created:\n  \
              gea auth login --host git.example.org\n"
         );
         assert_eq!(
