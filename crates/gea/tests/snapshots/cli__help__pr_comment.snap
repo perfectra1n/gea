@@ -21,6 +21,22 @@ Options:
           Open the editor (see `gea help environment`); the first line becomes the title and the
           rest the body
 
+      --edit <COMMENT-ID>
+          Edit this comment instead of adding one: a comment id, as `view --comments` prints, not an
+          issue number
+
+      --edit-last
+          Edit your last comment here
+
+      --delete <COMMENT-ID>
+          Delete this comment: a comment id, as `view --comments` prints
+
+      --delete-last
+          Delete your last comment here
+
+      --yes
+          Skip the confirmation
+
   -h, --help
           Print help (see a summary with '-h')
 

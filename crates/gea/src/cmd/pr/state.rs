@@ -23,14 +23,14 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
-use gitea_core::{Error, ErrorKind, Result, http::Request, http::encode};
+use gitea_core::{Error, Result, http::Request, http::encode};
 use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::issue::meta::{self, DeadlineEdit, DependsEdit, ProjectsEdit};
-use crate::cmd::issue::{lock, shared, timeline};
+use crate::cmd::issue::{comment, lock, shared, timeline};
 use crate::cmd::support::follow_ups::{self, FollowUps};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
@@ -298,13 +298,17 @@ pub async fn run_ready(rt: &Runtime, globals: &GlobalOpts, args: &ReadyArgs) -> 
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Add a comment to a pull request.
+Add a comment to a pull request, or edit or delete one.
 
 Use -b for text, -F for a file (- for stdin), or -e to open an editor.
+--edit-last and --delete-last act on your own newest comment; --edit and
+--delete take a comment id.
 
   gea pr comment -b 'rebased onto main'
   gea pr comment 42 -F notes.md
-  gea pr comment 42 -e")]
+  gea pr comment 42 -e
+  gea pr comment 42 --edit-last -b 'rebased onto main, again'
+  gea pr comment 42 --delete 1234 --yes")]
 pub struct CommentArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -312,6 +316,9 @@ pub struct CommentArgs {
 
     #[command(flatten)]
     pub body: BodyOpts,
+
+    #[command(flatten)]
+    pub mode: comment::CommentMode,
 }
 
 pub async fn run_comment(
@@ -320,31 +327,17 @@ pub async fn run_comment(
     args: &CommentArgs,
     emit: &mut Emit,
 ) -> Result<()> {
+    // Refused before the pull request is looked up: a deletion given text is a typo, not a
+    // question for the server.
+    args.mode.validate(&args.body)?;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-
-    let supplied = args.body.resolve(rt, "")?;
-    let body = match supplied.body {
-        Some(b) if !b.trim().is_empty() => b,
-        _ if support::can_prompt(rt) => {
-            support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
-        }
-        _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
+    let on = comment::On {
+        slug: &found.slug,
+        index: found.pr.number,
+        thread: comment::Thread::PullRequest,
     };
-    if body.trim().is_empty() {
-        return Err(Error::new(ErrorKind::Cancelled));
-    }
-
-    let option = CreateIssueCommentOption { body };
-    let comment = api
-        .issue()
-        .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
-        .await?;
-
-    if emit.machine() {
-        return emit.json(&comment);
-    }
-    emit.line(&comment.html_url)
+    comment::run(rt, &api, on, &args.mode, &args.body, emit).await
 }
 
 // ------------------------------------------------------------------------------------------- edit

@@ -38,6 +38,17 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["issue", "comment", "4", "-R", "o/r", "--delete-last", "--yes"],
+        reads: &[
+            ("/api/v1/user", r#"{"login":"o"}"#),
+            (
+                "/api/v1/repos/o/r/issues/4/comments",
+                r#"[{"id":12,"body":"x","user":{"login":"o"}}]"#,
+            ),
+        ],
+        git: checkout,
+    },
+    Case {
         argv: &["issue", "create", "-R", "o/r", "--title", "t", "--body", "b"],
         reads: &[],
         git: checkout,
@@ -144,6 +155,18 @@ pub const CASES: &[Case] = &[
     Case {
         argv: &["pr", "comment", "5", "-R", "o/r", "-b", "hi"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "comment", "5", "-R", "o/r", "--edit-last", "-b", "x"],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/user", r#"{"login":"o"}"#),
+            (
+                "/api/v1/repos/o/r/issues/5/comments",
+                r#"[{"id":12,"body":"y","user":{"login":"o"}}]"#,
+            ),
+        ],
         git: checkout,
     },
     Case {

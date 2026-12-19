@@ -28,6 +28,7 @@
 //! `/issues/42/dependencies` is *what blocks 42*, `/issues/42/blocks` is *what 42 blocks*.
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
+pub mod comment;
 pub mod lock;
 pub mod meta;
 pub mod ops;
@@ -36,8 +37,9 @@ pub mod timeline;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::Result;
-use gitea_core::types::ids::{CommentId, IssueIndex};
+use gitea_core::types::ids::IssueIndex;
 
+use crate::cmd::support::BodyOpts;
 use crate::global::GlobalOpts;
 
 use crate::args::{IssueKind, StateFilter, TimeBound, UserArg, YesArg};
@@ -58,6 +60,7 @@ branches from issues.
   gea issue list -s all -l bug
   gea issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
   gea issue view 42 --comments
+  gea issue comment 42 --edit-last -b 'fixed the typo'
   gea issue edit 42 --add-label bug --remove-assignee @me
   gea issue edit 42 --deadline 2026-12-31 --add-project Roadmap --add-blocked-by 7
   gea issue close 42 43 44 -c 'duplicate of #41'
@@ -78,7 +81,7 @@ pub enum Cmd {
     Close(CloseArgs),
     /// Reopen one or more closed issues
     Reopen(TargetsArgs),
-    /// Add a comment to an issue
+    /// Add a comment to an issue, or edit or delete one
     Comment(CommentArgs),
     /// Change an issue's title, body, labels, assignees, milestone, due date, boards or dependencies
     // Boxed, as `create` is: the fields they share with `pr` make these the largest leaves,
@@ -263,22 +266,11 @@ pub struct CommentArgs {
     #[command(flatten)]
     pub target: TargetArgs,
 
-    /// Comment body
-    #[arg(short = 'b', long, value_name = "TEXT")]
-    pub body: Option<String>,
+    #[command(flatten)]
+    pub body: BodyOpts,
 
-    /// Read the comment from a file; '-' reads stdin
-    #[arg(short = 'F', long = "body-file", value_name = "FILE")]
-    pub body_file: Option<String>,
-
-    /// Compose the comment in the editor
-    #[arg(short = 'e', long)]
-    pub editor: bool,
-
-    /// Edit an existing comment instead of adding one. This is a comment id — a database id,
-    /// not an issue number — as printed by `gea issue view --comments`
-    #[arg(long, value_name = "COMMENT-ID", value_parser = crate::args::refusing::<CommentId>)]
-    pub edit: Option<CommentId>,
+    #[command(flatten)]
+    pub mode: comment::CommentMode,
 
     /// Open the issue in a browser to comment there
     #[arg(short = 'w', long)]
