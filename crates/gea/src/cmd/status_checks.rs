@@ -458,10 +458,16 @@ pub struct Required {
     patterns: Vec<(String, Glob)>,
     /// Status checks are on with no patterns: every reported check counts.
     all: bool,
+    /// The patterns the glob syntax cannot read. Gitea skips them, so they never match; when
+    /// no other pattern is left, nothing can satisfy the protection.
+    unreadable: Vec<String>,
 }
 
 /// The description of a row [`Required::apply`] adds for a pattern nothing matched yet.
 const NOT_REPORTED: &str = "waiting for this check to report";
+
+/// The description of a row [`Required::apply`] adds for a pattern Gitea cannot read.
+const UNREADABLE: &str = "not a pattern Gitea can read, so no check ever matches it";
 
 impl Required {
     /// `None` when the branch's protection does not require status checks. A pattern the glob
@@ -470,13 +476,16 @@ impl Required {
         if !branch.enable_status_check {
             return None;
         }
-        let patterns: Vec<(String, Glob)> = branch
-            .status_check_contexts
-            .iter()
-            .filter_map(|raw| Some((raw.clone(), Glob::new(raw).ok()?)))
-            .collect();
+        let mut patterns = Vec::new();
+        let mut unreadable = Vec::new();
+        for raw in &branch.status_check_contexts {
+            match Glob::new(raw) {
+                Ok(glob) => patterns.push((raw.clone(), glob)),
+                Err(_) => unreadable.push(raw.clone()),
+            }
+        }
         let all = branch.status_check_contexts.is_empty();
-        Some(Self { patterns, all })
+        Some(Self { patterns, all, unreadable })
     }
 
     /// The checks the protection requires: those a pattern matches, plus one pending row per
@@ -502,6 +511,14 @@ impl Required {
                 .map(|(raw, _)| not_reported(raw))
                 .collect();
             status.statuses.extend(missing);
+            if self.patterns.is_empty() {
+                // Every pattern is unreadable: Gitea matches nothing and will not merge, so each
+                // stays pending rather than the empty status reading as "no checks, go ahead".
+                status.statuses.extend(self.unreadable.iter().map(|raw| CommitStatus {
+                    description: UNREADABLE.to_owned(),
+                    ..not_reported(raw)
+                }));
+            }
         }
         status.total_count = i64::try_from(status.statuses.len()).unwrap_or(i64::MAX);
         status.state = match verdict(&status) {
@@ -1233,6 +1250,21 @@ mod tests {
         assert_eq!(s.state, CommitStatusState::Failure);
         let none = required.apply(status(Vec::new()));
         assert_eq!(verdict(&none), Verdict::Pending);
+    }
+
+    /// Bug this prevents: a protection whose every pattern is unreadable read as "no checks"
+    /// (exit 0) while Gitea matches nothing and refuses the merge. One unreadable pattern beside
+    /// a readable one is skipped, as Gitea skips it.
+    #[test]
+    fn required_with_only_unreadable_patterns_stays_pending() {
+        let required = Required::from_branch(&branch(true, &["ci/[build"])).expect("on");
+        let s = required.apply(status(vec![check("ci/build", "success")]));
+        assert_eq!(contexts(&s), [("ci/[build".to_owned(), "pending".to_owned())]);
+        assert_eq!(s.statuses[0].description, UNREADABLE);
+        assert_eq!(verdict(&s), Verdict::Pending);
+        let mixed = Required::from_branch(&branch(true, &["ci/[build", "ci/*"])).expect("on");
+        let s = mixed.apply(status(vec![check("ci/build", "success")]));
+        assert_eq!(verdict(&s), Verdict::Passed);
     }
 
     fn sha_n(n: u8) -> CommitSha {
