@@ -46,7 +46,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // produces output at all produces an Issue.
     let table = match &args.command {
         Cmd::Comment(_) => fields::FIELDS_COMMENT,
-        _ => fields::FIELDS_ISSUE,
+        Cmd::Create(_)
+        | Cmd::List(_)
+        | Cmd::View(_)
+        | Cmd::Close(_)
+        | Cmd::Reopen(_)
+        | Cmd::Edit(_)
+        | Cmd::Delete(_)
+        | Cmd::Pin(_)
+        | Cmd::Unpin(_)
+        | Cmd::Depends(_) => fields::FIELDS_ISSUE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());
