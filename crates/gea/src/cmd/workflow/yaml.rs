@@ -6,13 +6,14 @@
 //! *server* also parses would be a poor trade — a workflow's authority is Gitea's own parser,
 //! not ours. What this module extracts is used for **description only**: the workflow's display
 //! name, whether it can be dispatched (and with which inputs), and which runner labels its jobs
-//! ask for. Nothing here decides what gets sent to the server except the *list* of input names
-//! offered in a validation message, and a wrong answer there costs a slightly worse error, never
-//! a wrong request.
+//! ask for. No value read here is ever sent: `workflow run` uses the input *names*, types and
+//! options to ask and to check, and whether an input *declares* a default to leave it to the
+//! server, never the default's text.
 //!
 //! The scanner is therefore deliberately shallow and its limits are known:
 //!
-//! * indentation-based nesting only — no anchors, aliases, merge keys or multi-line scalars;
+//! * indentation-based nesting only — no anchors, aliases or merge keys; a multi-line scalar
+//!   (a block, or a quoted or plain value that goes on) is skipped, never read as keys;
 //! * inline flow sequences (`[a, b]`) are understood, flow *mappings* (`{a: 1}`) are not;
 //! * a `#` outside quotes starts a comment.
 //!
@@ -29,11 +30,12 @@ pub(crate) struct Input {
     pub name: String,
     pub kind: String,
     pub description: String,
+    /// The default as shown (`workflow view`), when its line holds all of it; empty for a block
+    /// scalar, a value with escapes, or one that goes on past its line. Never sent.
     pub default: String,
-    /// The file declares a default this scanner cannot read faithfully: a block scalar
-    /// (`default: |`), or a quoted one with escapes. `default` is then empty, and a caller that
-    /// cannot send the real value leaves the input out, so the server applies it.
-    pub default_unread: bool,
+    /// The file declares a default, readable here or not: the server applies it to an input
+    /// left out, so such an input is neither asked for nor missing.
+    pub default_declared: bool,
     pub required: bool,
     pub options: Vec<String>,
 }
@@ -42,11 +44,6 @@ impl Input {
     /// The type as it should be shown, defaulting the way the Actions schema does.
     pub(crate) fn kind_or_default(&self) -> &str {
         if self.kind.is_empty() { "string" } else { &self.kind }
-    }
-
-    /// A boolean input's declared default: `true` only when the file says so.
-    pub(crate) fn default_bool(&self) -> bool {
-        self.default.trim().eq_ignore_ascii_case("true")
     }
 }
 
@@ -100,19 +97,31 @@ pub(crate) fn parse(source: &str) -> Parsed {
     let mut options_at: Option<usize> = None;
     let mut runs_on_at: Option<usize> = None;
     let mut on_child_at: Option<usize> = None;
-    // A block scalar's key (`description: |`): the lines indented under it are its text, never
-    // keys, however much they look like `default: x` or `runs-on: y`.
-    let mut text_at: Option<usize> = None;
+    // A key whose value is on its line (`name: CI`, `description: |`, `default: "a`): a line
+    // indented deeper is that value going on (a block scalar's text, a quoted or plain scalar's
+    // continuation), never a key, however much it looks like `default: x` or `runs-on: y`.
+    // The column is the key's (after `- ` on a list item), and the owner is the input field the
+    // text belongs to, if any.
+    let mut text_at: Option<(usize, Option<&str>)> = None;
 
     for line in &lines {
-        if let Some(at) = text_at {
+        if let Some((at, owner)) = text_at {
             if line.indent > at {
+                let current = out.dispatch.as_mut().and_then(|inputs| inputs.last_mut());
+                if let Some(current) = current {
+                    match owner {
+                        Some("default") => current.default.clear(),
+                        Some("description") => current.description.clear(),
+                        _ => {}
+                    }
+                }
                 continue;
             }
             text_at = None;
         }
-        if line.key.is_some() && opens_block(line.value) {
-            text_at = Some(line.indent);
+        if line.key.is_some() && !line.value.is_empty() {
+            let column = if line.item.is_some() { line.indent + 2 } else { line.indent };
+            text_at = Some((column, None));
         }
         // Close every block this line has dedented out of. A single line can close several.
         for block in [
@@ -210,13 +219,18 @@ pub(crate) fn parse(source: &str) -> Parsed {
                 }
                 match line.key {
                     Some("type") => current.kind = scalar(line.value).to_owned(),
-                    Some("description") => {
-                        current.description = readable(line.value).unwrap_or_default().to_owned();
+                    // Each also owns what is indented under it, which may be its value
+                    // (`default:` with `"prod"` on the next line).
+                    Some(key @ ("description" | "default")) => {
+                        let shown = readable(line.value).unwrap_or_default().to_owned();
+                        if key == "default" {
+                            current.default = shown;
+                            current.default_declared = true;
+                        } else {
+                            current.description = shown;
+                        }
+                        text_at = Some((line.indent, Some(key)));
                     }
-                    Some("default") => match readable(line.value) {
-                        Some(v) => current.default = v.to_owned(),
-                        None => current.default_unread = true,
-                    },
                     Some("required") => current.required = scalar(line.value) == "true",
                     Some("options") => {
                         options_at = Some(line.indent);
@@ -321,7 +335,7 @@ fn readable(value: &str) -> Option<&str> {
     let unclosed =
         (v.starts_with('"') || v.starts_with('\'')) && (v.len() < 2 || !v.ends_with(&v[..1]));
     let escaped = (v.starts_with('"') && v.contains('\\'))
-        || (v.starts_with('\'') && v[1..].trim_end_matches('\'').contains("''"));
+        || (v.starts_with('\'') && v[1..].strip_suffix('\'').unwrap_or(&v[1..]).contains("''"));
     (!block && !escaped && !unclosed).then(|| scalar(v))
 }
 
@@ -384,20 +398,27 @@ jobs:
     #[test]
     fn a_default_this_scanner_cannot_read_is_marked_unread() {
         let p = parse(
-            "on:\n  workflow_dispatch:\n    inputs:\n      notes:\n        required: true\n        description: >-\n          long\n          default: staging\n          required: false\n        default: |\n          line one\n          type: boolean\n      open:\n        default: \"a long\n          value\"\n      quoted:\n        default: \"a\\tb\"\n      plain:\n        default: 'it''s'\n      ok:\n        default: \"fine\"\n",
+            "on:\n  workflow_dispatch:\n    inputs:\n      notes:\n        required: true\n        description: >-\n          long\n          default: staging\n          required: false\n        default: |\n          line one\n          type: boolean\n      open:\n        default: \"a long\n          value\"\n      quoted:\n        default: \"a\\tb\"\n      plain:\n        default: 'it''s'\n      ok:\n        default: \"fine\"\n      quoted_desc:\n        required: true\n        description: \"Pick the env;\n          default: staging\"\n      below:\n        default:\n          \"prod\"\n      plain_on:\n        default: deploy to\n          staging only\n",
         );
         let inputs = p.dispatch.unwrap();
         let by = |n: &str| inputs.iter().find(|i| i.name == n).unwrap();
-        assert!(by("notes").default_unread && by("notes").default.is_empty());
+        assert!(by("notes").default_declared && by("notes").default.is_empty());
         assert!(by("notes").description.is_empty());
         // A block's text is never read as the input's keys.
         assert!(by("notes").required, "{:?}", by("notes"));
         assert_eq!(by("notes").kind, "");
-        assert!(by("open").default_unread, "{:?}", by("open"));
-        assert!(by("quoted").default_unread);
-        assert!(by("plain").default_unread);
-        assert!(!by("ok").default_unread);
+        assert!(by("open").default_declared && by("open").default.is_empty(), "{:?}", by("open"));
+        assert!(by("quoted").default_declared && by("quoted").default.is_empty());
+        assert!(by("plain").default_declared && by("plain").default.is_empty());
+        assert!(by("ok").default_declared);
         assert_eq!(by("ok").default, "fine");
+        // A quoted description going on is text: it declares no default.
+        assert!(!by("quoted_desc").default_declared, "{:?}", by("quoted_desc"));
+        assert!(by("quoted_desc").required);
+        // A default on the line below its key is declared, and not shown.
+        assert!(by("below").default_declared && by("below").default.is_empty());
+        // A plain default that goes on is not shown cut short.
+        assert!(by("plain_on").default_declared && by("plain_on").default.is_empty());
     }
 
     #[test]

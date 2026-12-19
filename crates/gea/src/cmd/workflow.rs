@@ -579,18 +579,16 @@ const INPUT_FLAG: support::interact::Needed<'static> =
 /// pre-filled, since Enter would then send something other than the file's default.
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
-        // `prompt_inputs` never asks for an input whose default it could not pre-fill as is.
-        let default = Some(input.default.as_str()).filter(|d| !d.is_empty());
+        // `prompt_inputs` asks only for inputs with no default, so there is none to pre-fill.
         let help = Some(defang_line(&input.description)).filter(|d| !d.is_empty());
         let name = defang_line(&input.name);
-        support::interact::ask_with_help(INPUT_FLAG, &name, default, help.as_deref())
+        support::interact::ask_with_help(INPUT_FLAG, &name, None, help.as_deref())
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
-        let start = input.options.iter().position(|o| *o == input.default).unwrap_or(0);
         let shown: Vec<String> = input.options.iter().map(|o| defang_line(o)).collect();
         let name = defang_line(&input.name);
-        let chosen = support::interact::select_from(INPUT_FLAG, &name, &shown, start)?;
+        let chosen = support::interact::select(INPUT_FLAG, &name, &shown)?;
         input
             .options
             .get(chosen)
@@ -600,13 +598,14 @@ impl Asker for Terminal {
 
     fn yes_no(&self, input: &yaml::Input) -> Result<bool> {
         let name = defang_line(&input.name);
-        support::interact::ask_yes_no_or(INPUT_FLAG, &name, input.default_bool())
+        support::interact::ask_yes_no(INPUT_FLAG, &name)
     }
 }
 
 /// Ask for the inputs the command line did not give: every missing *required* input, or every
-/// declared input when none was given at all. A choice is picked, a boolean is yes or no, and
-/// anything else is text with its default pre-filled.
+/// declared input when none was given at all — except an input the file gives a default, which is
+/// left out so the server applies the file's own default (the scanner's reading of it is for
+/// display, never sent). A choice is picked, a boolean is yes or no, and anything else is text.
 pub(crate) fn prompt_inputs(
     declared: &[yaml::Input],
     given: &mut BTreeMap<String, String>,
@@ -617,10 +616,7 @@ pub(crate) fn prompt_inputs(
         if given.contains_key(&input.name) || !(input.required || ask_all) {
             continue;
         }
-        // A default that cannot be offered as it is (a block scalar, escapes, text defanging
-        // would change) is left to the server, which applies the file's own: asked, Enter
-        // would send something else.
-        if input.default_unread || defang_line(&input.default) != input.default {
+        if input.default_declared {
             continue;
         }
         let value = match input.kind_or_default() {
@@ -745,10 +741,9 @@ fn check_inputs(
     // a round trip that ended in the same refusal. Reporting before the request is the whole
     // point of this function, and it is only worth anything if it reports all of it at once.
     // A required input with a default is not missing: the server applies the default.
-    let has_default = |i: &yaml::Input| !i.default.is_empty() || i.default_unread;
     let missing: Vec<&yaml::Input> = declared
         .iter()
-        .filter(|i| i.required && !has_default(i) && !given.contains_key(&i.name))
+        .filter(|i| i.required && !i.default_declared && !given.contains_key(&i.name))
         .collect();
     match missing.as_slice() {
         [] => {}
@@ -1271,17 +1266,6 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: Enter at a boolean input's prompt sending `false` over a declared
-    /// `default: true`.
-    #[test]
-    fn a_boolean_inputs_default_is_read_from_the_file() {
-        let input = |default: &str| yaml::Input { default: default.into(), ..Default::default() };
-        assert!(input("true").default_bool());
-        assert!(input("True").default_bool());
-        assert!(!input("false").default_bool());
-        assert!(!input("").default_bool());
-    }
-
     #[test]
     fn prompt_inputs_asks_only_for_missing_required_ones() {
         let input = |name: &str, kind: &str, required: bool, options: &[&str]| yaml::Input {
@@ -1308,9 +1292,9 @@ mod tests {
         assert_eq!(given["env"], "prod");
         assert_eq!(given["dry"], "true");
 
-        // A default that cannot be offered as it is goes unasked and unsent: the server applies
-        // the file's own.
-        let unread = yaml::Input { default_unread: true, ..input("notes", "", true, &[]) };
+        // An input with a default goes unasked and unsent: the server applies the file's own,
+        // which is the one value Enter could not get wrong.
+        let unread = yaml::Input { default_declared: true, ..input("notes", "", true, &[]) };
         let mut given = BTreeMap::new();
         prompt_inputs(&[unread], &mut given, &Scripted).unwrap();
         assert!(given.is_empty(), "{given:?}");
