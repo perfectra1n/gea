@@ -314,7 +314,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Delete(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
                 // An id is acted on as typed: the delete is what finds a missing one.
-                let plan = Plan::resolve(&[a.id], async |id: &HookId| Ok(*id)).await?;
+                let plan = Plan::resolve(&[a.id], async |id: &HookId| Ok(*id), |id| *id).await?;
                 plan.confirm(a.yes, |id| format!("delete webhook {id} on {target}"))?;
                 plan.run(async |id| {
                     delete(&api, &target, id).await?;
