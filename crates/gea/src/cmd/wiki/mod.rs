@@ -868,3 +868,100 @@ mod tests {
         assert_eq!(shell_word("it's"), "'it'\\''s'");
     }
 }
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+    use gitea_core::http::transport::Canned;
+
+    const PAGES: &str = r#"[
+      {"title":"Home","sub_url":"Home","html_url":"https://git.example.org/them/proj/wiki/Home",
+       "last_commit":{"sha":"0123456789abcdef","message":"Add a home page\n\nmore",
+                      "author":{"name":"alice","email":"a@example.invalid",
+                                "date":"2026-09-10T09:15:00+00:00"}}}
+    ]"#;
+    const REVISIONS: &str = r#"{"count":5,"commits":[
+      {"sha":"0123456789abcdef","message":"Add a home page\n\nmore",
+       "author":{"name":"alice","email":"a@example.invalid","date":"2026-09-10T09:15:00+00:00"}}]}"#;
+
+    fn page() -> String {
+        serde_json::json!({
+            "title": "Home",
+            "content_base64": super::b64::encode("# Wiki\n\n- one\n"),
+            "commit_count": 3,
+            "html_url": "https://git.example.org/them/proj/wiki/Home",
+            "sub_url": "Home",
+            "sidebar": "",
+            "footer": "",
+            "last_commit": {
+                "sha": "0123456789abcdef",
+                "message": "Add a home page",
+                "author": {"name": "alice", "email": "a@example.invalid",
+                           "date": "2026-09-10T09:15:00+00:00"}
+            }
+        })
+        .to_string()
+    }
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty lists, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/repos/them/proj/wiki/pages", t::one_page(PAGES));
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/empty/wiki/pages", t::one_page("[]"));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/them/proj/wiki/page/Home", Canned::json(200, page()));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/them/proj/wiki/revisions/Home",
+            Canned::json(200, REVISIONS),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/them/proj/wiki/revisions/Empty",
+            Canned::json(200, r#"{"count":0,"commits":[]}"#),
+        );
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/them/proj/wiki/new", Canned::json(201, page()));
+        let r = ["-R", "them/proj"];
+        let line = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter().copied().chain(r.iter().copied()).collect()
+        };
+        let runs = [
+            line(&["wiki", "list"]),
+            line(&["wiki", "list", "--json", "title,sub_url"]),
+            line(&["wiki", "list", "--jq", ".[].title"]),
+            line(&["wiki", "list", "--json"]),
+            vec!["wiki", "list", "-R", "them/empty"],
+            vec!["wiki", "list", "-R", "them/empty", "--json", "title"],
+            line(&["wiki", "view", "Home"]),
+            line(&["wiki", "view", "Home", "--json"]),
+            line(&["wiki", "view", "Home", "--json", "title"]),
+            line(&["wiki", "view", "Home", "--jq", "."]),
+            line(&["wiki", "view", "Home", "--meta"]),
+            line(&["wiki", "view", "Home", "--meta", "--json", "title,commit_count"]),
+            line(&["wiki", "view", "Home", "--meta", "--jq", ".sub_url"]),
+            line(&["wiki", "view", "Home", "--meta", "--json"]),
+            line(&["wiki", "revisions", "Home"]),
+            line(&["wiki", "revisions", "Home", "--json", "sha"]),
+            line(&["wiki", "revisions", "Home", "--jq", ".[].message"]),
+            line(&["wiki", "revisions", "Home", "--json"]),
+            line(&["wiki", "revisions", "Empty"]),
+            line(&["wiki", "revisions", "Empty", "--json", "sha"]),
+            line(&["wiki", "create", "Home", "-b", "x"]),
+            line(&["wiki", "create", "Home", "-b", "x", "--json", "title"]),
+            line(&["wiki", "create", "Home", "-b", "x", "--jq", ".html_url"]),
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        insta::assert_snapshot!(t::output_report(
+            &runs,
+            &Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo
+        ));
+    }
+}
