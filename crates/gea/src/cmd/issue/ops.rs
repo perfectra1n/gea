@@ -855,16 +855,18 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     patch.due = a.deadline.change();
     patch.r#ref = a.issue_ref.change();
 
-    let notes = edit_labels(cx, a, &mut current).await?;
+    let (notes, relabelled) = edit_labels(cx, a, &mut current).await?;
 
     let n = a.target.number;
-    let (mut issue, what) = if patch.is_empty() {
-        (shared::get_issue(&cx.api, cx.repo()?, n).await?, format!("issue #{n} was found"))
+    let mut issue = if patch.is_empty() {
+        shared::get_issue(&cx.api, cx.repo()?, n).await?
     } else {
-        (
-            shared::patch_issue(&cx.api, cx.repo()?, n, &patch).await?,
-            format!("issue #{n} was updated"),
-        )
+        shared::patch_issue(&cx.api, cx.repo()?, n, &patch).await?
+    };
+    // A label change is a write too, so an edit of only labels and boards is "updated".
+    let what = match (patch.is_empty(), relabelled) {
+        (true, false) => format!("issue #{n} was found"),
+        (false, _) | (true, true) => format!("issue #{n} was updated"),
     };
     let mut steps = FollowUps::new(what, cx.carried.clone());
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
@@ -973,15 +975,17 @@ async fn edited_assignees(
 /// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
 /// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
 /// resolved before the first write, so a typo in the second name changes nothing. Answers the
-/// notes about the edit, for the caller to print once its last write has gone through.
-async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Vec<String>> {
+/// notes about the edit, for the caller to print once its last write has gone through, and
+/// whether a label was written.
+async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<(Vec<String>, bool)> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     if labels.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let attached = current.get(cx).await?.labels.clone();
     let (change, notes) =
         support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+    let wrote = !change.add.is_empty() || !change.remove.is_empty();
     if !change.add.is_empty() {
         shared::add_labels(cx, a.target.number, &change.add).await?;
     }
@@ -991,7 +995,7 @@ async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Vec
             .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
             .await?;
     }
-    Ok(notes)
+    Ok((notes, wrote))
 }
 
 /// The issue as the server has it now, read at most once and only when a flag needs it.
@@ -2191,6 +2195,46 @@ mod tests {
         assert_eq!(failed[0].0, "read issue #1 again to show it");
         assert!(retry.is_empty(), "{retry:?}");
         assert!(out.contains("#1"), "the patched issue is still shown: {out}");
+    }
+
+    /// Bug this prevents: a partly-done edit of only labels and dependencies headed "issue #1
+    /// was found", hiding that its labels had changed.
+    #[test]
+    fn a_partly_done_edit_that_changed_labels_says_updated() {
+        let issue = |n: i64| {
+            Canned::json(
+                200,
+                format!(r#"{{"number":{n},"title":"t{n}","state":"open","labels":[]}}"#),
+            )
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(c, r#"[{"id":2,"name":"bug"}]"#)
+        });
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(200, r#"[{"id":2,"name":"bug"}]"#),
+        );
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--add-label", "bug", "--add-blocks", "9"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was updated");
     }
 
     /// One number on both sides of a pair, or the issue itself, is refused before any request.
