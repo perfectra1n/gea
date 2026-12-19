@@ -52,7 +52,8 @@ pub(super) async fn run(
         .map(|log| shape(log, &args.shape, &[]))
         .collect();
     let text = assemble(&picked, &logs);
-    emit.text(&for_terminal(&{ *emit.term() }, &text))
+    let term = *emit.term();
+    emit.text(&for_terminal(&term, &text))
 }
 
 fn bare<'a>(selected: &[&'a ActionWorkflowRun]) -> Vec<RunView<'a>> {
