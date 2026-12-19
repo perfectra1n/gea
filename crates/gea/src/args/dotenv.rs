@@ -1,0 +1,116 @@
+//! `NAME=value` files, as `--env-file` reads them.
+//!
+//! The dialect is the common subset of what `docker --env-file`, `gh secret set --env-file` and
+//! the dotenv libraries accept: blank lines and `#` comments are skipped, an `export ` prefix is
+//! allowed, a value may be bare, `'single quoted'` (taken literally) or `"double quoted"` (with
+//! `\n`, `\t`, `\"` and `\\` escapes). A line that is none of these is refused with its number,
+//! rather than half-read: a secret set from a misread line is worse than no secret.
+
+use super::Refusal;
+
+/// Every `NAME=value` of a file, in file order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DotEnv(pub Vec<(String, String)>);
+
+/// Read `text` as a dotenv file.
+pub fn parse_dotenv(text: &str) -> Result<DotEnv, Refusal> {
+    let mut pairs = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let refuse = |why: &str| Refusal::new(format!("line {}: {why}", n + 1));
+        let Some((name, rest)) = line.split_once('=') else {
+            return Err(refuse("expected NAME=value"));
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(refuse("the name before `=` is empty"));
+        }
+        pairs.push((name.to_owned(), value(rest.trim()).map_err(|why| refuse(&why))?));
+    }
+    Ok(DotEnv(pairs))
+}
+
+/// A value: quoted, or bare up to a ` #` comment.
+fn value(rest: &str) -> Result<String, String> {
+    if let Some(inner) = rest.strip_prefix('\'') {
+        let (body, after) = inner.split_once('\'').ok_or("a single quote is not closed")?;
+        trailing(after)?;
+        return Ok(body.to_owned());
+    }
+    if let Some(inner) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    trailing(chars.as_str())?;
+                    return Ok(out);
+                }
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other @ ('"' | '\\')) => out.push(other),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                other => out.push(other),
+            }
+        }
+        return Err("a double quote is not closed".to_owned());
+    }
+    let bare = rest.split_once(" #").map_or(rest, |(v, _)| v);
+    Ok(bare.trim_end().to_owned())
+}
+
+/// After a closing quote only a comment may follow.
+fn trailing(after: &str) -> Result<(), String> {
+    let after = after.trim();
+    if after.is_empty() || after.starts_with('#') {
+        Ok(())
+    } else {
+        Err(format!("unexpected {after:?} after the closing quote"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_parses_quotes_exports_comments_and_refuses_bad_lines() {
+        let text = "\
+# a comment
+
+TOKEN=abc123
+export REGION = eu-west # where
+LITERAL='a \\n stays'
+DOUBLE=\"two\\nlines \\\"quoted\\\"\"
+EMPTY=
+";
+        let DotEnv(pairs) = parse_dotenv(text).unwrap();
+        let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("TOKEN"), Some("abc123"));
+        assert_eq!(get("REGION"), Some("eu-west"));
+        assert_eq!(get("LITERAL"), Some("a \\n stays"));
+        assert_eq!(get("DOUBLE"), Some("two\nlines \"quoted\""));
+        assert_eq!(get("EMPTY"), Some(""));
+
+        for (bad, line) in [
+            ("A=1\nno equals here\n", "line 2"),
+            ("=value\n", "line 1"),
+            ("A='open\n", "line 1"),
+            ("A=\"open\n", "line 1"),
+            ("A='x' y\n", "line 1"),
+        ] {
+            let err = parse_dotenv(bad).unwrap_err();
+            assert!(err.to_string().starts_with(line), "{bad:?}: {err}");
+        }
+    }
+}

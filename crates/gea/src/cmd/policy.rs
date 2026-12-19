@@ -282,6 +282,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("user view"),
     Reads::only("variable get"),
     Reads::only("variable list"),
+    Reads::only("variable view"),
     Reads::only("webhook list"),
     Reads::only("webhook view"),
     Reads::only("wiki list"),

@@ -20,8 +20,9 @@ use gitea_core::error::Result;
 use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 
 use crate::args::YesArg;
-use crate::cmd::secret::{Scope, ScopeArgs};
+use crate::cmd::secret::{self, Scope, ScopeArgs};
 use crate::cmd::support;
+use crate::cmd::support::render::fact;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -39,6 +40,8 @@ pub enum Cmd {
     List(ListArgs),
     /// Print one variable's value
     Get(GetArgs),
+    /// Show one variable: its value and its description
+    View(GetArgs),
     /// Create or update a variable
     Set(SetArgs),
     /// Delete a variable
@@ -63,8 +66,8 @@ pub struct GetArgs {
 #[derive(Debug, ClapArgs)]
 pub struct SetArgs {
     /// The variable's name
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    #[arg(value_name = "NAME", required_unless_present = "env_file")]
+    pub name: Option<String>,
     /// The value. Omit it to read one from stdin
     #[arg(value_name = "VALUE")]
     pub value: Option<String>,
@@ -73,6 +76,13 @@ pub struct SetArgs {
     /// Read the value from a file; `-` means stdin
     #[arg(short = 'F', long = "body-file", value_name = "FILE", conflicts_with = "value")]
     pub body_file: Option<support::FileArg>,
+    /// Set every NAME=value of a dotenv file; `-` reads stdin
+    #[arg(short = 'f', long = "env-file", value_name = "FILE",
+          conflicts_with_all = ["name", "value", "body_file"])]
+    pub env_file: Option<support::FileArg>,
+    /// A description shown next to the name. Kept as it is when left out
+    #[arg(short = 'd', long, value_name = "TEXT")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -95,6 +105,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::Get(a) => get(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
             Cmd::Set(a) => set(rt, globals, &api, a).await,
             Cmd::Delete(a) => delete(rt, globals, &api, a).await,
         }
@@ -104,7 +115,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => FieldTable::Op("getRepoVariablesList"),
-        Cmd::Get(_) => FieldTable::Op("getRepoVariable"),
+        Cmd::Get(_) | Cmd::View(_) => FieldTable::Op("getRepoVariable"),
         Cmd::Set(_) | Cmd::Delete(_) => FieldTable::Prose(
             "this command reports what it changed on stderr and prints no document",
         ),
@@ -160,38 +171,91 @@ async fn get(
     )
 }
 
+/// `variable view`: the name, the value and the description.
+async fn view(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &GetArgs,
+) -> Result<()> {
+    let scope = args.scope.resolve(rt, globals)?;
+    let var = fetch(api, &scope, &args.name).await?;
+    emit.detail(
+        support::to_value(&var)?,
+        vec![
+            fact("name", &var.name),
+            fact("value", &var.data),
+            fact("description", support::render::dash(&var.description)),
+            fact("scope", scope.to_string()),
+        ],
+    )
+}
+
 async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    let value = read_value(args)?;
+    let description = args.description.as_deref();
+    if let Some(file) = &args.env_file {
+        let pairs = secret::read_env_file(file)?;
+        return secret::set_each(&pairs, async |name, value| {
+            let verb = upsert(api, &scope, name, value.to_owned(), description).await?;
+            support::note(rt.term(), &format!("{verb} {name} for {scope}"));
+            Ok(())
+        })
+        .await;
+    }
+    let Some(name) = args.name.as_deref() else {
+        return Err(support::usage("pass the variable's NAME, or --env-file"));
+    };
+    let value = read_value(name, args)?;
+    let verb = upsert(api, &scope, name, value, description).await?;
+    support::note(rt.term(), &format!("{verb} {name} for {scope}"));
+    Ok(())
+}
 
-    // Upsert. Gitea has two routes and no idempotent one, so ask first: `POST` on an existing
-    // variable answers "variable already exists" and `PUT` on a missing one answers 404, and
-    // neither message tells the user anything they can act on.
-    let exists = fetch(api, &scope, &args.name).await.is_ok();
-    if exists {
-        let body = UpdateVariableOption { name: Some(args.name.clone()), value, description: None };
-        match &scope {
-            Scope::Repo(slug) => {
-                api.repo().update_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
+/// Create or update one variable; `created` or `updated`.
+///
+/// Gitea has two routes and no idempotent one, so ask first: `POST` on an existing variable
+/// answers "variable already exists" and `PUT` on a missing one answers 404, and neither message
+/// tells the user anything they can act on. The answer also carries the description, which an
+/// update without `-d` sends back: Gitea replaces it with whatever the request carries.
+async fn upsert(
+    api: &Api,
+    scope: &Scope,
+    name: &str,
+    value: String,
+    description: Option<&str>,
+) -> Result<&'static str> {
+    match fetch(api, scope, name).await {
+        Ok(existing) => {
+            let kept = Some(existing.description).filter(|d| !d.is_empty());
+            let body = UpdateVariableOption {
+                name: Some(name.to_owned()),
+                value,
+                description: description.map(str::to_owned).or(kept),
+            };
+            match scope {
+                Scope::Repo(slug) => {
+                    api.repo().update_repo_variable(&slug.owner, &slug.name, name, &body).await?
+                }
+                Scope::Org(org) => api.org().update_org_variable(org, name, &body).await?,
+                Scope::User => api.user().update_user_variable(name, &body).await?,
             }
-            Scope::Org(org) => api.org().update_org_variable(org, &args.name, &body).await?,
-            Scope::User => api.user().update_user_variable(&args.name, &body).await?,
+            Ok("updated")
         }
-    } else {
-        let body = CreateVariableOption { value, description: None };
-        match &scope {
-            Scope::Repo(slug) => {
-                api.repo().create_repo_variable(&slug.owner, &slug.name, &args.name, &body).await?
+        Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
+        Err(_) => {
+            let body = CreateVariableOption { value, description: description.map(str::to_owned) };
+            match scope {
+                Scope::Repo(slug) => {
+                    api.repo().create_repo_variable(&slug.owner, &slug.name, name, &body).await?
+                }
+                Scope::Org(org) => api.org().create_org_variable(org, name, &body).await?,
+                Scope::User => api.user().create_user_variable(name, &body).await?,
             }
-            Scope::Org(org) => api.org().create_org_variable(org, &args.name, &body).await?,
-            Scope::User => api.user().create_user_variable(&args.name, &body).await?,
+            Ok("created")
         }
     }
-    support::note(
-        rt.term(),
-        &format!("{} {} for {scope}", if exists { "updated" } else { "created" }, args.name),
-    );
-    Ok(())
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
@@ -230,7 +294,7 @@ async fn fetch(api: &Api, scope: &Scope, name: &str) -> Result<ActionVariable> {
 ///
 /// Unlike a secret this is not sensitive, so there is no hidden prompt — and unlike a secret it
 /// takes a positional `VALUE`, matching `gh variable set NAME VALUE`.
-fn read_value(args: &SetArgs) -> Result<String> {
+fn read_value(name: &str, args: &SetArgs) -> Result<String> {
     if let Some(v) = &args.value {
         return Ok(v.clone());
     }
@@ -243,8 +307,7 @@ fn read_value(args: &SetArgs) -> Result<String> {
         // what to pass instead of waiting.
         None => support::value_file::read_piped(
             &format!(
-                "no value for {}: pass it as an argument, with --body-file <path>, or on stdin",
-                args.name
+                "no value for {name}: pass it as an argument, with --body-file <path>, or on stdin"
             ),
             shape,
         ),
@@ -272,10 +335,12 @@ mod tests {
 
     fn set_args(value: Option<&str>) -> SetArgs {
         SetArgs {
-            name: "REGISTRY".to_owned(),
+            name: Some("REGISTRY".to_owned()),
             value: value.map(str::to_owned),
             scope: ScopeArgs { org: None, user: false },
             body_file: None,
+            env_file: None,
+            description: None,
         }
     }
 
@@ -405,7 +470,7 @@ mod tests {
 
     #[test]
     fn a_value_comes_from_the_argument_or_a_file() {
-        assert_eq!(read_value(&set_args(Some("ghcr.io"))).unwrap(), "ghcr.io");
+        assert_eq!(read_value("REGISTRY", &set_args(Some("ghcr.io"))).unwrap(), "ghcr.io");
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v.txt");
@@ -413,7 +478,60 @@ mod tests {
         let mut args = set_args(None);
         args.body_file = Some(support::FileArg::Path(path));
         // The trailing newline `echo` (or an editor) added is not part of the value.
-        assert_eq!(read_value(&args).unwrap(), "ghcr.io");
+        assert_eq!(read_value("REGISTRY", &args).unwrap(), "ghcr.io");
+    }
+
+    /// Bug this prevents: `variable set X v2` clearing the description `-d` gave it, because
+    /// Gitea replaces it with whatever the request carries.
+    #[test]
+    fn description_is_sent_and_preserved_on_update() {
+        use crate::cmd::support::testing as t;
+        let path = "/api/v1/repos/o/r/actions/variables/REGION";
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            path,
+            Canned::json(200, r#"{"name":"REGION","data":"eu","description":"where"}"#),
+        );
+        let fake = Arc::new(t::on(fake, "PUT", path, Canned::new(204)));
+        let (result, _) = t::run_captured(
+            &["variable", "set", "REGION", "us", "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        let sent = t::body(&fake, "PUT", path);
+        assert_eq!(
+            (sent["value"].as_str(), sent["description"].as_str()),
+            (Some("us"), Some("where"))
+        );
+
+        let fake = t::on(t::transport(), "GET", path, Canned::json(404, r#"{"message":"no"}"#));
+        let fake = Arc::new(t::on(fake, "POST", path, Canned::new(201)));
+        let (result, _) = t::run_captured(
+            &["variable", "set", "REGION", "us", "-d", "new", "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::body(&fake, "POST", path)["description"], "new");
+    }
+
+    #[test]
+    fn variable_view_prints_name_value_description() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/variables/REGION",
+            Canned::json(200, r#"{"name":"REGION","data":"eu","description":"where"}"#),
+        ));
+        let (result, out) =
+            t::run_captured(&["variable", "view", "REGION", "-R", "o/r"], fake, t::checkout);
+        result.unwrap();
+        for want in ["REGION", "eu", "where", "o/r"] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
     }
 
     /// Snapshot of both output modes. The VALUE column exists here and cannot exist for secrets,
