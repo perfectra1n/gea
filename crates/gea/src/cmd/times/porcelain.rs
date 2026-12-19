@@ -77,7 +77,7 @@ pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
 ///
 /// The flag meanings are fixed by `docs/porcelain-conventions.md` and copied exactly:
 /// `-b/--body` is inline, `-F/--body-file` reads a file with `-` meaning stdin, and
-/// `-e/--editor` opens the editor ([`crate::cmd::support::editor::command`]).
+/// `-e/--editor` opens the editor ([`crate::cmd::support::Interact::edit`]).
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct BodyOpts {
     /// Body text, inline
@@ -102,7 +102,12 @@ impl BodyOpts {
     ///
     /// `initial` seeds the editor buffer, which is what makes `wiki edit -e` an edit rather
     /// than a retype.
-    pub fn read(&self, rt: &Runtime, initial: &str, ext: &str) -> Result<Option<String>> {
+    pub fn read(
+        &self,
+        rt: &Runtime,
+        initial: &str,
+        ext: crate::cmd::support::Ext,
+    ) -> Result<Option<String>> {
         if let Some(b) = &self.body {
             return Ok(Some(b.clone()));
         }
@@ -110,7 +115,7 @@ impl BodyOpts {
             return Ok(Some(read_file(path)?));
         }
         if self.editor {
-            return Ok(Some(edit(rt, initial, ext)?));
+            return Ok(Some(crate::cmd::support::Interact::of(rt).edit(initial, ext)?));
         }
         Ok(None)
     }
@@ -122,16 +127,6 @@ pub fn read_file(path: &str) -> Result<String> {
         return crate::cmd::support::read_stdin("--body-file -", &mut std::io::stdin());
     }
     std::fs::read_to_string(path).map_err(|e| usage(format!("--body-file {path}: {e}")))
-}
-
-/// Open the editor on `initial`, as a `.{ext}` file, and return what came back. The shared
-/// launcher and editor resolution; `ext` picks the editor's highlighting (`md` for a wiki page).
-pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
-    crate::cmd::support::interact::edit_text(
-        &crate::cmd::support::editor::command(rt)?,
-        initial,
-        ext,
-    )
 }
 
 /// Test scaffolding shared by the seven groups' unit tests.
