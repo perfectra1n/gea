@@ -16,6 +16,7 @@ use gitea_client::Api;
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
+use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 
@@ -39,9 +40,8 @@ pub struct Run {
     #[arg(value_name = "TASK")]
     pub task: String,
 
-    /// Do not confirm before running the task
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn fields(cmd: &Cmd) -> FieldTable {
@@ -95,7 +95,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             }
             support::confirm_term(
                 emit.term(),
-                a.yes,
+                a.yes.given(),
                 &format!("run the scheduled task {} on this instance now", a.task),
             )?;
             api.admin().cron_run(&a.task).await?;
@@ -189,7 +189,7 @@ mod tests {
             &crate::output::Term::piped(),
             &buf,
         );
-        let cmd = Cmd::Run(Run { task: "update_mirror".into(), yes: true });
+        let cmd = Cmd::Run(Run { task: "update_mirror".into(), yes: YesArg { yes: true } });
         let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("update_mirrors"), "{e}");
@@ -212,7 +212,7 @@ mod tests {
             &crate::output::Term::piped(),
             &buf,
         );
-        let cmd = Cmd::Run(Run { task: "update_mirrors".into(), yes: true });
+        let cmd = Cmd::Run(Run { task: "update_mirrors".into(), yes: YesArg { yes: true } });
         run(&api, &globals, &mut emit, &cmd).await.unwrap();
         assert!(
             fake.calls()
