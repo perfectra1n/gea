@@ -32,8 +32,9 @@ use gitea_core::types::sha::abbreviate;
 use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 
 use crate::args::YesArg;
+use crate::cmd::support::BodyOpts;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
-use crate::cmd::times::porcelain::{self, BodyOpts};
+use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -105,6 +106,11 @@ pub struct ViewArgs {
     pub meta: bool,
 }
 
+/// `-b`'s help on the wiki's leaves.
+const BODY_HELP: &str = "Body text, inline";
+/// `-e`'s help on the wiki's leaves.
+const EDITOR_HELP: &str = "Compose the body in the editor (see `gea help environment`)";
+
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create a wiki page.
@@ -115,6 +121,13 @@ With -e and no title argument, the editor's first line becomes the title.
   gea wiki create Home -b 'Welcome.'
   gea wiki create 'Release Process' -F release.md
   cat notes.md | gea wiki create Notes -F -")]
+// The page is the whole editor buffer here, not a title and a body, so the shared flags keep the
+// wording this group has always shown.
+#[command(
+    mut_arg("body", |a| a.help(BODY_HELP)),
+    mut_arg("body_file", |a| a.value_name("PATH")),
+    mut_arg("editor", |a| a.help(EDITOR_HELP))
+)]
 pub struct CreateArgs {
     /// Page title
     #[arg(value_name = "TITLE")]
@@ -137,6 +150,13 @@ Renaming without a body option preserves the existing content.
   gea wiki edit Home -b 'Rewritten.'
   gea wiki edit Home -e
   gea wiki edit Home --title 'Start Here'")]
+// The page is the whole editor buffer here, not a title and a body, so the shared flags keep the
+// wording this group has always shown.
+#[command(
+    mut_arg("body", |a| a.help(BODY_HELP)),
+    mut_arg("body_file", |a| a.value_name("PATH")),
+    mut_arg("editor", |a| a.help(EDITOR_HELP))
+)]
 pub struct EditArgs {
     /// Page to change
     #[arg(value_name = "PAGE")]
