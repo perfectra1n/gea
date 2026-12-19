@@ -114,10 +114,11 @@ async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
     Ok(open.into_iter().chain(closed).collect())
 }
 
-/// `branch`'s pull request: the first in `prs` (open ones come first) whose head is this branch
-/// by name in this repository; failing that, by commit anywhere, but never for the pull
-/// request's base or the default branch ([`super::cleanup::protected`]), whose tip is the
-/// head commit after a fast-forward merge.
+/// `branch`'s pull request. Open ones first, then closed; within each, by name in this
+/// repository, then by commit anywhere (a fork's `patch-1`, checked out under another name) —
+/// so an old closed pull request of the same name never hides an open one. Never by commit for
+/// the pull request's base or the default branch ([`super::cleanup::protected`]), whose tip is
+/// the head commit after a fast-forward merge.
 fn matching<'a>(
     slug: &RepoSlug,
     branch: &LocalBranch,
@@ -130,7 +131,11 @@ fn matching<'a>(
         pr.head.as_ref().is_some_and(|h| !h.sha.is_empty() && h.sha == branch.tip)
             && !super::cleanup::protected(branch, pr)
     };
-    prs.iter().find(by_name).or_else(|| prs.iter().find(by_commit))
+    let open = |pr: &&PullRequest| PrState::from(*pr) == PrState::Open;
+    let (opened, closed): (Vec<&PullRequest>, Vec<&PullRequest>) = prs.iter().partition(open);
+    [opened, closed].into_iter().find_map(|group| {
+        group.iter().copied().find(by_name).or_else(|| group.iter().copied().find(by_commit))
+    })
 }
 
 fn row(branch: &LocalBranch, current: Option<&str>, pr: Option<&PullRequest>) -> LocalRow {
@@ -322,5 +327,22 @@ mod tests {
             matching(&slug, &copy, std::slice::from_ref(&pr)).map(|p| p.number.get()),
             Some(9)
         );
+    }
+
+    /// A fork's open pull request, checked out by commit as `patch-1`, wins over an old closed
+    /// pull request of this repository that was also called `patch-1`.
+    #[test]
+    fn an_open_forks_pr_by_commit_wins_over_a_closed_one_by_name() {
+        let tip = "6666666666666666666666666666666666666666";
+        let pr = |json: String| -> PullRequest { serde_json::from_str(&json).unwrap() };
+        let closed = pr(r#"{"number":2,"state":"closed","head":{"ref":"patch-1","sha":"0000000000000000000000000000000000000000","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}"#.to_owned());
+        let fork = pr(format!(
+            r#"{{"number":8,"state":"open","head":{{"ref":"patch-1","sha":"{tip}","repo":{{"full_name":"alice/r"}}}},"base":{{"ref":"main"}}}}"#
+        ));
+        let branch =
+            LocalBranch { name: "patch-1".into(), tip: tip.into(), remote: None, upstream: None };
+        let prs = [closed, fork];
+        let hit = matching(&RepoSlug::new("o", "r"), &branch, &prs).map(|p| p.number.get());
+        assert_eq!(hit, Some(8));
     }
 }
