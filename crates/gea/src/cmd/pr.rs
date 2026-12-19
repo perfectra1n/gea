@@ -92,6 +92,12 @@ pub enum Cmd {
     Resolve(threads::ResolveArgs),
     /// Reopen resolved inline review threads
     Unresolve(threads::UnresolveArgs),
+    /// Lock the conversation on a pull request, so only collaborators can comment
+    Lock(state::LockArgs),
+    /// Unlock the conversation on a pull request
+    Unlock(state::UnlockArgs),
+    /// Show what happened on a pull request, in order: comments, reviews, pushes, references
+    Timeline(state::TimelineArgs),
 }
 
 impl Cmd {
@@ -103,6 +109,8 @@ impl Cmd {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
+            Self::Lock(_) | Self::Unlock(_) => FieldTable::Model(fields::FIELDS_ISSUE),
+            Self::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
             Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
@@ -160,6 +168,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Review(a) => {
             in_runtime(globals, emit, async |rt, out| review::run(rt, globals, a, out).await)
         }
+        Cmd::Lock(a) => in_runtime(globals, emit, async |rt, out| {
+            let change = crate::cmd::issue::lock::Change::Lock(a.reason.reason.as_ref());
+            state::run_lock(rt, globals, a.pr.as_ref(), change, out).await
+        }),
+        Cmd::Unlock(a) => in_runtime(globals, emit, async |rt, out| {
+            let change = crate::cmd::issue::lock::Change::Unlock;
+            state::run_lock(rt, globals, a.pr.as_ref(), change, out).await
+        }),
+        Cmd::Timeline(a) => in_runtime(globals, emit, async |rt, out| {
+            state::run_timeline(rt, globals, a, out).await
+        }),
         Cmd::Comment(a) => {
             in_runtime(globals, emit, async |rt, out| state::run_comment(rt, globals, a, out).await)
         }

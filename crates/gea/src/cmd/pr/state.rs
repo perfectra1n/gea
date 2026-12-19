@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::cmd::issue::{lock, shared, timeline};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
@@ -133,6 +134,80 @@ pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -
         Ok(())
     })
     .await
+}
+
+// ---------------------------------------------------------------------- lock, unlock, timeline
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Lock the conversation on a pull request, so only collaborators can comment.
+
+The reason is shown on the pull request: too-heated, off-topic, resolved, spam,
+or your own words.
+
+  gea pr lock 42 -r resolved")]
+pub struct LockArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    #[command(flatten)]
+    pub reason: lock::ReasonArg,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct UnlockArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Show what happened on a pull request, oldest first: comments, reviews, pushes,
+labels, state changes and references.
+
+  gea pr timeline 42 --since 7d")]
+pub struct TimelineArgs {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    #[command(flatten)]
+    pub opts: timeline::TimelineOpts,
+}
+
+/// `pr lock` and `pr unlock`: the issue lock, on the pull request's issue.
+pub async fn run_lock(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    pr: Option<&PrSelector>,
+    change: lock::Change<'_>,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, pr).await?;
+    let issue = shared::get_issue(&api, &found.slug, found.pr.number).await?;
+    let issue = lock::apply(&api, &found.slug, issue, change).await?;
+    let verb = match change {
+        lock::Change::Lock(_) => "Locked",
+        lock::Change::Unlock => "Unlocked",
+    };
+    emit.one_text(&issue, |_| {
+        format!("{verb} pull request #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
+    })
+}
+
+/// `pr timeline`: the issue timeline, on the pull request's number.
+pub async fn run_timeline(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &TimelineArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    timeline::run(&api, &found.slug, found.pr.number, &args.opts, globals, emit).await
 }
 
 /// A pull request as the user named it, for a failure report: the selector they typed, or the
@@ -583,6 +658,51 @@ mod tests {
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);
         assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);
+    }
+
+    /// `pr lock` and `pr timeline` use the issue routes, addressed by the pull request's
+    /// number (not its database id), and `pr lock` sends the reason in Gitea's words.
+    #[test]
+    fn pr_lock_and_timeline_use_the_issue_routes_by_number() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"id":907,"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let issue = r#"{"id":107,"number":7,"title":"t","state":"open","pull_request":{},"html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/7", Canned::json(200, issue));
+        let fake = testing::on(fake, "PUT", "/api/v1/repos/o/r/issues/7/lock", testing::empty());
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/7/timeline",
+            testing::one_page(
+                r#"[{"id":1,"type":"lock","body":"Resolved","user":{"login":"me"}}]"#,
+            ),
+        ));
+        let (result, out) = testing::run_captured(
+            &["pr", "lock", "7", "-r", "resolved", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PUT", "/api/v1/repos/o/r/issues/7/lock"),
+            serde_json::json!({"lock_reason": "Resolved"})
+        );
+        assert_eq!(out, "Locked pull request #7 (t)\nhttps://forge.test/o/r/pulls/7\n");
+        let (result, out) =
+            testing::run_captured(&["pr", "timeline", "7", "-R", "o/r"], fake, testing::checkout);
+        result.unwrap();
+        assert!(out.contains("locked this as Resolved"), "{out}");
     }
 
     /// `ready` is a title edit, in both directions, and must be a no-op when nothing would change —
