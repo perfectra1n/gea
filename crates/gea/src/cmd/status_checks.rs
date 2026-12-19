@@ -420,6 +420,14 @@ pub fn table(status: &CombinedStatus, term: &Term) -> String {
     t.render_to_string()
 }
 
+/// ` --host <saved name> -R owner/name`, shell-quoted: what a pasted command carries to reach
+/// `slug` on `host` when [`needs_repo_flag`] says it must. Both, because a bare `-R` reaches
+/// whichever host the place it is pasted in does.
+pub fn scope_args(host: &HostKey, slug: &RepoSlug) -> String {
+    let repo = RepoRef { host: Some(host.to_string()), slug: slug.clone() };
+    gitea_core::error::render::repo_args(Some(&repo))
+}
+
 /// Whether a `next:` hint has to carry `--host <saved name> -R owner/name` to reach the same
 /// repository.
 ///
@@ -655,12 +663,7 @@ fn footer(status: &CombinedStatus, at: &Checked<'_>) -> String {
     };
     // `--host`, as saved, with `-R`: a bare `-R owner/name` reaches whichever host the place it
     // is pasted in does.
-    let scope = if at.scoped {
-        let repo = RepoRef { host: Some(at.host.to_string()), slug: at.slug.clone() };
-        gitea_core::error::render::repo_args(Some(&repo))
-    } else {
-        String::new()
-    };
+    let scope = if at.scoped { scope_args(at.host, at.slug) } else { String::new() };
     out.push_str(&format!("next: gea ci {verb} {}{scope}\n", at.subject.ci_target()));
     out
 }

@@ -8,7 +8,7 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::{CheckSubject, Resource};
-use gitea_core::types::{CommitSha, RepoRef, RepoSlug};
+use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::CombinedStatus;
 
@@ -196,10 +196,8 @@ fn timed_out(
         format!(" -i {}", args.interval)
     };
     // `--host`, as saved, with `-R`, as the checks view's own `next:` hint carries them.
-    let scope = scoped.map_or_else(String::new, |host| {
-        let repo = RepoRef { host: Some(host.to_string()), slug: found.slug.clone() };
-        gitea_core::error::render::repo_args(Some(&repo))
-    });
+    let scope =
+        scoped.map_or_else(String::new, |host| status_checks::scope_args(host, &found.slug));
     Error::new(ErrorKind::StillPending {
         what: format!("the checks on #{n}"),
         waited,

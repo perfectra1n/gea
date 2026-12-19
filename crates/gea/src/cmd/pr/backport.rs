@@ -27,6 +27,7 @@ use gitea_model::{CreatePullRequestOption, PullRequest};
 
 use super::common;
 use crate::args::{PrSelector, RefName, YesArg};
+use crate::cmd::status_checks;
 use crate::cmd::support::interact::Action;
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, Emit, usage};
@@ -201,7 +202,17 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                     // reached are named, before the conflict ends the command (exit 1).
                     back.armed = false;
                     show_opened(emit, &opened)?;
-                    let again = Again { n, globals, args };
+                    let scoped = status_checks::needs_repo_flag(
+                        rt.repo(globals).ok(),
+                        &found.slug,
+                        globals.host.is_some(),
+                    );
+                    let scope = if scoped {
+                        status_checks::scope_args(rt.host(), &found.slug)
+                    } else {
+                        String::new()
+                    };
+                    let again = Again { n, scope: &scope, args };
                     return Err(kept_conflict(&again, said, &failed, &targets[i + 1..]));
                 }
                 failed.push((to.clone(), said));
@@ -250,11 +261,13 @@ fn kept_conflict(
 }
 
 /// The command that backports the targets a kept conflict never reached: the same pull request,
-/// with the `--host` and `-R` (when given), `-m` and `--keep` this run was given, every value
-/// shell-quoted.
+/// with the `-m` and `--keep` this run was given, and the `--host` and `-R` that reach its
+/// repository from where the command runs (a pull request named by URL, or with `-R`, can live
+/// in another), every value shell-quoted.
 struct Again<'a> {
     n: i64,
-    globals: &'a GlobalOpts,
+    /// ` --host <saved name> -R owner/name`, or empty when the context reaches the repository.
+    scope: &'a str,
     args: &'a Args,
 }
 
@@ -269,14 +282,7 @@ impl Again<'_> {
         if self.args.keep {
             words.push("--keep".to_owned());
         }
-        // `--host` too, or the pasted command reaches whichever host its shell's context does.
-        if let Some(host) = &self.globals.host {
-            words.push(format!("--host {}", quote(host)));
-        }
-        if let Some(repo) = &self.globals.repo {
-            words.push(format!("-R {}", quote(&repo.to_string())));
-        }
-        words.join(" ")
+        words.join(" ") + self.scope
     }
 }
 
@@ -733,12 +739,9 @@ mod tests {
         }
         let argv = ["x", "42", "--to", "release/1", "-m", "v 1.0", "--keep"];
         let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
-        let globals = GlobalOpts {
-            repo: "o/r".parse().ok(),
-            host: Some("git.work.example".to_owned()),
-            ..GlobalOpts::default()
-        };
-        let again = Again { n: 42, globals: &globals, args: &args };
+        let host = gitea_core::config::HostKey::parse("git.work.example").unwrap();
+        let scope = crate::cmd::status_checks::scope_args(&host, &RepoSlug::new("o", "r"));
+        let again = Again { n: 42, scope: &scope, args: &args };
         let said = "cherry-picking to release/1 conflicts".to_owned();
         let e = kept_conflict(&again, said, &failed, &skipped);
         assert_eq!(e.exit_code(), 1);
