@@ -19,8 +19,7 @@ use gitea_core::http::{Client, TlsPolicy};
 use serde_json::{Value, json};
 
 use super::common::{self, Setup};
-use crate::cmd::support;
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::{Term, project::FieldKind, project::FieldSpec};
 
@@ -165,7 +164,9 @@ impl Row {
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // Field discovery first: asking what `--json` can select must not need a configured host.
-    let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
+        return Ok(());
+    };
 
     let mut setup = Setup::load()?;
     let term = Term::detect();
@@ -175,16 +176,14 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         Some(h) => vec![setup.hosts.resolve_host(Some(h), common::env())?],
         None => setup.hosts.keys(),
     };
-    let mut out = support::writer(globals)?;
+    let mut emit = emit.bind(&term);
 
     if selected.is_empty() {
         // `[]` and exit 0 under a machine flag, for the same reason an empty list is not an error
         // anywhere else in gea. Without one, the taxonomy's own remedy ("run gea auth login")
         // is exactly the message this situation wants, so do not paraphrase it.
-        if machine.is_explicit() {
-            machine.pipeline().render(Value::Array(Vec::new()), &term, &mut out)?;
-            out.flush()?;
-            return Ok(());
+        if emit.machine() {
+            return emit.json(&Value::Array(Vec::new()));
         }
         return Err(Error::new(ErrorKind::NoHostConfigured));
     }
@@ -218,16 +217,13 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         common::warn(&e.kind);
     }
 
-    if machine.is_explicit() {
-        let payload = Value::Array(rows.iter().map(Row::to_json).collect());
-        machine.pipeline().render(payload, &term, &mut out)?;
-        out.flush()?;
+    if emit.machine() {
+        emit.json(&Value::Array(rows.iter().map(Row::to_json).collect()))?;
         // Exit 0 even when a host failed: the user asked for a report and got a correct one.
         return Ok(());
     }
 
-    write_human(&rows, &term, &mut *out)?;
-    out.flush()?;
+    emit.render_text(|out| write_human(&rows, &term, out))?;
 
     // Report the first real failure through the taxonomy rather than inventing an exit code, so
     // the "what to do" block the renderer attaches to a `TokenRejected` survives. Note this is

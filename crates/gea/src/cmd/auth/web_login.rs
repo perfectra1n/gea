@@ -31,6 +31,7 @@ use gitea_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
 use super::callback::{Callback, Params};
 use super::common::{self, Setup};
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
@@ -149,11 +150,9 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
             common::warn(&kind);
         }
 
-        let mut out = support::writer(ctx.globals)?;
-        writeln!(out, "Logged in to {} as {}", ctx.key, me.login)?;
-        writeln!(out, "OAuth session stored in {}", common::stored_in(&source))?;
-        out.flush()?;
-        Ok(())
+        let mut out = Emit::plain(ctx.globals);
+        out.line(&format!("Logged in to {} as {}", ctx.key, me.login))?;
+        out.line(&format!("OAuth session stored in {}", common::stored_in(&source)))
     })
 }
 

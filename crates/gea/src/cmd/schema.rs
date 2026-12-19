@@ -16,7 +16,8 @@ use gitea_client::fields as f;
 use gitea_core::Result;
 use serde_json::{Value, json};
 
-use super::support::{self, FieldTable, machine::Triad};
+use super::support::{self, FieldTable};
+use crate::cmd::support::{Emit, Prepared};
 use crate::global::GlobalOpts;
 
 /// The layout of the document, bumped when a key changes meaning.
@@ -195,10 +196,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
              --csv or --template",
         ));
     }
+    let why = "`gea schema` prints its own JSON document";
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::None(why))? else {
+        return Ok(());
+    };
     let doc = document(&args.command)?;
-    let triad = Triad::compile(globals, None)?;
-    let mut out = support::writer(globals)?;
-    triad.render(doc, &crate::output::Term::detect(), &mut out)
+    emit.bind(&crate::output::Term::detect()).json(&doc)
 }
 
 /// The document for every command under `prefix` (all of them when it is empty).

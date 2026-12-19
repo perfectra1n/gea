@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use crate::api::paginate;
 use crate::args::{Refusal, StateFilter};
 use crate::cmd::support;
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::template::funcs::timeago;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
@@ -149,7 +149,9 @@ impl Dashboard {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Field discovery answers before any request.
-    let Some(machine) = Triad::for_local_table(globals, FIELDS)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
+        return Ok(());
+    };
     let limit = globals.limit.unwrap_or(DEFAULT_LIMIT);
 
     let mut board = Dashboard::empty();
@@ -167,11 +169,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     board.exclude(&args.exclude);
 
-    let mut out = support::writer(globals)?;
-    if machine.is_explicit() {
-        machine.pipeline().render(board.to_json(), &term, &mut out)?;
-        out.flush()?;
-        return Ok(());
+    let mut emit = emit.bind(&term);
+    if emit.machine() {
+        return emit.json(&board.to_json());
     }
 
     // Emptiness is success. A clear inbox is the good outcome, and exiting non-zero for it would
@@ -182,9 +182,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             "no assigned issues, pull requests, review requests, or unread notifications",
         );
     }
-    write_human(&board, &term, &mut *out)?;
-    out.flush()?;
-    Ok(())
+    emit.render_text(|out| write_human(&board, &term, out))
 }
 
 /// All four sections, concurrently.
