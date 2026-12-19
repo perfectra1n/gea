@@ -57,7 +57,9 @@ jobs:
   renovate:
     name: Renovate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Runs start cold (no cache between them), and the first one opens every
+    # pending branch at once, each Cargo.lock update fetching the index.
+    timeout-minutes: 60
     steps:
       - name: Check for the token
         env:
@@ -76,17 +78,16 @@ jobs:
           # The config file already exists, so there is nothing to onboard.
           RENOVATE_ONBOARDING: "false"
           RENOVATE_REQUIRE_CONFIG: required
-          # Commit through GitHub's API rather than git push. GitHub only marks these
-          # commits verified for an app token, not a personal one, so if branch
-          # protection ever requires signed commits, switch RENOVATE_TOKEN to a
-          # GitHub App token.
-          RENOVATE_PLATFORM_COMMIT: enabled
+          # No platformCommit: with a personal token, commits made through GitHub's
+          # API are authored as the token's owner, so Renovate would see its own
+          # branches as edited by a person and stop rebasing and automerging them.
+          # A plain git push keeps Renovate's own author identity on its commits.
           RENOVATE_DRY_RUN: ${{ inputs.dry-run && 'lookup' || '' }}
           LOG_LEVEL: ${{ inputs.log-level || 'info' }}
         with:
           token: ${{ secrets.RENOVATE_TOKEN }}
-          # A concrete CLI version: the action's own default is a floating major,
-          # which would change what runs without any change in this repository.
-          # Renovate's github-actions manager proposes updates weekly, for review by
-          # hand (see the "Renovate itself" rules in .renovaterc.json5).
-          renovate-version: 45.15.3
+          # The CLI image by tag and digest: the action's own default is a floating
+          # major, and a tag alone could be re-pushed. This image runs with the
+          # write-scoped token, so it changes only through a reviewed Renovate PR
+          # (see the "Renovate itself" rules in .renovaterc.json5).
+          renovate-image: ghcr.io/renovatebot/renovate:45.15.3@sha256:f4c70585410bf5dde200c00985dd518991257dad21d55e455e071269a0fbe726

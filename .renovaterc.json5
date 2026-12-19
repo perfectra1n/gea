@@ -1,8 +1,9 @@
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
-  // The shared home-operations preset supplies the whole policy: config:recommended,
-  // GitHub Action digest pinning, semantic commits and type/* labels, the dependency
-  // dashboard, and lockfile maintenance. It is referenced as `github>` rather than
+  // The shared home-operations preset supplies the base: config:recommended, GitHub
+  // Action digest pinning, branch automerge, and the dependency dashboard. Commit
+  // types, lock file maintenance and every automerge rule are set below. It is
+  // referenced as `github>` rather than
   // `local>` because this repo lives outside the home-operations org — `local>` means
   // "the platform this repo is on", so it would resolve here too, but naming the
   // platform states the cross-org dependency instead of leaving it to be inferred.
@@ -13,6 +14,11 @@
   // `home-operations/renovate-config`, which does not exist; the preset repo is
   // `renovate-presets`.)
   extends: ["github>home-operations/renovate-presets#12.0.0"],
+
+  // The release-please rules below rely on every Renovate commit carrying a type.
+  // Set explicitly rather than left to Renovate's auto-detection, which reads the
+  // last commits on main and could turn conventional commits off.
+  semanticCommits: "enabled",
 
   // The preset sets `:automergeBranch`, which pushes updates to renovate/* branches
   // without a PR. ci.yaml runs only on pull requests and pushes to main, so those
