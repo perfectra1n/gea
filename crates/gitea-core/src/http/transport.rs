@@ -453,12 +453,14 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
     let lower = chain.to_ascii_lowercase();
 
     if e.is_timeout() {
-        // No response head yet, so nothing was necessarily processed: retryable for
-        // idempotent methods.
+        // A timeout opening the connection (the TCP connect or the TLS handshake) sent nothing.
+        // Any other came before a response head, so nothing was necessarily processed. Both are
+        // retryable for idempotent methods; only the first is safe to repeat for a write.
+        let phase = if e.is_connect() { Phase::Connect } else { Phase::Headers };
         return Error::new(ErrorKind::Timeout {
             host: host.to_owned(),
             after: Duration::ZERO,
-            phase: Phase::Headers,
+            phase,
         });
     }
 
@@ -936,6 +938,34 @@ mod tests {
         for chain in retried {
             assert!(!is_trust_failure(chain), "{chain}");
         }
+    }
+
+    /// Bug this prevents: a connection that never finished opening reported as a timeout waiting
+    /// for a response, whose advice says the request was sent and a write may have completed,
+    /// when nothing was sent at all.
+    #[tokio::test]
+    async fn a_timeout_opening_the_connection_is_a_connect_phase_timeout() {
+        // Accepts, then never answers the ClientHello: the TLS handshake, part of opening the
+        // connection, runs into the connect timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(4).flatten().collect();
+            std::thread::sleep(Duration::from_secs(5));
+            drop(held);
+        });
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(200))
+            .build()
+            .expect("client");
+        let t = ReqwestTransport::from_client(client);
+        let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("timeout");
+        match err.kind() {
+            ErrorKind::Timeout { phase, .. } => assert_eq!(*phase, Phase::Connect),
+            other => panic!("{other:?}"),
+        }
+        let rendered = crate::error::render::render(&err, crate::error::render::Color::Never);
+        assert!(rendered.contains("nothing was sent"), "{rendered}");
     }
 
     /// The same, end to end: a listener that closes every connection before answering the
