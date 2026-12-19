@@ -1947,9 +1947,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text("").and_cmd(login(""))),
                 Proof::SshKey => a
                     .todo(Line::text(format!(
-                        "to log in as {asked}, sign with a key on {asked}'s account:"
+                        "to log in as {asked}, sign with a key on {asked}'s account, held by \
+                         ssh-agent or in a file (--ssh-key FILE):"
                     )))
-                    .todo(Line::text("").and_cmd(login(" --ssh-key ~/.ssh/id_ed25519"))),
+                    .todo(Line::text("").and_cmd(login(" --ssh-agent-key"))),
             }
         }
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
@@ -4201,8 +4202,8 @@ mod tests {
                 host: "git.example.org".into(),
                 with: Proof::SshKey,
             },
-            "  to log in as alice, sign with a key on alice's account:\n  \
-             gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519",
+            "  to log in as alice, sign with a key on alice's account, held by ssh-agent or\n  \
+             in a file (--ssh-key FILE):\n  gea auth login --host git.example.org --ssh-agent-key",
         );
         // The host as one shell word, so the command pastes whatever the saved name is.
         ends(
