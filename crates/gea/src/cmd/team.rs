@@ -228,7 +228,11 @@ fn fields_for(cmd: &Cmd) -> Fields {
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => Fields::Op("orgGetTeam"),
         Cmd::Member(MemberCmd::List(_)) => Fields::Op("orgListTeamMembers"),
         Cmd::Repo(RepoCmd::List(_)) => Fields::Op("orgListTeamRepos"),
-        Cmd::Delete(_) | Cmd::Member(_) | Cmd::Repo(_) => Fields::None,
+        Cmd::Delete(_)
+        | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_))
+        | Cmd::Repo(RepoCmd::Add(_) | RepoCmd::Remove(_)) => {
+            Fields::Prose("this command reports what it changed on stderr and prints no document")
+        }
     }
 }
 

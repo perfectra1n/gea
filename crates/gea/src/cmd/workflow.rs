@@ -177,10 +177,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> Fields {
     match cmd {
         Cmd::List(_) => Fields::Custom(WORKFLOW_FIELDS),
-        Cmd::View(a) if a.yaml => Fields::None,
+        Cmd::View(a) if a.yaml => {
+            Fields::None("`--yaml` prints the workflow file, not a JSON document")
+        }
         Cmd::View(_) => Fields::Custom(WORKFLOW_FIELDS),
         Cmd::Run(_) => Fields::Op("ActionsDispatchWorkflow"),
-        Cmd::Enable(_) | Cmd::Disable(_) => Fields::None,
+        Cmd::Enable(_) | Cmd::Disable(_) => {
+            Fields::Prose("this command reports what it changed on stderr and prints no document")
+        }
     }
 }
 
