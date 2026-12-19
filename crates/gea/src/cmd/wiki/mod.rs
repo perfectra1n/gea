@@ -347,7 +347,7 @@ pub(crate) fn render_page(
         body.push_str(&format!(
             "\n{commit_count} revision{} — `gea wiki revisions {}`\n",
             if commit_count == 1 { "" } else { "s" },
-            shell_word(title)
+            crate::cmd::support::shell_quote(title)
         ));
     }
     body
@@ -588,15 +588,6 @@ fn short_date(raw: &str) -> String {
             format!("{date} {hm}")
         }
         None => s.to_owned(),
-    }
-}
-
-/// Quote a title for the shell hint printed under `wiki view`.
-fn shell_word(title: &str) -> String {
-    if title.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')) {
-        title.to_owned()
-    } else {
-        format!("'{}'", title.replace('\'', "'\\''"))
     }
 }
 
@@ -844,9 +835,9 @@ mod tests {
 
     #[test]
     fn a_title_needing_quotes_is_quoted_in_the_hint() {
-        assert_eq!(shell_word("Home"), "Home");
-        assert_eq!(shell_word("Release Process"), "'Release Process'");
-        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(crate::cmd::support::shell_quote("Home"), "Home");
+        assert_eq!(crate::cmd::support::shell_quote("Release Process"), "'Release Process'");
+        assert_eq!(crate::cmd::support::shell_quote("it's"), "'it'\\''s'");
     }
 }
 
