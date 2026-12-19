@@ -1486,6 +1486,43 @@ mod tests {
         assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/gea/issues/42");
     }
 
+    /// `--jq` is a filter over the whole document, never a field selection: only `--json FIELDS`
+    /// is checked against the field table. jq's object shorthand (`{dependency, number}`) names
+    /// keys of the document, `dependency` among them though no field table lists it.
+    #[test]
+    fn jq_object_shorthand_is_a_filter_not_a_field_selection() {
+        let routes = || {
+            let fake = testing::on_fn(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/issues/42/dependencies",
+                |c| testing::paged(c, r#"[{"number":7}]"#),
+            );
+            Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/42/blocks", |c| {
+                testing::paged(c, r#"[{"number":9}]"#)
+            }))
+        };
+        let both = r#"[{"dependency":"blocked_by","number":7},{"dependency":"blocks","number":9}]"#;
+        for (jq, want) in [
+            ("map({dependency, number})", both),
+            ("map({dependency: .dependency, number})", both),
+            (r#"map({"dependency", number})"#, both),
+            ("map({a: .number})", r#"[{"a":7},{"a":9}]"#),
+            (r#""number" as $k | map({$k})"#, r#"[{"k":"number"},{"k":"number"}]"#),
+        ] {
+            let argv = ["issue", "depends", "list", "42", "--jq", jq];
+            let (result, out) = testing::run_captured(&argv, routes(), testing::checkout);
+            assert!(result.is_ok(), "{jq}: {result:?}");
+            assert_eq!(out.trim_end(), want, "{jq}");
+        }
+        // A jq syntax error is still a usage error, before any request.
+        let fake = routes();
+        let argv = ["issue", "depends", "list", "42", "--jq", "map({dependency"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
+    }
+
     /// Bug this prevents: `--blocked-by` and `--blocks` being wired to each other's endpoint.
     /// Both return 200 and an Issue, so nothing fails — the dependency is simply backwards.
     #[tokio::test]
