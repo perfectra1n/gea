@@ -90,12 +90,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let slug = rt.repo(globals)?.slug.clone();
 
     if args.web {
-        let url = format!(
-            "{}/{slug}/pulls?state={}",
-            rt.client().web_base().trim_end_matches('/'),
-            // The web UI has no `merged` tab either; `closed` is where merged ones live.
-            args.state.server_state().as_query()
-        );
+        // The web UI has no `merged` tab either; `closed` is where merged ones live.
+        let url = support::WebUrl::root(rt)
+            .repo(&slug)
+            .segment("pulls")
+            .query(&[("state", args.state.server_state().as_query())]);
         return support::Interact::of(rt).open(&url);
     }
 

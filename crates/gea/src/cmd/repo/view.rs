@@ -55,7 +55,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if args.web {
         // No repository fetch: the web URL is derivable, and `--web` should not fail because
         // the API is slow when all the user wanted was a browser tab.
-        let url = format!("{}/{slug}", rt.client().web_base().trim_end_matches('/'));
+        let url = support::WebUrl::root(rt).repo(&slug);
         return support::Interact::of(rt).open(&url);
     }
 
