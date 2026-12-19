@@ -12,8 +12,9 @@ use super::Refusal;
 /// here (is `defaced` a commit or a branch?) would only be a second answer that can disagree
 /// with the server's. What is refused is what can never be a revision and would otherwise reach
 /// the server as a confusing 404 or be read as a flag: an empty value, whitespace or a control
-/// character, a leading `-`, a leading or trailing `.`, and `HEAD`/`@` (the server's HEAD is its
-/// default branch, not the checkout's).
+/// character, a leading `-`, a leading or trailing `.`, revision syntax Gitea does not resolve
+/// (`~ ^ : ? * [ \`, `..`, `@{`), and `HEAD`/`@` (the server's HEAD is its default branch, not
+/// the checkout's).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RevArg(String);
 
@@ -30,6 +31,9 @@ impl fmt::Display for RevArg {
     }
 }
 
+/// The characters of git's revision syntax, which no branch, tag or commit id holds.
+const REV_SYNTAX: &[char] = &['~', '^', ':', '?', '*', '[', '\\'];
+
 impl FromStr for RevArg {
     type Err = Refusal;
 
@@ -44,10 +48,17 @@ impl FromStr for RevArg {
                 "{raw:?} starts with '-', which no branch, tag or commit does"
             )));
         }
+        // Gitea takes a branch, a tag or a commit id and nothing else: revision syntax
+        // (`main~2`, `v1^`, `a..b`, `x@{1}`, `:path`) is answered "no valid ref or sha".
+        if raw.contains("..") || raw.contains("@{") || raw.contains(REV_SYNTAX) {
+            return Err(Refusal::new(format!(
+                "{raw:?} is revision syntax, which Gitea does not resolve; pass a branch, a tag \
+                 or a commit SHA"
+            )));
+        }
         // The server resolves `HEAD` in its bare repository, where it is the default branch, not
         // the commit checked out here: "here" is the REF left out.
-        let base = raw.split(['~', '^']).next().unwrap_or(raw);
-        if base == "HEAD" || base == "@" {
+        if raw == "HEAD" || raw == "@" {
             return Err(Refusal::new(format!(
                 "{raw:?} would name the server's default branch, not your checkout; leave the \
                  REF out for the commit you are on, or pass its branch or SHA"
@@ -76,12 +87,12 @@ mod tests {
 
     #[test]
     fn rev_arg_refuses_empty_whitespace_and_leading_dash() {
-        for ok in ["main", "feat/x", "v1.2.0", "f36d1a7", "main~2", "a..b", "HEADS"] {
+        for ok in ["main", "feat/x", "v1.2.0", "f36d1a7", "HEADS", "release@1"] {
             assert_eq!(ok.parse::<RevArg>().map(|r| r.to_string()).ok().as_deref(), Some(ok));
         }
         for bad in [
             "", " ", "a b", "-x", "--all", "a\tb", "a\u{1b}b", " main", ".b", "a.", ".", "HEAD",
-            "@", "HEAD~2", "@^",
+            "@", "HEAD~2", "@^", "main~2", "v1^", "a..b", "x@{1}", ":src", "*",
         ] {
             let err = gitea_core::Error::from(bad.parse::<RevArg>().expect_err(bad));
             assert_eq!(err.exit_code(), 2, "{bad:?}");
