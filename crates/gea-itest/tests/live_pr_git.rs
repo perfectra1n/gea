@@ -114,6 +114,41 @@ fn checks_required_and_watch_follow_branch_protection() {
     checks(&[]).assert_code(1, "a warning blocks the merge, so it fails");
 }
 
+/// Gitea skips a required pattern its glob syntax cannot read, and with no pattern left it
+/// matches no check and will not merge: it is not "nothing required". `--required` agrees with
+/// the server's own merge gate: pending (exit 8), while a merge is refused.
+#[test]
+fn checks_required_with_only_an_unreadable_pattern_matches_the_merge_gate() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checks"], hits: ["repoCreateBranchProtection"]);
+    let repo = TestRepo::create_initialized(inst, "pr-required-bad");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let index = open_pull_request(&repo, &dir.path().join("clone"), "feature", "f.txt");
+    let (code, body) = repo.api(
+        "POST",
+        "branch_protections",
+        Some(r#"{"rule_name":"main","enable_status_check":true,"status_check_contexts":["ci/["]}"#),
+    );
+    assert!((200..300).contains(&code), "the protection: HTTP {code}: {body}");
+    post_status(&repo, &head_sha(&repo, index), "ci/build", "success");
+
+    // Gitea answers "try again later" until it has checked the pull request's mergeability.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (code, body) = loop {
+        let (code, body) =
+            repo.api("POST", &format!("pulls/{index}/merge"), Some(r#"{"Do":"merge"}"#));
+        if !body.contains("try again later") || Instant::now() > deadline {
+            break (code, body);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(!(200..300).contains(&code), "Gitea merged on no readable pattern: {body}");
+    assert!(body.contains("status checks"), "refused for its status checks: {body}");
+    let n = index.to_string();
+    inst.gea(["pr", "checks", &n, "-R", &repo.slug(), "--required"])
+        .assert_code(8, "no readable pattern: pending, as the server's gate is");
+}
+
 /// `--path`, `--exclude`, `--name-status` and `--stat` over the server's own diff.
 #[test]
 fn pr_diff_filters() {
