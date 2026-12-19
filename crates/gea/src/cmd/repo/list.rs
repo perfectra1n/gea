@@ -88,8 +88,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Some(o) => o.clone(),
             None => crate::args::user::me(&api).await?,
         };
-        let url =
-            format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
+        let url = support::WebUrl::root(rt).segment(&who)?.query(&[("tab", "repositories")]);
         return support::Interact::of(rt).open(&url);
     }
 

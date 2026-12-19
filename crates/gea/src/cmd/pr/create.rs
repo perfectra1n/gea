@@ -672,8 +672,8 @@ async fn locate(
 // ------------------------------------------------------------------------------------------- misc
 
 fn open_compare(rt: &Runtime, slug: &RepoSlug, base: &str, head: &str) -> Result<()> {
-    let url =
-        format!("{}/{slug}/compare/{base}...{head}", rt.client().web_base().trim_end_matches('/'));
+    // `path`, not `segment`: the compare page wants a branch's `/` as it is.
+    let url = support::WebUrl::root(rt).repo(slug)?.path(&format!("compare/{base}...{head}"));
     support::Interact::of(rt).open(&url)
 }
 

@@ -78,8 +78,8 @@ pub struct Cx {
     pub term: Term,
     /// The command's output channel, bound to [`Cx::term`].
     pub emit: Emit,
-    /// The instance's web root, for `-w/--web` and for `html_url` fallbacks.
-    pub web: String,
+    /// The instance's web root, for `-w/--web`.
+    pub web: support::WebUrl,
     repo: Option<RepoSlug>,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
@@ -100,7 +100,7 @@ impl Cx {
             api: Api::new(rt.client().clone()),
             term: *rt.term(),
             emit: emit.bind(rt.term()),
-            web: rt.client().web_base().to_owned(),
+            web: support::WebUrl::root(rt),
             repo: None,
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
@@ -124,7 +124,7 @@ impl Cx {
             panic!("a test's output flags resolve, and are not a bare --json")
         };
         Self {
-            web: "https://git.example.org".to_owned(),
+            web: support::WebUrl::from_server("https://git.example.org"),
             api,
             term,
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
@@ -540,7 +540,9 @@ mod tests {
             gitea_client::fields::FIELDS_ISSUE,
             &buf,
         );
-        cx.interact.open("https://git.example.org/o/r/issues/1").expect("printed, not opened");
+        cx.interact
+            .open(&support::WebUrl::from_server("https://git.example.org/o/r/issues/1"))
+            .expect("printed, not opened");
     }
 
     /// Bug this prevents: a sparse patch that serialises its unset fields. `{"state":""}` on

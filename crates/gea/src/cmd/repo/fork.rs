@@ -215,7 +215,7 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
                 rt.term(),
                 &format!("no remote in this checkout points at {source}; adding {upstream}"),
             );
-            git.remote_add(upstream, &source_url(rt, source, args.ssh))?;
+            git.remote_add(upstream, &source_url(rt, source, args.ssh)?)?;
         }
     }
 
@@ -232,13 +232,16 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
 
 /// A clone URL for the source repository built from the instance's own web base, for the rare
 /// case where this checkout has no remote pointing at it at all.
-fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> String {
+fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> Result<String> {
     if ssh {
         // No API field to read here, so this is assembled: `git@<host>:<owner>/<name>.git` is the
         // shape Gitea advertises, and `insteadOf` rules still get their say.
-        return format!("git@{}:{source}.git", rt.client().host());
+        return Ok(format!("git@{}:{source}.git", rt.client().host()));
     }
-    format!("{}/{source}.git", rt.client().web_base().trim_end_matches('/'))
+    Ok(crate::cmd::support::WebUrl::root(rt)
+        .segment(&source.owner)?
+        .segment(&format!("{}.git", source.name))?
+        .into())
 }
 
 #[cfg(test)]

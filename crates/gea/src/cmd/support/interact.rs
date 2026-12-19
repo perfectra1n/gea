@@ -652,9 +652,9 @@ impl Interact {
         }
     }
 
-    /// Open `url` in the browser. See [`open_url`].
-    pub fn open(&self, url: &str) -> Result<()> {
-        open_url(&self.term, self.browser.as_deref(), url)
+    /// Open a page of the instance in the browser. See [`open_url`].
+    pub fn open(&self, url: &super::WebUrl) -> Result<()> {
+        open_url(&self.term, self.browser.as_deref(), url.as_str())
     }
 
     /// Whether a question may be asked now. See [`prompting`].
