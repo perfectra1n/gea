@@ -285,8 +285,10 @@ pub const PAGED: &[&str] = &[
     "milestone list",
     "org list",
     "org member list",
+    "pr list",
     "release list",
     "reaction list",
+    "repo list",
     "webhook list",
 ];
 
@@ -361,7 +363,10 @@ mod tests {
         let named =
             |key: &str| two(&format!(r#"{{"{key}":"one"}}"#), &format!(r#"{{"{key}":"two"}}"#));
         let routes = [
-            ("/api/v1/repos/o/r/hooks", two(r#"{"id":1,"type":"one"}"#, r#"{"id":2,"type":"two"}"#)),
+            (
+                "/api/v1/repos/o/r/hooks",
+                two(r#"{"id":1,"type":"one"}"#, r#"{"id":2,"type":"two"}"#),
+            ),
             (
                 "/api/v1/repos/o/r/keys",
                 two(r#"{"id":1,"title":"one"}"#, r#"{"id":2,"title":"two"}"#),
