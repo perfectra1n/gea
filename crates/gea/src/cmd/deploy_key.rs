@@ -105,10 +105,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The key is read before the runtime exists: a missing file should be reported as a missing
     // file, not preceded by a complaint about configuration. Reading stdin here also keeps it out
     // of the async block, where a blocking read would stall the reactor.
-    let pending = match &args.command {
-        Cmd::Add(a) => Some(Pending::read(a, &mut std::io::stdin())?),
-        _ => None,
-    };
+    let ready = Ready::read(&args.command, &mut std::io::stdin())?;
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
@@ -116,8 +113,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
 
-        match &args.command {
-            Cmd::List => {
+        match ready {
+            Ready::List => {
                 let q = gitea_client::query::RepoListKeysQuery::default();
                 let ops = api.repo();
                 let keys = support::fetch(
@@ -142,19 +139,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 })
             }
 
-            Cmd::Add(_) => {
-                let pending = pending.expect("Add always reads its key");
+            Ready::Add(pending) => {
                 let key = api.repo().create_key(&slug.owner, &slug.name, &pending.option).await?;
                 emit.done(&format!("added {} deploy key {} ({})", access(&key), key.id, key.title));
                 emit.one(&key, |t| detail(t, &key))
             }
 
-            Cmd::View(a) => {
+            Ready::View(a) => {
                 let key = api.repo().get_key(&slug.owner, &slug.name, a.id.get()).await?;
                 emit.one(&key, |t| detail(t, &key))
             }
 
-            Cmd::Delete(a) => {
+            Ready::Delete(a) => {
                 // An id is acted on as typed: the delete is what finds a missing one.
                 let plan = Plan::resolve(&[a.id], async |id: &KeyId| Ok(*id)).await?;
                 plan.confirm(a.yes, |id| format!("delete deploy key {id} from {slug}"))?;
@@ -167,6 +163,26 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
         }
     })
+}
+
+/// A subcommand with what it reads locally already read, so an `add` whose key file is missing
+/// fails before the runtime starts.
+enum Ready<'a> {
+    List,
+    Add(Pending),
+    View(&'a View),
+    Delete(&'a Delete),
+}
+
+impl<'a> Ready<'a> {
+    fn read(command: &'a Cmd, stdin: &mut dyn std::io::Read) -> Result<Self> {
+        Ok(match command {
+            Cmd::List => Self::List,
+            Cmd::Add(a) => Self::Add(Pending::read(a, stdin)?),
+            Cmd::View(a) => Self::View(a),
+            Cmd::Delete(a) => Self::Delete(a),
+        })
+    }
 }
 
 /// A validated `add`, assembled before any network or runtime work happens.
