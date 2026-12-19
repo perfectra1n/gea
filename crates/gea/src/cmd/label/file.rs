@@ -23,6 +23,7 @@ use gitea_core::types::HexColor;
 use gitea_model::Label;
 
 use crate::cmd::support;
+use crate::cmd::support::resolve::same_name_ci;
 
 /// A label's colour: hex as typed in a file, or whatever the server holds for a label being
 /// copied, which Gitea accepted once and `clone` has no business refusing.
@@ -141,7 +142,7 @@ pub fn check_unique<'a>(
     let mut seen: Vec<(&str, String)> = Vec::new();
     let mut clashes = Vec::new();
     for (name, place) in names {
-        if let Some((_, first)) = seen.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if let Some((_, first)) = seen.iter().find(|(n, _)| same_name_ci(n, name)) {
             clashes.push(format!("{name:?} ({first} and {place})"));
         } else {
             seen.push((name, place));

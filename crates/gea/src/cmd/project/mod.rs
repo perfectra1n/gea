@@ -24,6 +24,7 @@ use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 pub use model::{Board, Card, CardType, Column, ProjectRef};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
@@ -573,8 +574,7 @@ async fn cmd_create(
     // Titles are how every other verb finds a board, and Gitea would accept a second one with
     // the same title, which `--id` is then the only way to tell apart.
     let all = ops::list(api, &scope, StateFilter::All).await?;
-    let taken: Vec<&ProjectRef> =
-        all.iter().filter(|b| b.title.eq_ignore_ascii_case(&a.title)).collect();
+    let taken: Vec<&ProjectRef> = all.iter().filter(|b| same_name_ci(&b.title, &a.title)).collect();
     if let [_, _, ..] = taken.as_slice() {
         // Which one to update is a guess, and the rule here is never to guess a board.
         let ids: Vec<String> = taken.iter().map(|b| b.id.to_string()).collect();
@@ -592,6 +592,14 @@ async fn cmd_create(
                 "there is already a board called {:?} (id {}); pass --update-existing to update \
                  it, or `gea project edit {:?}` to change it",
                 taken.title, taken.id, taken.title
+            )));
+        }
+        // Columns come only with a new board; an existing one keeps the columns it has.
+        if a.template != Template::None {
+            return Err(usage(format!(
+                "board {:?} already exists, and --from-template only sets up a new board's \
+                 columns; add columns with `gea project column add {:?} <TITLE>`",
+                taken.title, taken.title
             )));
         }
         let patch = ops::ProjectPatch {
@@ -637,8 +645,7 @@ async fn cmd_edit(
     // Boards are addressed by title, so a rename onto another board's title would make both
     // reachable only by id.
     if let Some(new) = &a.new_title
-        && let Some(other) =
-            all.iter().find(|b| b.id != found.id && b.title.eq_ignore_ascii_case(new))
+        && let Some(other) = all.iter().find(|b| b.id != found.id && same_name_ci(&b.title, new))
     {
         return Err(usage(format!(
             "board {} is already called {:?}; pick another title",
@@ -1202,6 +1209,35 @@ mod tests {
         let (result, _, fake) = run(&["project", "create", "B", "--update-existing"]);
         let e = result.unwrap_err();
         assert!(e.to_string().starts_with("nothing to change on board \"B\""), "{e}");
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// `--from-template` builds a new board's columns; on an existing board it would do nothing,
+    /// so it is refused rather than ignored.
+    #[test]
+    fn update_existing_refuses_a_template() {
+        let argv = ["project", "create", "B", "--update-existing", "--from-template", "bug-triage"];
+        let (result, _, fake) = run(&argv);
+        assert!(result.unwrap_err().to_string().contains("--from-template"));
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// Titles fold beyond ASCII, as lookups do: a rename to `äRGER` clashes with `Ärger`.
+    #[test]
+    fn a_title_clash_folds_beyond_ascii() {
+        use gitea_core::http::transport::Canned;
+        let boards =
+            r#"[{"id":7,"title":"B","state":"open"},{"id":8,"title":"Ärger","state":"open"}]"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/projects",
+            testing::one_page(boards),
+        );
+        let fake = std::sync::Arc::new(fake.fallback(Canned::json(200, "{}")));
+        let argv = ["project", "edit", "B", "--title", "äRGER", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("already called \"Ärger\""));
         assert!(writes(&fake).is_empty());
     }
 
