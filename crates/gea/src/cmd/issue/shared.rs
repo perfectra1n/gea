@@ -36,13 +36,12 @@
 //!
 //! # 2. Field discovery runs before the runtime exists
 //!
-//! [`Out::prepare`] is called at the top of a synchronous `run`, before `block_on`, so bare
+//! [`Emit::prepare`] is called at the top of a synchronous `run`, before `block_on`, so bare
 //! `--json` needs no host, no token, and no network. That is a contract; see `docs/output.md`.
 //!
-//! Human output goes to stdout, notes and progress to stderr:
-//!
-//! `Out` owns the destination so that a command never reaches for `println!`, and so that
-//! tests can capture what a command wrote without a subprocess.
+//! Human output goes to stdout (or `--output`) through [`Cx::emit`], notes and progress to
+//! stderr, so a command never reaches for `println!` and a test can capture what it wrote
+//! without a subprocess.
 //!
 //! # 3. `IssueIndex` never becomes an `i64` outside this module
 //!
@@ -50,13 +49,9 @@
 //! wrappers at the bottom of this file take the newtypes, so every call site in layers above
 //! is type-checked, and `.get()` appears in exactly one place per operation.
 
-use std::cell::RefCell;
-use std::io::{self, Write};
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
+use std::io;
 
 use gitea_client::Api;
-use gitea_client::meta_types::FieldSpec as GenSpec;
 use gitea_core::error::{Resource, Result};
 use gitea_core::http::Request;
 use gitea_core::types::ids::{
@@ -65,143 +60,24 @@ use gitea_core::types::ids::{
 use gitea_core::types::{HexColor, RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::args::OpenClosed;
+use crate::cmd::support;
+use crate::cmd::support::emit::Emit;
+#[cfg(test)]
+use crate::cmd::support::emit::Sink;
 use crate::cmd::support::resolve::LabelScope;
-use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
 use crate::output::template::funcs::timeago_between;
-use crate::output::{self, Dest, Selection, Table, Term, project};
+use crate::output::{self, Term};
 use crate::runtime::Runtime;
-
-// ------------------------------------------------------------------------------- output
-
-/// Where a command's primary output goes.
-///
-/// `Buffer` exists so that a snapshot test can assert on what a command *wrote* rather than on
-/// what it returned. Without it every rendering test would need a subprocess, and subprocess
-/// tests cannot inject a `FakeTransport`.
-#[derive(Clone)]
-enum Target {
-    Dest(Dest),
-    #[cfg(test)]
-    Buffer(Arc<Mutex<Vec<u8>>>),
-}
-
-#[cfg(test)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-#[cfg(test)]
-impl Write for SharedBuf {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("output buffer").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The `--json` / `--jq` / `--template` triad, resolved once, plus the destination.
-pub struct Out {
-    triad: Triad,
-    target: Target,
-    /// `target`, opened on the first write and held for the run: `--output`'s file is created
-    /// (truncated) whenever it is opened, so reopening it per write would keep only the last.
-    opened: RefCell<Option<Box<dyn Write>>>,
-}
-
-impl Out {
-    /// Resolve the output flags against a resource's generated field table.
-    ///
-    /// `Ok(None)` means bare `--json` already printed the field list and the command is done —
-    /// on **stdout**, with exit **0**, which is `gea`'s deliberate divergence from `gh`.
-    pub fn prepare(globals: &GlobalOpts, table: &'static [GenSpec]) -> Result<Option<Self>> {
-        let specs = support::fields::for_table(table);
-        let fields = match globals.json.as_deref() {
-            None => None,
-            Some(raw) => match project::resolve(raw, &specs)? {
-                Selection::Discover => {
-                    let term = Term::detect();
-                    let mut out = crate::output::stdout();
-                    project::write_field_list(&specs, &term, &mut out)?;
-                    out.flush()?;
-                    return Ok(None);
-                }
-                Selection::Fields(f) => Some(f),
-            },
-        };
-        Ok(Some(Self {
-            triad: Triad::compile(globals, fields)?,
-            target: Target::Dest(output::dest_for(globals.output.as_deref())),
-            opened: RefCell::new(None),
-        }))
-    }
-
-    /// An `Out` that renders into `buf`. Tests only; `prepare` is the real entry point.
-    #[cfg(test)]
-    pub fn to_buffer(
-        globals: &GlobalOpts,
-        table: &'static [GenSpec],
-        buf: &Arc<Mutex<Vec<u8>>>,
-    ) -> Self {
-        let mut out = Self::prepare(globals, table)
-            .expect("test output flags parse")
-            .expect("test does not use bare --json");
-        out.target = Target::Buffer(Arc::clone(buf));
-        out
-    }
-
-    /// True when the user asked for machine-readable output, so the human renderer must not run.
-    pub fn is_machine(&self) -> bool {
-        self.triad.is_explicit()
-    }
-
-    /// Run `write` against the destination, opening it on the first call only.
-    fn write(&self, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
-        let mut held = self.opened.borrow_mut();
-        let w = match &mut *held {
-            Some(w) => w,
-            slot @ None => slot.insert(match &self.target {
-                Target::Dest(d) => output::open_dest(d)?,
-                #[cfg(test)]
-                Target::Buffer(b) => Box::new(SharedBuf(Arc::clone(b))),
-            }),
-        };
-        write(w.as_mut())
-    }
-
-    /// Render a value through `--json`/`--jq`/`--template`.
-    pub fn machine(&self, value: Value, term: &Term) -> Result<()> {
-        self.write(|mut w| self.triad.render(value, term, &mut w))
-    }
-
-    /// Render a table (padded on a terminal, TSV when piped).
-    pub fn table(&self, table: &Table) -> Result<()> {
-        self.write(|mut w| {
-            table.render(&mut w)?;
-            w.flush()?;
-            Ok(())
-        })
-    }
-
-    /// Render pre-formatted human text — a detail view, a created object's URL.
-    pub fn text(&self, text: &str) -> Result<()> {
-        self.write(|w| {
-            w.write_all(text.as_bytes())?;
-            w.flush()?;
-            Ok(())
-        })
-    }
-}
 
 /// Everything a porcelain command in these four groups needs.
 pub struct Cx {
     pub api: Api,
     pub term: Term,
-    pub out: Out,
+    /// The command's output channel, bound to [`Cx::term`].
+    pub emit: Emit<'static>,
     /// The instance's web root, for `-w/--web` and for `html_url` fallbacks.
     pub web: String,
     repo: Option<RepoSlug>,
@@ -216,19 +92,19 @@ pub struct Cx {
 
 impl Cx {
     /// For a command that needs a repository. Resolution happens here, once.
-    pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, out: Out) -> Result<Self> {
+    pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit<'static>) -> Result<Self> {
         let slug = rt.repo(globals)?.slug.clone();
-        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, out) })
+        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, emit) })
     }
 
     /// For a command that works without one — `gea label list --org acme`.
-    pub fn global(rt: &Runtime, _globals: &GlobalOpts, out: Out) -> Self {
+    pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit<'static>) -> Self {
         let env = &crate::env::PROCESS;
         let host = Some(rt.host().as_str());
         Self {
             api: Api::new(rt.client().clone()),
             term: *rt.term(),
-            out,
+            emit: emit.bind(rt.term()),
             web: rt.client().web_base().to_owned(),
             repo: None,
             // The one gate, so --no-input, --dry-run and GEA_PROMPT_DISABLED hold here too.
@@ -240,14 +116,27 @@ impl Cx {
         }
     }
 
-    /// A context wired to a fake transport, for unit tests.
+    /// A context wired to a fake transport, for unit tests, answering the output flags in
+    /// `globals` against `table` and writing what the command prints into `buf`.
     #[cfg(test)]
-    pub fn for_test(api: Api, slug: Option<RepoSlug>, term: Term, out: Out) -> Self {
+    pub fn for_test(
+        api: Api,
+        slug: Option<RepoSlug>,
+        term: Term,
+        globals: &GlobalOpts,
+        table: &'static [gitea_client::meta_types::FieldSpec],
+        buf: &output::capture::Buffer,
+    ) -> Self {
+        let Ok(crate::cmd::support::emit::Prepared::Ready(emit)) =
+            Emit::prepare(globals, crate::cmd::support::emit::FieldTable::Model(table))
+        else {
+            panic!("a test's output flags resolve, and are not a bare --json")
+        };
         Self {
             web: "https://git.example.org".to_owned(),
             api,
             term,
-            out,
+            emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
             prompt: false,
             editor: support::editor::EditorChoice::fixed("true"),
@@ -702,14 +591,19 @@ mod tests {
     /// configured browser here is `false`, which fails if it is ever started.
     #[test]
     fn web_in_a_pipe_prints_the_url_instead_of_starting_a_browser() {
-        let api =
-            crate::cmd::support::testing::api(Arc::new(crate::cmd::support::testing::transport()));
-        let out = Out::to_buffer(
-            &GlobalOpts::default(),
+        let api = crate::cmd::support::testing::api(std::sync::Arc::new(
+            crate::cmd::support::testing::transport(),
+        ));
+        let globals = GlobalOpts::default();
+        let buf = output::capture::Buffer::default();
+        let mut cx = Cx::for_test(
+            api,
+            None,
+            Term::piped(),
+            &globals,
             gitea_client::fields::FIELDS_ISSUE,
-            &Arc::new(Mutex::new(Vec::new())),
+            &buf,
         );
-        let mut cx = Cx::for_test(api, None, Term::piped(), out);
         cx.browser = Some("false".to_owned());
         cx.browse("https://git.example.org/o/r/issues/1").expect("printed, not opened");
     }

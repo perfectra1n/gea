@@ -17,10 +17,10 @@ use gitea_core::error::Result;
 use gitea_model::Milestone;
 
 use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
-use crate::cmd::issue::shared::{self, Cx, MilestonePatch, Out, label_chip, timeago};
+use crate::cmd::issue::shared::{self, Cx, MilestonePatch, label_chip, timeago};
 use crate::cmd::support;
+use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::output::Table;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -144,26 +144,28 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Issues(_) => gitea_client::fields::FIELDS_ISSUE,
         _ => gitea_client::fields::FIELDS_MILESTONE,
     };
-    let Some(out) = Out::prepare(globals, table)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
+        return Ok(());
+    };
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let cx = Cx::in_repo(&rt, globals, out)?;
+        let cx = &mut Cx::in_repo(&rt, globals, emit)?;
         match &args.cmd {
-            Cmd::List(a) => list(&cx, globals, a).await,
-            Cmd::Create(a) => create(&cx, a).await,
-            Cmd::Edit(a) => edit(&cx, a).await,
-            Cmd::Close(a) => set_state(&cx, a, OpenClosed::Closed).await,
-            Cmd::Reopen(a) => set_state(&cx, a, OpenClosed::Open).await,
-            Cmd::Delete(a) => delete(&cx, a).await,
-            Cmd::Issues(a) => issues(&cx, globals, a).await,
+            Cmd::List(a) => list(cx, globals, a).await,
+            Cmd::Create(a) => create(cx, a).await,
+            Cmd::Edit(a) => edit(cx, a).await,
+            Cmd::Close(a) => set_state(cx, a, OpenClosed::Closed).await,
+            Cmd::Reopen(a) => set_state(cx, a, OpenClosed::Open).await,
+            Cmd::Delete(a) => delete(cx, a).await,
+            Cmd::Issues(a) => issues(cx, globals, a).await,
         }
     })
 }
 
 // ---------------------------------------------------------------------------------- list
 
-async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
+async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query =
         gitea_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_query());
     let window = support::Window::new(a.limit, globals);
@@ -178,8 +180,8 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         milestones.push(item?);
     }
 
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&milestones)?, &cx.term);
+    if cx.emit.machine() {
+        return cx.emit.json(&milestones);
     }
     // What the capped stream could not say — see `support::total_if_truncated`.
     let total = {
@@ -190,36 +192,35 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         })
         .await
     };
+    let repo = cx.repo()?.clone();
     if milestones.is_empty() {
-        let otherwise = format!("no {} milestones in {}", a.state.as_query(), cx.repo()?);
+        let otherwise = format!("no {} milestones in {repo}", a.state.as_query());
         support::note(&cx.term, &window.empty_note(total, otherwise));
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
-    let mut table = Table::new(&cx.term);
-    table.headers(["TITLE", "STATE", "OPEN", "CLOSED", "DUE", "UPDATED"]);
-    for m in &milestones {
-        table.row([
-            m.title.clone(),
-            m.state.to_string(),
-            m.open_issues.to_string(),
-            m.closed_issues.to_string(),
-            shared::date(m.due_on),
-            timeago(m.updated_at),
-        ]);
     }
     let n = total.unwrap_or(milestones.len() as u64);
-    table.banner(support::banner(
-        milestones.len(),
-        total,
-        &format!("{} milestone{} in {}", a.state.as_query(), support::plural_s(n), cx.repo()?),
-    ));
-    cx.out.table(&table)
+    let noun = format!("{} milestone{} in {repo}", a.state.as_query(), support::plural_s(n));
+    cx.emit.one(&milestones, |table| {
+        if milestones.is_empty() {
+            return;
+        }
+        table.headers(["TITLE", "STATE", "OPEN", "CLOSED", "DUE", "UPDATED"]);
+        for m in &milestones {
+            table.row([
+                m.title.clone(),
+                m.state.to_string(),
+                m.open_issues.to_string(),
+                m.closed_issues.to_string(),
+                shared::date(m.due_on),
+                timeago(m.updated_at),
+            ]);
+        }
+        table.banner(support::banner(milestones.len(), total, &noun));
+    })
 }
 
 // -------------------------------------------------------------------------------- create
 
-async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
+async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let mut body = gitea_model::CreateMilestoneOption {
         title: Some(a.title.clone()),
         description: a.description.clone(),
@@ -234,7 +235,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
 
 // ---------------------------------------------------------------------- edit, close, reopen
 
-async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
+async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     let state = a
         .state
         .map(OpenClosed::try_from)
@@ -260,7 +261,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     emit(cx, &milestone, "Updated")
 }
 
-async fn set_state(cx: &Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
+async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
     let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.title).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
     // `title:""`, which Gitea rejects outright.
@@ -273,7 +274,7 @@ async fn set_state(cx: &Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
     emit(cx, &milestone, verb)
 }
 
-async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
+async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
     cx.confirm(
         &format!(
@@ -286,15 +287,12 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
         a.yes.given(),
     )?;
     cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&existing)?, &cx.term);
-    }
-    cx.out.text(&format!("Deleted milestone {:?}\n", existing.title))
+    cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
 }
 
 // -------------------------------------------------------------------------------- issues
 
-async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
+async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     // Resolved first, so a mistyped title is "no milestone titled …, it has: …" rather than an
     // empty list that looks like a finished milestone.
     let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
@@ -315,60 +313,59 @@ async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
         found.push(item?);
     }
 
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&found)?, &cx.term);
-    }
-    if found.is_empty() {
+    if found.is_empty() && !cx.emit.machine() {
         let otherwise =
             format!("no {} issues in milestone {:?}", a.state.as_query(), milestone.title);
         support::note(&cx.term, &window.empty_note(None, otherwise));
-        return cx.out.table(&Table::new(&cx.term));
     }
-
-    let mut table = Table::new(&cx.term);
-    table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
-    for issue in &found {
-        table.row([
-            format!("#{}", issue.number),
-            issue.state.to_string(),
-            issue.title.clone(),
-            issue.labels.iter().map(|l| label_chip(&cx.term, l)).collect::<Vec<_>>().join(", "),
-            timeago(issue.updated_at),
-        ]);
-    }
-    // The milestone's own counters, which is the number people are after: "2 of 5 done".
-    table.banner(format!(
-        "Milestone {:?}: {} open, {} closed, due {}",
-        milestone.title,
-        milestone.open_issues,
-        milestone.closed_issues,
-        shared::date(milestone.due_on)
-    ));
-    cx.out.table(&table)
+    let term = cx.term;
+    cx.emit.one(&found, |table| {
+        if found.is_empty() {
+            return;
+        }
+        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
+        for issue in &found {
+            table.row([
+                format!("#{}", issue.number),
+                issue.state.to_string(),
+                issue.title.clone(),
+                issue.labels.iter().map(|l| label_chip(&term, l)).collect::<Vec<_>>().join(", "),
+                timeago(issue.updated_at),
+            ]);
+        }
+        // The milestone's own counters, which is the number people are after: "2 of 5 done".
+        table.banner(format!(
+            "Milestone {:?}: {} open, {} closed, due {}",
+            milestone.title,
+            milestone.open_issues,
+            milestone.closed_issues,
+            shared::date(milestone.due_on)
+        ));
+    })
 }
 
 // ------------------------------------------------------------------------------- helpers
 
-fn emit(cx: &Cx, milestone: &Milestone, verb: &str) -> Result<()> {
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(milestone)?, &cx.term);
-    }
-    cx.out.text(&format!(
-        "{verb} milestone {:?} ({}, due {})\n",
-        milestone.title,
-        milestone.state,
-        shared::date(milestone.due_on)
-    ))
+fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
+    cx.emit.one_text(milestone, |_| {
+        format!(
+            "{verb} milestone {:?} ({}, due {})\n",
+            milestone.title,
+            milestone.state,
+            shared::date(milestone.due_on)
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::output::Term;
+    use crate::output::capture::Buffer;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use gitea_core::types::RepoSlug;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     macro_rules! method {
         ($name:literal) => {
@@ -378,7 +375,7 @@ mod tests {
 
     fn cx(
         fake: Arc<FakeTransport>,
-        buf: &Arc<Mutex<Vec<u8>>>,
+        buf: &Buffer,
         globals: &GlobalOpts,
         term: Term,
         table: &'static [gitea_client::meta_types::FieldSpec],
@@ -388,17 +385,12 @@ mod tests {
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .expect("a well-formed base URL");
-        let out = Out::to_buffer(globals, table, buf);
-        Cx::for_test(
-            gitea_client::Api::new(client),
-            Some(RepoSlug::new("perf3ct", "gea")),
-            term,
-            out,
-        )
+        let api = gitea_client::Api::new(client);
+        Cx::for_test(api, Some(RepoSlug::new("perf3ct", "gea")), term, globals, table, buf)
     }
 
-    fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-        String::from_utf8(buf.lock().unwrap().clone()).expect("utf-8 output")
+    fn text(buf: &Buffer) -> String {
+        buf.text()
     }
 
     const MILESTONES: &str = r#"[
@@ -431,11 +423,13 @@ mod tests {
             "/api/v1/repos/perf3ct/gea/milestones/7",
             Canned::json(200, r#"{"id":7,"title":"1.0","state":"closed"}"#),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx =
+        let mut cx =
             cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
-        set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed).await.unwrap();
+        set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap();
 
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7");
         assert_eq!(patch.len(), 1, "the id came from the lookup, not from the title");
@@ -476,11 +470,11 @@ mod tests {
                     ]),
                 ),
         );
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx =
+        let mut cx =
             cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
-        let e = set_state(&cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+        let e = set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
             .await
             .unwrap_err();
         assert_eq!(e.exit_code(), 2);
@@ -494,10 +488,11 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_title_lists_the_titles_that_exist() {
         let fake = Arc::new(with_milestones());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
-        let e = set_state(&cx, &TitleArgs { title: "3.0".to_owned() }, OpenClosed::Closed)
+        let mut cx =
+            cx(fake, &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let e = set_state(&mut cx, &TitleArgs { title: "3.0".to_owned() }, OpenClosed::Closed)
             .await
             .unwrap_err();
         // Exit 2: the argument was wrong, and nothing reached the server — so this must not
@@ -509,25 +504,27 @@ mod tests {
     #[tokio::test]
     async fn list_renders_progress_counters() {
         let fake = Arc::new(with_milestones());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::tty(90), gitea_client::fields::FIELDS_MILESTONE);
+        let mut cx =
+            cx(fake, &buf, &globals, Term::tty(90), gitea_client::fields::FIELDS_MILESTONE);
         let args = ListArgs { state: StateFilter::Open, limit: None };
-        list(&cx, &globals, &args).await.unwrap();
+        list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
 
     #[tokio::test]
     async fn list_json_uses_the_api_field_names() {
         let fake = Arc::new(with_milestones());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts {
             json: Some("title,open_issues,closed_issues".to_owned()),
             ..GlobalOpts::default()
         };
-        let cx = cx(fake, &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let mut cx =
+            cx(fake, &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
         let args = ListArgs { state: StateFilter::Open, limit: None };
-        list(&cx, &globals, &args).await.unwrap();
+        list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
 
@@ -546,16 +543,16 @@ mod tests {
                 Canned::json(200, "[]"),
             ]),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx =
+        let mut cx =
             cx(fake.clone(), &buf, &globals, Term::tty(90), gitea_client::fields::FIELDS_ISSUE);
         let args = IssuesArgs {
             target: TitleArgs { title: "1.0".to_owned() },
             state: StateFilter::Open,
             limit: None,
         };
-        issues(&cx, &globals, &args).await.unwrap();
+        issues(&mut cx, &globals, &args).await.unwrap();
 
         let call = fake
             .calls()
@@ -570,9 +567,9 @@ mod tests {
     #[tokio::test]
     async fn edit_with_no_flags_is_a_usage_error_before_any_request() {
         let fake = Arc::new(FakeTransport::new());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx =
+        let mut cx =
             cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
         let args = EditArgs {
             target: TitleArgs { title: "1.0".to_owned() },
@@ -581,7 +578,7 @@ mod tests {
             description: None,
             state: None,
         };
-        assert_eq!(edit(&cx, &args).await.unwrap_err().exit_code(), 2);
+        assert_eq!(edit(&mut cx, &args).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0);
     }
 }
@@ -619,7 +616,7 @@ mod output_contract {
         let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/milestones/7", Canned::json(200, ONE));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/milestones/7", t::empty());
         let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", |call| {
-            match call.query_param("milestones").as_deref() {
+            match call.query_param("milestones") {
                 Some("1.0") => t::one_page(ISSUES),
                 _ => t::one_page("[]"),
             }
