@@ -123,11 +123,10 @@ pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &RevArg) -> Result<Commi
         stat: Some(false),
         verification: Some(false),
     };
-    let commit = api
-        .repo()
-        .get_single_commit(&slug.owner, &slug.name, rev.as_str(), &q)
-        .await
-        .map_err(|e| resolve::retarget_missing(e, Resource::Commit, rev, slug))?;
+    let commit =
+        api.repo().get_single_commit(&slug.owner, &slug.name, rev.as_str(), &q).await.map_err(
+            |e| resolve::retarget_missing(e, resolve::ref_kind(rev.as_str()), rev, slug),
+        )?;
     commit.sha.parse().map_err(|_| not_found(Resource::Commit, rev, slug))
 }
 

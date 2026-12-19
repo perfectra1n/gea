@@ -12,7 +12,7 @@ use super::Refusal;
 /// here (is `defaced` a commit or a branch?) would only be a second answer that can disagree
 /// with the server's. What is refused is what can never be a revision and would otherwise reach
 /// the server as a confusing 404 or be read as a flag: an empty value, whitespace or a control
-/// character, and a leading `-`.
+/// character, a leading `-`, and a leading or trailing `.`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RevArg(String);
 
@@ -43,6 +43,13 @@ impl FromStr for RevArg {
                 "{raw:?} starts with '-', which no branch, tag or commit does"
             )));
         }
+        // Git refuses a ref that starts or ends with `.`, and a commit id holds none: such a
+        // value is a range split in the wrong place (`a....b` read as `a...` and `.b`).
+        if raw.starts_with('.') || raw.ends_with('.') {
+            return Err(Refusal::new(format!(
+                "{raw:?} starts or ends with '.', which no branch, tag or commit does"
+            )));
+        }
         if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(Refusal::new(format!(
                 "{raw:?} holds whitespace or a control character, which no branch, tag or \
@@ -62,7 +69,7 @@ mod tests {
         for ok in ["main", "feat/x", "v1.2.0", "f36d1a7", "HEAD~2", "a..b"] {
             assert_eq!(ok.parse::<RevArg>().map(|r| r.to_string()).ok().as_deref(), Some(ok));
         }
-        for bad in ["", " ", "a b", "-x", "--all", "a\tb", "a\u{1b}b", " main"] {
+        for bad in ["", " ", "a b", "-x", "--all", "a\tb", "a\u{1b}b", " main", ".b", "a.", "."] {
             let err = gitea_core::Error::from(bad.parse::<RevArg>().expect_err(bad));
             assert_eq!(err.exit_code(), 2, "{bad:?}");
         }

@@ -425,11 +425,14 @@ impl CheckSubject {
         }
     }
 
-    /// The command that shows these checks again, without the repository flag.
+    /// The command that shows these checks again, without the repository flag. A revision is
+    /// quoted where a shell would split or expand it: a ref name may hold `$`, `(` or `;`.
     pub fn recheck(&self) -> String {
         match self {
             Self::PullRequest { index } => format!("gea pr checks {index}"),
-            Self::Commit { rev, .. } => format!("gea commit status {rev}"),
+            Self::Commit { rev, .. } => {
+                format!("gea commit status {}", crate::dry_run::shell_word(rev))
+            }
         }
     }
 }
@@ -1591,6 +1594,18 @@ mod tests {
 
     /// Matches `gh pr checks`, and the overlap with `RateLimited` is the documented intent —
     /// both mean "wait, then try again".
+    /// Bug this prevents: the advice for a pending check on branch `fix$(touch x)` printing
+    /// `gea commit status fix$(touch x)`, which runs the substitution when pasted.
+    #[test]
+    fn a_recheck_quotes_the_revision() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
+        let subject = CheckSubject::Commit { rev: "fix$(touch x)".into(), sha: sha.clone() };
+        assert_eq!(subject.recheck(), "gea commit status 'fix$(touch x)'");
+        let plain = CheckSubject::Commit { rev: "main".into(), sha };
+        assert_eq!(plain.recheck(), "gea commit status main");
+    }
+
     #[test]
     fn pending_checks_exit_8_like_gh() {
         let pending = ErrorKind::ChecksPending {
