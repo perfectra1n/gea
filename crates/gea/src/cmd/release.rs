@@ -1023,19 +1023,46 @@ async fn upload_all(
 ) -> Result<Vec<Attachment>> {
     let mut uploaded = Vec::new();
     let mut withheld = None;
-    for (path, name) in paths.iter().zip(names) {
+    for (i, (path, name)) in paths.iter().zip(names).enumerate() {
         match upload_one(cx, release, path, name, clobber, existing, names).await {
             Ok(asset) => uploaded.push(asset),
             Err(e) if gitea_core::dry_run::withheld(&e) => {
                 withheld.get_or_insert(e);
             }
-            Err(e) => return Err(e),
+            // The first file's failure is the command's own; a later one leaves earlier files
+            // up, which the error must say, with the command that uploads the rest.
+            Err(e) if uploaded.is_empty() => return Err(e),
+            Err(e) => return Err(partly_uploaded(cx, release, &uploaded, &paths[i..], &e)?),
         }
     }
     match withheld {
         Some(e) => Err(e),
         None => Ok(uploaded),
     }
+}
+
+/// A run of several uploads that failed at `rest[0]` after `uploaded` went up.
+fn partly_uploaded(
+    cx: &Cx,
+    release: &Release,
+    uploaded: &[Attachment],
+    rest: &[PathBuf],
+    e: &Error,
+) -> Result<Error> {
+    let n = uploaded.len();
+    let files: Vec<String> = rest.iter().map(|p| p.display().to_string()).collect();
+    let operands: Vec<&str> = std::iter::once(release.tag_name.as_str())
+        .chain(files.iter().map(String::as_str))
+        .collect();
+    Ok(Error::new(ErrorKind::PartlyDone {
+        what: format!("{n} asset{} uploaded", if n == 1 { " was" } else { "s were" }),
+        done: uploaded.iter().map(|a| format!("upload {}", a.name)).collect(),
+        failed: vec![(
+            format!("upload {}", rest.first().map(|p| p.display().to_string()).unwrap_or_default()),
+            StepFailure::from(e),
+        )],
+        retry: vec![hint_command(cx, "release upload", &operands)?.into()],
+    }))
 }
 
 async fn upload_one(
@@ -1084,16 +1111,22 @@ async fn replace(
         Ok(new) => Ok(new),
         Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
         Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded { .. }) => {
-            // Both files must fit at once for the order that never loses the old one; say so,
-            // and how to replace it at the price of that guarantee.
-            let hint = format!(
-                "--clobber uploads the new file before deleting the old one, so the old one is \
-                 never lost, and both must fit the quota at once. To replace it anyway, delete \
-                 the old one first with `gea release delete-asset {tag} {} --yes{repo_args}`, \
-                 then upload with `gea release upload {tag} {}{repo_args}`",
-                olds.iter().map(|o| shell_word(&o.name)).collect::<Vec<_>>().join(" "),
-                shell_word(&path.display().to_string())
+            let delete_by_id = |old: &&Attachment| {
+                format!(
+                    "`gea raw repo delete-release-attachment{} {} {} {} {}`",
+                    cx.host_args(),
+                    shell_word(owner),
+                    shell_word(repo),
+                    release.id,
+                    old.id
+                )
+            };
+            let upload = format!(
+                "`gea release upload {tag} {} --name {}{repo_args}`",
+                shell_word(&path.display().to_string()),
+                shell_word(name)
             );
+            let hint = quota_hint(&e, olds, delete_by_id, &upload);
             return Err(e.with_hint(hint));
         }
         Err(e) => return Err(e),
@@ -1176,6 +1209,31 @@ async fn replace(
 /// for this repository, with `operands` (data the user or the server named) quoted.
 fn hint_command(cx: &Cx, words: &str, operands: &[&str]) -> Result<Command> {
     Ok(command_with(words, operands, Some(cx.host()), Some(cx.repo()?)))
+}
+
+/// What a 413 on `--clobber`'s first upload means for the old asset: unchanged, always. Only
+/// when the server names a quota (both files must fit at once) does it say how to replace the
+/// asset anyway, deleting `olds` by id (twins share a name) and then running `upload`: a 413 that
+/// is a size limit would refuse the new file again, after the old one was gone.
+fn quota_hint(
+    e: &Error,
+    olds: &[&Attachment],
+    delete_by_id: impl Fn(&&Attachment) -> String,
+    upload: &str,
+) -> String {
+    let ErrorKind::QuotaExceeded { server_message, .. } = e.kind() else { return String::new() };
+    if !server_message.to_lowercase().contains("quota") {
+        return "the old asset is unchanged: --clobber uploads the new file before deleting the \
+                old one. The server refused the new file's size; it may be over the instance's \
+                attachment size limit, which deleting the old one would not change"
+            .to_owned();
+    }
+    format!(
+        "the old asset is unchanged: --clobber uploads the new file before deleting the old one, \
+         so both must fit the quota at once. To replace it anyway, losing the old one if the \
+         upload then fails, delete it with {} and then upload with {upload}",
+        olds.iter().map(delete_by_id).collect::<Vec<_>>().join(" and ")
+    )
 }
 
 /// A name for the new asset while the old one of `name` still exists: `gea-replacing-<name>`,
@@ -1587,10 +1645,76 @@ mod tests {
         assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(hint.contains("both must fit"), "{hint}");
+        // By id (twins share a name), then the upload under the asset's own name.
         assert!(
-            hint.contains("gea release delete-asset v1.0.0 checksums.txt --yes --host git.example.org -R perf3ct/gea"),
+            hint.contains(
+                "`gea raw repo delete-release-attachment --host git.example.org perf3ct gea 3 12`"
+            ),
             "{hint}"
         );
+        assert!(
+            hint.contains("--name checksums.txt --host git.example.org -R perf3ct/gea`"),
+            "{hint}"
+        );
+    }
+
+    /// Bug this prevents: a 413 that is a size limit (a proxy's, or Gitea's attachment size)
+    /// advised deleting the old asset first, after which the new file still could not upload and
+    /// the asset was lost. Without the server naming a quota, nothing is advised to delete.
+    #[tokio::test]
+    async fn a_413_that_names_no_quota_advises_no_delete() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::new(413).with_header("content-type", "text/html").with_body("Too Large"),
+        ));
+        let e = clobber_checksums(fake).await.unwrap_err();
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("is unchanged"), "{hint}");
+        assert!(!hint.contains("delete"), "{hint}");
+    }
+
+    /// Bug this prevents: `upload v1 a b c` failing at `b` with only `b`'s error, so nobody was
+    /// told `a` went up and `c` never did.
+    #[tokio::test]
+    async fn a_failure_partway_through_several_uploads_says_what_went_up() {
+        let fake = Arc::new(by_tag().on_sequence(
+            method!("POST"),
+            ASSETS,
+            Vec::from([
+                Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                Canned::json(500, r#"{"message":"boom"}"#),
+            ]),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::PartlyDone { done, failed, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].contains("a.bin"), "{done:?}");
+        assert!(failed[0].0.contains("b.bin"), "{failed:?}");
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert!(retry[0].contains("b.bin") && retry[0].contains("c.bin"), "{retry:?}");
+        assert!(!retry[0].contains("a.bin"), "{retry:?}");
     }
 
     /// Bug this prevents: a failed delete of one old asset retrying only that one, so a twin
