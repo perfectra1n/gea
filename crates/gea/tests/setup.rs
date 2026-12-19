@@ -576,6 +576,24 @@ fn config_set_get_honours_per_host_overrides() {
     assert!(!text.contains("token"), "{text}");
 }
 
+/// Bug this prevents: a `hosts.toml` that does not load (not TOML, or naming one instance twice)
+/// breaking `gea config get/set/unset/list` with no `--host`, which only `config.toml` is read for.
+/// With `--host`, `hosts.toml` is read to name the host's section, and its refusal stands.
+#[test]
+fn config_without_a_host_reads_config_toml_alone() {
+    let dir = tmp();
+    std::fs::write(dir.path().join("hosts.toml"), "this is not = = toml").unwrap();
+    cmd(dir.path()).args(["config", "set", "editor", "hx"]).assert().success();
+    cmd(dir.path()).args(["config", "get", "editor"]).assert().success().stdout("hx\n");
+    cmd(dir.path()).args(["config", "list"]).assert().success().stdout(contains("hx"));
+    cmd(dir.path()).args(["config", "unset", "editor"]).assert().success();
+    cmd(dir.path())
+        .args(["config", "get", "editor", "--host", "git.example.org"])
+        .assert()
+        .code(2)
+        .stderr(contains("hosts.toml is not valid TOML"));
+}
+
 /// Bug this prevents: `config set prompt off` being accepted and silently ignored forever.
 #[test]
 fn config_set_rejects_a_value_outside_a_keys_vocabulary() {

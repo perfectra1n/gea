@@ -104,10 +104,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// addresses the same override table as `--host git.example.org`, and a host saved under an
 /// earlier spelling keeps one section. An override written under one spelling and read under
 /// another is a setting that silently does nothing.
+///
+/// `hosts.toml` is read only for `--host`: without it, `config.toml` is all a command here reads
+/// or writes, and a `hosts.toml` that does not load does not stand in its way.
 fn load(globals: &GlobalOpts) -> Result<(Config, Option<HostKey>)> {
+    let Some(typed) = globals.host.as_deref() else {
+        return Ok((Setup::load_config()?, None));
+    };
     let Setup { config, hosts } = Setup::load()?;
-    let host = globals.host.as_deref().map(|h| hosts.config_key(h)).transpose()?;
-    Ok((config, host))
+    let host = hosts.config_key(typed)?;
+    Ok((config, Some(host)))
 }
 
 /// A key, checked against [`KEYS`].
