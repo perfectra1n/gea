@@ -1,0 +1,12 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: "snap(ErrorKind::BasicAuthRefused\n{ host: \"git.example.org\".into(), reason: BasicRefusal::WebAuthnEnrolled, },\nRequestCtx::default())"
+---
+error: git.example.org does not accept a password for an account with a security key
+
+  host: git.example.org
+
+what to do:
+  sign in another way:
+  1. gea auth login --host git.example.org --web  (in your browser)
+  2. gea auth login --host git.example.org --with-token  (a token made in the web UI)

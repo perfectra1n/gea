@@ -39,6 +39,9 @@ bytes.workspace = true
 # `gea upgrade` verifies its download. Already linked through gitea-core, which uses it for
 # OAuth PKCE, so this names an existing dependency rather than adding one.
 sha2.workspace = true
+# A password read for HTTP Basic is held as a `SecretString` until it is sent, never a bare
+# `String`. Already linked through gitea-core.
+secrecy.workspace = true
 
 jaq-core.workspace = true
 jaq-json.workspace = true

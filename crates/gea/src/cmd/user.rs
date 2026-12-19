@@ -28,15 +28,15 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::{Auth, Credentials, RetryPolicy};
-use gitea_core::types::RepoSlug;
+use gitea_core::error::{ErrorKind, Result};
+use gitea_core::http::Client;
+use gitea_core::types::{RepoSlug, Scope};
 use gitea_model::{
-    AccessToken, CreateAccessTokenOption, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey,
-    Repository, User,
+    AccessToken, CreateGpgKeyOption, CreateKeyOption, GpgKey, PublicKey, Repository, User,
 };
 
 use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
+use crate::cmd::auth::mint::{self, PasswordAsk, Then, TokenName, needs_basic_auth};
 use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
@@ -171,7 +171,7 @@ pub struct TokenListArgs {
 pub struct TokenCreateArgs {
     /// A name for the token, so you can recognise it later
     #[arg(value_name = "NAME")]
-    pub name: String,
+    pub name: TokenName,
     /// A scope, e.g. `read:repository`, `write:issue`, or `all`; repeatable
     #[arg(long = "scope", value_name = "SCOPE")]
     pub scopes: Vec<String>,
@@ -591,10 +591,9 @@ async fn token_create(
         })?,
     };
 
-    let basic = basic_api(rt, globals, &username, Then::Write)?;
-    let body =
-        CreateAccessTokenOption { name: args.name.clone(), scopes: Some(args.scopes.clone()) };
-    let created = basic.user().create_token(&username, &body).await?;
+    let basic = basic_client(rt, globals, &username, Then::Write)?;
+    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.as_str())).collect();
+    let created = mint::mint(&basic, &username, &args.name, &scopes).await?;
 
     // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
     support::note(rt.term(), "save this token now; Gitea will not show it again");
@@ -644,77 +643,30 @@ async fn token_delete(
     Ok(())
 }
 
-/// Whether the server refused because it wants HTTP Basic rather than a token.
-///
-/// Gitea's `reqBasicAuth()` answers 403 (and 401 when no credential was sent at all), so both
-/// are treated as "try a password". A 404 is *not*: that means the user or the token is gone, and
-/// prompting for a password would be a confusing way to say so.
-fn needs_basic_auth(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::Forbidden { .. }
-            | ErrorKind::TokenRejected { .. }
-            | ErrorKind::NotAuthenticated { .. }
-            | ErrorKind::InsufficientScope { .. }
-    )
-}
-
-/// What the password-authenticated client is about to do, which decides whether a dry run needs
-/// the password at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Then {
-    Read,
-    Write,
-}
-
 /// A second client, authenticated with a password, for the three token routes.
 ///
-/// Same base URL, same user agent, same retry policy — only the credential differs. The password
-/// is read here and dropped with the client: it is never stored, never logged, and never passed as
-/// an argument (so it cannot appear in `ps` or in shell history).
-fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> Result<Api> {
-    // A dry run withholds a write this password would authenticate, so it does not ask for one:
-    // the preview must not cost the user a secret it was never going to send. A read is really
-    // sent, so it is authenticated for real — an empty password would be a real request with a
-    // wrong credential.
-    let password = match (crate::session::dry_run(), then) {
-        (Some(_), Then::Write) => String::new(),
-        (Some(_) | None, Then::Read) | (None, Then::Write) => read_password(rt, username)?,
-    };
-    let mut creds = Credentials::new(Auth::basic(username, password));
-    if let Some(code) = &globals.otp {
-        // An account with 2FA must send the code here too, or the server answers 401 with
-        // "two-factor authentication required".
-        creds = creds.with_otp(code);
-    }
-    let client = crate::runtime::client_builder(rt.client().web_base(), creds, rt.connection())
-        .retry(RetryPolicy::none())
-        .build()?;
-    Ok(Api::new(client))
+/// Same base URL, same connection — only the credential differs. The password is read here and
+/// dropped with the client: it is never stored, never logged, and never passed as an argument (so
+/// it cannot appear in `ps` or in shell history).
+fn basic_client(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> Result<Client> {
+    let missing = format!(
+        "this endpoint needs {username}'s password (a token is refused there by design), and gea \
+         cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | gea user token …"
+    );
+    let ask =
+        PasswordAsk { user: username, may_prompt: support::can_prompt(rt), missing: &missing };
+    let password = mint::password(&ask, then)?;
+    mint::basic_client(
+        rt.client().web_base(),
+        rt.connection(),
+        username,
+        &password,
+        globals.otp.as_deref(),
+    )
 }
 
-/// The password: a hidden prompt, or stdin when there is no terminal.
-///
-/// Read even in a dry run ([`InDryRun::Read`]): the caller asks for it only when a request it
-/// authenticates is really sent.
-fn read_password(rt: &Runtime, username: &str) -> Result<String> {
-    use support::interact::{Ask, InDryRun, Needed, SecretAsk};
-    support::interact::read_secret(
-        None,
-        &SecretAsk {
-            may_prompt: support::can_prompt(rt),
-            needed: Needed::Value("the password"),
-            prompt: &format!("Password for {username}"),
-            missing: &format!(
-                "this endpoint needs {username}'s password (a token is refused there by design), \
-                 and gea cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | gea user \
-                 token …"
-            ),
-            piped: support::Shape::FirstLine,
-            ask: Ask::Once,
-            in_dry_run: InDryRun::Read,
-        },
-    )
+fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> Result<Api> {
+    basic_client(rt, globals, username, then).map(Api::new)
 }
 
 // ------------------------------------------------------------------- follow / star / watch
@@ -827,6 +779,8 @@ fn key_type(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use gitea_core::error::Error;
+
     use super::*;
     use crate::output::Term;
 
