@@ -59,6 +59,7 @@ pub mod interact;
 pub mod listing;
 pub mod machine;
 pub mod page;
+pub mod resolve;
 pub mod set_edit;
 pub mod size;
 #[cfg(test)]
