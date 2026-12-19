@@ -45,7 +45,8 @@ impl PathGlob {
             Shape::Glob { glob, literal, file_name_only } => {
                 let subject =
                     if *file_name_only { path.rsplit('/').next().unwrap_or(path) } else { path };
-                named(path, literal) || glob.matches(subject, Separator::Slash)
+                let literally = *file_name_only && subject == literal;
+                literally || named(path, literal) || glob.matches(subject, Separator::Slash)
             }
         }
     }
@@ -72,7 +73,8 @@ impl FromStr for PathGlob {
                 .map_err(|why| Refusal::new(format!("{raw:?} is not a glob: {why}")))?;
             Shape::Glob {
                 glob,
-                literal: pattern.to_owned(),
+                // As a name, `app/[id]/` is the directory `app/[id]`.
+                literal: pattern.trim_end_matches('/').to_owned(),
                 file_name_only: !pattern.contains('/'),
             }
         } else if pattern.ends_with('/') {
@@ -139,5 +141,10 @@ mod tests {
         assert!(!route.matches("app/x/page.tsx"));
         let dir: PathGlob = "app/[id]".parse().unwrap();
         assert!(dir.matches("app/[id]/page.tsx"));
+        let dir: PathGlob = "app/[id]/".parse().unwrap();
+        assert!(dir.matches("app/[id]/page.tsx"), "the directory form, trailing slash and all");
+        let file: PathGlob = "[slug].tsx".parse().unwrap();
+        assert!(file.matches("pages/blog/[slug].tsx"), "a file name at any depth");
+        assert!(file.matches("pages/s.tsx"), "and still the glob");
     }
 }
