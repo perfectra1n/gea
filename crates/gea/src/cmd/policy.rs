@@ -362,7 +362,9 @@ pub const PAGED: &[&str] = &[
     "repo label-set list",
     "repo license list",
     "repo list",
+    "run artifacts",
     "run list",
+    "run runners",
     "search issues",
     "search prs",
     "tag list",
@@ -493,6 +495,18 @@ mod tests {
                     r#"{"total_count":2,"workflow_runs":[{"id":1,"display_title":"one"},{"id":2,"display_title":"two"}]}"#,
                 ),
             ),
+            (
+                "/api/v1/repos/o/r/actions/runners",
+                t::one_page(
+                    r#"{"total_count":2,"runners":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}"#,
+                ),
+            ),
+            (
+                "/api/v1/repos/o/r/actions/artifacts",
+                t::one_page(
+                    r#"{"total_count":2,"artifacts":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}"#,
+                ),
+            ),
         ];
         let fake = routes
             .into_iter()
@@ -509,6 +523,8 @@ mod tests {
             &["admin", "user", "list"],
             &["admin", "org", "list"],
             &["run", "list"],
+            &["run", "runners"],
+            &["run", "artifacts"],
         ] {
             let mut argv = leaf.to_vec();
             argv.extend(["--limit", "1", "--page", "2", "--jq", ".[] | tostring"]);
