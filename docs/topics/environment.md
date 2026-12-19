@@ -37,11 +37,22 @@ run's own reads need them; nothing else is sent.
 
 ## Environment variables
 
-Every `GEA_` variable below can also be spelled `GITEA_CLI_` (the official Gitea CLI's
-prefix): `GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, and so on. The `GEA_` name wins
-when both are set, and messages name the variable that was actually used.
+A few variables can also be spelled the way the official Gitea CLI (`gt`) spells them,
+where the two tools mean the same thing by the name. These, and no others:
 
-An empty variable counts as unset, so an empty `GEA_X` falls through to `GITEA_CLI_X`.
+    GITEA_CLI_HOST           GEA_HOST
+    GITEA_CLI_REPO           GEA_REPO
+    GITEA_CLI_USER           GEA_USER
+    GITEA_CLI_EDITOR         GEA_EDITOR
+    GITEA_CLI_PAGER          GEA_PAGER
+    GITEA_CLI_ERROR_FORMAT   GEA_ERROR_FORMAT
+
+The `GEA_` name wins when both are set, and messages name the variable that was
+actually used. `gt`'s other variables (`GITEA_CLI_CONFIG_DIR`, `GITEA_CLI_DATA_DIR`,
+`GITEA_CLI_DOWNLOAD_URL`, …) name its own files and downloads, and gea ignores them.
+
+An empty variable counts as unset, so an empty `GEA_HOST` falls through to
+`GITEA_CLI_HOST`.
 Two kinds of variable are the exception, because for them empty is an answer:
 
 - The three switches, `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTES` and `GEA_CONTAINER`,

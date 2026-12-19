@@ -169,7 +169,7 @@ These come from the official Gitea CLI (`gt`), so a script written for it carrie
 - **`--csv FIELDS`** writes the `--json` fields as CSV.
 - **`--no-input`** never prompts and never opens an editor; a missing value is a usage error naming its flag. `GEA_PROMPT_DISABLED` does the same from the environment.
 - **`--cwd DIR`** runs git in DIR: the checkout is found there, and a path that names a checkout (the directory `repo clone` or `repo fork --clone` clones into, `pr checkout --worktree`, `repo create --source`) is relative to it. Files a command reads or writes (`-F file`, `--output`) stay relative to the shell's directory.
-- **`GEA_ERROR_FORMAT=json`** reports a failure as one line of JSON on stderr, and every `GEA_` variable may also be spelled `GITEA_CLI_`, the prefix `gt` uses. `GITEA_INSTANCE_URL`, and inside Gitea Actions `GITEA_SERVER_URL`, name the instance as a last resort, when nothing else does: `GEA_HOST`/`GITEA_HOST`, the checkout's remote and `hosts.toml` all win over them. See `gea help environment`.
+- **`GEA_ERROR_FORMAT=json`** reports a failure as one line of JSON on stderr, and the variables whose meaning `gt` shares (`GEA_HOST`, `GEA_REPO`, `GEA_USER`, `GEA_EDITOR`, `GEA_PAGER`, `GEA_ERROR_FORMAT`) may also be spelled with `gt`'s `GITEA_CLI_` prefix. `GITEA_INSTANCE_URL`, and inside Gitea Actions `GITEA_SERVER_URL`, name the instance as a last resort, when nothing else does: `GEA_HOST`/`GITEA_HOST`, the checkout's remote and `hosts.toml` all win over them. See `gea help environment`.
 
 ## 10. The editor follows git's order, `core.editor` included
 

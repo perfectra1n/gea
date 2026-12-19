@@ -51,8 +51,9 @@ pub struct FakeGit {
     config: RefCell<BTreeMap<String, String>>,
     branch: Option<String>,
     remote_heads: BTreeMap<String, String>,
-    /// What `git ls-remote <remote> <ref>` advertises, by ref.
-    advertised: BTreeMap<String, String>,
+    /// What `git ls-remote <remote> <ref>` advertises, by ref: one id per call, in order, the
+    /// last repeated — so a test can stage a ref that moves between two calls.
+    advertised: RefCell<BTreeMap<String, VecDeque<String>>>,
 
     // ---- canned answers for the derived reads
     revs: BTreeSet<String>,
@@ -143,10 +144,15 @@ impl FakeGit {
         self
     }
 
-    /// The remote advertises `refname` at `id` (`git ls-remote`).
+    /// The remote advertises `refname` at `id` (`git ls-remote`). Called again for the same
+    /// ref, the next `ls-remote` answers with the next id: a ref force-pushed in between.
     #[must_use]
-    pub fn with_advertised(mut self, refname: &str, id: &str) -> Self {
-        self.advertised.insert(refname.to_owned(), id.to_owned());
+    pub fn with_advertised(self, refname: &str, id: &str) -> Self {
+        self.advertised
+            .borrow_mut()
+            .entry(refname.to_owned())
+            .or_default()
+            .push_back(id.to_owned());
         self
     }
 
@@ -245,11 +251,11 @@ impl GitCtx for FakeGit {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
             }
             ["ls-remote", _remote, refname] => {
-                let line = self
-                    .advertised
-                    .get(*refname)
-                    .map(|id| format!("{id}\t{refname}\n"))
-                    .unwrap_or_default();
+                let mut advertised = self.advertised.borrow_mut();
+                let id = advertised.get_mut(*refname).and_then(|ids| {
+                    if ids.len() > 1 { ids.pop_front() } else { ids.front().cloned() }
+                });
+                let line = id.map(|id| format!("{id}\t{refname}\n")).unwrap_or_default();
                 return Ok(GitOutput::success().with_stdout(line));
             }
             ["merge-base", "--is-ancestor", a, b] => {

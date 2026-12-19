@@ -174,14 +174,10 @@ mod tests {
         for krate in ["gea/src", "gitea-core/src"] {
             for path in rust_files(&root.join(krate)) {
                 let text = std::fs::read_to_string(&path).unwrap();
-                for name in env_literals(&text) {
-                    // `GITEA_CLI_X` is documented by the prefix rule, as `GEA_X`.
-                    let documented_as = name
-                        .strip_prefix("GITEA_CLI_")
-                        .map_or_else(|| name.clone(), |rest| format!("GEA_{rest}"));
-                    if !NOT_FOR_USERS.iter().any(|p| name.starts_with(p))
-                        && !doc.contains(&documented_as)
-                    {
+                // Shipping code only: a test may name a variable gea deliberately does not read.
+                let shipping = text.split("#[cfg(test)]").next().unwrap_or("");
+                for name in env_literals(shipping) {
+                    if !NOT_FOR_USERS.iter().any(|p| name.starts_with(p)) && !doc.contains(&name) {
                         missing.insert(name);
                     }
                 }
@@ -219,6 +215,22 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The topic's alias table is exactly [`crate::env::GT_ALIASES`], one row per pair, and says
+    /// that nothing else aliases.
+    #[test]
+    fn the_environment_topic_lists_exactly_the_gt_aliases() {
+        let doc = Topic::Environment.text();
+        for alias in crate::env::GT_ALIASES {
+            let row = doc.lines().any(|l| {
+                let words: Vec<&str> = l.split_whitespace().collect();
+                words.first() == Some(&alias.gt) && words.get(1) == Some(&alias.gea)
+            });
+            assert!(row, "no row `{} {}` in the alias table", alias.gt, alias.gea);
+        }
+        let rows = doc.lines().filter(|l| l.trim_start().starts_with("GITEA_CLI_")).count();
+        assert_eq!(rows, crate::env::GT_ALIASES.len(), "a row for an alias gea does not have");
     }
 
     #[test]

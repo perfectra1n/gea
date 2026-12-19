@@ -47,7 +47,7 @@ pub enum Why {
     DryRun,
     /// `--no-input`.
     NoInput,
-    /// `GEA_PROMPT_DISABLED` (or `GITEA_CLI_PROMPT_DISABLED`) is set.
+    /// `GEA_PROMPT_DISABLED` is set.
     Env,
     /// `prompt = "disabled"` in the configuration.
     Config,

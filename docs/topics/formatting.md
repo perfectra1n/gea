@@ -17,9 +17,11 @@ on a terminal and one line per document in a pipe.
 The same fields as `--json`, written as CSV: a header row of the names in the order
 given, then one row per item. Strings are written as they are, numbers and booleans as
 their literals, null as an empty cell, and arrays and objects as compact JSON. Cells
-holding a comma, a quote or a line break are quoted. A text cell starting with `=`, `+`,
-`-`, `@`, a tab or a carriage return is written with a leading `'`, so a spreadsheet shows it
-as text instead of running it as a formula; numbers are written as they are. Bare `--csv` lists the fields.
+holding a comma, a quote or a line break are quoted. A text cell starting with `=`, `@`, a
+tab or a carriage return, or with `+` or `-` followed by `(`, `=`, `!`, `|` or `@`
+(`+SUM(A1)`), is written with a leading `'`, so a spreadsheet shows it as text instead of
+running it as a formula. A reaction (`+1`), a negative number or a branch called
+`-fix-branch` is written as it is. Bare `--csv` lists the fields.
 `--csv` cannot be combined with `--json`, `--jq` or `--template`, nor with `--dry-run` on a
 command that can write.
 

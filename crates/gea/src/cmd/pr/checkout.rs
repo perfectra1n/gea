@@ -152,20 +152,41 @@ fn checkout(
 /// The commit is whatever `refs/pull/N/head` points at on the remote — `git ls-remote`, asked
 /// before the fetch — not the API's `head.sha`, which can lag a push by a moment and, for a
 /// fork, name a commit the fetch does not bring. Named by id rather than through `FETCH_HEAD`,
-/// which a dry run's fetch does not write. A server that advertises no such ref (AGit, an odd
-/// proxy) falls back to the API's id, but only once the fetch has made that commit present;
-/// anything else is an honest "could not resolve", never a guess that would later read as
-/// diverged history.
+/// which a dry run's fetch does not write.
+///
+/// The advertised commit must be present after the fetch. If it is not, the ref moved between
+/// the two (a force-push raced the fetch): it is asked once more and fetched again, and if it
+/// still cannot be had the command says so — never a divergence claim about a commit it does not
+/// have. A server that advertises no such ref (AGit, an odd proxy) falls back to the API's id,
+/// but only once the fetch has made that commit present.
 fn fetch_head_commit(
     git: &dyn GitCtx,
     remote: &str,
     pull_ref: &str,
     pr: &PullRequest,
 ) -> Result<String> {
+    let fetch = || git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref));
+    let present = |id: &str| {
+        let commit = format!("{id}^{{commit}}");
+        git.rev_exists(&commit).map(|ok| ok.then_some(commit))
+    };
     let advertised = git.ls_remote_ref(remote, pull_ref)?;
-    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref))?;
+    fetch()?;
     if let Some(id) = advertised {
-        return Ok(format!("{id}^{{commit}}"));
+        if let Some(commit) = present(&id)? {
+            return Ok(commit);
+        }
+        if let Some(id) = git.ls_remote_ref(remote, pull_ref)? {
+            fetch()?;
+            if let Some(commit) = present(&id)? {
+                return Ok(commit);
+            }
+        }
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "could not resolve the pull request's head commit (it may have just been \
+             force-pushed); retry `gea pr checkout {}`",
+            pr.number.get()
+        ))));
     }
     let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
     if let Some(sha) = from_api {
@@ -324,6 +345,7 @@ mod tests {
         let pull = "refs/pull/5/head";
         let git = FakeGit::repo()
             .with_advertised(pull, "fresh")
+            .with_rev("fresh^{commit}")
             .with_ancestor("feature", "fresh^{commit}");
         let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale")).unwrap();
         assert_eq!(head, "fresh^{commit}", "the advertised commit, not the API's");
@@ -335,6 +357,32 @@ mod tests {
         let diverged = FakeGit::repo().with_advertised(pull, "fresh");
         let e = guard_existing_branch(&diverged, "feature", "fresh^{commit}", 5).unwrap_err();
         assert!(e.to_string().contains("-b <name>"), "{e}");
+    }
+
+    /// Bug this prevents: a force-push between `ls-remote` and the fetch leaving gea holding an
+    /// id it never fetched, and reporting the existing branch as diverged from a commit it does
+    /// not have. The ref is asked once more and fetched again; failing that, a clear refusal.
+    #[test]
+    fn a_head_that_moves_under_the_fetch_is_asked_for_once_more() {
+        use gitea_core::context::git::FakeGit;
+        let pull = "refs/pull/5/head";
+        let raced = FakeGit::repo()
+            .with_advertised(pull, "gone")
+            .with_advertised(pull, "new")
+            .with_rev("new^{commit}");
+        let head = fetch_head_commit(&raced, "origin", pull, &with_sha("api")).unwrap();
+        assert_eq!(head, "new^{commit}");
+        let lines = raced.command_lines();
+        assert_eq!(lines.iter().filter(|l| l.starts_with("ls-remote")).count(), 2, "{lines:?}");
+
+        let lost = FakeGit::repo().with_advertised(pull, "gone").with_advertised(pull, "also-gone");
+        let e = fetch_head_commit(&lost, "origin", pull, &with_sha("api")).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("may have just been force-pushed"), "{e}");
+        assert!(
+            !e.to_string().contains("diverged") && !e.to_string().contains("has commits"),
+            "{e}"
+        );
     }
 
     /// No advertised ref (AGit): the API's commit, but only if the fetch made it present; if not,

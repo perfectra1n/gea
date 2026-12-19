@@ -93,8 +93,7 @@ pub fn forget() {
 
 /// Whether `GEA_NO_COMPAT_NOTES` asks for the notes to be left out: set to anything but `0`,
 /// the empty string included — the rule gea applies to every switch it reads. For a library
-/// caller; gea reads the switch through its own environment, which also accepts the
-/// `GITEA_CLI_` spelling.
+/// caller; gea reads the switch through its own environment, by the same rule.
 pub fn is_suppressed() -> bool {
     std::env::var_os("GEA_NO_COMPAT_NOTES").is_some_and(|v| v != "0")
 }

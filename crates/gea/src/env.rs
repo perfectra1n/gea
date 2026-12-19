@@ -1,12 +1,12 @@
 //! The process environment as gea reads it: its own names first, then the names other Gitea
 //! tools use for the same thing.
 //!
-//! Three rules, applied to every variable gea reads, so they cannot hold for one setting and
-//! not another:
-//!
-//! - **`GEA_X` falls back to `GITEA_CLI_X`**, the prefix the official Gitea CLI (`gt`) uses.
-//!   A CI job written for `gt` (`GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, …) keeps working.
-//!   The `GEA_` name wins, so nothing anyone has already set changes meaning.
+//! - **A few `GEA_` names fall back to the official Gitea CLI's (`gt`) spelling**, listed in
+//!   [`GT_ALIASES`]: only those whose meaning is the same in both tools, so a CI job written for
+//!   `gt` (`GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, …) keeps working. The `GEA_` name wins,
+//!   so nothing anyone has already set changes meaning. Every other `GEA_` variable has no
+//!   alias: `gt`'s `GITEA_CLI_CONFIG_DIR`, `_DATA_DIR` and `_DOWNLOAD_URL` name its own files
+//!   and downloads, and reading them would point gea at another tool's layout.
 //!
 //! `GITEA_INSTANCE_URL` and, inside Gitea Actions, `GITEA_SERVER_URL` also name an instance, but
 //! they are **not** aliases here: `GITEA_HOST` outranks the checkout and `hosts.toml`, and these
@@ -14,6 +14,30 @@
 //! a host.
 
 use gitea_core::config::{Env, EnvValue, Presence, SystemEnv};
+
+/// A `GEA_` variable and the `gt` variable that means the same thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GtAlias {
+    pub gea: &'static str,
+    pub gt: &'static str,
+}
+
+/// The `GEA_` names that also answer to `gt`'s spelling. An allowlist, each entry checked
+/// against what `gt` means by its name: the instance, the repository, the account, the editor,
+/// the pager, and how errors are printed. Nothing that names a file or a directory.
+pub const GT_ALIASES: &[GtAlias] = &[
+    GtAlias { gea: "GEA_HOST", gt: "GITEA_CLI_HOST" },
+    GtAlias { gea: "GEA_REPO", gt: "GITEA_CLI_REPO" },
+    GtAlias { gea: "GEA_USER", gt: "GITEA_CLI_USER" },
+    GtAlias { gea: "GEA_EDITOR", gt: "GITEA_CLI_EDITOR" },
+    GtAlias { gea: "GEA_PAGER", gt: "GITEA_CLI_PAGER" },
+    GtAlias { gea: "GEA_ERROR_FORMAT", gt: "GITEA_CLI_ERROR_FORMAT" },
+];
+
+/// `gt`'s name for `key`, if it has one that means the same.
+pub fn gt_alias(key: &str) -> Option<&'static str> {
+    GT_ALIASES.iter().find(|a| a.gea == key).map(|a| a.gt)
+}
 
 /// The real environment, with the fallbacks above. What every part of gea reads.
 pub static PROCESS: CompatEnv<SystemEnv> = CompatEnv(SystemEnv);
@@ -23,13 +47,11 @@ pub static PROCESS: CompatEnv<SystemEnv> = CompatEnv(SystemEnv);
 pub struct CompatEnv<E>(pub E);
 
 impl<E: Env> Env for CompatEnv<E> {
-    /// `key` itself when it is set at all, even to nothing; only an unset `GEA_X` consults
-    /// `GITEA_CLI_X`. Someone who exported `GEA_PAGER=` meant gea's own name.
+    /// `key` itself when it is set at all, even to nothing; only an unset `GEA_X` consults its
+    /// [`gt_alias`]. Someone who exported `GEA_PAGER=` meant gea's own name.
     fn presence(&self, key: &str) -> Presence {
         match self.0.presence(key) {
-            Presence::Unset => key
-                .strip_prefix("GEA_")
-                .map_or(Presence::Unset, |rest| self.0.presence(&format!("GITEA_CLI_{rest}"))),
+            Presence::Unset => gt_alias(key).map_or(Presence::Unset, |gt| self.0.presence(gt)),
             set => set,
         }
     }
@@ -42,12 +64,10 @@ impl<E: Env> Env for CompatEnv<E> {
         lookup(key, |k| self.0.get(k))
     }
 
-    /// The same fall-through as [`CompatEnv::get`]: an empty (or unset) `GEA_X` gives way to
-    /// `GITEA_CLI_X`, so a path variable is not the one exception to the rule.
+    /// The same fall-through as [`CompatEnv::get`]: an empty (or unset) name gives way to its
+    /// [`gt_alias`], when it has one.
     fn get_os(&self, key: &str) -> Option<std::ffi::OsString> {
-        self.0.get_os(key).or_else(|| {
-            key.strip_prefix("GEA_").and_then(|rest| self.0.get_os(&format!("GITEA_CLI_{rest}")))
-        })
+        self.0.get_os(key).or_else(|| gt_alias(key).and_then(|gt| self.0.get_os(gt)))
     }
 }
 
@@ -56,8 +76,7 @@ impl<E: Env> Env for CompatEnv<E> {
 /// `output::tty`).
 pub fn lookup(key: &str, raw: impl Fn(&str) -> Option<String>) -> Option<EnvValue> {
     let found = |name: String| raw(&name).map(|value| EnvValue { name, value });
-    found(key.to_owned())
-        .or_else(|| key.strip_prefix("GEA_").and_then(|rest| found(format!("GITEA_CLI_{rest}"))))
+    found(key.to_owned()).or_else(|| gt_alias(key).and_then(|gt| found(gt.to_owned())))
 }
 
 /// The instance to use when the flags, `GEA_HOST`/`GITEA_HOST`, the checkout's remote and
@@ -75,7 +94,7 @@ pub fn fallback_host(env: &dyn Env) -> Option<String> {
 }
 
 /// One value from the real environment, fallbacks applied. **An empty variable counts as
-/// unset**, so an empty `GEA_X` falls through to `GITEA_CLI_X`.
+/// unset**, so an empty `GEA_HOST` falls through to `GITEA_CLI_HOST`.
 pub fn var(key: &str) -> Option<String> {
     PROCESS.get(key)
 }
@@ -110,15 +129,46 @@ mod tests {
         CompatEnv(env).get(key)
     }
 
-    /// Bug this prevents: a 401 blaming `$GEA_TOKEN` for a token the user exported as
-    /// `GITEA_CLI_TOKEN`. The lookup names the variable that answered.
+    /// Bug this prevents: an error blaming `$GEA_HOST` for a host the user exported as
+    /// `GITEA_CLI_HOST`. The lookup names the variable that answered.
     #[test]
     fn a_lookup_names_the_variable_that_answered() {
-        let env = CompatEnv(MapEnv::new().with("GITEA_CLI_TOKEN", "t"));
-        let found = env.lookup("GEA_TOKEN").expect("found");
-        assert_eq!(found.name, "GITEA_CLI_TOKEN");
-        assert_eq!(found.value, "t");
+        let env = CompatEnv(MapEnv::new().with("GITEA_CLI_HOST", "h"));
+        let found = env.lookup("GEA_HOST").expect("found");
+        assert_eq!(found.name, "GITEA_CLI_HOST");
+        assert_eq!(found.value, "h");
         assert_eq!(env.lookup("GITEA_HOST"), None);
+    }
+
+    /// Bug this prevents: a blanket `GEA_X` → `GITEA_CLI_X` rule pointing gea at `gt`'s own
+    /// configuration (`GITEA_CLI_CONFIG_DIR` is where `gt` keeps its `config.yml`), its data
+    /// directory, or its download URL. Only the names that mean the same in both tools alias.
+    #[test]
+    fn only_names_that_mean_the_same_in_gt_alias() {
+        let gt_only = MapEnv::new()
+            .with("GITEA_CLI_CONFIG_DIR", "/gt")
+            .with("GITEA_CLI_DATA_DIR", "/gt-data")
+            .with("GITEA_CLI_DOWNLOAD_URL", "https://gt.example")
+            .with("GITEA_CLI_TOKEN", "t")
+            .with("GITEA_CLI_PROMPT_DISABLED", "1");
+        let env = CompatEnv(gt_only);
+        for name in ["GEA_CONFIG_DIR", "GEA_DATA_DIR", "GEA_DOWNLOAD_URL", "GEA_TOKEN"] {
+            assert_eq!(env.get(name), None, "{name}");
+            assert_eq!(env.get_os(name), None, "{name}");
+            assert!(env.presence(name).is_unset(), "{name}");
+        }
+        assert!(!switch_in(&env, "GEA_PROMPT_DISABLED"), "a switch has no alias either");
+        for never in ["GEA_CONFIG_DIR", "GEA_DATA_DIR", "GEA_DOWNLOAD_URL"] {
+            assert_eq!(gt_alias(never), None, "{never} must never alias gt's name");
+        }
+        let names: Vec<&str> = GT_ALIASES.iter().map(|a| a.gea).collect();
+        assert_eq!(
+            names,
+            ["GEA_HOST", "GEA_REPO", "GEA_USER", "GEA_EDITOR", "GEA_PAGER", "GEA_ERROR_FORMAT"]
+        );
+        for alias in GT_ALIASES {
+            assert_eq!(alias.gt, alias.gea.replacen("GEA_", "GITEA_CLI_", 1), "{alias:?}");
+        }
     }
 
     #[test]
@@ -128,22 +178,17 @@ mod tests {
         assert!(on(MapEnv::new().with("GEA_X", "1")));
         assert!(!on(MapEnv::new().with("GEA_X", "0")));
         assert!(!on(MapEnv::new()));
-        assert!(on(MapEnv::new().with("GITEA_CLI_X", "yes")), "the gt spelling counts");
-        assert!(on(MapEnv::new().with("GEA_X", "").with("GITEA_CLI_X", "0")), "gea's name wins");
     }
 
-    /// Bug this prevents: `GEA_CONFIG_DIR=` with `GITEA_CLI_CONFIG_DIR` set ignoring the
-    /// latter, because the path accessor stopped at the empty `GEA_` name where `get` did not.
+    /// The text and the `OsString` accessors fall through the same way: an empty aliased name
+    /// gives way to `gt`'s, and gea's own wins when both are set.
     #[test]
-    fn a_path_lookup_falls_through_an_empty_name_like_get() {
-        let env =
-            CompatEnv(MapEnv::new().with("GEA_CONFIG_DIR", "").with("GITEA_CLI_CONFIG_DIR", "/b"));
-        assert_eq!(env.get_os("GEA_CONFIG_DIR"), Some("/b".into()));
-        assert_eq!(env.get("GEA_CONFIG_DIR").as_deref(), Some("/b"));
-        let env = CompatEnv(
-            MapEnv::new().with("GEA_CONFIG_DIR", "/a").with("GITEA_CLI_CONFIG_DIR", "/b"),
-        );
-        assert_eq!(env.get_os("GEA_CONFIG_DIR"), Some("/a".into()), "gea's own name wins");
+    fn an_aliased_lookup_falls_through_an_empty_name_on_every_accessor() {
+        let env = CompatEnv(MapEnv::new().with("GEA_EDITOR", "").with("GITEA_CLI_EDITOR", "hx"));
+        assert_eq!(env.get_os("GEA_EDITOR"), Some("hx".into()));
+        assert_eq!(env.get("GEA_EDITOR").as_deref(), Some("hx"));
+        let env = CompatEnv(MapEnv::new().with("GEA_EDITOR", "vi").with("GITEA_CLI_EDITOR", "hx"));
+        assert_eq!(env.get_os("GEA_EDITOR"), Some("vi".into()), "gea's own name wins");
         assert_eq!(CompatEnv(MapEnv::new().with("GEA_X", "")).get_os("GEA_X"), None);
     }
 
