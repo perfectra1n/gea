@@ -43,6 +43,7 @@ use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -228,7 +229,7 @@ async fn list(
                 parsed.display_name(&entry.path),
                 entry.name.clone(),
                 state_of(entry),
-                if parsed.dispatchable() { "yes".to_owned() } else { String::new() },
+                support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
                 join(&parsed.runs_on),
                 join(&parsed.events),
                 join(&parsed.jobs),

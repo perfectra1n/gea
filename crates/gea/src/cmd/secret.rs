@@ -33,6 +33,7 @@ use gitea_model::CreateOrUpdateSecretOption;
 
 use crate::args::YesArg;
 use crate::cmd::support;
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -216,7 +217,7 @@ async fn list(
     emit.list_value(support::to_value(&secrets)?, secrets.len(), Shown::truncated("secrets"), |t| {
         t.headers(["NAME", "UPDATED"]);
         for s in &secrets {
-            t.row([s.name.clone(), support::ago(s.created_at.as_ref())]);
+            t.row([s.name.clone(), support::render::ago(s.created_at.as_ref(), Blank::Empty)]);
         }
     })
 }

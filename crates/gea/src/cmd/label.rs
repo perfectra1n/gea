@@ -26,7 +26,7 @@ use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
 
 use crate::args::{DefaultOwner, RepoArg, YesArg};
-use crate::cmd::issue::shared::{self, Cx, LabelPatch, label_chip};
+use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{self, LabelScope};
@@ -270,7 +270,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
             if scoped {
                 cells.push(where_.clone());
             }
-            cells.push(label_chip(&term, label));
+            cells.push(support::render::label_chip(&term, label));
             cells.push(shown(&label.color));
             cells.push(label.description.clone());
             table.row(cells);

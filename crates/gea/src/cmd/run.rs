@@ -73,8 +73,8 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::{ActionRunner, ActionWorkflowJob, ActionWorkflowRun};
 
+use crate::cmd::support::render::{Blank, YesNo};
 use crate::global::GlobalOpts;
-use crate::output::color;
 use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
@@ -337,14 +337,14 @@ async fn list(
             t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
             for r in runs {
                 t.row([
-                    color::autocolor(rt.term(), outcome(&r.status, &r.conclusion)),
+                    support::render::state_cell(rt.term(), outcome(&r.status, &r.conclusion)),
                     r.display_title.clone(),
                     workflow_file(&r.path).to_owned(),
                     r.head_branch.clone(),
                     r.event.clone(),
                     r.id.to_string(),
                     r.run_number.to_string(),
-                    support::ago(r.started_at.as_ref()),
+                    support::render::ago(r.started_at.as_ref(), Blank::Empty),
                 ]);
             }
         },
@@ -440,7 +440,10 @@ async fn view(
 
     let mut rows = vec![
         ("title".to_owned(), run.display_title.clone()),
-        ("status".to_owned(), color::autocolor(rt.term(), outcome(&run.status, &run.conclusion))),
+        (
+            "status".to_owned(),
+            support::render::state_cell(rt.term(), outcome(&run.status, &run.conclusion)),
+        ),
         ("workflow".to_owned(), workflow_file(&run.path).to_owned()),
         ("event".to_owned(), run.event.clone()),
         ("branch".to_owned(), run.head_branch.clone()),
@@ -449,7 +452,7 @@ async fn view(
             "triggered by".to_owned(),
             run.trigger_actor.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
         ),
-        ("started".to_owned(), support::ago(run.started_at.as_ref())),
+        ("started".to_owned(), support::render::ago(run.started_at.as_ref(), Blank::Empty)),
         ("duration".to_owned(), duration(run.started_at.as_ref(), run.completed_at.as_ref())),
         ("attempt".to_owned(), run.run_attempt.to_string()),
         ("id".to_owned(), run.id.to_string()),
@@ -918,7 +921,7 @@ async fn jobs(
             t.row([
                 j.id.to_string(),
                 j.name.clone(),
-                color::autocolor(rt.term(), outcome(&j.status, &j.conclusion)),
+                support::render::state_cell(rt.term(), outcome(&j.status, &j.conclusion)),
                 labels(&j.labels),
                 j.run_attempt.to_string(),
                 j.runner_name.clone(),
@@ -966,8 +969,8 @@ async fn artifacts(
                 a.name.clone(),
                 size(a.size_in_bytes),
                 a.workflow_run.as_ref().map(|r| r.id.to_string()).unwrap_or_default(),
-                if a.expired { "yes".to_owned() } else { String::new() },
-                support::ago(a.created_at.as_ref()),
+                support::render::yes_no(a.expired, YesNo::YesBlank).to_owned(),
+                support::render::ago(a.created_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -1012,10 +1015,10 @@ async fn runners(
             t.row([
                 r.id.to_string(),
                 r.name.clone(),
-                color::autocolor(rt.term(), &r.status),
+                support::render::state_cell(rt.term(), &r.status),
                 labels(&runner_labels(r)),
-                yes(r.busy),
-                yes(r.disabled),
+                support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
+                support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
             ]);
         }
     })?;
@@ -1029,10 +1032,6 @@ async fn runners(
         );
     }
     Ok(())
-}
-
-fn yes(b: bool) -> String {
-    if b { "yes".to_owned() } else { String::new() }
 }
 
 /// A runner's label names. Gitea sends them as objects (`{id, name, type}`), but only the name is

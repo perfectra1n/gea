@@ -16,7 +16,6 @@ use crate::args::PrSelector;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
-use crate::output::color::autocolor;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
@@ -85,7 +84,7 @@ pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> 
     for file in files {
         t.row([
             sanitize(&display_path(file), allow_escapes),
-            autocolor(term, &file.status),
+            support::render::state_cell(term, &file.status),
             format!("+{}", file.additions),
             format!("-{}", file.deletions),
         ]);
