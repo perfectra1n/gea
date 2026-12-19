@@ -75,6 +75,11 @@ pub fn warn(kind: &ErrorKind) {
     crate::exit::warn(kind, crate::runtime::diagnostic_color());
 }
 
+/// Report a survivable problem that is only a sentence, in the same shape as [`warn`].
+pub fn warn_message(message: &str) {
+    crate::exit::warn_message(message, crate::runtime::diagnostic_color());
+}
+
 // ------------------------------------------------------------------------------ token check
 
 /// A client for one host and one candidate token.

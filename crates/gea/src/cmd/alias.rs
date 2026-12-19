@@ -329,7 +329,7 @@ fn import(args: &ImportArgs) -> Result<()> {
         config.save()?;
     }
     for line in &skipped {
-        common::warn(&gitea_core::ErrorKind::Usage(format!("skipped {line}")));
+        common::warn_message(&format!("skipped {line}"));
     }
     support::note(&term, &format!("imported {added} of {} alias(es)", incoming.len()));
     Ok(())

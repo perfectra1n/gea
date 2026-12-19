@@ -182,12 +182,12 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // one's settings vanished.
     let unknown = config.unknown_keys();
     if !unknown.is_empty() {
-        common::warn(&gitea_core::ErrorKind::Usage(format!(
+        common::warn_message(&format!(
             "{} has {} key(s) this build does not recognise ({}); they are preserved, not applied",
             config.path().display(),
             unknown.len(),
             unknown.join(", ")
-        )));
+        ));
     }
 
     let rows = rows(&config, host.as_ref().map(HostKey::as_str));
