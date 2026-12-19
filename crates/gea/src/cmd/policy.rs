@@ -318,6 +318,8 @@ pub const PAGED: &[&str] = &[
     "release list",
     "reaction list",
     "repo list",
+    "search issues",
+    "search prs",
     "tag list",
     "webhook list",
 ];

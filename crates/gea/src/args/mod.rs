@@ -43,7 +43,7 @@ pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
-pub use when::{Deadline, EndBound, TimeBound};
+pub use when::{Deadline, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
 #[cfg(test)]

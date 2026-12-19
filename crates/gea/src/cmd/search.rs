@@ -5,8 +5,12 @@
 //! No subcommand resolves a repository, so nothing shells out to `git` and nothing fails in `/tmp`.
 //! That is a requirement from `docs/porcelain-conventions.md` (`gea search` is named in it) and it
 //! is asserted by a test that runs the binary with `--repo`-less arguments in an empty directory.
-//! The one place a repository *could* creep in is `issues --repo`, which is why that filter is
-//! spelled `--owner`/`--repo-name` against the API's own parameters rather than reusing `-R`.
+//!
+//! `issues` and `prs` honour `-R owner/name` when it is **typed** (`globals.repo`), by searching
+//! that one repository through its own issue route. Being inside a checkout never narrows a
+//! search: the resolver is never asked, the same rule `notification list` follows. The filters
+//! only the instance route has (`--team`, `--review-requested`, `--reviewed`) are refused with
+//! `-R` rather than silently dropped.
 //!
 //! # `code` has no API
 //!
@@ -19,9 +23,10 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::render::command_with;
 use gitea_core::error::{Error, Result};
+use gitea_core::types::{RepoSlug, same_name_ci};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
-use crate::args::{RepoSort, UserArg, open_enum};
+use crate::args::{EndBound, RepoSort, TimeBound, UserArg, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
@@ -55,7 +60,7 @@ pub enum Cmd {
     /// Search issues
     Issues(IssuesArgs),
     /// Search pull requests
-    Prs(IssuesArgs),
+    Prs(PrsArgs),
     /// Search users
     Users(QueryArgs),
     /// Search repository topics
@@ -97,6 +102,7 @@ pub struct ReposArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+#[command(after_long_help = ISSUES_HELP)]
 pub struct IssuesArgs {
     /// What to look for
     #[arg(value_name = "QUERY", num_args = 0..)]
@@ -114,7 +120,7 @@ pub struct IssuesArgs {
     #[arg(long)]
     pub assigned: bool,
     /// Only issues you created
-    #[arg(long)]
+    #[arg(long, conflicts_with = "author")]
     pub created: bool,
     /// Only issues that mention you
     #[arg(long)]
@@ -122,6 +128,100 @@ pub struct IssuesArgs {
     /// Only issues in this milestone; repeatable
     #[arg(short = 'm', long = "milestone", value_name = "TITLE")]
     pub milestones: Vec<String>,
+    /// Only items opened by this user; `@me` for you
+    #[arg(short = 'A', long, value_name = "USER")]
+    pub author: Option<UserArg>,
+    /// Only in repositories this team of --owner can access
+    #[arg(long, value_name = "TEAM", requires = "owner")]
+    pub team: Option<String>,
+    /// Only items updated at or after this time: a date, an RFC 3339 instant, or a duration ago (7d)
+    #[arg(long, value_name = "WHEN")]
+    pub since: Option<TimeBound>,
+    /// Only items updated at or before this time: a date (through its end), an RFC 3339 instant,
+    /// or a duration ago
+    #[arg(long, value_name = "WHEN")]
+    pub until: Option<EndBound>,
+    /// Maximum number of results (default 30). The long form is the global `--limit`
+    #[arg(short = 'L', value_name = "N")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(after_long_help = ISSUES_HELP)]
+pub struct PrsArgs {
+    #[command(flatten)]
+    pub common: IssuesArgs,
+    /// Only pull requests waiting for your review
+    #[arg(long)]
+    pub review_requested: bool,
+    /// Only pull requests you reviewed
+    #[arg(long)]
+    pub reviewed: bool,
+}
+
+const ISSUES_HELP: &str = "\
+Instance-wide by default: every repository you can see. -R owner/name, typed, searches that one
+repository instead (being inside a checkout never narrows a search). --team, --review-requested
+and --reviewed only work instance-wide.
+
+Instance-wide, several -l labels match items carrying any of them; with -R, all of them, and
+Gitea ignores a label name the repository itself does not have (a typo, or an organization
+label), which widens the search rather than failing it.
+
+  gea search issues crash --since 7d
+  gea search issues -A @me -s all -L 100
+  gea search prs --review-requested --owner my-org --team backend
+  gea search issues -R owner/repo --until 2026-01-01 --json number,title";
+
+/// Issue or pull request: the `type` both routes take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Issues,
+    Pulls,
+}
+
+impl Kind {
+    fn as_query(self) -> &'static str {
+        match self {
+            Self::Issues => "issues",
+            Self::Pulls => "pulls",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Issues => "issues",
+            Self::Pulls => "pull requests",
+        }
+    }
+}
+
+/// The review filters `search prs` adds; both off for `search issues`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Review {
+    requested: bool,
+    reviewed: bool,
+}
+
+impl From<&PrsArgs> for Review {
+    fn from(a: &PrsArgs) -> Self {
+        Self { requested: a.review_requested, reviewed: a.reviewed }
+    }
+}
+
+/// Where to search: the instance, or the one repository a typed `-R` named.
+#[derive(Debug, Clone, Copy)]
+enum Where<'a> {
+    Instance,
+    Repo(&'a RepoSlug),
+}
+
+impl<'a> Where<'a> {
+    /// `-R` only when typed: `globals.repo` rather than the resolver, so a checkout never
+    /// narrows a search (see the module docs).
+    fn of(globals: &'a GlobalOpts) -> Self {
+        globals.repo.as_ref().map_or(Self::Instance, |r| Self::Repo(&r.slug))
+    }
 }
 
 #[derive(Debug, ClapArgs)]
@@ -138,12 +238,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    match &args.command {
+        Cmd::Issues(a) => check(a, Review::default(), Where::of(globals))?,
+        Cmd::Prs(a) => check(&a.common, a.into(), Where::of(globals))?,
+        Cmd::Repos(_) | Cmd::Users(_) | Cmd::Topics(_) | Cmd::Code(_) => {}
+    }
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {
             Cmd::Repos(a) => repos(emit, globals, &api, a).await,
-            Cmd::Issues(a) => issues(emit, globals, &api, a, false).await,
-            Cmd::Prs(a) => issues(emit, globals, &api, a, true).await,
+            Cmd::Issues(a) => issues(emit, globals, &api, a, Review::default(), Kind::Issues).await,
+            Cmd::Prs(a) => issues(emit, globals, &api, &a.common, a.into(), Kind::Pulls).await,
             Cmd::Users(a) => users(emit, globals, &api, a).await,
             Cmd::Topics(a) => topics(emit, globals, &api, a).await,
             Cmd::Code(a) => code(rt, a),
@@ -213,37 +318,143 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
     )
 }
 
-async fn issues(
-    emit: &mut Emit,
-    globals: &GlobalOpts,
-    api: &Api,
+/// Refusals that need no runtime: instance-only filters with `-R`, and a `--since` after `--until`.
+fn check(args: &IssuesArgs, review: Review, place: Where<'_>) -> Result<()> {
+    crate::args::check_window(args.since.as_ref(), args.until.as_ref())?;
+    let Where::Repo(slug) = place else { return Ok(()) };
+    let instance_only = [
+        ("--team", args.team.is_some()),
+        ("--review-requested", review.requested),
+        ("--reviewed", review.reviewed),
+    ];
+    if let Some((flag, _)) = instance_only.iter().find(|(_, given)| *given) {
+        return Err(usage(format!("{flag} only works instance-wide; drop -R {slug}")));
+    }
+    // `--owner @me` is checked once the login is known, in `issues`.
+    match &args.owner {
+        Some(UserArg::Login(owner)) => same_owner(owner, slug),
+        Some(UserArg::Me) | None => Ok(()),
+    }
+}
+
+/// Refuse an `--owner` that is not the owner of the typed `-R`: nothing could match.
+fn same_owner(owner: &str, slug: &RepoSlug) -> Result<()> {
+    match same_name_ci(owner, &slug.owner) {
+        true => Ok(()),
+        false => Err(usage(format!(
+            "--owner {owner} and -R {slug} name different owners; drop one of them"
+        ))),
+    }
+}
+
+/// The instance route's query (`GET /repos/issues/search`).
+fn instance_query(
     args: &IssuesArgs,
-    pulls: bool,
-) -> Result<()> {
-    let window = support::Window::new(None, globals);
-    let owner = UserArg::resolve_opt(args.owner.as_ref(), api).await?;
-    let q = query::IssueSearchIssuesQuery {
+    review: Review,
+    kind: Kind,
+    owner: Option<String>,
+    author: Option<String>,
+) -> query::IssueSearchIssuesQuery {
+    query::IssueSearchIssuesQuery {
         q: terms(&args.query),
         state: Some(args.state.as_query().to_owned()),
         // The API takes one comma-separated list, not a repeated parameter.
         labels: (!args.labels.is_empty()).then(|| args.labels.join(",")),
         milestones: (!args.milestones.is_empty()).then(|| args.milestones.join(",")),
         owner,
+        team: args.team.clone(),
         assigned: args.assigned.then_some(true),
         created: args.created.then_some(true),
         mentioned: args.mentioned.then_some(true),
+        review_requested: review.requested.then_some(true),
+        reviewed: review.reviewed.then_some(true),
+        created_by: author,
+        since: args.since.map(|TimeBound(t)| t),
+        before: args.until.map(|EndBound(t)| t),
         // `prs` and `issues` are one endpoint with a `type` filter, which is why they share these
         // arguments rather than being two half-identical commands.
-        r#type: Some(if pulls { "pulls".to_owned() } else { "issues".to_owned() }),
+        r#type: Some(kind.as_query().to_owned()),
         // The page size, not `-L`: the window decides how many are kept.
         limit: Some(support::PAGE_SIZE),
         ..Default::default()
-    };
-    let found: Vec<Issue> = window.drain(api.issue().search_issues(&q)).await?;
+    }
+}
 
-    let noun = if pulls { "pull requests" } else { "issues" };
+/// The repository route's query (`GET /repos/{owner}/{repo}/issues`). It has no `assigned`,
+/// `created` or `mentioned` switches, so they become `*_by` the authenticated user, `me`.
+fn repo_query(
+    args: &IssuesArgs,
+    kind: Kind,
+    me: Option<&str>,
+    author: Option<String>,
+) -> query::IssueListIssuesQuery {
+    let mine = |on: bool| on.then(|| me.map(str::to_owned)).flatten();
+    query::IssueListIssuesQuery {
+        q: terms(&args.query),
+        state: Some(args.state.as_query().to_owned()),
+        labels: (!args.labels.is_empty()).then(|| args.labels.join(",")),
+        milestones: (!args.milestones.is_empty()).then(|| args.milestones.join(",")),
+        assigned_by: mine(args.assigned),
+        created_by: author.or_else(|| mine(args.created)),
+        mentioned_by: mine(args.mentioned),
+        since: args.since.map(|TimeBound(t)| t),
+        before: args.until.map(|EndBound(t)| t),
+        r#type: Some(kind.as_query().to_owned()),
+        limit: Some(support::PAGE_SIZE),
+        ..Default::default()
+    }
+}
+
+async fn issues(
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &IssuesArgs,
+    review: Review,
+    kind: Kind,
+) -> Result<()> {
+    let window = support::Window::new(args.limit, globals);
+    let place = Where::of(globals);
+    // `@me` is asked for once, however many flags mean it: `-A @me`, `--owner @me`, and on the
+    // repository route `--assigned`/`--created`/`--mentioned`, which it spells as `*_by` the login.
+    let flags_mean_me =
+        matches!(place, Where::Repo(_)) && (args.assigned || args.created || args.mentioned);
+    let me = match flags_mean_me
+        || args.author == Some(UserArg::Me)
+        || args.owner == Some(UserArg::Me)
+    {
+        true => Some(crate::args::user::me(api).await?),
+        false => None,
+    };
+    let login_of = |user: &Option<UserArg>| match user {
+        Some(UserArg::Me) => me.clone(),
+        Some(UserArg::Login(login)) => Some(login.clone()),
+        None => None,
+    };
+    let (owner, author) = (login_of(&args.owner), login_of(&args.author));
+    if let (Where::Repo(slug), Some(UserArg::Me), Some(owner)) = (place, &args.owner, &owner) {
+        same_owner(owner, slug)?;
+    }
+    let found: Vec<Issue> = match place {
+        Where::Instance => {
+            if args.labels.len() > 1 {
+                support::note(
+                    emit.console(),
+                    "instance-wide search matches any of these labels; pass -R to require all",
+                );
+            }
+            let q = instance_query(args, review, kind, owner, author);
+            window.drain(api.issue().search_issues(&q)).await?
+        }
+        Where::Repo(slug) => {
+            let q = repo_query(args, kind, me.as_deref(), author);
+            window.drain(api.issue().list_issues(&slug.owner, &slug.name, &q)).await?
+        }
+    };
+
+    let shown = Shown::truncated(kind.noun()).paged(window);
     let drawn = *emit.term();
-    emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated(noun), |t| {
+    emit.list_value(support::to_value(&found)?, found.len(), shown, |t| {
         t.headers(["REPOSITORY", "#", "STATE", "TITLE", "LABELS", "UPDATED"]);
         for i in &found {
             t.row([
@@ -337,6 +548,7 @@ fn visibility(r: &Repository) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing as t;
     use crate::output::Term;
     use futures::TryStreamExt;
     use gitea_core::http::transport::Canned;
@@ -502,6 +714,231 @@ mod tests {
         let pages: Vec<String> =
             fake.calls().iter().filter_map(|c| c.query_param("page").map(str::to_owned)).collect();
         assert_eq!(pages, ["1", "2", "3"]);
+    }
+
+    /// A server for the issue routes: the search and the repository list answer one page each,
+    /// and `/user` says who `@me` is.
+    fn issue_server() -> Arc<FakeTransport> {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let page = |c: &gitea_core::http::transport::RecordedCall| {
+            t::paged(
+                c,
+                r#"[{"id":1,"number":4,"title":"Too heavy","state":"open","repository":{"id":9,"full_name":"o/r"}},{"id":2,"number":5,"title":"Too light","state":"open","repository":{"id":9,"full_name":"o/r"}}]"#,
+            )
+        };
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", page);
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", page);
+        Arc::new(t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":1,"login":"ada"}"#)))
+    }
+
+    fn search(argv: &[&str]) -> (Result<()>, Arc<FakeTransport>) {
+        let fake = issue_server();
+        let (result, _) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+        (result, fake)
+    }
+
+    /// The one request to `path`, as its decoded query parameters.
+    fn sent(fake: &FakeTransport, path: &str) -> Vec<(String, String)> {
+        let calls = t::calls(fake, "GET", path);
+        let call = calls
+            .first()
+            .unwrap_or_else(|| panic!("no request to {path}: {:?}", t::requests(fake)));
+        call.query
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .map(|(k, v)| (k.to_owned(), decode(v)))
+            .collect()
+    }
+
+    /// `%XX` escapes undone, which is all a query value here carries.
+    fn decode(v: &str) -> String {
+        let mut out = Vec::new();
+        let mut bytes = v.bytes();
+        while let Some(b) = bytes.next() {
+            match b {
+                b'%' => {
+                    let hex: String = bytes.by_ref().take(2).map(char::from).collect();
+                    out.push(u8::from_str_radix(&hex, 16).expect("a percent escape"));
+                }
+                b'+' => out.push(b' '),
+                other => out.push(other),
+            }
+        }
+        String::from_utf8(out).expect("UTF-8")
+    }
+
+    fn param<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        q.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn author_at_me_becomes_created_by_after_one_user_lookup() {
+        let (result, fake) = search(&["search", "issues", "-A", "@me"]);
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "GET", "/api/v1/user").len(), 1);
+        let q = sent(&fake, "/api/v1/repos/issues/search");
+        assert_eq!(param(&q, "created_by"), Some("ada"), "{q:?}");
+        // A login is passed through with no lookup.
+        let (result, fake) = search(&["search", "issues", "--author", "bob"]);
+        result.unwrap();
+        assert!(t::calls(&fake, "GET", "/api/v1/user").is_empty());
+        assert_eq!(param(&sent(&fake, "/api/v1/repos/issues/search"), "created_by"), Some("bob"));
+    }
+
+    fn parses(words: &[&str]) -> std::result::Result<(), String> {
+        let argv: Vec<std::ffi::OsString> =
+            std::iter::once("gea").chain(words.iter().copied()).map(Into::into).collect();
+        crate::cli::Parsed::from_argv(&argv).map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn team_needs_owner() {
+        assert!(parses(&["search", "issues", "--team", "core"]).is_err());
+        assert!(parses(&["search", "issues", "--team", "core", "--owner", "acme"]).is_ok());
+    }
+
+    /// `--reviewed` means nothing for an issue, so `search issues` does not take it.
+    #[test]
+    fn review_flags_exist_only_on_prs() {
+        assert!(parses(&["search", "issues", "--reviewed"]).is_err());
+        assert!(parses(&["search", "issues", "--review-requested"]).is_err());
+        assert!(parses(&["search", "prs", "--reviewed", "--review-requested"]).is_ok());
+        // `--created` (you) and `--author` (anyone) are the same filter; both is a contradiction.
+        assert!(parses(&["search", "issues", "--created", "-A", "bob"]).is_err());
+    }
+
+    #[test]
+    fn since_until_reach_both_routes() {
+        let window = ["--since", "2026-01-01T00:00:00Z", "--until", "2026-02-01T00:00:00Z"];
+        for (route, path) in
+            [(None, "/api/v1/repos/issues/search"), (Some("o/r"), "/api/v1/repos/o/r/issues")]
+        {
+            let mut argv = vec!["search", "issues"];
+            argv.extend(window);
+            if let Some(slug) = route {
+                argv.extend(["-R", slug]);
+            }
+            let (result, fake) = search(&argv);
+            result.unwrap();
+            let q = sent(&fake, path);
+            assert_eq!(param(&q, "since"), Some("2026-01-01T00:00:00Z"), "{path}: {q:?}");
+            assert_eq!(param(&q, "before"), Some("2026-02-01T00:00:00Z"), "{path}: {q:?}");
+        }
+    }
+
+    #[test]
+    fn since_after_until_is_refused() {
+        let (result, fake) =
+            search(&["search", "issues", "--since", "2026-02-01", "--until", "2026-01-01"]);
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("--since"), "{e}");
+        assert!(t::requests(&fake).is_empty(), "{:?}", t::requests(&fake));
+    }
+
+    #[test]
+    fn review_flags_reach_the_query() {
+        let (result, fake) = search(&["search", "prs", "--review-requested", "--reviewed"]);
+        result.unwrap();
+        let q = sent(&fake, "/api/v1/repos/issues/search");
+        assert_eq!(param(&q, "review_requested"), Some("true"), "{q:?}");
+        assert_eq!(param(&q, "reviewed"), Some("true"), "{q:?}");
+        assert_eq!(param(&q, "type"), Some("pulls"), "{q:?}");
+    }
+
+    #[test]
+    fn a_typed_repo_switches_to_the_repository_route() {
+        let (result, fake) = search(&["search", "prs", "heavy", "-R", "o/r", "-l", "a", "-l", "b"]);
+        result.unwrap();
+        assert!(t::calls(&fake, "GET", "/api/v1/repos/issues/search").is_empty());
+        let q = sent(&fake, "/api/v1/repos/o/r/issues");
+        assert_eq!(param(&q, "type"), Some("pulls"), "{q:?}");
+        assert_eq!(param(&q, "q"), Some("heavy"), "{q:?}");
+        assert_eq!(param(&q, "labels"), Some("a,b"), "{q:?}");
+    }
+
+    /// Bug this prevents: `--team` (or a review filter) silently dropped because the repository
+    /// route has no such parameter, so the results look filtered and are not.
+    #[test]
+    fn instance_only_filters_are_refused_with_repo() {
+        let refused: [&[&str]; 4] = [
+            &["search", "issues", "-R", "o/r", "--owner", "o", "--team", "core"],
+            &["search", "prs", "-R", "o/r", "--review-requested"],
+            &["search", "prs", "-R", "o/r", "--reviewed"],
+            &["search", "issues", "-R", "o/r", "--owner", "someone-else"],
+        ];
+        for argv in refused {
+            let (result, fake) = search(argv);
+            let e = result.expect_err(&argv.join(" "));
+            assert_eq!(e.exit_code(), 2, "{}: {e}", argv.join(" "));
+            assert!(fake.calls().is_empty(), "{}: {:?}", argv.join(" "), t::requests(&fake));
+        }
+        // The same owner, in any case, is not a contradiction.
+        search(&["search", "issues", "-R", "o/r", "--owner", "O"]).0.unwrap();
+        // `--owner @me` is checked once the login is known: the fake's `@me` is `ada`.
+        let (result, fake) = search(&["search", "issues", "-R", "o/r", "--owner", "@me"]);
+        assert_eq!(result.expect_err("@me is not o").exit_code(), 2);
+        assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/issues").is_empty());
+        let (_, fake) = search(&["search", "issues", "-R", "ada/r", "--owner", "@me"]);
+        assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/ada/r/issues").len(), 1, "not refused");
+    }
+
+    /// `--owner @me` on the instance route is sent as the login, not as `@me`.
+    #[test]
+    fn owner_me_is_sent_as_the_login() {
+        let (result, fake) = search(&["search", "issues", "--owner", "@me"]);
+        result.unwrap();
+        assert_eq!(param(&sent(&fake, "/api/v1/repos/issues/search"), "owner"), Some("ada"));
+    }
+
+    #[test]
+    fn assigned_with_repo_becomes_assigned_by_me() {
+        let (result, fake) =
+            search(&["search", "issues", "-R", "o/r", "--assigned", "--mentioned", "-A", "@me"]);
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "GET", "/api/v1/user").len(), 1, "one lookup for every @me");
+        let q = sent(&fake, "/api/v1/repos/o/r/issues");
+        for key in ["assigned_by", "created_by", "mentioned_by"] {
+            assert_eq!(param(&q, key), Some("ada"), "{key}: {q:?}");
+        }
+        // `--created` is `created_by` you, as `-A @me` is.
+        let (result, fake) = search(&["search", "issues", "-R", "o/r", "--created"]);
+        result.unwrap();
+        assert_eq!(param(&sent(&fake, "/api/v1/repos/o/r/issues"), "created_by"), Some("ada"));
+    }
+
+    /// The module's promise: standing in a checkout does not narrow a search.
+    #[test]
+    fn a_checkout_does_not_narrow_search() {
+        let (result, fake) = search(&["search", "issues", "heavy"]);
+        result.unwrap();
+        assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/issues").is_empty());
+        assert!(!t::calls(&fake, "GET", "/api/v1/repos/issues/search").is_empty());
+    }
+
+    #[test]
+    fn page_two_skips_the_first_window() {
+        let fake = issue_server();
+        let (result, out) = t::run_captured(
+            &["search", "issues", "-L", "1", "--page", "2", "--json", "number"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        let got: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(got, serde_json::json!([{ "number": 5 }]));
+        let (result, out) =
+            t::run_captured(&["search", "prs", "-L", "1", "--json", "number"], fake, t::checkout);
+        result.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!([{ "number": 4 }])
+        );
     }
 
     /// Code search has no endpoint, and the refusal has to name the two things that do work.
