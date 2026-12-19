@@ -32,6 +32,8 @@
   // cut a patch release every week for transitive churn.
   lockFileMaintenance: {
     enabled: true,
+    // Same wait as direct Cargo updates (see the Cargo rule below).
+    minimumReleaseAge: "3 days",
     schedule: ["on the first day of the month"],
     semanticCommitType: "fix",
     semanticCommitScope: "deps",
@@ -78,6 +80,10 @@
       matchManagers: ["cargo"],
       semanticCommitType: "fix",
       semanticCommitScope: "deps",
+      // Crates run build scripts and proc-macros in CI and ship in the binary, and CI
+      // cannot tell a compromised release from a good one. Three days lets yanks and
+      // advisories land before an update can automerge.
+      minimumReleaseAge: "3 days",
     },
     {
       description: "Cargo minors and patches: one weekly batch",
@@ -177,6 +183,17 @@
       matchManagers: ["github-actions"],
       minimumReleaseAge: "14 days",
       automerge: false,
+    },
+    {
+      // Actions only the release workflow uses decide how the published image and
+      // release assets are built, so their bumps get a visible changelog entry.
+      // Actions shared with CI stay `dev`: Renovate gives an action one branch across
+      // every workflow, and that branch takes the highest-ranked type of its parts.
+      description: "Release-only actions are a visible build change",
+      matchManagers: ["github-actions"],
+      matchPackageNames: ["docker/build-push-action", "docker/login-action", "docker/metadata-action", "softprops/action-gh-release"],
+      semanticCommitType: "build",
+      semanticCommitScope: "release",
     },
     {
       // The Renovate CLI pin in renovate.yaml is read as the ghcr.io image, and GHCR
