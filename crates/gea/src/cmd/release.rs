@@ -7,16 +7,17 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use gitea_core::error::{Error, Result};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
 use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::{Attachment, Release};
 
-use crate::args::YesArg;
+use crate::args::{SortOrder, YesArg};
 use crate::cmd::issue::shared::{self, Cx, ReleasePatch};
 use crate::cmd::support;
+use crate::cmd::support::Ext;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
@@ -42,7 +43,12 @@ Uploads are streamed. Downloads use the server's web URLs.
   gea release create v1.0.0 ./dist/* --generate-notes
   gea release upload v1.0.0 ./dist/extra.tar.gz
   gea release download v1.0.0 -p '*.tar.gz' -D ./dl
-  gea release download v1.0.0 -A tar.gz -O - | tar tzf -";
+  gea release download v1.0.0 -A tar.gz -O - | tar tzf -
+  gea release view                       # the latest published release
+  gea release edit-asset v1.0.0 gea.tgz --name gea-linux.tgz
+  gea release edit v1.0.0 -e             # the notes in your editor
+  gea release list --order asc           # every release, oldest first
+  gea release delete v0.1.0 v0.2.0 --yes";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -54,14 +60,16 @@ pub enum Cmd {
     View(ViewArgs),
     /// Change a release's title, notes or flags
     Edit(EditArgs),
-    /// Delete a release
+    /// Delete releases
     Delete(DeleteArgs),
     /// Upload assets to an existing release
     Upload(UploadArgs),
     /// Download a release's assets, or its source archive
     Download(DownloadArgs),
-    /// Delete one asset from a release
+    /// Delete assets from a release
     DeleteAsset(DeleteAssetArgs),
+    /// Rename an asset of a release
+    EditAsset(EditAssetArgs),
 }
 
 /// A release, by tag.
@@ -70,6 +78,14 @@ pub struct TagArgs {
     /// Tag name, e.g. v1.0.0
     #[arg(value_name = "TAG")]
     pub tag: String,
+}
+
+/// A release by tag, or the latest published one when no tag is given.
+#[derive(Debug, Default, ClapArgs)]
+pub struct MaybeTagArgs {
+    /// Tag name; the latest published release when omitted
+    #[arg(value_name = "TAG")]
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -85,6 +101,10 @@ pub struct ListArgs {
     /// Only prereleases, or only stable releases
     #[arg(long, value_name = "BOOL")]
     pub prerelease: Option<bool>,
+
+    /// Read every release and sort by publish date, oldest (asc) or newest (desc) first
+    #[arg(long, value_enum, value_name = "ORDER")]
+    pub order: Option<SortOrder>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -108,6 +128,10 @@ pub struct CreateArgs {
     /// Read the notes from a file; '-' reads stdin
     #[arg(short = 'F', long = "notes-file", value_name = "FILE")]
     pub notes_file: Option<String>,
+
+    /// Write the notes in the editor; seeded with the generated notes under --generate-notes
+    #[arg(short = 'e', long, conflicts_with_all = ["notes", "notes_file"])]
+    pub editor: bool,
 
     /// Write the notes from the commits since the previous release
     #[arg(long)]
@@ -133,7 +157,7 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     #[command(flatten)]
-    pub target: TagArgs,
+    pub target: MaybeTagArgs,
 
     /// Open the release in a browser
     #[arg(short = 'w', long)]
@@ -157,6 +181,14 @@ pub struct EditArgs {
     #[arg(short = 'F', long = "notes-file", value_name = "FILE")]
     pub notes_file: Option<String>,
 
+    /// Edit the notes in the editor, starting from the current ones
+    #[arg(short = 'e', long, conflicts_with_all = ["notes", "notes_file"])]
+    pub editor: bool,
+
+    /// The branch or commit the tag is created from. Only a draft's tag is still to be created
+    #[arg(long = "target", value_name = "REF")]
+    pub commitish: Option<String>,
+
     /// Make it a draft, or publish it
     #[arg(long, value_name = "BOOL")]
     pub draft: Option<bool>,
@@ -175,8 +207,9 @@ pub struct EditArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    #[command(flatten)]
-    pub target: TagArgs,
+    /// Tags of the releases to delete. All are checked before any is deleted
+    #[arg(value_name = "TAG", required = true, num_args = 1..)]
+    pub tags: Vec<String>,
 
     /// Also delete the git tag
     #[arg(long)]
@@ -207,7 +240,7 @@ pub struct UploadArgs {
 #[derive(Debug, ClapArgs)]
 pub struct DownloadArgs {
     #[command(flatten)]
-    pub target: TagArgs,
+    pub target: MaybeTagArgs,
 
     /// Only assets whose name matches this glob. Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
@@ -244,17 +277,33 @@ pub struct DeleteAssetArgs {
     #[command(flatten)]
     pub target: TagArgs,
 
-    /// The asset's name, as `gea release view` prints it
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    /// Asset names, as `gea release view` prints them. All are checked before any is deleted
+    #[arg(value_name = "NAME", required = true, num_args = 1..)]
+    pub names: Vec<String>,
 
     #[command(flatten)]
     pub yes: YesArg,
 }
 
+#[derive(Debug, ClapArgs)]
+pub struct EditAssetArgs {
+    #[command(flatten)]
+    pub target: TagArgs,
+
+    /// The asset's current name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Its new name
+    #[arg(long = "name", value_name = "NEW-NAME", required = true)]
+    pub new_name: String,
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
-        Cmd::Upload(_) | Cmd::DeleteAsset(_) => gitea_client::fields::FIELDS_ATTACHMENT,
+        Cmd::Upload(_) | Cmd::DeleteAsset(_) | Cmd::EditAsset(_) => {
+            gitea_client::fields::FIELDS_ATTACHMENT
+        }
         Cmd::List(_)
         | Cmd::Create(_)
         | Cmd::View(_)
@@ -278,6 +327,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Upload(a) => upload(cx, a).await,
             Cmd::Download(a) => download(cx, globals, a).await,
             Cmd::DeleteAsset(a) => delete_asset(cx, a).await,
+            Cmd::EditAsset(a) => edit_asset(cx, a).await,
         }
     })
 }
@@ -296,10 +346,18 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let support::Fetched { items: releases, total, window } = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.repo();
-        support::fetch(globals, a.limit, ops.list_releases(owner, name, &query), |p| {
-            ops.list_releases_page(owner, name, &query, p)
-        })
-        .await?
+        match a.order {
+            Some(order) => {
+                let all = ops.list_releases(owner, name, &query).try_collect().await?;
+                sorted_window(all, order, support::Window::new(a.limit, globals))
+            }
+            None => {
+                support::fetch(globals, a.limit, ops.list_releases(owner, name, &query), |p| {
+                    ops.list_releases_page(owner, name, &query, p)
+                })
+                .await?
+            }
+        }
     };
 
     if cx.emit.machine() {
@@ -328,6 +386,25 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         }
         table.banner(support::banner(releases.len(), total, &noun));
     })
+}
+
+/// `--order`: every release, sorted by when it was published (a draft by when it was created),
+/// then cut to the window, so `-L 2 --order asc` is the two oldest rather than the oldest two of
+/// the server's first page. The total is the whole collection's.
+fn sorted_window(
+    mut all: Vec<Release>,
+    order: SortOrder,
+    window: support::Window,
+) -> support::Fetched<Release> {
+    // The id breaks ties: two releases published in the same second keep the order they were
+    // made in.
+    all.sort_by_key(|r| (r.published_at.filter(|t| !t.is_unset()).or(r.created_at), r.id));
+    if order == SortOrder::Desc {
+        all.reverse();
+    }
+    let total = Some(all.len() as u64);
+    window.apply_vec(&mut all);
+    support::Fetched { items: all, total, window }
 }
 
 /// The one word that matters most about a release, and the one the table has room for.
@@ -387,6 +464,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         } else {
             notes = format!("{}\n\n{generated}", notes.trim_end());
         }
+    }
+    if a.editor {
+        // An empty buffer is a release with no notes, as gh has it; the release is still made.
+        notes = cx.interact.edit(&notes, Ext::Markdown)?.trim_end().to_owned();
     }
 
     let body = gitea_model::CreateReleaseOption {
@@ -471,7 +552,7 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
 // ---------------------------------------------------------------------------------- view
 
 async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
     if a.web {
         return cx.interact.open(&support::WebUrl::from_server(&release.html_url));
     }
@@ -521,22 +602,36 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
             .read(&mut std::io::stdin())?;
 
-    let patch = ReleasePatch {
+    let mut patch = ReleasePatch {
         tag_name: a.new_tag.clone(),
+        target_commitish: a.commitish.clone(),
         name: a.title.clone(),
         body: notes,
         draft: a.draft,
         prerelease: a.prerelease,
-        ..ReleasePatch::default()
     };
-    if patch.is_empty() {
-        return Err(support::usage(
-            "nothing to change; pass --title, -n/--notes, -F/--notes-file, --draft, \
-             --prerelease or --tag",
-        ));
+    if patch.is_empty() && !a.editor {
+        return Err(nothing_to_change());
     }
 
     let existing = shared::release_by_tag(cx, &a.target.tag).await?;
+    if a.editor {
+        let edited = cx.interact.edit(&existing.body, Ext::Markdown)?;
+        // An unchanged buffer changes nothing; trailing whitespace is the editor's, not a change.
+        if edited.trim_end() != existing.body.trim_end() {
+            patch.body = Some(edited.trim_end().to_owned());
+        }
+        if patch.is_empty() {
+            return Err(nothing_to_change());
+        }
+    }
+    if a.commitish.is_some() && !existing.draft {
+        // Sent anyway: whether Gitea honours it is Gitea's call, and refusing would hide that.
+        support::warn(&format!(
+            "note: {} is published, so its tag already exists and --target has no effect on it",
+            existing.tag_name
+        ));
+    }
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
     let release = shared::patch_release(cx, existing.id, &patch).await?;
@@ -545,16 +640,24 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     })
 }
 
+/// `release edit` with nothing to send, before or after the editor.
+fn nothing_to_change() -> Error {
+    support::usage(
+        "nothing to change; pass --title, -n/--notes, -F/--notes-file, -e/--editor, --draft, \
+         --prerelease, --tag or --target",
+    )
+}
+
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let plan = Plan::resolve(
-        &[a.target.tag.as_str()],
-        async |tag: &&str| shared::release_by_tag(cx, tag).await,
+        &a.tags,
+        async |tag: &String| shared::release_by_tag(cx, tag).await,
         |release| release.id,
     )
     .await?;
-    let repo = cx.repo()?.to_string();
+    let repo = cx.repo()?.clone();
     plan.confirm(a.yes, |release| {
         format!(
             "Delete {} {} and its {} asset(s) from {repo}",
@@ -563,22 +666,43 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len()
         )
     })?;
-    let tag = if a.cleanup_tag { " and its git tag" } else { "" };
-    plan.run(async |release| {
-        cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
-        if a.cleanup_tag {
-            cx.api.repo().delete_tag(cx.owner()?, cx.name()?, &release.tag_name).await?;
-        }
-        cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
-    })
+    let suffix = if a.cleanup_tag { " and its git tag" } else { "" };
+    let api = &cx.api;
+    plan.run_emitting(
+        &mut cx.emit,
+        async |release| {
+            api.repo().delete_release(&repo.owner, &repo.name, release.id.get()).await?;
+            if a.cleanup_tag {
+                api.repo()
+                    .delete_tag(&repo.owner, &repo.name, &release.tag_name)
+                    .await
+                    .map_err(|e| tag_left_behind(e, &repo, &release.tag_name))?;
+            }
+            Ok(release)
+        },
+        |release| format!("Deleted release {}{suffix}\n", release.tag_name),
+    )
     .await
+}
+
+/// `--cleanup-tag` failed after its release was deleted: that target failed, and the tag is
+/// still there to delete by hand.
+fn tag_left_behind(e: Error, repo: &RepoSlug, tag: &str) -> Error {
+    if gitea_core::dry_run::withheld(&e) {
+        return e;
+    }
+    e.with_hint(format!(
+        "release {tag} was deleted but its git tag was not; delete the tag with \
+         `gea raw repo delete-tag {} {} {tag}`",
+        repo.owner, repo.name
+    ))
 }
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     let plan = Plan::resolve(
-        &[a.name.as_str()],
-        async |name: &&str| {
+        &a.names,
+        async |name: &String| {
             shared::asset_by_name(&release, name)
                 .cloned()
                 .ok_or_else(|| unknown_asset(&release, name))
@@ -589,16 +713,53 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     plan.confirm(a.yes, |asset| {
         format!("Delete asset {:?} from {}", asset.name, release.tag_name)
     })?;
-    plan.run(async |asset| {
-        cx.api
-            .repo()
-            .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
-            .await?;
-        cx.emit.one_text(&asset, |_| {
-            format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name)
-        })
-    })
+    let repo = cx.repo()?.clone();
+    let api = &cx.api;
+    plan.run_emitting(
+        &mut cx.emit,
+        async |asset| {
+            api.repo()
+                .delete_release_attachment(
+                    &repo.owner,
+                    &repo.name,
+                    release.id.get(),
+                    asset.id.get(),
+                )
+                .await?;
+            Ok(asset)
+        },
+        |asset| format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name),
+    )
     .await
+}
+
+// ---------------------------------------------------------------------------- edit-asset
+
+async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
+    let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let asset =
+        shared::asset_by_name(&release, &a.name).ok_or_else(|| unknown_asset(&release, &a.name))?;
+    if a.new_name == a.name {
+        return Err(support::usage(format!("the asset is already called {:?}", a.name)));
+    }
+    // Gitea would accept the duplicate, and a release with two files of one name serves one of
+    // them at random.
+    if shared::asset_by_name(&release, &a.new_name).is_some() {
+        return Err(support::usage(format!(
+            "{} already has an asset called {:?}; delete it first with `gea release \
+             delete-asset {} {}`",
+            release.tag_name, a.new_name, release.tag_name, a.new_name
+        )));
+    }
+    let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.clone()) };
+    let renamed = cx
+        .api
+        .repo()
+        .edit_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get(), &body)
+        .await?;
+    cx.emit.one_text(&renamed, |_| {
+        format!("Renamed asset {:?} to {:?} on {}\n", a.name, renamed.name, release.tag_name)
+    })
 }
 
 fn unknown_asset(release: &Release, name: &str) -> Error {
@@ -690,7 +851,7 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
         return download_archive(cx, globals, a, format).await;
     }
 
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
     let wanted = transfer::select(&assets_of(&release), &release.assets, &[], &a.pattern)?;
     if wanted.is_empty() {
         // Not an error when the release simply has no assets; a pattern that matched nothing
@@ -721,7 +882,11 @@ async fn download_archive(
 ) -> Result<()> {
     // `{tag}.zip` / `{tag}.tar.gz` — the format is part of the path, and this is one of the few
     // API routes that answers with bytes rather than JSON.
-    let name = format!("{}.{}", a.target.tag, format.suffix());
+    let tag = match &a.target.tag {
+        Some(tag) => tag.clone(),
+        None => shared::release_for(cx, None).await?.tag_name,
+    };
+    let name = format!("{tag}.{}", format.suffix());
     let dest = a.save.destination(&name)?;
     if !a.save.proceed(&cx.term, &dest)? {
         return Ok(());
@@ -789,9 +954,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
-            .await
-            .unwrap();
+        view(
+            &mut cx,
+            &ViewArgs { target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) }, web: false },
+        )
+        .await
+        .unwrap();
         insta::assert_snapshot!("view_human", text(&buf));
     }
 
@@ -817,7 +985,7 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { limit: None, draft: None, prerelease: None };
+        let args = ListArgs { limit: None, draft: None, prerelease: None, order: None };
         list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -839,9 +1007,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
-        let e = view(&mut cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
-            .await
-            .unwrap_err();
+        let e = view(
+            &mut cx,
+            &ViewArgs { target: MaybeTagArgs { tag: Some("v9".to_owned()) }, web: false },
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.exit_code(), 5);
         let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
@@ -886,9 +1057,12 @@ mod tests {
             ..GlobalOpts::default()
         };
         let mut cx = cx(fake, &buf, &globals, Term::piped());
-        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
-            .await
-            .unwrap();
+        view(
+            &mut cx,
+            &ViewArgs { target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) }, web: false },
+        )
+        .await
+        .unwrap();
         insta::assert_snapshot!("view_json", text(&buf));
     }
 
@@ -910,6 +1084,8 @@ mod tests {
             title: None,
             notes: Some("new notes".to_owned()),
             notes_file: None,
+            editor: false,
+            commitish: None,
             draft: None,
             prerelease: None,
             new_tag: None,
@@ -960,7 +1136,7 @@ mod tests {
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
             pattern: Vec::from(["checksums*".to_owned()]),
             archive: None,
             save: SaveArgs { dir: Some(dir.path().to_path_buf()), ..SaveArgs::default() },
@@ -1016,7 +1192,7 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
             pattern: Vec::from(["*.deb".to_owned()]),
             archive: None,
             save: SaveArgs::default(),
@@ -1041,7 +1217,7 @@ mod tests {
             std::fs::write(dir.path().join(name), "OLD CONTENTS").unwrap();
         }
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
             pattern: Vec::new(),
             archive: None,
             save: SaveArgs {
@@ -1057,6 +1233,334 @@ mod tests {
         }
     }
 
+    fn edit_args(tag: &str) -> EditArgs {
+        EditArgs {
+            target: TagArgs { tag: tag.to_owned() },
+            title: None,
+            notes: None,
+            notes_file: None,
+            editor: false,
+            commitish: None,
+            draft: None,
+            prerelease: None,
+            new_tag: None,
+        }
+    }
+
+    const V2: &str = r#"{"id": 4, "tag_name": "v2.0.0", "name": "Second", "draft": false,
+        "prerelease": false, "body": "", "html_url": "https://git.example.org/perf3ct/gea/releases/tag/v2.0.0",
+        "assets": []}"#;
+
+    /// Bug this prevents: deleting the first release and then stopping on a typo in the second,
+    /// leaving the user to work out which half happened.
+    #[tokio::test]
+    async fn delete_checks_every_tag_before_deleting_any() {
+        let fake = Arc::new(by_tag().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/releases/tags/v9",
+            Canned::json(404, r#"{"message":"Not Found"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned(), "v9".to_owned()]),
+            cleanup_tag: false,
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::TargetsFailed { failed, .. } = e.kind() else {
+            panic!("expected TargetsFailed, got {:?}", e.kind());
+        };
+        assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["v9"]);
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
+    }
+
+    /// Several targets under `--json` are one array, not two documents in a row.
+    #[tokio::test]
+    async fn several_targets_print_one_json_array() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
+                    Canned::json(200, V2),
+                )
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/4", Canned::new(204)),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned(), "v2.0.0".to_owned()]),
+            cleanup_tag: false,
+            yes: YesArg { yes: true },
+        };
+        delete(&mut cx, &args).await.unwrap();
+        assert_eq!(text(&buf), "[{\"tag_name\":\"v1.0.0\"},{\"tag_name\":\"v2.0.0\"}]\n");
+    }
+
+    /// A failed `--cleanup-tag` is that release's failure, and says how to finish the job.
+    #[tokio::test]
+    async fn a_tag_left_behind_says_how_to_delete_it() {
+        let fake = Arc::new(
+            by_tag()
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/tags/v1.0.0",
+                    Canned::json(403, r#"{"message":"protected tag"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("gea raw repo delete-tag perf3ct gea v1.0.0"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn several_assets_are_deleted_after_one_confirmation() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/11",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            names: Vec::from(["gea-x86_64.tar.gz".to_owned(), "checksums.txt".to_owned()]),
+            yes: YesArg { yes: true },
+        };
+        delete_asset(&mut cx, &args).await.unwrap();
+        assert_eq!(
+            text(&buf),
+            "Deleted asset \"gea-x86_64.tar.gz\" from v1.0.0\nDeleted asset \"checksums.txt\" \
+             from v1.0.0\n"
+        );
+        let deletes = fake.calls().iter().filter(|c| c.method.as_str() == "DELETE").count();
+        assert_eq!(deletes, 2);
+    }
+
+    #[tokio::test]
+    async fn edit_asset_renames_by_name() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+            Canned::json(200, r#"{"id": 12, "name": "SHA256SUMS", "size": 64}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "checksums.txt".to_owned(),
+            new_name: "SHA256SUMS".to_owned(),
+        };
+        edit_asset(&mut cx, &args).await.unwrap();
+        let patch =
+            fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12");
+        assert_eq!(patch[0].body_str(), r#"{"name":"SHA256SUMS"}"#);
+        assert_eq!(text(&buf), "Renamed asset \"checksums.txt\" to \"SHA256SUMS\" on v1.0.0\n");
+    }
+
+    /// Bug this prevents: two assets of one name, which Gitea accepts and a download then
+    /// picks between at random.
+    #[tokio::test]
+    async fn edit_asset_refuses_a_taken_name_before_any_request() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "checksums.txt".to_owned(),
+            new_name: "gea-x86_64.tar.gz".to_owned(),
+        };
+        let e = edit_asset(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("already has an asset"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "no write was sent");
+    }
+
+    #[tokio::test]
+    async fn view_without_a_tag_uses_the_latest_release() {
+        let fake = Arc::new(FakeTransport::new().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/releases/latest",
+            Canned::json(200, RELEASE),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        view(&mut cx, &ViewArgs { target: MaybeTagArgs::default(), web: false }).await.unwrap();
+        assert_eq!(text(&buf), "{\"tag_name\":\"v1.0.0\"}\n");
+    }
+
+    #[tokio::test]
+    async fn no_published_release_is_a_not_found_with_a_hint() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/latest",
+                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                )
+                // The classifier asks whether the repository is there before blaming the release.
+                .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let e = view(&mut cx, &ViewArgs { target: MaybeTagArgs::default(), web: false })
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5);
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("perf3ct/gea has no published release"), "{hint}");
+    }
+
+    /// An editor that appends a line to the buffer it is given, so the test sees the seed.
+    const APPENDING: &str = r#"sh -c 'printf "\nadded" >> "$0"'"#;
+
+    #[tokio::test]
+    async fn editor_on_edit_is_seeded_with_the_current_notes() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3",
+            Canned::json(200, RELEASE),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        cx.interact = support::Interact::for_test(APPENDING);
+        edit(&mut cx, &EditArgs { editor: true, ..edit_args("v1.0.0") }).await.unwrap();
+        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3");
+        assert_eq!(patch[0].body_str(), r#"{"body":"notes here\nadded"}"#);
+    }
+
+    /// Saving the notes unchanged is nothing to change, not an edit that sends them back.
+    #[tokio::test]
+    async fn an_unchanged_editor_buffer_changes_nothing() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e = edit(&mut cx, &EditArgs { editor: true, ..edit_args("v1.0.0") }).await.unwrap_err();
+        assert!(e.to_string().starts_with("nothing to change"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn editor_on_create_is_seeded_with_generated_notes() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases",
+                    Canned::json(200, "[]".to_owned()),
+                )
+                .on(method!("POST"), "/api/v1/repos/perf3ct/gea/releases", Canned::json(201, V2)),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        cx.interact = support::Interact::for_test(APPENDING);
+        let args = CreateArgs {
+            tag: "v2.0.0".to_owned(),
+            assets: Vec::new(),
+            title: None,
+            notes: None,
+            notes_file: None,
+            editor: true,
+            generate_notes: true,
+            draft: false,
+            prerelease: false,
+            target: None,
+            verify_tag: false,
+        };
+        create(&mut cx, &args).await.unwrap();
+        let body = &fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/releases")[0];
+        let sent: serde_json::Value = serde_json::from_str(&body.body_str()).unwrap();
+        assert_eq!(sent["body"], "First release, v2.0.0.\n\nadded");
+    }
+
+    /// `--target` reaches the server as `target_commitish`, and alone.
+    #[tokio::test]
+    async fn edit_target_sends_target_commitish_only() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3",
+            Canned::json(200, RELEASE),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditArgs { commitish: Some("main".to_owned()), ..edit_args("v1.0.0") };
+        edit(&mut cx, &args).await.unwrap();
+        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3");
+        assert_eq!(patch[0].body_str(), r#"{"target_commitish":"main"}"#);
+    }
+
+    /// Bug this prevents: `-L 2 --order asc` sorting only the first page, so "the two oldest"
+    /// were the two oldest of the newest fifty.
+    #[tokio::test]
+    async fn order_asc_sorts_across_pages_then_limits() {
+        let release = |id: u32, tag: &str, published: &str| {
+            format!(
+                r#"{{"id":{id},"tag_name":"{tag}","name":"","draft":false,"prerelease":false,
+                "body":"","html_url":"","assets":[],"published_at":"{published}"}}"#
+            )
+        };
+        let page1 = format!(
+            "[{},{}]",
+            release(3, "v3", "2026-03-01T00:00:00Z"),
+            release(2, "v2", "2026-02-01T00:00:00Z")
+        );
+        let page2 = format!("[{}]", release(1, "v1", "2026-01-01T00:00:00Z"));
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":2}"#),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases",
+                    Vec::from([
+                        Canned::json(200, page1),
+                        Canned::json(200, page2),
+                        Canned::json(200, "[]".to_owned()),
+                    ]),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args =
+            ListArgs { limit: Some(2), draft: None, prerelease: None, order: Some(SortOrder::Asc) };
+        list(&mut cx, &globals, &args).await.unwrap();
+        assert_eq!(text(&buf), "[{\"tag_name\":\"v1\"},{\"tag_name\":\"v2\"}]\n");
+    }
+
     #[tokio::test]
     async fn edit_with_no_flags_is_a_usage_error_before_any_request() {
         let fake = Arc::new(FakeTransport::new());
@@ -1068,6 +1572,8 @@ mod tests {
             title: None,
             notes: None,
             notes_file: None,
+            editor: false,
+            commitish: None,
             draft: None,
             prerelease: None,
             new_tag: None,
@@ -1099,6 +1605,8 @@ mod output_contract {
     const BARE: &str = r#"{"id": 4, "tag_name": "v0.1.0", "name": "", "draft": true,
         "prerelease": false, "body": "", "html_url": "https://forge.test/o/r/releases/tag/v0.1.0",
         "assets": []}"#;
+    const RENAMED: &str = r#"{"id": 12, "name": "SHA256SUMS", "size": 64, "download_count": 1,
+        "browser_download_url": "https://forge.test/o/r/releases/download/v1.0.0/SHA256SUMS"}"#;
     const ASSET: &str = r#"{"id": 13, "name": "notes.txt", "size": 5, "download_count": 0,
         "browser_download_url": "https://forge.test/o/r/releases/download/v1.0.0/notes.txt"}"#;
 
@@ -1130,7 +1638,17 @@ mod output_contract {
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/releases", Canned::json(201, RELEASE));
         let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/releases/3", Canned::json(200, RELEASE));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/4", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/releases/latest", Canned::json(200, RELEASE));
+        let fake = t::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/releases/3/assets/12",
+            Canned::json(200, RENAMED),
+        );
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3/assets/12", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3/assets/11", t::empty());
         let fake =
             t::on(fake, "POST", "/api/v1/repos/o/r/releases/3/assets", Canned::json(201, ASSET));
         let fake = t::on(
@@ -1204,6 +1722,31 @@ mod output_contract {
             vec!["release", "download", "v1.0.0", "-D", &both, "--jq", "."],
             vec!["release", "download", "v0.1.0"],
             vec!["release", "download", "v1.0.0", "-A", "tar.gz", "-O", "-"],
+            vec!["release", "view"],
+            vec!["release", "view", "--json", "tag_name"],
+            vec!["release", "list", "--order", "asc"],
+            vec!["release", "list", "--order", "desc", "--json", "tag_name"],
+            vec!["release", "edit-asset", "v1.0.0", "checksums.txt", "--name", "SHA256SUMS"],
+            vec![
+                "release",
+                "edit-asset",
+                "v1.0.0",
+                "checksums.txt",
+                "--name",
+                "SHA256SUMS",
+                "--json",
+                "id,name",
+            ],
+            vec!["release", "delete", "v1.0.0", "v0.1.0", "--yes"],
+            vec!["release", "delete", "v1.0.0", "v0.1.0", "--yes", "--json", "tag_name"],
+            vec![
+                "release",
+                "delete-asset",
+                "v1.0.0",
+                "checksums.txt",
+                "gea-x86_64.tar.gz",
+                "--yes",
+            ],
         ];
         let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
         let report = t::output_report(&runs, &Arc::new(fake), t::checkout);

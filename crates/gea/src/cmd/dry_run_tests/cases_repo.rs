@@ -10,7 +10,8 @@ const KEY_FILE: &str =
 const ASSET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","owner":{"login":"o"}}"#;
-const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"}]}"#;
+const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"},{"id":10,"name":"b.bin"}]}"#;
+const RELEASE_2: &str = r#"{"id":6,"tag_name":"v2","name":"v2","assets":[]}"#;
 const LABELS: &str = r#"[{"id":1,"name":"bug","color":"ff0000"}]"#;
 const MILESTONES: &str = r#"[{"id":1,"title":"v1","state":"open"}]"#;
 const ISSUE: &str = r#"{"id":4,"number":4,"title":"t","state":"open"}"#;
@@ -57,6 +58,29 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["release", "edit", "v1", "--title", "t", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
+        argv: &["release", "edit", "v1", "--target", "main", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
+        argv: &["release", "edit-asset", "v1", "a.bin", "--name", "c.bin", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
+        argv: &["release", "delete", "v1", "v2", "--yes", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/releases/tags/v1", RELEASE),
+            ("/api/v1/repos/o/r/releases/tags/v2", RELEASE_2),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["release", "delete-asset", "v1", "a.bin", "b.bin", "--yes", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
         git: checkout,
     },

@@ -342,6 +342,33 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
         .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))
 }
 
+/// The latest published release: the newest that is neither a draft nor a prerelease.
+pub async fn latest_release(cx: &Cx) -> Result<Release> {
+    cx.api.repo().get_latest_release(cx.owner()?, cx.name()?).await.map_err(|e| {
+        if !e.is_not_found() {
+            return e;
+        }
+        let slug = cx.repo().ok();
+        e.retarget_not_found(Resource::Release, "latest", slug).with_hint(format!(
+            "{} has no published release (drafts and prereleases do not count); pass a tag, \
+             as `gea release list` shows them",
+            slug.map(ToString::to_string).unwrap_or_default()
+        ))
+    })
+}
+
+/// A release by tag, or the latest published one when there is no tag, saying which on stderr.
+pub async fn release_for(cx: &Cx, tag: Option<&str>) -> Result<Release> {
+    match tag {
+        Some(tag) => release_by_tag(cx, tag).await,
+        None => {
+            let release = latest_release(cx).await?;
+            support::note(&cx.term, &format!("using the latest release, {}", release.tag_name));
+            Ok(release)
+        }
+    }
+}
+
 /// An asset of a release, by name.
 pub fn asset_by_name<'a>(release: &'a Release, name: &str) -> Option<&'a gitea_model::Attachment> {
     release.assets.iter().find(|a| a.name == name)

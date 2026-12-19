@@ -2,16 +2,16 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-Delete one asset from a release
+Delete assets from a release
 
-Usage: gea release delete-asset [OPTIONS] <TAG> <NAME>
+Usage: gea release delete-asset [OPTIONS] <TAG> <NAME>...
 
 Arguments:
   <TAG>
           Tag name, e.g. v1.0.0
 
-  <NAME>
-          The asset's name, as `gea release view` prints it
+  <NAME>...
+          Asset names, as `gea release view` prints them. All are checked before any is deleted
 
 Options:
       --yes
