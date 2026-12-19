@@ -37,11 +37,11 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateUserOption, User, VisibilityMode};
 use gitea_core::error::Result;
-use gitea_core::http::{Paging, Request, encode};
+use gitea_core::http::{Request, encode};
 use serde_json::{Map, Value};
 
 use crate::args::{UserArg, UserSort, YesArg, open_enum};
-use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -284,18 +284,13 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &List) -> 
         q = q.with_sort(s.as_str());
     }
 
-    let cap = support::item_cap(globals);
-    let (users, total) = if globals.paginate {
-        let users = support::drain(api.admin().search_users(&q), cap).await?;
-        let n = users.len() as u64;
-        (users, Some(n))
-    } else {
-        let (users, info) =
-            api.admin().search_users_page(&q, Paging { limit: cap, per_page: None }).await?;
-        (users, info.total_count)
-    };
-
-    emit.list(&users, Shown::counted("accounts").total(total), |table| {
+    let ops = api.admin();
+    let users =
+        support::fetch(globals, None, ops.search_users(&q), |p| ops.search_users_page(&q, p))
+            .await?;
+    let shown = users.counted("accounts");
+    let users = users.items;
+    emit.list(&users, shown, |table| {
         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
         for u in &users {
             table.row([
@@ -751,18 +746,22 @@ mod tests {
             crate::cmd::support::FieldTable::Ignored,
             &crate::output::Term::tty(90),
             |e| {
-                e.list(&users, Shown::counted("accounts").total(Some(3)), |table| {
-                    table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
-                    for u in &users {
-                        table.row([
-                            u.login.clone(),
-                            u.email.clone(),
-                            if u.is_admin { "admin" } else { "user" }.to_owned(),
-                            state_of(u),
-                            String::new(),
-                        ]);
-                    }
-                })
+                e.list(
+                    &users,
+                    crate::cmd::support::Shown::counted("accounts").total(Some(3)),
+                    |table| {
+                        table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
+                        for u in &users {
+                            table.row([
+                                u.login.clone(),
+                                u.email.clone(),
+                                if u.is_admin { "admin" } else { "user" }.to_owned(),
+                                state_of(u),
+                                String::new(),
+                            ]);
+                        }
+                    },
+                )
             },
         );
         insta::assert_snapshot!(out);

@@ -12,9 +12,8 @@
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 
-use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 pub const OP_EMAIL: &str = "adminSearchEmails";
@@ -42,43 +41,32 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
 
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     let Cmd::Search(args) = cmd;
-    let cap = support::item_cap(globals);
 
     // Two endpoints rather than one with an empty `q`: `/admin/emails/search` with no keyword
     // returns nothing on some releases, which would look like "no such address" for a command that
     // was asked to list everything.
-    let (emails, total) = match &args.query {
+    let emails = match &args.query {
         Some(q) => {
             let query = gitea_client::query::AdminSearchEmailsQuery::default().with_q(q);
-            if globals.paginate {
-                let v = support::drain(api.admin().search_emails(&query), cap).await?;
-                let n = v.len() as u64;
-                (v, Some(n))
-            } else {
-                let (v, info) = api
-                    .admin()
-                    .search_emails_page(&query, Paging { limit: cap, per_page: None })
-                    .await?;
-                (v, info.total_count)
-            }
+            let ops = api.admin();
+            support::fetch(globals, None, ops.search_emails(&query), |p| {
+                ops.search_emails_page(&query, p)
+            })
+            .await?
         }
         None => {
             let query = gitea_client::query::AdminGetAllEmailsQuery::default();
-            if globals.paginate {
-                let v = support::drain(api.admin().get_all_emails(&query), cap).await?;
-                let n = v.len() as u64;
-                (v, Some(n))
-            } else {
-                let (v, info) = api
-                    .admin()
-                    .get_all_emails_page(&query, Paging { limit: cap, per_page: None })
-                    .await?;
-                (v, info.total_count)
-            }
+            let ops = api.admin();
+            support::fetch(globals, None, ops.get_all_emails(&query), |p| {
+                ops.get_all_emails_page(&query, p)
+            })
+            .await?
         }
     };
 
-    emit.list(&emails, Shown::counted("email addresses").total(total), |table| {
+    let shown = emails.counted("email addresses");
+    let emails = emails.items;
+    emit.list(&emails, shown, |table| {
         table.headers(["EMAIL", "ACCOUNT", "PRIMARY", "VERIFIED"]);
         for e in &emails {
             table.row([
@@ -96,7 +84,6 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
     use std::sync::Arc;
 
     const FOUND: &str = r#"[{"email":"ada@example.invalid","username":"ada","primary":true,
@@ -107,9 +94,9 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/emails/search",
-            Canned::json(200, FOUND),
+            testing::one_page(FOUND),
         );
-        Arc::new(testing::on(fake, "GET", "/api/v1/admin/emails", Canned::json(200, FOUND)))
+        Arc::new(testing::on(fake, "GET", "/api/v1/admin/emails", testing::one_page(FOUND)))
     }
 
     /// Bug this prevents: sending an empty `q` to the search route when no query was given. Some
@@ -133,13 +120,14 @@ mod tests {
                 .unwrap();
             run(&api, &globals, &mut emit, &Cmd::Search(Search { query: None })).await.unwrap();
         }
-        let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
         assert_eq!(
-            paths,
-            vec!["/api/v1/admin/emails/search".to_owned(), "/api/v1/admin/emails".to_owned(),]
+            testing::requests(&fake),
+            ["GET /api/v1/admin/emails/search", "GET /api/v1/admin/emails"]
         );
-        assert_eq!(fake.calls()[0].query_param("q"), Some("ada"));
-        assert_eq!(fake.calls()[1].query_param("q"), None);
+        let search = testing::calls(&fake, "GET", "/api/v1/admin/emails/search");
+        assert_eq!(search[0].query_param("q"), Some("ada"));
+        let all = testing::calls(&fake, "GET", "/api/v1/admin/emails");
+        assert_eq!(all[0].query_param("q"), None);
     }
 
     /// The whole reason this command exists is the `ACCOUNT` column: an address on its own is not

@@ -10,10 +10,9 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateOrgOption, Organization, VisibilityMode};
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 
 use crate::args::{UserArg, open_enum};
-use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -83,19 +82,14 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
     match cmd {
         Cmd::List => {
             let q = gitea_client::query::AdminGetAllOrgsQuery::default();
-            let cap = support::item_cap(globals);
-            let (orgs, total) = if globals.paginate {
-                let orgs = support::drain(api.admin().get_all_orgs(&q), cap).await?;
-                let n = orgs.len() as u64;
-                (orgs, Some(n))
-            } else {
-                let (orgs, info) = api
-                    .admin()
-                    .get_all_orgs_page(&q, Paging { limit: cap, per_page: None })
-                    .await?;
-                (orgs, info.total_count)
-            };
-            emit.list(&orgs, Shown::counted("organizations").total(total), |table| {
+            let ops = api.admin();
+            let orgs = support::fetch(globals, None, ops.get_all_orgs(&q), |p| {
+                ops.get_all_orgs_page(&q, p)
+            })
+            .await?;
+            let shown = orgs.counted("organizations");
+            let orgs = orgs.items;
+            emit.list(&orgs, shown, |table| {
                 table.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
                 for o in &orgs {
                     table.row([
@@ -201,8 +195,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/orgs",
-            Canned::json(
-                200,
+            testing::one_page(
                 r#"[{"username":"acme","full_name":"Acme","visibility":"public"},
                     {"username":"secret","visibility":"private"}]"#,
             ),
@@ -222,7 +215,7 @@ mod tests {
             }
             buf.text()
         };
-        assert_eq!(fake.calls()[0].path, "/api/v1/admin/orgs");
+        assert_eq!(testing::requests(&fake), ["GET /api/v1/admin/orgs"]);
         assert_eq!(out, "acme\tAcme\tpublic\t\nsecret\t\tprivate\t\n");
     }
 }

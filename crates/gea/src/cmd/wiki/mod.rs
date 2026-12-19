@@ -24,7 +24,6 @@ pub(crate) mod b64;
 pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
@@ -241,12 +240,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let query = gitea_client::query::RepoGetWikiPagesQuery::default();
-    let take = support::item_cap(globals).unwrap_or(usize::MAX);
-    let mut stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query).take(take);
-    let mut pages: Vec<WikiPageMetaData> = Vec::new();
-    while let Some(item) = stream.next().await {
-        pages.push(item.map_err(|e| explain(e, slug, None))?);
-    }
+    let stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query);
+    let pages: Vec<WikiPageMetaData> = support::Window::new(None, globals)
+        .drain(stream)
+        .await
+        .map_err(|e| explain(e, slug, None))?;
 
     let shown = Shown::counted("wiki pages").when_empty(format!(
         "{slug} has no wiki pages. `gea wiki create <title> -b <text>` makes the first \
@@ -500,7 +498,7 @@ async fn revisions(
         .await
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
 
-    let take = support::item_cap(globals).unwrap_or(usize::MAX);
+    let take = support::Window::new(None, globals).cap();
     let commits: Vec<_> = list.commits.iter().take(take).cloned().collect();
     // The wiki's own `count`, so this is one of the few tables that can honestly say "N of M"
     // rather than only counting what it printed.

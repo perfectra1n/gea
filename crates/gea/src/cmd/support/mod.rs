@@ -69,8 +69,8 @@ pub use editor::{BodyOpts, TitleBody, editor_seed, read_flagged, read_source, sp
 pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
 pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{
-    DEFAULT_LIMIT, Window, banner, drain, item_cap, limit, plural_s, total_if_truncated,
-    truncation_banner,
+    DEFAULT_LIMIT, Fetched, Walked, Window, banner, envelope, fetch, limit, plural_s,
+    total_if_truncated, truncation_banner,
 };
 pub use set_edit::{Compare, SetEdit};
 pub use web::WebUrl;

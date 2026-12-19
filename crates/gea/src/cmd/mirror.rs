@@ -474,13 +474,8 @@ async fn status_state(
 
 async fn fetch(api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<Vec<PushMirror>> {
     let query = gitea_client::query::RepoListPushMirrorsQuery::default();
-    let take = support::item_cap(globals).unwrap_or(usize::MAX);
-    let mut stream = api.repo().list_push_mirrors(&slug.owner, &slug.name, &query).take(take);
-    let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        out.push(item.map_err(explain)?);
-    }
-    Ok(out)
+    let stream = api.repo().list_push_mirrors(&slug.owner, &slug.name, &query);
+    support::Window::new(None, globals).drain(stream).await.map_err(explain)
 }
 
 fn first_line(s: &str) -> String {
