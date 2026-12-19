@@ -65,7 +65,7 @@ pub mod testing;
 
 pub use editor::{BodyOpts, TitleBody, editor_seed, read_flagged, read_source, split_editor_text};
 pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
-pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt};
+pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{
     DEFAULT_LIMIT, Window, banner, drain, item_cap, limit, plural_s, total_if_truncated,
     truncation_banner,
@@ -162,43 +162,6 @@ pub fn to_value<T: serde::Serialize + ?Sized>(
 /// the manual, "pass --title" does not.
 pub fn missing(flag: &str, what: &str) -> Error {
     usage(format!("{what} is required; pass {flag} when prompting is unavailable"))
-}
-
-/// Open a URL in the user's browser, honouring `gea config get browser` and `$BROWSER`.
-///
-/// **Detached**, so `gea pr view --web` returns immediately instead of blocking until the
-/// browser exits — which for a `firefox` that was not already running is the difference between
-/// a prompt coming back and a hung terminal.
-pub fn open_web(rt: &crate::runtime::Runtime, url: &str) -> gitea_core::error::Result<()> {
-    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
-    open_url(rt.term(), browser, url)
-}
-
-/// [`open_web`] without a [`crate::runtime::Runtime`].
-///
-/// `auth login` needs exactly this and cannot have the other: `Runtime::new` fails with "no
-/// Gitea host is set up yet", which is the very state `auth login` exists to leave. Rather
-/// than let that command reach for `open::` directly and quietly lose the `browser` preference
-/// and the non-TTY behaviour, both callers share this.
-pub fn open_url(term: &Term, browser: Option<String>, url: &str) -> gitea_core::error::Result<()> {
-    if !term.tty {
-        // The URL is the answer when nobody is watching a browser: `gea pr view --web | cat`
-        // should still tell you where it would have gone.
-        let mut out = crate::output::stdout();
-        writeln!(out, "{url}")?;
-        out.flush()?;
-        return Ok(());
-    }
-    eprintln!("Opening {url} in your browser.");
-    let result = match browser {
-        Some(b) => open::with_detached(url, b),
-        None => open::that_detached(url),
-    };
-    result.map_err(|e| {
-        usage(format!(
-            "could not open a browser for {url}: {e}\nset one with `gea config set browser <cmd>`"
-        ))
-    })
 }
 
 /// The "nothing matched" note. **Emptiness is exit 0**, so this is a note and not an error.

@@ -101,7 +101,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
     if args.web {
-        return support::open_web(rt, &format!("{}/checks", found.pr.html_url));
+        return support::Interact::of(rt).open(&format!("{}/checks", found.pr.html_url));
     }
 
     let Some(sha) = head_sha(&found.pr) else {

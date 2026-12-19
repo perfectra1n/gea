@@ -92,7 +92,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
             return emit.line(&url);
         }
-        support::open_web(rt, &url)
+        support::Interact::of(rt).open(&url)
     })
 }
 

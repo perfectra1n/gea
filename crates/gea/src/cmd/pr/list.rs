@@ -97,7 +97,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             // The web UI has no `merged` tab either; `closed` is where merged ones live.
             args.state.server_state().as_query()
         );
-        return support::open_web(rt, &url);
+        return support::Interact::of(rt).open(&url);
     }
 
     let limit = support::limit(args.limit, globals);
