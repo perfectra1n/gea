@@ -1562,6 +1562,49 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `--remove-label nope` (a typo, or a label that does not exist) ignored
+    /// in silence, so the edit reported success having removed nothing. A name no label has is
+    /// refused before anything is written; a label that exists but is not attached is a note.
+    #[test]
+    fn removing_a_label_no_label_has_is_refused_before_any_write() {
+        let fake = FakeTransport::new().fallback(Canned::json(200, "{}"));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/4",
+            Canned::json(
+                200,
+                r#"{"number":4,"title":"t","state":"open","labels":[{"id":1,"name":"bug"}]}"#,
+            ),
+        );
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(c, r#"[{"id":1,"name":"bug"},{"id":2,"name":"docs"}]"#)
+        });
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/orgs/o/labels", |c| {
+            testing::paged(c, r#"[{"id":11,"name":"org-only"}]"#)
+        }));
+        let writes =
+            || -> Vec<_> { fake.calls().into_iter().filter(|c| c.method != "GET").collect() };
+
+        let argv = ["issue", "edit", "4", "--add-label", "docs", "--remove-label", "nope"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string()
+                .contains(r#"o/r has no label named "nope"; it has: bug, docs, org-only"#),
+            "{err}"
+        );
+        assert!(writes().is_empty(), "wrote {:?}", writes());
+
+        // Not attached, but a label there is: nothing to remove, and nothing written.
+        for name in ["docs", "org-only"] {
+            let argv = ["issue", "edit", "4", "--remove-label", name];
+            testing::run_argv(&argv, fake.clone(), testing::checkout)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(writes().is_empty(), "{name}: wrote {:?}", writes());
+        }
+    }
+
     /// `@me` and your own login name one assignee, so adding one and removing the other is the
     /// same contradiction. It is caught once `@me` is known, before anything is written.
     #[test]

@@ -215,32 +215,15 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let repo = labels(api, &LabelScope::Repo(slug.clone())).await?;
-    let in_repo = |name: &str| pick(&repo, name, label_name, Matching::IgnoreCase);
-    // Only pay for the organization's labels if a name is still unaccounted for. On a
-    // user-owned repository the `/orgs/{owner}` call is a guaranteed 404, which means "no
-    // organization labels"; any other failure (a 401, a 500, a dropped connection) is reported,
-    // rather than passed off as a label that does not exist.
-    let org = if names.iter().any(|n| matches!(in_repo(n), Err(Miss::None { .. }))) {
-        match labels(api, &LabelScope::Org(slug.owner.clone())).await {
-            Ok(org) => org,
-            Err(e) if e.is_not_found() => Vec::new(),
-            Err(e) => return Err(e),
-        }
-    } else {
-        Vec::new()
-    };
-
+    let (repo, org) = usable_labels(api, slug, names).await?;
     names
         .iter()
         .map(|name| {
-            let hit = match in_repo(name) {
+            let hit = match pick(&repo, name, label_name, Matching::IgnoreCase) {
                 Err(Miss::None { .. }) => {
                     pick(&org, name, label_name, Matching::IgnoreCase).map_err(|miss| match miss {
                         // Name both scopes' labels: either would have done.
-                        Miss::None { .. } => {
-                            Miss::None { known: repo.iter().chain(&org).map(label_name).collect() }
-                        }
+                        Miss::None { .. } => no_label(&repo, &org),
                         ambiguous @ Miss::Ambiguous { .. } => ambiguous,
                     })
                 }
@@ -250,6 +233,37 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
                 .map_err(|miss| miss.into_error(LABEL, name, slug, |l| l.id.to_string()))
         })
         .collect()
+}
+
+/// The labels `slug`'s issues can carry, as far as `names` need: the repository's, and its
+/// organization's only when one of `names` is not among the repository's.
+///
+/// Only pay for the organization's labels if a name is still unaccounted for. On a user-owned
+/// repository the `/orgs/{owner}` call is a guaranteed 404, which means "no organization
+/// labels"; any other failure (a 401, a 500, a dropped connection) is reported, rather than
+/// passed off as a label that does not exist.
+async fn usable_labels(
+    api: &Api,
+    slug: &RepoSlug,
+    names: &[String],
+) -> Result<(Vec<Label>, Vec<Label>)> {
+    let repo = labels(api, &LabelScope::Repo(slug.clone())).await?;
+    let missing = |name: &String| {
+        matches!(pick(&repo, name, label_name, Matching::IgnoreCase), Err(Miss::None { .. }))
+    };
+    if !names.iter().any(missing) {
+        return Ok((repo, Vec::new()));
+    }
+    match labels(api, &LabelScope::Org(slug.owner.clone())).await {
+        Ok(org) => Ok((repo, org)),
+        Err(e) if e.is_not_found() => Ok((repo, Vec::new())),
+        Err(e) => Err(e),
+    }
+}
+
+/// The miss for a label name neither scope has, naming every label of both.
+fn no_label<'a>(repo: &'a [Label], org: &'a [Label]) -> Miss<'a, Label> {
+    Miss::None { known: repo.iter().chain(org).map(label_name).collect() }
 }
 
 fn label_name(label: &Label) -> &str {
@@ -275,8 +289,10 @@ pub struct LabelChange {
 /// is: looking its name up again would read an organization label as the repository label of the
 /// same name (swapping one for the other), and would refuse a name two attached labels share. A
 /// removal matches the attached labels by name, ignoring case, so it takes off every attached
-/// label called that and never costs a request; a name that is not attached removes nothing.
-/// `gea issue edit` and `gea pr edit` both go through here.
+/// label called that. A removal that matches no attached label is looked up as an added name is:
+/// a label there is but not attached removes nothing, with a note; a name no label has is
+/// refused, as a typo would otherwise be ignored in silence. Everything is settled before the
+/// caller writes. `gea issue edit` and `gea pr edit` both go through here.
 pub async fn label_change(
     api: &Api,
     slug: &RepoSlug,
@@ -288,6 +304,13 @@ pub async fn label_change(
     };
     let remove: Vec<LabelId> =
         current.iter().filter(|l| named(labels.remove, l)).map(|l| l.id).collect();
+    let unattached: Vec<String> = labels
+        .remove
+        .iter()
+        .filter(|name| !current.iter().any(|l| Compare::IgnoreCase.same(name, &l.name)))
+        .cloned()
+        .collect();
+    not_attached(api, slug, &unattached).await?;
     let missing: Vec<String> = labels
         .add
         .iter()
@@ -304,6 +327,25 @@ pub async fn label_change(
         }
     }
     Ok(LabelChange { add, remove, result })
+}
+
+/// `--remove-label` names that match no attached label: a note for each label there is, and a
+/// refusal for a name no label has.
+async fn not_attached(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let (repo, org) = usable_labels(api, slug, names).await?;
+    let exists =
+        |name: &String| repo.iter().chain(&org).any(|l| Compare::IgnoreCase.same(name, &l.name));
+    if let Some(name) = names.iter().find(|n| !exists(n)) {
+        return Err(no_label(&repo, &org).into_error(LABEL, name, slug, |l| l.id.to_string()));
+    }
+    let term = crate::output::Term::detect();
+    for name in names {
+        super::note(&term, &format!("label {name:?} is not attached; nothing to remove"));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------- milestones
@@ -746,9 +788,19 @@ mod tests {
         assert_eq!((c.result, c.add, c.remove), (ids(&[10]), ids(&[]), ids(&[2, 3])));
         assert_eq!(fake.calls().len(), before, "a removal needs no lookup");
 
-        // Adding a name already attached is a no-op, rather than an ambiguous `dup`.
-        let c = change(&["dup", "bug"], &["nope"]).await.unwrap();
+        // Adding a name already attached is a no-op, rather than an ambiguous `dup`; removing a
+        // label that exists but is not attached removes nothing.
+        let c = change(&["dup", "bug"], &["org-only"]).await.unwrap();
         assert_eq!((c.result, c.add, c.remove), (ids(&[10, 2, 3]), ids(&[]), ids(&[])));
+
+        // Removing a name no label has is refused, naming the labels there are.
+        let err = change(&[], &["nope"]).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string()
+                .contains(r#"o/r has no label named "nope"; it has: Bug, bug, dup, dup, org-only"#),
+            "{err}"
+        );
     }
 
     /// Bug this prevents: `-l dup` attaching whichever of two labels called `dup` the server
