@@ -313,10 +313,20 @@ pub fn defang_line(text: &str) -> String {
     out
 }
 
-/// The Unicode format characters (category Cf) that change how surrounding text is laid out or
-/// hide it: U+200B–U+200F, U+202A–U+202E, U+2060–U+2069 and U+FEFF.
+/// The Unicode characters beyond the controls that change how surrounding text is laid out, hide
+/// it, or break a line: the bidi marks, embeddings, overrides and isolates (U+061C, U+200E–U+200F,
+/// U+202A–U+202E, U+2066–U+2069), the zero-width and invisible format characters (U+200B–U+200D,
+/// U+2060–U+2065, U+FEFF), and the line and paragraph separators (U+2028, U+2029), which a
+/// script's line splitting may honour.
 fn is_invisible_format(c: char) -> bool {
-    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 #[cfg(test)]
@@ -334,6 +344,7 @@ mod tests {
         let out = t.render_to_string();
         assert_eq!(out, "1\talice^Jforged^Irow^[]0;x^G\n");
         assert_eq!(defang_line("1.0\u{202E}exe.\u{200B}"), "1.0\\u{202e}exe.\\u{200b}");
+        assert_eq!(defang_line("a\u{2028}b\u{061C}"), "a\\u{2028}b\\u{61c}");
     }
 
     fn sample(term: &Term) -> Table {

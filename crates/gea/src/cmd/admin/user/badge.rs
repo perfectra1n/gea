@@ -102,8 +102,16 @@ async fn add(api: &Api, emit: &mut Emit, args: &ChangeArgs) -> Result<()> {
 async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs) -> Result<()> {
     let ChangeArgs { username, slugs } = &args.change;
     let worn = api.admin().list_user_badges(username).await?;
-    let (attached, absent): (Vec<&String>, Vec<&String>) =
-        slugs.iter().partition(|slug| worn.iter().any(|b| &b.slug == *slug));
+    // Matched ignoring ASCII case, and sent as the account wears it: how the server compares
+    // slugs depends on its database.
+    let mut attached: Vec<&String> = Vec::new();
+    let mut absent: Vec<&String> = Vec::new();
+    for slug in slugs {
+        match worn.iter().find(|b| b.slug.eq_ignore_ascii_case(slug)) {
+            Some(badge) => attached.push(&badge.slug),
+            None => absent.push(slug),
+        }
+    }
     if !absent.is_empty() {
         support::warn(&format!(
             "note: {username} does not wear {}; list theirs with `gea admin user badge list {}`",
