@@ -52,6 +52,7 @@ use gitea_core::http::{Body, Method, RootPath, Source};
 use gitea_model::Package;
 
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, usage};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_line;
@@ -676,17 +677,30 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     Ok(())
 }
 
-/// `delete --all`: one request for every version, confirmed by typing the package's name (D9),
-/// because there is no undo and a `y` is typed by reflex.
+/// `delete --all`: one request for every version, confirmed by typing `owner/name`, as
+/// `repo delete` is, because there is no undo, a `y` is typed by reflex, and the owner may not be
+/// the one the reader had in mind.
 async fn delete_all(rt: &Runtime, api: &Api, owner: &str, args: &DeleteArgs) -> Result<()> {
     let package = whole(api, owner, &args.name, args.r#type.as_ref()).await?;
     let count = package.versions.len();
+    let expected = format!("{owner}/{}", package.name);
+    let shown = defang_line(&expected);
+    if !args.yes.given() && !crate::session::previews_writes() && support::interact::may_prompt() {
+        support::note(
+            rt.term(),
+            &format!(
+                "This deletes every version ({count}) of {} ({}) from {owner}, with no undo.",
+                defang_line(&package.name),
+                defang_line(&package.r#type)
+            ),
+        );
+    }
     support::interact::confirm_typed(
         args.yes,
-        &package.name,
+        &expected,
         format!(
             "deleting every version ({count}) of {} ({}) from {owner} cannot be undone, and gea \
-             cannot ask you to type its name to confirm ({}); pass --yes",
+             cannot ask you to type {shown} to confirm ({}); pass --yes",
             defang_line(&package.name),
             defang_line(&package.r#type),
             support::interact::why_not_asked(None)
@@ -717,8 +731,10 @@ struct Upload {
     /// The name the registry stores it under: the path's last component.
     name: String,
     size: u64,
-    /// The file's SHA-256, lower-case hex, as the registry reports a stored file's.
-    sha256: String,
+    /// The file's SHA-256, lower-case hex, as the registry reports a stored file's. `None` on a
+    /// dry run, which never opens a file it would upload: it may be large, or not readable until
+    /// the real run.
+    sha256: Option<String>,
 }
 
 /// What the version already holds under an upload's name (compared ignoring case, as Gitea
@@ -731,19 +747,24 @@ enum Held {
     Same,
     /// Another file under the same name: the version cannot take this one.
     Different,
+    /// A file of the same name and size, whose content a dry run did not read: the real run
+    /// compares it.
+    Unread,
 }
 
 impl Upload {
     fn held_in(&self, files: &[gitea_model::PackageFile]) -> Held {
-        match files.iter().find(|f| f.name.to_lowercase() == self.name.to_lowercase()) {
-            None => Held::Absent,
-            Some(f)
-                if u64::try_from(f.size).ok() == Some(self.size)
-                    && f.sha256.eq_ignore_ascii_case(&self.sha256) =>
-            {
-                Held::Same
-            }
+        let Some(f) = files.iter().find(|f| f.name.to_lowercase() == self.name.to_lowercase())
+        else {
+            return Held::Absent;
+        };
+        if u64::try_from(f.size).ok() != Some(self.size) {
+            return Held::Different;
+        }
+        match &self.sha256 {
+            Some(sha256) if f.sha256.eq_ignore_ascii_case(sha256) => Held::Same,
             Some(_) => Held::Different,
+            None => Held::Unread,
         }
     }
 }
@@ -752,7 +773,8 @@ impl Upload {
 /// file, or would be stored under the same name as another. Gitea compares file names in a
 /// version ignoring case, so two names that differ only in case clash too. Each file is read
 /// once, streaming, for its SHA-256, which is what tells "already stored" from "a different file
-/// under the same name".
+/// under the same name" — except on a dry run, which takes the size from the file's metadata and
+/// never opens it.
 fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
     let mut out: Vec<Upload> = Vec::with_capacity(paths.len());
     for path in paths {
@@ -780,7 +802,13 @@ fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
         }
         // Read now: an unreadable file is refused before earlier files are in the version,
         // which cannot be undone.
-        let (size, sha256) = digest(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+        let (size, sha256) = if crate::session::previews_writes() {
+            (meta.len(), None)
+        } else {
+            let (size, sha256) =
+                digest(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+            (size, Some(sha256))
+        };
         out.push(Upload { path: path.clone(), name: name.to_owned(), size, sha256 });
     }
     Ok(out)
@@ -850,6 +878,18 @@ async fn upload(
             }
             Held::Different => {
                 return Err(immutable(target.owner, target.name, target.version, &file.name));
+            }
+            Held::Unread => {
+                support::note(
+                    rt.term(),
+                    &format!(
+                        "{} already holds a file named {} of the same size; the real run compares \
+                         their SHA-256 and skips it if they match",
+                        target.describe(),
+                        defang_line(&file.name)
+                    ),
+                );
+                to_send.push(file);
             }
         }
     }
@@ -943,7 +983,7 @@ async fn upload_failed(
         return immutable(owner, name, version, &file.name);
     }
     match e.ctx.status {
-        Some(401) if api.user().get_current().await.is_ok() => {
+        Some(401) if token_works(api).await => {
             let client = api.client();
             Error::new(ErrorKind::InsufficientScope {
                 host: client.host().to_owned(),
@@ -963,6 +1003,15 @@ async fn upload_failed(
              status`",
         ),
         _ => e,
+    }
+}
+
+/// Whether the token signs in at all: `GET /user` answers. A 403 there is a working token
+/// without the `read:user` scope (a CI token scoped to packages), not a rejected one.
+async fn token_works(api: &Api) -> bool {
+    match api.user().get_current().await {
+        Ok(_) => true,
+        Err(e) => e.ctx.status == Some(403),
     }
 }
 
@@ -1212,14 +1261,18 @@ async fn named_versions(
     Ok(named(rows, name))
 }
 
-/// The case rule for package names: an exact spelling wins, otherwise ignoring case.
+/// The case rule for package names, applied in each registry on its own (each is its own
+/// namespace, and Gitea looks a name up ignoring case in each): in a registry holding the exact
+/// spelling, only that; in any other, every name equal ignoring case. So `tool` with a generic
+/// `tool` and an npm `Tool` finds both, and an omitted `--type` is refused as ambiguous.
 fn named(rows: Vec<Package>, name: &str) -> Vec<Package> {
-    if rows.iter().any(|p| p.name == name) {
-        rows.into_iter().filter(|p| p.name == name).collect()
-    } else {
-        let want = name.to_lowercase();
-        rows.into_iter().filter(|p| p.name.to_lowercase() == want).collect()
-    }
+    let exact: Vec<String> =
+        rows.iter().filter(|p| p.name == name).map(|p| p.r#type.clone()).collect();
+    rows.into_iter()
+        .filter(|p| {
+            if exact.contains(&p.r#type) { p.name == name } else { same_name_ci(&p.name, name) }
+        })
+        .collect()
 }
 
 /// No package by that name (and version, and type), found locally: there was no server reply to
@@ -1641,6 +1694,21 @@ mod whole_package {
     fn versions_refuses_a_name_in_two_registries() {
         let both = r#"[{"id":1,"name":"tool","version":"1.0","type":"generic"},
                        {"id":2,"name":"tool","version":"1.0","type":"npm"}]"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(both));
+        let (result, _) = run(&["package", "versions", "tool", "--owner", "acme"], fake);
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let text = err.to_string();
+        assert!(text.contains("--type generic") && text.contains("--type npm"), "{text}");
+    }
+
+    /// Each registry is its own namespace: a generic `tool` and an npm `Tool` are both what `tool`
+    /// can mean (Gitea finds each ignoring case), so the exact spelling in one does not pick it.
+    #[test]
+    fn versions_refuses_a_name_two_registries_hold_in_different_case() {
+        let both = r#"[{"id":1,"name":"tool","version":"1.0","type":"generic"},
+                       {"id":2,"name":"Tool","version":"1.0","type":"npm"},
+                       {"id":3,"name":"TOOL","version":"2.0","type":"generic"}]"#;
         let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(both));
         let (result, _) = run(&["package", "versions", "tool", "--owner", "acme"], fake);
         let err = result.unwrap_err();
@@ -2074,6 +2142,66 @@ mod whole_package {
             matches!(err.kind(), ErrorKind::InsufficientScope { needed, .. } if needed == &["write:package"]),
             "{err:?}"
         );
+    }
+
+    /// Bug this prevents: a CI token scoped to packages only, which `GET /user` answers with a
+    /// 403 (no `read:user`), read as rejected rather than as missing `write:package`.
+    #[test]
+    fn a_401_with_a_token_that_cannot_read_the_user_still_names_write_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin", Canned::new(401));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/user",
+            Canned::json(
+                403,
+                r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"#,
+            ),
+        );
+        let (result, _) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::InsufficientScope { needed, .. } if needed == &["write:package"]),
+            "{err:?}"
+        );
+    }
+
+    /// Bug this prevents: a dry run of `upload` opening every file to hash it, so a file that is
+    /// not readable yet (or is huge) failed or slowed the preview. Only the listing is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_dry_run_upload_never_opens_the_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin"]);
+        for f in &files {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if std::fs::File::open(&files[0]).is_ok() {
+            // Running as root: permissions do not stop a read, so there is nothing to show.
+            return;
+        }
+        // `a.bin` is held with the same size: a dry run cannot tell, so it is previewed as sent.
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(200, holding("a.bin")),
+        );
+        let mut argv = upload_argv(&files);
+        argv.push("--dry-run");
+        let (result, fake) = run(&argv, fake);
+        result.unwrap();
+        assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme/generic/tool/1.0/files"]);
     }
 }
 
