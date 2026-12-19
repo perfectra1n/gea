@@ -107,12 +107,7 @@ fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, Refusal> {
     Ok(LineComment { path: path.to_owned(), line, body: body.to_owned() })
 }
 
-pub async fn run(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let event = event_of(args)?;
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;

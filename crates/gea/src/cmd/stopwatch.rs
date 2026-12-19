@@ -146,7 +146,7 @@ async fn start(
     api: &Api,
     globals: &GlobalOpts,
     args: &StartArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
 
@@ -206,7 +206,7 @@ async fn stop(
     api: &Api,
     globals: &GlobalOpts,
     args: &StopArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let target = target(rt, api, globals, args.issue).await?;
     api.issue()
@@ -242,7 +242,7 @@ async fn cancel(
     api: &Api,
     globals: &GlobalOpts,
     args: &CancelArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let target = target(rt, api, globals, args.issue).await?;
     let question = match &target.watch {
@@ -272,7 +272,7 @@ async fn cancel(
 
 // ------------------------------------------------------------------------------------ status
 
-async fn status(api: &Api, emit: &mut Emit<'_>) -> Result<()> {
+async fn status(api: &Api, emit: &mut Emit) -> Result<()> {
     let Some(w) = running(api).await? else {
         // Nothing running is not an error — the same rule as an empty list, and printed as one:
         // `[]` for a machine, a note for a human. A shell script asking "am I timing anything?"
@@ -383,7 +383,7 @@ fn elapsed(w: &StopWatch) -> String {
 }
 
 /// Emit the stopwatch document when machine output was asked for; a human already has the note.
-fn report(emit: &mut Emit<'_>, w: &StopWatch) -> Result<()> {
+fn report(emit: &mut Emit, w: &StopWatch) -> Result<()> {
     if emit.machine() { emit.json(w) } else { Ok(()) }
 }
 

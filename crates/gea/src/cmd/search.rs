@@ -172,12 +172,7 @@ fn terms(words: &[String]) -> Option<String> {
     (!joined.trim().is_empty()).then_some(joined)
 }
 
-async fn repos(
-    emit: &mut Emit<'_>,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &ReposArgs,
-) -> Result<()> {
+async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArgs) -> Result<()> {
     let limit = support::limit(None, globals);
     let mut q = query::RepoSearchQuery {
         q: terms(&args.query),
@@ -218,7 +213,7 @@ async fn repos(
 
 async fn issues(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &IssuesArgs,
@@ -259,12 +254,7 @@ async fn issues(
     })
 }
 
-async fn users(
-    emit: &mut Emit<'_>,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &QueryArgs,
-) -> Result<()> {
+async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
     let limit = support::limit(None, globals);
     let q = query::UserSearchQuery {
         q: terms(&args.query),
@@ -286,12 +276,7 @@ async fn users(
     })
 }
 
-async fn topics(
-    emit: &mut Emit<'_>,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &QueryArgs,
-) -> Result<()> {
+async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
     let limit = support::limit(None, globals);
     let q = query::TopicSearchQuery {
         q: terms(&args.query),

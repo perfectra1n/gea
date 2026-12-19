@@ -158,12 +158,7 @@ pub struct Args {
     pub remote: Option<String>,
 }
 
-pub async fn run(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let slug = rt.repo(globals)?.slug.clone();
     // The base branch falls back to the repository's own default, which is one request and

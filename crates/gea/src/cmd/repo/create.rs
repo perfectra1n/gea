@@ -109,7 +109,7 @@ pub struct Args {
     pub default_branch: Option<String>,
 }
 
-pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit<'_>) -> Result<()> {
+pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let repo = create(rt, &api, args).await?;
     after(rt, args, &repo)?;
@@ -312,7 +312,7 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-fn report(emit: &mut Emit<'_>, repo: &Repository) -> Result<()> {
+fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {
     if emit.machine() {
         return emit.json(repo);
     }
