@@ -12,9 +12,8 @@
 //! ("what is left in 1.0?").
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
 use gitea_core::error::Result;
-use gitea_model::Milestone;
+use gitea_model::{Issue, Milestone};
 
 use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
 use crate::cmd::issue::shared::{self, Cx, MilestonePatch, label_chip, timeago};
@@ -168,30 +167,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let query =
         gitea_client::query::IssueGetMilestonesListQuery::default().with_state(a.state.as_query());
-    let window = support::Window::new(a.limit, globals);
-    let mut stream = std::pin::pin!(window.apply(cx.api.issue().get_milestones_list(
-        cx.owner()?,
-        cx.name()?,
-        &query
-    )));
-
-    let mut milestones: Vec<Milestone> = Vec::new();
-    while let Some(item) = stream.next().await {
-        milestones.push(item?);
-    }
+    // Scoped so the borrow of `cx.api` ends before the table is written.
+    let support::Fetched { items: milestones, total, window } = {
+        let (owner, name) = (cx.owner()?, cx.name()?);
+        let ops = cx.api.issue();
+        support::fetch(globals, a.limit, ops.get_milestones_list(owner, name, &query), |p| {
+            ops.get_milestones_list_page(owner, name, &query, p)
+        })
+        .await?
+    };
 
     if cx.emit.machine() {
         return cx.emit.json(&milestones);
     }
-    // What the capped stream could not say — see `support::total_if_truncated`.
-    let total = {
-        let (owner, name) = (cx.owner()?, cx.name()?);
-        let ops = cx.api.issue();
-        support::total_if_truncated(milestones.len(), window, |p| {
-            ops.get_milestones_list_page(owner, name, &query, p)
-        })
-        .await
-    };
     let repo = cx.repo()?.clone();
     if milestones.is_empty() {
         let otherwise = format!("no {} milestones in {repo}", a.state.as_query());
@@ -305,13 +293,8 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
         .with_type("issues")
         .with_milestones(&milestone.title);
     let window = support::Window::new(a.limit, globals);
-    let mut stream =
-        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
-
-    let mut found = Vec::new();
-    while let Some(item) = stream.next().await {
-        found.push(item?);
-    }
+    let found: Vec<Issue> =
+        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
 
     if found.is_empty() && !cx.emit.machine() {
         let otherwise =
