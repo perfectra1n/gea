@@ -43,7 +43,7 @@ author	Alice
 updated	-
 protected	main
 required approvals	1
-status checks	-
+status checks	not required
 you can push	yes
 you can merge	yes
 -> ok
@@ -72,7 +72,7 @@ author	Alice
 updated	-
 protected	no
 required approvals	0
-status checks	-
+status checks	not required
 you can push	yes
 you can merge	yes
 -> ok
@@ -147,7 +147,7 @@ $ gea branch unprotect main --yes
 
 $ gea branch protection list
 main	1	no	ci/build	1
-release/*	2	alice, team ops	-	2
+release/*	2	alice, team ops	not required	2
 -> ok
 
 $ gea branch protection list --json rule_name,required_approvals

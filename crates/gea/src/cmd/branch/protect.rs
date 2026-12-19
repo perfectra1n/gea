@@ -24,7 +24,7 @@ use gitea_core::error::{Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{BranchProtection, CreateBranchProtectionOption, EditBranchProtectionOption};
 
-use super::read::{pushers, rule_rows, rules};
+use super::read::{pushers, required_checks, rule_rows, rules};
 use crate::args::{Principal, RefName, Switch, YesArg};
 use crate::cmd::protection::{self, AllowListEdit, Rule, RuleLookup, RulePattern};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
@@ -175,7 +175,7 @@ impl<'a> ProtectionChange<'a> {
 
     /// The pushers with `@me` resolved.
     pub async fn pushers(&self, api: &Api) -> Result<AllowListEdit> {
-        AllowListEdit::resolve(api, self.pushers).await
+        AllowListEdit::resolve(api, self.pushers, "pusher").await
     }
 
     /// The body that creates a rule for `pattern`, with the defaults the module docs give.
@@ -195,7 +195,8 @@ impl<'a> ProtectionChange<'a> {
             push_whitelist_usernames: may_push.then_some(users),
             push_whitelist_teams: may_push.then_some(teams),
             enable_status_check: Some(checks),
-            status_check_contexts: checks.then(|| self.checks.add.to_vec()),
+            // Through the set edit, so `--add-status-check x --add-status-check x` sends one.
+            status_check_contexts: checks.then(|| self.checks.apply(Vec::new(), Compare::Exact)),
             block_on_rejected_reviews: self.block_on_rejected.get(),
             dismiss_stale_approvals: self.dismiss_stale.get(),
             ..Default::default()
@@ -340,11 +341,17 @@ pub async fn protect(
             .await?
         }
     };
-    plan.run(async |t| apply_one(&api, &slug, t, emit).await).await
+    plan.run(async |t| apply_one(&api, &slug, &pushers, t, emit).await).await
 }
 
 /// Carry out what [`protect`] decided for one target.
-async fn apply_one(api: &Api, slug: &RepoSlug, t: Target, emit: &mut Emit) -> Result<()> {
+async fn apply_one(
+    api: &Api,
+    slug: &RepoSlug,
+    pushers: &AllowListEdit,
+    t: Target,
+    emit: &mut Emit,
+) -> Result<()> {
     let ops = api.repo();
     let rule = match t.action {
         Action::Create(body) => {
@@ -369,6 +376,11 @@ async fn apply_one(api: &Api, slug: &RepoSlug, t: Target, emit: &mut Emit) -> Re
             rule
         }
     };
+    pushers.warn_dropped(
+        &rule.push_whitelist_usernames,
+        &rule.push_whitelist_teams,
+        &rule.rule_name,
+    );
     emit.detail(support::to_value(&rule)?, rule_rows(&rule))
 }
 
@@ -383,8 +395,9 @@ fn summary(r: &BranchProtection) -> String {
         who => format!("direct pushes: {who}"),
     };
     let mut parts = vec![approvals, push];
+    // `required_checks`'s reading: switched-off checks are not required, whatever is kept.
     if r.enable_status_check && !r.status_check_contexts.is_empty() {
-        parts.push(format!("checks {}", r.status_check_contexts.join(", ")));
+        parts.push(format!("checks {}", required_checks(true, &r.status_check_contexts)));
     }
     crate::output::table::defang(&parts.join(", "))
 }

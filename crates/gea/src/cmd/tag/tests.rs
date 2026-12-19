@@ -216,6 +216,36 @@ fn server_text_in_tag_views_is_defanged() {
     }
 }
 
+/// A `--target` nothing has is the ref that is missing, not the tag being made.
+#[test]
+fn create_at_a_missing_target_names_the_target() {
+    let fake = Arc::new(server_from(t::on(
+        t::transport(),
+        "POST",
+        "/api/v1/repos/o/r/tags",
+        Canned::json(404, r#"{"message":"target not found"}"#),
+    )));
+    let (result, _) =
+        t::run_captured(&["tag", "create", "v9", "--target", "nope"], fake, t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5);
+    assert!(err.to_string().contains("commit nope"), "{err}");
+}
+
+/// `@me` added and the same login removed cancel out, refused before any write.
+#[test]
+fn me_allowed_and_my_login_removed_is_refused() {
+    let fake =
+        Arc::new(t::on(server(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"alice"}"#)));
+    let (result, _) = t::run_captured(
+        &["tag", "protect", "v*", "--add-allowed", "@me", "--remove-allowed", "alice"],
+        fake.clone(),
+        t::checkout,
+    );
+    assert!(result.unwrap_err().to_string().contains("cancel out"));
+    assert!(writes(&fake).is_empty());
+}
+
 /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
 #[test]
 fn every_leaf_in_every_output_mode() {

@@ -90,7 +90,7 @@ pub async fn protect(
     let all = rules(&api, &slug).await?;
     let principals: Vec<&Principal> = allowed.add.iter().chain(allowed.remove).collect();
     protection::check_teams(&api, &slug, &principals).await?;
-    let edit = AllowListEdit::resolve(&api, allowed).await?;
+    let edit = AllowListEdit::resolve(&api, allowed, "allowed").await?;
     // Every refusal happens here, before the first write.
     let plan = Plan::resolve(
         &a.patterns,
@@ -134,10 +134,7 @@ pub async fn protect(
         |t: &Target| t.pattern.clone(),
     )
     .await?;
-    plan.run(async |t| {
-        apply_one(&api, &slug, allowed.is_empty(), edit.added_users(), t, emit).await
-    })
-    .await
+    plan.run(async |t| apply_one(&api, &slug, allowed.is_empty(), &edit, t, emit).await).await
 }
 
 /// Create the target's rule, or edit its allow-list, or say there was nothing to change.
@@ -145,7 +142,7 @@ async fn apply_one(
     api: &Api,
     slug: &RepoSlug,
     unchanged: bool,
-    asked: &[String],
+    edit: &AllowListEdit,
     t: Target,
     emit: &mut Emit,
 ) -> Result<()> {
@@ -181,22 +178,8 @@ async fn apply_one(
             rule
         }
     };
-    warn_dropped(asked, &rule);
+    edit.warn_dropped(&rule.whitelist_usernames, &rule.whitelist_teams, &rule.name_pattern);
     emit.detail(support::to_value(&rule)?, rule_rows(&rule))
-}
-
-/// Gitea keeps only users who can read the repository on an allow-list and drops the rest
-/// without an error; say which were dropped, as `gt` does.
-fn warn_dropped(asked: &[String], rule: &TagProtection) {
-    for login in asked {
-        if !rule.whitelist_usernames.iter().any(|kept| kept.eq_ignore_ascii_case(login)) {
-            support::warn(&format!(
-                "warning: Gitea did not keep {login} on the allow-list of {}; a user must be \
-                 able to read the repository",
-                rule.name_pattern
-            ));
-        }
-    }
 }
 
 pub async fn unprotect(
