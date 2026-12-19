@@ -152,7 +152,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if !pr.merged || pr.merge_commit_sha.is_empty() {
         return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
     }
-    if !git.is_clean()? {
+    // Only tracked changes are in the way of a checkout; untracked files are left alone.
+    if !git.tracked_clean()? {
         return Err(usage("the working tree has changes; commit or stash them before a backport"));
     }
     let remote = remote_of(rt, &found.slug)?;
@@ -201,7 +202,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                     // reached are named, before the conflict ends the command (exit 1).
                     back.armed = false;
                     show_opened(emit, &opened)?;
-                    return Err(kept_conflict(n, said, &failed, &targets[i + 1..]));
+                    let again = Again { n, globals, args };
+                    return Err(kept_conflict(&again, said, &failed, &targets[i + 1..]));
                 }
                 failed.push((to.clone(), conflicted(said)));
             }
@@ -224,21 +226,21 @@ fn show_opened(emit: &mut Emit, opened: &[PullRequest]) -> Result<()> {
 /// The error a conflict kept with `--keep` ends the command with: a partial success (exit 1)
 /// naming the conflict, the targets that failed before it, and those never attempted.
 fn kept_conflict(
-    n: i64,
+    again: &Again<'_>,
     said: String,
     failed: &[(String, StepFailure)],
     skipped: &[String],
 ) -> Error {
+    let n = again.n;
     let mut message = said;
     for (to, why) in failed {
         message.push_str(&format!("; {to} failed: {}", why.reason));
     }
     if !skipped.is_empty() {
-        let again: Vec<String> = skipped.iter().map(|t| format!("--to {t}")).collect();
         message.push_str(&format!(
-            "; not attempted: {} (backport them afterwards with `gea pr backport {n} {}`)",
+            "; not attempted: {} (backport them afterwards with `{}`)",
             skipped.join(", "),
-            again.join(" ")
+            again.command(skipped)
         ));
     }
     Error::new(ErrorKind::StateConflict {
@@ -246,6 +248,32 @@ fn kept_conflict(
         state: Some("stopped at a conflict".to_owned()),
         server_message: defang_line(&message),
     })
+}
+
+/// The command that backports the targets a kept conflict never reached: the same pull request,
+/// with the `-R` (when given), `-m` and `--keep` this run was given, every value shell-quoted.
+struct Again<'a> {
+    n: i64,
+    globals: &'a GlobalOpts,
+    args: &'a Args,
+}
+
+impl Again<'_> {
+    fn command(&self, targets: &[String]) -> String {
+        let quote = gitea_core::dry_run::shell_word;
+        let mut words = vec![format!("gea pr backport {}", self.n)];
+        words.extend(targets.iter().map(|t| format!("--to {}", quote(t))));
+        if let Some(m) = &self.args.milestone {
+            words.push(format!("-m {}", quote(m)));
+        }
+        if self.args.keep {
+            words.push("--keep".to_owned());
+        }
+        if let Some(repo) = &self.globals.repo {
+            words.push(format!("-R {}", quote(&repo.to_string())));
+        }
+        words.join(" ")
+    }
 }
 
 /// The created pull requests, then exit 1 naming every target that failed.
@@ -734,17 +762,27 @@ mod tests {
     fn a_kept_conflict_names_the_skipped_targets_and_exits_one() {
         let failed = vec![("release/0".to_owned(), conflicted("push refused".to_owned()))];
         let skipped = vec!["release/2".to_owned(), "release/3".to_owned()];
-        let e = kept_conflict(
-            42,
-            "cherry-picking to release/1 conflicts".to_owned(),
-            &failed,
-            &skipped,
-        );
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let argv = ["x", "42", "--to", "release/1", "-m", "v 1.0", "--keep"];
+        let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
+        let globals = GlobalOpts { repo: "o/r".parse().ok(), ..GlobalOpts::default() };
+        let again = Again { n: 42, globals: &globals, args: &args };
+        let said = "cherry-picking to release/1 conflicts".to_owned();
+        let e = kept_conflict(&again, said, &failed, &skipped);
         assert_eq!(e.exit_code(), 1);
         let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(said.contains("release/0 failed: push refused"), "{said}");
         assert!(said.contains("not attempted: release/2, release/3"), "{said}");
-        assert!(said.contains("gea pr backport 42 --to release/2 --to release/3"), "{said}");
+        assert!(
+            said.contains(
+                "gea pr backport 42 --to release/2 --to release/3 -m 'v 1.0' --keep -R o/r"
+            ),
+            "{said}"
+        );
     }
 
     #[test]
