@@ -13,7 +13,7 @@
 //!   inventing field names.
 
 use clap::Args as ClapArgs;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::types::ids::LabelId;
@@ -98,8 +98,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return support::Interact::of(rt).open(&url);
     }
 
-    let limit = support::limit(args.limit, globals);
-    let prs = fetch(&api, &slug, args, limit).await?;
+    let window = support::Window::new(args.limit, globals);
+    let prs = fetch(&api, &slug, args, window).await?;
 
     if emit.machine() {
         return emit.json(&prs);
@@ -110,7 +110,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     emit.text(&table(&prs, rt.term()))
 }
 
-async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<Vec<PullRequest>> {
+async fn fetch(
+    api: &Api,
+    slug: &RepoSlug,
+    args: &Args,
+    window: support::Window,
+) -> Result<Vec<PullRequest>> {
     let mut query = gitea_client::query::RepoListPullRequestsQuery::default()
         .with_state(args.state.server_state().as_query());
     if let Some(base) = &args.base {
@@ -155,20 +160,18 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
         || args.head.is_some()
         || args.search.is_some()
         || args.state.filters_locally();
-    let scan = if client_side { limit.saturating_mul(SCAN_FACTOR) } else { limit };
+    // The window counts *matching* pull requests, so the scan has to reach past the ones it
+    // skips as well as the ones it shows.
+    let reach = window.reach();
+    let scan = if client_side { reach.saturating_mul(SCAN_FACTOR) } else { reach };
 
-    let mut out = Vec::new();
-    let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(scan);
-    while let Some(item) = stream.next().await {
-        let pr = item?;
-        if keep(&pr, args, assignee.as_deref()) {
-            out.push(pr);
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(out)
+    let assignee = assignee.as_deref();
+    let matching = api
+        .repo()
+        .list_pull_requests(&slug.owner, &slug.name, &query)
+        .take(scan)
+        .try_filter(|pr| std::future::ready(keep(pr, args, assignee)));
+    window.drain(matching).await
 }
 
 /// The client-side half of the filter.

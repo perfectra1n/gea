@@ -19,7 +19,7 @@
 //! have — depending on which directory you are standing in — is a way to miss things.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_core::types::ids::NotificationId;
@@ -114,7 +114,7 @@ async fn list(
     api: &Api,
     args: &ListArgs,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let states = status_types(args);
 
     // `globals.repo` is read directly rather than through `rt.repo()`: `Some` here means the user
@@ -127,11 +127,7 @@ async fn list(
                 status_types: states.clone(),
                 ..Default::default()
             };
-            api.notify()
-                .get_repo_list(&r.slug.owner, &r.slug.name, &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.notify().get_repo_list(&r.slug.owner, &r.slug.name, &q)).await?
         }
         None => {
             let q = query::NotifyGetListQuery {
@@ -139,7 +135,7 @@ async fn list(
                 status_types: states.clone(),
                 ..Default::default()
             };
-            api.notify().get_list(&q).take(limit).try_collect().await?
+            window.drain(api.notify().get_list(&q)).await?
         }
     };
 
@@ -291,6 +287,7 @@ fn to_status(status: ThreadState) -> query::NotifyReadThreadQuery {
 mod tests {
     use super::*;
     use crate::output::Term;
+    use futures::TryStreamExt;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use gitea_core::types::RepoRef;

@@ -301,9 +301,8 @@ async fn list(
     args: &ListArgs,
 ) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let limit = support::limit(None, globals);
-    let response = fetch_runs(api, slug, args, limit).await?;
-    let runs = &response.workflow_runs;
+    let (runs, total) = fetch_runs(api, slug, args, globals).await?;
+    let runs = &runs;
 
     // A repository with Actions switched off answers with an empty list, which reads as "no runs
     // yet" and sends the user looking for a workflow bug that is not there.
@@ -324,7 +323,7 @@ async fn list(
     emit.list_value(
         support::to_value(&runs)?,
         runs.len(),
-        Shown::truncated("runs").total(u64::try_from(response.total_count).ok()),
+        Shown::truncated("runs").total(total.and_then(|t| u64::try_from(t).ok())),
         |t| {
             t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
             for r in runs {
@@ -361,40 +360,44 @@ async fn fetch_runs(
     api: &Api,
     slug: &RepoSlug,
     args: &ListArgs,
-    limit: usize,
-) -> Result<gitea_model::ActionWorkflowRunsResponse> {
-    let page_size = Some(i32::try_from(limit).unwrap_or(i32::MAX));
-    let mut response = match &args.workflow {
-        Some(file) => {
-            let q = query::ActionsListWorkflowRunsQuery {
-                actor: args.user.clone(),
-                branch: args.branch.clone(),
-                event: args.event.clone(),
-                head_sha: args.commit.clone(),
-                status: args.status.map(|s| s.as_query().to_owned()),
-                limit: page_size,
-                ..Default::default()
-            };
-            api.workflow().runs(&slug.owner, &slug.name, file, &q).await?
-        }
-        None => {
-            let q = query::GetWorkflowRunsQuery {
-                actor: args.user.clone(),
-                branch: args.branch.clone(),
-                event: args.event.clone(),
-                head_sha: args.commit.clone(),
-                status: args.status.map(|s| s.as_query().to_owned()),
-                limit: page_size,
-                ..Default::default()
-            };
-            api.run().list(&slug.owner, &slug.name, &q).await?
-        }
-    };
-    // The server clamps `limit` to `max_response_items` but never *below* what we asked for, so
-    // this only trims. `total_count` is left alone: it is the size of the collection, and the
-    // banner needs it to say `Showing 30 of 412`.
-    response.workflow_runs.truncate(limit);
-    Ok(response)
+    globals: &GlobalOpts,
+) -> Result<(Vec<ActionWorkflowRun>, Option<i64>)> {
+    // The route wraps each page in `{total_count, workflow_runs}`, so `support::pages` walks it
+    // for `--paginate` and trims the one page otherwise. The server clamps `limit` to
+    // `max_response_items` but never *below* what we asked for, so the trim only trims;
+    // `total_count` is the size of the collection, which the banner needs for `Showing 30 of 412`.
+    support::pages(globals, async |page, size| {
+        let response = match &args.workflow {
+            Some(file) => {
+                let q = query::ActionsListWorkflowRunsQuery {
+                    actor: args.user.clone(),
+                    branch: args.branch.clone(),
+                    event: args.event.clone(),
+                    head_sha: args.commit.clone(),
+                    status: args.status.map(|s| s.as_query().to_owned()),
+                    page,
+                    limit: Some(size),
+                    ..Default::default()
+                };
+                api.workflow().runs(&slug.owner, &slug.name, file, &q).await?
+            }
+            None => {
+                let q = query::GetWorkflowRunsQuery {
+                    actor: args.user.clone(),
+                    branch: args.branch.clone(),
+                    event: args.event.clone(),
+                    head_sha: args.commit.clone(),
+                    status: args.status.map(|s| s.as_query().to_owned()),
+                    page,
+                    limit: Some(size),
+                    ..Default::default()
+                };
+                api.run().list(&slug.owner, &slug.name, &q).await?
+            }
+        };
+        Ok((response.workflow_runs, Some(response.total_count)))
+    })
+    .await
 }
 
 // ------------------------------------------------------------------------------------- view
@@ -907,7 +910,7 @@ async fn artifacts(
     args: &ArtifactsArgs,
 ) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let limit = support::limit(None, globals);
+    let limit = support::Window::new(None, globals).cap();
     let mut items: Vec<gitea_model::ActionArtifact> = match &args.run {
         Some(r) => {
             let run = resolve_run(api, slug, r, Fallback::ToNumber).await?;
@@ -945,7 +948,7 @@ async fn runners(
     api: &Api,
     args: &RunnersArgs,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let limit = support::Window::new(None, globals).cap();
     let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
         slug(rt, globals).cloned()
     })?;
@@ -1259,9 +1262,15 @@ mod tests {
             user: Some("alice".into()),
             ..no_filters()
         };
-        let out =
-            fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
-        assert_eq!(out.workflow_runs.len(), 1);
+        let (runs, _) = fetch_runs(
+            &api_for(fake.clone()),
+            &RepoSlug::new("o", "r"),
+            &args,
+            &GlobalOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runs.len(), 1);
 
         let q = fake.calls()[0].query.clone();
         let has = |pair: &str| q.split('&').any(|p| p == pair);
@@ -1284,7 +1293,9 @@ mod tests {
             Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
         ));
         let args = ListArgs { workflow: Some("ci.yml".into()), ..no_filters() };
-        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
+        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
+            .await
+            .unwrap();
         assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     }
 
@@ -1300,11 +1311,40 @@ mod tests {
                 r#"{"total_count":9,"workflow_runs":[{"id":1},{"id":2},{"id":3},{"id":4}]}"#,
             ),
         ));
-        let out =
-            fetch_runs(&api_for(fake), &RepoSlug::new("o", "r"), &no_filters(), 2).await.unwrap();
-        assert_eq!(out.workflow_runs.len(), 2);
+        let two = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
+        let (runs, total) =
+            fetch_runs(&api_for(fake), &RepoSlug::new("o", "r"), &no_filters(), &two)
+                .await
+                .unwrap();
+        assert_eq!(runs.len(), 2);
         // The banner still needs the real size of the collection.
-        assert_eq!(out.total_count, 9);
+        assert_eq!(total, Some(9));
+    }
+
+    /// Bug this prevents: `run list --paginate` showing one page of a repository's runs. The
+    /// wrapper object hides the list from the `Link`-following paginator, so the pages are walked
+    /// by number until `total_count` runs were seen.
+    #[tokio::test]
+    async fn paginate_walks_every_page_of_runs() {
+        let fake = Arc::new(FakeTransport::new().on_fn(
+            "GET".parse().unwrap(),
+            "/api/v1/repos/o/r/actions/runs",
+            |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let ids = [page * 2 - 1, page * 2].map(|id| format!(r#"{{"id":{id}}}"#)).join(",");
+                Canned::json(200, format!(r#"{{"total_count":5,"workflow_runs":[{ids}]}}"#))
+            },
+        ));
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let (runs, total) =
+            fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &no_filters(), &all)
+                .await
+                .unwrap();
+        assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(total, Some(5));
+        let pages: Vec<String> =
+            fake.calls().iter().filter_map(|c| c.query_param("page").map(str::to_owned)).collect();
+        assert_eq!(pages, ["1", "2", "3"], "stops once total_count runs were seen");
     }
 
     /// The whole point of the group. Bug this prevents: a run that waits forever because no
