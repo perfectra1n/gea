@@ -78,10 +78,12 @@ jobs:
           # The config file already exists, so there is nothing to onboard.
           RENOVATE_ONBOARDING: "false"
           RENOVATE_REQUIRE_CONFIG: required
-          # No platformCommit: with a personal token, commits made through GitHub's
-          # API are authored as the token's owner, so Renovate would see its own
-          # branches as edited by a person and stop rebasing and automerging them.
-          # A plain git push keeps Renovate's own author identity on its commits.
+          # Commits are made with git (no platformCommit) under a dedicated author.
+          # With a personal token Renovate would otherwise author them as the token's
+          # owner, and could not tell a person's commit on a renovate/* branch from
+          # its own: it would force-push over a hand-made fix (like the codegen commit
+          # a Rust toolchain bump needs) or automerge a person's edit unseen.
+          RENOVATE_GIT_AUTHOR: "Renovate Bot <29139614+renovate[bot]@users.noreply.github.com>"
           RENOVATE_DRY_RUN: ${{ inputs.dry-run && 'lookup' || '' }}
           LOG_LEVEL: ${{ inputs.log-level || 'info' }}
         with:

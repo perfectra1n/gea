@@ -36,7 +36,7 @@ on:
       # never compiles, so it gets the dist check before it merges.
       - "Cargo.toml"
       - "Cargo.lock"
-      - "crates/*/Cargo.toml"
+      - "crates/**/Cargo.toml"
   workflow_dispatch:
 
 concurrency:

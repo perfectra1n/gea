@@ -32,8 +32,9 @@
   // cut a patch release every week for transitive churn.
   lockFileMaintenance: {
     enabled: true,
-    // Same wait as direct Cargo updates (see the Cargo rule below).
-    minimumReleaseAge: "3 days",
+    // Renovate does not apply minimumReleaseAge to lock file maintenance, so a
+    // monthly `cargo update` could pick up a crate published minutes earlier. It is
+    // therefore reviewed by hand (it is left out of the automerge rule below).
     schedule: ["on the first day of the month"],
     semanticCommitType: "fix",
     semanticCommitScope: "deps",
@@ -131,7 +132,8 @@
     },
     {
       description: "Auto-merge non-major updates, but only after every CI check passes",
-      matchUpdateTypes: ["minor", "patch", "digest", "lockFileMaintenance"],
+      // Not lockFileMaintenance: see the lockFileMaintenance block at the top.
+      matchUpdateTypes: ["minor", "patch", "digest"],
       automerge: true,
     },
     {
