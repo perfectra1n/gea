@@ -197,7 +197,12 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     // A name is acted on as typed: the delete is what finds a missing one.
-    let plan = Plan::resolve(&[args.name.as_str()], async |name: &&str| Ok(*name)).await?;
+    let plan = Plan::resolve(
+        &[args.name.as_str()],
+        async |name: &&str| Ok(*name),
+        |name| name.to_ascii_uppercase(),
+    )
+    .await?;
     plan.confirm(args.yes, |name| format!("delete the variable {name} from {scope}"))?;
     plan.run(async |name| {
         match &scope {

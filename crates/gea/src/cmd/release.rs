@@ -579,9 +579,11 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let plan = Plan::resolve(&[a.target.tag.as_str()], async |tag: &&str| {
-        shared::release_by_tag(cx, tag).await
-    })
+    let plan = Plan::resolve(
+        &[a.target.tag.as_str()],
+        async |tag: &&str| shared::release_by_tag(cx, tag).await,
+        |release| release.id,
+    )
     .await?;
     let repo = cx.repo()?.to_string();
     plan.confirm(a.yes, |release| {
@@ -605,9 +607,15 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    let plan = Plan::resolve(&[a.name.as_str()], async |name: &&str| {
-        shared::asset_by_name(&release, name).cloned().ok_or_else(|| unknown_asset(&release, name))
-    })
+    let plan = Plan::resolve(
+        &[a.name.as_str()],
+        async |name: &&str| {
+            shared::asset_by_name(&release, name)
+                .cloned()
+                .ok_or_else(|| unknown_asset(&release, name))
+        },
+        |asset| asset.id,
+    )
     .await?;
     plan.confirm(a.yes, |asset| {
         format!("Delete asset {:?} from {}", asset.name, release.tag_name)

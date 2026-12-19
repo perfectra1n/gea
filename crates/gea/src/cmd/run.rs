@@ -620,9 +620,12 @@ async fn delete_runs(
     yes: YesArg,
     mut deleted: impl FnMut(&ActionWorkflowRun),
 ) -> Result<()> {
-    let plan =
-        Plan::resolve(runs, async |r: &RunRef| resolve_run(api, slug, r, Fallback::Never).await)
-            .await?;
+    let plan = Plan::resolve(
+        runs,
+        async |r: &RunRef| resolve_run(api, slug, r, Fallback::Never).await,
+        |run| run.id,
+    )
+    .await?;
     plan.confirm(yes, |run| delete_prompt(run, slug))?;
     plan.run(async |run| {
         api.run().delete(&slug.owner, &slug.name, int(run.id.get())?).await?;

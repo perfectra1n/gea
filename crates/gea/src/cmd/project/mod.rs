@@ -487,9 +487,11 @@ async fn cmd_delete(
 
 /// Every board named, found before any is changed.
 async fn boards(api: &Api, scope: &Scope, a: &NameArgs) -> Result<Plan<ProjectRef>> {
-    Plan::resolve(&[a.title.as_str()], async |title: &&str| {
-        ops::find(api, scope, title, a.id).await
-    })
+    Plan::resolve(
+        &[a.title.as_str()],
+        async |title: &&str| ops::find(api, scope, title, a.id).await,
+        |board| board.id,
+    )
     .await
 }
 
