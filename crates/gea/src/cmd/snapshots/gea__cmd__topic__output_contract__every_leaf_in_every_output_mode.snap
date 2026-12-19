@@ -32,8 +32,7 @@ rust
 -> ok
 
 $ gea topic add cli --json topics
-cli
-rust
+{"topics":["cli","rust"]}
 -> ok
 
 $ gea topic add cli --jq .topics
@@ -55,8 +54,7 @@ rust
 -> ok
 
 $ gea topic set cli rust --json
-cli
-rust
+topics
 -> ok
 
 $ gea topic set cli rust --jq .topics | length

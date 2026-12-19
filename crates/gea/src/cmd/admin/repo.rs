@@ -16,7 +16,7 @@ use gitea_core::error::Result;
 use gitea_core::types::same_name;
 
 use crate::args::{RepoSort, open_enum};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -102,9 +102,9 @@ pub struct Create {
     pub template: bool,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) | Cmd::Create(_) => OP_REPO,
+        Cmd::List(_) | Cmd::Create(_) => FieldTable::Op(OP_REPO),
     }
 }
 
@@ -146,9 +146,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 Some(owner) => found.data.into_iter().filter(|r| owned_by(r, owner)).collect(),
                 None => found.data,
             };
-            emit.many(&repos, None, "repositories", |table, repos| {
+            emit.list(&repos, Shown::counted("repositories").total(None), |table| {
                 table.headers(["REPOSITORY", "VISIBILITY", "SIZE (KiB)", "UPDATED"]);
-                for r in repos {
+                for r in &repos {
                     table.row([
                         r.full_name.clone(),
                         visibility(r),
@@ -258,15 +258,19 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(list_args())).await.unwrap();
         }
         assert_eq!(fake.calls()[0].query_param("private"), Some("true"));
         assert_eq!(fake.calls()[0].query_param("limit"), Some("30"));
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 
     /// Bug this prevents: `--owner acme` returning every repository whose *name* contains "acme".
@@ -289,13 +293,17 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut args = list_args();
         args.owner = Some("acme".to_owned());
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
-        let out = String::from_utf8(buf).unwrap();
+        let out = buf.text();
         assert!(out.contains("acme/widget"), "{out}");
         assert!(!out.contains("ada/acme-tools"), "{out}");
     }
@@ -323,10 +331,14 @@ mod tests {
             template: false,
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::Create(args)).await.unwrap();
         }
         assert_eq!(fake.calls()[0].path, "/api/v1/admin/users/acme/repos");

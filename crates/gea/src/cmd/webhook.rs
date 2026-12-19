@@ -69,7 +69,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
 use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
-use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
+use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -256,20 +256,13 @@ impl Scope {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List(_) => OP_LIST,
-        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => OP_ONE,
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
+        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_ONE),
         // `delete` and `test` answer 204, so there is nothing to select.
-        Cmd::Delete(_) | Cmd::Test(_) => "",
+        Cmd::Delete(_) | Cmd::Test(_) => FieldTable::Ignored,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // Parsed before the runtime exists, so `-f nonsense` or a contradictory `--add-event` /
     // `--remove-event` pair is a usage error rather than "no Gitea host is set up yet".
@@ -285,8 +278,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
-        let mut stdout = crate::output::stdout();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(a) => {
@@ -400,9 +392,9 @@ async fn list(
         (hooks, info.total_count)
     };
 
-    emit.many(&hooks, total, "webhooks", |table, hooks| {
+    emit.list(&hooks, Shown::counted("webhooks").total(total), |table| {
         table.headers(["ID", "TYPE", "URL", "EVENTS", "ACTIVE"]);
-        for h in hooks {
+        for h in &hooks {
             table.row([
                 h.id.to_string(),
                 h.r#type.clone(),
@@ -697,13 +689,17 @@ mod tests {
             ));
             let api = testing::api(fake.clone());
             let globals = GlobalOpts::default();
-            let mut buf: Vec<u8> = Vec::new();
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let buf = crate::output::capture::Buffer::default();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             list(&api, &target, &globals, &mut emit).await.unwrap();
             assert_eq!(fake.calls()[0].path, path, "{target:?}");
             assert_eq!(
-                String::from_utf8(buf).unwrap(),
+                buf.text(),
                 "4\tgitea\thttps://ci.example/hook\tpush,pull_request\tactive\n"
             );
         }
@@ -732,8 +728,13 @@ mod tests {
             scope: scope(None, false, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         create(&api, &repo_target(), &args, BTreeMap::new(), &mut emit).await.unwrap();
 
         let body: serde_json::Value =
@@ -768,8 +769,13 @@ mod tests {
             scope: scope(None, true, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let config = config_from(&args.field).unwrap();
         create(&api, &OwnerScope::Me, &args, config, &mut emit).await.unwrap();
 
@@ -820,8 +826,13 @@ mod tests {
             scope: scope(None, false, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let clear = AuthChoice::Decided(EditAuthorization::Clear);
         edit(&api, &repo_target(), &args, clear, never_asked, BTreeMap::new(), &mut emit)
             .await
@@ -894,8 +905,13 @@ mod tests {
         let api = testing::api(fake.clone());
         let auth = authorization_for_edit(args, false).expect("an auth choice was given");
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         edit(&api, &repo_target(), args, auth, never_asked, BTreeMap::new(), &mut emit)
             .await
             .unwrap();
@@ -996,8 +1012,13 @@ mod tests {
         ));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let args = url_only_edit(None, false);
         let err = edit(
             &api,
@@ -1068,6 +1089,12 @@ mod output_contract {
             &["webhook", "delete", "4", "--yes", "--json", "id"],
             &["webhook", "test", "4", "--jq", "."],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["webhook", "view", "4"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }
