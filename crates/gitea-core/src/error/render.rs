@@ -1018,6 +1018,19 @@ fn here_command(
     command_with(words, &[], ctx.instance.as_deref().or(fallback), repo)
 }
 
+/// A `gea` command a variant carries as its caller wrote it (`StillPending`'s resume,
+/// `PartlyDone`'s retries), on the instance the command ran against: with `--host <instance>`
+/// added when it names no host, as every command [`command`] builds does. A global flag goes
+/// anywhere on the line, so it is added at the end. Anything else (`git …`) is left as it is.
+fn reaching(ctx: &RequestCtx, cmd: &str) -> String {
+    match ctx.instance.as_deref().filter(|h| !h.is_empty()) {
+        Some(h) if cmd.starts_with("gea ") && !cmd.split(' ').any(|w| w == "--host") => {
+            format!("{cmd} --host {}", crate::dry_run::shell_word(h))
+        }
+        Some(_) | None => cmd.to_owned(),
+    }
+}
+
 /// The host and repository a variant that carries its own `-R` decision names: its repository's
 /// host, as saved, or the instance the command ran against.
 fn addressed<'a>(
@@ -2172,7 +2185,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // remedy is to wait again, from where it stopped.
         StillPending { resume, .. } => a
             .todo(Line::text("nothing has failed yet; it needs more time."))
-            .todo(Line::step(1, resume.clone()).and_text("  (keep waiting)"))
+            .todo(Line::step(1, reaching(ctx, resume)).and_text("  (keep waiting)"))
             .todo(Line::note("still pending returns exit code 8. Rate limits also use this code.")),
 
         // The content of this advice is load-bearing: `http::paginate`'s rule-(f) test asserts
@@ -2463,7 +2476,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
             a = a.todo(Line::text("finish the rest with:"));
             for (i, cmd) in retry.iter().enumerate() {
-                a = a.todo(Line::step(i + 1, cmd.clone()));
+                a = a.todo(Line::step(i + 1, reaching(ctx, cmd)));
             }
             a
         }
@@ -5083,15 +5096,15 @@ mod tests {
     }
 
     /// Commands that reach no instance, or name the one they mean themselves, and so carry no
-    /// `--host`: the list of every configured host, signing in (which names its host when it
-    /// knows it), the local help and operation search, a checkout's saved default, and upgrading
-    /// gea itself or naming its version.
+    /// `--host`: signing in and out (which name their host when they know it) and the list of
+    /// every configured host, the local help and operation search, a checkout's saved default,
+    /// local aliases, and upgrading gea itself or naming its version.
     const HOST_FREE: &[&str] = &[
-        "gea auth status",
-        "gea auth login",
+        "gea auth ",
         "gea --help",
         "gea raw search",
         "gea repo set-default",
+        "gea alias ",
         "gea upgrade",
         "gea --version",
     ];
@@ -5125,6 +5138,21 @@ mod tests {
                 assert!(cmd.contains(" --host "), "{name}: {cmd}");
             }
         }
+    }
+
+    /// Bug this prevents: a wait that timed out on `--host other.example` advising the resume
+    /// its caller wrote, `gea run watch 6442 -R o/r`, which waits on the default host's run 6442.
+    /// A command a variant carries gets the instance too, unless it already names a host.
+    #[test]
+    fn a_carried_command_reaches_the_instance_too() {
+        let on = RequestCtx { instance: Some("bücher.example:3000".into()), ..ctx() };
+        assert_eq!(
+            reaching(&on, "gea run watch 6442 -R o/r"),
+            "gea run watch 6442 -R o/r --host 'bücher.example:3000'"
+        );
+        assert_eq!(reaching(&on, "gea --host h api version"), "gea --host h api version");
+        assert_eq!(reaching(&on, "git push origin main"), "git push origin main");
+        assert_eq!(reaching(&ctx(), "gea run watch 1"), "gea run watch 1");
     }
 
     /// Bug this prevents: a conflict on `--host other.example` advising `gea api …` with no

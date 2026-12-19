@@ -1116,7 +1116,8 @@ pub enum ErrorKind {
         what: String,
         /// How long the command waited before giving up.
         waited: Duration,
-        /// The command that resumes the wait, as the user would type it.
+        /// The command that resumes the wait, as the user would type it. The rendering adds
+        /// `--host` for the instance the command ran against when it names none.
         resume: String,
     },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
@@ -1241,7 +1242,8 @@ pub enum ErrorKind {
     /// and that error's exit code), and `retry` the commands, in order, that finish the job (the
     /// failed steps and those that needed them). The exit code is the first failed step's, so a
     /// missing scope still exits 4; never a usage error's 2, because what the command line asked
-    /// for is partly in place, so that (and an unknown cause) is 1.
+    /// for is partly in place, so that (and an unknown cause) is 1. The rendering adds `--host`
+    /// for the instance the command ran against to each `gea` retry that names none.
     PartlyDone {
         what: String,
         done: Vec<String>,
