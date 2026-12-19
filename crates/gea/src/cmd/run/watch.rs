@@ -81,7 +81,7 @@ pub(super) fn resume(
 
 /// How a watch ended, with the run as last seen.
 #[derive(Debug)]
-pub(super) enum Watched {
+pub(crate) enum Watched {
     Finished(ActionWorkflowRun),
     TimedOut(ActionWorkflowRun),
 }
@@ -106,7 +106,7 @@ pub(super) fn expect_head(
 }
 
 /// Poll `run` until it finishes or the ticker's deadline passes.
-pub(super) async fn poll(
+pub(crate) async fn poll(
     term: &Term,
     api: &Api,
     slug: &RepoSlug,

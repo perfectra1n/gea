@@ -40,14 +40,19 @@ use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::RunId;
 use gitea_model::ContentsResponse;
 use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
+use crate::cmd::run::follow::{Followed, Tail, follow_jobs};
+use crate::cmd::run::log_shape::for_terminal;
+use crate::cmd::run::{self};
 use crate::cmd::support;
-use crate::cmd::support::render::YesNo;
+use crate::cmd::support::render::{Blank, YesNo, fact};
 use crate::cmd::support::resolve::{Matching, Miss};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{Interval, Tick, Ticker, Timeout};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -134,6 +139,9 @@ pub struct ViewArgs {
     /// Read the workflow at this ref instead of the default branch
     #[arg(long = "ref", value_name = "REF")]
     pub git_ref: Option<String>,
+    /// Open the workflow's runs in a browser instead
+    #[arg(short = 'w', long, conflicts_with = "yaml")]
+    pub web: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -153,6 +161,15 @@ pub struct RunArgs {
     /// Read all inputs as one JSON object from a file; `-` means stdin
     #[arg(long, value_name = "FILE")]
     pub input: Option<String>,
+    /// Follow the run's logs after starting it, and exit non-zero if it fails
+    #[arg(long = "follow")]
+    pub follow: bool,
+    /// How long to wait between polls while following (`5`, `5s`, `1m`)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "2", requires = "follow")]
+    pub interval: Interval,
+    /// Stop following after this long, exiting 8 (`10m`, `1h`; `0` waits for ever)
+    #[arg(long, value_name = "DURATION", requires = "follow")]
+    pub timeout: Option<Timeout>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -185,6 +202,9 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
             FieldTable::None("`--yaml` prints the workflow file, not a JSON document")
         }
         Cmd::View(_) => FieldTable::Local(WORKFLOW_FIELDS),
+        Cmd::Run(a) if a.follow => {
+            FieldTable::Prose("--follow prints the run's logs, not a JSON document")
+        }
         Cmd::Run(_) => FieldTable::Op("ActionsDispatchWorkflow"),
         Cmd::Enable(_) | Cmd::Disable(_) => FieldTable::Prose(
             "this command reports what it changed on stderr and prints no document",
@@ -260,6 +280,13 @@ async fn view(
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let entry = resolve_file(api, &slug, &args.file, args.git_ref.as_deref()).await?;
+    if args.web {
+        let page = support::WebUrl::root(rt)
+            .repo(&slug)
+            .segment("actions")
+            .query(&[("workflow", entry.name.as_str())]);
+        return support::Interact::of(rt).open(&page);
+    }
     let source = read_source(api, &slug, &entry.path, args.git_ref.as_deref()).await?;
 
     if args.yaml {
@@ -300,8 +327,45 @@ async fn view(
         rows.push((format!("input {}", input.name), described));
     }
     rows.push(("url".to_owned(), entry.html_url.clone()));
+    // The newest runs, for a person only: `--json` keeps the file's own fields.
+    if !emit.machine() {
+        rows.extend(recent_runs(api, &slug, &entry.name).await);
+    }
 
     emit.detail(as_json(&entry, &parsed, &state), rows)
+}
+
+/// How many of a workflow's newest runs `workflow view` lists.
+const RECENT_RUNS: i32 = 5;
+
+/// `run 6442` → `failure Fix the table · main · 3 minutes ago`, for the newest runs of `file`.
+///
+/// Best-effort, as [`states`] is: a few rows of context should cost those rows, not the view.
+async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, String)> {
+    let q = query::ActionsListWorkflowRunsQuery {
+        page: Some(1),
+        limit: Some(RECENT_RUNS),
+        ..Default::default()
+    };
+    let Ok(listed) = api.workflow().runs(&slug.owner, &slug.name, file, &q).await else {
+        return Vec::new();
+    };
+    listed
+        .workflow_runs
+        .iter()
+        .map(|r| {
+            fact(
+                &format!("run {}", r.id),
+                format!(
+                    "{} {} · {} · {}",
+                    run::outcome(&r.status, &r.conclusion),
+                    r.display_title,
+                    r.head_branch,
+                    support::render::ago(r.started_at.as_ref(), Blank::Dash)
+                ),
+            )
+        })
+        .collect()
 }
 
 // --------------------------------------------------------------------------------- dispatch
@@ -314,7 +378,7 @@ async fn dispatch(
     args: &RunArgs,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    let inputs = collect_inputs(args)?;
+    let mut inputs = collect_inputs(args)?;
 
     // The file name, not a path and not an id: that is what the endpoint takes.
     let entry = best_effort(&args.file, resolve_file(api, &slug, &args.file, None).await)?;
@@ -323,12 +387,24 @@ async fn dispatch(
         None => file_name(&args.file).to_owned(),
     };
 
+    // A disabled workflow answers a dispatch with an error that does not say why; say it first.
+    if let WorkflowState::Disabled(why) = WorkflowState::of(&states(api, &slug).await, &filename) {
+        return Err(support::usage(format!(
+            "{filename} is {why}; enable it with `gea workflow enable {filename} -R {slug}`"
+        )));
+    }
+
     // Validate against the file when we can read it. Doing this before the request turns
     // "the run started and did nothing" into a message naming the input.
     if let Some(e) = &entry
         && let Ok(source) = read_source(api, &slug, &e.path, None).await
     {
         let parsed = yaml::parse(&source);
+        if support::can_prompt(rt)
+            && let Some(declared) = &parsed.dispatch
+        {
+            prompt_inputs(declared, &mut inputs, &Terminal)?;
+        }
         check_inputs(rt.term(), &parsed, &inputs, &filename)?;
     }
 
@@ -342,17 +418,158 @@ async fn dispatch(
         r#ref: git_ref.clone(),
     };
     let started = send_dispatch(api, &slug, &filename, &body).await?;
+    let rows = vec![
+        ("workflow".to_owned(), filename.clone()),
+        ("ref".to_owned(), git_ref),
+        ("run".to_owned(), started.workflow_run_id.to_string()),
+        ("url".to_owned(), started.html_url.clone()),
+        ("next".to_owned(), format!("gea run watch {}", started.workflow_run_id)),
+    ];
+    if !args.follow {
+        return emit.detail(support::to_value(&started)?, rows);
+    }
+    // Following: the logs are the output, so the summary goes to stderr.
+    for (key, value) in &rows[..4] {
+        support::note(rt.term(), &format!("{key}: {value}"));
+    }
+    if started.workflow_run_id == 0 {
+        return Err(support::usage(format!(
+            "the server did not report the run it started; find it with `gea run list -W {filename} -R {slug}`"
+        )));
+    }
+    follow(rt, emit, api, &slug, RunId::new(started.workflow_run_id), args).await
+}
 
-    emit.detail(
-        support::to_value(&started)?,
-        vec![
-            ("workflow".to_owned(), filename.clone()),
-            ("ref".to_owned(), git_ref),
-            ("run".to_owned(), started.workflow_run_id.to_string()),
-            ("url".to_owned(), started.html_url.clone()),
-            ("next".to_owned(), format!("gea run watch {}", started.workflow_run_id)),
-        ],
+/// `workflow run --follow`: wait for the run's jobs to appear, tail them through the same loop
+/// as `run logs --follow`, wait for the run's own verdict, and exit as `run watch --exit-status`
+/// does: 1 when it failed, 8 at `--timeout`.
+async fn follow(
+    rt: &Runtime,
+    emit: &mut Emit,
+    api: &Api,
+    slug: &RepoSlug,
+    id: RunId,
+    args: &RunArgs,
+) -> Result<()> {
+    let timeout = args.timeout.unwrap_or(Timeout::NEVER);
+    let mut ticker = Ticker::start(args.interval, timeout)?;
+    let pending = |ticker: &Ticker| {
+        Error::new(ErrorKind::StillPending {
+            what: format!("run {id}"),
+            waited: ticker.waited(),
+            resume: format!("gea run watch {id} -R {slug} --exit-status"),
+        })
+    };
+    let jobs = loop {
+        let jobs = run::fetch_jobs(api, slug, id).await?;
+        if !jobs.is_empty() {
+            break jobs;
+        }
+        if ticker.next().await == Tick::TimedOut {
+            return Err(pending(&ticker));
+        }
+    };
+    let term = *rt.term();
+    let tail = Tail { api, slug, run: id, stamps: false };
+    let followed = follow_jobs(
+        &tail,
+        &jobs,
+        &mut ticker,
+        &mut |text| emit.text(&for_terminal(&term, text)),
+        &|line| support::note(&term, line),
     )
+    .await?;
+    if followed == Followed::TimedOut {
+        return Err(pending(&ticker));
+    }
+    let run = api.run().view(&slug.owner, &slug.name, run::int(id.get())?).await?;
+    match run::watch::poll(&term, api, slug, run, &mut ticker).await? {
+        run::watch::Watched::Finished(run) => run::exit_status(true, slug, &run, &jobs),
+        run::watch::Watched::TimedOut(_) => Err(pending(&ticker)),
+    }
+}
+
+/// Where a workflow stands in the Actions listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkflowState {
+    Active,
+    /// Not starting runs, with the server's word for why: `disabled_manually`,
+    /// `disabled_inactivity`.
+    Disabled(String),
+    /// The listing did not mention it, or could not be read.
+    Unknown,
+}
+
+impl WorkflowState {
+    /// `file`'s state in `states` (the Actions listing, by file name).
+    fn of(states: &BTreeMap<String, String>, file: &str) -> Self {
+        match states.get(file).map(String::as_str) {
+            Some("active") => Self::Active,
+            Some(other) if other.starts_with("disabled") => Self::Disabled(other.to_owned()),
+            Some(_) | None => Self::Unknown,
+        }
+    }
+}
+
+/// The questions [`prompt_inputs`] asks, so a test can answer them without a terminal.
+pub(crate) trait Asker {
+    /// A free-text value, `default` pre-filled.
+    fn text(&self, input: &yaml::Input) -> Result<String>;
+    /// One of `input.options`.
+    fn choice(&self, input: &yaml::Input) -> Result<String>;
+    /// A boolean input.
+    fn yes_no(&self, input: &yaml::Input) -> Result<bool>;
+}
+
+/// The person at the keyboard.
+struct Terminal;
+
+/// What a refused prompt for an input names: the flag that passes it.
+const INPUT_FLAG: support::interact::Needed<'static> =
+    support::interact::Needed::Flag("-f NAME=VALUE");
+
+impl Asker for Terminal {
+    fn text(&self, input: &yaml::Input) -> Result<String> {
+        let default = (!input.default.is_empty()).then_some(input.default.as_str());
+        let help = (!input.description.is_empty()).then_some(input.description.as_str());
+        support::interact::ask_with_help(INPUT_FLAG, &input.name, default, help)
+    }
+
+    fn choice(&self, input: &yaml::Input) -> Result<String> {
+        let chosen = support::interact::select(INPUT_FLAG, &input.name, &input.options)?;
+        input
+            .options
+            .get(chosen)
+            .cloned()
+            .ok_or_else(|| support::usage("the picker answered with an option it did not offer"))
+    }
+
+    fn yes_no(&self, input: &yaml::Input) -> Result<bool> {
+        support::interact::ask_yes_no(INPUT_FLAG, &input.name)
+    }
+}
+
+/// Ask for the inputs the command line did not give: every missing *required* input, or every
+/// declared input when none was given at all. A choice is picked, a boolean is yes or no, and
+/// anything else is text with its default pre-filled.
+pub(crate) fn prompt_inputs(
+    declared: &[yaml::Input],
+    given: &mut BTreeMap<String, String>,
+    asker: &dyn Asker,
+) -> Result<()> {
+    let ask_all = given.is_empty();
+    for input in declared {
+        if given.contains_key(&input.name) || !(input.required || ask_all) {
+            continue;
+        }
+        let value = match input.kind_or_default() {
+            "choice" if !input.options.is_empty() => asker.choice(input)?,
+            "boolean" => asker.yes_no(input)?.to_string(),
+            _ => asker.text(input)?,
+        };
+        given.insert(input.name.clone(), value);
+    }
+    Ok(())
 }
 
 /// The dispatch request itself, split out so a `FakeTransport` test can read what was sent.
@@ -817,7 +1034,195 @@ mod tests {
             raw_field: raw.iter().map(|s| (*s).to_owned()).collect(),
             field: typed.iter().map(|s| (*s).to_owned()).collect(),
             input: input.map(str::to_owned),
+            follow: false,
+            interval: "2".parse().unwrap(),
+            timeout: None,
         }
+    }
+
+    /// One `workflow_dispatch` workflow, `ci.yml`, in the state `state`; dispatching it starts run
+    /// 7, whose one job logs `hello` and ends `conclusion`.
+    fn dispatchable(state: &str, conclusion: &str) -> Arc<FakeTransport> {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/contents/.gitea/workflows",
+            Canned::json(
+                200,
+                r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"}]"#,
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/contents/.github/workflows",
+            Canned::json(404, r#"{"message":"no"}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/raw/.gitea/workflows/ci.yml",
+            Canned::text(
+                200,
+                "name: CI\non:\n  workflow_dispatch:\njobs:\n  build:\n    runs-on: x\n",
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/workflows",
+            Canned::json(
+                200,
+                format!(r#"{{"total_count":1,"workflows":[{{"id":"ci.yml","state":"{state}"}}]}}"#),
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches",
+            Canned::json(
+                200,
+                r#"{"workflow_run_id":7,"html_url":"https://forge.test/o/r/actions/runs/7"}"#,
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7/jobs",
+            Canned::json(
+                200,
+                r#"{"total_count":1,"jobs":[{"id":11,"name":"build","status":"completed"}]}"#,
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/11",
+            Canned::json(
+                200,
+                format!(r#"{{"id":11,"status":"completed","conclusion":"{conclusion}"}}"#),
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/11/logs",
+            Canned::text(200, "hello\n"),
+        );
+        Arc::new(t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7",
+            Canned::json(
+                200,
+                format!(r#"{{"id":7,"status":"completed","conclusion":"{conclusion}"}}"#),
+            ),
+        ))
+    }
+
+    /// A disabled workflow answers a dispatch with an error that does not say why: it is refused
+    /// first, naming the command that enables it, and nothing is posted.
+    #[test]
+    fn a_disabled_workflow_is_refused_before_dispatch() {
+        use crate::cmd::support::testing as t;
+        let fake = dispatchable("disabled_manually", "success");
+        let (result, _) = t::run_captured(
+            &["workflow", "run", "ci.yml", "--ref", "main", "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("gea workflow enable ci.yml"), "{err}");
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
+    }
+
+    /// `--follow` prints the job's log and exits 1 for a failed run, as `run watch --exit-status`.
+    #[test]
+    fn follow_fails_with_exit_1_when_the_run_fails() {
+        use crate::cmd::support::testing as t;
+        let (result, out) = t::run_captured(
+            &["workflow", "run", "ci.yml", "--ref", "main", "--follow", "-i", "1", "-R", "o/r"],
+            dispatchable("active", "failure"),
+            t::checkout,
+        );
+        assert_eq!(out, "hello\n");
+        assert_eq!(result.unwrap_err().exit_code(), 1);
+        let (result, out) = t::run_captured(
+            &["workflow", "run", "ci.yml", "--ref", "main", "--follow", "-R", "o/r"],
+            dispatchable("active", "success"),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "hello\n");
+    }
+
+    /// Answers every question from a script.
+    struct Scripted;
+
+    impl Asker for Scripted {
+        fn text(&self, input: &yaml::Input) -> Result<String> {
+            Ok(format!("typed-{}", input.name))
+        }
+        fn choice(&self, input: &yaml::Input) -> Result<String> {
+            Ok(input.options.last().cloned().unwrap_or_default())
+        }
+        fn yes_no(&self, _: &yaml::Input) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn prompt_inputs_asks_only_for_missing_required_ones() {
+        let input = |name: &str, kind: &str, required: bool, options: &[&str]| yaml::Input {
+            name: name.into(),
+            kind: kind.into(),
+            required,
+            options: options.iter().map(|o| (*o).to_owned()).collect(),
+            ..Default::default()
+        };
+        let declared = [
+            input("env", "choice", true, &["staging", "prod"]),
+            input("dry", "boolean", false, &[]),
+            input("note", "", true, &[]),
+        ];
+        // Something given: only the missing required ones are asked for.
+        let mut given = BTreeMap::from([("env".to_owned(), "staging".to_owned())]);
+        prompt_inputs(&declared, &mut given, &Scripted).unwrap();
+        assert_eq!(given.get("note").map(String::as_str), Some("typed-note"));
+        assert!(!given.contains_key("dry"));
+        assert_eq!(given["env"], "staging");
+        // Nothing given: every input, each by its kind.
+        let mut given = BTreeMap::new();
+        prompt_inputs(&declared, &mut given, &Scripted).unwrap();
+        assert_eq!(given["env"], "prod");
+        assert_eq!(given["dry"], "true");
+    }
+
+    /// The five newest runs of that workflow, on its own route.
+    #[test]
+    fn view_lists_the_five_newest_runs_of_that_workflow_only() {
+        use crate::cmd::support::testing as t;
+        let fake = dispatchable("active", "success");
+        let fake = Arc::new(t::on(
+            Arc::try_unwrap(fake).unwrap_or_else(|_| unreachable!()),
+            "GET",
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/runs",
+            Canned::json(
+                200,
+                r#"{"total_count":1,"workflow_runs":[{"id":42,"status":"completed","conclusion":"success","display_title":"Fix","head_branch":"main"}]}"#,
+            ),
+        ));
+        let (result, out) = t::run_captured(
+            &["workflow", "view", "ci.yml", "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("run 42") && out.contains("success Fix · main"), "{out}");
+        let runs = t::calls(&fake, "GET", "/api/v1/repos/o/r/actions/workflows/ci.yml/runs");
+        assert_eq!(runs[0].query_param("limit"), Some("5"));
     }
 
     /// Two workflows, `ci.yml` named "CI" and `release.yml` and `nightly.yml` both named
