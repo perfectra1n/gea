@@ -102,6 +102,13 @@ pub struct RepoRef {
     pub slug: RepoSlug,
 }
 
+impl From<RepoSlug> for RepoRef {
+    /// `owner/name`, on whatever host the context supplies.
+    fn from(slug: RepoSlug) -> Self {
+        Self { host: None, slug }
+    }
+}
+
 impl fmt::Display for RepoRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.host {

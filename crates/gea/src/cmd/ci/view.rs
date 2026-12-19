@@ -6,7 +6,7 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::select;
@@ -119,12 +119,12 @@ pub(crate) fn next_verb(views: &[RunView<'_>]) -> Option<&'static str> {
 /// neither does a superseded run. A run that finished with no conclusion, or one this build does
 /// not know, fails as it does under `run view --exit-status`, after a note on stderr naming it.
 ///
-/// `slug` is the repository the advice must name with `-R`, `None` when the advice needs none:
-/// [`super::advice_slug`], the same rule the `next:` line follows.
+/// `repo` is the repository the advice must name with `-R`, `None` when the advice needs none:
+/// [`super::repo_flag`], the same rule the `next:` line follows.
 pub(crate) fn verdict(
     resolved: &Resolved,
     views: &[RunView<'_>],
-    slug: Option<RepoSlug>,
+    repo: Option<RepoRef>,
 ) -> Result<()> {
     let failed: Vec<FailedRun> = current(views)
         .filter(|v| v.run.verdict().fails())
@@ -137,14 +137,14 @@ pub(crate) fn verdict(
         .collect();
     let (target, sha) = (resolved.selector.clone(), resolved.sha.clone());
     if !failed.is_empty() {
-        return Err(Error::new(ErrorKind::CiFailed { slug, target, sha, failed }));
+        return Err(Error::new(ErrorKind::CiFailed { repo, target, sha, failed }));
     }
     let pending: Vec<String> = current(views)
         .filter(|v| v.run.verdict() == Verdict::Pending)
         .map(|v| workflow_file(&v.run.path).to_owned())
         .collect();
     if !pending.is_empty() {
-        return Err(Error::new(ErrorKind::CiPending { slug, target, sha, pending }));
+        return Err(Error::new(ErrorKind::CiPending { repo, target, sha, pending }));
     }
     Ok(())
 }

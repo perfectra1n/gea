@@ -29,7 +29,7 @@ use super::{
     FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, Resource,
     TlsProblem, TokenSource, UpgradeProblem,
 };
-use crate::types::RepoSlug;
+use crate::types::{RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
 ///
@@ -566,18 +566,19 @@ fn settings_hint(ctx: &RequestCtx) -> String {
 
 /// The arguments after `gea ci <verb>` that re-address what the user asked about: the target
 /// when there was one (none means "the branch you are on", which must stay implicit), then
-/// `-R <slug>` whenever a slug was given.
+/// `-R <repo>` whenever a repository was given: `owner/name`, or `host/owner/name` when the
+/// caller says the instance must be named too.
 ///
-/// The rule here is deliberately dumb — slug present, `-R` printed — because the decision of
-/// whether the command *needs* `-R` belongs to the caller, which knows whether the user gave
-/// one and whether the target already names the repository (a pull request URL does). `gea ci`
-/// builds its own `next:` hint with this too, and sets `slug` only when that hint carries `-R`,
-/// so the two never disagree.
+/// The rule here is deliberately dumb — repository present, `-R` printed — because the decision
+/// of whether the command *needs* `-R`, and the host in it, belongs to the caller, which knows
+/// whether the user gave one, whether the target already names the repository (a pull request URL
+/// does) and which instance the command talks to. `gea ci` builds its own `next:` hint with this
+/// too, and sets `repo` only when that hint carries `-R`, so the two never disagree.
 ///
 /// What is printed is meant to be pasted, so it is pasteable: a target written as a URL loses
 /// its userinfo and any sensitive query parameter rather than showing them masked (a command
 /// with `<redacted>` in it does not run), and every word is quoted where a shell would split it.
-pub fn ci_args(target: Option<&str>, slug: Option<&RepoSlug>) -> String {
+pub fn ci_args(target: Option<&str>, repo: Option<&RepoRef>) -> String {
     let mut out = String::new();
     if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
         let t = if crate::types::written_as_url(t) {
@@ -588,8 +589,8 @@ pub fn ci_args(target: Option<&str>, slug: Option<&RepoSlug>) -> String {
         out.push(' ');
         out.push_str(&crate::dry_run::shell_word(&t));
     }
-    if let Some(s) = slug {
-        out.push_str(&format!(" -R {}", crate::dry_run::shell_word(&s.to_string())));
+    if let Some(r) = repo {
+        out.push_str(&format!(" -R {}", crate::dry_run::shell_word(&r.to_string())));
     }
     out
 }
@@ -1501,12 +1502,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // `gea run view` per run: the user asked about a commit, and `ci logs`/`ci rerun` act on
         // every failed run of it at once. The target is repeated exactly as the user gave it
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
-        CiFailed { slug, target, sha, failed } => {
-            let args = ci_args(target.as_deref(), slug.as_ref());
+        CiFailed { repo, target, sha, failed } => {
+            let args = ci_args(target.as_deref(), repo.as_ref());
             let mut a = a
                 .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default());
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, run) in failed.iter().enumerate() {
                 let text = failed_run_line(run);
                 a = if i == 0 { a.fact("failed", text) } else { a.cont(text) };
@@ -1541,11 +1542,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
         }
 
-        CiPending { slug, target, sha, pending } => {
-            let args = ci_args(target.as_deref(), slug.as_ref());
+        CiPending { repo, target, sha, pending } => {
+            let args = ci_args(target.as_deref(), repo.as_ref());
             a.fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
@@ -1564,12 +1565,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // run list looks the same whether the `on:` filter skipped the push, Actions is off, or
         // Gitea is merely slow. Waiting longer is the remedy for exactly one of them, so it is
         // the command, and the rest are things to check.
-        CiNoRuns { slug, target, sha, workflow } => {
-            let args = ci_args(target.as_deref(), slug.as_ref());
+        CiNoRuns { repo, target, sha, workflow } => {
+            let args = ci_args(target.as_deref(), repo.as_ref());
             let mut a = a
                 .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact("workflow", workflow.clone().unwrap_or_default())
                 .todo(Line::text("CI has not looked at this commit; the usual reasons are:"))
                 .todo(Line::text(
@@ -2544,7 +2545,7 @@ mod tests {
                 url: None,
             },
             CiFailed {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("2626".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![FailedRun::new(
@@ -2557,31 +2558,31 @@ mod tests {
             },
             // "Here": no target, so the advice must not print a stray positional.
             CiFailed {
-                slug: None,
+                repo: None,
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![],
             },
             CiPending {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "release.yml".into()],
             },
             CiPending {
-                slug: None,
+                repo: None,
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec![],
             },
             CiNoRuns {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: Some("ci.yml".into()),
             },
             CiNoRuns {
-                slug: None,
+                repo: None,
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
@@ -3370,7 +3371,7 @@ mod tests {
     fn snapshot_ci_failed() {
         insta::assert_snapshot!(snap(
             ErrorKind::CiFailed {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("2626".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![
@@ -3400,7 +3401,7 @@ mod tests {
             ))
         };
         let kind = |failed| ErrorKind::CiFailed {
-            slug: None,
+            repo: None,
             target: Some("main".into()),
             sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
             failed,
@@ -3429,7 +3430,7 @@ mod tests {
     fn snapshot_ci_failed_here_omits_the_target() {
         let out = snap(
             ErrorKind::CiFailed {
-                slug: None,
+                repo: None,
                 target: None,
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
@@ -3446,7 +3447,7 @@ mod tests {
     fn snapshot_ci_pending() {
         let out = snap(
             ErrorKind::CiPending {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "claude-code-review.yml".into()],
@@ -3465,7 +3466,7 @@ mod tests {
     fn snapshot_ci_no_runs() {
         let out = snap(
             ErrorKind::CiNoRuns {
-                slug: None,
+                repo: None,
                 target: Some("feature/x".into()),
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,

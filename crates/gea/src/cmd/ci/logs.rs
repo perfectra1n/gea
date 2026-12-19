@@ -9,12 +9,12 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::target::{self, Resolved};
 use super::view::{self, RunView};
-use super::{LogsArgs, advice_slug, no_runs, run_repo_flag, select};
+use super::{FollowUp, LogsArgs, no_runs, repo_flag, select};
 use crate::args::actions::unreadable_reason;
 use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
@@ -42,9 +42,10 @@ pub(super) async fn run(
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
     if picked.is_empty() {
-        let repo = run_repo_flag(&resolved, globals, rt.elsewhere());
-        support::warn(&nothing_to_print(&resolved, &selected, args.all, repo.as_deref()));
-        return view::verdict(&resolved, &bare(&selected), advice_slug(&resolved, globals));
+        let repo = repo_flag(&resolved, globals, FollowUp::Run);
+        support::warn(&nothing_to_print(&resolved, &selected, args.all, repo.as_ref()));
+        let advice = repo_flag(&resolved, globals, FollowUp::Ci);
+        return view::verdict(&resolved, &bare(&selected), advice);
     }
     let wanted: Vec<&ActionWorkflowJob> = picked.iter().map(|(_, j)| j).collect();
     let logs = fetch_logs(api, &resolved.slug, &wanted).await?;
@@ -120,13 +121,13 @@ fn describe(p: &Picked<'_>) -> String {
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
 ///
-/// The `gea run view` it names carries `-R repo` when [`run_repo_flag`] gives one, so it runs as
+/// The `gea run view` it names carries `-R repo` when [`repo_flag`](super::repo_flag) gives one, so it runs as
 /// printed from wherever the user is.
 pub(super) fn nothing_to_print(
     resolved: &Resolved,
     selected: &[&ActionWorkflowRun],
     all: bool,
-    repo: Option<&str>,
+    repo: Option<&RepoRef>,
 ) -> String {
     let sha = resolved.sha.short();
     let count = |s: Verdict| selected.iter().filter(|r| r.verdict() == s).count();
@@ -134,7 +135,8 @@ pub(super) fn nothing_to_print(
         format!("the runs for {sha} have no jobs yet")
     } else if let Some(r) = selected.iter().find(|r| r.verdict().fails()) {
         let (workflow, id) = (workflow_file(&r.path), r.id);
-        let scope = repo.map(|r| format!(" -R {}", gitea_core::dry_run::shell_word(r)));
+        let scope =
+            repo.map(|r| format!(" -R {}", gitea_core::dry_run::shell_word(&r.to_string())));
         let view = format!("gea run view {id}{}", scope.unwrap_or_default());
         match r.verdict() {
             Verdict::Unreadable => format!(

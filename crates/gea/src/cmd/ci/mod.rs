@@ -37,9 +37,8 @@ use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_core::config::HostKey;
 use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::ActionWorkflowRun;
 
 use crate::args::actions::unreadable_reason;
@@ -264,50 +263,48 @@ pub(crate) fn select<'a>(
 /// Built by the same [`ci_args`](gitea_core::error::render::ci_args) as that advice, so it is as
 /// pasteable: no credentials, and shell-quoted.
 pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
-    let args = gitea_core::error::render::ci_args(
-        resolved.selector.as_deref(),
-        repo_flag(resolved, globals),
-    );
+    let repo = repo_flag(resolved, globals, FollowUp::Ci);
+    let args = gitea_core::error::render::ci_args(resolved.selector.as_deref(), repo.as_ref());
     format!("gea ci {verb}{args}")
 }
 
-/// The repository a follow-up `gea ci` command must name with `-R`, or `None` when it reaches
-/// the same one without.
+/// The command a hint or an error's advice names next, for [`repo_flag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUp {
+    /// `gea ci <verb> [target]`: a target written as a URL names its repository itself.
+    Ci,
+    /// `gea run view <id>`: a run id names no repository.
+    Run,
+}
+
+/// The repository a follow-up command must name with `-R`, or `None` when it reaches the same
+/// one without.
 ///
 /// `-R` is carried over when the user gave it, so the command runs as printed from wherever the
-/// user is — one that only works inside the checkout is not "the exact next command". It is
-/// left off when the target is a URL, which names its repository itself, and when the user gave
-/// no `-R`: the repository then came from the checkout, where the command will run again.
+/// user is — one that only works inside the checkout is not "the exact next command". With no
+/// `-R` the repository came from the checkout, where a `gea ci` command will run again; a target
+/// written as a URL names its repository, so a `gea ci` command leaves `-R` off, while a
+/// `gea run` command, whose run id names none, carries the repository the URL named.
+///
+/// The value names the host, `host/owner/name`, whenever the command talks to another than a
+/// bare `-R owner/name` would reach ([`Resolved::elsewhere`]).
 ///
 /// The one source of this decision. [`hint`] prints it; the `gea ci` error variants carry it as
-/// their `slug`, which `gitea-core` renders as `-R` whenever it is set.
-pub(crate) fn repo_flag<'a>(resolved: &'a Resolved, globals: &GlobalOpts) -> Option<&'a RepoSlug> {
-    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
-    (globals.repo.is_some() && !is_url).then_some(&resolved.slug)
-}
-
-/// The `-R` a `gea run` hint must carry, or `None` when it reaches the same repository without.
-///
-/// A run id names no repository, so unlike a `gea ci` target, which a URL leaves to name its own,
-/// the repository is carried whenever the user named one: with `-R` or in a URL. `elsewhere` is
-/// the host the command talks to when a bare `-R owner/name` would reach another
-/// ([`Runtime::elsewhere`](crate::runtime::Runtime::elsewhere)); the value then names it,
-/// `host/owner/name`.
-pub(crate) fn run_repo_flag(
+/// their `repo`, which `gitea-core` renders as `-R` whenever it is set.
+pub(crate) fn repo_flag(
     resolved: &Resolved,
     globals: &GlobalOpts,
-    elsewhere: Option<&HostKey>,
-) -> Option<String> {
+    follow_up: FollowUp,
+) -> Option<RepoRef> {
     let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
-    (globals.repo.is_some() || is_url).then(|| match elsewhere {
-        Some(host) => format!("{host}/{}", resolved.slug),
-        None => resolved.slug.to_string(),
+    let carried = match follow_up {
+        FollowUp::Ci => globals.repo.is_some() && !is_url,
+        FollowUp::Run => globals.repo.is_some() || is_url,
+    };
+    carried.then(|| RepoRef {
+        host: resolved.elsewhere.as_ref().map(ToString::to_string),
+        slug: resolved.slug.clone(),
     })
-}
-
-/// The `slug` of a `gea ci` error: [`repo_flag`], as the taxonomy carries it.
-pub(crate) fn advice_slug(resolved: &Resolved, globals: &GlobalOpts) -> Option<RepoSlug> {
-    repo_flag(resolved, globals).cloned()
 }
 
 /// The error `gea ci watch` ends with when no run appeared for the commit in time.
@@ -317,7 +314,7 @@ pub(crate) fn no_runs_error(
     workflow: Option<&str>,
 ) -> Error {
     Error::new(ErrorKind::CiNoRuns {
-        slug: advice_slug(resolved, globals),
+        repo: repo_flag(resolved, globals, FollowUp::Ci),
         target: resolved.selector.clone(),
         sha: resolved.sha.clone(),
         workflow: workflow.map(str::to_owned),
@@ -400,7 +397,7 @@ pub(crate) async fn report(
     if selected.is_empty() {
         no_runs(rt, api, resolved, runs, workflow).await;
     }
-    view::verdict(resolved, &views, advice_slug(resolved, globals))
+    view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci))
 }
 
 /// The selected runs as `--json` prints them: the API's own objects, validated against
@@ -433,7 +430,7 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
         writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
         out.flush()?;
     }
-    if reruns.into_result(&resolved, advice_slug(&resolved, globals))? == 0 {
+    if reruns.into_result(&resolved, repo_flag(&resolved, globals, FollowUp::Ci))? == 0 {
         support::warn(&format!(
             "no run failed for {} ({}); there is nothing to rerun",
             resolved.sha.short(),
@@ -466,9 +463,9 @@ impl Reruns {
     /// withheld write.
     ///
     /// Nothing rerun while a run of `resolved` that cannot be read counts as failed is the
-    /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `slug` as
-    /// [`advice_slug`]): a failure is still there, and rerunning did nothing about it.
-    pub(crate) fn into_result(self, resolved: &Resolved, slug: Option<RepoSlug>) -> Result<usize> {
+    /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `repo` as [`repo_flag`]): a
+    /// failure is still there, and rerunning did nothing about it.
+    pub(crate) fn into_result(self, resolved: &Resolved, repo: Option<RepoRef>) -> Result<usize> {
         if let Some(stopped) = self.stopped {
             return Err(stopped);
         }
@@ -477,7 +474,7 @@ impl Reruns {
             (None, Some(withheld)) => Err(withheld),
             (None, None) if self.reran == 0 && !self.unreadable.is_empty() => {
                 Err(Error::new(ErrorKind::CiFailed {
-                    slug,
+                    repo,
                     target: resolved.selector.clone(),
                     sha: resolved.sha.clone(),
                     failed: self.unreadable,

@@ -33,6 +33,7 @@
 use std::str::FromStr;
 
 use gitea_client::{Api, query};
+use gitea_core::config::HostKey;
 use gitea_core::context::RepoSource;
 use gitea_core::context::git::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -127,19 +128,25 @@ pub(crate) struct Resolved {
     /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
     /// as the user gave it, or `None` for "here", which must stay implicit.
     pub selector: Option<String>,
+    /// The host the runs live on when it is not the one a bare `-R owner/name` reaches
+    /// ([`Runtime::elsewhere`]): a follow-up command that carries `-R` names it.
+    pub elsewhere: Option<HostKey>,
 }
 
 /// Resolve the optional positional of a `gea ci` subcommand.
 ///
 /// Errors: a pull request, branch or commit that does not exist is `ResourceNotFound` (exit 5);
 /// no positional outside a checkout is a usage error naming the positional.
+///
+/// The one place a [`Resolved`] gets its [`elsewhere`](Resolved::elsewhere); the helpers below
+/// leave it `None`.
 pub(crate) async fn resolve_target(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
     target: Option<&Target>,
 ) -> Result<Resolved> {
-    match target {
+    let resolved = match target {
         Some(Target::Pr(sel)) => {
             let found = common::find(rt, globals, api, Some(sel)).await?;
             // A number is handed back as the number; a URL as the URL, because it may name a
@@ -167,7 +174,8 @@ pub(crate) async fn resolve_target(
             let local = from_checkout(&ctx.source).then(|| rt.git());
             resolve_commit(local, api, &ctx.slug, c).await
         }
-    }
+    }?;
+    Ok(Resolved { elsewhere: rt.elsewhere().cloned(), ..resolved })
 }
 
 /// How a hint names a pull request the user gave as a URL: its page on the instance it was
@@ -197,7 +205,7 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
         Some(b) => format!("PR #{} ({b})", pr.number),
         None => format!("PR #{}", pr.number),
     };
-    Ok(Resolved { slug, sha, label, selector })
+    Ok(Resolved { slug, sha, label, selector, elsewhere: None })
 }
 
 /// A branch: its open pull request's head when it has one, else its tip.
@@ -224,7 +232,13 @@ async fn resolve_branch(
     let Some(sha) = found.commit.and_then(|c| c.id.parse::<CommitSha>().ok()) else {
         return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
     };
-    Ok(Resolved { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
+    Ok(Resolved {
+        slug: slug.clone(),
+        label: format!("branch {branch}"),
+        sha,
+        selector,
+        elsewhere: None,
+    })
 }
 
 /// Whether the repository was inferred from the current checkout's remotes, so that the
@@ -271,6 +285,7 @@ async fn resolve_commit(
         label: format!("commit {}", full.short()),
         sha: full,
         selector: Some(given.to_string()),
+        elsewhere: None,
     })
 }
 
@@ -375,6 +390,7 @@ async fn resolve_here(
             label: format!("commit {} (detached HEAD)", sha.short()),
             sha,
             selector: None,
+            elsewhere: None,
         }),
     }
 }

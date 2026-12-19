@@ -31,6 +31,7 @@ fn resolved(selector: Option<&str>) -> Resolved {
         sha: SHA.parse().expect("a whole commit id"),
         label: "PR #2626 (renovate/zip-9.x)".into(),
         selector: selector.map(str::to_owned),
+        elsewhere: None,
     }
 }
 
@@ -215,6 +216,36 @@ fn hints_name_the_target_and_carry_an_explicit_repo() {
     assert_eq!(hint("logs", &resolved(Some("main")), &g), "gea ci logs main -R o/r");
     let url = "https://git.example.org/o/r/pulls/7";
     assert_eq!(hint("logs", &resolved(Some(url)), &g), format!("gea ci logs {url}"));
+}
+
+/// Bug this prevents: `gea ci status -R o/r --host other.example` printing `gea ci logs -R o/r`
+/// as its next command and advice, which from anywhere else reaches `o/r` on the default host.
+/// The `-R` a `gea ci` hint carries names the host whenever the command talks to another, as a
+/// `gea run view` hint's does; one rule decides both.
+#[test]
+fn a_carried_repo_names_the_host_when_it_is_not_the_default() {
+    let runs = [run(1, "ci.yml", "completed", "failure")];
+    let views = red_views(&runs);
+    let other = gitea_core::config::HostKey::parse("other.example:3000").unwrap();
+    let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+    let here = GlobalOpts::default();
+    let url = "https://other.example:3000/o/r/pulls/7";
+    for (target, globals, want) in [
+        (Some("main"), &flagged, "gea ci logs main -R other.example:3000/o/r"),
+        (None, &flagged, "gea ci logs -R other.example:3000/o/r"),
+        (Some("main"), &here, "gea ci logs main"),
+        (Some(url), &flagged, &*format!("gea ci logs {url}")),
+    ] {
+        let r = Resolved { elsewhere: Some(other.clone()), ..resolved(target) };
+        assert_eq!(hint("logs", &r, globals), want, "{target:?}");
+        let out =
+            rendered(&view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci)).unwrap_err());
+        assert!(out.contains(&format!("1. {want}  (")), "{target:?}:\n{out}");
+        let err = no_runs_error(&r, globals, None);
+        let out = rendered(&err);
+        let watch = want.replacen("logs", "watch", 1);
+        assert!(out.contains(&watch), "{target:?}: no `{watch}` in\n{out}");
+    }
 }
 
 /// Bug this prevents: `ci.yml@refs/heads/main` and `ci.yml@refs/tags/v1`, both `push`, drawn
@@ -534,13 +565,13 @@ fn error_advice_carries_r_exactly_when_the_next_line_does() {
     let views = red_views(&runs);
     let check = |target: Option<&str>, globals: &GlobalOpts, want: &str| {
         let r = resolved(target);
-        let err = view::verdict(&r, &views, advice_slug(&r, globals)).unwrap_err();
+        let err = view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci)).unwrap_err();
         let out = rendered(&err);
         let next = hint("logs", &r, globals);
         assert_eq!(next, want);
         assert!(out.contains(&format!("1. {want}  (")), "advice is not `{want}`:\n{out}");
-        let ErrorKind::CiFailed { slug, .. } = err.kind() else { panic!("{err:?}") };
-        assert_eq!(slug.is_some(), want.contains(" -R "));
+        let ErrorKind::CiFailed { repo, .. } = err.kind() else { panic!("{err:?}") };
+        assert_eq!(repo.is_some(), want.contains(" -R "));
     };
     let here = GlobalOpts::default();
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
@@ -580,7 +611,8 @@ fn hints_and_advice_are_pasteable() {
     ] {
         let r = resolved(Some(selector));
         assert_eq!(hint("logs", &r, &g), want, "{selector}");
-        let out = rendered(&view::verdict(&r, &views, advice_slug(&r, &g)).unwrap_err());
+        let out =
+            rendered(&view::verdict(&r, &views, repo_flag(&r, &g, FollowUp::Ci)).unwrap_err());
         assert!(out.contains(&format!("1. {want}  (")), "{selector}:\n{out}");
         assert!(!out.contains("gea ci rerun https://<redacted>"), "{out}");
     }
@@ -594,9 +626,10 @@ fn pending_and_no_runs_advice_follow_the_same_r_rule() {
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
     let here = GlobalOpts::default();
     let r = resolved(Some("main"));
-    let out = rendered(&view::verdict(&r, &views, advice_slug(&r, &here)).unwrap_err());
+    let out = rendered(&view::verdict(&r, &views, repo_flag(&r, &here, FollowUp::Ci)).unwrap_err());
     assert!(out.contains("1. gea ci watch main  ("), "{out}");
-    let out = rendered(&view::verdict(&r, &views, advice_slug(&r, &flagged)).unwrap_err());
+    let out =
+        rendered(&view::verdict(&r, &views, repo_flag(&r, &flagged, FollowUp::Ci)).unwrap_err());
     assert!(out.contains("1. gea ci watch main -R o/r  ("), "{out}");
 
     let out = rendered(&no_runs_error(&r, &here, None));
@@ -788,9 +821,9 @@ async fn watch_waits_for_runs_to_appear_then_gives_up() {
     // commit no workflow ever ran on, because an empty selection exited 0.
     let err = appeared(&runs, &resolved(Some("main")), &GlobalOpts::default(), None).unwrap_err();
     assert_eq!(err.exit_code(), 8);
-    let ErrorKind::CiNoRuns { slug, target, sha, workflow } = err.kind() else { panic!("{err:?}") };
+    let ErrorKind::CiNoRuns { repo, target, sha, workflow } = err.kind() else { panic!("{err:?}") };
     assert_eq!(
-        (slug, target.as_deref(), sha.as_str(), workflow),
+        (repo, target.as_deref(), sha.as_str(), workflow),
         (&None, Some("main"), SHA, &None)
     );
 }
@@ -1150,9 +1183,9 @@ fn logs_names_run_view_with_the_repository_it_was_given() {
         (url, &plain, Some(&other), "`gea run view 8 -R other.example:3000/o/r`"),
         (None, &flagged, Some(&other), "`gea run view 8 -R other.example:3000/o/r`"),
     ] {
-        let resolved = resolved(target);
-        let repo = run_repo_flag(&resolved, globals, elsewhere);
-        let said = logs::nothing_to_print(&resolved, &selected, false, repo.as_deref());
+        let resolved = Resolved { elsewhere: elsewhere.cloned(), ..resolved(target) };
+        let repo = repo_flag(&resolved, globals, FollowUp::Run);
+        let said = logs::nothing_to_print(&resolved, &selected, false, repo.as_ref());
         assert!(said.contains(want), "{target:?} {elsewhere:?}: {said}");
     }
 }

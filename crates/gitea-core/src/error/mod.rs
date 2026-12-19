@@ -16,7 +16,7 @@ pub mod render;
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::types::{CommitSha, RepoSlug};
+use crate::types::{CommitSha, RepoRef, RepoSlug};
 use std::time::Duration;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -905,8 +905,9 @@ pub enum ErrorKind {
     /// [`ErrorKind::ChecksFailed`]: these are Actions runs found by listing runs for the SHA, so
     /// every one has a run id and a log `gea` can print.
     CiFailed {
-        /// The repository, `owner/name`, when known.
-        slug: Option<RepoSlug>,
+        /// The repository the advice names with `-R`: `owner/name`, or `host/owner/name` when
+        /// the instance is not the one a bare `owner/name` reaches; `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here",
         /// the branch of the current checkout, and the advice then omits the positional.
         target: Option<String>,
@@ -920,8 +921,9 @@ pub enum ErrorKind {
     /// The `gea ci` counterpart to [`ErrorKind::ChecksPending`], and it exits 8 for the same
     /// reason — see [`ErrorKind::exit_code`].
     CiPending {
-        /// The repository, `owner/name`, when known.
-        slug: Option<RepoSlug>,
+        /// The repository the advice names with `-R`: `owner/name`, or `host/owner/name` when
+        /// the instance is not the one a bare `owner/name` reaches; `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
@@ -942,8 +944,9 @@ pub enum ErrorKind {
     /// `gea ci status` with no runs is *not* this error: an empty listing is success there, as
     /// every listing's is. Gating belongs to `gea ci watch`.
     CiNoRuns {
-        /// The repository, `owner/name`, when the advice must name it.
-        slug: Option<RepoSlug>,
+        /// The repository the advice names with `-R`: `owner/name`, or `host/owner/name` when
+        /// the instance is not the one a bare `owner/name` reaches; `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
         /// The full commit SHA the runs were listed for.
@@ -1461,13 +1464,13 @@ mod tests {
     #[test]
     fn ci_failed_exits_1_and_ci_pending_exits_8_like_pr_checks() {
         let failed = ErrorKind::CiFailed {
-            slug: None,
+            repo: None,
             target: Some("42".into()),
             sha: ("f36d1a7".repeat(5) + "ab0de").parse().expect("a whole commit id"),
             failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
         };
         let pending =
-            ErrorKind::CiPending { slug: None, target: None, sha: full_sha(), pending: vec![] };
+            ErrorKind::CiPending { repo: None, target: None, sha: full_sha(), pending: vec![] };
         assert_eq!(failed.exit_code(), 1);
         assert_eq!(pending.exit_code(), 8);
         assert!(!failed.is_transient() && !pending.is_transient());
@@ -1478,7 +1481,7 @@ mod tests {
     #[test]
     fn ci_no_runs_exits_8_like_pending() {
         let none = ErrorKind::CiNoRuns {
-            slug: None,
+            repo: None,
             target: Some("main".into()),
             sha: full_sha(),
             workflow: None,
