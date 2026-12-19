@@ -467,8 +467,10 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
         if !a.update_existing {
             return Err(support::usage(format!(
                 "{scope} already has a label called {:?}; pass --update-existing to update it, \
-                 or `gea label edit {:?}` to change it",
-                taken.name, taken.name
+                 or `gea label edit {}{}` to change it",
+                taken.name,
+                shell_word(&taken.name),
+                org_flag(scope)
             )));
         }
         // Only what was given: `create bug -c b60205 --update-existing` recolours `bug` and
@@ -660,6 +662,15 @@ fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> Str
         return cx.emit.text(&left);
     }
     cx.emit.one_text(&touched, |_| format!("{}\n{}", headline(touched.len()), left_alone(report)))
+}
+
+/// The words a suggested `gea label` command needs to act on `scope` again: ` --org X` for an
+/// organization's labels, nothing for the repository's.
+fn org_flag(scope: &LabelScope) -> String {
+    match scope {
+        LabelScope::Repo(_) => String::new(),
+        LabelScope::Org(org) => format!(" --org {}", shell_word(org)),
+    }
 }
 
 /// The `gea raw` commands that rename and delete one of `scope`'s labels by id: the way out
@@ -914,6 +925,14 @@ mod tests {
 
     /// Two labels of the very same name cannot be told apart by `gea label edit` or `delete`, so
     /// the advice is the by-id commands, for the scope the labels are in.
+    /// Bug this prevents: `label create bug --org acme` advising `gea label edit "bug"`, which
+    /// edits the repository's `bug`, not the organization's.
+    #[test]
+    fn a_suggested_label_command_keeps_the_org() {
+        assert_eq!(org_flag(&LabelScope::Repo(slug())), "");
+        assert_eq!(org_flag(&LabelScope::Org("my org".to_owned())), " --org 'my org'");
+    }
+
     #[test]
     fn labels_of_one_name_are_renamed_or_deleted_by_id() {
         assert_eq!(
