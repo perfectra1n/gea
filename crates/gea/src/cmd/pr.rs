@@ -43,6 +43,7 @@ pub mod view;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::Result;
 
+use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -93,27 +94,110 @@ pub enum Cmd {
     Unresolve(threads::UnresolveArgs),
 }
 
+impl Cmd {
+    /// What the verb's `--json` selects from, answered before anything is built.
+    fn fields(&self) -> FieldTable {
+        use gitea_client::fields;
+        match self {
+            Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
+                FieldTable::Model(fields::FIELDS_PULL_REQUEST)
+            }
+            Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
+            Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
+            Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
+            Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
+            Self::Threads(_) | Self::Reply(_) => {
+                FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT)
+            }
+            // Notes on stderr, or (`diff`) the diff itself: these have never read the output
+            // flags.
+            Self::Checkout(_)
+            | Self::Diff(_)
+            | Self::Merge(_)
+            | Self::Close(_)
+            | Self::Reopen(_)
+            | Self::Ready(_)
+            | Self::Resolve(_)
+            | Self::Unresolve(_) => FieldTable::Ignored,
+        }
+    }
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
+        return Ok(());
+    };
+    // The checks below read only the command line, and run before the runtime exists.
     match &args.command {
-        Cmd::Create(a) => create::run(globals, a),
-        Cmd::List(a) => list::run(globals, a),
-        Cmd::View(a) => view::run(globals, a),
-        Cmd::Checkout(a) => checkout::run(globals, a),
-        Cmd::Diff(a) => diff::run(globals, a),
-        Cmd::Merge(a) => merge::run(globals, a),
-        Cmd::Close(a) => state::run_close(globals, a),
-        Cmd::Reopen(a) => state::run_reopen(globals, a),
-        Cmd::Ready(a) => state::run_ready(globals, a),
-        Cmd::Review(a) => review::run(globals, a),
-        Cmd::Comment(a) => state::run_comment(globals, a),
-        Cmd::Edit(a) => state::run_edit(globals, a),
-        Cmd::Status(a) => checks::run_status(globals, a),
-        Cmd::Checks(a) => checks::run(globals, a),
-        Cmd::Files(a) => files::run(globals, a),
-        Cmd::Threads(a) => threads::run_threads(globals, a),
-        Cmd::Reply(a) => threads::run_reply(globals, a),
-        Cmd::Resolve(a) => threads::run_resolve(globals, a),
-        Cmd::Unresolve(a) => threads::run_unresolve(globals, a),
+        Cmd::Create(a) => {
+            in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
+        }
+        Cmd::List(a) => {
+            in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
+        }
+        Cmd::View(a) => {
+            in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)
+        }
+        Cmd::Checkout(a) => {
+            in_runtime(globals, emit, async |rt, _| checkout::run(rt, globals, a).await)
+        }
+        Cmd::Diff(a) => in_runtime(globals, emit, async |rt, _| diff::run(rt, globals, a).await),
+        Cmd::Merge(a) => {
+            let requested = merge::Requested::check(a)?;
+            in_runtime(globals, emit, async |rt, _| merge::run(rt, globals, a, requested).await)
+        }
+        Cmd::Close(a) => {
+            in_runtime(globals, emit, async |rt, _| state::run_close(rt, globals, a).await)
+        }
+        Cmd::Reopen(a) => {
+            in_runtime(globals, emit, async |rt, _| state::run_reopen(rt, globals, a).await)
+        }
+        Cmd::Ready(a) => {
+            in_runtime(globals, emit, async |rt, _| state::run_ready(rt, globals, a).await)
+        }
+        Cmd::Review(a) => {
+            in_runtime(globals, emit, async |rt, out| review::run(rt, globals, a, out).await)
+        }
+        Cmd::Comment(a) => {
+            in_runtime(globals, emit, async |rt, out| state::run_comment(rt, globals, a, out).await)
+        }
+        Cmd::Edit(a) => {
+            let sets = state::EditSets::check(a)?;
+            in_runtime(globals, emit, async |rt, out| {
+                state::run_edit(rt, globals, a, sets, out).await
+            })
+        }
+        Cmd::Status(a) => {
+            in_runtime(globals, emit, async |rt, out| checks::run_status(rt, globals, a, out).await)
+        }
+        Cmd::Checks(a) => {
+            in_runtime(globals, emit, async |rt, out| checks::run(rt, globals, a, out).await)
+        }
+        Cmd::Files(a) => {
+            in_runtime(globals, emit, async |rt, out| files::run(rt, globals, a, out).await)
+        }
+        Cmd::Threads(a) => in_runtime(globals, emit, async |rt, out| {
+            threads::run_threads(rt, globals, a, out).await
+        }),
+        Cmd::Reply(a) => {
+            let target = threads::reply_target(a)?;
+            in_runtime(globals, emit, async |rt, out| {
+                threads::run_reply(rt, globals, a, target, out).await
+            })
+        }
+        Cmd::Resolve(a) => {
+            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            in_runtime(globals, emit, async |rt, _| {
+                threads::run_resolve(rt, globals, targets, true).await
+            })
+        }
+        Cmd::Unresolve(a) => {
+            let a = &a.inner;
+            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            in_runtime(globals, emit, async |rt, _| {
+                threads::run_resolve(rt, globals, targets, false).await
+            })
+        }
     }
 }
 

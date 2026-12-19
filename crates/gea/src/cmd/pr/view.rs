@@ -3,12 +3,11 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use gitea_client::fields;
 use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
@@ -38,33 +37,29 @@ pub struct Args {
     pub comments: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
-        if args.web {
-            return support::open_web(&rt, &found.pr.html_url);
+    if args.web {
+        return support::open_web(rt, &found.pr.html_url);
+    }
+
+    let comments = comments_for(&api, &found, args.comments && !emit.machine()).await?;
+
+    common::emit_or(emit, &found.pr, || {
+        let mut out = crate::output::stdout();
+        out.write_all(common::detail(&found.pr, rt.term(), true).as_bytes())?;
+        if args.comments {
+            out.write_all(render_comments(&comments, rt.term()).as_bytes())?;
         }
-
-        let comments = comments_for(&api, &found, args.comments && !emit.machine()).await?;
-
-        common::emit_or(&mut emit, &found.pr, || {
-            let mut out = crate::output::stdout();
-            out.write_all(common::detail(&found.pr, rt.term(), true).as_bytes())?;
-            if args.comments {
-                out.write_all(render_comments(&comments, rt.term()).as_bytes())?;
-            }
-            out.flush()?;
-            Ok(())
-        })
+        out.flush()?;
+        Ok(())
     })
 }
 

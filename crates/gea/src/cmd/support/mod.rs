@@ -127,6 +127,23 @@ pub fn writer(globals: &crate::global::GlobalOpts) -> gitea_core::error::Result<
     Ok(crate::output::open_dest(&crate::output::dest_for(globals.output.as_deref()))?)
 }
 
+/// Build the runtime once, give `emit` its terminal, and run `verb` with both.
+///
+/// A group's `run` calls it after [`Emit::prepare`] and after any check of the command line that
+/// needs no runtime, so a bare `--json` needs no host and a contradiction in the flags is refused
+/// without a credential lookup. What a check produced travels into `verb` by capture.
+pub fn in_runtime(
+    globals: &crate::global::GlobalOpts,
+    emit: Emit<'static>,
+    verb: impl AsyncFnOnce(&crate::runtime::Runtime, &mut Emit<'static>) -> gitea_core::Result<()>,
+) -> gitea_core::Result<()> {
+    crate::runtime::block_on(async move {
+        let rt = crate::runtime::Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
+        verb(&rt, &mut emit).await
+    })
+}
+
 /// The typed API surface over the runtime's client.
 ///
 /// `Api` owns a `Client`, and `Client` is one `Arc`, so this is a refcount bump rather than a

@@ -9,14 +9,13 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use futures::StreamExt;
-use gitea_client::fields;
 use gitea_core::Result;
 use gitea_model::ChangedFile;
 
 use super::common;
 use super::diff::sanitize;
 use crate::args::PrSelector;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::autocolor;
@@ -47,44 +46,40 @@ pub struct Args {
     pub allow_escape_sequences: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_CHANGED_FILE))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        // A file list is not a 30-row resource: a large pull request touching 400 files should show
-        // all of them, so the default cap is the pull request's own `changed_files` when we know it.
-        let limit = args
-            .limit
-            .or(globals.limit)
-            .unwrap_or_else(|| usize::try_from(found.pr.changed_files).unwrap_or(0).max(30));
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // A file list is not a 30-row resource: a large pull request touching 400 files should show
+    // all of them, so the default cap is the pull request's own `changed_files` when we know it.
+    let limit = args
+        .limit
+        .or(globals.limit)
+        .unwrap_or_else(|| usize::try_from(found.pr.changed_files).unwrap_or(0).max(30));
 
-        let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
-        let mut stream = api
-            .repo()
-            .get_pull_request_files(&found.slug.owner, &found.slug.name, found.index(), &query)
-            .take(limit);
-        let mut files = Vec::new();
-        while let Some(item) = stream.next().await {
-            files.push(item?);
-        }
+    let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
+    let mut stream = api
+        .repo()
+        .get_pull_request_files(&found.slug.owner, &found.slug.name, found.index(), &query)
+        .take(limit);
+    let mut files = Vec::new();
+    while let Some(item) = stream.next().await {
+        files.push(item?);
+    }
 
-        if emit.machine() {
-            return emit.json(&files);
-        }
-        if files.is_empty() {
-            support::empty_note(rt.term(), "changed files");
-        }
-        crate::output::stdout()
-            .write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
-        Ok(())
-    })
+    if emit.machine() {
+        return emit.json(&files);
+    }
+    if files.is_empty() {
+        support::empty_note(rt.term(), "changed files");
+    }
+    crate::output::stdout()
+        .write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
+    Ok(())
 }
 
 pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> String {
