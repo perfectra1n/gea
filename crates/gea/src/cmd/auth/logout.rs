@@ -4,6 +4,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_core::Result;
+use gitea_core::config::{Credentials, HostKey, Hosts};
 
 use super::common::{self, Setup};
 use crate::args::YesArg;
@@ -90,23 +91,74 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 /// `gea auth logout --host` for a saved host with no login: removes its entry from `hosts.toml`,
-/// after the same confirmation as a logout. No credential is filed under a login it does not
-/// have, so there is none to forget.
+/// after the same confirmation as a logout, with any credential its `active_login` names.
 fn remove_bare_host(
     globals: &GlobalOpts,
     args: &Args,
     setup: &mut Setup,
-    key: &gitea_core::config::HostKey,
+    key: &HostKey,
 ) -> Result<()> {
     support::confirm_question(
         support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
         args.yes.given(),
         &format!("Remove {key}, which has no logins, from hosts.toml?"),
     )?;
-    setup.hosts.remove_host(key);
+    let mut creds = setup.credentials(Some(key));
+    forget_bare_host(&mut creds, &mut setup.hosts, key)?;
     setup.hosts.save_if_dirty()?;
+    for kind in creds.take_warnings() {
+        common::warn(&kind);
+    }
     let mut out = support::writer(globals)?;
     writeln!(out, "{key} had no logins and was removed from hosts.toml")?;
     out.flush()?;
     Ok(())
+}
+
+/// Removes `key`, a saved host with no login, after forgetting whatever is filed under the login
+/// its `active_login` still names (an older gea's, or one written by hand): nothing else names
+/// that credential once the entry is gone. A store with nothing filed under it has nothing to
+/// forget, which is no failure.
+fn forget_bare_host(creds: &mut Credentials<'_>, hosts: &mut Hosts, key: &HostKey) -> Result<()> {
+    if let Some(login) = hosts.get(key).and_then(|h| h.active_login.clone()) {
+        creds.forget(hosts, key, &login)?;
+    }
+    hosts.remove_host(key);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use gitea_core::config::secrets::FakeKeyring;
+    use gitea_core::config::{CredentialStore, Credentials, Hosts, MapEnv, Slot};
+
+    use super::*;
+
+    /// Bug this prevents: logging out a saved host with no login (by `--host`, as every advice to
+    /// remove one says) removing its entry but leaving a token an older gea filed under the
+    /// entry's `active_login` in the keyring, where nothing names it any more.
+    #[test]
+    fn removing_a_host_with_no_login_forgets_its_active_logins_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let text = "[[hosts]]\nname = \"bare.example\"\nurl = \"https://bare.example\"\n\
+                    active_login = \"me\"\n\n\
+                    [[hosts]]\nname = \"none.example\"\nurl = \"https://none.example\"\n";
+        std::fs::write(&path, text).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let env = MapEnv::new();
+        let keyring = FakeKeyring::new().holding("bare.example", "me", Slot::Api, "planted");
+        let mut creds = Credentials::new(&env)
+            .with_preference(CredentialStore::Keyring)
+            .with_keyring(Box::new(keyring));
+        for name in ["bare.example", "none.example"] {
+            let key = hosts.lookup(name).unwrap();
+            forget_bare_host(&mut creds, &mut hosts, &key).expect(name);
+            assert!(hosts.get(&key).is_none(), "{name}");
+        }
+
+        let key = hosts.add_host("bare.example").unwrap().name.clone();
+        hosts.add_login(&key, "me", None, vec![], None).unwrap();
+        assert!(creds.token(&mut hosts, &key, "me").unwrap().is_none(), "the token was left");
+    }
 }
