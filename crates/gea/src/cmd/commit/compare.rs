@@ -7,7 +7,6 @@ use gitea_core::http::encode;
 use gitea_client::Api;
 use gitea_core::types::RepoSlug;
 
-use super::target;
 use crate::args::RevArg;
 use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
@@ -156,7 +155,7 @@ async fn missing_side(
     e: gitea_core::Error,
 ) -> gitea_core::Error {
     for side in [&spec.base, &spec.head] {
-        if let Err(missing) = target::commit_of(api, slug, side).await
+        if let Err(missing) = resolve::commit_of(api, slug, side).await
             && resolve::is_missing(&missing)
         {
             return missing;

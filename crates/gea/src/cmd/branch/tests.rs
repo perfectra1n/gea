@@ -33,6 +33,12 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
     let fake = t::on(
         fake,
         "GET",
+        "/api/v1/repos/o/r/git/commits/v1.2",
+        Canned::json(200, r#"{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
         "/api/v1/settings/api",
         Canned::json(200, r#"{"max_response_items":50}"#),
     );
@@ -556,17 +562,19 @@ fn switched_off_checks_read_not_required_everywhere() {
     }
 }
 
-/// A `--source` nothing has is the ref that is missing, not the branch being made.
+/// A `--source` nothing has is the ref that is missing, not the branch being made; it is looked
+/// up first, because the server answers the create with a 500.
 #[test]
 fn create_from_a_missing_source_names_the_source() {
     let fake = Arc::new(server_from(t::on(
         t::transport(),
-        "POST",
-        "/api/v1/repos/o/r/branches",
-        Canned::json(404, r#"{"message":"old branch does not exist"}"#),
+        "GET",
+        "/api/v1/repos/o/r/git/commits/nope",
+        Canned::json(404, r#"{"message":"object does not exist"}"#),
     )));
     let (result, _) =
-        t::run_captured(&["branch", "create", "topic", "-s", "nope"], fake, t::checkout);
+        t::run_captured(&["branch", "create", "topic", "-s", "nope"], fake.clone(), t::checkout);
+    assert!(t::calls(&fake, "POST", "/api/v1/repos/o/r/branches").is_empty());
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 5);
     assert!(err.to_string().contains("ref nope"), "{err}");

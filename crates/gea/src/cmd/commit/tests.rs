@@ -134,14 +134,14 @@ fn query_of(fake: &FakeTransport, path: &str) -> String {
 fn list_sends_ref_path_and_not_and_skips_costly_fields() {
     let fake = fake(&green());
     let (result, _) = t::run_captured(
-        &["commit", "list", "v1", "--path", "src", "--not", "main"],
+        &["commit", "list", "f36d1a7", "--path", "src", "--not", "main"],
         fake.clone(),
         t::checkout,
     );
     result.unwrap();
     let q = query_of(&fake, "/api/v1/repos/o/r/commits");
     for want in
-        ["sha=v1", "path=src", "not=main", "stat=false", "files=false", "verification=false"]
+        ["sha=f36d1a7", "path=src", "not=main", "stat=false", "files=false", "verification=false"]
     {
         assert!(q.contains(want), "{want} missing from {q}");
     }

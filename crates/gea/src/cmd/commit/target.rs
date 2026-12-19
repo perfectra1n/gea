@@ -63,7 +63,7 @@ pub async fn resolve(
     let ctx = rt.repo(globals)?;
     let slug = ctx.slug.clone();
     let sha = match rev {
-        Some(rev) => commit_of(api, &slug, rev).await?,
+        Some(rev) => resolve::commit_of(api, &slug, rev).await?,
         None => match here(rt, &ctx.source)? {
             Some(Here::Detached(sha)) => on_server(api, &slug, sha).await?,
             Some(Here::Branch(branch)) => {
@@ -114,20 +114,6 @@ fn here(rt: &Runtime, source: &gitea_core::context::RepoSource) -> Result<Option
         return Ok(None);
     }
     resolve::here(rt.git(), INSTEAD).map(Some)
-}
-
-/// The commit `rev` names, asked of the server in the cheap form (no files, stats or signature).
-pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &RevArg) -> Result<CommitSha> {
-    let q = gitea_client::query::RepoGetSingleCommitQuery {
-        files: Some(false),
-        stat: Some(false),
-        verification: Some(false),
-    };
-    let commit =
-        api.repo().get_single_commit(&slug.owner, &slug.name, rev.as_str(), &q).await.map_err(
-            |e| resolve::retarget_missing(e, resolve::ref_kind(rev.as_str()), rev, slug),
-        )?;
-    commit.sha.parse().map_err(|_| not_found(Resource::Commit, rev, slug))
 }
 
 /// `sha`, once the server is known to have it: a detached HEAD may be a commit nobody pushed,

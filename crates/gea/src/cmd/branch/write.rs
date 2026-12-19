@@ -71,6 +71,11 @@ pub async fn create(
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let api = support::api(rt);
+    // The server answers a source it cannot find with a 500, so it is looked up first and a
+    // missing one named as typed.
+    if let Some(source) = &a.source {
+        resolve::commit_of(&api, &slug, source).await?;
+    }
     let option = CreateBranchRepoOption {
         new_branch_name: a.branch.to_string(),
         // `old_branch_name` is deprecated; `old_ref_name` takes a branch, a tag or a commit.
@@ -79,10 +84,7 @@ pub async fn create(
     };
     let branch: Branch =
         api.repo().create_branch(&slug.owner, &slug.name, &option).await.map_err(|e| {
-            if let Some(source) = a.source.as_ref().filter(|_| resolve::is_missing(&e)) {
-                // The new branch cannot be missing; what is, is the ref it starts from.
-                resolve::retarget_missing(e, resolve::ref_kind(source.as_str()), source, &slug)
-            } else if matches!(e.kind(), ErrorKind::Conflict { .. }) {
+            if matches!(e.kind(), ErrorKind::Conflict { .. }) {
                 e.with_hint(format!(
                     "{} already exists: `gea branch view {}`",
                     a.branch,

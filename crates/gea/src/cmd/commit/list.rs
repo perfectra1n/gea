@@ -65,10 +65,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         }
         return support::Interact::of(rt).open(&url);
     }
-    // The server feeds `--not` to `git rev-list` and answers one it lacks with a 500, so it is
-    // looked up first, and a missing one is named as typed.
-    if let Some(not) = &a.not {
-        target::commit_of(&api, &slug, not).await?;
+    // The server feeds REF and `--not` to `git rev-list` and answers one it lacks with a 500 (or,
+    // with `--path`, a 404 that would read as the path's), so both are looked up first and a
+    // missing one is named as typed. "Here" was checked by `list_from`.
+    for rev in [&a.rev, &a.not].into_iter().flatten() {
+        resolve::commit_of(&api, &slug, rev).await?;
     }
     // Stats, files and signatures cost the server work for every commit listed, so they are
     // asked for only when the output will show them. The signature lives in `commit`.
@@ -88,12 +89,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         ops.get_all_commits(&slug.owner, &slug.name, &query),
         |p| ops.get_all_commits_page(&slug.owner, &slug.name, &query, p),
     )
-    .await
-    // A REF nothing has is named as typed, as `commit view` names it; "here" was checked above.
-    .map_err(|e| match &a.rev {
-        Some(rev) => resolve::retarget_missing(e, resolve::ref_kind(rev.as_str()), rev, &slug),
-        None => e,
-    })?;
+    .await?;
     let shown = commits.counted("commits");
     let commits = commits.items;
     emit.list(&commits, shown, |table| super::table(table, &commits))

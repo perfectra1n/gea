@@ -67,20 +67,28 @@ pub async fn create(
     emit: &mut Emit,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
+    let api = support::api(rt);
+    // Looked up first, so a target nothing has is named as typed rather than as the server's
+    // answer to the tag.
+    if let Some(target) = &a.target {
+        resolve::commit_of(&api, &slug, target).await?;
+    }
     let option = CreateTagOption {
         tag_name: a.tag.to_string(),
         target: a.target.as_ref().map(ToString::to_string),
         message: a.message.clone(),
     };
-    let tag = support::api(rt).repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(
-        |e| match a.target.as_ref().filter(|_| resolve::is_missing(&e)) {
-            // The new tag cannot be missing; what is, is the ref it would point at.
-            Some(target) => {
-                resolve::retarget_missing(e, resolve::ref_kind(target.as_str()), target, &slug)
-            }
-            None => e,
-        },
-    )?;
+    let tag = api.repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(|e| {
+        if matches!(e.kind(), ErrorKind::Conflict { .. }) {
+            e.with_hint(format!(
+                "{} already exists: `gea tag view {}`",
+                a.tag,
+                support::shell_quote(a.tag.as_str())
+            ))
+        } else {
+            e
+        }
+    })?;
     let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
     emit.done(&format!("Created {kind} {} of {slug}", tag.name));
     emit.one_text(&tag, |term| tag_view(&tag, term))
