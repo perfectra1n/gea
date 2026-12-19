@@ -27,11 +27,10 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateKeyOption, DeployKey};
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 use gitea_core::types::ids::KeyId;
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -118,28 +117,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List => {
-                let cap = support::item_cap(globals);
-                let (keys, total) = if globals.paginate {
-                    let q = gitea_client::query::RepoListKeysQuery::default();
-                    let keys =
-                        support::drain(api.repo().list_keys(&slug.owner, &slug.name, &q), cap)
-                            .await?;
-                    let n = keys.len() as u64;
-                    (keys, Some(n))
-                } else {
-                    let q = gitea_client::query::RepoListKeysQuery::default();
-                    let (keys, info) = api
-                        .repo()
-                        .list_keys_page(
-                            &slug.owner,
-                            &slug.name,
-                            &q,
-                            Paging { limit: cap, per_page: None },
-                        )
-                        .await?;
-                    (keys, info.total_count)
-                };
-                emit.list(&keys, Shown::counted("deploy keys").total(total), |table| {
+                let q = gitea_client::query::RepoListKeysQuery::default();
+                let ops = api.repo();
+                let keys = support::fetch(
+                    globals,
+                    None,
+                    ops.list_keys(&slug.owner, &slug.name, &q),
+                    |p| ops.list_keys_page(&slug.owner, &slug.name, &q, p),
+                )
+                .await?;
+                let shown = keys.counted("deploy keys");
+                let keys = keys.items;
+                emit.list(&keys, shown, |table| {
                     table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
                     for k in &keys {
                         table.row([
@@ -347,17 +336,21 @@ mod tests {
             crate::cmd::support::FieldTable::Ignored,
             &crate::output::Term::piped(),
             |emit| {
-                emit.list(&keys, Shown::counted("deploy keys").total(Some(2)), |table| {
-                    table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
-                    for k in &keys {
-                        table.row([
-                            k.id.to_string(),
-                            k.title.clone(),
-                            access(k).to_owned(),
-                            k.fingerprint.clone(),
-                        ]);
-                    }
-                })
+                emit.list(
+                    &keys,
+                    crate::cmd::support::Shown::counted("deploy keys").total(Some(2)),
+                    |table| {
+                        table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
+                        for k in &keys {
+                            table.row([
+                                k.id.to_string(),
+                                k.title.clone(),
+                                access(k).to_owned(),
+                                k.fingerprint.clone(),
+                            ]);
+                        }
+                    },
+                )
             },
         );
         insta::assert_snapshot!(out);
