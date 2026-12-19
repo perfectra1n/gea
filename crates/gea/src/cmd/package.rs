@@ -298,7 +298,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     // Checked before the runtime, so a typo in a path is a usage error before any credential.
     let uploads = match &args.command {
-        Cmd::Upload(a) => upload_files(&a.files)?,
+        Cmd::Upload(a) => {
+            // Refused before any request (the client refuses each registry write too): Gitea
+            // reads `Sudo` only on /api/v1, so the upload would be the token owner's, and a
+            // partial run under --sudo would print a retry that fails the same way.
+            if let Some(user) = &globals.sudo {
+                return Err(usage(format!(
+                    "package upload does not take --sudo: Gitea's package registry acts as the \
+                     token's own user, not {}; run it with their own token instead",
+                    defang_line(user)
+                )));
+            }
+            upload_files(&a.files)?
+        }
         Cmd::List(_)
         | Cmd::View(_)
         | Cmd::Files(_)
@@ -463,9 +475,15 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     let _ = writeln!(
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
-         List its files with `gea package files {} {}`.",
+         List its files with `gea package files {} {} --type {}{}`.",
         word(&p.name),
-        word(&p.version)
+        word(&p.version),
+        word(&p.r#type),
+        p.owner
+            .as_ref()
+            .filter(|u| !u.login.is_empty())
+            .map(|u| format!(" --owner {}", word(&u.login)))
+            .unwrap_or_default()
     );
     o
 }
@@ -1533,8 +1551,12 @@ fn explain_missing(
     version: Option<&str>,
     r#type: Option<&str>,
 ) -> Error {
-    if !e.is_not_found() {
-        return e;
+    match &*e.kind {
+        // The route itself is missing (an older Gitea, or the registry switched off): not a
+        // missing package.
+        ErrorKind::RouteNotFound { .. } => return explain(e, owner),
+        _ if !e.is_not_found() => return e,
+        _ => {}
     }
     let what = match (version, r#type) {
         (Some(v), Some(t)) => format!("{name} {v} ({t})"),
@@ -1542,7 +1564,8 @@ fn explain_missing(
         _ => name.to_owned(),
     };
     e.with_hint(format!(
-        "{owner} has no package {what}. Check the user or organization name, then run `gea package list {owner}`."
+        "{owner} has no package {what}. Check the user or organization name, then run `gea package list {}`.",
+        word(owner)
     ))
 }
 

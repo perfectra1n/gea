@@ -527,6 +527,7 @@ async fn create(
         OwnerScope::Global => api.admin().create_hook(&body).await?,
     };
     emit.done(&format!("created webhook {} on {}", hook.id, target));
+    warn_if_name_dropped(args.name.as_ref(), &hook);
     emit.one(&hook, |t| detail(t, &hook, Url::Redacted, instance_of(api)))
 }
 
@@ -597,6 +598,7 @@ async fn edit(
         OwnerScope::Global => api.admin().edit_hook(args.id.get(), &body).await?,
     };
     emit.done(&format!("updated webhook {}", hook.id));
+    warn_if_name_dropped(args.name.as_ref(), &hook);
     emit.one(&hook, |t| detail(t, &hook, Url::Redacted, instance_of(api)))
 }
 
@@ -778,6 +780,21 @@ fn history_notes(
             term,
             "note: -f secret=… puts the secret in your shell history; prefer --secret-file",
         );
+    }
+}
+
+/// A `--name` the server did not keep: a Gitea from before hook names drops the unknown key
+/// without a word, so the hook it answers with is checked rather than the request trusted.
+fn warn_if_name_dropped(sent: Option<&HookName>, hook: &Hook) {
+    if let Some(name) = sent
+        && hook.name != name.as_str()
+    {
+        crate::cmd::support::warn(&format!(
+            "warning: webhook {} came back without the name {}; this Gitea may not support hook \
+             names (`gea nodeinfo` shows its version)",
+            hook.id,
+            crate::output::table::defang_line(name.as_str())
+        ));
     }
 }
 
