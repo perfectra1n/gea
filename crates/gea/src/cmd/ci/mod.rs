@@ -33,8 +33,6 @@ pub(crate) mod target;
 mod view;
 mod watch;
 
-use std::io::Write;
-
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
@@ -46,7 +44,7 @@ use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -207,33 +205,34 @@ pub struct RerunArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so `gea ci --json` needs no host, no token and no network.
-    if emit::discover(globals, fields_for(args.command.as_ref()))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(args.command.as_ref()))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
         match &args.command {
-            None => status(&rt, globals, &api, &args.status).await,
-            Some(Cmd::Status(a)) => status(&rt, globals, &api, a).await,
-            Some(Cmd::Logs(a)) => logs::run(&rt, globals, &api, a).await,
-            Some(Cmd::Watch(a)) => watch::run(&rt, globals, &api, a).await,
-            Some(Cmd::Rerun(a)) => rerun(&rt, globals, &api, a).await,
+            None => status(rt, emit, globals, &api, &args.status).await,
+            Some(Cmd::Status(a)) => status(rt, emit, globals, &api, a).await,
+            Some(Cmd::Logs(a)) => logs::run(rt, emit, globals, &api, a).await,
+            Some(Cmd::Watch(a)) => watch::run(rt, emit, globals, &api, a).await,
+            Some(Cmd::Rerun(a)) => rerun(rt, emit, globals, &api, a).await,
         }
     })
 }
 
 /// Which generated field table `--json` validates against. Only `status` prints a document;
 /// `logs` is a text pump and `watch`/`rerun` end in `status`'s human view.
-fn fields_for(cmd: Option<&Cmd>) -> Fields {
+fn fields_for(cmd: Option<&Cmd>) -> FieldTable {
     match cmd {
         None | Some(Cmd::Status(_)) => RUN_FIELDS,
-        Some(Cmd::Logs(_)) => Fields::None(crate::cmd::run::LOGS_ARE_TEXT),
+        Some(Cmd::Logs(_)) => FieldTable::None(crate::cmd::run::LOGS_ARE_TEXT),
         // It ends in `status`'s view, whose document `--jq` can still reach.
         Some(Cmd::Watch(_)) => {
-            Fields::None("`ci watch` takes no field list (`gea ci status --json` does)")
+            FieldTable::None("`ci watch` takes no field list (`gea ci status --json` does)")
         }
-        Some(Cmd::Rerun(_)) => Fields::Prose("`ci rerun` prints the next command, not a document"),
+        Some(Cmd::Rerun(_)) => {
+            FieldTable::Prose("`ci rerun` prints the next command, not a document")
+        }
     }
 }
 
@@ -363,11 +362,17 @@ fn no_runs_message(
 
 // ----------------------------------------------------------------------------------- status
 
-async fn status(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StatusArgs) -> Result<()> {
+async fn status(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &StatusArgs,
+) -> Result<()> {
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
-    report(rt, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
+    report(rt, emit, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
 }
 
 /// Print the status view (or `--json`) for `selected`, and turn it into the exit code.
@@ -379,8 +384,10 @@ async fn status(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StatusArgs
 /// `selected` that a newer one superseded is marked as such in the human view and ignored by
 /// both. An empty `selected` is success: a listing with nothing in it is not an error, and
 /// gating on "CI looked at this commit" is `gea ci watch`'s job.
+#[allow(clippy::too_many_arguments, reason = "the status view needs every one of them")]
 pub(crate) async fn report(
     rt: &Runtime,
+    emit: &mut Emit<'_>,
     globals: &GlobalOpts,
     api: &Api,
     resolved: &Resolved,
@@ -388,17 +395,15 @@ pub(crate) async fn report(
     selected: &[&ActionWorkflowRun],
     workflow: Option<&str>,
 ) -> Result<()> {
-    let machine = globals.wants_machine_output();
+    let machine = emit.machine();
     // The waiting diagnosis costs requests and only the human view prints it.
     let mut views = view::gather(api, &resolved.slug, selected, !machine).await?;
     view::mark_superseded(&mut views, runs, workflow);
     if machine {
-        emit::list(rt, globals, listing(selected)?, |_| {})?;
+        emit.json(selected)?;
     } else {
         let next = view::next_verb(&views).map(|verb| hint(verb, resolved, globals));
-        let mut out = support::writer(globals)?;
-        out.write_all(view::render(resolved, &views, rt.term(), next.as_deref()).as_bytes())?;
-        out.flush()?;
+        emit.text(&view::render(resolved, &views, rt.term(), next.as_deref()))?;
     }
     if selected.is_empty() {
         no_runs(rt, api, resolved, runs, workflow).await;
@@ -406,21 +411,15 @@ pub(crate) async fn report(
     view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci))
 }
 
-/// The selected runs as `--json` prints them: the API's own objects, validated against
-/// [`RUN_FIELDS`].
-fn listing<'a>(selected: &[&ActionWorkflowRun]) -> Result<Listing<'a>> {
-    Ok(Listing {
-        fields: RUN_FIELDS,
-        value: support::to_value(selected)?,
-        count: selected.len(),
-        total: None,
-        noun: "runs",
-    })
-}
-
 // ------------------------------------------------------------------------------------ rerun
 
-async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
+async fn rerun(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RerunArgs,
+) -> Result<()> {
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
@@ -432,9 +431,7 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
     // The reruns that went through are worth watching even when another was refused, or the
     // token or the connection failed on a later one.
     if reruns.reran > 0 {
-        let mut out = support::writer(globals)?;
-        writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
-        out.flush()?;
+        emit.line(&format!("next: {}", hint("watch", &resolved, globals)))?;
     }
     if reruns.into_result(&resolved, repo_flag(&resolved, globals, FollowUp::Ci))? == 0 {
         support::warn(&format!(
