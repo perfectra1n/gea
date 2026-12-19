@@ -711,6 +711,56 @@ fn login_flags_are_saved_only_on_success() {
         .stderr(contains("cannot be configured"));
 }
 
+/// `--create-token` needs a password to mint with; without `--with-password` it is a usage
+/// error, and without a terminal the account must be named with `--login`.
+#[test]
+fn create_token_is_refused_before_the_network_when_something_is_missing() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--create-token"])
+        .assert()
+        .code(2)
+        .stderr(contains("--with-password"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .write_stdin("pw\n")
+        .assert()
+        .code(2)
+        .stderr(contains("--login"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .args(["--login", "ada", "--token-name", " "])
+        .assert()
+        .code(2)
+        .stderr(contains("token name"));
+    // Nothing was written: no login happened.
+    assert!(!dir.path().join("hosts.toml").exists());
+}
+
+/// Bug this prevents: `--scope` (the spelling `user token create` uses) being rejected, or one of
+/// the two spellings silently dropping the other's values.
+#[test]
+fn scope_and_scopes_are_one_repeatable_flag() {
+    let dir = tmp();
+    // No network is reached: the default-scope note and the scope parsing happen first, and the
+    // password read fails on an empty pipe.
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .args(["--login", "ada", "--scope", "read:user", "--scopes", "read:issue,read:repository"])
+        .write_stdin("")
+        .assert()
+        .code(2)
+        .stderr(contains("no --scope given").not())
+        .stderr(contains("printf"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .args(["--login", "ada"])
+        .write_stdin("")
+        .assert()
+        .code(2)
+        .stderr(contains("no --scope given; the token gets write:activitypub"));
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `gea alias set X '<command>'` then `gea X`.

@@ -461,6 +461,107 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
     no_token_anywhere(&status, &inst.token, "gea auth status after logout");
 }
 
+/// Run `gea` with `stdin` piped in and this test's configuration, the way [`Instance::gea_env`]
+/// runs it otherwise. For the commands that read a password from a pipe.
+fn gea_stdin(inst: &gea_itest::Instance, env: &[(&str, &str)], stdin: &str, args: &[&str]) -> Run {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = Command::new(gea_itest::gea_bin());
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in inst.child_env() {
+        cmd.env(k, v);
+    }
+    for k in gea_itest::Instance::HOSTILE_ENV {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("the gea binary should be executable");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin was piped")
+        .write_all(stdin.as_bytes())
+        .expect("writing to gea's stdin");
+    let out = child.wait_with_output().expect("gea should finish");
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// `--with-password --create-token`: a password becomes a stored token with exactly the scopes
+/// asked for. The proofs are the server's: the token authenticates as the account (`api /user`),
+/// and a write its scopes do not cover is refused with a 403, which no mock could show.
+#[test]
+fn a_password_mints_a_working_scoped_token() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["auth login", "auth status"], hits: ["userCreateToken", "userGetCurrent"]);
+
+    let name = format!("minter{}", std::process::id());
+    let password = "gea-itest-minter-3";
+    let (code, body) = inst.api(
+        "POST",
+        "admin/users",
+        Some(&format!(
+            r#"{{"username":"{name}","email":"{name}@example.invalid","password":"{password}","must_change_password":false}}"#
+        )),
+    );
+    assert!((200..300).contains(&code) || code == 422, "could not create {name}: {code}: {body}");
+
+    let cfg = Config::new("mint");
+    let mut env = cfg.env();
+    // Nothing but the minted token may authenticate what follows.
+    env.push(("GEA_TOKEN", ""));
+    let login = |extra: &[&str], stdin: &str| {
+        let mut args = vec![
+            "auth",
+            "login",
+            "--host",
+            inst.base_url.as_str(),
+            "--with-password",
+            "--create-token",
+            "--login",
+            name.as_str(),
+        ];
+        args.extend_from_slice(extra);
+        gea_stdin(inst, &env, stdin, &args)
+    };
+
+    let first =
+        login(&["--scope", "read:repository", "--scope", "read:user"], &format!("{password}\n"));
+    first.assert_ok("gea auth login --with-password --create-token");
+    first.assert_says(&format!("as {name}"));
+    first.assert_says("Created token gea-");
+    // The token is stored, never printed: no 40-hex-digit word on either stream.
+    let hexy = |text: &str| text.split(|c: char| !c.is_ascii_hexdigit()).any(|w| w.len() == 40);
+    assert!(!hexy(&first.stdout) && !hexy(&first.stderr), "a token-shaped value was printed");
+
+    let status = inst.gea_env(Path::new("."), &env, ["auth", "status", "--json", "login,scopes"]);
+    status.assert_ok("gea auth status --json");
+    let row = &status.json()[0];
+    assert_eq!(row["login"].as_str(), Some(name.as_str()), "{row}");
+    assert_eq!(row["scopes"], serde_json::json!(["read:repository", "read:user"]), "{row}");
+
+    let me = inst.gea_env(Path::new("."), &env, ["api", "/user"]);
+    me.assert_ok("gea api /user with the minted token");
+    assert_eq!(me.json()["login"].as_str(), Some(name.as_str()));
+    let write =
+        inst.gea_env(Path::new("."), &env, ["api", "-X", "POST", "/user/repos", "-f", "name=x"]);
+    assert_eq!(write.code, Some(4), "a write outside the scopes must be refused: {}", write.stderr);
+
+    // A second login names its token by the second, so it does not collide with the first.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    login(&[], &format!("{password}\n")).assert_ok("a second --create-token login");
+
+    let wrong = login(&[], "not-the-password\n");
+    assert_eq!(wrong.code, Some(4), "a wrong password: {}", wrong.stderr);
+
+    inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
+}
+
 /// The claim `--header` and `config set headers` make: the header reaches the server, on every
 /// request, from the setting alone.
 ///
