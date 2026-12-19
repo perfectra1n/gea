@@ -54,7 +54,7 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -1026,7 +1026,7 @@ impl FakeTransport {
         assert!(!replies.is_empty(), "on_sequence needs at least one reply");
         let n = Mutex::new(0usize);
         self.on_fn(method, path, move |_| {
-            let mut i = n.lock().expect("fake transport counter");
+            let mut i = n.lock().unwrap_or_else(PoisonError::into_inner);
             let idx = (*i).min(replies.len() - 1);
             *i += 1;
             replies[idx].clone()
@@ -1042,11 +1042,11 @@ impl FakeTransport {
 
     /// Everything that was requested, in order.
     pub fn calls(&self) -> Vec<RecordedCall> {
-        self.calls.lock().expect("fake transport call log").clone()
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn call_count(&self) -> usize {
-        self.calls.lock().expect("fake transport call log").len()
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// Calls matching a `(method, path)` pair, which is what most assertions want.
@@ -1085,7 +1085,7 @@ impl Transport for FakeTransport {
                 _ => None,
             },
         };
-        self.calls.lock().expect("fake transport call log").push(call.clone());
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).push(call.clone());
 
         let reply = self
             .routes

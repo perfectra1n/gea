@@ -711,23 +711,23 @@ impl Hosts {
     /// under the name it is saved as; a new one is saved as [`HostKey::parse`] spells it.
     pub fn add_host(&mut self, input: &str) -> Result<&mut HostEntry> {
         let saved = self.resolve(input)?.map(|h| h.name.clone());
+        let at = saved.and_then(|name| self.data.hosts.iter().position(|h| h.name == name));
         self.dirty = true;
-        let name = match saved {
-            Some(name) => name,
+        let pos = match at {
+            Some(pos) => pos,
             None => {
                 let entry = HostEntry::from_input(input)?;
-                let name = entry.name.clone();
-                self.data.hosts.push(entry);
                 // Sorted so the file's diff is stable across `auth login` runs.
                 self.data.hosts.sort_by(|a, b| a.name.cmp(&b.name));
-                name
+                let pos = self.data.hosts.partition_point(|h| h.name < entry.name);
+                self.data.hosts.insert(pos, entry);
+                pos
             }
         };
         if self.data.active.is_none() {
-            self.data.active = Some(name.clone());
+            self.data.active = Some(self.data.hosts[pos].name.clone());
         }
         self.settle_active();
-        let pos = self.data.hosts.iter().position(|h| h.name == name).expect("just inserted");
         Ok(&mut self.data.hosts[pos])
     }
 
@@ -1366,6 +1366,24 @@ mod tests {
                 assert!(!e.contains(fragment), "{e}");
             }
         }
+    }
+
+    /// `add_host` hands back the host it was asked for, keeps the list sorted, and adds nothing
+    /// for a host it already has; the first host added becomes active.
+    #[test]
+    fn add_host_returns_its_host_in_a_sorted_list_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        for input in ["m.example", "z.example", "a.example", "m.example"] {
+            let name = h.add_host(input).unwrap().name.to_string();
+            assert!(name.contains(input), "{input} -> {name}");
+        }
+        let names: Vec<String> = h.hosts().iter().map(|e| e.name.to_string()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert_eq!(names.len(), 3);
+        assert!(h.active().unwrap().is_some_and(|a| a.as_str().contains("m.example")));
     }
 
     #[test]
