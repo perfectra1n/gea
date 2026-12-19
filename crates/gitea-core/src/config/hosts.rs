@@ -68,8 +68,9 @@ use crate::types::TypedUrl;
 /// [`HostKey::parse`] reads it, `git.example.org` — the name gea used for it, and filed its
 /// credentials under, before saved names were kept as written, so they are still found —
 /// and [`Hosts::load_at`] warns, once, to remove them from the file; any write saves it so. One
-/// that does not read as a host, where nothing can say where the credentials end, is kept as
-/// written and printed masked, and [`Hosts::resolve`] selects it by that masked form.
+/// that does not read as a host, where nothing can say where the credentials end, or that without
+/// them names an instance another entry is saved for (renamed, the two would be one name), is
+/// kept as written and printed masked, and [`Hosts::resolve`] selects it by that masked form.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostKey(String);
 
@@ -525,13 +526,42 @@ impl Hosts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
         };
-        // Credentials in a name, saved or `active`: left out, with one warning per name, masked.
+        // A saved name with credentials in it that, without them, names an instance another
+        // entry is saved for is kept as written: renamed, the two would be one name, which
+        // every lookup and every removal would take for both.
+        let mut kept: Vec<HostKey> = Vec::new();
+        for (i, h) in data.hosts.iter().enumerate() {
+            let Some(clean) = h.name.without_credentials() else { continue };
+            let mut others = data.hosts.iter().enumerate().filter(|(j, _)| *j != i);
+            let Some((_, other)) =
+                others.find(|(_, o)| o.name.same_host(clean.as_str(), HostPart::Site))
+            else {
+                continue;
+            };
+            let masked = h.name.to_string();
+            warnings.push(ErrorKind::SavedHostName {
+                problem: format!(
+                    "hosts.toml saves the host '{masked}' with credentials in its name, and \
+                     without them it names the instance '{}' is saved for; gea keeps it as \
+                     written",
+                    other.name.as_read()
+                ),
+                fix: SavedNameFix::RemoveCredentialsOrEntry {
+                    masked,
+                    path: path.to_owned(),
+                    logout: selecting_logouts(&data.hosts, h),
+                },
+            });
+            kept.push(h.name.clone());
+        }
+        // Credentials in any other name, saved or `active`: left out, with one warning per name,
+        // masked. `active` naming a name kept as written still names it.
         let mut warned: Vec<HostKey> = Vec::new();
         let names = data.hosts.iter_mut().map(|h| &mut h.name).chain(data.active.as_mut());
-        for name in names {
+        for name in names.filter(|n| !kept.contains(n)) {
             let Some(clean) = name.without_credentials() else { continue };
             if !warned.contains(&clean) {
-                let masked = crate::http::redact::typed(name.as_str());
+                let masked = name.to_string();
                 warnings.push(ErrorKind::SavedHostName {
                     problem: format!(
                         "hosts.toml saves the host '{masked}' with credentials in its name; gea \
@@ -549,12 +579,22 @@ impl Hosts {
         }
         for h in &data.hosts {
             if let Err(e) = HostKey::parse(h.name.as_str()) {
+                // Printed masked and alike with another, it cannot be selected: the file it is in
+                // is what to change.
+                let fix = match selecting_logouts(&data.hosts, h) {
+                    logout if logout.is_empty() => SavedNameFix::RemoveCredentialsOrEntry {
+                        masked: h.name.to_string(),
+                        path: path.to_owned(),
+                        logout,
+                    },
+                    logout => SavedNameFix::LogOut(logout),
+                };
                 warnings.push(ErrorKind::SavedHostName {
                     problem: format!(
                         "{e}; hosts.toml saves a host by that name, which only that exact name \
                          selects"
                     ),
-                    fix: SavedNameFix::LogOut(logout_commands(h)),
+                    fix,
                 });
             }
         }
@@ -681,28 +721,29 @@ impl Hosts {
         Ok(&mut self.data.hosts[pos])
     }
 
-    /// Removes a host and everything under it. Moves `active` on if it named this host, however
+    /// Removes a host, the one entry saved under `key`, and everything under it. Moves `active` on if it named this host, however
     /// it spells it, so the file can never reference a host that is gone: to another name saved
     /// for the same instance when there is one ([`HostKey::same_host`]), the instance that was
     /// in use, else to the first host left.
     pub fn remove_host(&mut self, key: &HostKey) -> bool {
+        // The one entry `key` names, as [`Hosts::get`] finds it, never every entry written with
+        // that name: removing a host is how one of two of them is logged out.
+        let Some(pos) = self.data.hosts.iter().position(|h| &h.name == key) else {
+            return false;
+        };
         let was_active = matches!(self.active(), Ok(Some(a)) if a == key);
-        let before = self.data.hosts.len();
-        self.data.hosts.retain(|h| &h.name != key);
-        let removed = self.data.hosts.len() != before;
-        if removed {
-            self.dirty = true;
-            if was_active {
-                let hosts = &self.data.hosts;
-                let next = hosts
-                    .iter()
-                    .find(|h| h.name.same_host(key.as_str(), HostPart::Site))
-                    .or_else(|| hosts.first());
-                self.data.active = next.map(|h| h.name.clone());
-            }
-            self.settle_active();
+        self.data.hosts.remove(pos);
+        self.dirty = true;
+        if was_active {
+            let hosts = &self.data.hosts;
+            let next = hosts
+                .iter()
+                .find(|h| h.name.same_host(key.as_str(), HostPart::Site))
+                .or_else(|| hosts.first());
+            self.data.active = next.map(|h| h.name.clone());
         }
-        removed
+        self.settle_active();
+        true
     }
 
     /// The saved host `active` names, under its saved name, however `active` spells it
@@ -1017,15 +1058,7 @@ impl Hosts {
     /// is `shown`: what the commands gea prints for it carry. `None` when no host, or more
     /// than one, prints so.
     fn shown_as(&self, shown: &str) -> Option<&HostEntry> {
-        let mut found = self
-            .data
-            .hosts
-            .iter()
-            .filter(|h| h.name.holds_credentials() && h.name.to_string() == shown);
-        match (found.next(), found.next()) {
-            (Some(h), None) => Some(h),
-            _ => None,
-        }
+        shown_as(&self.data.hosts, shown)
     }
 
     /// The saved host `seen` names, however either is spelled: `seen` (a remote's host, git's
@@ -1093,6 +1126,26 @@ impl Hosts {
     fn unknown_host(&self, given: &str) -> Error {
         Error::new(ErrorKind::UnknownHost { given: given.to_owned(), known: self.known() })
     }
+}
+
+/// [`Hosts::shown_as`], over `hosts`.
+fn shown_as<'a>(hosts: &'a [HostEntry], shown: &str) -> Option<&'a HostEntry> {
+    let mut found =
+        hosts.iter().filter(|h| h.name.holds_credentials() && h.name.to_string() == shown);
+    match (found.next(), found.next()) {
+        (Some(h), None) => Some(h),
+        _ => None,
+    }
+}
+
+/// [`logout_commands`] for `entry`, one of `hosts`, when they select it: always, unless its name
+/// holds credentials and is printed masked alike with another's, which nothing typed can tell
+/// apart. Empty then.
+fn selecting_logouts(hosts: &[HostEntry], entry: &HostEntry) -> Vec<String> {
+    if entry.name.holds_credentials() && shown_as(hosts, &entry.name.to_string()).is_none() {
+        return Vec::new();
+    }
+    logout_commands(entry)
 }
 
 /// [`logout_commands`] in a sentence: each in backticks, `` and ``-joined.
@@ -1716,6 +1769,108 @@ mod tests {
         h.save().unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(!after.contains("s3cr3tT0k"), "a write leaves them out: {after}");
+    }
+
+    /// Bug this prevents: a saved name with credentials in it renamed to the name it reads as
+    /// when another entry is already saved for that instance, so the two became one name: every
+    /// lookup reached whichever came first, and a logout of it removed both. The entry is kept
+    /// under its name as written, printed masked, and its one warning names both fixes: remove
+    /// the credentials, or log the entry out, by the masked name the logout selects it by.
+    #[test]
+    fn a_name_with_credentials_is_kept_when_without_them_it_is_another_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = "https://me:s3cr3tT0k@Git.Example.org/";
+        let path = dir.path().join(HOSTS_FILE);
+        let text = format!(
+            "active = \"{named}\"\n\n\
+             [[hosts]]\nname = \"{named}\"\nurl = \"https://git.example.org\"\n\
+             [[hosts.logins]]\nuser = \"me\"\n\n\
+             [[hosts]]\nname = \"git.example.org\"\nurl = \"https://git.example.org\"\n\
+             [[hosts.logins]]\nuser = \"you\"\n"
+        );
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        let said = format!("{warnings:?}{:?}{:?}", h.hosts(), h.known());
+        assert!(!said.contains("s3cr3tT0k"), "{said}");
+        let shown = "https://<redacted>@Git.Example.org/";
+        match warnings.as_slice() {
+            [ErrorKind::SavedHostName { problem, fix }] => {
+                assert!(problem.contains("'git.example.org'"), "{problem}");
+                assert_eq!(
+                    fix,
+                    &SavedNameFix::RemoveCredentialsOrEntry {
+                        masked: shown.to_owned(),
+                        path: path.clone(),
+                        logout: vec![format!("gea auth logout --host '{shown}' --login me")],
+                    }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(),
+            [named, "git.example.org"]
+        );
+        let env = super::super::MapEnv::new();
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), named, "active follows it");
+        assert_eq!(h.lookup("git.example.org").unwrap().as_str(), "git.example.org");
+        let key = h.lookup(shown).unwrap();
+        assert_eq!(key.as_str(), named);
+        assert!(h.remove_host(&key));
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), ["git.example.org"]);
+    }
+
+    /// Bug this prevents: two saved names with credentials in them that read as one host both
+    /// renamed to it, so they became one name, and removing it removed both. Neither is renamed;
+    /// each is warned about, masked. Printed alike, neither can be selected by what is printed,
+    /// so the fix is removing the credentials from the file; the instance is refused when it is
+    /// looked up, as any instance saved twice is.
+    #[test]
+    fn two_names_with_credentials_for_one_host_are_both_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["https://a:t0kenAAAA1@h.example", "https://b:t0kenBBBB2@h.example"];
+        let path = dir.path().join(HOSTS_FILE);
+        let text: String = names
+            .iter()
+            .map(|n| format!("[[hosts]]\nname = \"{n}\"\nurl = \"https://h.example\"\n\n"))
+            .collect();
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        let said = format!("{warnings:?}{:?}", h.hosts());
+        assert!(!said.contains("t0ken"), "{said}");
+        let fix = SavedNameFix::RemoveCredentialsOrEntry {
+            masked: "https://<redacted>@h.example".to_owned(),
+            path: path.clone(),
+            logout: Vec::new(),
+        };
+        let fixes: Vec<&SavedNameFix> = warnings
+            .iter()
+            .filter_map(|k| match k {
+                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fixes, [&fix, &fix], "{warnings:?}");
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
+        let e = h.lookup("h.example").expect_err("saved twice").to_string();
+        assert!(e.contains("hosts.toml has both") && !e.contains("t0ken"), "{e}");
+    }
+
+    /// Bug this prevents: removing a host removing every entry saved under its name, so a
+    /// logout of one of two entries written with the same name took both, and their logins.
+    #[test]
+    fn removing_a_host_removes_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(dir.path(), &["dup.example", "dup.example", "other.example"], None);
+        let mut h = Hosts::load_at(&path).unwrap();
+        let key = h.lookup("dup.example").unwrap();
+        assert!(h.remove_host(&key));
+        assert_eq!(
+            h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(),
+            ["dup.example", "other.example"]
+        );
     }
 
     /// Bug this prevents: a saved name with credentials in it that does not read as a host (so

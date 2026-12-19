@@ -301,6 +301,12 @@ pub enum SavedNameFix {
     /// one per login and the last taking the entry with it, or the one that removes an entry
     /// with no login.
     LogOut(Vec<String>),
+    /// The name carries credentials and is kept as written (without them it names an instance
+    /// another entry is saved for, or it does not read as a host): remove them from the name,
+    /// shown `masked`, in the file at `path`, or remove the entry with the `gea auth logout`
+    /// commands in `logout` (as [`SavedNameFix::LogOut`]'s). `logout` is empty when another
+    /// entry is printed alike, so no command can select this one.
+    RemoveCredentialsOrEntry { masked: String, path: PathBuf, logout: Vec<String> },
 }
 
 /// A single field-level complaint from a 422 response.

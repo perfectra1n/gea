@@ -1187,6 +1187,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("a token belongs in ")
                     .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
             ),
+        SavedHostName {
+            fix: SavedNameFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
+        } => {
+            let a = a.todo(
+                Line::text(format!("remove the credentials from `{masked}` in "))
+                    .and_literal(path.display().to_string()),
+            );
+            logout.iter().enumerate().fold(a, |a, (i, command)| {
+                let lead = if i == 0 { "or remove the entry with " } else { "and " };
+                a.todo(Line::text(lead).and_cmd(command.clone()))
+            })
+        }
         SavedHostName { fix: SavedNameFix::LogOut(commands), .. } => {
             commands.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
@@ -2442,6 +2454,20 @@ mod tests {
                 },
             },
             SavedHostName {
+                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
+                          credentials in its name, and without them it names the instance \
+                          'git.example.org' is saved for; gea keeps it as written"
+                    .into(),
+                fix: SavedNameFix::RemoveCredentialsOrEntry {
+                    masked: "https://<redacted>@git.example.org".into(),
+                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+                    logout: vec![
+                        "gea auth logout --host 'https://<redacted>@git.example.org' --login a"
+                            .into(),
+                    ],
+                },
+            },
+            SavedHostName {
                 problem: "\"not a host\" is not a usable host: contains a space; hosts.toml \
                           saves a host by that name, which only that exact name selects"
                     .into(),
@@ -2906,6 +2932,24 @@ mod tests {
             path: PathBuf::from("/h/hosts.toml"),
         });
         assert!(text.ends_with("gea auth login --host '[::1]:3000'"), "{text}");
+        let text = render_fix(SavedNameFix::RemoveCredentialsOrEntry {
+            masked: "https://<redacted>@git.example.org".into(),
+            path: PathBuf::from("/h/hosts.toml"),
+            logout: vec![
+                "gea auth logout --host 'https://<redacted>@git.example.org' --login a".into(),
+                "gea auth logout --host 'https://<redacted>@git.example.org' --login b".into(),
+            ],
+        });
+        assert!(!text.contains("gea --help"), "{text}");
+        assert!(
+            text.ends_with(
+                "what to do:\n  remove the credentials from `https://<redacted>@git.example.org` \
+                 in /h/hosts.toml\n  or remove the entry with \
+                 gea auth logout --host 'https://<redacted>@git.example.org' --login a\n  \
+                 and gea auth logout --host 'https://<redacted>@git.example.org' --login b"
+            ),
+            "{text}"
+        );
         let text = render_fix(SavedNameFix::LogOut(vec![
             "gea auth logout --host 'not a host' --login alice".into(),
             "gea auth logout --host 'not a host' --login bob".into(),

@@ -282,6 +282,39 @@ fn a_masked_name_that_is_not_a_host_is_logged_out_as_printed() {
     assert!(!after.contains("h.example"), "{after}");
 }
 
+/// Bug this prevents: a saved name with credentials renamed onto another entry's name, so both
+/// answered to one name and one logout removed both. The credential name is kept, printed
+/// masked; its warning names the file and the logout that removes it alone, which does.
+#[test]
+fn a_name_with_credentials_colliding_with_another_entry_is_logged_out_alone() {
+    let dir = tmp();
+    with_saved_hosts(
+        dir.path(),
+        &[
+            ("http://me:N4m3T0k3n@localhost:1", "http://localhost:1"),
+            ("localhost:1", "http://localhost:1"),
+        ],
+        None,
+    );
+    let shown = "http://<redacted>@localhost:1";
+    let out =
+        cmd(dir.path()).args(["auth", "status", "--json", "host"]).output().expect("gea runs");
+    let (stdout, stderr) =
+        (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!format!("{stdout}{stderr}").contains("N4m3T0k3n"), "{stdout}{stderr}");
+    let fix = format!(
+        "what to do:\n  remove the credentials from `{shown}` in {}\n  or remove the entry with \
+         gea auth logout --host '{shown}' --login perf3ct\n",
+        dir.path().join("hosts.toml").display()
+    );
+    assert!(stderr.contains(&fix), "{stderr}");
+
+    cmd(dir.path()).args(["auth", "logout", "--host", shown, "--yes"]).assert().success();
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!after.contains("N4m3T0k3n"), "{after}");
+    assert!(after.contains("name = \"localhost:1\""), "the other entry stays: {after}");
+}
+
 /// Bug this prevents: a token in a file every local account can read.
 ///
 /// Also covers the repair path: `Hosts::save` writes through a fresh 0600 temporary file plus

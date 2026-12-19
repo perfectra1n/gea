@@ -38,6 +38,7 @@ KeyringUnavailable           1
 CredFilePermissions          1
 SavedHostName                1
 SavedHostName                1
+SavedHostName                1
 TlsVerificationDisabled      1
 InsecureRedirectRefused      1
 NotAGitRepo                  1
