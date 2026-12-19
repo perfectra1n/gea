@@ -301,3 +301,16 @@ pub fn output_report(
     }
     report
 }
+
+/// The same helpers, with [`example::api`] at [`EXAMPLE`]: for the groups (`times`, `stopwatch`,
+/// `wiki`, `mirror`, `package`, `nodeinfo`) whose snapshots name that host.
+pub mod example {
+    pub use super::{as_json, emitted, listed, method, one_page, term};
+
+    /// An `Api` over a fake transport, at [`super::EXAMPLE`].
+    pub fn api(
+        fake: std::sync::Arc<gitea_core::http::transport::FakeTransport>,
+    ) -> gitea_client::Api {
+        super::api_at(super::EXAMPLE, fake)
+    }
+}

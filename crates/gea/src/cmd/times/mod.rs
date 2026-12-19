@@ -23,8 +23,6 @@
 //! * **Totals.** A timesheet's question is "how long did this take", which is a sum the API
 //!   never returns.
 
-pub(crate) mod porcelain;
-
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
@@ -252,7 +250,7 @@ async fn add(
         "Recorded {} on {slug}#{} for {}",
         duration::format(added.time),
         args.issue,
-        porcelain::dash(&added.user_name)
+        support::render::dash(&added.user_name)
     ));
     Ok(())
 }
@@ -272,8 +270,8 @@ async fn list(
     // `--total` has to sum every entry in scope, not the first page of them: a total that
     // silently covers 30 of 400 entries is worse than no total at all. So the default limit of
     // 30 is dropped, and only a `--limit` the user asked for out loud survives.
-    let take = if args.total { globals.limit } else { porcelain::item_limit(globals) }
-        .unwrap_or(usize::MAX);
+    let take =
+        if args.total { globals.limit } else { support::item_cap(globals) }.unwrap_or(usize::MAX);
 
     let times = if args.all {
         // `--all` reaches `/user/times`, which needs no repository — so repository resolution is
@@ -383,7 +381,7 @@ pub(crate) async fn collect(
     }
 
     let slug = scope.slug.clone().ok_or_else(|| {
-        porcelain::usage("tracked time in one repository needs a repository; pass -R owner/name")
+        support::usage("tracked time in one repository needs a repository; pass -R owner/name")
     })?;
     let mut out = Vec::new();
     match scope.issue {
@@ -449,8 +447,8 @@ pub(crate) fn fill_list(t: &mut Table, times: &[TrackedTime], qualified: bool) {
             entry.id.to_string(),
             issue_label(entry, qualified),
             duration::format_compact(entry.time),
-            porcelain::dash(&entry.user_name),
-            porcelain::when(entry.created),
+            support::render::dash(&entry.user_name),
+            support::render::when(entry.created),
         ]);
     }
 }
@@ -496,7 +494,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
         .delete_time(&slug.owner, &slug.name, args.issue.get(), args.id.get())
         .await
         .map_err(|e| explain_not_found(e, &slug.to_string()))?;
-    porcelain::note(rt.term(), &format!("Deleted entry {}", args.id));
+    support::note(rt.term(), &format!("Deleted entry {}", args.id));
     Ok(())
 }
 
@@ -513,7 +511,7 @@ async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) 
         .reset_time(&slug.owner, &slug.name, args.issue.get())
         .await
         .map_err(|e| explain_not_found(e, &slug.to_string()))?;
-    porcelain::note(rt.term(), &format!("Cleared the timesheet on {slug}#{}", args.issue));
+    support::note(rt.term(), &format!("Cleared the timesheet on {slug}#{}", args.issue));
     Ok(())
 }
 
@@ -539,17 +537,17 @@ pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::testing::example as testing;
     use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
-    use porcelain::testing;
     use std::sync::Arc;
 
     /// Two entries with **null** timestamps, deliberately.
     ///
-    /// `porcelain::when` renders in the reader's own zone, so a fixture with a real instant would
+    /// `support::render::when` renders in the reader's own zone, so a fixture with a real instant would
     /// snapshot differently in CI than on a developer's machine — a snapshot people re-accept
     /// without reading is worse than no snapshot. The formatting itself is pinned in UTC by
-    /// `porcelain::tests::a_real_timestamp_is_rendered_to_the_minute`.
+    /// `support::render::tests::a_real_timestamp_is_rendered_to_the_minute`.
     const ENTRIES: &str = r#"[
       {"id":7,"time":5100,"user_name":"alice","created":null,
        "issue":{"number":42,"title":"Make it faster",

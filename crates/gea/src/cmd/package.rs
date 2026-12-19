@@ -41,7 +41,6 @@ use gitea_model::Package;
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
-use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -235,12 +234,12 @@ pub(crate) fn fill_list(t: &mut Table, packages: &[Package]) {
     for p in packages {
         t.row([
             p.name.clone(),
-            porcelain::dash(&p.version),
-            porcelain::dash(&p.r#type),
-            porcelain::dash(
+            support::render::dash(&p.version),
+            support::render::dash(&p.r#type),
+            support::render::dash(
                 &p.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
             ),
-            porcelain::when(p.created_at),
+            support::render::when(p.created_at),
         ]);
     }
 }
@@ -305,20 +304,20 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     }
     let _ = writeln!(o, "{} {}", p.name, p.version);
     let _ = writeln!(o);
-    let _ = writeln!(o, "type      {}", porcelain::dash(&p.r#type));
+    let _ = writeln!(o, "type      {}", support::render::dash(&p.r#type));
     let _ = writeln!(
         o,
         "owner     {}",
-        porcelain::dash(p.owner.as_ref().map(|u| u.login.as_str()).unwrap_or(""))
+        support::render::dash(p.owner.as_ref().map(|u| u.login.as_str()).unwrap_or(""))
     );
     let _ = writeln!(
         o,
         "creator   {}",
-        porcelain::dash(p.creator.as_ref().map(|u| u.login.as_str()).unwrap_or(""))
+        support::render::dash(p.creator.as_ref().map(|u| u.login.as_str()).unwrap_or(""))
     );
-    let _ = writeln!(o, "linked to {}", porcelain::dash(repo));
-    let _ = writeln!(o, "created   {}", porcelain::when(p.created_at));
-    let _ = writeln!(o, "url       {}", porcelain::dash(&p.html_url));
+    let _ = writeln!(o, "linked to {}", support::render::dash(repo));
+    let _ = writeln!(o, "created   {}", support::render::when(p.created_at));
+    let _ = writeln!(o, "url       {}", support::render::dash(&p.html_url));
     let _ = writeln!(o);
     let _ = writeln!(
         o,
@@ -406,7 +405,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
         .delete_package_version(&owner, &found.r#type, &found.name, &found.version)
         .await
         .map_err(|e| explain(e, &owner))?;
-    porcelain::note(rt.term(), &format!("Deleted {} {} from {owner}", found.name, found.version));
+    support::note(rt.term(), &format!("Deleted {} {} from {owner}", found.name, found.version));
     Ok(())
 }
 
@@ -429,7 +428,7 @@ async fn owner_for(
     }
     if let Ok(ctx) = rt.repo(globals) {
         let owner = ctx.slug.owner.clone();
-        porcelain::note(
+        support::note(
             rt.term(),
             &format!(
                 "Showing packages for {owner} (owner of {}). Pass an owner to select another.",
@@ -439,7 +438,7 @@ async fn owner_for(
         return Ok(owner);
     }
     let me = api.user().get_current().await?.login;
-    porcelain::note(
+    support::note(
         rt.term(),
         &format!("Showing packages for {me}. Pass an owner to select another."),
     );
@@ -458,7 +457,7 @@ async fn fetch(
         q: name.map(str::to_owned),
         ..Default::default()
     };
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
+    let take = support::item_cap(globals).unwrap_or(usize::MAX);
     let mut stream = api.package().list_packages(owner, &query).take(take);
     let mut out = Vec::new();
     while let Some(item) = stream.next().await {
@@ -584,7 +583,7 @@ fn explain(e: Error, owner: &str) -> Error {
 fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
     let given = given.as_str();
     if !PackageType::from(given.trim().to_ascii_lowercase().as_str()).is_known() {
-        porcelain::note(
+        support::note(
             rt.term(),
             &format!(
                 "note: {given:?} is not a registry type this build knows; sending it anyway. \
@@ -608,7 +607,7 @@ fn shell_word(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use clap::{CommandFactory, Parser};
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;

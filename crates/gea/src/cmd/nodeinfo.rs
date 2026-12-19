@@ -390,7 +390,7 @@ fn explain(e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 

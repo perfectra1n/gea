@@ -57,6 +57,7 @@ pub mod fs;
 pub mod interact;
 pub mod machine;
 pub mod page;
+pub mod render;
 pub mod resolve;
 pub mod set_edit;
 pub mod size;
