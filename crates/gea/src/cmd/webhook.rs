@@ -87,17 +87,17 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List webhooks
-    List(Common),
+    List(CommonArgs),
     /// Create a webhook
-    Create(Create),
+    Create(CreateArgs),
     /// Show one webhook, with its whole configuration
-    View(One),
+    View(OneArgs),
     /// Change a webhook, leaving everything you did not name alone
-    Edit(Edit),
+    Edit(EditArgs),
     /// Delete a webhook
-    Delete(Delete),
+    Delete(DeleteArgs),
     /// Ask the server to deliver a synthetic push event (repository scope only)
-    Test(Test),
+    Test(TestArgs),
 }
 
 /// Which of the four collections to act on.
@@ -105,7 +105,7 @@ pub enum Cmd {
 /// `--repo` is not declared here: it is the global `-R/--repo`, and the repository scope is what
 /// you get when none of these is given.
 #[derive(Debug, Clone, ClapArgs)]
-pub struct Scope {
+pub struct ScopeArgs {
     /// Act on an organization's webhooks
     #[arg(long, value_name = "NAME", conflicts_with_all = ["user", "global"])]
     pub org: Option<String>,
@@ -120,32 +120,32 @@ pub struct Scope {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Common {
+pub struct CommonArgs {
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct One {
+pub struct OneArgs {
     /// The webhook's numeric id, as shown by `gea webhook list`
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Delete {
+pub struct DeleteArgs {
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
     #[command(flatten)]
     pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Test {
+pub struct TestArgs {
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     /// Pretend the push was to this ref
@@ -154,7 +154,7 @@ pub struct Test {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Create {
+pub struct CreateArgs {
     /// Where to POST the payload
     #[arg(long, value_name = "URL")]
     pub url: String,
@@ -191,11 +191,11 @@ pub struct Create {
     pub inactive: bool,
 
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Edit {
+pub struct EditArgs {
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
 
@@ -242,10 +242,10 @@ pub struct Edit {
     pub inactive: bool,
 
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
-impl Scope {
+impl ScopeArgs {
     /// The collection the flags name. Only the repository scope needs `git`, so `--global` works
     /// outside a checkout.
     fn resolve(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<OwnerScope> {
@@ -415,7 +415,7 @@ async fn delete(api: &Api, target: &OwnerScope, id: HookId) -> Result<()> {
 async fn create(
     api: &Api,
     target: &OwnerScope,
-    args: &Create,
+    args: &CreateArgs,
     mut config: BTreeMap<String, String>,
     emit: &mut Emit,
 ) -> Result<()> {
@@ -464,7 +464,7 @@ async fn create(
 async fn edit(
     api: &Api,
     target: &OwnerScope,
-    args: &Edit,
+    args: &EditArgs,
     auth: AuthChoice,
     ask: impl FnOnce() -> Result<EditAuthorization>,
     config: BTreeMap<String, String>,
@@ -557,7 +557,7 @@ enum AuthChoice {
 ///
 /// Refusing is what keeps a script that only meant to change the URL from silently removing the
 /// credential a receiver checks. Exit 2, naming both flags.
-fn authorization_for_edit(args: &Edit, may_prompt: bool) -> Result<AuthChoice> {
+fn authorization_for_edit(args: &EditArgs, may_prompt: bool) -> Result<AuthChoice> {
     match (&args.authorization_header, args.clear_authorization) {
         (Some(value), _) => Ok(AuthChoice::Decided(EditAuthorization::Send(value.clone()))),
         (None, true) => Ok(AuthChoice::Decided(EditAuthorization::Clear)),
@@ -641,8 +641,8 @@ mod tests {
     use gitea_core::http::transport::Canned;
     use std::sync::Arc;
 
-    fn scope(org: Option<&str>, user: bool, global: bool) -> Scope {
-        Scope { org: org.map(str::to_owned), user, global }
+    fn scope(org: Option<&str>, user: bool, global: bool) -> ScopeArgs {
+        ScopeArgs { org: org.map(str::to_owned), user, global }
     }
 
     fn repo_target() -> OwnerScope {
@@ -698,7 +698,7 @@ mod tests {
             Canned::json(201, r#"{"id":9,"type":"gitea","active":true,"events":["push"]}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Create {
+        let args = CreateArgs {
             url: "https://ci.example/hook".into(),
             kind: "gitea".into(),
             event: Vec::new(),
@@ -739,7 +739,7 @@ mod tests {
             Canned::json(201, r#"{"id":1}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Create {
+        let args = CreateArgs {
             url: "https://real.example/hook".into(),
             kind: "matrix".into(),
             event: vec!["push".into()],
@@ -793,7 +793,7 @@ mod tests {
             Canned::json(200, r#"{"id":4,"active":true}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Edit {
+        let args = EditArgs {
             id: HookId::new(4),
             url: Some("https://new.example".into()),
             content_type: None,
@@ -853,8 +853,8 @@ mod tests {
     }
 
     /// An `Edit` for hook 4 that changes only the URL, with the given auth flags.
-    fn url_only_edit(authorization_header: Option<&str>, clear_authorization: bool) -> Edit {
-        Edit {
+    fn url_only_edit(authorization_header: Option<&str>, clear_authorization: bool) -> EditArgs {
+        EditArgs {
             id: HookId::new(4),
             url: Some("https://new.example".into()),
             content_type: None,
@@ -871,7 +871,7 @@ mod tests {
     }
 
     /// The PATCH body `edit` sends for `args`, with `auth` resolved the way `run` resolves it.
-    async fn patch_for(args: &Edit) -> serde_json::Value {
+    async fn patch_for(args: &EditArgs) -> serde_json::Value {
         let fake = testing::on(
             FakeTransport::new(),
             "GET",
@@ -941,7 +941,7 @@ mod tests {
         #[derive(Debug, clap::Parser)]
         struct Harness {
             #[command(flatten)]
-            args: Edit,
+            args: EditArgs,
         }
         let err = <Harness as clap::Parser>::try_parse_from([
             "gea",
