@@ -37,6 +37,7 @@ use crate::cmd::support::resolve::{self, PrForBranch};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
+use crate::output::table::{defang_block, defang_line};
 use crate::runtime::Runtime;
 
 /// Gitea's default work-in-progress title prefixes.
@@ -187,12 +188,13 @@ pub fn add_wip(title: &str) -> String {
     if is_wip(title) { title.trim_start().to_owned() } else { format!("WIP: {}", title.trim()) }
 }
 
-/// The `NUMBER  TITLE  BRANCH  STATE  UPDATED` row shared by `pr list` and `pr status`.
+/// The `NUMBER  TITLE  BRANCH  STATE  UPDATED` row shared by `pr list` and `pr status`. The
+/// title and the branch are the author's text, defanged; the state is styled on purpose.
 pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
     vec![
         format!("#{}", pr.number),
-        pr.title.clone(),
-        pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default(),
+        defang_line(&pr.title),
+        defang_line(&pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default()),
         support::render::state_cell(term, PrState::from(pr)),
         support::render::ago(pr.updated_at.as_ref(), Blank::Empty),
     ]
@@ -218,12 +220,15 @@ pub fn requested_reviewers(pr: &PullRequest) -> Vec<String> {
 }
 
 /// The detail view, shared by `pr view` and the tail of `pr create`.
+///
+/// Everything the server sent (the title, names, branches, the body, the URL) is defanged, so an
+/// escape sequence in a title cannot reprogram the terminal it is shown on.
 pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     let bold = style_by_name("bold").unwrap_or_default();
     let dim = style_by_name("gray").unwrap_or_default();
     let mut out = String::new();
 
-    out.push_str(&paint(term, bold, &pr.title));
+    out.push_str(&paint(term, bold, &defang_line(&pr.title)));
     out.push_str(&paint(term, dim, &format!(" #{}", pr.number)));
     out.push('\n');
 
@@ -234,8 +239,11 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
         term,
         dim,
         &format!(
-            "{} • {author} wants to merge into {base} from {head} • +{} -{}\n",
+            "{} • {} wants to merge into {} from {} • +{} -{}\n",
             PrState::from(pr),
+            defang_line(&author),
+            defang_line(&base),
+            defang_line(&head),
             pr.additions,
             pr.deletions
         ),
@@ -269,7 +277,8 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     if !facts.is_empty() {
         let mut table = crate::output::table::Table::new(term);
         for (k, v) in facts {
-            table.row([k.to_owned(), v]);
+            let (k, v) = support::render::fact(k, v);
+            table.row([k, v]);
         }
         out.push('\n');
         out.push_str(&table.render_to_string());
@@ -280,7 +289,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
         if pr.body.trim().is_empty() {
             out.push_str(&paint(term, dim, "No description provided.\n"));
         } else {
-            for line in pr.body.lines() {
+            for line in defang_block(&pr.body).lines() {
                 out.push_str(&format!("  {line}\n"));
             }
         }
@@ -289,7 +298,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     out.push_str(&paint(
         term,
         dim,
-        &format!("\nView this pull request on the web: {}\n", pr.html_url),
+        &format!("\nView this pull request on the web: {}\n", defang_line(&pr.html_url)),
     ));
     out
 }
@@ -398,5 +407,29 @@ mod tests {
         assert_eq!(add_wip("add the thing"), "WIP: add the thing");
         // Idempotent: marking a draft twice must not produce `WIP: WIP: …`.
         assert_eq!(add_wip("WIP: add the thing"), "WIP: add the thing");
+    }
+
+    /// Bug this prevents: a pull request titled with an escape sequence (`\x1b]0;...\x07`
+    /// retitles the terminal window) reaching the terminal raw through `pr view` or `pr list`.
+    /// Every server string in the detail view and the list row is shown in caret notation.
+    #[test]
+    fn hostile_text_in_a_pull_request_is_defanged() {
+        use gitea_model::{Label, PrBranchInfo, User};
+        let evil = "\u{1b}]0;pwned\u{7}";
+        let pr = PullRequest {
+            title: format!("title {evil}"),
+            body: format!("body {evil}"),
+            html_url: format!("https://forge.test/{evil}"),
+            user: Some(User { login: format!("al{evil}"), ..User::default() }),
+            labels: vec![Label { name: format!("bug{evil}"), ..Label::default() }],
+            head: Some(PrBranchInfo { label: format!("feat{evil}"), ..PrBranchInfo::default() }),
+            base: Some(PrBranchInfo { r#ref: format!("main{evil}"), ..PrBranchInfo::default() }),
+            ..PullRequest::default()
+        };
+        let shown = detail(&pr, &Term::piped(), true);
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\u{7}'), "{shown:?}");
+        assert!(shown.contains("title ^[]0;pwned^G"), "{shown:?}");
+        let cells = row(&pr, &Term::piped()).join(" ");
+        assert!(!cells.contains('\u{1b}') && !cells.contains('\u{7}'), "{cells:?}");
     }
 }
