@@ -37,12 +37,13 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
 use crate::args::{YesArg, duration};
-use crate::cmd::times::porcelain::{self, Fields, Machine};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
-use crate::output::Term;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
-const MIRROR_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_PUSH_MIRROR);
+const MIRROR_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_PUSH_MIRROR);
 
 const LONG_ABOUT: &str = "\
 Manage push mirrors and sync existing pull mirrors.
@@ -145,58 +146,44 @@ pub struct SyncArgs {
 }
 
 impl Cmd {
-    fn fields(&self) -> Option<Fields> {
+    fn fields(&self) -> FieldTable {
         match self {
-            Self::List | Self::Add(_) | Self::Status => Some(MIRROR_FIELDS),
+            Self::List | Self::Add(_) | Self::Status => MIRROR_FIELDS,
             // Both are 204s.
-            Self::Delete(_) | Self::Sync(_) => None,
+            Self::Delete(_) | Self::Sync(_) => FieldTable::Ignored,
         }
     }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if let Some(fields) = args.command.fields()
-        && porcelain::discovery(globals, fields)?
-    {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
+        let mut emit = emit.bind(rt.term());
         match &args.command {
-            Cmd::List => list(&rt, &api, globals, &slug).await,
-            Cmd::Add(a) => add(&rt, &api, globals, &slug, a).await,
+            Cmd::List => list(&api, globals, &slug, &mut emit).await,
+            Cmd::Add(a) => add(&rt, &api, &slug, a, &mut emit).await,
             Cmd::Delete(a) => delete(&rt, &api, &slug, a).await,
             Cmd::Sync(a) => sync(&rt, &api, &slug, a).await,
-            Cmd::Status => status(&rt, &api, globals, &slug).await,
+            Cmd::Status => status(&api, globals, &slug, &mut emit).await,
         }
     })
 }
 
 // -------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit<'_>) -> Result<()> {
     let mirrors = fetch(api, globals, slug).await?;
-    let machine = Machine::compile(globals, MIRROR_FIELDS)?;
-    if mirrors.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            &format!(
-                "{slug} has no push mirrors. Add one with `gea mirror add <address>`. For a new pull mirror, use `gea repo create --mirror-from`."
-            ),
-        );
-    }
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&mirrors)?);
-    }
-
-    porcelain::print(globals, &render_list(rt.term(), &mirrors))?;
-    if mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
-        porcelain::note(
-            rt.term(),
+    let shown = Shown::counted("push mirrors").when_empty(format!(
+        "{slug} has no push mirrors. Add one with `gea mirror add <address>`. For a new pull mirror, use `gea repo create --mirror-from`."
+    ));
+    emit.list(&mirrors, shown, |t| fill_list(t, &mirrors))?;
+    if !emit.machine() && mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
+        emit.done(
             "A mirror with an ERROR is not retrying on its own schedule until the cause is fixed; \
              `gea mirror sync --push` retries now.",
         );
@@ -205,8 +192,7 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) ->
 }
 
 /// The `list` table.
-pub(crate) fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_list(t: &mut Table, mirrors: &[PushMirror]) {
     t.headers(["REMOTE", "ADDRESS", "INTERVAL", "ON COMMIT", "LAST SYNC", "ERROR"]);
     for m in mirrors {
         t.row([
@@ -218,7 +204,6 @@ pub(crate) fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
             porcelain::dash(&first_line(&m.last_error)),
         ]);
     }
-    porcelain::rendered_table(term, t, "push mirrors", None)
 }
 
 // --------------------------------------------------------------------------------------- add
@@ -226,9 +211,9 @@ pub(crate) fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
 async fn add(
     rt: &Runtime,
     api: &Api,
-    globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &AddArgs,
+    emit: &mut Emit<'_>,
 ) -> Result<()> {
     if let Some(warning) = credentials_in_address(&args.address) {
         porcelain::note(rt.term(), &warning);
@@ -267,10 +252,8 @@ async fn add(
             porcelain::dash(&mirror.interval)
         ),
     );
-    match Machine::compile(globals, MIRROR_FIELDS)? {
-        Some(m) => m.write(globals, rt.term(), porcelain::json_of(&mirror)?),
-        None => Ok(()),
-    }
+    // The note above is the human's answer; the document is a machine's.
+    if emit.machine() { emit.json(&mirror) } else { Ok(()) }
 }
 
 /// A warning when the address embeds credentials.
@@ -373,14 +356,14 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
 // ------------------------------------------------------------------------------------ status
 
-async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
+async fn status(
+    api: &Api,
+    globals: &GlobalOpts,
+    slug: &RepoSlug,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let (repo, mirrors) = status_state(api, globals, slug).await?;
-
-    if let Some(m) = Machine::compile(globals, MIRROR_FIELDS)? {
-        return m.write(globals, rt.term(), porcelain::json_of(&mirrors)?);
-    }
-
-    porcelain::print(globals, &render_status(rt.term(), slug, &repo, &mirrors))
+    emit.one_text(&mirrors, |term| render_status(term, slug, &repo, &mirrors))
 }
 
 /// The `status` detail view: the pull mirror (or the fact that there is none, and why one cannot
@@ -741,6 +724,10 @@ mod tests {
         );
     }
 
+    fn render_list(term: &Term, mirrors: &[PushMirror]) -> String {
+        testing::listed(term, mirrors, Shown::counted("push mirrors"), |t| fill_list(t, mirrors))
+    }
+
     #[test]
     fn the_list_table_renders_the_same_data_two_ways() {
         insta::assert_snapshot!("mirror_list_human", render_list(&testing::term(), &mirrors()));
@@ -754,7 +741,7 @@ mod tests {
             testing::as_json(
                 MIRROR_FIELDS,
                 "remote_name,remote_address,interval,sync_on_commit",
-                porcelain::json_of(&mirrors()).unwrap()
+                &mirrors()
             )
         );
     }
