@@ -168,8 +168,8 @@ pub struct Args {
     pub remote: Option<String>,
 }
 
-/// `create -w` opens the compare page for `-B` and `-H`, where the title and body are typed; the
-/// settings below would be lost there, so they are refused.
+/// `create -w` opens the compare page for `-B` and `-H` (`compare/{base}...{head}`, no query):
+/// the title and body are typed there, so every other flag would be lost and is refused.
 pub fn validate(args: &Args) -> Result<()> {
     if !args.web {
         return Ok(());
@@ -177,6 +177,9 @@ pub fn validate(args: &Args) -> Result<()> {
     support::refuse_uncarried(
         "the compare page, where only the branches carry over",
         &[
+            ("--title", args.title.is_some()),
+            ("-b/--body, -F/--body-file or -e/--editor", args.body.given()),
+            ("-f/--fill or --fill-first", args.fill || args.fill_first),
             ("-d/--draft", args.draft),
             ("-a/--assignee", !args.assignee.is_empty()),
             ("-l/--label", !args.label.is_empty()),
@@ -229,16 +232,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     // Found before the title and body are assembled (which may open the editor), so a typo is
     // refused before anyone types a description, and no pull request is opened.
-    let boards = if args.web {
-        Vec::new()
-    } else {
-        meta::find_boards(&api, &slug, &args.projects.projects).await?
-    };
-    let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
-
+    // `-w` needs only the branches: the title and body are typed on the page, so nothing is
+    // assembled for it (and `validate` refused every flag it could not carry).
     if args.web {
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
+    let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
+    let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
