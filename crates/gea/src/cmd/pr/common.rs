@@ -323,6 +323,56 @@ mod tests {
         let asked = testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls/1");
         assert_eq!(asked.len(), 1, "this instance's URL is read: {:?}", fake.calls());
     }
+
+    /// Bug this prevents: credentials typed into a URL (`https://user:pass@host/…`) kept in the
+    /// selector, the repository argument or a refusal, and so printed back in an error, as text
+    /// or as JSON. They are masked where the value is stored.
+    #[test]
+    fn a_typed_urls_credentials_are_in_no_error() {
+        use std::sync::Arc;
+
+        use crate::args::{PrSelector, RepoArg};
+        use crate::cmd::run_ref::RunRef;
+        use crate::cmd::support::testing;
+
+        let quiet = |shown: &str, what: &str| {
+            assert!(!shown.contains("pass"), "{what}: {shown}");
+        };
+        let check = |e: &gitea_core::Error, what: &str| {
+            quiet(&e.to_string(), what);
+            quiet(
+                &gitea_core::error::render::render(e, gitea_core::error::render::Color::Never),
+                what,
+            );
+            quiet(&crate::exit::error_json(e).to_string(), what);
+        };
+        for argv in [
+            &["pr", "view", "https://user:pass@other.test/o/r/pulls/1"][..],
+            &["pr", "view", "//user:pass@other.test/o/r/pulls/1"][..],
+            &["pr", "view", "1", "-R", "https://user:pass@other.test/o/r"][..],
+            &["pr", "view", "1", "-R", "user:pass@other.test/o/r"][..],
+            &["ci", "status", "https://user:pass@other.test/o/r/pulls/1"][..],
+        ] {
+            let fake = Arc::new(testing::transport());
+            let e = testing::run_argv(argv, fake, testing::checkout).expect_err("another instance");
+            check(&e, &argv.join(" "));
+        }
+
+        let url = "https://user:pass@forge.test/o/r/pulls/1";
+        let selector: PrSelector = url.parse().expect("infallible");
+        quiet(&selector.to_string(), url);
+        quiet(&format!("{selector:?}"), url);
+        let repo: RepoArg = "https://user:pass@h/o/r".parse().expect("a repository");
+        quiet(&repo.to_string(), "repo");
+        quiet(&format!("{repo:?}"), "repo");
+        for refused in [
+            "https://user:pass@h".parse::<RepoArg>().map(|_| ()).expect_err("no path"),
+            "https://user:pass@h/o/r/nope".parse::<RunRef>().map(|_| ()).expect_err("no run"),
+        ] {
+            quiet(&refused.to_string(), "refusal");
+        }
+    }
+
     use super::*;
     #[test]
     fn no_match_is_a_not_found_with_exit_code_five() {

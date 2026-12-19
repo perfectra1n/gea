@@ -12,6 +12,7 @@ use std::fmt;
 
 use crate::config::HostKey;
 use crate::error::{Result, usage};
+use crate::http::redact;
 use crate::types::RepoSlug;
 
 /// A page on some Gitea instance: `https://host[/subpath]/owner/name/<marker>/<rest>`.
@@ -20,6 +21,7 @@ use crate::types::RepoSlug;
 /// [`InstanceUrl::on`], which checks that the URL's instance is the one the command talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceUrl<T> {
+    /// The URL as typed, through [`redact::typed`]: the credentials never sit in the type.
     typed: String,
     site: Option<String>,
     slug: RepoSlug,
@@ -103,7 +105,7 @@ impl<T> InstanceUrl<T> {
                 let prefix = segments.get(..at - 2).unwrap_or_default().iter().map(|(seg, _)| *seg);
                 std::iter::once(authority).chain(prefix).collect::<Vec<_>>().join("/")
             });
-            Some(Self { typed: url.to_owned(), site, slug: RepoSlug::new(*owner, *name), page })
+            Some(Self { typed: redact::typed(url), site, slug: RepoSlug::new(*owner, *name), page })
         })
     }
 
@@ -121,14 +123,14 @@ impl<T> InstanceUrl<T> {
         Ok(OnInstance { host: host.clone(), slug: self.slug, page: self.page })
     }
 
-    /// The URL as it was given, for a message.
+    /// The URL as it was given, for a message, with any credentials in it masked.
     pub fn as_str(&self) -> &str {
         &self.typed
     }
 }
 
 impl<T> fmt::Display for InstanceUrl<T> {
-    /// The URL as it was given.
+    /// The URL as it was given, with any credentials in it masked.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.typed)
     }
@@ -240,7 +242,9 @@ mod tests {
             let e = url(u).on(&host(h)).expect_err(u);
             assert_eq!(e.exit_code(), 2, "{u}");
             assert!(e.to_string().contains(&format!("add --host {named}")), "{u}: {e}");
-            assert!(e.to_string().starts_with(u), "{u}: {e}");
+            // Quoted as typed, less any credentials.
+            assert!(e.to_string().starts_with(&redact::typed(u)), "{u}: {e}");
+            assert!(!e.to_string().contains("u@"), "{u}: {e}");
         }
     }
 }

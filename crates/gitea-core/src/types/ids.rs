@@ -73,7 +73,7 @@ macro_rules! int_id {
                 let t = s.trim().trim_start_matches('#');
                 t.parse::<i64>()
                     .map(Self)
-                    .map_err(|_| ParseIdError { input: s.to_owned() })
+                    .map_err(|_| ParseIdError { input: crate::http::redact::typed(s) })
             }
         }
     };

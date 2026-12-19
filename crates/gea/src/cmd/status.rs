@@ -252,7 +252,10 @@ fn excluded(raw: &str) -> std::result::Result<RepoSlug, Refusal> {
         Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
             Ok(RepoSlug::new(owner, name))
         }
-        _ => Err(Refusal::new(format!("--exclude wants owner/name, and {spec:?} is not that"))),
+        _ => Err(Refusal::new(format!(
+            "--exclude wants owner/name, and {:?} is not that",
+            gitea_core::http::redact::typed(spec)
+        ))),
     }
 }
 

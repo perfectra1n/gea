@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
 
+use gitea_core::http::redact;
 use gitea_core::types::InstanceUrl;
 use gitea_core::types::ids::IssueIndex;
 
@@ -13,7 +14,7 @@ use gitea_core::types::ids::IssueIndex;
 /// never fails: a value that is neither a number nor a pull request URL is a branch name, and
 /// whether that branch has a pull request is the server's question. The text is kept as typed,
 /// because the commands that echo a selector back (a hint, a "these disagree" refusal) must echo
-/// what the user wrote.
+/// what the user wrote, except for a URL's credentials, which are masked before it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrSelector {
     typed: String,
@@ -38,7 +39,7 @@ impl PrSelector {
         &self.named
     }
 
-    /// The selector exactly as it was typed.
+    /// The selector as it was typed, with the credentials of a URL masked.
     pub fn as_str(&self) -> &str {
         &self.typed
     }
@@ -56,14 +57,21 @@ impl FromStr for PrSelector {
 
     /// A URL first, then a number (`#` allowed), and anything else is a branch.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // A value with a scheme or a leading `//` is a URL, never a branch (git refuses `:` and
+        // `//` in a branch name), so its credentials are masked wherever it is kept.
+        let typed = if s.contains("://") || s.trim_start().starts_with("//") {
+            redact::typed(s)
+        } else {
+            s.to_owned()
+        };
         let named = if let Some(url) = Self::parse_url(s) {
             PrRef::Url(url)
         } else if let Ok(index) = s.parse::<IssueIndex>() {
             PrRef::Number(index)
         } else {
-            PrRef::Branch(s.to_owned())
+            PrRef::Branch(typed.clone())
         };
-        Ok(Self { typed: s.to_owned(), named })
+        Ok(Self { typed, named })
     }
 }
 

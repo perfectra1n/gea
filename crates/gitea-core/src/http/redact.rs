@@ -416,6 +416,28 @@ pub fn url(u: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// A value someone typed that may be a URL, for keeping in a message, an error or a refusal:
+/// [`url`], and also the userinfo of the shapes a typed value takes without a scheme, a
+/// scheme-relative `//user:pass@host/…` and a bare `user:pass@host/owner/name`.
+///
+/// Called where a typed value is stored, so the credentials never sit in the type at all and
+/// every message that quotes it, now or later, quotes it masked.
+pub fn typed(value: &str) -> String {
+    let masked = url(value);
+    if masked.contains("://") {
+        return masked.into_owned();
+    }
+    let (lead, rest) = match masked.strip_prefix("//") {
+        Some(rest) => ("//", rest),
+        None => ("", masked.as_ref()),
+    };
+    let authority_end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{lead}{MASK}{}", &rest[at..]),
+        None => masked.into_owned(),
+    }
+}
+
 fn is_ssh(u: &str) -> bool {
     let lower = u.to_ascii_lowercase();
     lower.starts_with("ssh://")
@@ -463,6 +485,24 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a typed URL's credentials kept in an error, a refusal or a selector,
+    /// including the shapes [`url`] does not read as a URL.
+    #[test]
+    fn a_typed_value_loses_its_credentials_in_every_shape() {
+        for (value, kept) in [
+            ("https://user:pass@h/o/r/pulls/1", "https://<redacted>@h/o/r/pulls/1"),
+            ("//user:pass@h/o/r/pulls/1", "//<redacted>@h/o/r/pulls/1"),
+            ("user:pass@h/o/r", "<redacted>@h/o/r"),
+            ("TOKEN@h/o/r", "<redacted>@h/o/r"),
+            ("https://h/o/r/pulls/1?token=pass", "https://h/o/r/pulls/1?token=<redacted>"),
+            ("o/r", "o/r"),
+            ("feature/a@b", "feature/a@b"),
+            ("42", "42"),
+        ] {
+            assert_eq!(typed(value), kept, "{value}");
+        }
+    }
 
     /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
     /// because each URL's start was found by scanning from the beginning of the text. A body of

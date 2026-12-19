@@ -6,6 +6,7 @@ use std::str::FromStr;
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
+use gitea_core::http::redact;
 use gitea_core::types::{RepoRef, RepoSlug, refuse_other_host};
 
 use super::Refusal;
@@ -16,6 +17,7 @@ use super::Refusal;
 /// is the one the command talks to, are answered by [`RepoArg::complete`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoArg {
+    /// The argument as typed, through [`redact::typed`]: the credentials never sit in the type.
     typed: String,
     host: Option<String>,
     owner: Option<String>,
@@ -89,7 +91,7 @@ impl FromStr for RepoArg {
     fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
         match s.parse::<RepoRef>() {
             Ok(r) => Ok(Self {
-                typed: s.to_owned(),
+                typed: redact::typed(s),
                 // `RepoRef` keeps only the first segment; a subpath install's prefix is part of
                 // which instance the value names.
                 host: r.host.and_then(|_| site_of(s)),
@@ -97,16 +99,19 @@ impl FromStr for RepoArg {
                 name: r.slug.name,
             }),
             // No `/` at all: a bare repository name, whose owner `complete` supplies.
-            Err(_) if !s.contains('/') && !s.trim().is_empty() => {
-                Ok(Self { typed: s.to_owned(), host: None, owner: None, name: s.trim().to_owned() })
-            }
+            Err(_) if !s.contains('/') && !s.trim().is_empty() => Ok(Self {
+                typed: redact::typed(s),
+                host: None,
+                owner: None,
+                name: s.trim().to_owned(),
+            }),
             Err(e) => Err(Refusal::new(e.to_string())),
         }
     }
 }
 
 impl fmt::Display for RepoArg {
-    /// The argument as typed.
+    /// The argument as typed, with any credentials in it masked.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.typed)
     }

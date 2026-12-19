@@ -73,7 +73,7 @@ impl FromStr for RepoSlug {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let t = s.trim().trim_end_matches('/');
-        let err = |reason| ParseSlugError { input: s.to_owned(), reason };
+        let err = |reason| ParseSlugError { input: crate::http::redact::typed(s), reason };
         let (owner, name) = t.split_once('/').ok_or_else(|| err("expected owner/name"))?;
         if owner.is_empty() || name.is_empty() {
             return Err(err("owner and name must both be present"));
@@ -109,7 +109,7 @@ impl FromStr for RepoRef {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let t = s.trim();
-        let err = |reason| ParseSlugError { input: s.to_owned(), reason };
+        let err = |reason| ParseSlugError { input: crate::http::redact::typed(s), reason };
 
         // A full URL: strip the scheme and any credentials, then treat the rest as
         // host/path. Credentials are dropped and never retained, so they cannot leak into

@@ -142,7 +142,7 @@ impl FromStr for RunRef {
 }
 
 fn reject(raw: &str) -> Refusal {
-    Refusal::new(format!("{raw:?} is not a run: {RUN_FORMS}"))
+    Refusal::new(format!("{:?} is not a run: {RUN_FORMS}", gitea_core::http::redact::typed(raw)))
 }
 
 /// A strictly positive decimal integer, and nothing else — no sign, no whitespace, no `0x`.
