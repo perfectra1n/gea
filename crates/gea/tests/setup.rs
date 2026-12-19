@@ -988,6 +988,37 @@ fn unsetting_client_cert_clears_client_key_and_headers_print_masked() {
     assert!(!text.contains("client_key"), "{text}");
 }
 
+/// Bug this prevents: a login that failed leaving its connection flags behind in hosts.toml, or
+/// a bad file accepted and only failing the next command.
+#[test]
+fn login_flags_are_saved_only_on_success() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let before = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-token", "--header", "X-A: 1"])
+        .write_stdin("tok\n")
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap(), before);
+
+    std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+    let junk = dir.path().join("junk.pem");
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-token", "--ca-file"])
+        .arg(&junk)
+        .write_stdin("tok\n")
+        .assert()
+        .code(2)
+        .stderr(contains("ca_file"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-token", "--header", "Cookie: x"])
+        .write_stdin("tok\n")
+        .assert()
+        .code(2)
+        .stderr(contains("cannot be configured"));
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `gea alias set X '<command>'` then `gea X`.

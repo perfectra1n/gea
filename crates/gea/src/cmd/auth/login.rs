@@ -1,15 +1,17 @@
 //! `gea auth login` — the command every authentication error tells the user to run.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{Grant, HostEntry, HostKey};
+use gitea_core::config::{Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
 use gitea_core::error::{ErrorKind, Result, TokenSource, WarningFix};
 use gitea_core::http::Connection;
 use gitea_core::types::Scope;
 
 use super::common::{self, Setup};
 use super::{web_login, web_password};
+use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
@@ -70,6 +72,28 @@ pub struct Args {
     /// Seconds to wait for the browser to come back
     #[arg(long, value_name = "SECONDS", requires = "web", default_value_t = 120)]
     pub timeout: u64,
+
+    /// PEM CA certificate(s) to trust for this instance, kept for later commands
+    #[arg(long, value_name = "FILE")]
+    pub ca_file: Option<PathBuf>,
+
+    /// PEM client certificate for an instance that requires one, kept for later commands
+    #[arg(long, value_name = "FILE")]
+    pub client_cert: Option<PathBuf>,
+
+    /// Unencrypted PEM key for --client-cert (default: the key inside --client-cert)
+    #[arg(long, value_name = "FILE", requires = "client_cert")]
+    pub client_key: Option<PathBuf>,
+
+    /// "Name: value" to send with every request to this instance; a value of $NAME is read from
+    /// the environment each time (repeatable)
+    #[arg(long = "header", value_name = "NAME: VALUE", value_parser = header_spec)]
+    pub headers: Vec<HeaderSpec>,
+}
+
+/// `--header`'s value parser: [`HeaderSpec`]'s refusal, reported as gea's usage error.
+fn header_spec(s: &str) -> std::result::Result<HeaderSpec, Refusal> {
+    s.parse().map_err(|e: gitea_core::Error| Refusal::new(e.to_string()))
 }
 
 const LONG_HELP: &str = "\
@@ -88,7 +112,16 @@ not expire, which is what CI should use.
   gea auth login --host codeberg.org --web
   gea auth login --host git.example.org --web --no-browser
   gea auth login --host git.example.org --with-token < token.txt
-  echo $TOKEN | gea auth login --host git.example.org --with-token";
+  echo $TOKEN | gea auth login --host git.example.org --with-token
+
+An instance behind a private CA, one that asks for a client certificate, or one
+behind an access proxy that wants headers: the settings are kept for the host
+and used by every later command (change them with `gea config set --host`).
+
+  gea auth login --host git.internal --ca-file ca.pem --with-token < token.txt
+  gea auth login --host git.internal --client-cert me.pem --client-key me.key
+  gea auth login --host git.example.org --header 'CF-Access-Client-Id: $CF_ID' \\
+      --header 'CF-Access-Client-Secret: $CF_SECRET'";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
@@ -106,7 +139,45 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let entry = setup.hosts.add_host(&host_input)?;
         (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
+    // The connection flags apply to the verifying request too, so they are on the entry before
+    // any client is built; like everything else here, they reach disk only on success.
+    apply_settings(&mut setup, &key, args)?;
     let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
+    let target = Target { key: key.clone(), url, settings_url, interactive, connection };
+    let outcome = login_with(globals, args, setup, term, target);
+    if outcome.is_ok() && globals.insecure_skip_tls_verify && args.ca_file.is_none() {
+        // Never persisted by the flag: a one-off relaxation must not become a permanent one.
+        support::note(
+            &term,
+            &format!(
+                "note: certificate checks were skipped for this login only; to keep skipping \
+                 them for this host: gea config set insecure true --host {key} (better: \
+                 --ca-file with the instance's CA)"
+            ),
+        );
+    }
+    outcome
+}
+
+/// The host a login is for, as `run` settled it.
+struct Target {
+    key: HostKey,
+    url: String,
+    /// Where a token is created, for the paste prompt's hint.
+    settings_url: String,
+    interactive: bool,
+    connection: Connection,
+}
+
+/// The login proper, by method, once the host and its connection are settled.
+fn login_with(
+    globals: &GlobalOpts,
+    args: &Args,
+    setup: Setup,
+    term: Term,
+    target: Target,
+) -> Result<()> {
+    let Target { key, url, settings_url, interactive, connection } = target;
 
     if args.with_password {
         if !args.scopes.is_empty() {
@@ -157,6 +228,45 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     let token = read_token(args, &settings_url, interactive, &term)?;
     store_token(globals, args, setup, &key, &url, &token, &connection)
+}
+
+/// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
+/// way `gea config set` validates them. A login without them keeps what the host has; a new
+/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate.
+fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let text = |flag: &str, p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            support::usage(format!("{flag} {}: the path is not valid UTF-8", p.display()))
+        })
+    };
+    if let Some(ca) = &args.ca_file {
+        setup.hosts.instance_set(key, InstanceKey::CaFile, &text("--ca-file", ca)?, &cwd)?;
+    }
+    if let Some(cert) = &args.client_cert {
+        setup.hosts.instance_unset(key, InstanceKey::ClientKey)?;
+        let cert = text("--client-cert", cert)?;
+        match &args.client_key {
+            // The certificate alone may lack the key; the pair is checked when the key is set.
+            Some(k) => {
+                setup.hosts.instance_unset(key, InstanceKey::ClientCert)?;
+                setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
+                setup.hosts.instance_set(
+                    key,
+                    InstanceKey::ClientKey,
+                    &text("--client-key", k)?,
+                    &cwd,
+                )?;
+            }
+            None => setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?,
+        }
+    }
+    for header in &args.headers {
+        if let Some(entry) = setup.hosts.get_mut(key) {
+            entry.settings.headers.set(header.clone());
+        }
+    }
+    Ok(())
 }
 
 /// `--host`, or the question when one may be asked.
@@ -336,6 +446,10 @@ mod tests {
             no_browser: false,
             client_id: None,
             timeout: 120,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
+            headers: Vec::new(),
         };
         let e = read_token(&args, "https://h/user/settings/applications", false, &Term::piped())
             .unwrap_err();

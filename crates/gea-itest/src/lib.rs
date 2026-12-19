@@ -89,6 +89,10 @@ const PID_LABEL: &str = "gea-itest.pid";
 const KEEP_LABEL: &str = "gea-itest.keep";
 
 const ADMIN_USER: &str = "geatest";
+/// The request header the harness's instance accepts as proof of identity, standing in for an
+/// authenticating proxy; see [`Instance::proxy_auth_header`].
+pub const PROXY_AUTH_HEADER: &str = "X-Gea-Itest-User";
+
 const ADMIN_PASS: &str = "gea-test-password-1";
 const ADMIN_MAIL: &str = "geatest@example.invalid";
 
@@ -295,7 +299,13 @@ impl Instance {
             // That made `repoMigrate` untestable without reaching the real internet — and with
             // it `repoMirrorSync`, which needs a pull mirror that only a migration can create. Migrating a repository on this instance to itself needs no
             // network at all, which is the cheapest of the available answers.
-            .with_env_var("GITEA__migrations__ALLOW_LOCALNETWORKS", "true");
+            .with_env_var("GITEA__migrations__ALLOW_LOCALNETWORKS", "true")
+            // A request header that authenticates by itself, so a test can prove that a header
+            // configured for the instance (`gea config set headers`) really travels: a token-less
+            // request carrying it comes back as that user. Reverse-proxy authentication of the
+            // API is otherwise off. The header name is one no other test, and no client, sends.
+            .with_env_var("GITEA__service__ENABLE_REVERSE_PROXY_AUTHENTICATION_API", "true")
+            .with_env_var("GITEA__security__REVERSE_PROXY_AUTHENTICATION_USER", PROXY_AUTH_HEADER);
 
         // Settings only one caller wants, folded in last so they can also override the above.
         for (key, value) in extra_env {
@@ -653,6 +663,13 @@ impl Instance {
     /// [`Instance::token`], and should keep doing so — a password is not a better token.
     pub fn web_password(&self) -> Option<&'static str> {
         self.container.as_ref().map(|_| ADMIN_PASS)
+    }
+
+    /// The header that authenticates a request by itself on this instance, when this harness
+    /// started it: [`PROXY_AUTH_HEADER`]. `None` on an instance attached through `GEA_TEST_HOST`,
+    /// which was not started with reverse-proxy authentication on.
+    pub fn proxy_auth_header(&self) -> Option<&'static str> {
+        self.container.as_ref().map(|_| PROXY_AUTH_HEADER)
     }
 
     /// A repository name unique within this process, so tests can run in parallel against one
