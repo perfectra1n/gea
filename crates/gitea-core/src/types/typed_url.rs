@@ -26,8 +26,11 @@
 //! [`TypedUrl::parse_site`] refuses any `@` after the authority, for a value that names a host
 //! and a repository and nothing else. Every refusal for an `@` asks for the password's
 //! characters percent-encoded, [`AMBIGUOUS_USERINFO`], as does a value that does not parse
-//! with an `@` that can end a userinfo cut short; a host or port that fails after a userinfo
-//! read whole, or before an `@` that is in a path, is refused for what is wrong with it.
+//! with an `@` that can end a userinfo cut short: one before any further `/`, or, in a URL
+//! (`scheme://` or `//`), one anywhere after an authority `name:rest` whose `rest` is not
+//! digits, which cannot be a port and so is a password cut short (`https://u:ab/cd/ef@h`). A
+//! host or port that fails after a userinfo read whole, or before an `@` that is in a path
+//! (`h:99999/o/r/src/branch/a@b`, whose port is digits), is refused for what is wrong with it.
 
 use url::{ParseError, Url};
 
@@ -79,7 +82,18 @@ impl<'a> TypedUrl<'a> {
             .get(1..)
             .and_then(|after_cut| after_cut.split_once('@'))
             .is_some_and(|(before, _)| !before.contains('/'));
-        let doubtful = |why| if cut_short { AMBIGUOUS_USERINFO } else { why };
+        // In a URL, an authority `name:rest` with no `@` whose `rest` is not digits cannot be a
+        // host and a port; with an `@` anywhere after it, it is a userinfo cut short at a `/`,
+        // `?` or `#` in its password, however many path segments the password's rest looks
+        // like. Digits are a port, however wrong, and without a scheme `name:` is a host.
+        let password_like = (scheme.is_some() || t.starts_with("//"))
+            && !credentials
+            && !authority.starts_with('[')
+            && authority.split_once(':').is_some_and(|(_, port)| {
+                !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit())
+            })
+            && rest.contains('@');
+        let doubtful = |why| if cut_short || password_like { AMBIGUOUS_USERINFO } else { why };
 
         // http or https as written, so a written port that is the other's default is kept;
         // anything else (`ssh`, `git`) is read with https's rules for a host, which are the
@@ -246,6 +260,12 @@ mod tests {
             "u:S3cr?tZq@:99999",
             "https://h:99999/x@y",
             "h:99999#a?b@c/o",
+            // A URL's `name:` followed by what cannot be a port is a userinfo, cut short at a
+            // `/` however far before its `@`.
+            "https://u:ab/cd/ef@h/o/r",
+            "//u:ab/cd/ef@h",
+            "https://u:p:q/x/y@h/o",
+            "http://u:12ab/c/d@h",
         ] {
             assert_eq!(TypedUrl::parse(value), Err(AMBIGUOUS_USERINFO), "{value}");
         }
@@ -259,6 +279,10 @@ mod tests {
             ("u:p@w@h:notaport/o", "port is not a number"),
             ("https://TOKEN@h:99999", "port is not a number"),
             ("//u:p@h%zz", "not a host name"),
+            // Digits are a port, however wrong; without a scheme, `name:` is a host and a port.
+            ("https://h:99999/o/r/src/branch/a@b", "port is not a number"),
+            ("u:ab/cd/ef@h/o/r", "port is not a number"),
+            ("https://u:ab/cd/ef/o/r", "port is not a number"),
         ] {
             assert_eq!(TypedUrl::parse(value), Err(why), "{value}");
         }
