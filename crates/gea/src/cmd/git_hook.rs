@@ -44,7 +44,6 @@
 //! `gea raw` kept working. Guessing wrong costs one 404 that names the hook.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
 use gitea_client::gitea_model::{EditGitHookOption, GitHook};
 use gitea_core::error::Result;
 
@@ -160,7 +159,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+        let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
 
