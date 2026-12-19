@@ -466,9 +466,9 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
         return Error::new(ErrorKind::Dns { host: host.to_owned() });
     }
 
-    // A handshake the peer cut short is a connection that failed, not a certificate the client
-    // refused: it falls through to `Connect`, which the retry policy may repeat.
-    if let Some(TlsFailure::Trust | TlsFailure::Protocol) = tls_failure(&lower) {
+    // Only a certificate the client refused is `Tls`. Any other handshake failure falls through
+    // to `Connect`, which the retry policy may repeat.
+    if is_trust_failure(&lower) {
         return Error::new(ErrorKind::Tls {
             host: host.to_owned(),
             cause: chain,
@@ -531,44 +531,19 @@ fn is_dns(lower: &str) -> bool {
         || lower.contains("no such host")
 }
 
-/// What went wrong in a TLS handshake, as far as a second attempt is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TlsFailure {
-    /// The certificate or the trust store: it is the same on every attempt.
-    Trust,
-    /// The peer closed or reset the connection mid-handshake: a restarting server, a load
-    /// balancer draining, a flaky link. Another attempt can go differently.
-    Interrupted,
-    /// The two sides do not speak a common protocol: settled until one of them is reconfigured.
-    Protocol,
-}
-
-/// The TLS failure an error chain (lowercased) describes, if it describes one.
-///
-/// Trust is checked first: a chain that names a certificate is about the certificate, even when
-/// the connection was also closed afterwards.
-fn tls_failure(lower: &str) -> Option<TlsFailure> {
-    let trust = lower.contains("certificate")
+/// Whether an error chain (lowercased) is a certificate or trust failure: the one TLS failure
+/// that is the same on every attempt. Any other TLS or handshake failure (a peer that cut the
+/// handshake short, a protocol error, an alert such as `InternalError`) may go differently on the
+/// next attempt, and is a connection failure the retry policy can repeat.
+fn is_trust_failure(lower: &str) -> bool {
+    lower.contains("certificate")
         || lower.contains("invalid peer")
         || lower.contains("unknownissuer")
         || lower.contains("unknown issuer")
         || lower.contains("self-signed")
         || lower.contains("self signed")
         || lower.contains("unable to get local issuer")
-        || lower.contains("notvalidforname");
-    if trust {
-        return Some(TlsFailure::Trust);
-    }
-    if !(lower.contains("tls") || lower.contains("handshake")) {
-        return None;
-    }
-    let interrupted = lower.contains("eof")
-        || lower.contains("connection reset")
-        || lower.contains("reset by peer")
-        || lower.contains("connection closed")
-        || lower.contains("connection aborted")
-        || lower.contains("broken pipe");
-    Some(if interrupted { TlsFailure::Interrupted } else { TlsFailure::Protocol })
+        || lower.contains("notvalidforname")
 }
 
 /// Flatten a `source()` chain into one line, deduplicating the repetition that
@@ -934,30 +909,32 @@ mod tests {
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
     }
 
-    /// Bug this prevents: a handshake the server cut short (a restart, a draining load balancer)
-    /// classified as a TLS failure, which is never retried, so one blip failed an idempotent read
-    /// that a second attempt would have answered. A certificate problem stays a TLS failure.
+    /// Bug this prevents: a TLS failure other than an untrusted certificate (a handshake the
+    /// server cut short, a protocol error, an alert such as `InternalError`) classified as `Tls`,
+    /// which is never retried, so one blip failed an idempotent read a second attempt would have
+    /// answered. Only a certificate or trust failure, the same on every attempt, is `Tls`.
     #[test]
-    fn a_cut_short_handshake_is_a_connect_failure_and_a_certificate_is_tls() {
-        let cases = [
-            ("tls handshake eof", Some(TlsFailure::Interrupted)),
-            (
-                "client error (connect): tls handshake: connection reset by peer (os error 104)",
-                Some(TlsFailure::Interrupted),
-            ),
-            ("tls: unexpected eof while reading", Some(TlsFailure::Interrupted)),
-            ("invalid peer certificate: unknownissuer", Some(TlsFailure::Trust)),
-            ("invalid peer certificate: expired", Some(TlsFailure::Trust)),
-            (
-                "tls handshake eof: invalid peer certificate: notvalidforname",
-                Some(TlsFailure::Trust),
-            ),
-            ("received fatal alert: handshakefailure", Some(TlsFailure::Protocol)),
-            ("tls: peer is incompatible: protocol version", Some(TlsFailure::Protocol)),
-            ("connection refused (os error 111)", None),
+    fn only_a_certificate_failure_is_tls_and_every_other_handshake_failure_is_retried() {
+        let trust = [
+            "invalid peer certificate: unknownissuer",
+            "invalid peer certificate: expired",
+            "tls handshake eof: invalid peer certificate: notvalidforname",
+            "error:0a000086:ssl routines::certificate verify failed: self-signed certificate",
         ];
-        for (chain, want) in cases {
-            assert_eq!(tls_failure(chain), want, "{chain}");
+        let retried = [
+            "tls handshake eof",
+            "client error (connect): tls handshake: connection reset by peer (os error 104)",
+            "tls: unexpected eof while reading",
+            "received fatal alert: internalerror",
+            "received fatal alert: handshakefailure",
+            "tls: peer is incompatible: protocol version",
+            "connection refused (os error 111)",
+        ];
+        for chain in trust {
+            assert!(is_trust_failure(chain), "{chain}");
+        }
+        for chain in retried {
+            assert!(!is_trust_failure(chain), "{chain}");
         }
     }
 

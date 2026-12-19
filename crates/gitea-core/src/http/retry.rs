@@ -217,9 +217,9 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // No response bytes yet, so the request was not answered. A body timeout was: the
         // server accepted and replied, and repeating it would repeat the side effect.
         Timeout { phase, .. } => matches!(phase, Phase::Connect | Phase::Headers),
-        // The certificate, the protocol or the proxy configuration: none of them changes
-        // between attempts, so a retry only delays the same answer. A handshake the peer cut
-        // short is not one of these: the transport classifies it as `Connect`.
+        // The certificate or the proxy configuration: neither changes between attempts, so a
+        // retry only delays the same answer. Every other handshake failure is not one of these:
+        // the transport classifies it as `Connect`.
         Tls { .. } | Proxy { .. } => false,
         // A refused cross-origin redirect is refused again on every attempt; the warning is not
         // a transport failure at all.
