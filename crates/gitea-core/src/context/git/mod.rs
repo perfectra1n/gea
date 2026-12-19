@@ -94,6 +94,8 @@ pub struct LocalBranch {
     pub tip: String,
     /// `branch.<name>.remote`, when the branch tracks one.
     pub remote: Option<String>,
+    /// The branch it tracks on that remote (`main` for `origin/main`), when it tracks one.
+    pub upstream: Option<String>,
 }
 
 impl Remote {
@@ -213,7 +215,7 @@ pub trait GitCtx {
     fn local_branches(&self) -> Result<Vec<LocalBranch>> {
         let out = self.stdout_of(&[
             "for-each-ref",
-            "--format=%(refname:short)%00%(objectname)%00%(upstream:remotename)",
+            "--format=%(refname:short)%00%(objectname)%00%(upstream:remotename)%00%(upstream:lstrip=3)",
             "refs/heads",
         ])?;
         Ok(out
@@ -223,7 +225,8 @@ pub trait GitCtx {
                 let name = parts.next().filter(|n| !n.is_empty())?.to_owned();
                 let tip = parts.next().unwrap_or_default().to_owned();
                 let remote = parts.next().filter(|r| !r.is_empty()).map(str::to_owned);
-                Some(LocalBranch { name, tip, remote })
+                let upstream = parts.next().filter(|u| !u.is_empty()).map(str::to_owned);
+                Some(LocalBranch { name, tip, remote, upstream })
             })
             .collect())
     }

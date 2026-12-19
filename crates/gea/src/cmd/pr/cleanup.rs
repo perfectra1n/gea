@@ -12,7 +12,7 @@
 
 use gitea_client::Api;
 use gitea_core::Result;
-use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx, LocalBranch};
 use gitea_core::types::RepoSlug;
 use gitea_model::PullRequest;
 
@@ -54,28 +54,50 @@ pub enum KeptBecause {
     Refused,
 }
 
+/// Whether `branch` must never be taken for the pull request's by its tip commit: the base
+/// branch, the repository's default branch, or any branch tracking the base.
+///
+/// After a fast-forward-only (or rebase) merge the base's tip *is* the head commit, so a match by
+/// commit alone would find `main` and delete it. Shared by `pr clean` and `pr list --local`.
+pub fn never_by_commit(branch: &LocalBranch, pr: &PullRequest) -> bool {
+    let base = pr.base.as_ref().map(|b| b.r#ref.as_str()).filter(|b| !b.is_empty());
+    let default = pr
+        .base
+        .as_ref()
+        .and_then(|b| b.repo.as_ref())
+        .map(|r| r.default_branch.as_str())
+        .filter(|d| !d.is_empty());
+    let protected = |name: &str| base == Some(name) || default == Some(name);
+    protected(&branch.name) || branch.upstream.as_deref().is_some_and(protected)
+}
+
 /// The local branch the pull request's head would have under `by`, if one exists.
+///
+/// The name comes first: the branch named after a head in this repository. Only failing that,
+/// under [`Match::HeadSha`], a branch whose tip is the head commit, never the base or default
+/// branch ([`never_by_commit`]).
 fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<String> {
     let pr = &found.pr;
     let head = pr.head.as_ref()?;
-    if by == Match::HeadSha && !head.sha.is_empty() {
-        let branches = git.local_branches().unwrap_or_default();
-        // The current branch first, so a renamed branch you are on wins over a stray copy.
-        let current = git.current_branch().ok().flatten();
-        let mut hits: Vec<_> = branches.iter().filter(|b| b.tip == head.sha).collect();
-        hits.sort_by_key(|b| Some(&b.name) != current.as_ref());
-        if let Some(hit) = hits.first() {
-            return Some(hit.name.clone());
-        }
-    }
     // Only a head branch in this repository has a local namesake worth pruning by name. For a
     // fork's pull request (or AGit's, which has no branch), a local branch of the same name —
     // `main`, say — is somebody else's work that merely shares the name.
-    if !common::head_in_repo(&found.slug, pr) {
+    if common::head_in_repo(&found.slug, pr) {
+        let branch = head.r#ref.as_str();
+        if git.rev_exists(&format!("refs/heads/{branch}")).unwrap_or(false) {
+            return Some(branch.to_owned());
+        }
+    }
+    if by != Match::HeadSha || head.sha.is_empty() {
         return None;
     }
-    let branch = head.r#ref.as_str();
-    git.rev_exists(&format!("refs/heads/{branch}")).unwrap_or(false).then(|| branch.to_owned())
+    let branches = git.local_branches().unwrap_or_default();
+    // The current branch first, so a renamed branch you are on wins over a stray copy.
+    let current = git.current_branch().ok().flatten();
+    let mut hits: Vec<_> =
+        branches.iter().filter(|b| b.tip == head.sha && !never_by_commit(b, pr)).collect();
+    hits.sort_by_key(|b| Some(&b.name) != current.as_ref());
+    hits.first().map(|hit| hit.name.clone())
 }
 
 /// Delete the pull request's local branch if everything on it reached the server.
@@ -217,14 +239,29 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> bool {
     fetched.is_ok() && git.merge_ff_only(&format!("{remote}/{base}")).unwrap_or(false)
 }
 
+/// The `remote.<name>.<key>` gea sets to `true` on a remote it added itself. Only a remote marked
+/// so is ever removed: one the user added is theirs, however unused it looks. (`pr checkout`
+/// fetches `refs/pull/<n>/head` from the base repository and adds no remote, so today nothing
+/// sets it; any command that adds a remote must.)
+pub const CREATED_BY_GEA: &str = "gea-created";
+
+/// What became of an unused fork remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForkRemote {
+    /// gea added it, and removed it.
+    Removed(String),
+    /// Nothing uses it, but gea did not add it, so it stays.
+    NotOurs(String),
+}
+
 /// Remove `fork_remote` (the remote naming the pull request's fork) when no local branch tracks
-/// it any more. Never `origin`, and never `base_remote`, the remote of the base repository.
-/// Answers the remote it removed.
+/// it any more and gea added it ([`CREATED_BY_GEA`]). Never `origin`, and never `base_remote`,
+/// the remote of the base repository. `None` when the remote is in use or one of those two.
 pub fn drop_unused_fork_remote(
     git: &dyn GitCtx,
     fork_remote: &str,
     base_remote: Option<&str>,
-) -> Option<String> {
+) -> Option<ForkRemote> {
     if fork_remote == "origin" || Some(fork_remote) == base_remote {
         return None;
     }
@@ -232,9 +269,13 @@ pub fn drop_unused_fork_remote(
     if branches.iter().any(|b| b.remote.as_deref() == Some(fork_remote)) {
         return None;
     }
+    let marker = format!("remote.{fork_remote}.{CREATED_BY_GEA}");
+    if git.config_get(&marker).ok().flatten().as_deref() != Some("true") {
+        return Some(ForkRemote::NotOurs(fork_remote.to_owned()));
+    }
     git.succeeds(&["remote", "remove", fork_remote])
         .unwrap_or(false)
-        .then(|| fork_remote.to_owned())
+        .then(|| ForkRemote::Removed(fork_remote.to_owned()))
 }
 
 #[cfg(test)]
@@ -314,16 +355,70 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_remote_is_dropped_only_when_unused_and_never_origin() {
+    fn a_fork_remote_is_dropped_only_when_unused_ours_and_never_origin() {
         let git = FakeGit::repo().with_local_branch("other", "1", Some("alice"));
         assert_eq!(drop_unused_fork_remote(&git, "alice", Some("origin")), None, "still tracked");
-        let git = FakeGit::repo().with_local_branch("main", "1", Some("origin"));
+        let git = FakeGit::repo()
+            .with_local_branch("main", "1", Some("origin"))
+            .with_config("remote.alice.gea-created", "true");
         assert_eq!(
-            drop_unused_fork_remote(&git, "alice", Some("origin")).as_deref(),
-            Some("alice")
+            drop_unused_fork_remote(&git, "alice", Some("origin")),
+            Some(ForkRemote::Removed("alice".to_owned()))
         );
         assert!(git.action_starting_with(&["remote", "remove", "alice"]).is_some());
         assert_eq!(drop_unused_fork_remote(&git, "origin", None), None);
         assert_eq!(drop_unused_fork_remote(&git, "upstream", Some("upstream")), None);
+    }
+
+    /// Bug this prevents: after a fast-forward-only merge the base's tip *is* the head commit,
+    /// so matching by commit alone found `main` (and a branch tracking it, and the default
+    /// branch) and deleted it. Those are never taken by commit; a real copy of the head still is.
+    #[test]
+    fn a_fast_forwarded_base_is_never_taken_for_the_head() {
+        let mut pr = found("them/proj");
+        if let Some(base) = pr.pr.base.as_mut() {
+            base.repo =
+                Some(Repository { default_branch: "trunk".to_owned(), ..Repository::default() });
+        }
+        let git = with_head(FakeGit::repo())
+            .with_local_branch("main", HEAD, Some("origin"))
+            .with_tracking_branch("stable", HEAD, "origin", "main")
+            .with_local_branch("trunk", HEAD, None)
+            .with_ancestor("refs/heads/main", HEAD);
+        assert_eq!(prune(&git, &pr, Some("origin"), Match::HeadSha), Pruned::NothingLocal);
+        assert!(git.action_starting_with(&["branch", "-D"]).is_none(), "main is untouched");
+
+        let git = with_head(FakeGit::repo())
+            .with_local_branch("main", HEAD, Some("origin"))
+            .with_local_branch("review", HEAD, None)
+            .with_ancestor("refs/heads/review", HEAD);
+        assert_eq!(
+            prune(&git, &pr, Some("origin"), Match::HeadSha),
+            Pruned::Deleted { branch: "review".to_owned(), switched_to: None }
+        );
+    }
+
+    /// The head branch by name wins over a branch that only shares its commit.
+    #[test]
+    fn the_name_match_comes_first() {
+        let git = with_head(FakeGit::repo())
+            .with_local_branch("other", HEAD, None)
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        assert_eq!(
+            prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha),
+            Pruned::Deleted { branch: "topic".to_owned(), switched_to: None }
+        );
+    }
+
+    /// A remote the user added is theirs, unused or not: it is named, never removed.
+    #[test]
+    fn an_unmarked_fork_remote_is_left_alone() {
+        let git = FakeGit::repo().with_local_branch("main", "1", Some("origin"));
+        assert_eq!(
+            drop_unused_fork_remote(&git, "alice", Some("origin")),
+            Some(ForkRemote::NotOurs("alice".to_owned()))
+        );
+        assert!(git.action_starting_with(&["remote", "remove"]).is_none());
     }
 }
