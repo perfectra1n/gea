@@ -24,6 +24,7 @@ pub mod select;
 pub mod state;
 pub mod switch;
 pub mod team_unit;
+pub mod url;
 pub mod user;
 pub mod vocab;
 pub mod when;
@@ -31,6 +32,7 @@ pub mod yes;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter, Verdict};
 pub use color::ColorEdit;
+pub use duration::MirrorInterval;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use principal::{Principal, TeamRef};
 pub use refname::RefName;
@@ -45,6 +47,7 @@ pub use state::{
 };
 pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
+pub use url::{CloneUrl, embeds_password};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
 pub use when::{CalendarDay, Deadline, EndBound, TimeBound, check_window};
