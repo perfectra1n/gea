@@ -66,52 +66,49 @@ pub struct Args {
     pub allow_escape_sequences: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
-        if args.name_only {
-            let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
-            let mut stream = api.repo().get_pull_request_files(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                &query,
-            );
-            let mut out = crate::output::stdout();
-            while let Some(item) = stream.next().await {
-                let file = item?;
-                // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
-                // and this is the path that would otherwise print it raw.
-                writeln!(out, "{}", sanitize(&file.filename, args.allow_escape_sequences))?;
-            }
-            out.flush()?;
-            return Ok(());
-        }
-
-        let mut query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
-        if args.binary {
-            query = query.with_binary(true);
-        }
-        let kind = if args.patch { "patch" } else { "diff" };
-        let text = api
-            .repo()
-            .download_pull_diff_or_patch(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                kind,
-                &query,
-            )
-            .await?;
-
+    if args.name_only {
+        let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
+        let mut stream = api.repo().get_pull_request_files(
+            &found.slug.owner,
+            &found.slug.name,
+            found.index(),
+            &query,
+        );
         let mut out = crate::output::stdout();
-        out.write_all(render(&text, rt.term(), args.allow_escape_sequences).as_bytes())?;
+        while let Some(item) = stream.next().await {
+            let file = item?;
+            // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
+            // and this is the path that would otherwise print it raw.
+            writeln!(out, "{}", sanitize(&file.filename, args.allow_escape_sequences))?;
+        }
         out.flush()?;
-        Ok(())
-    })
+        return Ok(());
+    }
+
+    let mut query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
+    if args.binary {
+        query = query.with_binary(true);
+    }
+    let kind = if args.patch { "patch" } else { "diff" };
+    let text = api
+        .repo()
+        .download_pull_diff_or_patch(
+            &found.slug.owner,
+            &found.slug.name,
+            found.index(),
+            kind,
+            &query,
+        )
+        .await?;
+
+    let mut out = crate::output::stdout();
+    out.write_all(render(&text, rt.term(), args.allow_escape_sequences).as_bytes())?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Sanitise, then colourise if colour is on.
