@@ -57,6 +57,7 @@ pub mod emit;
 pub mod fields;
 pub mod follow_ups;
 pub mod fs;
+pub mod glob;
 pub mod interact;
 pub mod machine;
 pub mod page;

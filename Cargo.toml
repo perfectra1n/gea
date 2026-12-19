@@ -118,12 +118,6 @@ jaq-core = "3"
 jaq-json = "2"
 jaq-std = "3"
 
-# --- globs ---
-# `pr checks --required` matches status contexts the way Gitea's protection does, and
-# `pr diff --path` matches file paths. Its own deps (aho-corasick, bstr, regex-*) are already in
-# the tree; `log` is off.
-globset = { version = "0.4", default-features = false }
-
 # --- codegen (xtask only) ---
 proc-macro2 = "1"
 quote = "1"

@@ -3,9 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
-use globset::{GlobBuilder, GlobMatcher};
-
 use super::Refusal;
+use crate::cmd::support::glob::{Glob, Separator};
 
 /// The characters that make a pattern a glob rather than a name.
 const GLOB_META: &[char] = &['*', '?', '[', '{'];
@@ -28,7 +27,7 @@ pub struct PathGlob {
 enum Shape {
     Name(String),
     Dir(String),
-    Glob { matcher: GlobMatcher, file_name_only: bool },
+    Glob { glob: Glob, file_name_only: bool },
 }
 
 impl PathGlob {
@@ -40,10 +39,10 @@ impl PathGlob {
                     || path.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'))
             }
             Shape::Dir(dir) => path.starts_with(dir.as_str()),
-            Shape::Glob { matcher, file_name_only } => {
+            Shape::Glob { glob, file_name_only } => {
                 let subject =
                     if *file_name_only { path.rsplit('/').next().unwrap_or(path) } else { path };
-                matcher.is_match(subject)
+                glob.matches(subject, Separator::Slash)
             }
         }
     }
@@ -61,11 +60,9 @@ impl FromStr for PathGlob {
             ));
         }
         let shape = if pattern.contains(GLOB_META) {
-            let glob = GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
-                .map_err(|e| Refusal::new(format!("{raw:?} is not a glob: {}", e.kind())))?;
-            Shape::Glob { matcher: glob.compile_matcher(), file_name_only: !pattern.contains('/') }
+            let glob = Glob::new(pattern)
+                .map_err(|why| Refusal::new(format!("{raw:?} is not a glob: {why}")))?;
+            Shape::Glob { glob, file_name_only: !pattern.contains('/') }
         } else if pattern.ends_with('/') {
             Shape::Dir(pattern.to_owned())
         } else {

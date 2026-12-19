@@ -61,13 +61,13 @@ use std::io::Write;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
+use crate::cmd::support::glob::{Glob, Separator};
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::{CheckSubject, FailedCheck};
 use gitea_core::types::{CommitSha, RepoRef, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{Branch, CombinedStatus, CommitStatus, CommitStatusState};
-use globset::{GlobBuilder, GlobMatcher};
 
 use crate::cmd::run_ref::parse_run_url;
 use crate::cmd::support::poll::{Observation, Outage, Tick, Ticker, changes};
@@ -459,7 +459,7 @@ fn is_own_actions_run(check: &CommitStatus, host: &HostKey, slug: &RepoSlug) -> 
 #[derive(Debug, Clone)]
 pub struct Required {
     /// Each pattern as typed in the protection, with its matcher.
-    patterns: Vec<(String, GlobMatcher)>,
+    patterns: Vec<(String, Glob)>,
     /// Status checks are on with no patterns: every reported check counts.
     all: bool,
 }
@@ -474,13 +474,10 @@ impl Required {
         if !branch.enable_status_check {
             return None;
         }
-        let patterns: Vec<(String, GlobMatcher)> = branch
+        let patterns: Vec<(String, Glob)> = branch
             .status_check_contexts
             .iter()
-            .filter_map(|raw| {
-                let glob = GlobBuilder::new(raw).literal_separator(false).build().ok()?;
-                Some((raw.clone(), glob.compile_matcher()))
-            })
+            .filter_map(|raw| Some((raw.clone(), Glob::new(raw).ok()?)))
             .collect();
         let all = branch.status_check_contexts.is_empty();
         Some(Self { patterns, all })
@@ -496,13 +493,16 @@ impl Required {
                 status.statuses.push(not_reported("*"));
             }
         } else {
-            let matched =
-                |c: &CommitStatus| self.patterns.iter().any(|(_, g)| g.is_match(&c.context));
+            let matched = |c: &CommitStatus| {
+                self.patterns.iter().any(|(_, g)| g.matches(&c.context, Separator::None))
+            };
             status.statuses.retain(|c| matched(c));
             let missing: Vec<CommitStatus> = self
                 .patterns
                 .iter()
-                .filter(|(_, g)| !status.statuses.iter().any(|c| g.is_match(&c.context)))
+                .filter(|(_, g)| {
+                    !status.statuses.iter().any(|c| g.matches(&c.context, Separator::None))
+                })
                 .map(|(raw, _)| not_reported(raw))
                 .collect();
             status.statuses.extend(missing);
