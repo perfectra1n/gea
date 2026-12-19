@@ -573,7 +573,20 @@ async fn cmd_create(
     // Titles are how every other verb finds a board, and Gitea would accept a second one with
     // the same title, which `--id` is then the only way to tell apart.
     let all = ops::list(api, &scope, StateFilter::All).await?;
-    if let Some(taken) = all.iter().find(|b| b.title.eq_ignore_ascii_case(&a.title)) {
+    let taken: Vec<&ProjectRef> =
+        all.iter().filter(|b| b.title.eq_ignore_ascii_case(&a.title)).collect();
+    if let [_, _, ..] = taken.as_slice() {
+        // Which one to update is a guess, and the rule here is never to guess a board.
+        let ids: Vec<String> = taken.iter().map(|b| b.id.to_string()).collect();
+        return Err(usage(format!(
+            "{} boards are called {:?} ignoring case (ids {}); change one with \
+             `gea project edit <TITLE> --id <ID>`",
+            taken.len(),
+            a.title,
+            ids.join(", ")
+        )));
+    }
+    if let Some(taken) = taken.first() {
         if !a.update_existing {
             return Err(usage(format!(
                 "there is already a board called {:?} (id {}); pass --update-existing to update \
@@ -586,11 +599,14 @@ async fn cmd_create(
             description: a.description.clone(),
             card_type: a.card_type,
         };
-        let edited = if patch.is_empty() {
-            taken.clone()
-        } else {
-            ops::edit(api, &scope, taken.id, &patch).await?
-        };
+        if patch.is_empty() {
+            return Err(usage(format!(
+                "nothing to change on board {:?}; with --update-existing, pass --description or \
+                 --card-type",
+                taken.title
+            )));
+        }
+        let edited = ops::edit(api, &scope, taken.id, &patch).await?;
         return emit.line(&format!("✓ updated board {:?} (id {})", edited.title, edited.id));
     }
     let description = a.description.as_deref().unwrap_or_default();
@@ -1163,6 +1179,30 @@ mod tests {
         result.unwrap();
         assert_eq!(out, "✓ updated board \"B2\" (id 7)\n");
         assert_eq!(writes(&fake), ["PATCH /api/v1/repos/o/r/projects/7"]);
+    }
+
+    #[test]
+    fn update_existing_refuses_an_ambiguous_title_and_an_empty_change() {
+        use gitea_core::http::transport::Canned;
+        let boards = r#"[{"id":7,"title":"B","state":"open"},{"id":8,"title":"b","state":"open"}]"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/projects",
+            testing::one_page(boards),
+        );
+        let fake = std::sync::Arc::new(fake.fallback(Canned::json(200, "{}")));
+        let argv =
+            ["project", "create", "B", "--update-existing", "--description", "x", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("2 boards are called \"B\""), "{e}");
+        assert!(writes(&fake).is_empty());
+
+        let (result, _, fake) = run(&["project", "create", "B", "--update-existing"]);
+        let e = result.unwrap_err();
+        assert!(e.to_string().starts_with("nothing to change on board \"B\""), "{e}");
+        assert!(writes(&fake).is_empty());
     }
 
     /// Bug this prevents: deleting the first board and then stopping on a typo in the second.
