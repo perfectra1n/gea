@@ -772,6 +772,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         )
                         .hang(3),
                     ),
+                TlsProblem::ClientCertificate => a
+                    .todo(Line::text(
+                        "the server asks for a client certificate (mutual TLS), and gea does not present one.",
+                    ))
+                    .todo(
+                        Line::text("1. see which authorities the server takes client certificates from:")
+                            .hang(3),
+                    )
+                    .todo(Line::text("   ").and_cmd(client_ca_command(host)))
+                    .todo(
+                        Line::text(
+                            "2. ask the server administrator to let gea in without one, or reach the instance through a proxy that presents it",
+                        )
+                        .hang(3),
+                    ),
                 // The port answered — it just answered in HTTP. Telling the reader to check the
                 // port here would send them to change the one thing that is already correct.
                 TlsProblem::Plaintext => a
@@ -2011,6 +2026,20 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
 /// `localhost:8443:443`, and `-servername` takes the bare name. An IP literal gets no
 /// `-servername` at all: SNI carries host names only, and `-servername [::1]` is not one.
 fn s_client_command(host: &str) -> String {
+    format!("{} </dev/null | head -20", s_client(host))
+}
+
+/// [`s_client_command`], filtered to the authorities the server takes client certificates
+/// from, which OpenSSL lists when the server asks for one.
+fn client_ca_command(host: &str) -> String {
+    format!(
+        "{} </dev/null 2>/dev/null | grep -A5 'Acceptable client certificate CA names'",
+        s_client(host)
+    )
+}
+
+/// `openssl s_client -connect …` for `host`, as [`s_client_command`] describes.
+fn s_client(host: &str) -> String {
     let (name, port) = match crate::config::hosts::split_port(host) {
         Ok((name, Some(port))) => (name, port),
         Ok((name, None)) => (name, 443),
@@ -2018,7 +2047,7 @@ fn s_client_command(host: &str) -> String {
     };
     let is_ip = name.starts_with('[') || name.parse::<std::net::IpAddr>().is_ok();
     let sni = if is_ip { String::new() } else { format!(" -servername {name}") };
-    format!("openssl s_client -connect {name}:{port}{sni} </dev/null | head -20")
+    format!("openssl s_client -connect {name}:{port}{sni}")
 }
 
 #[cfg(test)]
@@ -2229,6 +2258,11 @@ mod tests {
                 host: "git.example.org".into(),
                 cause: "invalid peer certificate: Expired".into(),
                 problem: TlsProblem::Certificate,
+            },
+            Tls {
+                host: "git.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificate,
             },
             Tls {
                 host: "git.example.org".into(),
@@ -3427,6 +3461,24 @@ mod tests {
                 ..Default::default()
             },
         ));
+    }
+
+    /// Bug this prevents: a server that wants a client certificate (mutual TLS) reported as an
+    /// expired or mismatched *server* certificate, with advice to renew it. The remedy is about
+    /// the certificate this end did not present, and the command shows what the server asks for.
+    #[test]
+    fn a_missing_client_certificate_is_not_the_servers_certificate() {
+        let out = snap(
+            ErrorKind::Tls {
+                host: "git.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificate,
+            },
+            RequestCtx::default(),
+        );
+        assert!(out.contains("client certificate"), "{out}");
+        assert!(!out.contains("renew"), "{out}");
+        assert!(out.contains("Acceptable client certificate CA names"), "{out}");
     }
 
     /// The two branches must not converge: telling someone to check the port when the port is

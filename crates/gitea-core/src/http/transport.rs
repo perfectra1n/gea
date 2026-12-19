@@ -531,6 +531,11 @@ fn is_dns(lower: &str) -> bool {
 /// may go differently on the next attempt, and are connection failures the retry policy can
 /// repeat.
 fn tls_problem(lower: &str) -> Option<TlsProblem> {
+    // Before the trust failures, whose `certificate` match these alerts would otherwise meet:
+    // the server refusing the certificate this end did not present is no fault of its own.
+    if asks_for_a_client_certificate(lower) {
+        return Some(TlsProblem::ClientCertificate);
+    }
     if is_trust_failure(lower) {
         // `UnknownIssuer` is what rustls reports for a certificate signed by a CA that is not in
         // the trust store — i.e. the corporate/self-hosted case, which has a completely
@@ -561,6 +566,15 @@ fn tls_problem(lower: &str) -> Option<TlsProblem> {
         "insufficientsecurity",
     ];
     refused.iter().any(|sign| lower.contains(sign)).then_some(TlsProblem::Handshake)
+}
+
+/// Whether an error chain (lowercased) is the server's alert that it wants a client
+/// certificate: rustls names the alerts `CertificateRequired` and `BadCertificate`, OpenSSL
+/// `tlsv13 alert certificate required` and `sslv3 alert bad certificate`.
+fn asks_for_a_client_certificate(lower: &str) -> bool {
+    ["certificaterequired", "certificate required", "badcertificate", "bad certificate"]
+        .iter()
+        .any(|alert| lower.contains(alert))
 }
 
 /// Whether an error chain (lowercased) is a certificate or trust failure.
@@ -954,6 +968,14 @@ mod tests {
                 Some(UntrustedIssuer),
             ),
             ("invalid peer certificate: expired", Some(Certificate)),
+            // The server's alerts about the certificate this end did not present.
+            ("received fatal alert: certificaterequired", Some(ClientCertificate)),
+            ("received fatal alert: badcertificate", Some(ClientCertificate)),
+            ("error:0a000412:ssl routines::sslv3 alert bad certificate", Some(ClientCertificate)),
+            (
+                "error:0a00045c:ssl routines::tlsv13 alert certificate required",
+                Some(ClientCertificate),
+            ),
             ("tls handshake eof: invalid peer certificate: notvalidforname", Some(Certificate)),
             ("received corrupt message of type invalidcontenttype", Some(Plaintext)),
             ("received fatal alert: handshakefailure", Some(Handshake)),

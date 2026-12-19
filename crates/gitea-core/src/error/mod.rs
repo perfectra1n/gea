@@ -254,6 +254,10 @@ pub enum TlsProblem {
     UntrustedIssuer,
     /// Any other certificate failure: expired, or for another host name.
     Certificate,
+    /// The server wants a client certificate (mutual TLS), which gea does not present: its
+    /// `CertificateRequired` or `BadCertificate` alert. The remedy is this end's certificate,
+    /// not the server's.
+    ClientCertificate,
     /// The server answered the handshake in plain HTTP: the port is right, and `https://` is
     /// what is wrong.
     Plaintext,
