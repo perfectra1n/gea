@@ -895,7 +895,11 @@ mod tests {
         ));
         let runs = runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [3, 1]);
-        assert_eq!(fake.call_count(), 2);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"],
+            "until total_count runs were listed"
+        );
         assert!(fake.calls()[0].query.contains(&format!("head_sha={SHA}")), "{:?}", fake.calls());
     }
 
@@ -920,7 +924,9 @@ mod tests {
             scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(scan.capped);
         assert!(scan.runs.is_empty());
-        assert_eq!(fake.call_count(), RUNS_SCAN_PAGES as usize);
+        let pages: Vec<String> =
+            (1..=RUNS_SCAN_PAGES).map(|p| format!("page={p} limit=50")).collect();
+        assert_eq!(testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"), pages);
     }
 
     /// Runs are newest first, so once a commit's runs have been seen, a page without any means
@@ -946,7 +952,10 @@ mod tests {
             scan_runs_for_sha(&testing::api(fake.clone()), &slug(), &full(SHA)).await.unwrap();
         assert!(!scan.capped);
         assert_eq!(scan.runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [9]);
-        assert_eq!(fake.call_count(), 2);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"]
+        );
     }
 
     /// Bug this prevents: a cancelled duplicate or a superseded failure being reported next to

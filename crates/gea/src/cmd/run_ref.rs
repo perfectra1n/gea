@@ -670,7 +670,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(run.run_number, 117);
-        assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"],
+            "stops at the match"
+        );
 
         // Newer than any run: the very first page is already below it, so that page is the
         // whole scan.
@@ -682,6 +686,10 @@ mod tests {
         assert_eq!(err.exit_code(), 5, "{err}");
         assert!(err.to_string().contains("#1000"), "{err}");
         assert_eq!(fake.call_count() - before, 1, "stopped after the first page");
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs")[2..],
+            ["page=1 limit=50"]
+        );
     }
 
     /// The cap: a number older than twenty pages is a usage error pointing at the id, not a scan
@@ -713,7 +721,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("pass the run's id"), "{err}");
-        assert_eq!(fake.call_count(), NUMBER_SCAN_PAGES as usize);
+        let pages: Vec<String> =
+            (1..=NUMBER_SCAN_PAGES).map(|p| format!("page={p} limit=50")).collect();
+        assert_eq!(testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"), pages);
     }
 
     #[tokio::test]
