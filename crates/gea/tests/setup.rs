@@ -545,6 +545,35 @@ fn logout_removes_both_halves_of_the_credential() {
     assert!(!after.contains("perf3ct"), "the login survived logout:\n{after}");
 }
 
+/// Bug this prevents: `gea auth logout` in a CI job whose host and token come from the
+/// environment alone (no `hosts.toml`) taking the host it adopted for the run for a saved one with
+/// no login, "removing" it from a file it was never in (and writing that file), and saying nothing
+/// of the token that is still exported. Nothing is saved, so nothing is removed or written, and
+/// the exported token is named.
+#[test]
+fn logout_of_a_host_from_the_environment_removes_nothing_and_names_the_token() {
+    let dir = tmp();
+    for (var, value) in
+        [("GITEA_SERVER_URL", "http://127.0.0.1:1"), ("GITEA_INSTANCE_URL", "http://127.0.0.1:1")]
+    {
+        let out = cmd(dir.path())
+            .env("GITEA_ACTIONS", "true")
+            .env(var, value)
+            .env("GITEA_TOKEN", PLANTED_TOKEN)
+            .args(["auth", "logout", "--yes"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) =
+            (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{var}: {stderr}");
+        assert!(stdout.contains("nothing to remove"), "{var}: {stdout}");
+        assert!(!stdout.contains("removed from hosts.toml"), "{var}: {stdout}");
+        assert!(stderr.contains("a token is still exported"), "{var}: {stderr}");
+        assert!(!stderr.contains(PLANTED_TOKEN), "{var}: {stderr}");
+        assert!(!dir.path().join("hosts.toml").exists(), "{var}: hosts.toml was written");
+    }
+}
+
 /// `auth token` is the one deliberate exit for a secret, and it must be exactly the token when
 /// piped — no trailing newline, no banner — or `$(gea auth token)` and `curl --config -` disagree.
 #[test]

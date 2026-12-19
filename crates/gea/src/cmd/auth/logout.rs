@@ -4,7 +4,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_core::Result;
-use gitea_core::config::{Credentials, HostKey, Hosts};
+use gitea_core::config::{Credentials, HostKey, Hosts, Origin};
 
 use super::common::{self, Setup};
 use crate::args::YesArg;
@@ -36,8 +36,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     // A saved host with no login (written by hand, or left by an older gea) has nothing to log
     // out; logging out of it removes the entry, which is how every advice to remove one says to.
-    if globals.login.is_none() && setup.hosts.get(&key).is_some_and(|h| h.logins.is_empty()) {
-        return remove_bare_host(globals, args, &mut setup, &key);
+    // One adopted from the environment for this run was never saved: nothing is removed.
+    let bare = setup.hosts.get(&key).filter(|h| h.logins.is_empty()).map(|h| h.origin);
+    match (bare, &globals.login) {
+        (Some(Origin::File), None) => return remove_bare_host(globals, args, &mut setup, &key),
+        (Some(Origin::Env), None) => return nothing_saved(globals, &key),
+        (Some(_) | None, _) => {}
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
@@ -67,13 +71,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         common::warn(&kind);
     }
 
-    if gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
-        common::warn(&gitea_core::ErrorKind::Usage(format!(
-            "a token is still exported in your environment ({}), and no process can unset a \
-             variable in its parent shell; unset it yourself or gea will keep using it",
-            gitea_core::config::secrets::TOKEN_VARS.join(" or ")
-        )));
-    }
+    warn_if_token_exported();
 
     let mut out = support::writer(globals)?;
     if removed {
@@ -86,6 +84,28 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if host_gone {
         writeln!(out, "{key} had no other logins and was removed from hosts.toml")?;
     }
+    out.flush()?;
+    Ok(())
+}
+
+/// A token in the environment outlives any logout: say so, since gea keeps using it.
+fn warn_if_token_exported() {
+    if gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
+        common::warn(&gitea_core::ErrorKind::Usage(format!(
+            "a token is still exported in your environment ({}), and no process can unset a \
+             variable in its parent shell; unset it yourself or gea will keep using it",
+            gitea_core::config::secrets::TOKEN_VARS.join(" or ")
+        )));
+    }
+}
+
+/// `gea auth logout` for a host adopted from the environment for this run: no login is saved for
+/// it and `hosts.toml` never held it, so nothing is removed or written; the token it was adopted
+/// for is still exported, which is what to clear.
+fn nothing_saved(globals: &GlobalOpts, key: &HostKey) -> Result<()> {
+    warn_if_token_exported();
+    let mut out = support::writer(globals)?;
+    writeln!(out, "No login was saved for {key}, which the environment names; nothing to remove")?;
     out.flush()?;
     Ok(())
 }

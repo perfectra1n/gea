@@ -387,6 +387,21 @@ pub struct HostEntry {
     /// this host's scalar keys; TOML has no way to express a value after a sub-table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins: Vec<Login>,
+    /// Where the entry came from, never itself saved: `hosts.toml`, or the environment, for this
+    /// run only ([`Hosts::adopt_env_host`]).
+    #[serde(skip)]
+    pub origin: Origin,
+}
+
+/// Where a [`HostEntry`] came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// Loaded from `hosts.toml`, or added to it by this run (a login).
+    #[default]
+    File,
+    /// Adopted for this run from a host and a token in the environment, and never saved: there
+    /// is nothing on disk to remove.
+    Env,
 }
 
 impl HostEntry {
@@ -396,7 +411,14 @@ impl HostEntry {
         let name = HostKey::parse(input)?;
         let scheme = scheme_for(input, &name);
         let url = format!("{scheme}://{name}");
-        Ok(Self { name, url, active_login: None, credential_store: None, logins: Vec::new() })
+        Ok(Self {
+            name,
+            url,
+            active_login: None,
+            credential_store: None,
+            logins: Vec::new(),
+            origin: Origin::File,
+        })
     }
 
     /// The REST base, e.g. `https://example.org/gitea/api/v1`.
@@ -438,12 +460,21 @@ fn scheme_for(input: &str, key: &HostKey) -> &'static str {
 
 // -------------------------------------------------------------------------------- Hosts
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 struct HostsFile {
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "saved_active")]
+    #[serde(default, deserialize_with = "saved_active")]
     active: Option<HostKey>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     hosts: Vec<HostEntry>,
+}
+
+/// What [`Hosts::save`] writes: [`HostsFile`] without the hosts adopted for one run.
+#[derive(Serialize)]
+struct SavedHosts<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<&'a HostKey>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hosts: Vec<&'a HostEntry>,
 }
 
 /// The parsed `hosts.toml`, plus the warnings gathered while loading it.
@@ -564,7 +595,13 @@ impl Hosts {
     /// from [`Hosts::warnings`] has a one-command remedy (`gea auth switch`, or any command
     /// that touches the file).
     pub fn save(&mut self) -> Result<()> {
-        let text = toml::to_string_pretty(&self.data)
+        // Only what came from the file, or was added to it: a host adopted from the environment
+        // is for this run alone.
+        let saved = SavedHosts {
+            active: self.data.active.as_ref(),
+            hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
+        };
+        let text = toml::to_string_pretty(&saved)
             .map_err(|e| local_failure("cannot serialize hosts", e))?;
         write_atomic(&self.path, &text, Some(0o600))?;
         self.dirty = false;
@@ -903,6 +940,7 @@ impl Hosts {
         // The login is unknown until we ask the API; the token carries its own identity.
         entry.active_login = None;
         entry.credential_store = Some(CredentialStore::Env);
+        entry.origin = Origin::Env;
         self.data.hosts.push(entry);
         // Deliberately NOT setting `dirty`: ephemeral means ephemeral.
         Ok(Some(key))
@@ -1330,10 +1368,17 @@ mod tests {
         let mut h = Hosts::empty_at(&path);
         let env = MapEnv::new().with("GITEA_TOKEN", "tok");
 
-        h.adopt_env_host(Some("git.example.org"), &env).unwrap().expect("should adopt");
+        let key = h.adopt_env_host(Some("git.example.org"), &env).unwrap().expect("should adopt");
+        assert_eq!(h.get(&key).map(|e| e.origin), Some(Origin::Env), "and says so");
         h.save_if_dirty().unwrap();
 
         assert!(!path.exists(), "an ephemeral host must not create hosts.toml");
+
+        // Nor is it saved by a write that saves another host in the same run.
+        assert_eq!(h.add_host("other.example").unwrap().origin, Origin::File);
+        h.save_if_dirty().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("other.example") && !text.contains("git.example.org"), "{text}");
     }
 
     #[test]
