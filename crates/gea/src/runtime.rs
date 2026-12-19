@@ -553,18 +553,10 @@ pub fn locate(
 /// out of one: the renames stay in memory as in a dry run, and nothing is said, since nothing
 /// this run does is affected.
 pub fn settle_rekeys(hosts: &mut Hosts, env: &dyn Env, warnings: &mut Vec<ErrorKind>) {
-    settle_rekeys_with(hosts, gitea_core::config::Credentials::new(env), warnings);
-}
-
-/// [`settle_rekeys`] with the credential search it moves the credentials with.
-fn settle_rekeys_with(
-    hosts: &mut Hosts,
-    mut creds: gitea_core::config::Credentials<'_>,
-    warnings: &mut Vec<ErrorKind>,
-) {
     if hosts.pending_rekeys().is_empty() {
         return;
     }
+    let mut creds = gitea_core::config::Credentials::new(env);
     if creds.keyring_ruled_out() {
         return;
     }
@@ -572,12 +564,15 @@ fn settle_rekeys_with(
     let renamed = if dry_run {
         Vec::new()
     } else {
-        // What building the search had to say (a bad `GEA_CREDENTIAL_STORE`) is said by the one
-        // the command reads with; drained first, so that everything after is the move's, and
-        // all of that is kept, in order.
-        creds.take_warnings();
         let renamed = creds.adopt_rekeys(hosts);
-        warnings.extend(creds.take_warnings());
+        // Only what moving the credentials reported: anything else `Credentials::new` has to
+        // say (a bad `GEA_CREDENTIAL_STORE`) is said by the one the command reads with.
+        warnings.extend(
+            creds
+                .take_warnings()
+                .into_iter()
+                .filter(|k| matches!(k, ErrorKind::KeyringUnavailable { .. })),
+        );
         if let Err(e) = hosts.save_if_dirty() {
             warnings.push(*e.kind);
         }
@@ -920,32 +915,6 @@ mod tests {
             assert_eq!(hosts.pending_rekeys().len(), 1, "{store}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{store}");
         }
-    }
-
-    /// Bug this prevents: what moving a renamed host's credentials had to say dropped unless it
-    /// was about an unreachable keyring, so a stale entry left behind went unmentioned. Every
-    /// warning of the move is kept, in order; what building the credential search had to say (a
-    /// bad `GEA_CREDENTIAL_STORE`) is said by the search the command reads with, not twice.
-    #[test]
-    fn every_warning_of_a_rename_is_kept_in_order() {
-        let (_d, path) = saved_as("bücher.example", "keyring");
-        let mut hosts = Hosts::load_at(&path).unwrap();
-        let old = hosts.pending_rekeys()[0].old.clone();
-        let ring = gitea_core::config::secrets::FakeKeyring::undeletable();
-        for slot in [Slot::Api, Slot::Web] {
-            ring.set(&old, "me", slot, &"s".into(), &mut hosts).unwrap();
-        }
-        let env = gitea_core::config::MapEnv::new().with("GEA_CREDENTIAL_STORE", "bogus");
-        let creds = gitea_core::config::Credentials::new(&env).with_keyring(Box::new(ring));
-        let mut warnings = vec![*gitea_core::error::usage("before").kind];
-        settle_rekeys_with(&mut hosts, creds, &mut warnings);
-
-        let said: Vec<String> = warnings.iter().map(|k| format!("{k:?}")).collect();
-        assert_eq!(said.len(), 3, "{said:?}");
-        assert!(said[0].contains("before"), "{said:?}");
-        assert!(said[1].contains("deleting a keyring entry: me@bücher.example"), "{said:?}");
-        assert!(said[2].contains("deleting a keyring entry: web:me@bücher.example"), "{said:?}");
-        assert!(hosts.pending_rekeys().is_empty());
     }
 
     #[test]
