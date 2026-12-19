@@ -46,6 +46,9 @@ pub struct TypedUrl<'a> {
     host: String,
     port: Option<u16>,
     credentials: bool,
+    /// `host[:port]` as typed, after any userinfo: unread, so a host saved under exactly this
+    /// spelling is found as it is.
+    typed_authority: &'a str,
     path: &'a str,
     /// Everything after the authority as typed: the path, the query, the fragment.
     rest: &'a str,
@@ -117,7 +120,15 @@ impl<'a> TypedUrl<'a> {
             return Err(AMBIGUOUS_USERINFO);
         }
         let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
-        Ok(Self { host: host.to_owned(), port: url.port(), credentials, path, rest })
+        let typed_authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        Ok(Self {
+            host: host.to_owned(),
+            port: url.port(),
+            credentials,
+            typed_authority,
+            path,
+            rest,
+        })
     }
 
     /// [`parse`](Self::parse), also refusing any `@` after the authority: for a value whose
@@ -147,6 +158,12 @@ impl<'a> TypedUrl<'a> {
             Some(p) => format!("{}:{p}", self.host),
             None => self.host.clone(),
         }
+    }
+
+    /// `host[:port]` as typed, without the userinfo: neither case-folded nor IDNA-mapped, a
+    /// default port kept. For looking a host up as typed, where exactly a saved name selects it.
+    pub fn typed_authority(&self) -> &'a str {
+        self.typed_authority
     }
 
     /// Whether the value carried a userinfo (`user:pass@`, `TOKEN@`), now dropped.

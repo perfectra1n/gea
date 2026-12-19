@@ -244,6 +244,8 @@ pub fn resolve_repo(
 
     // ---------------------------------------------------------------- 1. -R/--repo
     if let Some(r) = opts.repo {
+        // A host inside `-R` is looked up as typed, as `--host` is ([`Hosts::lookup`]): exactly a
+        // saved name selects that entry, any other spelling of an instance saved twice is refused.
         let host = match (&r.host, &host_pref) {
             (Some(from_flag), Some((from_host, label))) => {
                 let a = HostKey::parse(from_flag)?;
@@ -256,9 +258,9 @@ pub fn resolve_repo(
                          one of them"
                     ))));
                 }
-                a
+                hosts.lookup(from_flag)?
             }
-            (Some(from_flag), None) => HostKey::parse(from_flag)?,
+            (Some(from_flag), None) => hosts.lookup(from_flag)?,
             // Both arms go through `host_from_pref`, so `-R owner/name` inside a checkout picks
             // up that checkout's host instead of `active`.
             (None, _) => host_from_pref(hosts, &host_pref, git, env)?,
@@ -277,7 +279,7 @@ pub fn resolve_repo(
             Error::new(ErrorKind::Usage(format!("${} is not a repository: {e}", found.name)))
         })?;
         let host = match &r.host {
-            Some(h) => HostKey::parse(h)?,
+            Some(h) => hosts.lookup(h)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
         return finish(
@@ -378,7 +380,7 @@ pub fn resolve_repo(
             )))
         })?;
         let host = match &r.host {
-            Some(h) => HostKey::parse(h)?,
+            Some(h) => hosts.lookup(h)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
         return finish(
@@ -1049,5 +1051,51 @@ mod tests {
         assert_eq!(host_from_remotes(&hosts, &git).unwrap(), None);
         let git = FakeGit::repo().with_remote("origin", "https://github.com/me/proj.git");
         assert_eq!(host_from_remotes(&hosts, &git).unwrap(), None);
+    }
+
+    /// Bug this prevents: a host inside `-R`, `$GEA_REPO` or `gea repo set-default`'s value read
+    /// into its normal spelling before it was looked up, so it selected whichever of two names
+    /// saved for one instance was spelled that way, where the same host typed in `--host` is
+    /// refused naming both. Each is looked up as typed: exactly a saved name selects that entry,
+    /// any other spelling of a host saved twice is refused.
+    #[test]
+    fn a_host_inside_a_repository_is_looked_up_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let mut text = String::new();
+        for n in ["bücher.example", "xn--bcher-kva.example"] {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        let none = MapEnv::new();
+        let outside = FakeGit::not_a_repo();
+        let refused = |r: Result<RepoContext>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(e.contains("hosts.toml has both"), "{what}: {e}");
+        };
+
+        let r: RepoRef = "BÜCHER.example/them/proj".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+        refused(resolve(&outside, &hosts, &none, opts), "-R");
+        let env = MapEnv::new().with("GEA_REPO", "https://BÜCHER.example/them/proj");
+        refused(resolve(&outside, &hosts, &env, ResolveOptions::default()), "$GEA_REPO");
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://elsewhere.example/me/proj.git")
+            .with_config(&resolved_key("origin"), "BÜCHER.example/them/proj");
+        refused(resolve(&git, &hosts, &none, ResolveOptions::default()), "gea-resolved");
+
+        for name in ["bücher.example", "xn--bcher-kva.example"] {
+            let r: RepoRef = format!("{name}/them/proj").parse().unwrap();
+            let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+            let ctx = resolve(&outside, &hosts, &none, opts).expect(name);
+            assert_eq!(ctx.host.as_str(), name);
+            let env = MapEnv::new().with("GEA_REPO", &format!("https://{name}/them/proj"));
+            let ctx = resolve(&outside, &hosts, &env, ResolveOptions::default()).expect(name);
+            assert_eq!(ctx.host.as_str(), name);
+        }
     }
 }

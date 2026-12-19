@@ -98,6 +98,9 @@ pub const CREDENTIALS_NEED_A_URL: &str = "an `@` is in no owner, name or host; o
 /// inside a clone (host comes from context) and outside one (host comes from config).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
+    /// `host[:port]` as typed, without the scheme or any credentials, and unread (not
+    /// case-folded, not IDNA-mapped): a host is looked up as typed, so exactly a saved name
+    /// selects that entry, as `--host` does.
     pub host: Option<String>,
     pub slug: RepoSlug,
 }
@@ -149,7 +152,7 @@ impl FromStr for RepoRef {
             // subpath install (Gitea's ROOT_URL may carry a path prefix) and is not part of the
             // slug.
             [.., owner, name] if !owner.is_empty() => Ok(Self {
-                host: Some(site.authority()),
+                host: Some(site.typed_authority().to_owned()),
                 slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
             }),
             _ => Err(err("expected owner/name or host/owner/name")),
@@ -209,7 +212,7 @@ mod tests {
         for typed in [
             "https://u:P@ssW0rdQ@git.example.org/o/r",
             "//u:Kx3v:Lm8Ty@git.example.org/o/r",
-            "https://TOKEN@Git.Example.org/sub/o/r.git",
+            "https://TOKEN@git.example.org/sub/o/r.git",
         ] {
             let r: RepoRef = typed.parse().unwrap_or_else(|e| panic!("{typed}: {e}"));
             assert_eq!(r.host.as_deref(), Some("git.example.org"), "{typed}");
