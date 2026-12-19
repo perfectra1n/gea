@@ -31,6 +31,7 @@ use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::issue::meta::{self, DeadlineEdit, DependsEdit, ProjectsEdit};
 use crate::cmd::issue::{lock, shared, timeline};
+use crate::cmd::support::follow_ups::{self, FollowUps};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
@@ -432,28 +433,31 @@ pub async fn run_edit(
     emit: &mut Emit,
 ) -> Result<()> {
     let EditSets { labels, assignees } = sets;
-    let (updated, notes) = edit(rt, globals, args, labels, assignees).await?;
+    let (updated, notes, steps) = edit(rt, globals, args, labels, assignees).await?;
     for line in &notes {
         support::note(rt.term(), line);
     }
     if emit.machine() {
-        return emit.json(&updated);
+        emit.json(&updated)?;
+    } else {
+        support::note(rt.term(), &format!("Updated #{}", updated.number));
+        emit.line(&updated.html_url)?;
     }
-    support::note(rt.term(), &format!("Updated #{}", updated.number));
-    emit.line(&updated.html_url)
+    steps.finish()
 }
 
 /// `pr edit`'s work: resolve every flag, send the one `PATCH`, and answer the pull request as it
-/// now is with the notes about the edit (a `--remove-label` naming a label that is not attached).
-/// The notes come back only once every lookup has succeeded and the `PATCH` has too, so a
-/// refused edit prints no note about a change it never made.
+/// now is with the notes about the edit (a `--remove-label` naming a label that is not attached)
+/// and the steps after the `PATCH` (boards and dependencies), each recorded so a failed one is
+/// reported with what was done. The notes come back only once every lookup has succeeded and the
+/// `PATCH` has too, so a refused edit prints no note about a change it never made.
 async fn edit(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &EditArgs,
     labels: SetEdit<'_>,
     assignees: SetEdit<'_, UserArg>,
-) -> Result<(PullRequest, Vec<String>)> {
+) -> Result<(PullRequest, Vec<String>, FollowUps)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     // Every board and every other issue is found before anything is written.
@@ -553,19 +557,29 @@ async fn edit(
     }
 
     let index = found.index();
-    let mut updated = if body.is_empty() {
-        found.pr
+    let (mut updated, what) = if body.is_empty() {
+        (found.pr, format!("pull request #{this} was found"))
     } else {
-        patch(rt, &found.slug, found.index(), Value::Object(body)).await?
+        let patched = patch(rt, &found.slug, index, Value::Object(body)).await?;
+        (patched, format!("pull request #{this} was updated"))
     };
-    if !args.projects.is_empty() || !links.is_empty() {
+    let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
+    let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
+    if !extras.is_empty() {
         // The card routes take the pull request's *issue* id, not `PullRequest.id`.
-        let issue = shared::get_issue(&api, &found.slug, this).await?;
-        meta::apply_projects(&api, rt.term(), &issue, &add_boards, &remove_boards).await?;
-        meta::write_links(&api, &found.slug, rt.term(), this, &links).await?;
+        match shared::get_issue(&api, &found.slug, this).await {
+            Ok(issue) => {
+                let at = meta::Steps { api: &api, slug: &found.slug, term: rt.term(), group: "pr" };
+                meta::after_edit(&mut steps, at, &issue, extras).await?;
+            }
+            Err(e) => {
+                steps.fail(format!("read pull request #{this} as an issue"), e)?;
+                extras.skip(&mut steps, "pr", this);
+            }
+        }
         updated = api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await?;
     }
-    Ok((updated, notes))
+    Ok((updated, notes, steps))
 }
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.
@@ -688,7 +702,7 @@ mod tests {
             .expect_err("the PATCH fails");
 
         let fake = routes(Canned::json(200, pr));
-        let (updated, notes) =
+        let (updated, notes, _) =
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);
         assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);

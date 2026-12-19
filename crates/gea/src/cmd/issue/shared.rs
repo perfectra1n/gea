@@ -57,7 +57,7 @@ use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use gitea_core::types::{RepoSlug, Timestamp};
+use gitea_core::types::{RepoRef, RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
@@ -67,6 +67,7 @@ use crate::cmd::support;
 use crate::cmd::support::emit::Emit;
 #[cfg(test)]
 use crate::cmd::support::emit::Sink;
+use crate::cmd::support::follow_ups;
 use crate::cmd::support::resolve::LabelScope;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -81,6 +82,9 @@ pub struct Cx {
     /// The instance's web root, for `-w/--web`.
     pub web: support::WebUrl,
     repo: Option<RepoSlug>,
+    /// The repository a follow-up command names, when `-R` or `--host` pointed there
+    /// ([`follow_ups::carried`]).
+    pub carried: Option<RepoRef>,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
     pub interact: support::Interact,
@@ -91,7 +95,8 @@ impl Cx {
     /// For a command that needs a repository. Resolution happens here, once.
     pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Result<Self> {
         let slug = rt.repo(globals)?.slug.clone();
-        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, emit) })
+        let carried = follow_ups::carried(rt, globals, &slug);
+        Ok(Self { repo: Some(slug), carried, ..Self::global(rt, globals, emit) })
     }
 
     /// For a command that works without one — `gea label list --org acme`.
@@ -102,6 +107,7 @@ impl Cx {
             emit: emit.bind(rt.term()),
             web: support::WebUrl::root(rt),
             repo: None,
+            carried: None,
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
@@ -129,6 +135,7 @@ impl Cx {
             term,
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
+            carried: None,
             interact: support::Interact::for_test("true"),
             debug: false,
         }

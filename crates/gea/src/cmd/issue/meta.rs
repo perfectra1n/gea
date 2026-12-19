@@ -218,27 +218,6 @@ fn found(known: &project::IssueBoards, titles: &[String]) -> Result<Vec<Board>> 
         .collect()
 }
 
-/// Put `issue` on each board of `add` and take it off each of `remove`.
-///
-/// `issue` is an issue or a pull request **as an issue** (`get_issue(pr.number)`): the card
-/// routes take an issue's database id, which for a pull request is not `PullRequest.id`. A board
-/// already holding it (or, for a removal, not holding it) is a note on stderr and no write.
-pub async fn apply_projects(
-    api: &Api,
-    term: &Term,
-    issue: &Issue,
-    add: &[Board],
-    remove: &[Board],
-) -> Result<()> {
-    for board in add {
-        place(api, term, issue, board).await?;
-    }
-    for board in remove {
-        unplace(api, term, issue, board).await?;
-    }
-    Ok(())
-}
-
 /// Put `issue` on `board`, in its default column; a note and no write when it is there already.
 pub async fn place(api: &Api, term: &Term, issue: &Issue, board: &Board) -> Result<()> {
     let Board { scope, board } = board;
@@ -441,24 +420,6 @@ pub async fn check_links(api: &Api, slug: &RepoSlug, links: &[Link]) -> Result<(
     Ok(())
 }
 
-/// Write every one of `links` for `this`, saying each on stderr.
-pub async fn write_links(
-    api: &Api,
-    slug: &RepoSlug,
-    term: &Term,
-    this: IssueIndex,
-    links: &[Link],
-) -> Result<()> {
-    if links.is_empty() {
-        return Ok(());
-    }
-    let current = current_links(api, slug, this).await?;
-    for link in links {
-        write_link(api, slug, term, this, *link, &current).await?;
-    }
-    Ok(())
-}
-
 /// The dependencies `this` has now: `(blocked by, blocks)`, as numbers in `slug`.
 pub async fn current_links(
     api: &Api,
@@ -519,7 +480,7 @@ pub async fn write_link(
     }
 }
 
-// ------------------------------------------------------------------------- after a create
+// ------------------------------------------------------------------ after a create or an edit
 
 /// What a create puts in place once the issue exists, found before it was created.
 #[derive(Debug, Clone, Copy)]
@@ -528,35 +489,124 @@ pub struct Extras<'a> {
     pub links: &'a [Link],
 }
 
+/// What an edit changes after its `PATCH`, found before anything was written.
+#[derive(Debug, Clone, Copy)]
+pub struct EditExtras<'a> {
+    pub add: &'a [Board],
+    pub remove: &'a [Board],
+    pub links: &'a [Link],
+}
+
+impl EditExtras<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty() && self.links.is_empty()
+    }
+
+    /// Leave every change to retry with its own `gea {group} edit {n}` command: a read they all
+    /// needed failed (recorded with [`FollowUps::fail`]).
+    pub fn skip(&self, steps: &mut FollowUps, group: &str, n: IssueIndex) {
+        let quote = |board: &Board| support::shell_quote(board.title());
+        let flags = (self.add.iter().map(|b| format!("--add-project {}", quote(b))))
+            .chain(self.remove.iter().map(|b| format!("--remove-project {}", quote(b))))
+            .chain(self.links.iter().map(Link::flag));
+        for flag in flags.collect::<Vec<_>>() {
+            steps.skip(steps.gea(format_args!("{group} edit {n} {flag}")));
+        }
+    }
+}
+
+/// Where the steps after a write act: the client, the repository, the terminal for notes, and
+/// `issue` or `pr` for the commands that retry them.
+#[derive(Clone, Copy)]
+pub struct Steps<'a> {
+    pub api: &'a Api,
+    pub slug: &'a RepoSlug,
+    pub term: &'a Term,
+    pub group: &'a str,
+}
+
 /// The steps a create takes once `issue` exists: each board, then each dependency, every one
 /// recorded in `steps` with the `gea {group} edit` command that retries it. They are independent,
 /// so a failure does not stop the rest.
 pub async fn after_create(
     steps: &mut FollowUps,
-    api: &Api,
-    slug: &RepoSlug,
-    term: &Term,
-    group: &str,
+    at: Steps<'_>,
     issue: &Issue,
     Extras { boards, links }: Extras<'_>,
+) -> Result<()> {
+    put_on(steps, at, issue, boards).await?;
+    // A new issue has no dependencies yet, so there is nothing to read first.
+    record_links(steps, at, issue.number, links, &(Vec::new(), Vec::new())).await
+}
+
+/// The steps an edit takes after its `PATCH`: each board to join, each to leave, then each
+/// dependency, every one recorded in `steps` as [`after_create`] records them, so a failed one
+/// neither stops the rest nor hides that the edit was partly made.
+pub async fn after_edit(
+    steps: &mut FollowUps,
+    at: Steps<'_>,
+    issue: &Issue,
+    EditExtras { add, remove, links }: EditExtras<'_>,
+) -> Result<()> {
+    let n = issue.number;
+    put_on(steps, at, issue, add).await?;
+    for board in remove {
+        let title = board.title();
+        let retry = steps.gea(format_args!(
+            "{} edit {n} --remove-project {}",
+            at.group,
+            support::shell_quote(title)
+        ));
+        let result = unplace(at.api, at.term, issue, board).await;
+        steps.record(format!("take it off {title:?}"), retry, result)?;
+    }
+    if links.is_empty() {
+        return Ok(());
+    }
+    match current_links(at.api, at.slug, n).await {
+        Ok(current) => record_links(steps, at, n, links, &current).await,
+        Err(e) => {
+            // Without them no change can be told from a repeat; every one is left to retry.
+            steps.fail(format!("read #{n}'s dependencies"), e)?;
+            EditExtras { add: &[], remove: &[], links }.skip(steps, at.group, n);
+            Ok(())
+        }
+    }
+}
+
+/// Put `issue` on each of `boards`, each a step in `steps`.
+async fn put_on(
+    steps: &mut FollowUps,
+    at: Steps<'_>,
+    issue: &Issue,
+    boards: &[Board],
 ) -> Result<()> {
     let n = issue.number;
     for board in boards {
         let title = board.title();
-        steps.record(
-            format!("put it on {title:?}"),
-            format!("gea {group} edit {n} --add-project {}", support::shell_quote(title)),
-            place(api, term, issue, board).await,
-        )?;
+        let retry = steps.gea(format_args!(
+            "{} edit {n} --add-project {}",
+            at.group,
+            support::shell_quote(title)
+        ));
+        let result = place(at.api, at.term, issue, board).await;
+        steps.record(format!("put it on {title:?}"), retry, result)?;
     }
-    // A new issue has no dependencies yet, so there is nothing to read first.
-    let none = (Vec::new(), Vec::new());
+    Ok(())
+}
+
+/// Write each of `links` for `n`, given the dependencies it has now, each a step in `steps`.
+async fn record_links(
+    steps: &mut FollowUps,
+    at: Steps<'_>,
+    n: IssueIndex,
+    links: &[Link],
+    current: &(Vec<IssueIndex>, Vec<IssueIndex>),
+) -> Result<()> {
     for link in links {
-        steps.record(
-            link.describe(),
-            format!("gea {group} edit {n} {}", link.flag()),
-            write_link(api, slug, term, n, *link, &none).await,
-        )?;
+        let retry = steps.gea(format_args!("{} edit {n} {}", at.group, link.flag()));
+        let result = write_link(at.api, at.slug, at.term, n, *link, current).await;
+        steps.record(link.describe(), retry, result)?;
     }
     Ok(())
 }

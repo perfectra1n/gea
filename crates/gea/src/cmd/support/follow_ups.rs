@@ -8,7 +8,14 @@
 //! finish the job, covering only what is not done. The same shape as `repo create`'s steps, so
 //! the two can share one recorder.
 
+use std::fmt::Display;
+
+use gitea_core::error::render::repo_args;
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
+use gitea_core::types::{RepoRef, RepoSlug};
+
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
 
 /// The steps after a create's main write, as they went.
 #[derive(Debug)]
@@ -20,12 +27,38 @@ pub struct FollowUps {
     failed: Vec<(String, StepFailure)>,
     /// The commands that finish the job, in order: one per failed or unrun step.
     retry: Vec<String>,
+    /// The repository a retry names, when the command was pointed at one with `-R` or `--host`.
+    repo: Option<RepoRef>,
 }
 
 impl FollowUps {
-    /// The steps after `what` (`issue #12 was created`).
-    pub fn new(what: impl Into<String>) -> Self {
-        Self { what: what.into(), done: Vec::new(), failed: Vec::new(), retry: Vec::new() }
+    /// The steps after `what` (`issue #12 was created`), whose retries name `repo` (see
+    /// [`carried`]).
+    pub fn new(what: impl Into<String>, repo: Option<RepoRef>) -> Self {
+        Self { what: what.into(), done: Vec::new(), failed: Vec::new(), retry: Vec::new(), repo }
+    }
+
+    /// `gea {command}`, reaching the repository the command acted on: with `--host <saved
+    /// name> -R owner/name` when the command was pointed there, so the retry does not act on
+    /// whatever repository the place it is pasted in has.
+    pub fn gea(&self, command: impl Display) -> String {
+        format!("gea {command}{}", repo_args(self.repo.as_ref()))
+    }
+
+    /// The repository a retry names, when it names one.
+    pub fn repo(&self) -> Option<&RepoRef> {
+        self.repo.as_ref()
+    }
+
+    /// Record step `what` as failed with no command to retry it by itself: a read the steps
+    /// after it needed, which are then [`FollowUps::skip`]ped with their own commands. A write a
+    /// dry run withheld is returned, as in [`FollowUps::record`].
+    pub fn fail(&mut self, what: String, err: Error) -> Result<()> {
+        if gitea_core::dry_run::withheld(&err) {
+            return Err(err);
+        }
+        self.failed.push((what, StepFailure::from(&err)));
+        Ok(())
     }
 
     /// Record step `what`, retried by `retry`. A write a dry run withheld ends the command as
@@ -56,9 +89,17 @@ impl FollowUps {
         if self.failed.is_empty() && self.retry.is_empty() {
             return Ok(());
         }
-        let Self { what, done, failed, retry } = self;
+        let Self { what, done, failed, retry, .. } = self;
         Err(Error::new(ErrorKind::PartlyDone { what, done, failed, retry }))
     }
+}
+
+/// The repository a follow-up command names: `slug` on this host when the command line pointed
+/// at it (`-R`, `--host`), so the command runs as printed from anywhere; `None` when the
+/// repository came from the checkout, where the command will run again.
+pub fn carried(rt: &Runtime, globals: &GlobalOpts, slug: &RepoSlug) -> Option<RepoRef> {
+    (globals.repo.is_some() || globals.host.is_some())
+        .then(|| RepoRef { host: Some(rt.host().to_string()), slug: slug.clone() })
 }
 
 #[cfg(test)]
@@ -69,7 +110,7 @@ mod tests {
     /// steps that worked. Every step runs; only the failed ones are retried; exit 1.
     #[test]
     fn every_step_runs_and_only_the_failed_ones_are_retried() {
-        let mut steps = FollowUps::new("issue #5 was created");
+        let mut steps = FollowUps::new("issue #5 was created", None);
         let failed = || Err(gitea_core::error::usage("no such board"));
         assert!(
             !steps
@@ -93,7 +134,7 @@ mod tests {
 
     #[test]
     fn nothing_failed_is_success() {
-        let mut steps = FollowUps::new("issue #5 was created");
+        let mut steps = FollowUps::new("issue #5 was created", None);
         steps.record("x".into(), "y".into(), Ok(())).unwrap();
         steps.finish().unwrap();
     }
