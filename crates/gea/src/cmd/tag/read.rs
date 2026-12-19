@@ -8,7 +8,7 @@ use gitea_model::{Tag, TagProtection};
 
 use crate::args::RefName;
 use crate::cmd::support::render::{dash, fact};
-use crate::cmd::support::{self, Emit, Shown};
+use crate::cmd::support::{self, Emit, Shown, resolve};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_block;
 use crate::output::{Table, Term};
@@ -103,7 +103,7 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
         .repo()
         .get_tag(&slug.owner, &slug.name, a.tag.as_str())
         .await
-        .map_err(|e| e.retarget_not_found(Resource::Tag, &a.tag, Some(&slug)))?;
+        .map_err(|e| resolve::retarget_missing(e, Resource::Tag, &a.tag, &slug))?;
     emit.one_text(&tag, |term| tag_view(&tag, term))
 }
 

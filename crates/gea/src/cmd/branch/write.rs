@@ -110,7 +110,7 @@ pub async fn rename(
     api.repo()
         .rename_branch(&slug.owner, &slug.name, a.from.as_str(), &option)
         .await
-        .map_err(|e| e.retarget_not_found(Resource::Branch, &a.from, Some(&slug)))?;
+        .map_err(|e| resolve::retarget_missing(e, Resource::Branch, &a.from, &slug))?;
     emit.done(&format!("Renamed branch {} of {slug} to {}", a.from, a.to));
     if a.from.as_str() == default {
         support::note(rt.term(), &format!("{} is now the default branch of {slug}", a.to));
@@ -147,7 +147,7 @@ pub async fn delete(
             api.repo()
                 .get_branch(&slug.owner, &slug.name, b.as_str())
                 .await
-                .map_err(|e| e.retarget_not_found(Resource::Branch, b, Some(&slug)))
+                .map_err(|e| resolve::retarget_missing(e, Resource::Branch, b, &slug))
         },
         |b: &Branch| b.name.clone(),
     )

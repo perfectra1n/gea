@@ -151,7 +151,7 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
         .repo()
         .get_branch(&slug.owner, &slug.name, &name)
         .await
-        .map_err(|e| e.retarget_not_found(Resource::Branch, &name, Some(&slug)))?;
+        .map_err(|e| resolve::retarget_missing(e, Resource::Branch, &name, &slug))?;
     emit.detail(support::to_value(&branch)?, branch_rows(&branch))
 }
 
@@ -228,21 +228,52 @@ pub(crate) fn required_checks(enabled: bool, contexts: &[String]) -> String {
     if enabled { dash(&contexts.join(", ")) } else { "not required".to_owned() }
 }
 
-/// Who may push straight to a protected branch, in words: `no`, `anyone with write`, or names.
+/// Who may push straight to a protected branch.
+///
+/// Decided from the rule's switches, never from the words it prints: a user named `no` on the
+/// allow-list prints as `no` too, and reads nothing like "no direct pushes".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pushers {
+    /// Pushing is switched off.
+    Nobody,
+    /// Pushing is on with no allow-list: everyone with write access.
+    AnyoneWithWrite,
+    /// Only the allow-list's users and teams, as `alice, team core` (`-` when it is empty).
+    Only(String),
+}
+
+impl Pushers {
+    pub(crate) fn of(r: &BranchProtection) -> Self {
+        if !r.enable_push {
+            return Self::Nobody;
+        }
+        if !r.enable_push_whitelist {
+            return Self::AnyoneWithWrite;
+        }
+        let names: Vec<String> = r
+            .push_whitelist_usernames
+            .iter()
+            .cloned()
+            .chain(r.push_whitelist_teams.iter().map(|t| format!("team {t}")))
+            .collect();
+        Self::Only(dash(&names.join(", ")))
+    }
+}
+
+/// In words: `no`, `anyone with write`, or the names.
+impl std::fmt::Display for Pushers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nobody => f.write_str("no"),
+            Self::AnyoneWithWrite => f.write_str("anyone with write"),
+            Self::Only(names) => f.write_str(names),
+        }
+    }
+}
+
+/// Who may push straight to a protected branch, in words: [`Pushers`]'s `Display`.
 pub(crate) fn pushers(r: &BranchProtection) -> String {
-    if !r.enable_push {
-        return "no".to_owned();
-    }
-    if !r.enable_push_whitelist {
-        return "anyone with write".to_owned();
-    }
-    let names: Vec<String> = r
-        .push_whitelist_usernames
-        .iter()
-        .cloned()
-        .chain(r.push_whitelist_teams.iter().map(|t| format!("team {t}")))
-        .collect();
-    dash(&names.join(", "))
+    Pushers::of(r).to_string()
 }
 
 /// A protection rule as a detail view: what it protects and every setting gea can change, every
