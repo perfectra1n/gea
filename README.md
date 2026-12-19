@@ -58,6 +58,7 @@ gea release create v0.1.0 ./dist/*        # create a release and upload its asse
 gea ci                                   # CI for the branch you are on; exit 1 red, 8 running
 gea ci logs 42                           # logs of the failed jobs in pull request 42's CI
 gea commit status main                   # a commit's checks; exit 1 failed, 8 pending
+gea pr checks --watch --required && gea pr merge   # merge once the required checks pass
 gea run watch 1234 --exit-status         # wait for an Actions run to finish
 ```
 
@@ -224,6 +225,8 @@ gea admin user list
 gea branch protect main --required-approvals 2 --add-status-check ci/build
 gea tag protect 'v*' --add-allowed myorg/release
 gea commit compare main...feature
+gea pr backport 42 --to release/1.2
+gea pr clean 42
 ```
 
 AGit creates a pull request by pushing to `refs/for/<branch>/<topic>`, without a fork or new branch. Push the same topic to update the request. Use `--force-push` after rewriting the commits.
