@@ -210,10 +210,29 @@ pub async fn mint(
     let req = Request::post(format!("/users/{}/tokens", gitea_core::http::encode::seg(user)?))
         .scope("write:user")
         .json_body(&body)?;
+    basic_json(client, req, "the token request").await
+}
+
+/// The login of the account a password-authenticated `client` signs in as (by login or
+/// email): `GET /user`, whose refusals of the password are told apart as [`mint`]'s are.
+pub async fn login_of(client: &Client) -> Result<String> {
+    let me: gitea_model::User =
+        basic_json(client, Request::get("/user"), "the account lookup").await?;
+    Ok(me.login)
+}
+
+/// `req` sent on a password-authenticated client, its JSON reply decoded: a refusal of the
+/// password ([`ErrorKind::BasicAuthRefused`]) told apart from a rejected credential, because
+/// each has its own remedy. `what` names the request in a reply that does not decode.
+async fn basic_json<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    req: Request,
+    what: &str,
+) -> Result<T> {
     let resp = client.raw(req.clone()).await?;
     if resp.is_success() {
         return serde_json::from_slice(&resp.body).map_err(|e| {
-            support::usage(format!("the server's reply to the token request did not decode: {e}"))
+            support::usage(format!("the server's reply to {what} did not decode: {e}"))
         });
     }
     if let Some(reason) = refusal(resp.status, &String::from_utf8_lossy(&resp.body)) {
@@ -222,9 +241,10 @@ pub async fn mint(
             reason,
         }));
     }
-    Err(client.classify_raw(&req, &resp).await.unwrap_or_else(|| {
-        support::usage(format!("the token request failed with HTTP {}", resp.status))
-    }))
+    Err(client
+        .classify_raw(&req, &resp)
+        .await
+        .unwrap_or_else(|| support::usage(format!("{what} failed with HTTP {}", resp.status))))
 }
 
 /// Which password refusal a reply is, from the message Gitea sends
@@ -370,17 +390,22 @@ mod tests {
             (401, "invalid provided OTP", BasicRefusal::InvalidOtp),
         ] {
             let body = format!(r#"{{"message":"{message}"}}"#);
-            let t = Arc::new(FakeTransport::new().on(
-                gitea_core::http::Method::POST,
-                PATH,
-                Canned::json(status, body),
-            ));
-            let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
-            match e.kind() {
-                ErrorKind::BasicAuthRefused { reason, .. } => assert_eq!(*reason, want),
-                other => panic!("{message}: {other:?}"),
+            let t = Arc::new(
+                FakeTransport::new()
+                    .on(gitea_core::http::Method::POST, PATH, Canned::json(status, body.clone()))
+                    .on(gitea_core::http::Method::GET, "/api/v1/user", Canned::json(status, body)),
+            );
+            let c = client(t, None);
+            let minted = mint(&c, "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+            // The account lookup before minting meets the same refusal, and tells it the same.
+            let looked_up = login_of(&c).await.unwrap_err();
+            for e in [minted, looked_up] {
+                match e.kind() {
+                    ErrorKind::BasicAuthRefused { reason, .. } => assert_eq!(*reason, want),
+                    other => panic!("{message}: {other:?}"),
+                }
+                assert_eq!(e.exit_code(), 4);
             }
-            assert_eq!(e.exit_code(), 4);
         }
     }
 

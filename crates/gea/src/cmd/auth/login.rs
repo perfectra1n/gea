@@ -334,11 +334,15 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     let password = mint::password(&ask, Then::Write)?;
     // `user` is the name signed in with, which may be an email address; the token is minted,
     // and named in what follows, under the account's own login.
+    let signed_in_as = user;
     let (token, user) =
-        mint_once_or_with_a_code(globals, target, &user, &password, &name, &scopes)?;
+        mint_once_or_with_a_code(globals, target, &signed_in_as, &password, &name, &scopes)?;
 
-    let verified =
-        Verified { token: &token.sha1, scopes: scopes.as_slice().to_vec(), created: Some(&name) };
+    let verified = Verified {
+        token: &token.sha1,
+        scopes: scopes.as_slice().to_vec(),
+        created: Some(Minted { name: &name, signed_in_as: &signed_in_as }),
+    };
     store_token(globals, args, setup, target, verified).map_err(|e| {
         // The token exists on the server whatever happened here; say how to remove it.
         e.with_hint(format!(
@@ -370,7 +374,7 @@ fn mint_once_or_with_a_code(
     let attempt = |otp: Option<&str>| {
         crate::runtime::block_on_value(async {
             let client = mint::basic_client(&target.url, &target.connection, user, password, otp)?;
-            let login = common::whoami(&client).await?.login;
+            let login = mint::login_of(&client).await?;
             let token = mint::mint(&client, &login, name, scopes.as_slice()).await?;
             Ok::<_, gitea_core::Error>((token, login))
         })
@@ -410,8 +414,16 @@ struct Verified<'a> {
     token: &'a str,
     /// Recorded with the login, so a 403 can say what the token has.
     scopes: Vec<Scope>,
-    /// The token's name, when `--create-token` made it.
-    created: Option<&'a TokenName>,
+    /// When `--create-token` made it: its name, and the name signed in with to make it, from
+    /// `--login` or the prompt (a login in another case, or an email address).
+    created: Option<Minted<'a>>,
+}
+
+/// A token `--create-token` made.
+#[derive(Clone, Copy)]
+struct Minted<'a> {
+    name: &'a TokenName,
+    signed_in_as: &'a str,
 }
 
 /// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
@@ -477,7 +489,11 @@ fn store_token(
         // filed under `alice`, which a later `--login Alice` would not find, so it is said. A
         // minted token is the account `--login` signed in as (by another case, or by email),
         // so for one it is only how the login is saved.
-        if let Some(asked) = globals.login.as_deref()
+        let asked = match created {
+            Some(minted) => Some(minted.signed_in_as),
+            None => globals.login.as_deref(),
+        };
+        if let Some(asked) = asked
             && asked != me.login
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
@@ -505,8 +521,8 @@ fn store_token(
 
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", me.login))?;
-        if let Some(name) = created {
-            out.line(&format!("Created token {name} (scopes {shown})"))?;
+        if let Some(minted) = created {
+            out.line(&format!("Created token {} (scopes {shown})", minted.name))?;
         }
         out.line(&format!("Token stored in {}", common::stored_in(&source)))
     })
