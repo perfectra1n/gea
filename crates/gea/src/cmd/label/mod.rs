@@ -409,12 +409,15 @@ fn matches(label: &Label, text: &str) -> bool {
 
 /// `--sort` and `--order`. Stable, so labels that compare equal keep the server's order.
 fn sort_labels(rows: &mut [(String, Label)], sort: LabelSort, order: SortOrder) {
-    match sort {
-        LabelSort::Created => rows.sort_by_key(|(_, l)| l.id),
-        LabelSort::Name => rows.sort_by_key(|(_, l)| l.name.to_lowercase()),
-    }
-    if order == SortOrder::Desc {
-        rows.reverse();
+    let ordering = |a: &Label, b: &Label| match sort {
+        LabelSort::Created => a.id.cmp(&b.id),
+        LabelSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    };
+    // The comparator is reversed rather than the result, so labels that compare equal keep the
+    // server's order either way.
+    match order {
+        SortOrder::Asc => rows.sort_by(|(_, a), (_, b)| ordering(a, b)),
+        SortOrder::Desc => rows.sort_by(|(_, a), (_, b)| ordering(b, a)),
     }
 }
 
@@ -438,7 +441,7 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
     // apart from the first, so the name is checked before the write.
     let existing = resolve::labels(&cx.api, scope).await?;
     let taken: Vec<&Label> =
-        existing.iter().filter(|l| l.name.eq_ignore_ascii_case(&a.name)).collect();
+        existing.iter().filter(|l| resolve::same_name_ci(&l.name, &a.name)).collect();
     if taken.len() > 1 {
         let names: Vec<String> =
             taken.iter().map(|l| format!("{:?} (id {})", l.name, l.id)).collect();
@@ -517,7 +520,24 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
     // The edit endpoint is by id, and the user typed a name, so the id is looked up. This is
     // also the check that the label exists: a PATCH against a guessed id would hit a *different*
     // label.
-    let existing = resolve::label(&cx.api, scope, &a.name).await?;
+    let all = resolve::labels(&cx.api, scope).await?;
+    let existing = resolve::pick(&all, &a.name, |l| l.name.as_str(), resolve::Matching::IgnoreCase)
+        .map_err(|miss| {
+            miss.into_error(resolve::LABEL, &a.name, scope, &scope.collection(), |l| {
+                l.id.to_string()
+            })
+        })?;
+    // A rename onto another label's name makes two labels no lookup can tell apart.
+    if let Some(new) = &a.new_name
+        && let Some(other) =
+            all.iter().find(|l| l.id != existing.id && resolve::same_name_ci(&l.name, new))
+    {
+        return Err(support::usage(format!(
+            "{scope} already has a label called {:?}; pick another name, or delete that one \
+             first",
+            other.name
+        )));
+    }
     let label = shared::patch_label(cx, scope, existing.id, &patch).await?;
     emit(cx, &label, "Updated", scope)
 }
@@ -583,23 +603,46 @@ async fn clone_from(
     // Colours are copied as the source holds them: Gitea accepted them there, and refusing one
     // would fail the whole copy over data that is not this command's to police.
     let wanted: Vec<LabelSpec> = from.iter().map(LabelSpec::from).collect();
-    let report =
-        sync::sync(cx, scope, &wanted, on_existing(a.update_existing, Fields::Copied)).await?;
+    let synced =
+        sync::sync(cx, scope, &wanted, on_existing(a.update_existing, Fields::Copied)).await;
     let headline = |n: usize| format!("Copied {n} label{} from {source} to {scope}", plural(n));
-    emit_report(cx, &report, headline)
+    finish(cx, synced, headline)
 }
 
 async fn import(cx: &mut Cx, scope: &LabelScope, file: &LabelFile, a: &ImportArgs) -> Result<()> {
-    let report =
-        sync::sync(cx, scope, file.specs(), on_existing(a.update_existing, Fields::Set)).await?;
+    let synced =
+        sync::sync(cx, scope, file.specs(), on_existing(a.update_existing, Fields::Set)).await;
     let headline = |n: usize| format!("Imported {n} label{} into {scope}", plural(n));
-    emit_report(cx, &report, headline)
+    finish(cx, synced, headline)
+}
+
+/// Report a sync: what it did, and then, when it stopped halfway, why. The labels written
+/// before a failure are printed first, so the error does not hide them.
+fn finish(
+    cx: &mut Cx,
+    synced: std::result::Result<SyncReport, Box<sync::Stopped>>,
+    headline: impl Fn(usize) -> String,
+) -> Result<()> {
+    match synced {
+        Ok(report) => emit_report(cx, &report, headline),
+        Err(stopped) => {
+            let sync::Stopped { report, error } = *stopped;
+            if !report.touched().is_empty() {
+                emit_report(cx, &report, headline)?;
+            }
+            Err(error)
+        }
+    }
 }
 
 /// What a sync did: the labels it wrote under machine output; for a human, `headline` with
-/// how many, and what it left alone.
+/// how many, and what it left alone. A dry run that withheld every write prints nothing: the
+/// preview is the answer, and "0 labels" or `[]` would misreport it.
 fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> String) -> Result<()> {
     let touched = report.touched();
+    if touched.is_empty() && report.withheld > 0 {
+        return Ok(());
+    }
     cx.emit.one_text(&touched, |_| {
         let mut text = format!("{}\n", headline(touched.len()));
         let skipped = &report.skipped;
@@ -1123,6 +1166,76 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().starts_with("nothing to change"), "{e}");
         assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"));
+    }
+
+    /// Bug this prevents: `--order desc` reversing the server's order of labels that compare
+    /// equal, so the same list sorted twice could disagree with itself.
+    #[test]
+    fn a_descending_sort_keeps_ties_in_server_order() {
+        let mut r = rows(&[label(1, "a", "x"), label(2, "B", "y"), label(3, "b", "z")]);
+        sort_labels(&mut r, LabelSort::Name, SortOrder::Desc);
+        let descriptions: Vec<&str> = r.iter().map(|(_, l)| l.description.as_str()).collect();
+        assert_eq!(descriptions, ["y", "z", "x"]);
+    }
+
+    fn edit_args(name: &str, new_name: &str) -> EditArgs {
+        EditArgs {
+            name: name.to_owned(),
+            scope: ScopeArgs::default(),
+            new_name: Some(new_name.to_owned()),
+            color: None,
+            description: None,
+            exclusive: None,
+            archived: None,
+        }
+    }
+
+    /// Bug this prevents: `label edit ci --name BUG` making two labels no lookup can tell
+    /// apart.
+    #[tokio::test]
+    async fn a_rename_onto_another_labels_name_is_refused() {
+        let fake = Arc::new(label_routes());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e =
+            edit(&mut cx, &LabelScope::Repo(slug()), &edit_args("ci", "BUG")).await.unwrap_err();
+        assert!(e.to_string().contains("already has a label called \"bug\""), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"));
+    }
+
+    /// The create check folds case as lookups do, beyond ASCII: `ärger` is taken by `Ärger`.
+    #[tokio::test]
+    async fn create_folds_case_beyond_ascii() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":50}"#),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/labels",
+                    Vec::from([
+                        Canned::json(200, r#"[{"id":4,"name":"Ärger","color":"e11d21"}]"#),
+                        Canned::json(200, "[]"),
+                    ]),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = CreateArgs {
+            name: "ärger".to_owned(),
+            scope: ScopeArgs::default(),
+            color: None,
+            description: None,
+            exclusive: false,
+            update_existing: false,
+        };
+        let e = create(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap_err();
+        assert!(e.to_string().contains("already has a label called \"Ärger\""), "{e}");
     }
 
     #[test]

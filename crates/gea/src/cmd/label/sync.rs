@@ -5,9 +5,10 @@ use gitea_core::error::Result;
 use gitea_model::Label;
 use serde::Serialize;
 
-use super::file::{LabelSpec, check_unique};
+use super::file::LabelSpec;
 use crate::cmd::issue::shared::{self, Cx, LabelPatch};
-use crate::cmd::support::resolve::{self, LabelScope};
+use crate::cmd::support;
+use crate::cmd::support::resolve::{self, LabelScope, same_name_ci};
 
 /// What to do with a wanted label whose name the scope already has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,11 @@ pub struct SyncReport {
     pub updated: Vec<Label>,
     /// Names left alone because they exist.
     pub skipped: Vec<String>,
+    /// Names left alone because the scope has several labels called that, so which one to
+    /// update would be a guess.
+    pub ambiguous: Vec<String>,
+    /// Writes a dry run withheld: each counts as done, and the preview lists it.
+    pub withheld: usize,
 }
 
 impl SyncReport {
@@ -47,26 +53,67 @@ impl SyncReport {
     }
 }
 
-/// Create what `scope` lacks, and update or skip what it has, comparing names without regard to
-/// case, as every command here does. Two wanted labels of one name are refused before anything
-/// is written. Labels are written in `wanted`'s order; the first failure stops the run.
+/// A sync that stopped on a write that failed: what it had done by then, and why it stopped.
+#[derive(Debug)]
+pub struct Stopped {
+    pub report: SyncReport,
+    pub error: gitea_core::Error,
+}
+
+/// Create what `scope` lacks, and update or skip what it has, comparing names with
+/// [`same_name_ci`], as every lookup by name does.
+///
+/// A wanted name given twice is written once, with a note naming the later copy (an import file
+/// refuses that earlier, with its lines). A name the scope holds several labels for is left
+/// alone, with a note: which one to update would be a guess. Labels are written in `wanted`'s
+/// order. A write a dry run withheld counts as done and the run goes on, so the preview shows
+/// every row; any other failure stops the run, and [`Stopped`] carries what was done before it.
 pub async fn sync(
     cx: &Cx,
     scope: &LabelScope,
     wanted: &[LabelSpec],
     on_existing: OnExisting,
-) -> Result<SyncReport> {
-    check_unique(wanted.iter().map(|s| (s.name.as_str(), s.name.clone())), "the list to copy")?;
-    let existing = resolve::labels(&cx.api, scope).await?;
+) -> std::result::Result<SyncReport, Box<Stopped>> {
     let mut report = SyncReport::default();
+    let existing = match resolve::labels(&cx.api, scope).await {
+        Ok(existing) => existing,
+        Err(error) => return Err(Box::new(Stopped { report, error })),
+    };
+    let mut seen: Vec<&str> = Vec::new();
     for spec in wanted {
-        let hit = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&spec.name));
-        match (hit, on_existing) {
-            (Some(_), OnExisting::Skip) => report.skipped.push(spec.name.clone()),
-            (Some(target), OnExisting::Update(fields)) => {
-                report.updated.push(update(cx, scope, target, spec, fields).await?);
+        if seen.iter().any(|name| same_name_ci(name, &spec.name)) {
+            support::warn(&format!(
+                "note: {:?} is named twice, ignoring case; only the first is copied",
+                spec.name
+            ));
+            continue;
+        }
+        seen.push(&spec.name);
+        let hits: Vec<&Label> =
+            existing.iter().filter(|l| same_name_ci(&l.name, &spec.name)).collect();
+        let written = match (hits.as_slice(), on_existing) {
+            ([], _) => create(cx, scope, spec).await.map(|l| report.created.push(l)),
+            ([_], OnExisting::Skip) => {
+                report.skipped.push(spec.name.clone());
+                Ok(())
             }
-            (None, _) => report.created.push(create(cx, scope, spec).await?),
+            ([target], OnExisting::Update(fields)) => {
+                update(cx, scope, target, spec, fields).await.map(|l| report.updated.push(l))
+            }
+            ([_, _, ..], _) => {
+                support::warn(&format!(
+                    "note: left {:?} alone: {scope} has {} labels called that, ignoring case",
+                    spec.name,
+                    hits.len()
+                ));
+                report.ambiguous.push(spec.name.clone());
+                Ok(())
+            }
+        };
+        match written {
+            Ok(()) => {}
+            Err(e) if gitea_core::dry_run::withheld(&e) => report.withheld += 1,
+            Err(error) => return Err(Box::new(Stopped { report, error })),
         }
     }
     Ok(report)
@@ -213,15 +260,104 @@ mod tests {
         );
     }
 
-    /// Two wanted labels that differ only in case are refused before any request.
+    /// Bug this prevents: a clone source holding `docs` and `DOCS` creating both. The later one
+    /// is left out, with a note.
     #[tokio::test]
-    async fn a_name_twice_in_the_source_writes_nothing() {
+    async fn a_name_twice_in_the_source_is_written_once() {
         let (fake, buf) = (forge(), Buffer::default());
         let mut twice = wanted();
-        twice.push(LabelSpec { name: "BUG".to_owned(), ..twice[0].clone() });
+        twice.push(LabelSpec { name: "DOCS".to_owned(), ..twice[1].clone() });
         let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
-        let e = sync(&cx(fake.clone(), &buf), &scope, &twice, OnExisting::Skip).await.unwrap_err();
-        assert!(e.to_string().contains("names a label twice"), "{e}");
-        assert_eq!(fake.call_count(), 0);
+        let report = sync(&cx(fake.clone(), &buf), &scope, &twice, OnExisting::Skip).await.unwrap();
+        assert_eq!(report.created.len(), 1);
+        assert_eq!(t::calls(&fake, "POST", PATH).len(), 1);
+    }
+
+    /// Bug this prevents: patching whichever of two `bug` labels the listing returned first.
+    #[tokio::test]
+    async fn several_existing_matches_are_left_alone() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            PATH,
+            t::one_page(
+                r#"[{"id":4,"name":"Bug","color":"000000"},{"id":6,"name":"bug","color":"000000"}]"#,
+            ),
+        );
+        let fake =
+            Arc::new(t::on(fake, "POST", PATH, Canned::json(201, r#"{"id":5,"name":"docs"}"#)));
+        let buf = Buffer::default();
+        let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
+        let report =
+            sync(&cx(fake.clone(), &buf), &scope, &wanted(), OnExisting::Update(Fields::Set))
+                .await
+                .unwrap();
+        assert_eq!(report.ambiguous, ["bug"]);
+        assert!(t::requests(&fake).iter().all(|r| !r.starts_with("PATCH")));
+    }
+
+    /// Names are compared as every lookup compares them: `Ärger` is `ärger`.
+    #[tokio::test]
+    async fn names_fold_beyond_ascii() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            PATH,
+            t::one_page(r#"[{"id":4,"name":"Ärger","color":"000000"}]"#),
+        );
+        let fake = Arc::new(fake);
+        let buf = Buffer::default();
+        let file: super::super::file::LabelFile = "#e11d21 ärger\n".parse().unwrap();
+        let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
+        let report =
+            sync(&cx(fake.clone(), &buf), &scope, file.specs(), OnExisting::Skip).await.unwrap();
+        assert_eq!(report.skipped, ["ärger"]);
+        assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET")));
+    }
+
+    /// Bug this prevents: a dry run of an import stopping at the first withheld write, so the
+    /// preview showed one row of many.
+    #[tokio::test]
+    async fn a_dry_run_previews_every_row() {
+        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
+        let fake = Arc::new(t::on(t::transport(), "GET", PATH, t::one_page("[]")));
+        let log = DryRunLog::new();
+        let api = gitea_client::Api::new(
+            gitea_core::http::Client::builder(t::BASE, gitea_core::http::Auth::token("t"))
+                .transport(Arc::new(DryRunTransport::new(fake, log.clone())))
+                .build()
+                .unwrap(),
+        );
+        let buf = Buffer::default();
+        let cx = Cx::for_test(
+            api,
+            Some(RepoSlug::new("o", "r")),
+            Term::piped(),
+            &GlobalOpts::default(),
+            gitea_client::fields::FIELDS_LABEL,
+            &buf,
+        );
+        let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
+        let report = sync(&cx, &scope, &wanted(), OnExisting::Skip).await.unwrap();
+        assert_eq!(report.withheld, 2);
+        assert_eq!(log.entries().len(), 2, "both rows are in the preview");
+    }
+
+    /// A real failure halfway keeps what was done before it.
+    #[tokio::test]
+    async fn a_failure_halfway_keeps_what_was_done() {
+        let fake = t::on(t::transport(), "GET", PATH, t::one_page("[]"));
+        let fake = Arc::new(t::on_fn(fake, "POST", PATH, |c| {
+            if c.body_str().contains("docs") {
+                Canned::json(422, r#"{"message":"bad"}"#)
+            } else {
+                Canned::json(201, r#"{"id":5,"name":"bug"}"#)
+            }
+        }));
+        let buf = Buffer::default();
+        let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
+        let stopped = sync(&cx(fake, &buf), &scope, &wanted(), OnExisting::Skip).await.unwrap_err();
+        assert_eq!(stopped.report.created.len(), 1, "bug was created before docs failed");
+        assert_eq!(stopped.error.exit_code(), 1);
     }
 }
