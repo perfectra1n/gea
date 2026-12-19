@@ -109,7 +109,6 @@ impl Runtime {
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         warnings.extend(hosts.take_warnings());
-        settle_rekeys(&mut hosts, env, &mut warnings);
 
         // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
         // only reads, so the plain context is enough here; the one commands get is built below,
@@ -541,41 +540,6 @@ pub fn locate(
     }
 }
 
-/// Settles the hosts `hosts.toml` saves under a spelling [`HostKey::parse`] now reads
-/// differently ([`Hosts::pending_rekeys`]): moves their keyring credentials to the new names,
-/// saves the file under them, and prints one note listing the renames.
-///
-/// A dry run writes nothing, so there the renames stay in memory only: the hosts answer to their
-/// new names and their credentials are read under the old ones, and the note says a run without
-/// `--dry-run` renames them.
-pub fn settle_rekeys(hosts: &mut Hosts, env: &dyn Env, warnings: &mut Vec<ErrorKind>) {
-    if hosts.pending_rekeys().is_empty() {
-        return;
-    }
-    let dry_run = crate::session::dry_run().is_some();
-    let renamed = if dry_run {
-        Vec::new()
-    } else {
-        let mut creds = gitea_core::config::Credentials::new(env);
-        let renamed = creds.adopt_rekeys(hosts);
-        // Only what moving the credentials reported: anything else `Credentials::new` has to
-        // say (a bad `GEA_CREDENTIAL_STORE`) is said by the one the command reads with.
-        warnings.extend(
-            creds
-                .take_warnings()
-                .into_iter()
-                .filter(|k| matches!(k, ErrorKind::KeyringUnavailable { .. })),
-        );
-        if let Err(e) = hosts.save_if_dirty() {
-            warnings.push(*e.kind);
-        }
-        renamed
-    };
-    if let Some(note) = gitea_core::config::Rekey::note(&renamed, hosts.pending_rekeys(), dry_run) {
-        crate::cmd::support::warn(&note);
-    }
-}
-
 /// The host without a checkout: `flag`, `$GEA_HOST`/`$GITEA_HOST`, then `hosts.toml`, then the
 /// environment's last resort — `$GITEA_INSTANCE_URL`, or inside Gitea Actions
 /// `$GITEA_SERVER_URL` (see [`crate::env::fallback_host`]).
@@ -861,52 +825,6 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn saved_as(old: &str, store: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hosts.toml");
-        let text = format!(
-            "active = {old:?}\n\n[[hosts]]\nname = {old:?}\nurl = \"https://{old}\"\n\
-             credential_store = {store:?}\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"t\"\n"
-        );
-        std::fs::write(&path, text).unwrap();
-        (dir, path)
-    }
-
-    /// A dry run writes nothing, `hosts.toml` included: a host saved under an earlier spelling is
-    /// renamed in memory only, and the file keeps the name its keyring entries are filed under.
-    #[test]
-    fn a_dry_run_renames_saved_hosts_in_memory_only() {
-        let (_d, path) = saved_as("bücher.example", "keyring");
-        let before = std::fs::read_to_string(&path).unwrap();
-        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
-        let mut hosts = Hosts::load_at(&path).unwrap();
-        let mut warnings = Vec::new();
-        settle_rekeys(&mut hosts, &gitea_core::config::MapEnv::new(), &mut warnings);
-        crate::session::begin(&GlobalOpts::default());
-
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(hosts.pending_rekeys().len(), 1);
-        assert!(hosts.contains(&HostKey::parse("xn--bcher-kva.example").unwrap()));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn a_run_saves_the_renamed_hosts() {
-        let (_d, path) = saved_as("0x7f.1", "file");
-        let mut hosts = Hosts::load_at(&path).unwrap();
-        let mut warnings = Vec::new();
-        settle_rekeys(&mut hosts, &gitea_core::config::MapEnv::new(), &mut warnings);
-
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(hosts.pending_rekeys().is_empty());
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            text.contains("name = \"127.0.0.1\"") && text.contains("active = \"127.0.0.1\""),
-            "{text}"
-        );
-        assert!(text.contains("token = \"t\""), "{text}");
-    }
 
     /// Bug this prevents: the environment's last-resort instance URL being taken when nothing
     /// can authenticate to it, replacing "no host is set up" with a confusing 401 later.

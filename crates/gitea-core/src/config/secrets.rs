@@ -43,7 +43,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroize;
 
 use super::Env;
-use super::hosts::{HostKey, Hosts, Rekey};
+use super::hosts::{HostKey, Hosts};
 use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource};
 use crate::types::Scope;
 
@@ -750,14 +750,7 @@ impl<'a> Credentials<'a> {
         hosts: &Hosts,
     ) -> Result<Option<Token>> {
         match kind {
-            // A host renamed on load whose credentials have not moved yet (a dry run, or a
-            // keyring that could not be reached to move them) still has them under its old name.
-            CredentialStore::Keyring => {
-                match (self.keyring.get(host, login, slot, hosts)?, hosts.old_name(host)) {
-                    (None, Some(old)) => self.keyring.get(old, login, slot, hosts),
-                    (found, _) => Ok(found),
-                }
-            }
+            CredentialStore::Keyring => self.keyring.get(host, login, slot, hosts),
             CredentialStore::File => self.file.get(host, login, slot, hosts),
             CredentialStore::Env => EnvStore::new(self.env).get(host, login, slot, hosts),
         }
@@ -955,16 +948,11 @@ impl<'a> Credentials<'a> {
     /// the orphaning risk that made a second keyring entry unattractive; this is the answer to
     /// it.
     pub fn forget(&mut self, hosts: &mut Hosts, host: &HostKey, login: &str) -> Result<()> {
-        // A pending rename's credentials are still under the old name; forget those too.
-        let old = hosts.old_name(host).cloned();
-        let keyring_names = std::iter::once(host).chain(old.as_ref());
-        let keyring =
-            keyring_names.flat_map(|h| Slot::ALL.map(move |s| (CredentialStore::Keyring, h, s)));
-        let others = [CredentialStore::File, CredentialStore::Env]
+        for (kind, slot) in [CredentialStore::Keyring, CredentialStore::File, CredentialStore::Env]
             .into_iter()
-            .flat_map(|k| Slot::ALL.map(move |s| (k, host, s)));
-        for (kind, name, slot) in keyring.chain(others) {
-            let r = self.delete_in(kind, name, login, slot, hosts);
+            .flat_map(|k| Slot::ALL.map(move |s| (k, s)))
+        {
+            let r = self.delete_in(kind, host, login, slot, hosts);
             if let Err(e) = r {
                 if matches!(*e.kind, ErrorKind::KeyringUnavailable { .. }) {
                     self.warnings.push(*e.kind);
@@ -974,90 +962,6 @@ impl<'a> Credentials<'a> {
             }
         }
         hosts.save_if_dirty()
-    }
-
-    /// Moves the keyring credentials of each host renamed on load ([`Hosts::pending_rekeys`])
-    /// from its old name to its new one, and settles each rename whose credentials all moved,
-    /// so that its new name is the one [`Hosts::save`] writes. Returns those renames; the caller
-    /// saves `hosts`.
-    ///
-    /// For each login and [`Slot`]: an entry already under the new name is left alone, as is the
-    /// old one beside it; otherwise one under the old name is written under the new name, and
-    /// the old one deleted only once that write succeeded. A credential in `hosts.toml` moves
-    /// with the host and needs nothing, and one in the environment is not filed by host, so only
-    /// a host whose cached store is the keyring is looked up there. A keyring that cannot be
-    /// reached leaves the rename pending, with a warning: its credentials are then read under the
-    /// old name, and the next run tries again.
-    pub fn adopt_rekeys(&mut self, hosts: &mut Hosts) -> Vec<Rekey> {
-        let mut settled = Vec::new();
-        for rekey in hosts.pending_rekeys().to_vec() {
-            let in_keyring = hosts.cached_store(&rekey.new) == Some(CredentialStore::Keyring);
-            if in_keyring {
-                let logins: Vec<String> = hosts
-                    .get(&rekey.new)
-                    .map(|h| h.logins.iter().map(|l| l.user.clone()).collect())
-                    .unwrap_or_default();
-                if let Err(e) = self.move_keyring_entries(hosts, &rekey, &logins) {
-                    self.warnings.push(*e.kind);
-                    continue;
-                }
-            }
-            hosts.settle_rekey(&rekey.new);
-            settled.push(rekey);
-        }
-        settled
-    }
-
-    fn move_keyring_entries(
-        &mut self,
-        hosts: &mut Hosts,
-        rekey: &Rekey,
-        logins: &[String],
-    ) -> Result<()> {
-        for login in logins {
-            for slot in Slot::ALL {
-                if self.keyring.get(&rekey.new, login, slot, hosts)?.is_some() {
-                    continue;
-                }
-                let Some(found) = self.keyring.get(&rekey.old, login, slot, hosts)? else {
-                    continue;
-                };
-                self.keyring.set(&rekey.new, login, slot, found.secret(), hosts)?;
-                // Written under the new name, so a failure to delete the old entry leaves a
-                // stale copy, not a lost credential.
-                if let Err(e) = self.keyring.delete(&rekey.old, login, slot, hosts) {
-                    self.warnings.push(*e.kind);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// A test may hand [`Credentials::with_keyring`] a borrowed store and look inside it afterwards.
-#[cfg(test)]
-impl<S: CredStore + ?Sized> CredStore for &S {
-    fn kind(&self) -> CredentialStore {
-        (**self).kind()
-    }
-
-    fn get(&self, host: &HostKey, login: &str, slot: Slot, hosts: &Hosts) -> Result<Option<Token>> {
-        (**self).get(host, login, slot, hosts)
-    }
-
-    fn set(
-        &self,
-        host: &HostKey,
-        login: &str,
-        slot: Slot,
-        token: &SecretString,
-        hosts: &mut Hosts,
-    ) -> Result<TokenSource> {
-        (**self).set(host, login, slot, token, hosts)
-    }
-
-    fn delete(&self, host: &HostKey, login: &str, slot: Slot, hosts: &mut Hosts) -> Result<()> {
-        (**self).delete(host, login, slot, hosts)
     }
 }
 
@@ -1072,123 +976,6 @@ mod tests {
         let key = hosts.add_host("https://git.example.org").unwrap().name.clone();
         hosts.add_login(&key, "perf3ct", None, vec![], None).unwrap();
         (dir, hosts, key)
-    }
-
-    /// `hosts.toml` naming `old` with the login `me` and the keyring as its store, and a keyring
-    /// holding that login's API token and web session under `old`, as an earlier gea filed them.
-    fn saved_under(old: &str) -> (tempfile::TempDir, Hosts, FakeKeyring) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hosts.toml");
-        std::fs::write(
-            &path,
-            format!(
-                "active = {old:?}\n\n[[hosts]]\nname = {old:?}\nurl = \"https://{old}\"\n\
-                 credential_store = \"keyring\"\n\n[[hosts.logins]]\nuser = \"me\"\n"
-            ),
-        )
-        .unwrap();
-        let mut hosts = Hosts::load_at(&path).unwrap();
-        let ring = FakeKeyring::new();
-        let as_saved = hosts.old_name(&HostKey::parse(old).unwrap()).unwrap().clone();
-        ring.set(&as_saved, "me", Slot::Api, &"pat".into(), &mut hosts).unwrap();
-        ring.set(&as_saved, "me", Slot::Web, &"web".into(), &mut hosts).unwrap();
-        (dir, hosts, ring)
-    }
-
-    /// Bug this prevents: a host renamed on load (its saved spelling is not the parser's any
-    /// more) losing the credential the keyring files under the old spelling.
-    #[test]
-    fn a_renamed_host_keeps_its_keyring_credentials() {
-        for (old, new) in [("bücher.example", "xn--bcher-kva.example"), ("0x7f.1", "127.0.0.1")] {
-            let (_d, mut hosts, ring) = saved_under(old);
-            let key = HostKey::parse(old).unwrap();
-            let env = MapEnv::new();
-            let mut creds = Credentials::new(&env).with_keyring(Box::new(&ring));
-
-            let renamed = creds.adopt_rekeys(&mut hosts);
-            assert_eq!(renamed.len(), 1);
-            assert!(creds.warnings().is_empty(), "{:?}", creds.warnings());
-            assert!(hosts.pending_rekeys().is_empty());
-            hosts.save_if_dirty().unwrap();
-
-            let entries = ring.entries.borrow().keys().cloned().collect::<Vec<_>>();
-            assert_eq!(entries, [format!("me@{new}"), format!("web:me@{new}")], "{old}");
-            let text = std::fs::read_to_string(hosts.path()).unwrap();
-            assert!(text.contains(&format!("name = \"{new}\"")), "{text}");
-
-            // Found after the move, and after the next load.
-            assert_eq!(creds.token(&mut hosts, &key, "me").unwrap().unwrap().expose(), "pat");
-            let mut reread = Hosts::load_at(hosts.path()).unwrap();
-            assert!(reread.pending_rekeys().is_empty());
-            let got = creds.secret(&mut reread, &key, "me", Slot::Web).unwrap().unwrap();
-            assert_eq!(got.expose(), "web");
-        }
-    }
-
-    /// A credential already filed under the new name (written since, by a login run before the
-    /// rename was settled) is not overwritten by the old one, and the old one is left alone.
-    #[test]
-    fn a_rename_does_not_overwrite_a_credential_under_the_new_name() {
-        let (_d, mut hosts, ring) = saved_under("bücher.example");
-        let key = HostKey::parse("bücher.example").unwrap();
-        ring.set(&key, "me", Slot::Api, &"newer".into(), &mut hosts).unwrap();
-        let env = MapEnv::new();
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(&ring));
-        assert_eq!(creds.adopt_rekeys(&mut hosts).len(), 1);
-        assert_eq!(creds.token(&mut hosts, &key, "me").unwrap().unwrap().expose(), "newer");
-        let entries = ring.entries.borrow();
-        assert_eq!(entries.get("me@bücher.example").map(String::as_str), Some("pat"));
-        assert!(entries.contains_key("web:me@xn--bcher-kva.example"));
-        assert!(!entries.contains_key("web:me@bücher.example"));
-    }
-
-    /// A rename left pending (a dry run moves nothing; nor can an unreachable keyring) still
-    /// reads the credential, under the old name, and `forget` clears that one too.
-    #[test]
-    fn a_pending_rename_reads_and_forgets_under_the_old_name() {
-        let (_d, mut hosts, ring) = saved_under("0x7f.1");
-        let key = HostKey::parse("0x7f.1").unwrap();
-        let env = MapEnv::new();
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(&ring));
-        assert_eq!(creds.token(&mut hosts, &key, "me").unwrap().unwrap().expose(), "pat");
-        assert_eq!(hosts.pending_rekeys().len(), 1);
-
-        creds.forget(&mut hosts, &key, "me").unwrap();
-        assert!(ring.is_empty(), "{:?}", ring.entries.borrow());
-    }
-
-    #[test]
-    fn an_unreachable_keyring_leaves_the_rename_pending_with_a_warning() {
-        let (_d, mut hosts, _ring) = saved_under("bücher.example");
-        let env = MapEnv::new();
-        let mut creds = Credentials::new(&env)
-            .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        assert!(creds.adopt_rekeys(&mut hosts).is_empty());
-        assert_eq!(hosts.pending_rekeys().len(), 1);
-        assert!(matches!(creds.warnings(), [ErrorKind::KeyringUnavailable { .. }]));
-        hosts.save().unwrap();
-        let text = std::fs::read_to_string(hosts.path()).unwrap();
-        assert!(text.contains("name = \"bücher.example\""), "{text}");
-    }
-
-    /// A host whose credentials are in `hosts.toml` moves them by being renamed; the keyring is
-    /// not consulted at all.
-    #[test]
-    fn a_rename_of_a_file_store_host_needs_no_keyring() {
-        let (_d, mut hosts, _ring) = saved_under("0x7f.1");
-        let key = HostKey::parse("0x7f.1").unwrap();
-        hosts.set_cached_store(&key, CredentialStore::File);
-        hosts.add_login(&key, "me", Some("in-file".into()), vec![], None).unwrap();
-        let env = MapEnv::new();
-        let mut creds = Credentials::new(&env)
-            .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        assert_eq!(creds.adopt_rekeys(&mut hosts).len(), 1);
-        assert!(creds.warnings().is_empty(), "{:?}", creds.warnings());
-        hosts.save_if_dirty().unwrap();
-        let mut reread = Hosts::load_at(hosts.path()).unwrap();
-        assert!(reread.pending_rekeys().is_empty());
-        let got = creds.token(&mut reread, &key, "me").unwrap().unwrap();
-        assert_eq!(got.expose(), "in-file");
     }
 
     /// Bug this prevents: a slot added to the enum but not to `ALL`, which would make

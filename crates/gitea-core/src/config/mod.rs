@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Result, local_failure};
 
-pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login, Rekey};
+pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login};
 pub use secrets::{CredStore, CredentialStore, Credentials, Slot, Token};
 
 /// The preferences file, relative to the config directory.
