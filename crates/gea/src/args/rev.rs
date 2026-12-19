@@ -103,13 +103,20 @@ impl LocalRev {
     /// This revision as the server takes it, or why it cannot: `HEAD` and revision syntax mean
     /// something only in a checkout.
     pub fn on_server(&self) -> Result<RevArg, Refusal> {
-        self.0.parse::<RevArg>().map_err(|_| {
-            Refusal::new(format!(
-                "{:?} is resolved only in a checkout of this repository, and none resolved it; \
-                 run this in one, or pass a branch, a tag or a commit SHA",
-                self.0
-            ))
-        })
+        let raw = self.0.as_str();
+        let checkout_only = raw == "HEAD"
+            || raw == "@"
+            || raw.contains("..")
+            || raw.contains("@{")
+            || raw.contains(REV_SYNTAX);
+        match raw.parse::<RevArg>() {
+            Err(_) if checkout_only => Err(Refusal::new(format!(
+                "{raw:?} is git revision syntax, which only a checkout of this repository \
+                 resolves, and none did; run this where the checkout has the commit, or pass a \
+                 branch, a tag or a commit SHA"
+            ))),
+            other => other,
+        }
     }
 }
 
@@ -155,7 +162,11 @@ mod tests {
         let head: LocalRev = "HEAD~1".parse().unwrap();
         let err = gitea_core::Error::from(head.on_server().unwrap_err());
         assert_eq!(err.exit_code(), 2);
-        assert!(err.to_string().contains("only in a checkout"), "{err}");
+        assert!(err.to_string().contains("only a checkout"), "{err}");
+        // A value no checkout could resolve either keeps the revision's own refusal.
+        let dot: LocalRev = "v1.".parse().unwrap();
+        let err = gitea_core::Error::from(dot.on_server().unwrap_err());
+        assert!(!err.to_string().contains("checkout"), "{err}");
         let main: LocalRev = "main".parse().unwrap();
         assert_eq!(main.on_server().unwrap().as_str(), "main");
     }
