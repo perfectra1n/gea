@@ -61,6 +61,11 @@ impl Window {
         Self { page: globals.page, skip, take }
     }
 
+    /// The `--page` this window was asked for, if any.
+    pub fn page(self) -> Option<crate::global::Page> {
+        self.page
+    }
+
     /// Whether this window starts past the first item, so a short result says nothing about
     /// the collection's size.
     pub fn skips(self) -> bool {

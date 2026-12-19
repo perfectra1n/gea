@@ -61,6 +61,7 @@ pub mod page;
 pub mod poll;
 pub mod render;
 pub mod resolve;
+pub mod select;
 pub mod set_edit;
 pub mod size;
 pub mod targets;
