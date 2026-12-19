@@ -76,6 +76,11 @@ impl InstanceRoot {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The root's host name, lowercased.
+    fn host(&self) -> Option<String> {
+        reqwest::Url::parse(&self.0).ok()?.host_str().map(str::to_ascii_lowercase)
+    }
 }
 
 /// An instance's TLS settings as git needs them.
@@ -98,8 +103,11 @@ impl GitTls {
         self == &Self::default()
     }
 
-    /// The `-c` arguments for one root.
-    fn args_for(&self, root: &InstanceRoot) -> Vec<String> {
+    /// The `-c` arguments for one root. The CA and the client certificate go only to a root on
+    /// the configured instance's own host (`home`): a learned `ROOT_URL` root naming another
+    /// host gets no more than certificate checks off, so a client certificate is never presented
+    /// to, and a private CA never trusted for, a host the user did not configure.
+    fn args_for(&self, root: &InstanceRoot, home: bool) -> Vec<String> {
         let key = self.client_key.as_ref().or(self.client_cert.as_ref());
         let mut out = Vec::new();
         let mut set = |name: &str, value: String| {
@@ -108,6 +116,9 @@ impl GitTls {
         };
         if !self.insecure.is_verify() {
             set("sslVerify", "false".to_owned());
+        }
+        if !home {
+            return out;
         }
         if let Some(ca) = &self.ca_file {
             set("sslCAInfo", ca.display().to_string());
@@ -131,6 +142,8 @@ impl GitTls {
 #[derive(Debug, Clone, Default)]
 pub struct TrustedRoots {
     tls: Arc<GitTls>,
+    /// The configured instance's host name, which the CA and client certificate are for.
+    home: Arc<Option<String>>,
     roots: Arc<Mutex<Vec<InstanceRoot>>>,
 }
 
@@ -140,7 +153,10 @@ impl TrustedRoots {
         if tls.is_default() {
             return Self::default();
         }
-        let roots = Self { tls: Arc::new(tls), roots: Arc::default() };
+        let home = reqwest::Url::parse(instance_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let roots = Self { tls: Arc::new(tls), home: Arc::new(home), roots: Arc::default() };
         if let Some(root) = InstanceRoot::from_instance_url(instance_url) {
             roots.add(root);
         }
@@ -169,7 +185,13 @@ impl TrustedRoots {
     /// The `-c` arguments for a git process: per root, `sslVerify=false`, `sslCAInfo`, `sslCert`
     /// and `sslKey`, as the settings ask.
     pub fn git_args(&self) -> Vec<String> {
-        self.lock().iter().flat_map(|root| self.tls.args_for(root)).collect()
+        let home = self.home.as_deref();
+        self.lock()
+            .iter()
+            .flat_map(|root| {
+                self.tls.args_for(root, home.is_some() && root.host().as_deref() == home)
+            })
+            .collect()
     }
 
     /// A poisoned lock still holds a valid list — pushing a `String` cannot leave it half
@@ -261,14 +283,14 @@ mod tests {
     /// Bug this prevents: the API trusting a configured CA and presenting a client certificate
     /// while `git clone` of the same instance fails the handshake.
     #[test]
-    fn ca_and_client_cert_reach_git_per_root_and_learned_roots_copy_them() {
+    fn ca_and_client_cert_reach_git_per_root_on_the_instance_host() {
         let tls = GitTls {
             ca_file: Some("/ca.pem".into()),
             client_cert: Some("/c.pem".into()),
             ..GitTls::default()
         };
         let roots = TrustedRoots::for_instance("https://h", tls);
-        roots.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        roots.learn_from_clone_url("https://h:3000/them/proj.git", "them/proj");
         assert_eq!(
             roots.git_args(),
             [
@@ -279,12 +301,31 @@ mod tests {
                 "-c",
                 "http.https://h/.sslKey=/c.pem",
                 "-c",
-                "http.https://int:3000/.sslCAInfo=/ca.pem",
+                "http.https://h:3000/.sslCAInfo=/ca.pem",
                 "-c",
-                "http.https://int:3000/.sslCert=/c.pem",
+                "http.https://h:3000/.sslCert=/c.pem",
                 "-c",
-                "http.https://int:3000/.sslKey=/c.pem",
+                "http.https://h:3000/.sslKey=/c.pem",
             ]
         );
+    }
+
+    /// Bug this prevents: a client certificate presented to, or a private CA trusted for, a host
+    /// the API merely named in a clone URL. Such a root gets certificate checks off when the
+    /// instance has them off (as before), and nothing else.
+    #[test]
+    fn a_learned_root_on_another_host_gets_no_ca_or_client_cert() {
+        let tls = GitTls {
+            insecure: Insecure::SkipVerification,
+            ca_file: Some("/ca.pem".into()),
+            client_cert: Some("/c.pem".into()),
+            ..GitTls::default()
+        };
+        let roots = TrustedRoots::for_instance("https://h", tls);
+        roots.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        let args = roots.git_args();
+        let other: Vec<&String> = args.iter().filter(|a| a.contains("int:3000")).collect();
+        assert_eq!(other, ["http.https://int:3000/.sslVerify=false"], "{args:?}");
+        assert!(args.iter().any(|a| a == "http.https://h/.sslCert=/c.pem"), "{args:?}");
     }
 }

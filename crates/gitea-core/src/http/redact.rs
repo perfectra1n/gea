@@ -386,12 +386,18 @@ where
 /// Redact a `http::HeaderMap`, preserving order and repeated headers.
 ///
 /// Values that are not valid UTF-8 render as `<non-utf8>` rather than being lossily decoded:
-/// a lossy decode of a binary value could in principle expose bytes we meant to hide.
+/// a lossy decode of a binary value could in principle expose bytes we meant to hide. A value
+/// marked sensitive where it was made (`HeaderValue::set_sensitive`, as every configured header
+/// is) is masked whatever its name.
 pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
     map.iter()
         .map(|(n, v)| {
             let name = n.as_str();
-            let value = v.to_str().map_or(Cow::Borrowed("<non-utf8>"), |s| header_value(name, s));
+            let value = if v.is_sensitive() && !is_sensitive_header(name) {
+                Cow::Borrowed(MASK)
+            } else {
+                v.to_str().map_or(Cow::Borrowed("<non-utf8>"), |s| header_value(name, s))
+            };
             (name.to_owned(), value.into_owned())
         })
         .collect()
@@ -1021,5 +1027,22 @@ mod tests {
         );
         // Too short to replace safely; would mangle unrelated text.
         assert_eq!(text("abc happened", &["abc"]), "abc happened");
+    }
+
+    /// Bug this prevents: a configured header's value (an access proxy's secret) printed by
+    /// `--debug` because its name is not one gea knows to be sensitive.
+    #[test]
+    fn a_value_marked_sensitive_is_masked_whatever_its_name() {
+        let mut map = http::HeaderMap::new();
+        let mut secret = http::HeaderValue::from_static("hunter2");
+        secret.set_sensitive(true);
+        map.insert("cf-access-client-secret", secret);
+        map.insert("x-plain", http::HeaderValue::from_static("visible"));
+        let shown = header_map(&map);
+        assert!(
+            shown.contains(&("cf-access-client-secret".to_owned(), MASK.to_owned())),
+            "{shown:?}"
+        );
+        assert!(shown.contains(&("x-plain".to_owned(), "visible".to_owned())), "{shown:?}");
     }
 }
