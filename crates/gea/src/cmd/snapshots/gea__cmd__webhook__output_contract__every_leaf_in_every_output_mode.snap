@@ -1,9 +1,9 @@
 ---
 source: crates/gea/src/cmd/webhook.rs
-expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+expression: "t::output_report(&runs, &fake, t::checkout)"
 ---
 $ gea webhook list
-4	gitea	https://ci.test/hook	push	active
+4	gitea	https://ci.test/<redacted>	push	active
 -> ok
 
 $ gea webhook list --json id,active
@@ -37,7 +37,7 @@ $ gea webhook list --org acme --json id
 $ gea webhook view 4
 id	4
 type	gitea
-url	https://ci.test/hook
+url	https://ci.test/<redacted>
 active	true
 events	push
 config.content_type	json
@@ -50,7 +50,7 @@ $ gea webhook view 4 --json events
 $ gea webhook create --url https://ci.test/hook
 id	4
 type	gitea
-url	https://ci.test/hook
+url	https://ci.test/<redacted>
 active	true
 events	push
 config.content_type	json
@@ -63,7 +63,7 @@ $ gea webhook create --url https://ci.test/hook --jq .id
 $ gea webhook edit 4 --url https://ci.test/hook --clear-authorization
 id	4
 type	gitea
-url	https://ci.test/hook
+url	https://ci.test/<redacted>
 active	true
 events	push
 config.content_type	json

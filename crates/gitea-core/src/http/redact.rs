@@ -244,7 +244,11 @@ fn is_right_delim(c: char) -> bool {
 
 /// `scheme://host/<redacted>` for an http(s) URL with a path or query that points somewhere other
 /// than `instance`; `None` for anything else (not a URL, the instance's own, nothing to hide).
-fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
+///
+/// The one rule for "a URL elsewhere may carry its credential in its path" (a Slack or Discord
+/// webhook, an n8n trigger): request bodies are masked by it, and so is a webhook's delivery URL
+/// in human output. `instance` is the instance's `host[:port]`, as [`authority`] reads it.
+pub fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     if !is_single_url(value) || !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
@@ -263,7 +267,7 @@ fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String
 }
 
 /// The `host[:port]` of a URL, without any userinfo.
-fn authority(u: &str) -> Option<&str> {
+pub fn authority(u: &str) -> Option<&str> {
     let start = u.find("://")? + 3;
     let rest = &u[start..];
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());

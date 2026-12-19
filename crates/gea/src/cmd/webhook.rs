@@ -80,10 +80,12 @@
 //!
 //! A receiver's URL often is its credential: Slack's `/services/T…/B…/<token>`, Discord's
 //! `/api/webhooks/<id>/<token>`, a `?token=` query, a `user:password@` prefix. The human views
-//! (`list`, `view`, and what `create` and `edit` print) show it with the userinfo dropped, any
-//! query as `?…`, and for the adapters whose path carries a token (slack, discord, telegram,
-//! msteams, feishu) the path as `/…`. `view --reveal-url` shows it whole. `--json` is the API's
-//! document and keeps the URL as the server sent it.
+//! (`list`, `view`, and what `create` and `edit` print) mask it by where it delivers, not by the
+//! hook's type, with the rule that masks request bodies: a URL on another host than the instance
+//! shows only `scheme://host/<redacted>` (a `gitea`-type hook can post to Slack or n8n as well as
+//! a `slack` one), and one on the instance itself drops its userinfo and shows a query as `?…`.
+//! `view --reveal-url` shows it whole. `--json` is the API's document and keeps the URL as the
+//! server sent it.
 
 use std::collections::BTreeMap;
 
@@ -364,7 +366,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let target = a.scope.resolve(&rt, globals)?;
                 let hook = get(&api, &target, a.id).await?;
                 let url = if a.reveal_url { Url::Whole } else { Url::Redacted };
-                emit.one(&hook, |t| detail(t, &hook, url))
+                emit.one(&hook, |t| detail(t, &hook, url, instance_of(&api)))
             }
             Cmd::Create(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
@@ -454,13 +456,14 @@ async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut E
 
     let shown = hooks.counted("webhooks");
     let hooks = hooks.items;
+    let instance = instance_of(api);
     emit.list(&hooks, shown, |table| {
         table.headers(["ID", "TYPE", "URL", "EVENTS", "ACTIVE"]);
         for h in &hooks {
-            table.row([
+            table.text_row([
                 h.id.to_string(),
                 h.r#type.clone(),
-                redacted_url(&hook_url(h), &h.r#type),
+                redacted_url(&hook_url(h), instance),
                 h.events.join(","),
                 if h.active { "active" } else { "inactive" }.to_owned(),
             ]);
@@ -524,7 +527,7 @@ async fn create(
         OwnerScope::Global => api.admin().create_hook(&body).await?,
     };
     emit.done(&format!("created webhook {} on {}", hook.id, target));
-    emit.one(&hook, |t| detail(t, &hook, Url::Redacted))
+    emit.one(&hook, |t| detail(t, &hook, Url::Redacted, instance_of(api)))
 }
 
 /// Read, modify, write — and that is not an optimization, it is the only correct shape.
@@ -594,7 +597,7 @@ async fn edit(
         OwnerScope::Global => api.admin().edit_hook(args.id.get(), &body).await?,
     };
     emit.done(&format!("updated webhook {}", hook.id));
-    emit.one(&hook, |t| detail(t, &hook, Url::Redacted))
+    emit.one(&hook, |t| detail(t, &hook, Url::Redacted, instance_of(api)))
 }
 
 // ------------------------------------------------------------------------------------ helpers
@@ -804,6 +807,11 @@ impl std::str::FromStr for HookName {
     }
 }
 
+/// The instance's `host[:port]`: a delivery URL there is the instance's own.
+fn instance_of(api: &Api) -> Option<&str> {
+    redact::authority(api.client().web_base())
+}
+
 /// The delivery URL, which lives in the untyped config map rather than in a typed field.
 fn hook_url(h: &Hook) -> String {
     h.config.get("url").cloned().unwrap_or_default()
@@ -816,16 +824,19 @@ enum Url {
     Whole,
 }
 
-/// The adapters whose delivery URL path carries an access token.
-const TOKEN_PATHS: &[&str] = &["slack", "discord", "telegram", "msteams", "feishu"];
-
-/// The delivery URL as humans see it (see the module docs): no userinfo, a query as `?…`, and a
-/// token-bearing adapter's path as `/…`. Parsed by hand, as `redact::url` is, so a URL that does
-/// not parse is hidden rather than shown with whatever it carries.
-pub(crate) fn redacted_url(raw: &str, kind: &str) -> String {
+/// The delivery URL as humans see it (see the module docs). A URL on another host than the
+/// instance (`instance`, its `host[:port]`) may carry its credential in its path — a Slack or
+/// Discord webhook, an n8n trigger — so its path and query are masked by the same rule that masks
+/// request bodies ([`redact::foreign_url_path_masked`]); on the instance itself only userinfo is
+/// dropped and a query shown as `?…`. Parsed by hand, as `redact::url` is, so a URL that does not
+/// parse is hidden rather than shown with whatever it carries.
+pub(crate) fn redacted_url(raw: &str, instance: Option<&str>) -> String {
     const HIDDEN: &str = "(unparseable URL hidden)";
     if !redact::is_single_url(raw) {
         return if raw.is_empty() { String::new() } else { HIDDEN.to_owned() };
+    }
+    if let Some(masked) = redact::foreign_url_path_masked(instance, raw) {
+        return masked;
     }
     let Some((scheme, rest)) = raw.split_once("://") else { return HIDDEN.to_owned() };
     let (rest, _fragment) = rest.split_once('#').unwrap_or((rest, ""));
@@ -841,33 +852,31 @@ pub(crate) fn redacted_url(raw: &str, kind: &str) -> String {
     if host.is_empty() {
         return HIDDEN.to_owned();
     }
-    let path =
-        if TOKEN_PATHS.contains(&kind) && !path.is_empty() && path != "/" { "/…" } else { path };
     let query = if query.is_some_and(|q| !q.is_empty()) { "?…" } else { "" };
     format!("{scheme}://{host}{path}{query}")
 }
 
-fn detail(table: &mut crate::output::Table, h: &Hook, url: Url) {
+fn detail(table: &mut crate::output::Table, h: &Hook, url: Url, instance: Option<&str>) {
     let shown = match url {
-        Url::Redacted => redacted_url(&hook_url(h), &h.r#type),
+        Url::Redacted => redacted_url(&hook_url(h), instance),
         Url::Whole => hook_url(h),
     };
-    table.row(["id".to_owned(), h.id.to_string()]);
+    table.text_row(["id".to_owned(), h.id.to_string()]);
     if !h.name.is_empty() {
-        table.row(["name".to_owned(), h.name.clone()]);
+        table.text_row(["name".to_owned(), h.name.clone()]);
     }
-    table.row(["type".to_owned(), h.r#type.clone()]);
-    table.row(["url".to_owned(), shown]);
-    table.row(["active".to_owned(), h.active.to_string()]);
-    table.row(["events".to_owned(), h.events.join(",")]);
+    table.text_row(["type".to_owned(), h.r#type.clone()]);
+    table.text_row(["url".to_owned(), shown]);
+    table.text_row(["active".to_owned(), h.active.to_string()]);
+    table.text_row(["events".to_owned(), h.events.join(",")]);
     if !h.branch_filter.is_empty() {
-        table.row(["branch_filter".to_owned(), h.branch_filter.clone()]);
+        table.text_row(["branch_filter".to_owned(), h.branch_filter.clone()]);
     }
     for (key, value) in &h.config {
         if key == "url" {
             continue;
         }
-        table.row([format!("config.{key}"), value.clone()]);
+        table.text_row([format!("config.{key}"), value.clone()]);
     }
 }
 
@@ -921,7 +930,8 @@ mod tests {
             assert_eq!(testing::requests(&fake), [format!("GET {path}")], "{target:?}");
             assert_eq!(
                 buf.text(),
-                "4\tgitea\thttps://ci.example/hook\tpush,pull_request\tactive\n"
+                // Another host than the instance: its path may be the credential.
+                "4\tgitea\thttps://ci.example/<redacted>\tpush,pull_request\tactive\n"
             );
         }
     }
@@ -1321,22 +1331,57 @@ mod files_names_and_urls {
 
     #[test]
     fn redacted_url_drops_what_can_be_a_credential() {
+        let here = Some("git.example.org");
+        let masked = gitea_core::http::redact::MASK;
         let cases = [
-            ("https://user:pw@example.com/hook?token=abc", "gitea", "https://example.com/hook?…"),
-            ("https://TOKEN@example.com/hook", "gitea", "https://example.com/hook"),
-            ("https://hooks.slack.com/services/T0/B0/secret", "slack", "https://hooks.slack.com/…"),
-            ("https://discord.com/api/webhooks/1/tok", "discord", "https://discord.com/…"),
-            ("https://ci.example/a/b", "gitea", "https://ci.example/a/b"),
-            ("https://hooks.slack.com/", "slack", "https://hooks.slack.com/"),
-            ("https://ci.example/hook?", "gitea", "https://ci.example/hook"),
-            ("https://ci.example/hook#frag", "gitea", "https://ci.example/hook"),
-            ("not a url", "gitea", "(unparseable URL hidden)"),
-            ("https://@/x", "gitea", "(unparseable URL hidden)"),
-            ("", "gitea", ""),
+            // On the instance itself: no userinfo, the query as `?…`, the path kept.
+            ("https://u:pw@git.example.org/hook?token=abc", "https://git.example.org/hook?…"),
+            ("https://git.example.org/a/b", "https://git.example.org/a/b"),
+            ("https://git.example.org/hook?", "https://git.example.org/hook"),
+            ("https://git.example.org/hook#frag", "https://git.example.org/hook"),
+            // Anywhere else, whatever the hook's type, the path and query may be the credential.
+            (
+                "https://hooks.slack.com/services/T0/B0/secret",
+                &format!("https://hooks.slack.com/{masked}"),
+            ),
+            ("https://n8n.example/webhook/3f2a-token", &format!("https://n8n.example/{masked}")),
+            (
+                "https://user:pw@example.com/hook?token=abc",
+                &format!("https://example.com/{masked}"),
+            ),
+            ("https://TOKEN@example.com/", "https://example.com/"),
+            ("not a url", "(unparseable URL hidden)"),
+            ("https://@/x", "(unparseable URL hidden)"),
+            ("", ""),
         ];
-        for (raw, kind, want) in cases {
-            assert_eq!(redacted_url(raw, kind), want, "{raw} ({kind})");
+        for (raw, want) in cases {
+            assert_eq!(redacted_url(raw, here), want, "{raw}");
         }
+    }
+
+    /// Bug this prevents: a `gitea`-type hook pointed at Slack or n8n showing the token in its
+    /// path, because the old rule keyed on the hook's type rather than on where it delivers.
+    #[test]
+    fn a_gitea_type_hook_posting_elsewhere_is_masked_by_destination() {
+        let hooks = r#"[{"id":1,"type":"gitea","active":true,"events":["push"],"config":{"url":"https://hooks.slack.com/services/T0/B0/xoxb-secret"}},
+                        {"id":2,"type":"gitea","active":true,"events":["push"],"config":{"url":"https://n8n.example/webhook/n8n-secret"}}]"#;
+        let fake = std::sync::Arc::new(crate::cmd::support::testing::on(
+            gitea_core::http::FakeTransport::new(),
+            "GET",
+            "/api/v1/repos/o/r/hooks",
+            crate::cmd::support::testing::one_page(hooks),
+        ));
+        let (result, out) = crate::cmd::support::testing::run_captured(
+            &["webhook", "list"],
+            fake,
+            crate::cmd::support::testing::checkout,
+        );
+        result.unwrap();
+        assert!(!out.contains("xoxb-secret") && !out.contains("n8n-secret"), "{out}");
+        assert!(
+            out.contains("https://hooks.slack.com/") && out.contains("https://n8n.example/"),
+            "{out}"
+        );
     }
 
     /// Human output never shows the URL's credentials; `--reveal-url` and `--json` do.
@@ -1345,7 +1390,7 @@ mod files_names_and_urls {
         let fake = forge();
         let (r, out) = t::run_captured(&["webhook", "list"], fake.clone(), t::checkout);
         r.unwrap();
-        assert!(out.contains("https://ci.test/hook?…"), "{out}");
+        assert!(out.contains("https://ci.test/<redacted>"), "{out}");
         assert!(!out.contains("pw") && !out.contains("abc"), "{out}");
 
         let (r, out) = t::run_captured(&["webhook", "view", "4"], fake.clone(), t::checkout);
