@@ -930,7 +930,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // Sending someone whose OAuth session lapsed to the token settings page is sending them
         // to the wrong screen, and they will do what it says before discovering that.
         TokenRejected { host, login, settings_url } => {
-            let a = a.fact("host", host).fact("login", login.clone().unwrap_or_default());
+            let a = a.fact("host", host).fact("login", login.as_deref().unwrap_or_default());
             match ctx.credential_kind {
                 Some(CredentialKind::Oauth2) => a
                     .todo(Line::text(
@@ -1197,7 +1197,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("repository", format!("{slug}  (not checked)"))
             .fact("host", host)
             .fact("logged in as", login.clone().unwrap_or_else(|| "(not logged in)".to_owned()))
-            .fact("server says", server_message.clone().unwrap_or_default())
+            .fact("server says", server_message.as_deref().unwrap_or_default())
             .todo(Line::text(
                 "the repository check was disabled or failed. The repository or a referenced resource may be missing.",
             ))
@@ -1214,7 +1214,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("logged in as", login.clone().unwrap_or_else(|| "(not logged in)".to_owned()))
             // Present only when the probe was skipped or failed and the body said more than
             // "not found" — but when it is there it usually outranks all three guesses below.
-            .fact("server says", server_message.clone().unwrap_or_default())
+            .fact("server says", server_message.as_deref().unwrap_or_default())
             .todo(Line::text("check these possible causes:"))
             .todo(
                 Line::text("1. check the owner and repository name; the repository may have been")
@@ -1237,7 +1237,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     "repository",
                     slug.clone().map(|s| format!("{s}  (found)")).unwrap_or_default(),
                 )
-                .fact("server says", server_message.clone().unwrap_or_default());
+                .fact("server says", server_message.as_deref().unwrap_or_default());
             let a = a.todo(Line::text(format!(
                 "this request has no {kind} identifier. Check referenced branch, tag, or user names.",
             )));
@@ -1273,7 +1273,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let a = a
                 .fact("repository", slug.clone().map(|s| format!("{s}  (found)")).unwrap_or_default())
                 .fact(kind.name(), id)
-                .fact("server says", server_message.clone().unwrap_or_default());
+                .fact("server says", server_message.as_deref().unwrap_or_default());
             a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
             )))
@@ -1329,7 +1329,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         QuotaExceeded { server_message, uploading } => a
-            .fact("uploading", uploading.clone().unwrap_or_default())
+            .fact("uploading", uploading.as_deref().unwrap_or_default())
             .fact("server says", quoted(server_message))
             .todo(Line::text(
                 "check storage usage, including LFS objects, packages, and release assets.",
@@ -1358,8 +1358,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
         StateConflict { resource, state, server_message } => a
-            .fact("resource", resource.clone().unwrap_or_default())
-            .fact("state", state.clone().unwrap_or_default())
+            .fact("resource", resource.as_deref().unwrap_or_default())
+            .fact("state", state.as_deref().unwrap_or_default())
             .fact("server says", quoted(server_message))
             .todo(Line::text(
                 "the current state prevents this operation. Check the server message above.",
@@ -1450,7 +1450,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     "failed jobs",
                     if failed_jobs.is_empty() { String::new() } else { failed_jobs.join(", ") },
                 )
-                .fact("web", url.clone().unwrap_or_default());
+                .fact("web", url.as_deref().unwrap_or_default());
             a.todo(Line::text(
                 "inspect the workflow logs to find the cause.",
             ))
@@ -1475,7 +1475,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let args = ci_args(target.as_deref(), slug.as_ref());
             let mut a = a
                 .fact("commit", sha.as_str())
-                .fact("target", target.clone().unwrap_or_default())
+                .fact("target", target.as_deref().unwrap_or_default())
                 .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, run) in failed.iter().enumerate() {
                 let text = failed_run_line(run);
@@ -1498,7 +1498,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         CiPending { slug, target, sha, pending } => {
             let args = ci_args(target.as_deref(), slug.as_ref());
             a.fact("commit", sha.as_str())
-                .fact("target", target.clone().unwrap_or_default())
+                .fact("target", target.as_deref().unwrap_or_default())
                 .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
@@ -1522,9 +1522,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let args = ci_args(target.as_deref(), slug.as_ref());
             let mut a = a
                 .fact("commit", sha.as_str())
-                .fact("target", target.clone().unwrap_or_default())
+                .fact("target", target.as_deref().unwrap_or_default())
                 .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
-                .fact("workflow", workflow.clone().unwrap_or_default())
+                .fact("workflow", workflow.as_deref().unwrap_or_default())
                 .todo(Line::text("CI has not looked at this commit; the usual reasons are:"))
                 .todo(Line::text(
                     "- the workflows' `on:` filters (branches, paths, events) do not match it",
@@ -1650,7 +1650,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, "gea raw search <words>").and_text("  (find the operation you want)")),
 
         UnknownJsonField { given, available, suggest } => {
-            let a = a.fact("asked for", given).fact("did you mean", suggest.clone().unwrap_or_default());
+            let a = a.fact("asked for", given).fact("did you mean", suggest.as_deref().unwrap_or_default());
             let a = if available.is_empty() {
                 a
             } else {
