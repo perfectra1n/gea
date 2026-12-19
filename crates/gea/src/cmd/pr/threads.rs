@@ -134,8 +134,9 @@ both. The reply joins that comment's thread. With --resolve, the thread is resol
   gea pr reply https://git.example.org/o/r/pulls/42#issuecomment-123 -F reply.md")]
 pub struct ReplyArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
+    // As typed: a comment URL is read from the text itself, and only the masked form is kept.
     #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    pub pr: Option<String>,
 
     /// The comment to reply to: an id from `gea pr threads`, or a comment URL
     #[arg(long, value_name = "COMMENT")]
@@ -155,7 +156,7 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         return Ok(());
     }
     crate::runtime::block_on(async move {
-        let named = targets(args.pr.as_ref(), args.to.as_slice(), "--to")?;
+        let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
         let rt = Runtime::new(globals)?;
         let checked = named.on(rt.host())?;
         let [target] = checked.refs.as_slice() else {
@@ -222,8 +223,9 @@ a comment URL. A comment URL may also be given in place of the pull request.
   gea pr resolve https://git.example.org/o/r/pulls/42#issuecomment-123")]
 pub struct ResolveArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
+    // As typed: a comment URL is read from the text itself, and only the masked form is kept.
     #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    pub pr: Option<String>,
 
     /// A comment in the thread: an id from `gea pr threads`, or a comment URL. Repeatable
     #[arg(long = "comment", value_name = "COMMENT")]
@@ -251,7 +253,7 @@ pub fn run_unresolve(globals: &GlobalOpts, args: &UnresolveArgs) -> Result<()> {
 
 fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Result<()> {
     crate::runtime::block_on(async move {
-        let named = targets(args.pr.as_ref(), &args.comments, "--comment")?;
+        let named = targets(args.pr.as_deref(), &args.comments, "--comment")?;
         let rt = Runtime::new(globals)?;
         let checked = named.on(rt.host())?;
         let api = support::api(&rt);
@@ -445,19 +447,17 @@ pub(crate) struct Named {
 /// written: [`Named::on`] then checks that they are on this instance and name one pull request.
 ///
 /// A comment URL in the pull request's slot is taken apart into both, because it is what people
-/// paste. Read before the command connects anywhere, so a malformed comment is a usage error
-/// whatever the configuration.
-pub(crate) fn targets(
-    positional: Option<&PrSelector>,
-    flagged: &[String],
-    flag: &str,
-) -> Result<Named> {
+/// paste. It is read from `positional` as typed, not from a selector's masked text: masking a
+/// `?token=…` in the query takes the `#issuecomment-` anchor after it along with the value. Read
+/// before the command connects anywhere, so a malformed comment is a usage error whatever the
+/// configuration.
+pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
-    let mut selector = positional.cloned();
-    if let Some(raw) = positional
-        .map(PrSelector::as_str)
-        .filter(|p| written_as_url(p) && p.contains("#issuecomment-"))
-    {
+    let mut selector = positional.map(|raw| {
+        let Ok(selector) = raw.parse::<PrSelector>();
+        selector
+    });
+    if let Some(raw) = positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
         let named = CommentRef::parse(raw)?;
         selector.clone_from(&named.pr_url);
         refs.insert(0, named);
@@ -716,8 +716,39 @@ mod tests {
         let parsed = CommentRef::parse(url).unwrap();
         assert_eq!(parsed.id, CommentId::new(7));
         assert_eq!(parsed.pr_url.as_ref().map(PrSelector::as_str), Some("//h/o/r/pulls/42"));
-        let (pr, refs) = on(Some(&sel(url)), &[], "--to").unwrap();
+        let (pr, refs) = on(Some(url), &[], "--to").unwrap();
         assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("//h/o/r/pulls/42"), vec![7]));
+    }
+
+    /// Bug this prevents: a comment URL whose query carries a secret (`?token=…`) not read as a
+    /// comment URL in the pull request's slot. The slot was read from the masked text, where
+    /// masking the query's value had swallowed the `#issuecomment-` anchor after it.
+    #[test]
+    fn a_comment_url_with_a_secret_query_is_read_from_what_was_typed() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":1,"html_url":"https://forge.test/o/r/pulls/1"}"#;
+        let fake = Arc::new(testing::on(
+            testing::on(
+                FakeTransport::new().fallback(Canned::json(200, "[]")),
+                "GET",
+                "/api/v1/repos/o/r/pulls/1",
+                Canned::json(200, pr),
+            ),
+            "POST",
+            "/api/v1/repos/o/r/pulls/1/comments/2/replies",
+            Canned::json(200, r#"{"id":3,"html_url":"https://forge.test/o/r/pulls/1"}"#),
+        ));
+        let url = "https://forge.test/o/r/pulls/1?token=abc#issuecomment-2";
+        testing::run_argv(&["pr", "reply", url, "-b", "hi"], fake.clone(), testing::checkout)
+            .expect("a reply to comment 2");
+        let posted = testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/1/comments/2/replies");
+        assert_eq!(posted.len(), 1, "{:?}", fake.calls());
     }
 
     /// Bug this prevents: a refused comment echoing the password of the URL it was typed as.
@@ -740,18 +771,13 @@ mod tests {
         refs.iter().map(|r| r.id.get()).collect()
     }
 
-    fn sel(s: &str) -> PrSelector {
-        let Ok(sel) = s.parse();
-        sel
-    }
-
     fn typed(pr: Option<&PrSelector>) -> Option<&str> {
         pr.map(PrSelector::as_str)
     }
 
     /// [`targets`], checked against `h`, the instance the tests' URLs are on.
     fn on(
-        positional: Option<&PrSelector>,
+        positional: Option<&str>,
         flagged: &[String],
         flag: &str,
     ) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
@@ -768,11 +794,11 @@ mod tests {
     /// a flag.
     #[test]
     fn the_pull_request_is_the_positional_and_the_comment_a_flag() {
-        let (pr, refs) = on(Some(&sel("42")), &strings(&["123", "130"]), "--comment").unwrap();
+        let (pr, refs) = on(Some("42"), &strings(&["123", "130"]), "--comment").unwrap();
         assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("42"), vec![123, 130]));
         let (pr, refs) = on(None, &strings(&["123"]), "--to").unwrap();
         assert_eq!((pr, ids(&refs)), (None, vec![123]));
-        let e = on(Some(&sel("42")), &[], "--to").unwrap_err();
+        let e = on(Some("42"), &[], "--to").unwrap_err();
         assert!(e.to_string().contains("--to"), "{e}");
     }
 
@@ -780,11 +806,11 @@ mod tests {
     #[test]
     fn a_comment_url_names_the_pull_request_and_the_comment() {
         let url = "https://h/o/r/pulls/1#issuecomment-2";
-        let (pr, refs) = on(Some(&sel(url)), &[], "--to").unwrap();
+        let (pr, refs) = on(Some(url), &[], "--to").unwrap();
         assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2]));
         let (pr, refs) = on(None, &strings(&[url, "5"]), "--comment").unwrap();
         assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2, 5]));
-        let (pr, _) = on(Some(&sel("1")), &strings(&[url]), "--comment").unwrap();
+        let (pr, _) = on(Some("1"), &strings(&[url]), "--comment").unwrap();
         assert_eq!(typed(pr.as_ref()), Some("1"), "a number that agrees with the URL stands");
     }
 
@@ -794,9 +820,9 @@ mod tests {
         let one = "https://h/o/r/pulls/1#issuecomment-2";
         let three = "https://h/o/r/pulls/3#issuecomment-4";
         assert!(on(None, &strings(&[one, three]), "--comment").is_err());
-        assert!(on(Some(&sel("9")), &strings(&[one]), "--comment").is_err());
-        assert!(on(Some(&sel(one)), &strings(&[three]), "--comment").is_err());
-        assert!(on(Some(&sel("my-branch")), &strings(&[one]), "--comment").is_err());
+        assert!(on(Some("9"), &strings(&[one]), "--comment").is_err());
+        assert!(on(Some(one), &strings(&[three]), "--comment").is_err());
+        assert!(on(Some("my-branch"), &strings(&[one]), "--comment").is_err());
     }
 
     /// Bug this prevents: one pull request refused as two because its URLs spelled the owner or
@@ -807,8 +833,7 @@ mod tests {
         let upper = "https://h/Them/PROJ/pulls/1#issuecomment-3";
         let (_, refs) = on(None, &strings(&[lower, upper]), "--comment").unwrap();
         assert_eq!(ids(&refs), vec![2, 3]);
-        let (pr, _) =
-            on(Some(&sel("https://h/THEM/proj/pulls/1")), &strings(&[lower]), "--to").unwrap();
+        let (pr, _) = on(Some("https://h/THEM/proj/pulls/1"), &strings(&[lower]), "--to").unwrap();
         assert_eq!(typed(pr.as_ref()), Some("https://h/THEM/proj/pulls/1"));
     }
 
@@ -825,13 +850,13 @@ mod tests {
         ] {
             for (pr, flagged) in [
                 (None, vec![other]),
-                (Some(sel("1")), vec![other]),
+                (Some("1"), vec![other]),
                 (None, vec![here, other]),
-                (Some(sel(here)), vec![other]),
-                (Some(sel(other)), vec![]),
-                (Some(sel(other)), vec!["5"]),
+                (Some(here), vec![other]),
+                (Some(other), vec![]),
+                (Some(other), vec!["5"]),
             ] {
-                let e = on(pr.as_ref(), &strings(&flagged), "--comment").unwrap_err();
+                let e = on(pr, &strings(&flagged), "--comment").unwrap_err();
                 assert_eq!(e.exit_code(), 2, "{other}: {e}");
                 assert!(e.to_string().contains("add --host"), "{other} {flagged:?}: {e}");
             }
@@ -855,7 +880,7 @@ mod tests {
         use crate::cmd::support::testing;
 
         let url = "https://h/them/proj/pulls/1#issuecomment-2";
-        let checked = targets(Some(&sel("1")), &strings(&[url]), "--comment")
+        let checked = targets(Some("1"), &strings(&[url]), "--comment")
             .and_then(|n| n.on(&HostKey::parse("h").expect("a host")))
             .expect("the numbers agree");
         let found = |owner: &str, name: &str| common::Found {
