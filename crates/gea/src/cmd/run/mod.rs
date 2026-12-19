@@ -118,8 +118,8 @@ pub(crate) use render::{
 };
 use rerun::rerun;
 pub(crate) use rerun::{Rerun, request_rerun};
-pub(crate) use runners::diagnose_waiting;
 use runners::runners;
+pub(crate) use runners::{diagnose_waiting, list_runners};
 pub(crate) use view::exit_status;
 use view::view;
 use watch::watch;

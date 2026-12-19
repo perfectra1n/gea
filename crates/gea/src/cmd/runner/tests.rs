@@ -129,3 +129,37 @@ fn a_runner_reference_is_an_id_or_a_name() {
     assert_eq!("ci-box".parse::<RunnerRef>().unwrap(), RunnerRef::Name("ci-box".into()));
     assert!("".parse::<RunnerRef>().is_err());
 }
+
+/// Bug this prevents: a scope with more than one page of runners listing only the first, and a
+/// name on page two never resolving. The route pages though the specification says it does not.
+#[test]
+fn every_page_of_runners_is_read() {
+    let fake =
+        Arc::new(t::on_fn(t::transport(), "GET", "/api/v1/repos/o/r/actions/runners", |call| {
+            let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let size: i64 = call.query_param("limit").and_then(|p| p.parse().ok()).unwrap_or(30);
+            let items: Vec<String> = ((page - 1) * size + 1..=(page * size).min(70))
+                .map(|id| format!(r#"{{"id":{id},"name":"r{id}","status":"online"}}"#))
+                .collect();
+            Canned::json(200, format!(r#"{{"total_count":70,"runners":[{}]}}"#, items.join(",")))
+        }));
+    let (result, out) = t::run_captured(
+        &["runner", "list", "--paginate", "--json", "id", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(out.matches("\"id\"").count(), 70, "{out}");
+    let (result, out) = t::run_captured(
+        &["runner", "view", "r65", "--json", "id", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(out.trim(), r#"{"id":65}"#);
+    assert!(
+        t::page_requests(&fake, "/api/v1/repos/o/r/actions/runners")
+            .iter()
+            .all(|p| p.ends_with("limit=50"))
+    );
+}

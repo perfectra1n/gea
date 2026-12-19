@@ -12,16 +12,16 @@
 //! `gea run runners` and `gea admin runner list|delete` came first, and stay: they print through
 //! this module, so the three cannot drift apart.
 //!
-//! # The runner routes take no page parameters
+//! # The runner routes page, though the specification says they do not
 //!
-//! Gitea's specification gives the runner listings no `page`/`limit`, so a listing is the whole
-//! collection in one answer; `-L`, `--limit` and `--page` are cut from it here.
+//! Gitea reads `page` and `limit` on every runner listing, and its specification declares
+//! neither, so the listing request is built here (see [`Runners::list`]) and walked to the end.
 
 use std::fmt;
 use std::str::FromStr;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::{Api, query};
+use gitea_client::Api;
 use gitea_core::error::Result;
 use gitea_model::{ActionRunner, EditActionRunnerOption};
 
@@ -29,7 +29,7 @@ use crate::args::{OwnerScope, Refusal, RunnerStatus, YesArg, open_enum};
 use crate::cmd::support::render::{YesNo, fact};
 use crate::cmd::support::resolve::{Matching, Noun, pick};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, Window, usage};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Scan, Scanned, Shown, Window, usage};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::defang_line;
@@ -203,28 +203,20 @@ pub(crate) struct Runners<'a> {
 }
 
 impl Runners<'_> {
-    /// Every runner at the scope (the routes are not paged), and the count the server gave.
-    pub(crate) async fn list(&self, disabled: bool) -> Result<(Vec<ActionRunner>, i64)> {
-        let only = disabled.then_some(true);
-        let got = match &self.scope {
-            OwnerScope::Repo(slug) => {
-                let q = query::GetRepoRunnersQuery { disabled: only };
-                self.api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?
-            }
-            OwnerScope::Org(org) => {
-                let q = query::GetOrgRunnersQuery { disabled: only };
-                self.api.org().get_org_runners(org, &q).await?
-            }
-            OwnerScope::Me => {
-                let q = query::GetUserRunnersQuery { disabled: only };
-                self.api.user().get_user_runners(&q).await?
-            }
-            OwnerScope::Global => {
-                let q = query::GetAdminRunnersQuery { disabled: only };
-                self.api.admin().get_admin_runners(&q).await?
-            }
-        };
-        Ok((got.runners, got.total_count))
+    /// The runners at the scope that `judge` keeps, through `window`, every page walked.
+    pub(crate) async fn list(
+        &self,
+        disabled: bool,
+        window: Window,
+        judge: impl FnMut(&ActionRunner) -> Scan,
+    ) -> Result<Scanned<ActionRunner>> {
+        crate::cmd::run::list_runners(self.api, &self.scope, disabled, window, judge).await
+    }
+
+    /// Every runner at the scope.
+    async fn all(&self) -> Result<Vec<ActionRunner>> {
+        let everything = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
+        Ok(self.list(false, everything, |_| Scan::Keep).await?.items)
     }
 
     /// The API route of the scope's runners, as a printed `gea api` command names it.
@@ -297,7 +289,7 @@ impl Runners<'_> {
         match r {
             RunnerRef::Id(id) => self.get(*id).await,
             RunnerRef::Name(name) => {
-                let (all, _) = self.list(false).await?;
+                let all = self.all().await?;
                 pick(&all, name, |r| r.name.as_str(), Matching::Exact).cloned().map_err(|miss| {
                     miss.into_error(RUNNER, name, &self.scope, &self.collection(), |r| {
                         r.id.to_string()
@@ -316,14 +308,16 @@ pub(crate) async fn list(
     globals: &GlobalOpts,
     args: &ListArgs,
 ) -> Result<()> {
-    let (mut items, total) = runners.list(args.disabled).await?;
     // Filtered here because no runner route takes a status.
-    if let Some(want) = &args.status {
-        items.retain(|r| r.status.eq_ignore_ascii_case(want.as_str()));
-    }
+    let status = args.status.clone();
+    let judge = |r: &ActionRunner| match &status {
+        Some(want) if !r.status.eq_ignore_ascii_case(want.as_str()) => Scan::Skip,
+        _ => Scan::Keep,
+    };
     let window = Window::new(args.limit, globals);
-    window.apply_vec(&mut items);
-    let total = u64::try_from(total).ok().filter(|_| args.status.is_none());
+    let found = runners.list(args.disabled, window, judge).await?;
+    let items = found.items;
+    let total = found.total.and_then(|t| u64::try_from(t).ok()).filter(|_| args.status.is_none());
     emit.list_value(
         support::to_value(&items)?,
         items.len(),
@@ -387,14 +381,19 @@ async fn toggle(
     if runner.disabled == disable {
         support::note(
             rt.term(),
-            &format!("runner {} (id {}) is already {word}", runner.name, runner.id),
+            &format!("runner {} (id {}) is already {word}", defang_line(&runner.name), runner.id),
         );
         return Ok(());
     }
     runners.set_disabled(runner.id, disable).await?;
     support::note(
         rt.term(),
-        &format!("{word} runner {} (id {}) of {}", runner.name, runner.id, runners.scope),
+        &format!(
+            "{word} runner {} (id {}) of {}",
+            defang_line(&runner.name),
+            runner.id,
+            runners.scope
+        ),
     );
     Ok(())
 }
@@ -417,7 +416,8 @@ pub(crate) async fn delete(
             term,
             &format!(
                 "unregistered runner {} (id {}); its process keeps running but gets no new jobs",
-                r.name, r.id
+                defang_line(&r.name),
+                r.id
             ),
         );
         Ok(())
