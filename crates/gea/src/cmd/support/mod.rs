@@ -120,11 +120,6 @@ pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) ->
     })
 }
 
-/// Open the destination `--output` selected, defaulting to stdout.
-pub fn writer(globals: &crate::global::GlobalOpts) -> gitea_core::error::Result<Box<dyn Write>> {
-    Ok(crate::output::open_dest(&crate::output::dest_for(globals.output.as_deref()))?)
-}
-
 /// Build the runtime once, give `emit` its terminal, and run `verb` with both.
 ///
 /// A group's `run` calls it after [`Emit::prepare`] and after any check of the command line that

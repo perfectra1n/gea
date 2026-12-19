@@ -102,9 +102,9 @@ fn warn_if_token_exported() {
 /// for is still exported, which is what to clear.
 fn nothing_saved(globals: &GlobalOpts, key: &HostKey) -> Result<()> {
     warn_if_token_exported();
-    let mut out = support::writer(globals)?;
-    writeln!(out, "No login was saved for {key}, which the environment names; nothing to remove")?;
-    out.flush()?;
+    Emit::plain(globals).line(&format!(
+        "No login was saved for {key}, which the environment names; nothing to remove"
+    ))?;
     Ok(())
 }
 
@@ -127,9 +127,7 @@ fn remove_bare_host(
     for kind in creds.take_warnings() {
         common::warn(&gitea_core::Error::new(kind));
     }
-    let mut out = support::writer(globals)?;
-    writeln!(out, "{key} had no logins and was removed from hosts.toml")?;
-    out.flush()?;
+    Emit::plain(globals).line(&format!("{key} had no logins and was removed from hosts.toml"))?;
     Ok(())
 }
 
