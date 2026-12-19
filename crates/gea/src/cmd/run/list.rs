@@ -439,9 +439,12 @@ mod tests {
     /// what the server matched.
     #[test]
     fn a_short_commit_is_expanded_before_the_query() {
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let refs = on(testing::transport(), "GET", "/api/v1/repos/o/r/branches/f36d1a7", missing());
+        let refs = on(refs, "GET", "/api/v1/repos/o/r/tags/f36d1a7", missing());
         let fake = Arc::new(on(
             on(
-                testing::transport(),
+                refs,
                 "GET",
                 "/api/v1/repos/o/r/git/commits/f36d1a7",
                 Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
