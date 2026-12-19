@@ -598,7 +598,7 @@ async fn cmd_create(
                 taken.title,
                 taken.id,
                 shell_word(&taken.title),
-                scope.owner_flag()
+                scope.scope_args()
             )));
         }
         // Columns come only with a new board; an existing one keeps the columns it has.
@@ -608,7 +608,7 @@ async fn cmd_create(
                  columns; add columns with `gea project column add {} <TITLE>{}`",
                 taken.title,
                 shell_word(&taken.title),
-                scope.owner_flag()
+                scope.scope_args()
             )));
         }
         let patch = ops::ProjectPatch {
@@ -769,7 +769,7 @@ async fn cmd_card(
             let issue = issue_id(rt, globals, api, a.issue).await?;
             let column = match &a.column {
                 Some(name) => ops::column_of(&board, name)?,
-                None => ops::default_column(&board)?,
+                None => ops::default_column(&board, &scope)?,
             };
             ops::add_card(api, &scope, board.id, column, issue).await?;
             emit.line(&format!("✓ put #{} on {:?}", a.issue, board.title))
@@ -779,7 +779,7 @@ async fn cmd_card(
             let issue = issue_id(rt, globals, api, a.issue).await?;
             // Naming the board is unnecessary when the issue is on exactly one, which is what
             // makes `gea project card move 42 --to Done` a one-liner in CI.
-            let board = locate(api, &scope, a.project.as_deref(), issue).await?;
+            let board = locate(api, &scope, a.project.as_deref(), issue, a.issue).await?;
             let column = ops::column_of(&board, &a.to)?;
             ops::move_card(api, &scope, board.id, column, issue).await?;
             emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
@@ -794,7 +794,7 @@ async fn cmd_card(
                     a.issue,
                     board.title,
                     shell_word(&board.title),
-                    scope.owner_flag()
+                    scope.scope_args()
                 ))
             })?;
             ops::remove_card(api, &scope, board.id, column, issue).await?;
@@ -803,8 +803,14 @@ async fn cmd_card(
     }
 }
 
-/// The board an issue is already on, or the one the user named.
-async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -> Result<Board> {
+/// The board an issue (`number` to the user) is already on, or the one the user named.
+async fn locate(
+    api: &Api,
+    scope: &Scope,
+    named: Option<&str>,
+    issue: IssueId,
+    number: IssueIndex,
+) -> Result<Board> {
     if let Some(title) = named {
         let found = ops::find(api, scope, title, By::Title).await?;
         return ops::view(api, scope, &found).await;
@@ -819,10 +825,11 @@ async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -
         }
     }
     match hits.len() {
-        0 => Err(usage(
-            "that issue is not on any open board. Put it on one with `gea project card add`, or \
-             name the board with --project.",
-        )),
+        0 => Err(usage(format!(
+            "that issue is not on any open board. Put it on one with `gea project card add \
+             {number} --project <BOARD>{}`, or name the board with --project.",
+            scope.scope_args()
+        ))),
         1 => Ok(hits.remove(0)),
         _ => Err(usage(format!(
             "that issue is on {} open boards ({}); name the one you mean with --project",
@@ -1225,7 +1232,8 @@ mod tests {
         assert!(msg.contains("2 boards match \"plan\" ignoring case (ids 7, 8)"), "{msg}");
         // `project create` has no --id, so the way out is a rename, not --id.
         assert!(!msg.contains("Name one with --id"), "{msg}");
-        assert!(msg.contains("gea project edit Plan --id <ID> --title <NEW>"), "{msg}");
+        assert!(msg.contains("gea project edit Plan --id <ID> --title <NEW> --host "), "{msg}");
+        assert!(msg.contains(" -R o/r`"), "the repository is carried: {msg}");
         assert!(writes(&fake).is_empty());
 
         let (result, _, fake) = run(&["project", "create", "B", "--update-existing"]);
@@ -1245,7 +1253,7 @@ mod tests {
             card_type: None,
             html_url: String::new(),
         };
-        let repo = Scope::Repo { owner: "o".into(), repo: "r".into() };
+        let repo = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
         let find = |all: &[ProjectRef], name: &str, by| {
             ops::find_in(all, &repo, name, by).map(|b| b.id).map_err(|e| e.to_string())
         };
@@ -1290,6 +1298,15 @@ mod tests {
             e,
             "2 boards match \"Q3 plan\" ignoring case (ids 7, 8); rename one of them with \
              `gea project edit 'Q3 plan' --id <ID> --title <NEW> --owner acme`"
+        );
+        // A repository's boards: the command carries the host and the repository.
+        let repo = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
+        let e = ops::find_in(&twins, &repo, "Q3 plan", By::Title).unwrap_err().to_string();
+        assert!(
+            e.ends_with(
+                "`gea project edit 'Q3 plan' --id <ID> --title <NEW> --host h.test -R o/r`"
+            ),
+            "{e}"
         );
     }
 

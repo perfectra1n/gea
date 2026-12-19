@@ -48,9 +48,11 @@ const RESOLVE_CAP: usize = 1000;
 /// anyone else gets the public listing at `/users/{u}/projects` and nothing more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
+    /// A repository's boards; `host` as saved, for the `--host` a suggested command carries.
     Repo {
         owner: String,
         repo: String,
+        host: String,
     },
     Org(String),
     /// The signed-in user, as `--owner` spelled them.
@@ -59,11 +61,15 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// The words a suggested command needs to act on this scope's boards again: ` --owner X`
-    /// for an organisation or user, nothing for the repository.
-    pub fn owner_flag(&self) -> String {
+    /// The words a suggested command needs to act on this scope's boards again, wherever it is
+    /// pasted: ` --owner X` for an organisation or user, ` --host <saved> -R owner/name` for the
+    /// repository.
+    pub fn scope_args(&self) -> String {
         match self {
-            Self::Repo { .. } => String::new(),
+            Self::Repo { owner, repo, host } => {
+                let slug = gitea_core::types::RepoSlug::new(owner.clone(), repo.clone());
+                format!(" --host {} -R {}", shell_word(host), shell_word(&slug.to_string()))
+            }
             Self::Org(owner) | Self::Me(owner) | Self::User(owner) => {
                 format!(" --owner {}", shell_word(owner))
             }
@@ -91,7 +97,11 @@ impl Scope {
     ) -> Result<Self> {
         let Some(owner) = owner else {
             let repo = rt.repo(globals)?;
-            return Ok(Self::Repo { owner: repo.slug.owner.clone(), repo: repo.slug.name.clone() });
+            return Ok(Self::Repo {
+                owner: repo.slug.owner.clone(),
+                repo: repo.slug.name.clone(),
+                host: rt.host().to_string(),
+            });
         };
         match api.org().get(owner).await {
             Ok(_) => return Ok(Self::Org(owner.to_owned())),
@@ -115,7 +125,7 @@ impl Scope {
 macro_rules! at {
     ($api:expr, $scope:expr, $repo_fn:ident / $user_fn:ident ( $($arg:expr),* $(,)? )) => {
         match $scope {
-            Scope::Repo { owner, repo } => $api.repo().$repo_fn(owner, repo, $($arg),*).await,
+            Scope::Repo { owner, repo, .. } => $api.repo().$repo_fn(owner, repo, $($arg),*).await,
             Scope::Org(org) => $api.org().$repo_fn(org, $($arg),*).await,
             Scope::Me(_) => $api.user().$user_fn($($arg),*).await,
             Scope::User(name) => Err(read_only(name)),
@@ -127,7 +137,7 @@ macro_rules! at {
 macro_rules! all {
     ($api:expr, $scope:expr, $repo_fn:ident / $user_fn:ident ( $($arg:expr),* $(,)? )) => {
         match $scope {
-            Scope::Repo { owner, repo } => {
+            Scope::Repo { owner, repo, .. } => {
                 $api.repo().$repo_fn(owner, repo, $($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
@@ -148,7 +158,7 @@ macro_rules! all {
 pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<ProjectRef>> {
     let state = Some(state.as_query().to_owned());
     let boards: Vec<gitea_model::Project> = match scope {
-        Scope::Repo { owner, repo } => {
+        Scope::Repo { owner, repo, .. } => {
             let q = gitea_client::query::RepoListProjectsQuery { state, ..Default::default() };
             api.repo().list_projects(owner, repo, &q).take(RESOLVE_CAP).try_collect().await?
         }
@@ -240,7 +250,7 @@ fn rename_one(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> String {
     format!(
         "rename one of them with `gea project edit {} --id <ID> --title <NEW>{}`",
         shell_word(hits.first().map_or(name, |p| p.title.as_str())),
-        scope.owner_flag()
+        scope.scope_args()
     )
 }
 
@@ -467,7 +477,7 @@ pub fn column_holding(board: &Board, issue: IssueId) -> Option<ColumnId> {
 }
 
 /// The column an issue lands in when none is named: the board's default, as in the web UI.
-pub fn default_column(board: &Board) -> Result<ColumnId> {
+pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
     board
         .columns
         .iter()
@@ -476,8 +486,11 @@ pub fn default_column(board: &Board) -> Result<ColumnId> {
         .map(|c| c.id)
         .ok_or_else(|| {
             usage(format!(
-                "{:?} has no columns to put the issue in; add one with `gea project column add`",
-                board.title
+                "{:?} has no columns to put the issue in; add one with `gea project column add \
+                 {} <TITLE>{}`",
+                board.title,
+                shell_word(&board.title),
+                scope.scope_args()
             ))
         })
 }
@@ -655,7 +668,8 @@ mod tests {
         let reply = Canned::json(200, r#"{"id":9,"title":"Done"}"#);
         let fake = std::sync::Arc::new(testing::on(testing::transport(), "PATCH", path, reply));
         let api = testing::api(fake.clone());
-        let scope = Scope::Repo { owner: "o".to_owned(), repo: "r".to_owned() };
+        let scope =
+            Scope::Repo { owner: "o".to_owned(), repo: "r".to_owned(), host: "h".to_owned() };
         let (id, column) = (ProjectId::new(3), ColumnId::new(9));
         let red: ColorEdit = "E11D21".parse().expect("a colour");
         for color in [Some(&ColorEdit::Clear), Some(&red), None] {
