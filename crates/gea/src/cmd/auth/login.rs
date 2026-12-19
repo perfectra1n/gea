@@ -396,7 +396,8 @@ fn mint_once_or_with_a_code(
     minted.map_err(|e| {
         if mint::name_in_use(&e) {
             support::usage(format!(
-                "{user} already has a token named {name}; choose another with --token-name"
+                "the account {user} signs in to already has a token named {name}; choose another \
+                 with --token-name"
             ))
         } else {
             e
@@ -474,20 +475,17 @@ fn store_token(
 
         // Compared as the saved logins are looked up, exactly: `--login Alice` for alice is
         // filed under `alice`, which a later `--login Alice` would not find, so it is said. A
-        // minted token is the account `--login` signed in as, so for one only a difference in
-        // case is worth saying.
+        // minted token is the account `--login` signed in as (by another case, or by email),
+        // so for one it is only how the login is saved.
         if let Some(asked) = globals.login.as_deref()
             && asked != me.login
-            && (created.is_none() || asked.eq_ignore_ascii_case(&me.login))
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&gitea_core::Error::new(login_ignored(
-                asked,
-                &me.login,
-                key,
-                Proof::Token,
-            )));
+            common::warn(&gitea_core::Error::new(match created {
+                Some(_) => saved_as(asked, &me.login, key),
+                None => login_ignored(asked, &me.login, key, Proof::Token),
+            }));
         }
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
@@ -590,18 +588,24 @@ fn read_stdin_token() -> Result<String> {
     }
 }
 
+/// The note for a login `--login asked` named that is saved as `actual`, the account's own
+/// login: the same account, by another case or by email, which later commands name as saved.
+fn saved_as(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!(
+            "the login is saved as {actual}, the account's login, not {asked}: later commands \
+             name it --login {actual}"
+        ),
+        fix: WarningFix::SavedAs { host: host.to_string() },
+    }
+}
+
 /// The warning for `--login asked` given a credential that authenticates as `actual`: it is
 /// filed under `actual`, and one filed under `asked` is a token `asked` created. When the two
 /// differ only in case they are one account, and the warning says only how it is saved.
 pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, proof: Proof) -> ErrorKind {
     if asked.eq_ignore_ascii_case(actual) {
-        return ErrorKind::Warning {
-            problem: format!(
-                "the login is saved as {actual}, as the account spells it, not {asked}: later \
-                 commands name it --login {actual}"
-            ),
-            fix: WarningFix::SavedAs { host: host.to_string() },
-        };
+        return saved_as(asked, actual, host);
     }
     let what = proof.noun();
     ErrorKind::Warning {

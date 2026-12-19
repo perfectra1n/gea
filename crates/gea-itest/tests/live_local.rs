@@ -578,6 +578,7 @@ fn a_password_mints_a_working_scoped_token() {
     );
     by_email.assert_ok("gea auth login --create-token --login <email>");
     by_email.assert_says(&format!("as {name}"));
+    by_email.assert_says(&format!("saved as {name}"));
 
     let wrong = login(&[], "not-the-password\n");
     assert_eq!(wrong.code, Some(4), "a wrong password: {}", wrong.stderr);
