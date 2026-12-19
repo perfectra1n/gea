@@ -41,14 +41,17 @@ pub fn parse_dotenv(text: &str) -> Result<DotEnv, Refusal> {
         if name.is_empty() {
             return Err(refuse("the name before `=` is empty"));
         }
-        let value = value(rest.trim()).map_err(|why| refuse(&why))?;
+        // Untrimmed at the front: `A= # later` is an empty value and a comment, which only the
+        // space before `#` tells apart from the value `# later`.
+        let value = value(rest.trim_end()).map_err(|why| refuse(&why))?;
         pairs.push(Entry { line: n + 1, name: name.to_owned(), value });
     }
     Ok(DotEnv(pairs))
 }
 
-/// A value: quoted, or bare up to a ` #` comment.
-fn value(rest: &str) -> Result<String, String> {
+/// A value: quoted, or bare up to a ` #` comment. `raw` is everything after the `=`.
+fn value(raw: &str) -> Result<String, String> {
+    let rest = raw.trim_start();
     if let Some(inner) = rest.strip_prefix('\'') {
         let (body, after) = inner.split_once('\'').ok_or("a single quote is not closed")?;
         trailing(after)?;
@@ -80,11 +83,11 @@ fn value(rest: &str) -> Result<String, String> {
     }
     // A comment starts at a `#` after whitespace (a space or a tab); one inside a word is the
     // value's.
-    let comment = rest
+    let comment = raw
         .char_indices()
-        .find(|&(i, c)| c == '#' && rest[..i].ends_with(char::is_whitespace))
-        .map_or(rest.len(), |(i, _)| i);
-    Ok(rest[..comment].trim_end().to_owned())
+        .find(|&(i, c)| c == '#' && raw[..i].ends_with(char::is_whitespace))
+        .map_or(raw.len(), |(i, _)| i);
+    Ok(raw[..comment].trim().to_owned())
 }
 
 /// After a closing quote only a comment may follow. The refusal never quotes the text: it is
@@ -114,6 +117,8 @@ DOUBLE=\"two\\nlines \\\"quoted\\\"\"
 EMPTY=
 export\tTABBED=eu-west\t# primary
 HASHED=a#b
+LATER= # fill in
+POUND=#x
 ";
         let DotEnv(pairs) = parse_dotenv(text).unwrap();
         let get = |k: &str| pairs.iter().find(|e| e.name == k).map(|e| e.value.as_str());
@@ -124,6 +129,8 @@ HASHED=a#b
         assert_eq!(get("EMPTY"), Some(""));
         assert_eq!(get("TABBED"), Some("eu-west"));
         assert_eq!(get("HASHED"), Some("a#b"));
+        assert_eq!(get("LATER"), Some(""));
+        assert_eq!(get("POUND"), Some("#x"));
         assert_eq!(pairs.iter().find(|e| e.name == "REGION").map(|e| e.line), Some(4));
 
         for (bad, line) in [
