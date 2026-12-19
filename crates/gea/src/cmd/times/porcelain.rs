@@ -69,66 +69,6 @@ pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
     secret(Needed::Flag(flag), question)
 }
 
-// --------------------------------------------------------------------------------- pagination
-
-// ------------------------------------------------------------------------------- body sources
-
-/// Where a body came from, resolved once so `-b`, `-F` and `-e` cannot disagree.
-///
-/// The flag meanings are fixed by `docs/porcelain-conventions.md` and copied exactly:
-/// `-b/--body` is inline, `-F/--body-file` reads a file with `-` meaning stdin, and
-/// `-e/--editor` opens the editor ([`crate::cmd::support::Interact::edit`]).
-#[derive(Debug, Clone, Default, clap::Args)]
-pub struct BodyOpts {
-    /// Body text, inline
-    #[arg(short = 'b', long, value_name = "TEXT")]
-    pub body: Option<String>,
-
-    /// Read the body from a file; `-` reads stdin
-    #[arg(short = 'F', long = "body-file", value_name = "PATH", conflicts_with = "body")]
-    pub body_file: Option<String>,
-
-    /// Compose the body in the editor (see `gea help environment`)
-    #[arg(short = 'e', long, conflicts_with_all = ["body", "body_file"])]
-    pub editor: bool,
-}
-
-impl BodyOpts {
-    pub fn given(&self) -> bool {
-        self.body.is_some() || self.body_file.is_some() || self.editor
-    }
-
-    /// Read the body, or `None` when no source was named.
-    ///
-    /// `initial` seeds the editor buffer, which is what makes `wiki edit -e` an edit rather
-    /// than a retype.
-    pub fn read(
-        &self,
-        rt: &Runtime,
-        initial: &str,
-        ext: crate::cmd::support::Ext,
-    ) -> Result<Option<String>> {
-        if let Some(b) = &self.body {
-            return Ok(Some(b.clone()));
-        }
-        if let Some(path) = &self.body_file {
-            return Ok(Some(read_file(path)?));
-        }
-        if self.editor {
-            return Ok(Some(crate::cmd::support::Interact::of(rt).edit(initial, ext)?));
-        }
-        Ok(None)
-    }
-}
-
-/// `-` is stdin; anything else is a path.
-pub fn read_file(path: &str) -> Result<String> {
-    if path == "-" {
-        return crate::cmd::support::read_stdin("--body-file -", &mut std::io::stdin());
-    }
-    std::fs::read_to_string(path).map_err(|e| usage(format!("--body-file {path}: {e}")))
-}
-
 /// Test scaffolding shared by the seven groups' unit tests.
 ///
 /// A `#[cfg(test)]` module rather than a `tests/` file, because everything worth testing here is
