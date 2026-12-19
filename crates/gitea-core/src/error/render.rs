@@ -1183,7 +1183,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text(format!("remove the credentials from `{masked}` in "))
                     .and_literal(path.display().to_string()),
             )
-            .todo(Line::text("a token belongs in ").and_cmd(format!("gea auth login --host {host}"))),
+            .todo(
+                Line::text("a token belongs in ")
+                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+            ),
         SavedHostName { fix: SavedNameFix::LogOut(commands), .. } => {
             commands.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
@@ -2896,6 +2899,13 @@ mod tests {
             ),
             "{text}"
         );
+        // The host is a word of a command, quoted as one: an IPv6 literal's brackets are a glob.
+        let text = render_fix(SavedNameFix::RemoveCredentials {
+            masked: "https://<redacted>@[::1]:3000".into(),
+            host: "[::1]:3000".into(),
+            path: PathBuf::from("/h/hosts.toml"),
+        });
+        assert!(text.ends_with("gea auth login --host '[::1]:3000'"), "{text}");
         let text = render_fix(SavedNameFix::LogOut(vec![
             "gea auth logout --host 'not a host' --login alice".into(),
             "gea auth logout --host 'not a host' --login bob".into(),

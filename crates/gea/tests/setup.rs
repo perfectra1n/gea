@@ -253,6 +253,35 @@ fn each_hosts_toml_warning_names_its_own_fix() {
     assert_eq!(seen[0], seen[1], "a warning reads the same under GEA_ERROR_FORMAT=json");
 }
 
+/// Bug this prevents: a saved name with credentials in it that does not read as a host renamed to
+/// its masked form, which no command could select, so the logout its warning named failed. It is
+/// kept as written and printed masked everywhere (a listing, `--json`), and the logout its one
+/// warning names, carrying the masked form, removes it.
+#[test]
+fn a_masked_name_that_is_not_a_host_is_logged_out_as_printed() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("https://u:Ab7k/Cd9Xy@h.example", "https://h.example")], None);
+    let out = cmd(dir.path())
+        .args(["auth", "status", "--json", "host,login"])
+        .output()
+        .expect("gea runs");
+    let (stdout, stderr) =
+        (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!format!("{stdout}{stderr}").contains("Cd9Xy"), "{stdout}{stderr}");
+    assert!(stdout.contains("\"https://<redacted>@h.example\""), "{stdout}");
+    let logout = "gea auth logout --host 'https://<redacted>@h.example' --login perf3ct";
+    assert!(stderr.contains(&format!("rename or remove the entry with {logout}")), "{stderr}");
+    assert!(!stderr.contains("remove the credentials from"), "only the logout: {stderr}");
+
+    cmd(dir.path())
+        .args(["auth", "logout", "--host", "https://<redacted>@h.example", "--yes"])
+        .assert()
+        .success()
+        .stdout(contains("Logged perf3ct out of https://<redacted>@h.example"));
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap_or_default();
+    assert!(!after.contains("h.example"), "{after}");
+}
+
 /// Bug this prevents: a token in a file every local account can read.
 ///
 /// Also covers the repair path: `Hosts::save` writes through a fresh 0600 temporary file plus

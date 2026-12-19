@@ -62,14 +62,24 @@ use crate::types::TypedUrl;
 /// [`Hosts::find`] how anything seen (a remote, git's `host=`) is. Everything kept per host
 /// (credentials, `active`, a `config.toml` section) is kept under the saved name.
 ///
-/// **No name holds credentials**, saved or not, so its [`Display`](std::fmt::Display) — what
-/// every message, hint and listing prints a host by — never shows one. A saved name written with
-/// them (`https://me:TOKEN@git.example.org`, by hand: gea never saves one) is used as
+/// **No name is printed with credentials**: its [`Display`](std::fmt::Display) (and `Debug`) —
+/// what every message, hint and listing prints a host by — never shows one. A saved name written
+/// with them (`https://me:TOKEN@git.example.org`, by hand: gea never saves one) is used as
 /// [`HostKey::parse`] reads it, `git.example.org` — the name gea used for it, and filed its
 /// credentials under, before saved names were kept as written, so they are still found —
-/// and [`Hosts::load_at`] warns, once, to remove them from the file; any write saves it so.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// and [`Hosts::load_at`] warns, once, to remove them from the file; any write saves it so. One
+/// that does not read as a host, where nothing can say where the credentials end, is kept as
+/// written and printed masked, and [`Hosts::resolve`] selects it by that masked form.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostKey(String);
+
+impl std::fmt::Debug for HostKey {
+    /// As [`Display`](std::fmt::Display) prints it: a `--debug` transcript never shows a
+    /// credential a saved name was written with either.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HostKey").field(&self.to_string()).finish()
+    }
+}
 
 impl HostKey {
     /// Parses and normalizes user input: a bare host, `host:port`, `host/subpath`, or a
@@ -119,22 +129,23 @@ impl HostKey {
     }
 
     /// The name a saved one written with credentials in it is used under: as [`HostKey::parse`]
-    /// reads it, which leaves them out, or, when it does not read as a host, as written with them
-    /// left out ([`redact::without_credentials`](crate::http::redact::without_credentials),
-    /// masked where no reading can say where they end). `None` for a name without credentials.
-    /// An `@` in a name that does not read as a host counts: no host name has one.
+    /// reads it, which leaves them out. `None` for a name without credentials, and for one that
+    /// does not read as a host, where no reading can say where they end: that one is kept as
+    /// written, and printed masked.
     fn without_credentials(&self) -> Option<Self> {
-        let has = match TypedUrl::parse(&self.0) {
-            Ok(read) => read.has_credentials(),
-            Err(_) => self.0.contains('@'),
-        };
-        if !has {
+        if !self.holds_credentials() {
             return None;
         }
-        Some(
-            Self::parse(&self.0)
-                .unwrap_or_else(|_| Self(crate::http::redact::without_credentials(&self.0))),
-        )
+        Self::parse(&self.0).ok()
+    }
+
+    /// Whether the name, as written, holds credentials: a userinfo, or, in a name that does not
+    /// read as a host, an `@`, which no host name has.
+    fn holds_credentials(&self) -> bool {
+        match TypedUrl::parse(&self.0) {
+            Ok(read) => read.has_credentials(),
+            Err(_) => self.0.contains('@'),
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -208,10 +219,16 @@ pub enum HostPart {
 }
 
 impl std::fmt::Display for HostKey {
-    /// The one way a host is printed, in a message, a hint or a listing: the name, which never
-    /// holds credentials (see [`HostKey`]).
+    /// The one way a host is printed, in a message, a hint or a listing: the name, masked
+    /// ([`redact::typed`](crate::http::redact::typed)) when a saved one is kept with credentials
+    /// in it (see [`HostKey`]). [`Hosts::resolve`] selects a saved host by this form too, so a
+    /// command printed with it runs.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        if self.holds_credentials() {
+            f.write_str(&crate::http::redact::typed(&self.0))
+        } else {
+            f.write_str(&self.0)
+        }
     }
 }
 
@@ -987,9 +1004,27 @@ impl Hosts {
     /// [`name`](HostEntry::name), as saved.
     pub fn resolve(&self, input: &str) -> Result<Option<&HostEntry>> {
         let exact = input.trim();
-        match self.data.hosts.iter().find(|h| h.name.as_str() == exact) {
+        if let Some(h) = self.data.hosts.iter().find(|h| h.name.as_str() == exact) {
+            return Ok(Some(h));
+        }
+        match self.shown_as(exact) {
             Some(h) => Ok(Some(h)),
             None => self.find(input),
+        }
+    }
+
+    /// The one saved host kept with credentials in its name whose name, as printed (masked),
+    /// is `shown`: what the commands gea prints for it carry. `None` when no host, or more
+    /// than one, prints so.
+    fn shown_as(&self, shown: &str) -> Option<&HostEntry> {
+        let mut found = self
+            .data
+            .hosts
+            .iter()
+            .filter(|h| h.name.holds_credentials() && h.name.to_string() == shown);
+        match (found.next(), found.next()) {
+            (Some(h), None) => Some(h),
+            _ => None,
         }
     }
 
@@ -1681,6 +1716,41 @@ mod tests {
         h.save().unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(!after.contains("s3cr3tT0k"), "a write leaves them out: {after}");
+    }
+
+    /// Bug this prevents: a saved name with credentials in it that does not read as a host (so
+    /// nothing can say where the credentials end) renamed to its masked form, a name no command
+    /// can type and no credential is filed under, and warned about twice. It is kept as written,
+    /// printed masked, and selected by that masked form; the one warning names the logouts that
+    /// remove it.
+    #[test]
+    fn a_name_with_credentials_that_is_not_a_host_is_kept_and_printed_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = "https://u:Ab7k/Cd9Xy@h.example";
+        let path = dir.path().join(HOSTS_FILE);
+        let text = format!(
+            "[[hosts]]\nname = \"{named}\"\nurl = \"https://h.example\"\n\
+             [[hosts.logins]]\nuser = \"me\"\n"
+        );
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let warnings = h.take_warnings();
+        let said = format!("{warnings:?}{:?}", h.hosts());
+        assert!(!said.contains("Ab7k") && !said.contains("Cd9Xy"), "{said}");
+        let shown = "https://<redacted>@h.example";
+        match warnings.as_slice() {
+            [ErrorKind::SavedHostName { fix, .. }] => assert_eq!(
+                fix,
+                &SavedNameFix::LogOut(vec![format!("gea auth logout --host '{shown}' --login me")])
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), [named]);
+        assert_eq!(h.known(), [shown]);
+        let key = h.lookup(shown).unwrap();
+        assert_eq!((key.as_str(), key.to_string().as_str()), (named, shown));
+        assert!(h.remove_host(&key));
+        assert!(h.hosts().is_empty());
     }
 
     /// Bug this prevents: `active` written under another spelling of a saved host (by hand, or

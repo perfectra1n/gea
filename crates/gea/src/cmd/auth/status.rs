@@ -142,7 +142,7 @@ struct Row {
 impl Row {
     fn to_json(&self) -> Value {
         json!({
-            "host": self.host.as_str(),
+            "host": self.host.to_string(),
             "url": self.url,
             "login": self.login,
             "active": self.active,
