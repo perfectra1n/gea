@@ -103,7 +103,19 @@ impl SshSigner for AgentSigner {
         let mut rest = body;
         let wrapped = take_string(&mut rest).ok_or_else(|| failed(SignFailure::AgentRefused))?;
         let mut inner = wrapped;
-        let _format = take_string(&mut inner).ok_or_else(|| failed(SignFailure::AgentRefused))?;
+        let format = take_string(&mut inner).ok_or_else(|| failed(SignFailure::AgentRefused))?;
+        // An agent that ignores the SHA-512 flag signs RSA with SHA-1 (`ssh-rsa`), which the
+        // signature header does not claim and Gitea would reject; refuse rather than send it.
+        let wanted: &[u8] = match self.algorithm {
+            SigAlgorithm::RsaSha512 => b"rsa-sha2-512",
+            SigAlgorithm::Ed25519 => b"ssh-ed25519",
+        };
+        if format != wanted {
+            return Err(failed(match self.algorithm {
+                SigAlgorithm::RsaSha512 => SignFailure::AgentNoRsaSha512,
+                SigAlgorithm::Ed25519 => SignFailure::AgentRefused,
+            }));
+        }
         let raw = take_string(&mut inner).ok_or_else(|| failed(SignFailure::AgentRefused))?;
         Ok(raw.to_vec())
     }
@@ -231,7 +243,14 @@ mod tests {
                         let data = take_string(&mut rest).unwrap();
                         let raw = signers[0].sign(data).unwrap();
                         let mut sig = Vec::new();
-                        put_string(&mut sig, b"ssh-ed25519");
+                        put_string(
+                            &mut sig,
+                            if seeds.contains(&99) {
+                                b"ssh-rsa".as_slice()
+                            } else {
+                                b"ssh-ed25519".as_slice()
+                            },
+                        );
                         put_string(&mut sig, &raw);
                         body.push(SIGN_RESPONSE);
                         put_string(&mut body, &sig);
@@ -280,5 +299,18 @@ mod tests {
             AgentSigner::connect(&MapEnv::new(), None),
             Err(SignFailure::AgentUnavailable)
         ));
+    }
+
+    /// Bug this prevents: sending a signature made in another format than the one claimed (an
+    /// old agent answering `ssh-rsa`, SHA-1, to a request for `rsa-sha2-512`).
+    #[test]
+    fn a_signature_in_the_wrong_format_is_refused() {
+        let (_dir, env) = fake_agent(&[99]);
+        let agent = AgentSigner::connect(&env, None).unwrap();
+        let e = agent.sign(b"data").unwrap_err();
+        assert!(
+            matches!(e.kind(), ErrorKind::SshSigning { failure: SignFailure::AgentRefused, .. }),
+            "{e:?}"
+        );
     }
 }

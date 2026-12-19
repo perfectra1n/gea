@@ -1377,6 +1377,23 @@ mod tests {
         assert!(!b_head.contains("own-secret"), "{b_head}");
     }
 
+    /// Bug this prevents: a request signature (good for about twenty seconds, for this path) and
+    /// its digest following a redirect to object storage, where they could be replayed.
+    #[tokio::test]
+    async fn a_cross_origin_redirect_drops_a_request_signature() {
+        let (b, b_seen) = recording_server(ok_reply);
+        let (a, _) = recording_server(redirect_reply(format!("http://localhost:{b}/x")));
+        let t = ReqwestTransport::new("gitea-core/test").expect("transport");
+        let mut req = get(&format!("http://127.0.0.1:{a}/start"));
+        req.headers
+            .insert("signature", "keyId=\"SHA256:x\",signature=\"s\"".parse().expect("value"));
+        req.headers.insert("digest", "SHA-512=abc".parse().expect("value"));
+        let resp = t.execute(req).await.expect("followed");
+        assert_eq!(resp.status, 200);
+        let b_head = b_seen.lock().unwrap().join("");
+        assert!(!b_head.contains("signature") && !b_head.contains("digest"), "{b_head}");
+    }
+
     #[tokio::test]
     async fn a_same_origin_redirect_keeps_configured_headers() {
         let (a, seen) = recording_server(redirect_reply("/next".to_owned()));

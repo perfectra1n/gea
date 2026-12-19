@@ -9,13 +9,31 @@
 //! does. The API's auth group runs OAuth2, then HTTP signatures, then Basic, so a request that
 //! carries `Signature` and no token reaches the signature check.
 //!
-//! # What is signed
+//! # What is signed, and what Gitea makes of it (`github.com/42wim/httpsig` v1.2, `verifying.go`)
 //!
-//! As `gt` signs: `(request-target) (created) (expires)`, plus `digest` (SHA-512 of the body)
-//! when the body is buffered, with a ten-second expiry. A streamed body (an upload, a multipart
-//! form) is signed without a digest: Gitea's verifier checks the signature, not the body, so
-//! the digest is integrity on top that a stream cannot cheaply give. The signature is made per
-//! attempt, after the URL and body are final, so a retry carries a fresh `(created)`.
+//! The verifier rebuilds the signing string from whichever headers the `headers` parameter
+//! lists, so the client chooses what is covered. gea signs the strongest set Gitea can rebuild:
+//! `(request-target) (created) (expires) host`, plus `digest` when the body is buffered. `gt`
+//! signs the same without `host`.
+//!
+//! * `(request-target)` is `<method> <r.URL.Path>[?<r.URL.RawQuery>]` as the *server* sees the
+//!   request: Go's `URL.Path` is percent-decoded, and Gitea strips its `ROOT_URL` sub-path
+//!   before routing (itself with `USE_SUB_URL_PATH`, or the reverse proxy it expects in front
+//!   otherwise). So the path signed is the decoded path with the instance's sub-path removed. A
+//!   proxy that rewrites the path some other way makes every signature fail.
+//! * `host` binds the signature to the instance: the verifier reads it from `r.Host`, the `Host`
+//!   header as it arrived. A proxy in front of Gitea must pass `Host` through unchanged (nginx's
+//!   default `proxy_set_header Host $proxy_host` does not: set it to `$host`).
+//! * `digest` is the SHA-512 of the body. Gitea signs over the header's *value* but never
+//!   compares it with the body, so it protects nothing on its own; it is sent as `gt` sends it.
+//!   A streamed body (an upload, a multipart form) is signed without one.
+//! * `(created)` and `(expires)` (ten seconds later) limit replay: the verifier refuses a
+//!   `created` more than ten seconds in the future and an `expires` more than ten seconds in the
+//!   past, so a captured signature works for at most about twenty seconds, for the same method,
+//!   path, query and host, with any body.
+//!
+//! The signature is made per attempt, after the URL and body are final, so a retry carries a
+//! fresh `(created)`.
 //!
 //! SSH certificates (`x-ssh-certificate`, which needs `SSH_TRUSTED_USER_CA_KEYS` on the server)
 //! are not supported yet.
@@ -103,8 +121,11 @@ pub enum SigAlgorithm {
 #[derive(Debug, Clone, Copy)]
 pub struct SignTarget<'a> {
     pub method: &'a Method,
-    /// The path and query as sent: `/api/v1/user/repos?limit=1`.
+    /// `(request-target)`'s path and query as the server sees them: see [`request_target`].
     pub path_and_query: &'a str,
+    /// The `Host` header the request carries: `host[:port]`, the port only when not the
+    /// scheme's default.
+    pub host: &'a str,
     pub body: BodyForDigest<'a>,
 }
 
@@ -117,14 +138,56 @@ pub enum BodyForDigest<'a> {
     Streamed,
 }
 
-/// The `path?query` part of an absolute URL, for `(request-target)`.
-pub fn path_and_query(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
-    match rest.find('/') {
-        Some(i) => &rest[i..],
-        None => "/",
+/// What the server will rebuild for `(request-target)` and `host`, for `url` on an instance
+/// whose web root has the path `sub_path` (`/gitea`, or empty): the `Host` header, and the
+/// percent-decoded path with the sub-path removed, then `?` and the raw query. See the module
+/// docs. `None` for a URL that does not parse.
+pub fn request_target(url: &str, sub_path: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = match parsed.port() {
+        Some(port) => format!("{}:{port}", parsed.host_str()?),
+        None => parsed.host_str()?.to_owned(),
+    };
+    let sub_path = sub_path.trim_end_matches('/');
+    let path = parsed.path();
+    let path = match path.strip_prefix(sub_path) {
+        Some(rest) if !sub_path.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            if rest.is_empty() { "/" } else { rest }
+        }
+        _ => path,
+    };
+    let mut target = percent_decode(path);
+    if let Some(q) = parsed.query() {
+        target.push('?');
+        target.push_str(q);
     }
+    Some((host, target))
+}
+
+/// `%XX` decoded, as Go's `url.PathUnescape` reads a path (`+` stays `+`). A malformed escape is
+/// kept as written; bytes that are not UTF-8 become U+FFFD, which no Gitea route name holds.
+fn percent_decode(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).copied().and_then(hex),
+            bytes.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push(u8::try_from(hi * 16 + lo).unwrap_or(b'?'));
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Add `Signature` (and `Digest` for a buffered body) to `headers`; created = `now`, expires
@@ -146,9 +209,9 @@ pub fn sign_request(
     let text = signing_string(target, created, expires, digest.as_deref());
     let signature = base64::encode(signer.sign(text.as_bytes())?);
     let covered = if digest.is_some() {
-        "(request-target) (created) (expires) digest"
+        "(request-target) (created) (expires) host digest"
     } else {
-        "(request-target) (created) (expires)"
+        "(request-target) (created) (expires) host"
     };
     let value = format!(
         "keyId=\"{}\",algorithm=\"hs2019\",created={created},expires={expires},headers=\"{covered}\",signature=\"{signature}\"",
@@ -183,6 +246,7 @@ fn signing_string(
         ),
         format!("(created): {created}"),
         format!("(expires): {expires}"),
+        format!("host: {}", target.host),
     ];
     if let Some(d) = digest {
         lines.push(format!("digest: {d}"));
@@ -200,7 +264,7 @@ pub(crate) mod tests {
     }
 
     fn target<'a>(method: &'a Method, body: BodyForDigest<'a>) -> SignTarget<'a> {
-        SignTarget { method, path_and_query: "/api/v1/user/repos?limit=1", body }
+        SignTarget { method, path_and_query: "/api/v1/user/repos?limit=1", host: "h:3000", body }
     }
 
     #[test]
@@ -209,7 +273,7 @@ pub(crate) mod tests {
         let s = signing_string(&target(&m, BodyForDigest::None), 100, 110, Some("SHA-512=abc"));
         assert_eq!(
             s,
-            "(request-target): post /api/v1/user/repos?limit=1\n(created): 100\n(expires): 110\ndigest: SHA-512=abc"
+            "(request-target): post /api/v1/user/repos?limit=1\n(created): 100\n(expires): 110\nhost: h:3000\ndigest: SHA-512=abc"
         );
     }
 
@@ -228,6 +292,7 @@ pub(crate) mod tests {
             let sig = h.get("signature").unwrap().to_str().unwrap();
             assert!(sig.contains("created=1000,expires=1010"), "{sig}");
             assert_eq!(sig.contains(" digest\""), digested, "{sig}");
+            assert!(sig.contains("(expires) host"), "the host is covered: {sig}");
             assert!(sig.starts_with("keyId=\"SHA256:"), "{sig}");
         }
         let mut h = HeaderMap::new();
@@ -256,10 +321,26 @@ pub(crate) mod tests {
         assert!(signer.public().key_data().verify(b"something else", &sig).is_err());
     }
 
+    /// Bug this prevents: signing the path as sent when Gitea verifies the path it routes: Go's
+    /// decoded `URL.Path`, with the `ROOT_URL` sub-path already removed. Either difference is a
+    /// signature the server rejects for any file name with a space, or on any sub-path install.
     #[test]
-    fn the_request_target_is_the_path_and_query() {
-        assert_eq!(path_and_query("https://h:3000/sub/api/v1/x?a=b#f"), "/sub/api/v1/x?a=b");
-        assert_eq!(path_and_query("https://h"), "/");
+    fn the_request_target_is_what_the_server_routes() {
+        let t = |url: &str, sub: &str| request_target(url, sub).unwrap();
+        assert_eq!(
+            t("https://h:3000/gitea/api/v1/x?a=b%20c#f", "/gitea"),
+            ("h:3000".to_owned(), "/api/v1/x?a=b%20c".to_owned())
+        );
+        assert_eq!(
+            t("https://h/api/v1/repos/o/r/contents/a%20b.md", ""),
+            ("h".to_owned(), "/api/v1/repos/o/r/contents/a b.md".to_owned())
+        );
+        assert_eq!(t("https://h:443/api/v1/user", "").0, "h", "a default port is not in Host");
+        assert_eq!(t("http://[::1]:8080/api/v1/user", "").0, "[::1]:8080");
+        // A path that merely starts with the same letters is not under the sub-path.
+        assert_eq!(t("https://h/gitea2/api/v1/x", "/gitea").1, "/gitea2/api/v1/x");
+        assert_eq!(t("https://h/gitea", "/gitea/").1, "/");
+        assert_eq!(percent_decode("%zz%41"), "%zzA");
     }
 
     #[test]

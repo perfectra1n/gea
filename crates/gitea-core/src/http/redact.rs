@@ -28,8 +28,9 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
     "x-gitea-otp",
     "cookie",
     "set-cookie",
-    // An HTTP signature authenticates its request until it expires.
+    // An HTTP signature authenticates its request until it expires; its digest goes with it.
     "signature",
+    "digest",
 ];
 
 /// Query parameter names whose values must never be printed.

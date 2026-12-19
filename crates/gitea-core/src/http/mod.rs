@@ -949,12 +949,22 @@ impl Client {
             OutBody::Bytes { data, .. } => sign::BodyForDigest::Buffered(data),
             OutBody::Stream { .. } | OutBody::Multipart { .. } => sign::BodyForDigest::Streamed,
         };
-        let target = sign::SignTarget {
-            method: &req.method,
-            path_and_query: sign::path_and_query(&url),
-            body: digestible,
-        };
-        self.inner.creds.sign(&mut headers, &target)?;
+        if self.inner.creds.auth.is_signed() {
+            let sub_path = self
+                .inner
+                .web_base
+                .split_once("://")
+                .map_or("", |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+            let (host, path_and_query) = sign::request_target(&url, sub_path)
+                .ok_or_else(|| usage(format!("{url} cannot be signed: it is not a valid URL")))?;
+            let target = sign::SignTarget {
+                method: &req.method,
+                path_and_query: &path_and_query,
+                host: &host,
+                body: digestible,
+            };
+            self.inner.creds.sign(&mut headers, &target)?;
+        }
 
         Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout: req.timeout })
     }
@@ -1832,6 +1842,43 @@ mod tests {
         assert!(calls.iter().all(|c| c.header("authorization").is_none()), "no token is sent");
         assert_ne!(created_of(&calls[0]), created_of(&calls[1]));
         assert!(!created_of(&calls[0]).is_empty());
+    }
+
+    /// Bug this prevents: a signature Gitea rejects on a sub-path install, because it covered
+    /// the path as sent rather than the path Gitea routes (the sub-path removed), or omitted the
+    /// host. Verified the way the server does: rebuild the string, check the ed25519 signature.
+    #[tokio::test]
+    async fn a_sub_path_install_signs_the_path_gitea_routes_and_the_host() {
+        use signature::Verifier as _;
+        let t = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        let signer = sign::tests::test_signer();
+        let public = signer.public().clone();
+        let c =
+            Client::builder("https://git.example.org:8443/gitea", Auth::Signed(Arc::new(signer)))
+                .transport(t.clone())
+                .build()
+                .unwrap();
+        c.value(Request::get("/repos/o/r/contents/a b.md").query("ref", "main")).await.unwrap();
+        let call = &t.calls()[0];
+        assert!(call.url.contains("/gitea/api/v1/"), "{}", call.url);
+        let header = call.header("signature").unwrap().to_owned();
+        let param = |name: &str| {
+            header
+                .split(',')
+                .find_map(|p| p.strip_prefix(&format!("{name}=")))
+                .unwrap()
+                .trim_matches('"')
+                .to_owned()
+        };
+        assert_eq!(param("headers"), "(request-target) (created) (expires) host");
+        let string = format!(
+            "(request-target): get /api/v1/repos/o/r/contents/a b.md?ref=main\n(created): {}\n(expires): {}\nhost: git.example.org:8443",
+            param("created"),
+            param("expires")
+        );
+        let raw = base64::decode(&param("signature")).unwrap();
+        let sig = ssh_key::Signature::new(ssh_key::Algorithm::Ed25519, raw).unwrap();
+        public.key_data().verify(string.as_bytes(), &sig).expect("the server's string verifies");
     }
 
     /// Bug this prevents: a signature (a credential for its few seconds) in `--debug` output, a

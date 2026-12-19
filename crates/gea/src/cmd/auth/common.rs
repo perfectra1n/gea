@@ -103,7 +103,10 @@ pub fn client_for_kind(
         Credential::Pat(t) => Auth::token(t.expose()),
         Credential::Oauth(s) => Auth::bearer(s.expose_access()),
         Credential::Signed(s) => {
-            Auth::Signed(s.signer(entry.name.as_str(), env(), || key_passphrase(false))?)
+            // An encrypted key file asks for its passphrase where a prompt is allowed (status is
+            // the serial phase); without one the row says so rather than guessing.
+            let may_prompt = crate::cmd::support::may_prompt();
+            Auth::Signed(s.signer(entry.name.as_str(), env(), || key_passphrase(may_prompt))?)
         }
     };
     crate::runtime::client_builder(&entry.url, HttpCredentials::new(auth), conn)
