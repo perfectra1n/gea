@@ -12,46 +12,49 @@
 //! * **The URL is built from the client's web base**, not from a `html_url` we fetched. Every
 //!   target below is a documented Gitea web route, so building them locally means `gea browse`
 //!   makes **zero API requests** in the common case — instant, and it works while the API is
-//!   down. The one exception is a file path with no branch given and no checkout to infer one
-//!   from, which needs the repository's default branch.
+//!   down. The one exception is a file path or the history with no `-b`/`-c`: whether the
+//!   checked-out branch exists on the browsed repository, or else its default branch, is asked.
 //! * **A number opens `/issues/{n}`.** Gitea redirects that to `/pulls/{n}` when the index
 //!   belongs to a pull request, so one flag-free form covers both — and it matches the fact that
 //!   issues and pull requests share one numbering sequence.
 
+use std::str::FromStr;
+
 use clap::Args as ClapArgs;
-use gitea_core::context::RepoSource;
+use gitea_core::context::{GitCtx, RepoContext, RepoSource};
 use gitea_core::error::Result;
 use gitea_core::http::encode;
-use gitea_core::types::RepoSlug;
+use gitea_core::types::AbbrevSha;
+use gitea_core::types::ids::IssueIndex;
 
+use crate::args::Refusal;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, WebUrl};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
-pub struct Args {
-    /// An issue or pull request number (`42`), or a file path (`src/main.rs`, `src/main.rs:120`)
-    #[arg(value_name = "NUMBER | PATH")]
-    pub target: Option<String>,
+#[command(long_about = "\
+Open the repository, or a page or file in it, in a browser.
 
-    /// Open the repository's settings
-    #[arg(long, group = "where")]
-    pub settings: bool,
-    /// Open the wiki
-    #[arg(long, group = "where")]
-    pub wiki: bool,
-    /// Open the releases
-    #[arg(long, group = "where")]
-    pub releases: bool,
-    /// Open the Actions runs
-    #[arg(long, group = "where")]
-    pub actions: bool,
-    /// Open the issues
-    #[arg(long, group = "where")]
-    pub issues: bool,
-    /// Open the pull requests
-    #[arg(long, group = "where")]
-    pub pulls: bool,
+A target is an issue or pull request number (`42`), a commit id (`abc1234`), or
+a file path (`src/main.rs`, `src/main.rs:120` for a line). A file whose name
+looks like a commit id is reached as `./abc1234`. A flag opens one of the
+repository's pages instead. -n prints the address and opens nothing.
+
+  gea browse
+  gea browse 42
+  gea browse src/main.rs:120 -b release
+  gea browse 3f2a9c1
+  gea browse --commits -b main
+  gea browse --labels -n")]
+pub struct Args {
+    /// An issue or pull request number (`42`), a commit id (`abc1234`), or a file path
+    /// (`src/main.rs`, `src/main.rs:120`)
+    #[arg(value_name = "NUMBER | SHA | PATH")]
+    pub target: Option<Target>,
+
+    #[command(flatten)]
+    pub sections: Sections,
 
     /// Print the URL instead of opening it
     #[arg(short = 'n', long = "no-browser")]
@@ -64,6 +67,169 @@ pub struct Args {
     pub commit: Option<String>,
 }
 
+/// Which page of the repository a target flag names. One enum, so the URL builder is a match and
+/// a new page is one variant plus one route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    Settings,
+    Wiki,
+    Releases,
+    Actions,
+    Issues,
+    Pulls,
+    Commits,
+    Branches,
+    Activity,
+    Labels,
+    Milestones,
+    Projects,
+}
+
+impl Section {
+    /// The route under the repository, as Gitea's web router names it. Each one is asserted to
+    /// answer `200` on a live instance (`live_local.rs`), so a wrong route fails a test.
+    fn route(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Wiki => "wiki",
+            Self::Releases => "releases",
+            Self::Actions => "actions",
+            Self::Issues => "issues",
+            Self::Pulls => "pulls",
+            // Ref-relative: `commits/branch/{b}` or `commits/commit/{sha}`, see `build_url`.
+            Self::Commits => "commits",
+            Self::Branches => "branches",
+            Self::Activity => "activity",
+            Self::Labels => "labels",
+            Self::Milestones => "milestones",
+            Self::Projects => "projects",
+        }
+    }
+
+    /// Whether the page is about one branch or commit, so a ref has to be resolved for it.
+    fn needs_ref(self) -> bool {
+        match self {
+            Self::Commits => true,
+            Self::Settings
+            | Self::Wiki
+            | Self::Releases
+            | Self::Actions
+            | Self::Issues
+            | Self::Pulls
+            | Self::Branches
+            | Self::Activity
+            | Self::Labels
+            | Self::Milestones
+            | Self::Projects => false,
+        }
+    }
+}
+
+/// The page flags: at most one, and never with a positional target.
+#[derive(Debug, Default, ClapArgs)]
+#[group(id = "where", multiple = false)]
+pub struct Sections {
+    /// Open the repository's settings
+    #[arg(long)]
+    pub settings: bool,
+    /// Open the wiki
+    #[arg(long)]
+    pub wiki: bool,
+    /// Open the releases
+    #[arg(long)]
+    pub releases: bool,
+    /// Open the Actions runs
+    #[arg(long)]
+    pub actions: bool,
+    /// Open the issues
+    #[arg(long)]
+    pub issues: bool,
+    /// Open the pull requests
+    #[arg(long)]
+    pub pulls: bool,
+    /// Open the commit history of the branch (-b, the current one, or the default), or of -c
+    #[arg(long)]
+    pub commits: bool,
+    /// Open the branches
+    #[arg(long)]
+    pub branches: bool,
+    /// Open the activity summary
+    #[arg(long)]
+    pub activity: bool,
+    /// Open the labels
+    #[arg(long)]
+    pub labels: bool,
+    /// Open the milestones
+    #[arg(long)]
+    pub milestones: bool,
+    /// Open the project boards
+    #[arg(long)]
+    pub projects: bool,
+}
+
+impl Sections {
+    /// The page asked for, if any. The group admits at most one flag.
+    pub(crate) fn section(&self) -> Option<Section> {
+        [
+            (self.settings, Section::Settings),
+            (self.wiki, Section::Wiki),
+            (self.releases, Section::Releases),
+            (self.actions, Section::Actions),
+            (self.issues, Section::Issues),
+            (self.pulls, Section::Pulls),
+            (self.commits, Section::Commits),
+            (self.branches, Section::Branches),
+            (self.activity, Section::Activity),
+            (self.labels, Section::Labels),
+            (self.milestones, Section::Milestones),
+            (self.projects, Section::Projects),
+        ]
+        .into_iter()
+        .find_map(|(on, section)| on.then_some(section))
+    }
+}
+
+/// A positional target, typed once rather than re-sniffed wherever it is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// An issue or pull request: they share one numbering sequence.
+    Number(IssueIndex),
+    /// A commit id: hex with at least one letter, and no `/`, `.` or `:` a path would have.
+    Commit(AbbrevSha),
+    /// A file, and maybe a line in it (`src/main.rs:120`).
+    Path { path: String, line: Option<u32> },
+}
+
+impl FromStr for Target {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        if s.is_empty() {
+            return Err(Refusal::new(
+                "an empty target names nothing; pass a number, a commit id or a path, or none",
+            ));
+        }
+        // `#42` is the issue, as everywhere else in gea.
+        let digits = s.strip_prefix('#').unwrap_or(s);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let n: IssueIndex = digits
+                .parse()
+                .map_err(|_| Refusal::new(format!("{s} is too large to be an issue number")))?;
+            if n.get() == 0 {
+                return Err(Refusal::new("issues are numbered from 1, so 0 names none"));
+            }
+            return Ok(Self::Number(n));
+        }
+        if AbbrevSha::looks_like(s)
+            && let Ok(sha) = s.parse()
+        {
+            return Ok(Self::Commit(sha));
+        }
+        let (path, line) = split_line(s);
+        Ok(Self::Path { path: path.to_owned(), line })
+    }
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `--json` has nothing to select here, and saying so beats printing a URL the user then
     // cannot filter.
@@ -72,25 +238,26 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     else {
         return Ok(());
     };
-    if let Some(t) = &args.target
-        && (args.settings
-            || args.wiki
-            || args.releases
-            || args.actions
-            || args.issues
-            || args.pulls)
+    if args.target.is_some() && args.sections.section().is_some() {
+        return Err(support::usage(
+            "a target and a page flag are two different destinations; pass one or the other",
+        ));
+    }
+
+    if let Some(flag) = ref_flag(args)
+        && !takes_ref(args)
     {
         return Err(support::usage(format!(
-            "{t:?} and a target flag are two different destinations; pass one or the other"
+            "{flag} picks the branch or commit a file, the history or the code is shown at, and \
+             this page is not about one; drop {flag}"
         )));
     }
 
     support::in_runtime(globals, emit, async |rt, emit| {
-        let repo = rt.repo(globals)?;
-        let slug = repo.slug.clone();
-        let cwd = working_dir(rt, &repo.source, args.target.as_deref())?;
-        let root = WebUrl::root(rt).repo(&slug)?;
-        let url = build_url(root, args, &resolve_ref(rt, args, &slug).await?, &cwd)?;
+        let ctx = rt.repo(globals)?.clone();
+        let cwd = working_dir(rt, &ctx.source, args.target.as_ref())?;
+        let root = WebUrl::root(rt).repo(&ctx.slug)?;
+        let url = build_url(root, args, &resolve_ref(rt, args, &ctx).await?, &cwd)?;
         if args.no_browser {
             // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
             return emit.line(url.as_str());
@@ -99,26 +266,76 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-/// Which branch or commit a file path is relative to.
+/// Which branch or commit a file path, or the commit history, is relative to.
 ///
-/// Order: `--commit`, `--branch`, the branch currently checked out, the repository's default
-/// branch. Only the last of these costs a request, and it is reached only when someone browses a
-/// file from outside a checkout — otherwise the command stays offline.
-async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> {
+/// Order: `--commit`, `--branch`, the checked-out branch when the browsed repository has it, the
+/// repository's default branch. The flags cost nothing; the rest asks the server, because only
+/// it knows whether a local branch exists there (unpushed, deleted since, a fork's).
+async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref> {
     if let Some(sha) = &args.commit {
         return Ok(Ref::Commit(sha.clone()));
     }
     if let Some(b) = &args.branch {
         return Ok(Ref::Branch(b.clone()));
     }
-    // Only a file path is ref-relative; every other target is a repository-level page, and
-    // shelling out to `git` for one would be pure cost.
-    if !looks_like_path(args.target.as_deref()) {
+    // Only a file path and the history are ref-relative; every other target is a
+    // repository-level page, and shelling out to `git` for one would be pure cost.
+    if !needs_ref(args) {
         return Ok(Ref::None);
     }
-    let branch =
-        support::resolve::current_or_default_branch(rt.git(), &support::api(rt), slug).await?;
-    Ok(Ref::Branch(branch))
+    let api = support::api(rt);
+    let candidates = checkout_branches(rt.git());
+    for candidate in &candidates {
+        match support::resolve::branch_exists(&api, &ctx.slug, candidate).await {
+            Ok(true) => return Ok(Ref::Branch(candidate.clone())),
+            Ok(false) => {}
+            // The server cannot say (down, an expired token): the checked-out branch, as
+            // before there was a question to ask, rather than no page at all. Only for the
+            // checkout's own repository: one named by -R or the environment need not have it.
+            Err(_) if from_checkout(&ctx.source) => return Ok(Ref::Branch(candidate.clone())),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Ref::Branch(support::resolve::default_branch(&api, &ctx.slug).await?))
+}
+
+/// The names the checked-out branch may have on the server, in order: its own (what `git push
+/// origin <b>` creates), then the branch it tracks (`branch.<b>.merge`) when that differs. A
+/// branch started from `upstream/main` tracks `main`, so its own name has to come first.
+fn checkout_branches(git: &dyn GitCtx) -> Vec<String> {
+    let Some(branch) = git.current_branch().ok().flatten() else { return Vec::new() };
+    let tracked = git
+        .config_get(&format!("branch.{branch}.merge"))
+        .ok()
+        .flatten()
+        .map(|merge| merge.strip_prefix("refs/heads/").unwrap_or(&merge).to_owned())
+        .filter(|tracked| *tracked != branch);
+    std::iter::once(branch).chain(tracked).collect()
+}
+
+/// `--commit` or `--branch`, whichever was given (clap admits at most one).
+fn ref_flag(args: &Args) -> Option<&'static str> {
+    match (&args.commit, &args.branch) {
+        (Some(_), _) => Some("--commit"),
+        (None, Some(_)) => Some("--branch"),
+        (None, None) => None,
+    }
+}
+
+/// Whether `-b`/`-c` mean anything for the destination: a file path, the history, or the
+/// repository's code with no target at all. Anywhere else they would be dropped unseen.
+fn takes_ref(args: &Args) -> bool {
+    needs_ref(args) || (args.target.is_none() && args.sections.section().is_none())
+}
+
+/// Whether the destination is relative to a branch or commit the flags did not name.
+fn needs_ref(args: &Args) -> bool {
+    match (&args.target, args.sections.section()) {
+        (Some(Target::Path { .. }), _) => true,
+        (Some(Target::Number(_) | Target::Commit(_)), _) => false,
+        (None, Some(section)) => section.needs_ref(),
+        (None, None) => false,
+    }
 }
 
 /// Where a path that starts at `.` or `..` starts: the working directory's place in the
@@ -126,15 +343,21 @@ async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> 
 /// — the repository root — for any other target, outside a checkout, and when the repository
 /// was named by `-R` or the environment rather than found from the checkout, where the working
 /// directory is no place in it.
-fn working_dir(rt: &Runtime, source: &RepoSource, target: Option<&str>) -> Result<String> {
-    let from_checkout = match source {
-        RepoSource::GitConfig { .. } | RepoSource::Remote { .. } => true,
-        RepoSource::Flag | RepoSource::Env { .. } => false,
-    };
-    if !from_checkout || !target.is_some_and(|t| starts_at_a_dot(split_line(t).0)) {
+fn working_dir(rt: &Runtime, source: &RepoSource, target: Option<&Target>) -> Result<String> {
+    let dotted = matches!(target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
+    if !from_checkout(source) || !dotted {
         return Ok(String::new());
     }
     Ok(rt.git().show_prefix()?.unwrap_or_default())
+}
+
+/// Whether the repository was found from the checkout (its git config or a remote), rather than
+/// named by `-R` or the environment: only then is the checkout's state about it.
+fn from_checkout(source: &RepoSource) -> bool {
+    match source {
+        RepoSource::GitConfig { .. } | RepoSource::Remote { .. } => true,
+        RepoSource::Flag | RepoSource::Env { .. } => false,
+    }
 }
 
 /// Whether `path`'s first segment is `.` or `..`: a path from where the shell is.
@@ -153,33 +376,26 @@ pub(crate) enum Ref {
 /// Build the URL. Pure, so every route below is covered by a test rather than by clicking.
 /// `cwd` is where a file path starting at `.` or `..` starts, from [`working_dir`].
 pub(crate) fn build_url(root: WebUrl, args: &Args, at: &Ref, cwd: &str) -> Result<WebUrl> {
-    if args.settings {
-        return root.segment("settings");
-    }
-    if args.wiki {
-        return root.segment("wiki");
-    }
-    if args.releases {
-        return root.segment("releases");
-    }
-    if args.actions {
-        return root.segment("actions");
-    }
-    if args.issues {
-        return root.segment("issues");
-    }
-    if args.pulls {
-        return root.segment("pulls");
+    if let Some(section) = args.sections.section() {
+        let page = root.segment(section.route())?;
+        if !section.needs_ref() {
+            return Ok(page);
+        }
+        return match at {
+            Ref::Branch(b) => page.path("branch").segment(b),
+            Ref::Commit(sha) => page.path("commit").segment(sha),
+            // Unreachable from `run`, which resolves a ref for a ref-relative page; a direct
+            // caller gets the branchless route rather than a panic.
+            Ref::None => Ok(page),
+        };
     }
 
-    match args.target.as_deref() {
+    match &args.target {
         // Issues and pull requests share one numbering sequence, and Gitea redirects
         // `/issues/{n}` to the pull request when that is what `n` is.
-        Some(t) if t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty() => {
-            root.segment("issues")?.segment(t)
-        }
-        Some(t) => {
-            let (path, line) = split_line(t);
+        Some(Target::Number(n)) => root.segment("issues")?.segment(&n.to_string()),
+        Some(Target::Commit(sha)) => root.segment("commit")?.segment(sha.as_str()),
+        Some(Target::Path { path, line }) => {
             let tree = match at {
                 Ref::Commit(sha) => root.path("src/commit").segment(sha)?,
                 Ref::Branch(b) => root.path("src/branch").segment(b)?,
@@ -205,12 +421,16 @@ pub(crate) fn build_url(root: WebUrl, args: &Args, at: &Ref, cwd: &str) -> Resul
 ///
 /// A colon that is not followed by digits is left in the path: Windows-style `C:` cannot appear
 /// in a repository path, but a file legitimately can be called `notes:draft.md`.
-fn split_line(target: &str) -> (&str, Option<&str>) {
+fn split_line(target: &str) -> (&str, Option<u32>) {
     match target.rsplit_once(':') {
         Some((path, line))
-            if !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()) && !path.is_empty() =>
+            if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) && !path.is_empty() =>
         {
-            (path, Some(line))
+            // Lines are numbered from 1: `:0` names no line, so it stays part of the path.
+            match line.parse() {
+                Ok(0) | Err(_) => (target, None),
+                Ok(n) => (path, Some(n)),
+            }
         }
         _ => (target, None),
     }
@@ -248,15 +468,6 @@ fn tree_path(path: &str, cwd: &str) -> Result<String> {
     Ok(encode::path_like(&kept.join("/"))?.into_owned())
 }
 
-fn looks_like_path(target: Option<&str>) -> bool {
-    match target {
-        None => false,
-        // A non-empty run of digits is an issue or pull request number; anything else,
-        // including the empty string, is treated as a path.
-        Some(t) => t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,13 +476,8 @@ mod tests {
 
     fn args(target: Option<&str>) -> Args {
         Args {
-            target: target.map(str::to_owned),
-            settings: false,
-            wiki: false,
-            releases: false,
-            actions: false,
-            issues: false,
-            pulls: false,
+            target: target.map(|t| t.parse().unwrap()),
+            sections: Sections::default(),
             no_browser: true,
             branch: None,
             commit: None,
@@ -287,22 +493,43 @@ mod tests {
     #[test]
     fn every_target_flag_has_its_own_route() {
         /// One `--flag` setter, so the table below is readable at a glance.
-        type SetFlag = fn(&mut Args);
+        type SetFlag = fn(&mut Sections);
 
         assert_eq!(url(&args(None), &Ref::None), ROOT);
-        let flags: [(SetFlag, &str); 6] = [
-            (|a| a.settings = true, "/settings"),
-            (|a| a.wiki = true, "/wiki"),
-            (|a| a.releases = true, "/releases"),
-            (|a| a.actions = true, "/actions"),
-            (|a| a.issues = true, "/issues"),
-            (|a| a.pulls = true, "/pulls"),
+        let flags: [(SetFlag, &str); 12] = [
+            (|s| s.settings = true, "/settings"),
+            (|s| s.wiki = true, "/wiki"),
+            (|s| s.releases = true, "/releases"),
+            (|s| s.actions = true, "/actions"),
+            (|s| s.issues = true, "/issues"),
+            (|s| s.pulls = true, "/pulls"),
+            (|s| s.commits = true, "/commits/branch/main"),
+            (|s| s.branches = true, "/branches"),
+            (|s| s.activity = true, "/activity"),
+            (|s| s.labels = true, "/labels"),
+            (|s| s.milestones = true, "/milestones"),
+            (|s| s.projects = true, "/projects"),
         ];
         for (set, suffix) in flags {
             let mut one = args(None);
-            set(&mut one);
-            assert_eq!(url(&one, &Ref::None), format!("{ROOT}{suffix}"));
+            set(&mut one.sections);
+            assert_eq!(url(&one, &Ref::Branch("main".into())), format!("{ROOT}{suffix}"));
         }
+    }
+
+    #[test]
+    fn commits_follow_the_branch_flag() {
+        let mut a = args(None);
+        a.sections.commits = true;
+        assert!(needs_ref(&a), "the history is a branch's or a commit's");
+        assert_eq!(
+            url(&a, &Ref::Branch("feat/x".into())),
+            format!("{ROOT}/commits/branch/feat%2Fx")
+        );
+        assert_eq!(
+            url(&a, &Ref::Commit("abc1234".into())),
+            format!("{ROOT}/commits/commit/abc1234")
+        );
     }
 
     /// A bare number is an issue *or* a pull request: Gitea redirects, and the two share one
@@ -311,6 +538,38 @@ mod tests {
     #[test]
     fn a_number_opens_the_shared_issue_route() {
         assert_eq!(url(&args(Some("42")), &Ref::None), format!("{ROOT}/issues/42"));
+    }
+
+    #[test]
+    fn an_all_digit_target_is_still_a_number() {
+        assert_eq!("1234567".parse::<Target>().unwrap(), Target::Number(IssueIndex::new(1234567)));
+        assert!(!needs_ref(&args(Some("1234567"))));
+        assert_eq!("#42".parse::<Target>().unwrap(), Target::Number(IssueIndex::new(42)));
+        assert!("0".parse::<Target>().is_err());
+        assert!("#0".parse::<Target>().is_err());
+    }
+
+    #[test]
+    fn a_bare_sha_opens_the_commit() {
+        let a = args(Some("3F2a9c1"));
+        assert!(!needs_ref(&a), "a commit needs no branch");
+        assert_eq!(url(&a, &Ref::None), format!("{ROOT}/commit/3f2a9c1"));
+    }
+
+    /// A file named like a commit id is reachable, as `./abc1234`, and a name with a dot is a
+    /// path however hex it looks.
+    #[test]
+    fn a_dotted_hex_name_is_a_path() {
+        for (typed, path) in
+            [("cafe.babe", "cafe.babe"), ("./abc1234", "./abc1234"), ("dead", "dead")]
+        {
+            assert_eq!(
+                typed.parse::<Target>().unwrap(),
+                Target::Path { path: path.to_owned(), line: None },
+                "{typed}"
+            );
+        }
+        assert!("".parse::<Target>().is_err());
     }
 
     #[test]
@@ -344,9 +603,10 @@ mod tests {
 
     #[test]
     fn a_line_suffix_is_only_a_line_when_it_is_digits() {
-        assert_eq!(split_line("a/b.rs:12"), ("a/b.rs", Some("12")));
+        assert_eq!(split_line("a/b.rs:12"), ("a/b.rs", Some(12)));
         assert_eq!(split_line("notes:draft.md"), ("notes:draft.md", None));
         assert_eq!(split_line("a/b.rs:"), ("a/b.rs:", None));
+        assert_eq!(split_line("a/b.rs:0"), ("a/b.rs:0", None));
     }
 
     /// Bug this prevents: `gea browse ./README.md`, `.` and `docs/./x` refused as if they were
@@ -377,10 +637,13 @@ mod tests {
     /// Bug this prevents: resolving a branch (a `git` subprocess, or an API call for the default
     /// branch) for a target that does not need one — `gea browse --releases` must be offline.
     #[test]
-    fn only_a_file_path_needs_a_ref() {
-        assert!(looks_like_path(Some("src/main.rs")));
-        assert!(!looks_like_path(Some("42")));
-        assert!(!looks_like_path(None));
+    fn only_a_file_path_and_the_history_need_a_ref() {
+        assert!(needs_ref(&args(Some("src/main.rs"))));
+        assert!(!needs_ref(&args(Some("42"))));
+        assert!(!needs_ref(&args(None)));
+        let mut releases = args(None);
+        releases.sections.releases = true;
+        assert!(!needs_ref(&releases));
     }
 
     /// `-n` prints a URL to stdout and opens nothing. The "opens nothing" half cannot be asserted
@@ -402,10 +665,13 @@ mod output_contract {
     /// What `-n` prints, and what the output flags do to it.
     #[test]
     fn the_address_in_every_output_mode() {
-        let runs: [&[&str]; 6] = [
+        let runs: [&[&str]; 9] = [
             &["browse", "-n"],
             &["browse", "-n", "42"],
             &["browse", "-n", "--releases"],
+            &["browse", "-n", "--labels"],
+            &["browse", "-n", "abc1234"],
+            &["browse", "-n", "--commits", "-b", "main"],
             &["browse", "-n", "--json"],
             &["browse", "-n", "--json", "url"],
             &["browse", "-n", "--jq", "."],
@@ -421,6 +687,91 @@ mod output_contract {
             t::printed_and_saved(&["browse", "-n", "42"], &Arc::new(t::transport()), t::checkout);
         assert_eq!(printed, "https://forge.test/o/r/issues/42\n");
         assert_eq!(saved, printed);
+    }
+
+    /// Bug this prevents: the checkout's branch used for a repository that does not have it
+    /// (another one named with `-R`, the parent of a fork clone, a branch deleted after merge),
+    /// which opens a 404.
+    #[test]
+    fn the_checked_out_branch_is_used_only_where_it_exists() {
+        use gitea_core::http::transport::Canned;
+        let other = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/acme/other/branches/feature",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = Arc::new(t::on(
+            other,
+            "GET",
+            "/api/v1/repos/acme/other",
+            Canned::json(200, r#"{"default_branch":"trunk"}"#),
+        ));
+        let argv = ["browse", "-n", "--commits", "-R", "acme/other"];
+        let (result, printed) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+        result.expect("browse");
+        assert_eq!(printed, "https://forge.test/acme/other/commits/branch/trunk\n");
+
+        // Its own name is not on the server, the branch it tracks is: that one opens.
+        fn tracking() -> gitea_core::context::git::FakeGit {
+            t::checkout()
+                .with_config("branch.feature.remote", "origin")
+                .with_config("branch.feature.merge", "refs/heads/feat/x")
+        }
+        let fake = Arc::new(t::on(
+            t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/branches/feature",
+                Canned::json(404, r#"{"message":"not found"}"#),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/branches/feat%2Fx",
+            Canned::json(200, r#"{"name":"feat/x"}"#),
+        ));
+        let (result, printed) = t::run_captured(&["browse", "-n", "--commits"], fake, tracking);
+        result.expect("browse");
+        assert_eq!(printed, "https://forge.test/o/r/commits/branch/feat%2Fx\n");
+
+        // A server that cannot answer leaves the checked-out branch, as offline.
+        let (result, printed) =
+            t::run_captured(&["browse", "-n", "--commits"], Arc::new(t::transport()), t::checkout);
+        result.expect("browse");
+        assert_eq!(printed, "https://forge.test/o/r/commits/branch/feature\n");
+
+        // Not for a repository named with -R, which need not have it: the failure is reported.
+        let argv = ["browse", "-n", "--commits", "-R", "acme/other"];
+        let (result, printed) = t::run_captured(&argv, Arc::new(t::transport()), t::checkout);
+        assert!(result.is_err(), "{printed}");
+        assert_eq!(printed, "");
+    }
+
+    /// Bug this prevents: `-b`/`-c` dropped without a word on a page that is not about a ref, so
+    /// the user believes they got that branch's view.
+    #[test]
+    fn a_ref_flag_on_a_page_that_ignores_it_is_refused() {
+        for argv in [
+            &["browse", "--labels", "-b", "release"][..],
+            &["browse", "42", "--branch", "release"],
+            &["browse", "3f2a9c1", "--commit", "abc123"],
+            &["browse", "--settings", "-c", "abc123"],
+        ] {
+            let fake = Arc::new(t::transport());
+            let (result, printed) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            let e = result.expect_err("refused");
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("drop --"), "{argv:?}: {e}");
+            assert_eq!(printed, "", "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?}");
+        }
+        for argv in [
+            &["browse", "-n", "-b", "release"][..],
+            &["browse", "-n", "--commits", "-b", "release"],
+            &["browse", "-n", "src/a.rs", "-c", "abc123"],
+        ] {
+            let (result, _) = t::run_captured(argv, Arc::new(t::transport()), t::checkout);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        }
     }
 
     /// Bug this prevents: `gea browse` in a pipe (or a script) launching a browser nobody sees
