@@ -334,10 +334,24 @@ impl InstanceScope {
 /// Production transport.
 pub struct ReqwestTransport {
     inner: reqwest::Client,
+    /// For a hop a redirect led off the instance ([`Reach::Elsewhere`]): certificate checks on,
+    /// the system's roots, no client certificate, and only the stall timeout of the connection.
+    elsewhere: reqwest::Client,
     redirects: Redirects,
     /// Whether a client certificate is configured, so a handshake the server refused for want
     /// of one can say how to configure it.
     has_identity: bool,
+}
+
+/// Where a hop goes, which decides what TLS identity goes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The configured instance: its extra CA roots and client certificate apply.
+    Instance,
+    /// Another origin a redirect led to (object storage, a CDN): reached with the system's roots
+    /// alone and no client certificate, so neither the user's identity nor a private CA's trust
+    /// reaches a host the user did not configure.
+    Elsewhere,
 }
 
 /// Who follows a redirect.
@@ -397,6 +411,7 @@ impl ReqwestTransport {
             .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
         Ok(Self {
             inner,
+            elsewhere: elsewhere(user_agent, conn)?,
             redirects: Redirects::Followed(conn.tls().clone(), scope),
             has_identity: conn.has_identity(),
         })
@@ -405,14 +420,23 @@ impl ReqwestTransport {
     /// A transport over a client built elsewhere. Redirects are that client's business: this
     /// transport follows none itself, so a client built with `Policy::none()` sees every `3xx`.
     pub fn from_client(inner: reqwest::Client) -> Self {
-        Self { inner, redirects: Redirects::ByClient, has_identity: false }
+        Self {
+            elsewhere: inner.clone(),
+            inner,
+            redirects: Redirects::ByClient,
+            has_identity: false,
+        }
     }
 
-    /// Send `req` once, as it is.
-    async fn send(&self, req: HttpRequest) -> Result<reqwest::Response> {
+    /// Send `req` once, as it is, with the TLS identity `reach` calls for.
+    async fn send(&self, req: HttpRequest, reach: Reach) -> Result<reqwest::Response> {
         let host = host_of(&req.url);
         let scheme = scheme_of(&req.url);
-        let mut rb = self.inner.request(req.method.clone(), &req.url).headers(req.headers);
+        let client = match reach {
+            Reach::Instance => &self.inner,
+            Reach::Elsewhere => &self.elsewhere,
+        };
+        let mut rb = client.request(req.method.clone(), &req.url).headers(req.headers);
         if let Some(t) = req.timeout {
             rb = rb.timeout(t);
         }
@@ -443,7 +467,7 @@ impl ReqwestTransport {
     ) -> Result<Response> {
         let Ok(start) = reqwest::Url::parse(&req.url) else {
             // Not a URL: reqwest refuses it, with the error every other caller sees.
-            return Ok(into_response(self.send(req).await?, None));
+            return Ok(into_response(self.send(req, Reach::Instance).await?, None));
         };
         let origin;
         let scope = match scope {
@@ -458,6 +482,7 @@ impl ReqwestTransport {
         let mut hop = req;
         let mut followed = 0;
         let mut off_instance = false;
+        let mut reach = Reach::Instance;
         loop {
             // Kept for a `307`/`308`, which repeats the body. Only what reqwest could repeat:
             // a buffered body. A streamed one would be read again from its source, and its
@@ -470,7 +495,7 @@ impl ReqwestTransport {
             if let Some(deadline) = deadline {
                 hop.timeout = Some(deadline.saturating_duration_since(Instant::now()));
             }
-            let resp = self.send(hop).await?;
+            let resp = self.send(hop, reach).await?;
 
             let redirected_to = (current != start).then(|| current.to_string());
             let Some(next) = redirect_target(&resp, &current) else {
@@ -511,10 +536,27 @@ impl ReqwestTransport {
             } else {
                 (next, headers)
             };
+            // The instance's CA and client certificate go to the instance alone.
+            reach = if scope.holds(&next) { Reach::Instance } else { Reach::Elsewhere };
             hop = HttpRequest { method, url: next.to_string(), headers, body, timeout: None };
             current = next;
         }
     }
+}
+
+/// The client for [`Reach::Elsewhere`]: what `conn` says of the instance stays with it. Only its
+/// stall timeout carries over; certificate checks stay on, as with them off a redirect off the
+/// instance is refused before it gets here.
+fn elsewhere(user_agent: &str, conn: &Connection) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(t) = conn.read_timeout() {
+        b = b.read_timeout(t);
+    }
+    b.build().map_err(|e| local_failure("could not initialise the HTTP client", e))
 }
 
 /// How many redirects one request follows, the same as reqwest's own default.
@@ -676,7 +718,7 @@ impl Transport for ReqwestTransport {
                 Redirects::Followed(tls, scope) => self.follow(req, tls, scope.as_ref()).await,
                 Redirects::ByClient => {
                     let sent = reqwest::Url::parse(&req.url).ok();
-                    let resp = self.send(req).await?;
+                    let resp = self.send(req, Reach::Instance).await?;
                     let redirected_to =
                         sent.filter(|sent| sent != resp.url()).map(|_| resp.url().to_string());
                     Ok(into_response(resp, redirected_to))
