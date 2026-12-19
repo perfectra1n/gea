@@ -311,7 +311,7 @@ fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
         ("name".to_owned(), defang_line(&team.name)),
         ("id".to_owned(), team.id.to_string()),
         ("description".to_owned(), defang_line(&team.description)),
-        ("permission".to_owned(), team.permission.as_str().to_owned()),
+        ("permission".to_owned(), defang_line(team.permission.as_str())),
         ("units".to_owned(), unit_names(team)),
         (
             "all repositories".to_owned(),
@@ -325,7 +325,7 @@ fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
     // The per-unit access map is the part people actually need when debugging permissions, and it
     // is invisible in the `units` list.
     for (unit, access) in &team.units_map {
-        rows.push((format!("unit {unit}"), access.clone()));
+        rows.push((format!("unit {}", defang_line(unit)), defang_line(access)));
     }
     emit.detail(support::to_value(&team)?, rows)
 }
@@ -466,7 +466,8 @@ fn owners_refusal(org: &str, team: &Team) -> gitea_core::Error {
 /// The units a team can reach, for display: those whose level in `units_map` is not `none`.
 fn unit_names(team: &Team) -> String {
     let reachable = team.units_map.iter().filter(|(_, access)| *access != "none");
-    reachable.map(|(unit, _)| unit.as_str()).collect::<Vec<_>>().join(", ")
+    let names = reachable.map(|(unit, _)| unit.as_str()).collect::<Vec<_>>().join(", ");
+    defang_line(&names)
 }
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {

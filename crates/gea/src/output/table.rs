@@ -280,34 +280,13 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
 /// Text a user chose that is printed as **one line**, a table cell or a detail value (a name, a
 /// subject, a check's context): every control character, `\t`, `\n` and `\r` included, becomes
 /// caret notation. A newline in a cell would forge a row of its own, and a tab a column, in
-/// exactly the TSV a script splits. [`Table::text_row`] and `render::fact` always use this.
-pub fn defang_line(text: &str) -> String {
-    defang(text, Keep::Nothing)
-}
-
-/// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message):
-/// control characters become caret notation, but `\t`, `\n` and `\r` survive, because a diff of
-/// a file containing tabs has to remain one, and none of the three can reprogram a terminal.
-pub fn defang_block(text: &str) -> String {
-    defang(text, Keep::Layout)
-}
-
-/// Which harmless control characters survive [`defang`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Keep {
-    /// None: the text is one cell.
-    Nothing,
-    /// `\t`, `\n`, `\r`: the text is a block with its own layout.
-    Layout,
-}
-
-/// Control characters as caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
+/// exactly the TSV a script splits. [`Table::text_row`] uses this; a plain [`Table::row`] (and so
+/// `Emit::detail`) does not, so its caller defangs any server text it passes.
+///
+/// Control characters become caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
 /// visible, harmless, and reversible by eye.
-fn defang(text: &str, keep: Keep) -> String {
-    let dangerous = |c: char| match (c, keep) {
-        ('\t' | '\n' | '\r', Keep::Layout) => false,
-        (c, Keep::Layout | Keep::Nothing) => c.is_control(),
-    };
+pub fn defang_line(text: &str) -> String {
+    let dangerous = char::is_control;
     if !text.chars().any(dangerous) {
         return text.to_owned();
     }
@@ -345,7 +324,6 @@ mod tests {
         t.text_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
         let out = t.render_to_string();
         assert_eq!(out, "1\talice^Jforged^Irow^[]0;x^G\n");
-        assert_eq!(defang_block("a\tb\n\u{1b}"), "a\tb\n^[");
     }
 
     fn sample(term: &Term) -> Table {

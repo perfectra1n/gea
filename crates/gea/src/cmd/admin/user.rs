@@ -405,7 +405,9 @@ pub async fn run(
     match cmd {
         Cmd::List(a) => list(api, globals, emit, a).await,
         Cmd::View(a) => view(rt, api, emit, a).await,
-        Cmd::Create(a) => create(api, emit, a, support::can_prompt(rt)).await,
+        Cmd::Create(a) => {
+            create(api, emit, a, support::can_prompt(rt), &support::reach_args(globals)).await
+        }
         Cmd::Edit(a) => edit(api, emit, a).await,
         Cmd::Rename(a) => rename(api, emit, a).await,
         Cmd::Delete(a) => delete(api, emit, a).await,
@@ -504,7 +506,14 @@ async fn repository_count(api: &Api, username: &str) -> Result<String> {
 /// rather than making the operator run two commands is the whole point of the porcelain layer, and
 /// the ordering is the safe one: an account that exists but was not promoted is easy to fix, while
 /// the reverse is not expressible.
-async fn create(api: &Api, emit: &mut Emit, args: &CreateArgs, may_prompt: bool) -> Result<()> {
+/// `reach` is [`support::reach_args`], for the retry a half-done create prints.
+async fn create(
+    api: &Api,
+    emit: &mut Emit,
+    args: &CreateArgs,
+    may_prompt: bool,
+    reach: &str,
+) -> Result<()> {
     let password = password(
         emit.term(),
         args.password.as_deref(),
@@ -535,7 +544,7 @@ async fn create(api: &Api, emit: &mut Emit, args: &CreateArgs, may_prompt: bool)
     if let Some(patch) = after.patch() {
         user = send_patch(api, &args.username, patch)
             .await
-            .map_err(|e| after.unfinished(e, &user.login))?;
+            .map_err(|e| after.unfinished(e, &user.login, reach))?;
         for done in after.done(&user.login) {
             emit.done(&defang_line(&done));
         }
@@ -568,7 +577,7 @@ impl AfterCreate {
     /// were asked for. With `--prohibit-login` that means the account **can sign in**, which
     /// the error says in so many words, with the command that finishes the job. A withheld
     /// dry-run write passes through.
-    fn unfinished(self, e: gitea_core::Error, login: &str) -> gitea_core::Error {
+    fn unfinished(self, e: gitea_core::Error, login: &str, reach: &str) -> gitea_core::Error {
         if gitea_core::dry_run::withheld(&e) {
             return e;
         }
@@ -592,12 +601,17 @@ impl AfterCreate {
             what: format!("created the account {who}"),
             done: vec![format!("created the account {who}")],
             failed: steps.into_iter().map(|step| (step, why.clone())).collect(),
-            retry: vec![
-                gitea_core::error::render::Command::new("admin user edit")
+            retry: vec![{
+                let cmd = gitea_core::error::render::Command::new("admin user edit")
                     .operand(login)
-                    .flags(flags)
-                    .into(),
-            ],
+                    .flags(flags);
+                // `reach` is already a run of quoted flags.
+                match reach.trim_start() {
+                    "" => cmd,
+                    flags => cmd.flag(flags),
+                }
+                .into()
+            }],
         })
     }
 
@@ -1051,7 +1065,7 @@ mod tests {
                 &crate::output::Term::piped(),
                 &buf,
             );
-            create(&api, &mut emit, &args, false).await.unwrap();
+            create(&api, &mut emit, &args, false, "").await.unwrap();
         }
 
         let calls = fake.calls();

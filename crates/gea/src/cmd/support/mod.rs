@@ -213,8 +213,31 @@ pub fn warn(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
+/// The global flags that picked the instance and the identity a command ran as (`--host`,
+/// `--login`, `--sudo`), as typed and shell-quoted, each after a space. A retry printed in an
+/// error carries them, so pasting it reaches the same instance as the same user rather than the
+/// default one.
+pub fn reach_args(globals: &crate::global::GlobalOpts) -> String {
+    [("--host", &globals.host), ("--login", &globals.login), ("--sudo", &globals.sudo)]
+        .into_iter()
+        .filter_map(|(flag, value)| {
+            value.as_deref().map(|v| format!(" {flag} {}", gitea_core::dry_run::shell_word(v)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A retry carries the instance and identity flags as typed, quoted, and nothing else.
+    #[test]
+    fn reach_args_carry_host_login_and_sudo() {
+        let mut g = crate::global::GlobalOpts::default();
+        assert_eq!(super::reach_args(&g), "");
+        g.host = Some("staging.example".to_owned());
+        g.sudo = Some("bob smith".to_owned());
+        assert_eq!(super::reach_args(&g), " --host staging.example --sudo 'bob smith'");
+    }
     use super::*;
 
     #[test]
