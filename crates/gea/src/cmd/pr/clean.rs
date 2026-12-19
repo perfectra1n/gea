@@ -83,6 +83,7 @@ async fn tidy(
     by: Match,
 ) -> Result<()> {
     let Here { git, api, term, target } = *here;
+    let host = target.key;
     let n = found.pr.number;
     if PrState::from(&found.pr).is_open() {
         return Err(usage(format!("#{n} is still open; merge or close it first")));
@@ -102,12 +103,13 @@ async fn tidy(
         }
         Inspected::Deletable(_) => {}
     }
-    match cleanup::prune(git, found, remote, by) {
-        Pruned::Kept { branch, why } => return Err(kept(&branch, why, n.get())),
+    let pruned = cleanup::prune(git, found, remote, by);
+    match &pruned {
+        Pruned::Kept { branch, why } => return Err(kept(branch, *why, n.get())),
         Pruned::NothingLocal => support::note(term, &format!("no local branch belongs to #{n}")),
         Pruned::Deleted { branch, switched_to } => {
             if let Some(base) = switched_to {
-                let level = remote.is_some_and(|r| cleanup::fast_forward(git, &base, r));
+                let level = remote.is_some_and(|r| cleanup::fast_forward(git, base, r));
                 let said = if level {
                     format!("switched to {base} and fast-forwarded it")
                 } else {
@@ -122,10 +124,12 @@ async fn tidy(
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
     if let Some(refused) = refusal(&done) {
         // It changed since the first look, while the local steps above ran; those stand.
-        support::note(term, "the server branch changed while the local branch was cleaned up");
+        if matches!(pruned, Pruned::Deleted { .. }) {
+            support::note(term, "the server branch changed while the local branch was cleaned up");
+        }
         return Err(refused);
     }
-    cleanup::note_remote_head(term, &done);
+    cleanup::note_remote_head(term, host, &done);
 
     if let Some(fork) = fork_slug(found)
         && let Ok(Some(fork_remote)) = crate::cmd::repo::remote_in(git, target, &fork)
@@ -519,17 +523,38 @@ mod tests {
             .with_rev("refs/heads/topic")
             .with_ancestor("refs/heads/topic", HEAD);
         let branch = format!(r#"{{"name":"topic","protected":true,"commit":{{"id":"{HEAD}"}}}}"#);
-        let fake = Arc::new(testing::on(
-            testing::on(testing::transport(), "GET", BRANCH, Canned::json(200, branch)),
-            "DELETE",
-            BRANCH,
-            testing::empty(),
-        ));
+        let fake = testing::on_fn(testing::transport(), "GET", PULLS, |c| testing::paged(c, "[]"));
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, r#"{"full_name":"o/r"}"#));
+        let fake = testing::on(fake, "GET", BRANCH, Canned::json(200, branch));
+        let fake = Arc::new(testing::on(fake, "DELETE", BRANCH, testing::empty()));
         clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap();
         assert!(deleted(&git, "topic"), "the local branch is not the rule's");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
-        let said = cleanup::rule_protected("topic", &RepoSlug::new("o", "r"));
-        assert!(said.contains("gea branch protection list -R o/r"), "{said}");
+        let host = HostKey::parse("git.example.com").unwrap();
+        let said = cleanup::rule_protected("topic", &host, &RepoSlug::new("o", "r"));
+        assert!(
+            said.contains("gea branch protection list --host git.example.com -R o/r"),
+            "{said}"
+        );
+    }
+
+    /// git-flow: a protected `develop` that open pull requests are based on is still refused
+    /// whole; the protection rule must not hide that the local `develop` is in use.
+    #[tokio::test]
+    async fn a_rule_protected_head_in_use_keeps_everything() {
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        let open = r#"[{"number":8,"base":{"ref":"topic"}}]"#;
+        let fake =
+            testing::on_fn(testing::transport(), "GET", PULLS, move |c| testing::paged(c, open));
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, r#"{"full_name":"o/r"}"#));
+        let branch = format!(r#"{{"name":"topic","protected":true,"commit":{{"id":"{HEAD}"}}}}"#);
+        let fake = Arc::new(testing::on(fake, "GET", BRANCH, Canned::json(200, branch)));
+        let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(!deleted(&git, "topic"), "{:?}", git.command_lines());
     }
 
     /// Two pull requests from one fork branch: cleaning the closed one leaves the local branch
