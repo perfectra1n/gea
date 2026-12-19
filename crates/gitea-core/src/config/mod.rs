@@ -194,6 +194,29 @@ pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
     Ok(etcetera::BaseStrategy::config_dir(&base).join("gea"))
 }
 
+/// The error for `text`, read from `path`, that the TOML parser refused with `e`: the file,
+/// the line and column, and the parser's message, masked.
+///
+/// Never the parser's own rendering, which quotes the broken line: a token in a config file
+/// sits on some line, and a value of the wrong type is quoted in the message itself, so both are
+/// masked where they appear (the spanned value) before anything is said.
+pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Error {
+    let span = e.span().map(|s| s.start.min(text.len())..s.end.min(text.len()));
+    let at = span.as_ref().and_then(|s| text.get(..s.start)).map(|before| {
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        format!("line {line}, column {column}: ")
+    });
+    let spanned = span.and_then(|s| text.get(s)).unwrap_or_default();
+    let secrets = [spanned, spanned.trim_matches(['"', '\''])];
+    crate::error::usage(format!(
+        "{} is not valid TOML: {}{}",
+        path.display(),
+        at.unwrap_or_default(),
+        crate::http::redact::text(e.message(), &secrets)
+    ))
+}
+
 /// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
 ///
 /// The rename is what makes this safe: a crash or a full disk mid-write leaves the previous
@@ -321,9 +344,9 @@ impl Config {
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join(CONFIG_FILE);
         let table = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("{} is not valid TOML: {e}", path.display())))
-            })?,
+            Ok(text) => {
+                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e.into()),
         };
@@ -646,6 +669,38 @@ mod tests {
 
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    /// Bug this prevents: a broken `config.toml` or `hosts.toml` reported with the parser's
+    /// excerpt of the broken line, so a token on that line (an unquoted one, a value of the
+    /// wrong type) was printed. The file, line, column and message are said, the message masked.
+    #[test]
+    fn a_broken_file_is_reported_without_its_line() {
+        let dir = tmp();
+        for (text, line, column) in [
+            ("[hosts.\"h\"]\ntoken = S3cr3tT0kenBBB\n", 2, 9),
+            ("[hosts.\"h\"]\nprompt = \"S3cr3tT0kenAAA\n", 2, 25),
+        ] {
+            std::fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
+            let e = Config::load_from_dir(dir.path()).expect_err(text).to_string();
+            assert!(!e.contains("S3cr3tT0ken"), "{e}");
+            let path = dir.path().join(CONFIG_FILE);
+            let want =
+                format!("{} is not valid TOML: line {line}, column {column}: ", path.display());
+            assert!(e.starts_with(&want), "{e}");
+        }
+        for (text, line, column) in [
+            ("[[hosts]]\nname = \"h\"\nlogins = \"S3cr3tT0kenCCC\"\n", 3, 10),
+            ("[[hosts]]\nname = \"h\"\ntoken = S3cr3tT0kenBBB\n", 3, 9),
+        ] {
+            let path = dir.path().join(HOSTS_FILE);
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            assert!(!e.contains("S3cr3tT0ken"), "{e}");
+            let want =
+                format!("{} is not valid TOML: line {line}, column {column}: ", path.display());
+            assert!(e.starts_with(&want), "{e}");
+        }
     }
 
     #[test]

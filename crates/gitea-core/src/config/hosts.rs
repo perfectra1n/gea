@@ -27,7 +27,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
-use super::{Env, HOSTS_FILE, write_atomic};
+use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
 use crate::dry_run::shell_word;
 use crate::error::{Error, ErrorKind, Result, SavedNameFix, local_failure, usage};
 use crate::types::Scope;
@@ -472,12 +472,7 @@ impl Hosts {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
-                toml::from_str::<HostsFile>(&text).map_err(|e| {
-                    Error::new(ErrorKind::Usage(format!(
-                        "{} is not valid TOML: {e}",
-                        path.display()
-                    )))
-                })?
+                toml::from_str::<HostsFile>(&text).map_err(|e| invalid_toml(path, &text, &e))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
