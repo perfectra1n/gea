@@ -1090,34 +1090,39 @@ impl Client {
         }
         // The search endpoints wrap their results: `{"ok": true, "data": [...]}`. Unwrapping
         // here rather than at 20 call sites keeps `items()` usable for them.
-        let value: serde_json::Value = self.decode(req, bytes)?;
-        if value.get("data").is_some_and(serde_json::Value::is_null) {
-            return Ok(Vec::new());
+        let mut value: serde_json::Value = self.decode(req, bytes)?;
+        match value.get_mut("data").map(serde_json::Value::take) {
+            Some(serde_json::Value::Null) => Ok(Vec::new()),
+            Some(serde_json::Value::Array(items)) => self.decode_data_items(req, items, bytes),
+            // Absent, or not a list: neither a page nor a wrapper around one.
+            _ => Err(Error::new(ErrorKind::Decode {
+                pointer: "/".to_owned(),
+                expected: "a JSON array of items".to_owned(),
+                body_excerpt: excerpt(bytes),
+            })
+            .with_ctx(self.ctx(req, None))),
         }
-        if let Some(items) = value.get("data").and_then(|d| d.as_array()) {
-            let mut out = Vec::with_capacity(items.len());
-            if items.iter().any(serde_json::Value::is_null) {
-                crate::error::compat::note_null_rows(&format!("{} {}", req.method, req.path));
-            }
-            for (i, item) in items.iter().enumerate().filter(|(_, v)| !v.is_null()) {
-                let v: T = serde_path_to_error::deserialize(item.clone()).map_err(|e| {
-                    self.decode_error(
-                        req,
-                        &format!("/data/{i}{}", json_pointer(e.path())),
-                        &e,
-                        bytes,
-                    )
-                })?;
-                out.push(v);
-            }
-            return Ok(out);
+    }
+
+    /// The rows of a search endpoint's `data` array, each decoded in place, nulls dropped and
+    /// noted. See [`Client::decode_items`].
+    fn decode_data_items<T: DeserializeOwned>(
+        &self,
+        req: &Request,
+        items: Vec<serde_json::Value>,
+        bytes: &[u8],
+    ) -> Result<Vec<T>> {
+        let mut out = Vec::with_capacity(items.len());
+        if items.iter().any(serde_json::Value::is_null) {
+            crate::error::compat::note_null_rows(&format!("{} {}", req.method, req.path));
         }
-        Err(Error::new(ErrorKind::Decode {
-            pointer: "/".to_owned(),
-            expected: "a JSON array of items".to_owned(),
-            body_excerpt: excerpt(bytes),
-        })
-        .with_ctx(self.ctx(req, None)))
+        for (i, item) in items.into_iter().enumerate().filter(|(_, v)| !v.is_null()) {
+            let v: T = serde_path_to_error::deserialize(item).map_err(|e| {
+                self.decode_error(req, &format!("/data/{i}{}", json_pointer(e.path())), &e, bytes)
+            })?;
+            out.push(v);
+        }
+        Ok(out)
     }
 
     /// `rows` without its `None`s, recording that there were any. See [`Client::decode_items`].
