@@ -103,10 +103,12 @@ pub enum Dest {
 }
 
 impl Dest {
-    /// Where this run's output goes: `--output`'s file, else whatever stdout really is.
+    /// Where this run's output goes: `--output`'s file, else whatever stdout really is. An
+    /// `--output` naming a terminal (`/dev/tty`, `/dev/stdout` in one) is a terminal: what a
+    /// contributor chose reaches it defanged.
     pub fn of(globals: &GlobalOpts) -> Self {
-        if globals.output.is_some() {
-            Self::File
+        if let Some(path) = &globals.output {
+            if crate::output::tty::path_is_terminal(path) { Self::Terminal } else { Self::File }
         } else if crate::output::tty::stdout_is_terminal() {
             Self::Terminal
         } else {

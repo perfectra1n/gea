@@ -68,6 +68,23 @@ pub fn stdout_is_terminal() -> bool {
     is_terminal(Stream::current())
 }
 
+/// Whether the file `--output` names is a terminal device (`/dev/tty`, or `/dev/stdout` in one),
+/// so text a contributor chose is written to it defanged. Opened for writing without creating or
+/// truncating it, and only when it is a character device, so a regular file is never touched and
+/// a FIFO never blocks.
+#[cfg(unix)]
+pub fn path_is_terminal(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
+        && std::fs::OpenOptions::new().write(true).open(path).is_ok_and(|f| f.is_terminal())
+}
+
+/// Whether the file `--output` names is a terminal device: never, off Unix.
+#[cfg(not(unix))]
+pub fn path_is_terminal(_path: &std::path::Path) -> bool {
+    false
+}
+
 fn is_terminal(stream: Stream) -> bool {
     match stream {
         Stream::Stdout => std::io::stdout().is_terminal(),
@@ -221,6 +238,21 @@ fn real_width(stream: Stream) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file `--output` names is a terminal only when it is one: a regular file (which must not
+    /// be created or emptied by the check), a missing path and `/dev/null` are not.
+    #[test]
+    fn a_path_is_a_terminal_only_when_it_is_one() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let file = dir.path().join("x.patch");
+        std::fs::write(&file, "kept").expect("a file");
+        assert!(!path_is_terminal(&file));
+        assert_eq!(std::fs::read_to_string(&file).expect("still there"), "kept");
+        assert!(!path_is_terminal(&dir.path().join("missing")));
+        assert!(!dir.path().join("missing").exists(), "the check creates nothing");
+        #[cfg(unix)]
+        assert!(!path_is_terminal(std::path::Path::new("/dev/null")));
+    }
 
     /// Bug this prevents: treating `GEA_FORCE_TTY=100` as merely "force" and then padding
     /// to the real window size, so redirected output width depends on the developer's
