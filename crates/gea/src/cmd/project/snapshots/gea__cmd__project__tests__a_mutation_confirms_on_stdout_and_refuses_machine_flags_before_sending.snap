@@ -1,0 +1,43 @@
+---
+source: crates/gea/src/cmd/project/mod.rs
+expression: report
+---
+$ gea project create B -R o/r
+✓ created board "B" (id 7)
+-> ok
+
+$ gea project close B -R o/r
+✓ closed board "B"
+-> ok
+
+$ gea project reopen B -R o/r
+✓ reopened board "B"
+-> ok
+
+$ gea project delete B --yes -R o/r
+✓ deleted board "B"
+-> ok
+
+$ gea project column add B Later -R o/r
+✓ added column "Later" to "B"
+-> ok
+
+$ gea project column edit B Done --title Shipped -R o/r
+✓ updated column "Done" on "B"
+-> ok
+
+$ gea project column move B Done --first -R o/r
+✓ moved column "Done" on "B"
+-> ok
+
+$ gea project column delete B Done --yes -R o/r
+✓ deleted column "Done"
+-> ok
+
+$ gea project card add 4 --project B -R o/r
+✓ put #4 on "B"
+-> ok
+
+$ gea project card move 4 --project B --to Todo -R o/r
+✓ moved #4 to "Todo" on "B"
+-> ok
