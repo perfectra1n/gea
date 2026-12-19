@@ -450,7 +450,10 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
     }
 
     let chain = error_chain(e);
-    let lower = chain.to_ascii_lowercase();
+    // What the failure was is read from its causes alone. reqwest's own message names the
+    // request URL, and a repository called `certificate-manager` or `proxy` must not decide it.
+    let lower =
+        std::error::Error::source(e).map(error_chain).unwrap_or_default().to_ascii_lowercase();
 
     if e.is_timeout() {
         // A timeout opening the connection (the TCP connect or the TLS handshake) sent nothing.
@@ -1046,6 +1049,35 @@ mod tests {
         let policy = crate::http::retry::RetryPolicy::default();
         let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
         assert!(decision.is_retry(), "{decision:?}");
+    }
+
+    /// Bug this prevents: the request URL, which reqwest's own message carries, steering the
+    /// classification. A repository named `certificate-manager` whose connection was reset was
+    /// read as a certificate failure, never retried, with advice about the trust store; one named
+    /// like a proxy was read as a proxy failure. Only the error's causes are read.
+    #[tokio::test]
+    async fn the_request_url_never_decides_what_a_transport_failure_was() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                drop(stream);
+            }
+        });
+        let t =
+            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        for path in [
+            "api/v1/repos/o/certificate-manager",
+            "api/v1/repos/o/unknownissuer-self-signed",
+            "api/v1/repos/o/proxy",
+        ] {
+            let url = format!("https://127.0.0.1:{port}/{path}");
+            let err = t.execute(get(&url)).await.expect_err("closed");
+            assert!(matches!(err.kind(), ErrorKind::Connect { .. }), "{path}: {:?}", err.kind());
+            let policy = crate::http::retry::RetryPolicy::default();
+            let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
+            assert!(decision.is_retry(), "{path}: {decision:?}");
+        }
     }
 
     #[test]
