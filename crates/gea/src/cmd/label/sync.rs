@@ -5,7 +5,7 @@ use gitea_core::error::Result;
 use gitea_model::Label;
 use serde::Serialize;
 
-use super::file::LabelSpec;
+use super::file::{LabelSpec, check_unique};
 use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support::resolve::{self, LabelScope};
 
@@ -15,8 +15,20 @@ pub enum OnExisting {
     /// Leave it alone: a label in use carries meaning a file or another repository should not
     /// silently replace.
     Skip,
-    /// Set its colour, description and flags to the wanted ones (`--update-existing`).
-    Update,
+    /// Change it (`--update-existing`), in these fields.
+    Update(Fields),
+}
+
+/// Which fields an update sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fields {
+    /// Those the wanted label sets ([`LabelSpec`]'s `Some`s): `label import`, whose row may
+    /// leave the description or the flags out.
+    Set,
+    /// Colour, description and `exclusive`, never the archived state: `label clone`, which
+    /// copies what a label means onto one of the same name and leaves whether it is in use to
+    /// the repository that has it.
+    Copied,
 }
 
 /// What [`sync`] did.
@@ -36,22 +48,23 @@ impl SyncReport {
 }
 
 /// Create what `scope` lacks, and update or skip what it has, comparing names without regard to
-/// case (Gitea's own uniqueness rule). Labels are written in `wanted`'s order; the first failure
-/// stops the run.
+/// case, as every command here does. Two wanted labels of one name are refused before anything
+/// is written. Labels are written in `wanted`'s order; the first failure stops the run.
 pub async fn sync(
     cx: &Cx,
     scope: &LabelScope,
     wanted: &[LabelSpec],
     on_existing: OnExisting,
 ) -> Result<SyncReport> {
+    check_unique(wanted.iter().map(|s| (s.name.as_str(), s.name.clone())), "the list to copy")?;
     let existing = resolve::labels(&cx.api, scope).await?;
     let mut report = SyncReport::default();
     for spec in wanted {
         let hit = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&spec.name));
         match (hit, on_existing) {
             (Some(_), OnExisting::Skip) => report.skipped.push(spec.name.clone()),
-            (Some(target), OnExisting::Update) => {
-                report.updated.push(update(cx, scope, target, spec).await?);
+            (Some(target), OnExisting::Update(fields)) => {
+                report.updated.push(update(cx, scope, target, spec, fields).await?);
             }
             (None, _) => report.created.push(create(cx, scope, spec).await?),
         }
@@ -59,14 +72,14 @@ pub async fn sync(
     Ok(report)
 }
 
-/// Create one label.
+/// Create one label. A field the spec leaves unset is not sent, so Gitea's default applies.
 pub async fn create(cx: &Cx, scope: &LabelScope, spec: &LabelSpec) -> Result<Label> {
     let body = gitea_model::CreateLabelOption {
         name: spec.name.clone(),
-        color: spec.color.to_string(),
-        description: Some(spec.description.clone()),
-        exclusive: Some(spec.exclusive),
-        is_archived: Some(spec.archived),
+        color: spec.color.as_api().to_owned(),
+        description: spec.description.clone(),
+        exclusive: spec.exclusive,
+        is_archived: spec.archived,
     };
     match scope {
         LabelScope::Repo(slug) => cx.api.issue().create_label(&slug.owner, &slug.name, &body).await,
@@ -74,17 +87,29 @@ pub async fn create(cx: &Cx, scope: &LabelScope, spec: &LabelSpec) -> Result<Lab
     }
 }
 
-/// Give an existing label the wanted colour, description and flags. Its name is the one it has,
-/// so a case-only difference does not rename it.
-async fn update(cx: &Cx, scope: &LabelScope, target: &Label, spec: &LabelSpec) -> Result<Label> {
-    let patch = LabelPatch {
-        color: Some(spec.color.to_string()),
-        description: Some(spec.description.clone()),
-        exclusive: Some(spec.exclusive),
-        is_archived: Some(spec.archived),
+/// The sparse patch that gives a label `spec`'s `fields`. Its name is never sent, so a case-only
+/// difference does not rename it.
+fn patch(spec: &LabelSpec, fields: Fields) -> LabelPatch {
+    LabelPatch {
+        color: Some(spec.color.as_api().to_owned()),
+        description: spec.description.clone(),
+        exclusive: spec.exclusive,
+        is_archived: match fields {
+            Fields::Set => spec.archived,
+            Fields::Copied => None,
+        },
         ..LabelPatch::default()
-    };
-    shared::patch_label(cx, scope, target.id, &patch).await
+    }
+}
+
+async fn update(
+    cx: &Cx,
+    scope: &LabelScope,
+    target: &Label,
+    spec: &LabelSpec,
+    fields: Fields,
+) -> Result<Label> {
+    shared::patch_label(cx, scope, target.id, &patch(spec, fields)).await
 }
 
 #[cfg(test)]
@@ -152,7 +177,7 @@ mod tests {
             &cx(fake.clone(), &buf),
             &LabelScope::Repo(RepoSlug::new("o", "r")),
             &wanted(),
-            OnExisting::Update,
+            OnExisting::Update(Fields::Set),
         )
         .await
         .unwrap();
@@ -162,5 +187,41 @@ mod tests {
             serde_json::json!({"color": "#e11d21", "description": "Broken", "exclusive": true,
                 "is_archived": false})
         );
+    }
+
+    /// Bug this prevents: `import --update-existing` of a bare `#rrggbb name` row clearing the
+    /// label's description and flags.
+    #[test]
+    fn an_update_sends_only_what_the_row_sets() {
+        let file: super::super::file::LabelFile = "#e11d21 bug\n".parse().unwrap();
+        let sent = serde_json::to_value(patch(&file.specs()[0], Fields::Set)).unwrap();
+        assert_eq!(sent, serde_json::json!({"color": "#e11d21"}));
+    }
+
+    /// `clone` sends what it always sent onto an existing label: never the archived state.
+    #[test]
+    fn a_clone_update_leaves_the_archived_state_alone() {
+        let label: Label = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "bug", "color": "e11d21", "description": "d",
+            "exclusive": true, "is_archived": true
+        }))
+        .unwrap();
+        let sent = serde_json::to_value(patch(&LabelSpec::from(&label), Fields::Copied)).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"color": "#e11d21", "description": "d", "exclusive": true})
+        );
+    }
+
+    /// Two wanted labels that differ only in case are refused before any request.
+    #[tokio::test]
+    async fn a_name_twice_in_the_source_writes_nothing() {
+        let (fake, buf) = (forge(), Buffer::default());
+        let mut twice = wanted();
+        twice.push(LabelSpec { name: "BUG".to_owned(), ..twice[0].clone() });
+        let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
+        let e = sync(&cx(fake.clone(), &buf), &scope, &twice, OnExisting::Skip).await.unwrap_err();
+        assert!(e.to_string().contains("names a label twice"), "{e}");
+        assert_eq!(fake.call_count(), 0);
     }
 }

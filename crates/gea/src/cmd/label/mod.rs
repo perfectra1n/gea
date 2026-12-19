@@ -39,8 +39,8 @@ use crate::cmd::support::{FileArg, Shape, value_file};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
-use file::{LabelFile, LabelSpec};
-use sync::{OnExisting, SyncReport};
+use file::{LabelColor, LabelFile, LabelSpec};
+use sync::{Fields, OnExisting, SyncReport};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -55,8 +55,9 @@ Manage repository and organization labels.
 Use --org to manage organization labels. They are available to the organization's
 repositories but are only listed here with --org.
 
-A label file has one label per line, as Gitea's label templates do:
-`#rrggbb name ; description ; exclusive,archived`, the last two optional.
+A label file has one label per line, `#rrggbb name ; description ; exclusive,archived`,
+the last two optional. Gitea's label templates and tea's files (the first two fields) import
+as they are.
 
   gea label list
   gea label list -S bug --sort name --order desc
@@ -305,9 +306,9 @@ fn scope_of(cx: &Cx, args: &ScopeArgs) -> Result<LabelScope> {
     })
 }
 
-/// `-u/--update-existing`, as the sync engine takes it.
-fn on_existing(update: bool) -> OnExisting {
-    if update { OnExisting::Update } else { OnExisting::Skip }
+/// `--update-existing`, as the sync engine takes it, updating `fields`.
+fn on_existing(update: bool, fields: Fields) -> OnExisting {
+    if update { OnExisting::Update(fields) } else { OnExisting::Skip }
 }
 
 // ---------------------------------------------------------------------------------- list
@@ -436,7 +437,20 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
     // Gitea would make a second label of the same name, which `-l bug` can then never tell
     // apart from the first, so the name is checked before the write.
     let existing = resolve::labels(&cx.api, scope).await?;
-    if let Some(taken) = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&a.name)) {
+    let taken: Vec<&Label> =
+        existing.iter().filter(|l| l.name.eq_ignore_ascii_case(&a.name)).collect();
+    if taken.len() > 1 {
+        let names: Vec<String> =
+            taken.iter().map(|l| format!("{:?} (id {})", l.name, l.id)).collect();
+        return Err(support::usage(format!(
+            "{scope} already has {} labels called {:?} ignoring case: {}; rename or delete one \
+             with `gea label edit` or `gea label delete` first",
+            taken.len(),
+            a.name,
+            names.join(", ")
+        )));
+    }
+    if let Some(taken) = taken.first() {
         if !a.update_existing {
             return Err(support::usage(format!(
                 "{scope} already has a label called {:?}; pass --update-existing to update it, \
@@ -452,22 +466,25 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
             exclusive: a.exclusive.then_some(true),
             ..LabelPatch::default()
         };
-        let label = if patch.is_empty() {
-            taken.clone()
-        } else {
-            shared::patch_label(cx, scope, taken.id, &patch).await?
-        };
+        if patch.is_empty() {
+            return Err(support::usage(format!(
+                "nothing to change on {:?}; with --update-existing, pass -c, -d/--description or \
+                 --exclusive",
+                taken.name
+            )));
+        }
+        let label = shared::patch_label(cx, scope, taken.id, &patch).await?;
         return emit(cx, &label, "Updated", scope);
     }
     let spec = LabelSpec {
         name: a.name.clone(),
-        color: match &a.color {
+        color: LabelColor::Hex(match &a.color {
             Some(color) => color.clone(),
             None => default_color()?,
-        },
-        description: a.description.clone().unwrap_or_default(),
-        exclusive: a.exclusive,
-        archived: false,
+        }),
+        description: a.description.clone(),
+        exclusive: Some(a.exclusive),
+        archived: None,
     };
     let label = sync::create(cx, scope, &spec).await?;
     emit(cx, &label, "Created", scope)
@@ -563,14 +580,18 @@ async fn clone_from(
         let none: [&Label; 0] = [];
         return cx.emit.one_text(&none, |_| String::new());
     }
-    let wanted = from.iter().map(LabelSpec::try_from).collect::<Result<Vec<_>>>()?;
-    let report = sync::sync(cx, scope, &wanted, on_existing(a.update_existing)).await?;
+    // Colours are copied as the source holds them: Gitea accepted them there, and refusing one
+    // would fail the whole copy over data that is not this command's to police.
+    let wanted: Vec<LabelSpec> = from.iter().map(LabelSpec::from).collect();
+    let report =
+        sync::sync(cx, scope, &wanted, on_existing(a.update_existing, Fields::Copied)).await?;
     let headline = |n: usize| format!("Copied {n} label{} from {source} to {scope}", plural(n));
     emit_report(cx, &report, headline)
 }
 
 async fn import(cx: &mut Cx, scope: &LabelScope, file: &LabelFile, a: &ImportArgs) -> Result<()> {
-    let report = sync::sync(cx, scope, file.specs(), on_existing(a.update_existing)).await?;
+    let report =
+        sync::sync(cx, scope, file.specs(), on_existing(a.update_existing, Fields::Set)).await?;
     let headline = |n: usize| format!("Imported {n} label{} into {scope}", plural(n));
     emit_report(cx, &report, headline)
 }
@@ -1040,6 +1061,68 @@ mod tests {
         let mut cx = super::tests::cx(fake, &buf, &globals, Term::piped());
         create(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap();
         assert_eq!(text(&buf), "Updated label \"bug\" (#b60205) in perf3ct/gea\n");
+    }
+
+    /// Bug this prevents: one source label with a colour that is not hex (an old instance's
+    /// data) failing the whole copy. It is copied as the source holds it.
+    #[tokio::test]
+    async fn clone_copies_a_colour_that_is_not_hex_as_it_is() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":50}"#),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/gitea/gitea/labels",
+                    Vec::from([
+                        Canned::json(200, r#"[{"id":1,"name":"odd","color":"red"}]"#),
+                        Canned::json(200, "[]"),
+                    ]),
+                )
+                .on(method!("GET"), "/api/v1/repos/perf3ct/gea/labels", Canned::json(200, "[]"))
+                .on(
+                    method!("POST"),
+                    "/api/v1/repos/perf3ct/gea/labels",
+                    Canned::json(201, r#"{"id":10,"name":"odd","color":"red"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = CloneArgs {
+            source: "gitea/gitea".parse().unwrap(),
+            scope: ScopeArgs { org: None },
+            update_existing: false,
+        };
+        let source = RepoSlug::new("gitea", "gitea");
+        clone_from(&mut cx, &LabelScope::Repo(slug()), &source, &args).await.unwrap();
+        let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/labels");
+        assert!(posts[0].body_str().contains(r#""color":"red""#), "{}", posts[0].body_str());
+    }
+
+    /// `--update-existing` with nothing to update is the usage error every edit gives, after
+    /// the read that found the label and before any write.
+    #[tokio::test]
+    async fn update_existing_with_nothing_to_change_is_a_usage_error() {
+        let fake = Arc::new(label_routes());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = CreateArgs {
+            name: "bug".to_owned(),
+            scope: ScopeArgs::default(),
+            color: None,
+            description: None,
+            exclusive: false,
+            update_existing: true,
+        };
+        let e = create(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().starts_with("nothing to change"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"));
     }
 
     #[test]
