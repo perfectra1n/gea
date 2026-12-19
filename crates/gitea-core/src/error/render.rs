@@ -27,9 +27,10 @@ use anstyle::{AnsiColor, Style};
 
 use super::read_back::{ReadBack, read_back};
 use super::{
-    AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
+    AgitRemedy, Attempt, CallbackFailure, CheckSubject, CredentialKind, Error, ErrorKind,
+    FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal,
+    RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource,
+    UpgradeProblem, WarningFix,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -483,14 +484,17 @@ pub fn headline(kind: &ErrorKind) -> String {
                 None => format!("operation unavailable in the current state of {what}"),
             }
         }
-        ChecksPending { pr, .. } => {
-            format!("checks are pending on pull request {pr}")
+        ChecksPending { subject, .. } => {
+            format!("checks are pending on {}", subject.describe())
         }
-        ChecksFailed { pr, failed, .. } => match failed.len() {
-            1 => format!("a check on pull request {pr} failed"),
-            0 => format!("the checks on pull request {pr} did not pass"),
-            n => format!("{n} checks on pull request {pr} failed"),
-        },
+        ChecksFailed { subject, failed, .. } => {
+            let what = subject.describe();
+            match failed.len() {
+                1 => format!("a check on {what} failed"),
+                0 => format!("the checks on {what} did not pass"),
+                n => format!("{n} checks on {what} failed"),
+            }
+        }
         RunFailed { run, conclusion, .. } => match conclusion.trim() {
             "" => format!("workflow run {run} did not succeed"),
             c => format!("workflow run {run} ended in {c}"),
@@ -1155,6 +1159,18 @@ fn attempts(mut a: Advice, tried: &[Attempt]) -> Advice {
         a = if i == 0 { a.fact("tried", text) } else { a.cont(text) };
     }
     a
+}
+
+/// What a set of checks was about, as the first fact: `pull request: 42`, or `commit: main`
+/// with the resolved short SHA when the revision was a name.
+fn subject_fact(a: Advice, subject: &CheckSubject) -> Advice {
+    match subject {
+        CheckSubject::PullRequest { index } => a.fact("pull request", index),
+        CheckSubject::Commit { rev, sha } if sha.as_str().starts_with(rev.as_str()) => {
+            a.fact("commit", rev)
+        }
+        CheckSubject::Commit { rev, sha } => a.fact("commit", format!("{rev} ({})", sha.short())),
+    }
 }
 
 fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
@@ -2071,25 +2087,29 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "changing token scopes does not resolve a state conflict.",
             )),
 
-        ChecksPending { repo, pr, pending } => {
+        ChecksPending { repo, subject, pending } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
-            let a = a
-                .fact("pull request", pr)
+            let a = subject_fact(a, subject)
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
                 );
-            a.todo(Line::text(
-                "wait for the pending checks to finish.",
-            ))
-            .todo(Line::step(1, command(&format!("pr checks {pr}"), host, slug)).and_text("  (run it again in a minute)"))
-            .todo(
-                Line::text("2. or enable automatic merge: ")
-                    .and_cmd(command_with(&format!("pr merge {pr}"), &[], host, slug).flag("--auto"))
-                    .hang(3),
-            )
-            .todo(Line::note(
+            let a = a
+                .todo(Line::text(
+                    "wait for the pending checks to finish.",
+                ))
+                .todo(Line::step(1, command(&subject.recheck(), host, slug)).and_text("  (run it again in a minute)"));
+            // Only a pull request has a merge to automate.
+            let a = match subject {
+                CheckSubject::PullRequest { index } => a.todo(
+                    Line::text("2. or enable automatic merge: ")
+                        .and_cmd(command_with(&format!("pr merge {index}"), &[], host, slug).flag("--auto"))
+                        .hang(3),
+                ),
+                CheckSubject::Commit { .. } => a,
+            };
+            a.todo(Line::note(
                 "pending checks return exit code 8. Rate limits also use this code.",
             ))
         }
@@ -2097,9 +2117,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // No invented remedy. The checks table printed directly above already names the check
         // that failed, and gea does not know why it failed — a status check is a name, a state
         // and a URL. So the advice is the URL, and the reason there is no `gea run view` here.
-        ChecksFailed { repo, pr, failed } => {
+        ChecksFailed { repo, subject, failed } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
-            let mut a = a.fact("pull request", pr).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
+            let mut a = subject_fact(a, subject).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, FailedCheck { name, url }) in failed.iter().enumerate() {
                 let text = match url.as_deref() {
                     Some(u) => format!("{name} — {u}"),
@@ -2126,15 +2146,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .hang(3),
                 )
             };
-            a.todo(
-                Line::step(2, command_with(&format!("pr checks {pr}"), &[], host, slug).flag("--web"))
-                    .and_text("  (the same checks in a browser)"),
-            )
-            .todo(Line::note(
+            // `pr checks --web` opens the checks; a commit's page has no checks tab to open.
+            let a = match subject {
+                CheckSubject::PullRequest { .. } => a.todo(
+                    Line::step(2, command_with(&subject.recheck(), &[], host, slug).flag("--web"))
+                        .and_text("  (the same checks in a browser)"),
+                ),
+                CheckSubject::Commit { .. } => a,
+            };
+            a.todo(Line::note(
                 "checks may come from external services. For Gitea Actions, this prints the failed \
                  jobs' logs:",
             ))
-            .todo(Line::text("      ").and_cmd(ci_command("logs", Some(pr), host, slug)))
+            .todo(Line::text("      ").and_cmd(ci_command("logs", Some(subject.ci_target()), host, slug)))
         }
 
         RunFailed { repo, run, conclusion, failed_jobs, url } => {
@@ -3324,13 +3348,13 @@ mod tests {
             },
             ChecksPending {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 pending: vec!["build / test (pull_request)".into()],
             },
-            ChecksPending { repo: None, pr: "4212".into(), pending: vec![] },
+            ChecksPending { repo: None, subject: CheckSubject::PullRequest { index: "4212".into() }, pending: vec![] },
             ChecksFailed {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new(
                     "build / test (pull_request)",
                     Some("https://ci.example.org/runs/9".into()),
@@ -3339,10 +3363,10 @@ mod tests {
             // A check that published no URL: the advice must not tell the reader to open one.
             ChecksFailed {
                 repo: None,
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new("lint", None)],
             },
-            ChecksFailed { repo: None, pr: "4212".into(), failed: vec![] },
+            ChecksFailed { repo: None, subject: CheckSubject::PullRequest { index: "4212".into() }, failed: vec![] },
             RunFailed {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 run: "918".into(),
@@ -4374,7 +4398,7 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksPending {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 pending: vec!["build / test (pull_request)".into(), "lint".into()],
             },
             c
@@ -4392,7 +4416,7 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![
                     FailedCheck::new(
                         "build / test (pull_request)",
@@ -4412,11 +4436,37 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
                 repo: None,
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new("lint", None)],
             },
             RequestCtx::default()
         ));
+    }
+
+    /// A commit's checks: the advice re-runs `gea commit status`, offers no automatic merge
+    /// (there is no pull request to merge), and points `gea ci` at the commit, not the branch.
+    #[test]
+    fn snapshot_checks_on_a_commit() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
+        let subject = CheckSubject::Commit { rev: "main".into(), sha };
+        let pending = snap(
+            ErrorKind::ChecksPending {
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
+                subject: subject.clone(),
+                pending: vec!["lint".into()],
+            },
+            RequestCtx::default(),
+        );
+        let failed = snap(
+            ErrorKind::ChecksFailed {
+                repo: None,
+                subject,
+                failed: vec![FailedCheck::new("lint", None)],
+            },
+            RequestCtx::default(),
+        );
+        insta::assert_snapshot!(format!("{pending}\n----\n{failed}"));
     }
 
     /// An AGit refusal, which used to render as a multi-line `Usage` headline. The diagnosis is
@@ -5178,10 +5228,10 @@ mod tests {
         assert!(run.contains(&format!("gea run view 6442{scope} --log-failed")), "{run}");
         assert!(run.contains(&format!("gea run logs 6442{scope}")), "{run}");
         let pending =
-            out(ErrorKind::ChecksPending { repo: repo.clone(), pr: "42".into(), pending: vec![] });
+            out(ErrorKind::ChecksPending { repo: repo.clone(), subject: CheckSubject::PullRequest { index: "42".into() }, pending: vec![] });
         assert!(pending.contains(&format!("gea pr checks 42{scope}")), "{pending}");
         assert!(pending.contains(&format!("gea pr merge 42{scope} --auto")), "{pending}");
-        let failed = out(ErrorKind::ChecksFailed { repo, pr: "42".into(), failed: vec![] });
+        let failed = out(ErrorKind::ChecksFailed { repo, subject: CheckSubject::PullRequest { index: "42".into() }, failed: vec![] });
         assert!(failed.contains(&format!("gea pr checks 42{scope} --web")), "{failed}");
         // The note wraps; the command in it is whole once the lines are joined.
         let joined = failed.split_whitespace().collect::<Vec<_>>().join(" ");
