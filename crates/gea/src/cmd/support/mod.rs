@@ -79,8 +79,8 @@ pub use editor::{
 pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
 pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{
-    DEFAULT_LIMIT, Fetched, PAGE_SIZE, Walked, Window, banner, envelope, fetch, pages, pages_where,
-    plural_s, total_if_truncated, truncation_banner,
+    DEFAULT_LIMIT, Fetched, PAGE_SIZE, Scan, Scanned, Walked, Window, banner, envelope, fetch,
+    pages, pages_where, plural_s, scan, total_if_truncated, truncation_banner,
 };
 pub use poll::{Interval, Outage, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
