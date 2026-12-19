@@ -220,6 +220,28 @@ impl From<&NotificationThread> for ThreadState {
     }
 }
 
+/// What a notification thread is about, as `--type` takes it: the API's `subject-type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SubjectKind {
+    Issue,
+    Pull,
+    Commit,
+    Repository,
+}
+
+impl SubjectKind {
+    /// The `subject-type` query value. (A thread *reports* its type capitalised, `Issue`; the
+    /// filter takes it lower-case.)
+    pub fn as_query(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::Pull => "pull",
+            Self::Commit => "commit",
+            Self::Repository => "repository",
+        }
+    }
+}
+
 /// Ascending or descending, as a search endpoint's `order` takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SortOrder {
@@ -261,6 +283,10 @@ mod tests {
         for v in ThreadState::value_variants() {
             let name = v.to_possible_value().map(|p| p.get_name().to_owned());
             assert_eq!(name.as_deref(), Some(v.as_str()));
+        }
+        for v in SubjectKind::value_variants() {
+            let name = v.to_possible_value().map(|p| p.get_name().to_owned());
+            assert_eq!(name.as_deref(), Some(v.as_query()));
         }
         for v in SortOrder::value_variants() {
             let name = v.to_possible_value().map(|p| p.get_name().to_owned());

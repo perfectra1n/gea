@@ -13,31 +13,40 @@
 //!
 //! # Scope
 //!
-//! `list` is instance-wide (`GET /notifications`) *unless* `-R owner/name` was given explicitly,
-//! in which case it uses the repository route. Note "explicitly": being inside a checkout does
-//! **not** silently narrow your inbox, because an inbox that shows fewer notifications than you
-//! have — depending on which directory you are standing in — is a way to miss things.
+//! `list` and `watch` are instance-wide (`GET /notifications`) *unless* `-R owner/name` was given
+//! explicitly, in which case they use the repository route. Note "explicitly": being inside a
+//! checkout does **not** silently narrow your inbox, because an inbox that shows fewer
+//! notifications than you have — depending on which directory you are standing in — is a way to
+//! miss things.
+//!
+//! # Reading is not marking
+//!
+//! `view` does not mark the thread read unless asked (`--mark-read`), the same opt-in as
+//! `list --mark-read`. Opening a thread on the web marks it read; a script that only looks should
+//! not change the inbox, and `--dry-run` would otherwise have a write to withhold.
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
+use gitea_core::http::ItemStream;
+use gitea_core::types::Timestamp;
 use gitea_core::types::ids::NotificationId;
 use gitea_model::NotificationThread;
 
-use crate::args::ThreadState;
+use crate::args::{EndBound, SubjectKind, ThreadState, TimeBound};
 use crate::cmd::support;
-use crate::cmd::support::render::Blank;
-use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 mod list;
+mod view;
+mod watch;
 
 pub use list::ListArgs;
-use list::list;
-#[cfg(test)]
-use list::status_types;
+pub use view::ViewArgs;
+pub use watch::WatchArgs;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -49,14 +58,103 @@ pub struct Args {
 pub enum Cmd {
     /// List notification threads
     List(ListArgs),
+    /// Show one thread: its subject and latest comment
+    View(ViewArgs),
+    /// Print threads as they arrive or change, until interrupted or --timeout
+    Watch(WatchArgs),
     /// Mark threads read
     Read(MarkArgs),
     /// Mark threads unread
     Unread(MarkArgs),
-    /// Pin a thread
+    /// Pin threads
     Pin(ThreadArgs),
-    /// Unpin a thread (it becomes unread again — the API has no `unpinned` status)
+    /// Unpin threads (they become unread again — the API has no `unpinned` status)
     Unpin(ThreadArgs),
+}
+
+/// The filters `list` and `watch` share.
+#[derive(Debug, Clone, Default, ClapArgs)]
+pub struct Filters {
+    /// Include read and pinned threads, not just unread ones
+    #[arg(short = 'a', long)]
+    pub all: bool,
+    /// Only threads in this state; repeatable
+    #[arg(short = 's', long = "state", value_name = "STATE", value_enum)]
+    pub states: Vec<ThreadState>,
+    /// Only threads about this; repeatable
+    #[arg(long = "type", value_name = "TYPE", value_enum)]
+    pub types: Vec<SubjectKind>,
+    /// Only threads updated at or after this time: a date, an RFC 3339 instant, or a duration ago
+    /// (24h)
+    #[arg(long, value_name = "WHEN")]
+    pub since: Option<TimeBound>,
+    /// Only threads updated at or before this time: a date (through its end), an RFC 3339
+    /// instant, or a duration ago
+    #[arg(long, value_name = "WHEN")]
+    pub until: Option<EndBound>,
+}
+
+impl Filters {
+    /// What to ask for: `(all, status-types)`.
+    ///
+    /// Gitea ignores `status-types` entirely when `all=true` (both list routes read `all` first),
+    /// so the two are never sent together: `-s/--state` sends only the states, `-a/--all` alone
+    /// sends only `all=true`. With neither, Gitea's own default is unread *and pinned*; gea's
+    /// list is unread only, as `-a`'s help says, so that is spelled out.
+    fn scope(&self) -> (Option<bool>, Vec<String>) {
+        let states =
+            |states: &[ThreadState]| states.iter().map(|s| s.as_str().to_owned()).collect();
+        match (self.states.is_empty(), self.all) {
+            (false, _) => (None, states(&self.states)),
+            (true, true) => (Some(true), Vec::new()),
+            (true, false) => (None, states(&[ThreadState::Unread])),
+        }
+    }
+
+    fn subject_types(&self) -> Vec<String> {
+        self.types.iter().map(|t| t.as_query().to_owned()).collect()
+    }
+
+    /// The threads these filters select: the instance route, or the repository route for a
+    /// typed `-R`. `after` narrows `--since` further (a watch's next poll); the later wins.
+    ///
+    /// `globals.repo` is read directly rather than through `rt.repo()`: `Some` here means the
+    /// user *typed* `-R`, and asking the resolver would also silently narrow the inbox for anyone
+    /// who happens to be inside a checkout.
+    fn threads(
+        &self,
+        api: &Api,
+        globals: &GlobalOpts,
+        after: Option<Timestamp>,
+    ) -> ItemStream<NotificationThread> {
+        let since = self.since.map(|TimeBound(t)| t).max(after);
+        let before = self.until.map(|EndBound(t)| t);
+        let (all, status_types) = self.scope();
+        match &globals.repo {
+            Some(r) => {
+                let q = query::NotifyGetRepoListQuery {
+                    all,
+                    status_types: status_types.clone(),
+                    subject_type: self.subject_types(),
+                    since,
+                    before,
+                    ..Default::default()
+                };
+                api.notify().get_repo_list(&r.slug.owner, &r.slug.name, &q)
+            }
+            None => {
+                let q = query::NotifyGetListQuery {
+                    all,
+                    status_types,
+                    subject_type: self.subject_types(),
+                    since,
+                    before,
+                    ..Default::default()
+                };
+                api.notify().get_list(&q)
+            }
+        }
+    }
 }
 
 #[derive(Debug, ClapArgs)]
@@ -71,24 +169,40 @@ pub struct MarkArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ThreadArgs {
-    /// The thread's id
-    #[arg(value_parser = crate::args::refusing::<NotificationId>, value_name = "ID")]
-    pub id: NotificationId,
+    /// Thread ids, as printed by `list`
+    #[arg(
+        value_parser = crate::args::refusing::<NotificationId>,
+        value_name = "ID",
+        required = true,
+        num_args = 1..
+    )]
+    pub ids: Vec<NotificationId>,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    match &args.command {
+        Cmd::List(ListArgs { filters, .. }) => {
+            crate::args::check_window(filters.since.as_ref(), filters.until.as_ref())?;
+        }
+        Cmd::Watch(WatchArgs { filters, .. }) => watch::refuse_until(filters)?,
+        Cmd::View(_) | Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => {}
+    }
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {
-            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::List(a) => list::list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view::view(rt, emit, &api, a).await,
+            Cmd::Watch(a) => watch::watch(rt.term(), emit, globals, &api, a).await,
             Cmd::Read(a) => mark(rt, globals, &api, a, ThreadState::Read).await,
             Cmd::Unread(a) => mark(rt, globals, &api, a, ThreadState::Unread).await,
-            Cmd::Pin(a) => one(rt, &api, a.id, ThreadState::Pinned).await,
+            Cmd::Pin(a) => pin(rt, &api, &a.ids, ThreadState::Pinned, ("pinned", "")).await,
             // The API has no `unpinned`; see the module docs.
-            Cmd::Unpin(a) => one(rt, &api, a.id, ThreadState::Unread).await,
+            Cmd::Unpin(a) => {
+                pin(rt, &api, &a.ids, ThreadState::Unread, ("unpinned", " (now unread)")).await
+            }
         }
     })
 }
@@ -96,6 +210,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => FieldTable::Op("notifyGetList"),
+        // `--web` opens a page and prints no document, so --json with it is refused, not ignored.
+        Cmd::View(ViewArgs { web: true, .. }) => {
+            FieldTable::Prose("--web opens the thread in a browser and prints no document")
+        }
+        Cmd::View(_) | Cmd::Watch(_) => {
+            FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD)
+        }
         Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => FieldTable::Prose(
             "this command reports what it changed on stderr and prints no document",
         ),
@@ -156,8 +277,9 @@ async fn mark(
         // Named ids get one PATCH each — the collection route below would act on the whole inbox,
         // which is not what naming ids means. Concurrently, for the same reason as `--mark-read`:
         // `gea notification read 1 2 3 … ` is otherwise one round trip per argument.
-        mark_each(api, args.ids.iter().copied(), status).await?;
-        support::note(rt.term(), &format!("marked {} thread(s) {status}", args.ids.len()));
+        let ids = unique(&args.ids);
+        mark_each(api, ids.iter().copied(), status).await?;
+        support::note(rt.term(), &format!("marked {} {status}", count(ids.len())));
         return Ok(());
     }
 
@@ -179,14 +301,39 @@ async fn mark(
         }
         None => api.notify().read_list(&q).await?,
     };
-    support::note(rt.term(), &format!("marked {} thread(s) {status}", touched.len()));
+    support::note(rt.term(), &format!("marked {} {status}", count(touched.len())));
     Ok(())
 }
 
-async fn one(rt: &Runtime, api: &Api, id: NotificationId, status: ThreadState) -> Result<()> {
-    api.notify().read_thread(&id.to_string(), &to_status(status)).await?;
-    support::note(rt.term(), &format!("thread {id} is now {status}"));
+/// `pin`/`unpin`: one PATCH per id, through [`mark_each`]. One id keeps the sentence it always
+/// printed; several are counted.
+async fn pin(
+    rt: &Runtime,
+    api: &Api,
+    ids: &[NotificationId],
+    status: ThreadState,
+    (done, after): (&str, &str),
+) -> Result<()> {
+    let ids = unique(ids);
+    if let [id] = ids.as_slice() {
+        api.notify().read_thread(&id.to_string(), &to_status(status)).await?;
+        support::note(rt.term(), &format!("thread {id} is now {status}"));
+        return Ok(());
+    }
+    mark_each(api, ids.iter().copied(), status).await?;
+    support::note(rt.term(), &format!("{done} {}{after}", count(ids.len())));
     Ok(())
+}
+
+/// `ids` in the order given, each once: `pin 5 5` is one PATCH, and the note counts one thread.
+fn unique(ids: &[NotificationId]) -> Vec<NotificationId> {
+    let mut seen = std::collections::BTreeSet::new();
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
+/// `1 thread`, `2 threads`: how a note counts threads.
+fn count(n: usize) -> String {
+    if n == 1 { "1 thread".to_owned() } else { format!("{n} threads") }
 }
 
 fn to_status(status: ThreadState) -> query::NotifyReadThreadQuery {
@@ -196,6 +343,7 @@ fn to_status(status: ThreadState) -> query::NotifyReadThreadQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::Shown;
     use crate::output::Term;
     use futures::TryStreamExt;
     use gitea_core::http::transport::Canned;
@@ -215,18 +363,38 @@ mod tests {
         )
     }
 
-    fn list_args(all: bool, states: &[ThreadState]) -> ListArgs {
-        ListArgs { all, states: states.to_vec(), mark_read: false }
+    fn filters(all: bool, states: &[ThreadState]) -> Filters {
+        Filters { all, states: states.to_vec(), ..Filters::default() }
     }
 
     /// Default is unread only; `--all` is every state; `--state` overrides both. Bug this
     /// prevents: `--all` sending `all=true` but still asking only for unread threads, so it
-    /// appears to do nothing.
+    /// appears to do nothing; and `-a -s pinned` sending `all=true`, under which Gitea ignores
+    /// the state and lists everything.
     #[test]
     fn state_filters_compose_the_way_the_flags_say() {
-        assert_eq!(status_types(&list_args(false, &[])), vec!["unread"]);
-        assert_eq!(status_types(&list_args(true, &[])), vec!["unread", "read", "pinned"]);
-        assert_eq!(status_types(&list_args(true, &[ThreadState::Pinned])), vec!["pinned"]);
+        let unread = vec!["unread".to_owned()];
+        assert_eq!(filters(false, &[]).scope(), (None, unread));
+        // `all` alone: Gitea ignores status-types under it, so none are sent.
+        assert_eq!(filters(true, &[]).scope(), (Some(true), Vec::new()));
+        // A state wins, and `all` is not sent, or the state would be ignored.
+        assert_eq!(
+            filters(true, &[ThreadState::Pinned]).scope(),
+            (None, vec!["pinned".to_owned()])
+        );
+    }
+
+    #[test]
+    fn repeated_ids_are_acted_on_once_in_the_order_given() {
+        let ids = |v: &[i64]| v.iter().copied().map(NotificationId::new).collect::<Vec<_>>();
+        assert_eq!(unique(&ids(&[6, 5, 6, 5, 7])), ids(&[6, 5, 7]));
+    }
+
+    #[test]
+    fn a_count_of_threads_reads_as_english() {
+        assert_eq!(count(1), "1 thread");
+        assert_eq!(count(2), "2 threads");
+        assert_eq!(count(0), "0 threads");
     }
 
     /// The inbox is instance-wide unless `-R` was typed. Bug this prevents: standing in a
@@ -436,22 +604,9 @@ mod tests {
                         threads.len(),
                         Shown::truncated("notifications"),
                         |t| {
-                            t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
+                            t.headers(list::HEADERS);
                             for n in &threads {
-                                t.row([
-                                    n.id.to_string(),
-                                    ThreadState::from(n).to_string(),
-                                    n.repository
-                                        .as_ref()
-                                        .map(|r| r.full_name.clone())
-                                        .unwrap_or_default(),
-                                    n.subject
-                                        .as_ref()
-                                        .map(|s| s.r#type.as_str().to_owned())
-                                        .unwrap_or_default(),
-                                    n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-                                    String::new(),
-                                ]);
+                                t.row(list::row(n));
                             }
                         },
                     )
@@ -460,6 +615,83 @@ mod tests {
             report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    /// Each id gets its own PATCH, and nothing else is sent: the collection route would act on
+    /// the whole inbox.
+    #[test]
+    fn pin_takes_several_ids_and_patches_each_once() {
+        for (verb, status) in [("pin", "pinned"), ("unpin", "unread")] {
+            let fake = t::transport();
+            let fake = t::on(
+                fake,
+                "PATCH",
+                "/api/v1/notifications/threads/5",
+                Canned::json(205, r#"{"id":5}"#),
+            );
+            let fake = Arc::new(t::on(
+                fake,
+                "PATCH",
+                "/api/v1/notifications/threads/6",
+                Canned::json(205, r#"{"id":6}"#),
+            ));
+            let (result, out) =
+                t::run_captured(&["notification", verb, "5", "6"], Arc::clone(&fake), t::checkout);
+            result.unwrap();
+            assert_eq!(out, "");
+            let mut sent: Vec<String> = fake
+                .calls()
+                .iter()
+                .map(|c| format!("{} {}?{}", c.method.as_str(), c.path, c.query))
+                .collect();
+            sent.sort();
+            assert_eq!(
+                sent,
+                [
+                    format!("PATCH /api/v1/notifications/threads/5?to-status={status}"),
+                    format!("PATCH /api/v1/notifications/threads/6?to-status={status}"),
+                ]
+            );
+        }
+    }
+
+    /// `pin 5 5` and `read 5 5` send one PATCH; `pin 5 5` is the single-id form.
+    #[test]
+    fn a_repeated_id_is_patched_once() {
+        for verb in ["pin", "read"] {
+            let fake = Arc::new(t::on(
+                t::transport(),
+                "PATCH",
+                "/api/v1/notifications/threads/5",
+                Canned::json(205, r#"{"id":5}"#),
+            ));
+            t::run_captured(&["notification", verb, "5", "5"], Arc::clone(&fake), t::checkout)
+                .0
+                .unwrap();
+            assert_eq!(fake.call_count(), 1, "{verb}");
+        }
+    }
+
+    #[test]
+    fn pin_without_ids_is_a_usage_error() {
+        let argv: Vec<std::ffi::OsString> =
+            ["gea", "notification", "pin"].iter().map(Into::into).collect();
+        assert!(crate::cli::Parsed::from_argv(&argv).is_err());
+        let argv: Vec<std::ffi::OsString> =
+            ["gea", "notification", "pin", "x"].iter().map(Into::into).collect();
+        assert!(
+            crate::cli::Parsed::from_argv(&argv).is_err(),
+            "every id parses before anything is sent"
+        );
     }
 }
 

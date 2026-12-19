@@ -1,0 +1,484 @@
+//! `gea notification watch`: the inbox as a stream.
+//!
+//! The first poll prints the threads that match now, so a script sees the state before the
+//! changes; every later poll prints a thread that is new or has moved since (keyed by id and
+//! `updated_at`), each once. Polls ask only for what moved since the newest `updated_at` seen,
+//! less a second of overlap that the key de-duplicates.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use clap::Args as ClapArgs;
+use futures::{StreamExt, TryStreamExt};
+use gitea_client::Api;
+use gitea_core::error::Result;
+use gitea_core::types::Timestamp;
+use gitea_model::NotificationThread;
+use tokio::time::Instant;
+
+use super::Filters;
+use super::list::row;
+use crate::cmd::support;
+use crate::cmd::support::{Emit, Interval, Outage, Tick, Ticker, Timeout, Window};
+use crate::global::GlobalOpts;
+use crate::output::Term;
+
+/// How long a watch whose output is not a terminal runs when `--timeout` is not given.
+const PIPED_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, ClapArgs)]
+#[command(after_long_help = WATCH_HELP)]
+pub struct WatchArgs {
+    #[command(flatten)]
+    pub filters: Filters,
+    /// Seconds between checks (at least 1; `30s` and `1m` work too)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "5")]
+    pub interval: Interval,
+    /// Stop after this long; 0 means until interrupted. Default: until interrupted on a
+    /// terminal, 1m otherwise
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout: Option<Timeout>,
+}
+
+const WATCH_HELP: &str = "\
+Prints the threads that match now, then each thread that arrives or changes, once, until Ctrl-C
+or --timeout. Under --json each thread is one compact JSON object per line. The first check
+shows at most --limit threads (default 30) and says how many it left out; every later check
+prints everything that moved.
+
+When stdout is not a terminal and --timeout is not given, the watch stops after a minute, so a
+script that forgot --timeout does not hang a CI job. Reaching --timeout is success (exit 0).
+
+  gea notification watch
+  gea notification watch --type pull -R owner/repo
+  gea notification watch --type pull --json id,subject --timeout 0 | ./notify.sh";
+
+/// Takes the terminal rather than the runtime, so a test drives it on a paused clock.
+pub(super) async fn watch(
+    term: &Term,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &WatchArgs,
+) -> Result<()> {
+    let timeout = args.timeout.unwrap_or_else(|| default_timeout(term));
+    let mut ticker = Ticker::start(args.interval, timeout)?;
+    if !emit.machine() {
+        support::note(term, "Watching notifications; press Ctrl-C to stop");
+    }
+    // Only the first poll is capped: it is the state now, newest first, and `--limit` says how
+    // much of it to show, so it reads one more than that (to know whether it left any out) and
+    // stops. Every later poll asks only for what moved and is walked and printed whole, or
+    // `since` would move past threads that were never printed.
+    let mut first = Some(Window::new(None, globals).cap());
+    let mut outage = Outage::default();
+    let mut seen = Seen::default();
+    loop {
+        let cap = first;
+        let read = cap.map_or(usize::MAX, |cap| cap.saturating_add(1));
+        // One copy of each thread (at one `updated_at`) per walk, before the cap counts them: a
+        // same-second tie Gitea repeats across a page boundary must not fill the cap's `+ 1`.
+        let mut walked = BTreeSet::new();
+        let stream = args
+            .filters
+            .threads(api, globals, seen.next_since())
+            .try_filter(move |t| std::future::ready(walked.insert((t.id, t.updated_at))));
+        // A walk of many pages is cut short by the deadline too, ending the watch as a timeout
+        // between polls does.
+        let Some(poll) = within(ticker.deadline(), stream.take(read).try_collect()).await else {
+            if first.is_some() {
+                // Nothing was printed, and exiting 0 silently would read as an empty inbox.
+                if let Some(e) = outage.take_failure() {
+                    return Err(e);
+                }
+                support::warn(
+                    "the timeout ran out before the first check of the notifications finished; \
+                     raise --timeout to see them",
+                );
+            }
+            return Ok(());
+        };
+        if let Some(batch) = outage.record(poll)? {
+            // Only a poll that answered uses up the cap: after a failed first poll, the next one
+            // is still the first look at the inbox and must stay capped.
+            first = None;
+            let fresh = shown(seen.fresh(batch), cap);
+            for thread in &fresh {
+                emit.record(thread, |term| watch_line(thread, term))?;
+                seen.printed(thread);
+            }
+        }
+        match ticker.next().await {
+            Tick::Poll => {}
+            // A stream of events has nothing pending when it stops: success, unless no poll
+            // ever answered, which is an outage, not an empty inbox.
+            Tick::TimedOut => {
+                return match (first, outage.take_failure()) {
+                    (Some(_), Some(e)) => Err(e),
+                    (Some(_), None) | (None, _) => Ok(()),
+                };
+            }
+        }
+    }
+}
+
+/// Refuse `--until` on a watch, before the window check (whose "swap them" would mislead): a
+/// watch is about what arrives from now on, and nothing arriving can be before a bound fixed when
+/// the command started, so every later poll would match nothing, silently.
+pub(super) fn refuse_until(filters: &Filters) -> Result<()> {
+    match filters.until {
+        Some(_) => Err(support::usage(
+            "--until bounds a listing, not a watch, which shows what arrives from now on; use \
+             `gea notification list --until …`, or drop --until",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `work`'s result, or `None` when `deadline` passes first.
+async fn within<T>(deadline: Option<Instant>, work: impl Future<Output = T>) -> Option<T> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
+        None => Some(work.await),
+    }
+}
+
+/// The newest `cap` of `fresh` (oldest first) when a cap applies, saying on stderr that more
+/// were left out.
+fn shown(mut fresh: Vec<NotificationThread>, cap: Option<usize>) -> Vec<NotificationThread> {
+    let Some(cap) = cap.filter(|cap| fresh.len() > *cap) else { return fresh };
+    let extra = fresh.len() - cap;
+    fresh.drain(..extra);
+    support::warn(&format!(
+        "showing the newest {cap} threads that match now, and more match; raise --limit to see \
+         more"
+    ));
+    fresh
+}
+
+/// Until interrupted on a terminal; a minute when nobody is watching the output.
+fn default_timeout(term: &Term) -> Timeout {
+    if term.tty { Timeout::NEVER } else { Timeout::after(PIPED_TIMEOUT) }
+}
+
+/// What a watch has already printed: thread id → the `updated_at` it was printed at.
+#[derive(Debug, Default)]
+struct Seen(BTreeMap<i64, Option<Timestamp>>);
+
+impl Seen {
+    /// The threads of `batch` not yet printed at their current `updated_at`, oldest first.
+    fn fresh(&self, mut batch: Vec<NotificationThread>) -> Vec<NotificationThread> {
+        batch.retain(|t| self.0.get(&t.id) != Some(&t.updated_at));
+        // Sorted by id within a second too, so that every copy of a thread a walk returned twice
+        // (Gitea orders same-second ties unstably across pages) sits next to the others.
+        batch.sort_by_key(|t| (t.updated_at, t.id));
+        batch.dedup_by_key(|t| (t.id, t.updated_at));
+        batch
+    }
+
+    /// Record that `thread` was printed at its current `updated_at`.
+    fn printed(&mut self, thread: &NotificationThread) {
+        self.0.insert(thread.id, thread.updated_at);
+    }
+
+    /// `since` for the next poll: the newest `updated_at` printed, less one second of overlap, so a
+    /// thread updated in the same second as the last one is not missed.
+    fn next_since(&self) -> Option<Timestamp> {
+        let newest = self.0.values().flatten().max()?;
+        let earlier = newest.as_jiff().checked_sub(jiff::SignedDuration::from_secs(1)).ok()?;
+        Some(Timestamp::from_jiff(earlier))
+    }
+}
+
+/// One thread, with `list`'s columns.
+fn watch_line(thread: &NotificationThread, term: &Term) -> String {
+    let mut table = crate::output::Table::new(term);
+    table.row(row(thread));
+    table.render_to_string().trim_end_matches('\n').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gitea_core::http::FakeTransport;
+    use gitea_core::http::transport::Canned;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::cmd::support::FieldTable;
+    use crate::cmd::support::testing as t;
+
+    const T1: &str = "2026-01-01T10:00:00Z";
+    const T2: &str = "2026-01-01T10:05:00Z";
+
+    fn thread(id: i64, updated: &str) -> Value {
+        json!({
+            "id": id,
+            "unread": true,
+            "updated_at": updated,
+            "repository": { "id": 1, "full_name": "o/r" },
+            "subject": { "title": format!("thread {id}"), "type": "Issue" },
+        })
+    }
+
+    fn typed(id: i64, updated: &str) -> NotificationThread {
+        serde_json::from_value(thread(id, updated)).expect("a thread")
+    }
+
+    #[test]
+    fn seen_prints_new_and_changed_threads_once() {
+        let mut seen = Seen::default();
+        let ids = |v: &[NotificationThread]| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        // Oldest first, whatever order the server sent.
+        let fresh = seen.fresh(vec![typed(2, T2), typed(1, T1)]);
+        assert_eq!(ids(&fresh), [1, 2]);
+        fresh.iter().for_each(|t| seen.printed(t));
+        assert!(seen.fresh(vec![typed(2, T2), typed(1, T1)]).is_empty(), "nothing moved");
+        assert_eq!(ids(&seen.fresh(vec![typed(1, "2026-01-01T11:00:00Z")])), [1], "1 changed");
+    }
+
+    /// Bug this prevents: a walk whose same-second ties move between pages returning a thread
+    /// twice with others between the copies, and the watch printing it twice.
+    #[test]
+    fn a_thread_two_pages_returned_is_printed_once() {
+        let seen = Seen::default();
+        let batch = vec![typed(1, T1), typed(2, T1), typed(1, T1), typed(3, T1)];
+        let ids: Vec<i64> = seen.fresh(batch).iter().map(|t| t.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+    }
+
+    #[test]
+    fn next_since_overlaps_by_a_second() {
+        let mut seen = Seen::default();
+        assert_eq!(seen.next_since(), None);
+        // Only what was printed moves it.
+        let fresh = seen.fresh(vec![typed(1, T1), typed(2, T2)]);
+        assert_eq!(seen.next_since(), None);
+        fresh.iter().for_each(|t| seen.printed(t));
+        assert_eq!(
+            seen.next_since().map(|t| t.to_string()).as_deref(),
+            Some("2026-01-01T10:04:59Z")
+        );
+    }
+
+    /// Answers from the request: no `since` is the first poll (thread 1); a later poll, asking
+    /// since thread 1, also sees thread 2, which arrived meanwhile.
+    fn inbox() -> Arc<FakeTransport> {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", |c| {
+            let body = match c.query_param("since") {
+                None => json!([thread(1, T1)]),
+                Some(_) => json!([thread(2, T2), thread(1, T1)]),
+            };
+            t::paged(c, &body.to_string())
+        }))
+    }
+
+    fn args(timeout: &str) -> WatchArgs {
+        WatchArgs {
+            filters: Filters::default(),
+            interval: "5".parse().expect("an interval"),
+            timeout: Some(timeout.parse().expect("a timeout")),
+        }
+    }
+
+    async fn run_watch(
+        fake: Arc<FakeTransport>,
+        globals: &GlobalOpts,
+        args: &WatchArgs,
+    ) -> (Result<()>, String) {
+        let table = FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD);
+        let (mut emit, buf) = t::buffered(globals, table, &Term::piped());
+        let result = watch(&Term::piped(), &mut emit, globals, &t::api(fake), args).await;
+        (result, buf.text())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_prints_current_then_arrivals_and_stops_at_the_timeout() {
+        let fake = inbox();
+        let started = tokio::time::Instant::now();
+        let (result, out) = run_watch(Arc::clone(&fake), &GlobalOpts::default(), &args("12")).await;
+        result.expect("a timeout is success");
+        assert_eq!(started.elapsed(), Duration::from_secs(12));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].starts_with("1\tunread\to/r\tIssue\tthread 1"), "{out}");
+        assert!(lines[1].starts_with("2\tunread\to/r\tIssue\tthread 2"), "{out}");
+        // Polls at 0s, 5s and 10s; every one after the first asks only for what moved.
+        // Each poll is a walk whose second page is empty; the first page carries the query.
+        let sinces: Vec<Option<String>> = t::calls(&fake, "GET", "/api/v1/notifications")
+            .iter()
+            .filter(|c| c.query_param("page").is_none_or(|p| p == "1"))
+            .map(|c| c.query_param("since").map(|s| s.replace("%3A", ":")))
+            .collect();
+        assert_eq!(
+            sinces,
+            [None, Some("2026-01-01T09:59:59Z".into()), Some("2026-01-01T10:04:59Z".into())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_json_is_one_object_per_line() {
+        let globals = t::json_globals("id,unread");
+        let (result, out) = run_watch(inbox(), &globals, &args("6")).await;
+        result.unwrap();
+        assert_eq!(out, "{\"id\":1,\"unread\":true}\n{\"id\":2,\"unread\":true}\n");
+    }
+
+    /// 45 threads: the first poll shows the newest `--limit` of them and says so; 45 that move
+    /// between polls are all printed, whatever `--limit` says, because `since` moves past them.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_is_never_capped_after_the_first() {
+        let at = |minute: i64| format!("2026-01-01T{:02}:{:02}:00Z", 10 + minute / 60, minute % 60);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |c| {
+            // Pages of 10, newest first, so a walk that stopped early would lose the oldest.
+            let page: usize = c.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let threads: Vec<Value> = match c.query_param("since") {
+                None => (1..=45).rev().map(|i| thread(i, &at(i))).collect(),
+                Some(_) => (1..=45).rev().map(|i| thread(i, &at(100 + i))).collect(),
+            };
+            let rows: Vec<Value> = threads.into_iter().skip((page - 1) * 10).take(10).collect();
+            Canned::json(200, Value::Array(rows).to_string())
+        }));
+        let globals = GlobalOpts { limit: Some(30), ..GlobalOpts::default() };
+        let (result, out) = run_watch(Arc::clone(&fake), &globals, &args("6")).await;
+        result.unwrap();
+        let ids: Vec<i64> =
+            out.lines().map(|l| l.split('\t').next().unwrap().parse().unwrap()).collect();
+        // First poll: the newest 30 (16..=45), oldest first. Second poll: all 45 moved.
+        let want: Vec<i64> = (16..=45).chain(1..=45).collect();
+        assert_eq!(ids, want);
+        // The first poll stopped once it had 31 (one past the cap): four pages of ten, not all
+        // five. The second walked every page that holds a thread.
+        let pages = |with_since: bool| {
+            t::calls(&fake, "GET", "/api/v1/notifications")
+                .iter()
+                .filter(|c| c.query_param("since").is_some() == with_since)
+                .count()
+        };
+        assert_eq!(pages(false), 4);
+        assert_eq!(pages(true), 5);
+    }
+
+    /// A poll still walking when the timeout comes is cut short, and the watch ends as a timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_is_cut_short_by_the_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let slow = tokio::time::sleep(Duration::from_secs(5));
+        assert_eq!(within(Some(deadline), slow).await, None);
+        assert_eq!(within(None, async { 7 }).await, Some(7));
+        assert_eq!(
+            within(Some(Instant::now() + Duration::from_secs(9)), async { 7 }).await,
+            Some(7)
+        );
+    }
+
+    /// A script that forgot `--timeout` must not hang a CI job.
+    #[test]
+    fn watch_defaults_to_a_minute_off_a_terminal() {
+        assert_eq!(default_timeout(&Term::piped()), Timeout::after(Duration::from_secs(60)));
+        assert_eq!(default_timeout(&Term::tty(80)), Timeout::NEVER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_survives_a_transient_failure() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&polls);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |c| match counter
+            .fetch_add(1, Ordering::SeqCst)
+        {
+            0 => Canned::json(502, r#"{"message":"bad gateway"}"#),
+            _ => t::paged(c, &json!([thread(3, T2), thread(2, T1), thread(1, T1)]).to_string()),
+        }));
+        // Bug this prevents: the failed first poll using up the cap, so the next one printed the
+        // whole inbox rather than the newest --limit threads.
+        let globals = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
+        let (result, out) = run_watch(fake, &globals, &args("6")).await;
+        result.expect("one failed poll is ridden out");
+        let ids: Vec<&str> = out.lines().filter_map(|l| l.split('\t').next()).collect();
+        assert_eq!(ids, ["2", "3"], "{out}");
+    }
+
+    /// Bug this prevents: a watch whose every poll failed (inside the outage grace) exiting 0
+    /// with nothing printed, which a script reads as an empty inbox.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_that_never_saw_an_answer_fails() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = Arc::new(t::on(
+            fake,
+            "GET",
+            "/api/v1/notifications",
+            Canned::json(503, r#"{"message":"down"}"#),
+        ));
+        let (result, out) = run_watch(fake, &GlobalOpts::default(), &args("12")).await;
+        let e = result.expect_err("an outage is not an empty inbox");
+        assert!(e.kind().is_transient(), "{e}");
+        assert_eq!(out, "");
+    }
+
+    /// Bug this prevents: a watch with `--until` (fixed at start) matching nothing that arrives,
+    /// silently, forever.
+    #[test]
+    fn until_is_refused_on_a_watch() {
+        let fake = inbox();
+        // Refused as such, not as a backwards window whose "swap them" leads to this refusal.
+        let run = ["notification", "watch", "--since", "2026-02-01", "--until", "2026-01-01"];
+        let e = t::run_captured(&run, Arc::clone(&fake), t::checkout).0.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("not a watch"), "{e}");
+        assert!(t::calls(&fake, "GET", "/api/v1/notifications").is_empty());
+    }
+
+    /// Bug this prevents: a thread a capped walk returned twice filling the cap's `+ 1`, so the
+    /// watch said nothing was left out when more threads matched.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_thread_does_not_hide_that_the_first_poll_was_capped() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", |c| {
+            // Page 1 ends with 2 and page 2 starts with it again; 1 is past the cap of 2.
+            let rows = match c.query_param("page").unwrap_or("1") {
+                "1" => json!([thread(3, T2), thread(2, T1)]),
+                "2" => json!([thread(2, T1), thread(1, T1)]),
+                _ => json!([]),
+            };
+            Canned::json(200, rows.to_string())
+        }));
+        let globals = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
+        let (result, out) = run_watch(Arc::clone(&fake), &globals, &args("1")).await;
+        result.unwrap();
+        let ids: Vec<&str> = out.lines().filter_map(|l| l.split('\t').next()).collect();
+        assert_eq!(ids, ["2", "3"], "{out}");
+        // The walk read past the repeat to the third distinct thread, which is how it knows.
+        let pages = t::calls(&fake, "GET", "/api/v1/notifications");
+        assert!(pages.iter().any(|c| c.query_param("page") == Some("2")), "{pages:?}");
+    }
+}
