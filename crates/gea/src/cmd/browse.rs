@@ -203,7 +203,7 @@ pub(crate) fn open_or_print(rt: &Runtime, url: &str, no_browser: bool) -> Result
     use std::io::Write;
     if no_browser {
         // stdout, with a newline: this is the command's *result*, meant for `$(…)`.
-        let mut out = std::io::stdout().lock();
+        let mut out = crate::output::stdout();
         writeln!(out, "{url}")?;
         out.flush()?;
         return Ok(());
