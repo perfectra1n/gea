@@ -1,13 +1,12 @@
 //! `gea auth logout` — forget a credential, from wherever it is.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 
 use super::common::{self, Setup};
 use crate::args::YesArg;
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -66,17 +65,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         )));
     }
 
-    let mut out = support::writer(globals)?;
+    let mut out = Emit::plain(globals);
     if removed {
-        writeln!(out, "Logged {login} out of {key}")?;
+        out.line(&format!("Logged {login} out of {key}"))?;
     } else {
         // Idempotent on purpose: `auth logout` in a teardown script must not fail because an
         // earlier run already did the job.
-        writeln!(out, "No login {login} was recorded for {key}; nothing to remove")?;
+        out.line(&format!("No login {login} was recorded for {key}; nothing to remove"))?;
     }
     if host_gone {
-        writeln!(out, "{key} had no other logins and was removed from hosts.toml")?;
+        out.line(&format!("{key} had no other logins and was removed from hosts.toml"))?;
     }
-    out.flush()?;
     Ok(())
 }

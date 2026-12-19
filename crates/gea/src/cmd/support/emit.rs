@@ -207,6 +207,18 @@ impl Emit<'static> {
         }))
     }
 
+    /// The output channel of a command that never looks at the output flags
+    /// ([`FieldTable::Ignored`]): its human output goes to `--output` or stdout, and nothing is
+    /// listed or refused. For a leaf whose output is a confirmation or a generated text.
+    pub fn plain(globals: &GlobalOpts) -> Self {
+        Emit {
+            term: Term::piped(),
+            triad: Box::default(),
+            machine_flag: globals.machine_flag(),
+            dest: Dest::sink(Sink::Output(globals.output.clone())),
+        }
+    }
+
     /// Attach the terminal the human view is drawn for (`rt.term()`).
     #[must_use]
     pub fn bind(mut self, term: &Term) -> Self {
@@ -408,13 +420,25 @@ impl<'a> Emit<'a> {
     /// someone redirected would corrupt a byte-for-byte comparison. Refused under machine
     /// output, like [`Emit::line`].
     pub fn text(&mut self, body: &str) -> Result<()> {
+        self.render_text(|out| out.write_all(body.as_bytes()))
+    }
+
+    /// [`Emit::text`] for a renderer that writes into an [`std::io::Write`] (a man page, a
+    /// completion script, a multi-section report) rather than returning a string.
+    pub fn render_text(
+        &mut self,
+        render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<()> {
         if self.machine() {
             return Err(usage(format!(
                 "this command returns plain text, so {} has nothing to work on; drop it",
                 self.machine_flag
             )));
         }
-        self.write_bytes(body.as_bytes())
+        let out = open(&mut self.dest)?;
+        render(out)?;
+        out.flush()?;
+        Ok(())
     }
 
     /// A one-line confirmation or hint, on stderr, terminal only.
