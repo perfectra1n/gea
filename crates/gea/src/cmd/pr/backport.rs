@@ -20,6 +20,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::config::HostKey;
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx, PushSpec};
 use gitea_core::error::{StepFailure, TargetsPhase};
 use gitea_core::types::RepoSlug;
@@ -202,7 +203,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                     // reached are named, before the conflict ends the command (exit 1).
                     back.armed = false;
                     show_opened(emit, &opened)?;
-                    let again = Again { n, globals, args };
+                    let again = Again { n, host: rt.host(), slug: &found.slug, args };
                     return Err(kept_conflict(&again, said, &failed, &targets[i + 1..]));
                 }
                 failed.push((to.clone(), conflicted(said)));
@@ -251,18 +252,22 @@ fn kept_conflict(
 }
 
 /// The command that backports the targets a kept conflict never reached: the same pull request,
-/// with the `--host` and `-R` (when given), `-m` and `--keep` this run was given, every value
-/// shell-quoted.
+/// with the `-m` and `--keep` this run was given, and the `--host` and `-R` that reach its
+/// repository from where the command runs (a pull request named by URL, or with `-R`, can live
+/// in another), every value shell-quoted.
 struct Again<'a> {
     n: i64,
-    globals: &'a GlobalOpts,
+    /// The instance, as saved, which the command names with `--host`.
+    host: &'a HostKey,
+    /// The pull request's repository, which the command names with `-R`.
+    slug: &'a RepoSlug,
     args: &'a Args,
 }
 
 impl Again<'_> {
     fn command(&self, targets: &[String]) -> String {
         let quote = gitea_core::dry_run::shell_word;
-        let mut words = vec![format!("gea pr backport {}", self.n)];
+        let mut words = vec![format!("pr backport {}", self.n)];
         words.extend(targets.iter().map(|t| format!("--to {}", quote(t))));
         if let Some(m) = &self.args.milestone {
             words.push(format!("-m {}", quote(m)));
@@ -270,14 +275,11 @@ impl Again<'_> {
         if self.args.keep {
             words.push("--keep".to_owned());
         }
-        // `--host` too, or the pasted command reaches whichever host its shell's context does.
-        if let Some(host) = &self.globals.host {
-            words.push(format!("--host {}", quote(host)));
-        }
-        if let Some(repo) = &self.globals.repo {
-            words.push(format!("-R {}", quote(&repo.to_string())));
-        }
-        words.join(" ")
+        gitea_core::error::render::command(
+            &words.join(" "),
+            Some(&self.host.to_string()),
+            Some(self.slug),
+        )
     }
 }
 
@@ -774,12 +776,9 @@ mod tests {
         }
         let argv = ["x", "42", "--to", "release/1", "-m", "v 1.0", "--keep"];
         let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
-        let globals = GlobalOpts {
-            repo: "o/r".parse().ok(),
-            host: Some("git.work.example".to_owned()),
-            ..GlobalOpts::default()
-        };
-        let again = Again { n: 42, globals: &globals, args: &args };
+        let host = gitea_core::config::HostKey::parse("git.work.example").unwrap();
+        let slug = RepoSlug::new("o", "r");
+        let again = Again { n: 42, host: &host, slug: &slug, args: &args };
         let said = "cherry-picking to release/1 conflicts".to_owned();
         let e = kept_conflict(&again, said, &failed, &skipped);
         assert_eq!(e.exit_code(), 1);
