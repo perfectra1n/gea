@@ -142,10 +142,15 @@ async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
     Ok(())
 }
 
-/// Gitea's answer to an id that is not the account's key: a 404 (no such key) or a 403 (another
-/// account's).
+/// Gitea's answer to an id that is not the account's key: a 404 (no such key) or the 403 that
+/// says the key is another account's. Any other 403 (not a site administrator, say) is not.
 fn refused_as_not_theirs(e: &Error) -> bool {
-    e.is_not_found() || matches!(e.kind(), ErrorKind::Forbidden { .. })
+    match e.kind() {
+        ErrorKind::Forbidden { server_message } => {
+            server_message.contains("do not have access to this key")
+        }
+        _ => e.is_not_found(),
+    }
 }
 
 /// "SSH key laptop (id 4) of ada", for the confirmation and the note. The title is the server's
@@ -212,6 +217,27 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/keys/4").len(), 1);
+    }
+
+    /// A 403 that is not about the key (not a site administrator) is left as it is, not
+    /// reported as a missing key.
+    #[test]
+    fn a_403_for_not_being_an_admin_is_not_a_missing_key() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/users/ada/keys", t::one_page(KEYS));
+        let fake = Arc::new(t::on(
+            fake,
+            "DELETE",
+            "/api/v1/admin/users/ada/keys/4",
+            Canned::json(403, r#"{"message":"user must be site admin"}"#),
+        ));
+        let (result, _) = t::run_captured(
+            &["admin", "user", "key", "delete", "ada", "4", "--yes"],
+            fake,
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        // Explained as the admin requirement it is, not as a missing key.
+        assert!(!matches!(e.kind(), gitea_core::ErrorKind::ResourceNotFound { .. }), "{e:?}");
     }
 
     /// **Security.** A key's title is chosen by its owner; an escape sequence in it must not

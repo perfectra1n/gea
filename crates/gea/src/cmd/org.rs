@@ -485,13 +485,26 @@ async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> bool {
     }
 }
 
-/// A 403 on someone else's membership, explained (never called for your own). Anything else, and a withheld dry-run write,
-/// passes through unchanged.
+/// A 403 on someone else's membership, explained (never called for your own). Anything else,
+/// and a withheld dry-run write, passes through unchanged. An older Gitea lets only the member
+/// change it, and says so ("Cannot publicize another member"); a current one also lets an owner
+/// of the organization or a site administrator.
 fn who_can_change(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gitea_core::Error {
     if gitea_core::dry_run::withheld(&e) {
         return e;
     }
     match e.kind() {
+        gitea_core::error::ErrorKind::Forbidden { server_message }
+            if server_message.contains("another member") =>
+        {
+            let hint = format!(
+                "only {who} can {verb} their own membership on this Gitea; ask them to run `gea \
+                 org member {verb} {org_q}`",
+                who = defang_line(user),
+                org_q = shell_word(org),
+            );
+            e.with_hint(hint)
+        }
         gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
             "only {who}, an owner of {org_shown} or a site administrator can {verb} {who}'s \
              membership; ask one of them to run `gea org member {verb} {org_q} {user_q}`",
@@ -660,8 +673,8 @@ mod tests {
         assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(
-            hint.contains("only bob, an owner of acme or a site administrator can publicize")
-                && hint.contains("`gea org member publicize acme bob`"),
+            hint.contains("only bob can publicize their own membership")
+                && hint.contains("`gea org member publicize acme`"),
             "{hint}"
         );
     }
