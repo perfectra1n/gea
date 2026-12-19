@@ -339,12 +339,13 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => FieldTable::Local(LIST_FIELDS),
         Cmd::View(_) => FieldTable::Local(BOARD_FIELDS),
+        // Each says what it did in one line, which no filter can work on.
         Cmd::Create(_)
         | Cmd::Close(_)
         | Cmd::Reopen(_)
         | Cmd::Delete(_)
         | Cmd::Column(_)
-        | Cmd::Card(_) => FieldTable::Ignored,
+        | Cmd::Card(_) => FieldTable::Prose("this command prints a confirmation, not a document"),
     }
 }
 
@@ -354,10 +355,6 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.cmd))? else {
         return Ok(());
     };
-    // The output flags are checked before anything is sent: several of these commands write and
-    // then print what they wrote, and a bare `--csv` refused after the write would be a change
-    // made by a command that then exits 2.
-    crate::cmd::support::machine::Triad::untabled(globals)?;
     let rt = Runtime::new(globals)?;
     let api = Api::new(rt.client().clone());
     let mut emit = emit.bind(rt.term());
@@ -378,14 +375,13 @@ async fn dispatch(
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
             let made =
                 ops::create(api, &scope, &a.title, &a.description, a.template.as_str()).await?;
-            println!("✓ created board {:?} (id {})", made.title, made.id);
-            Ok(())
+            emit.line(&format!("✓ created board {:?} (id {})", made.title, made.id))
         }
-        Cmd::Close(a) => set_state(rt, globals, api, a, true, "closed").await,
-        Cmd::Reopen(a) => set_state(rt, globals, api, a, false, "reopened").await,
-        Cmd::Delete(a) => cmd_delete(rt, globals, api, a).await,
-        Cmd::Column(c) => cmd_column(rt, globals, api, c).await,
-        Cmd::Card(c) => cmd_card(rt, globals, api, c).await,
+        Cmd::Close(a) => set_state(rt, globals, api, a, true, "closed", emit).await,
+        Cmd::Reopen(a) => set_state(rt, globals, api, a, false, "reopened", emit).await,
+        Cmd::Delete(a) => cmd_delete(rt, globals, api, a, emit).await,
+        Cmd::Column(c) => cmd_column(rt, globals, api, c, emit).await,
+        Cmd::Card(c) => cmd_card(rt, globals, api, c, emit).await,
     }
 }
 
@@ -461,15 +457,21 @@ async fn set_state(
     a: &NameArgs,
     closed: bool,
     said: &str,
+    emit: &mut Emit<'_>,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
     let found = ops::find(api, &scope, &a.title, a.id).await?;
     ops::set_state(api, &scope, found.id, closed).await?;
-    println!("✓ {said} board {:?}", found.title);
-    Ok(())
+    emit.line(&format!("✓ {said} board {:?}", found.title))
 }
 
-async fn cmd_delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &DeleteArgs) -> Result<()> {
+async fn cmd_delete(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    a: &DeleteArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
     let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
@@ -480,8 +482,7 @@ async fn cmd_delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &DeleteArg
         &format!("delete board {:?} and its columns", found.title),
     )?;
     ops::delete(api, &scope, found.id).await?;
-    println!("✓ deleted board {:?}", found.title);
-    Ok(())
+    emit.line(&format!("✓ deleted board {:?}", found.title))
 }
 
 /// The board a column command names, read whole.
@@ -503,14 +504,19 @@ fn new_column_colour(a: &ColumnAddArgs) -> Option<&HexColor> {
     a.color.as_ref().and_then(ColorEdit::color)
 }
 
-async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd) -> Result<()> {
+async fn cmd_column(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    c: &ColumnCmd,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     match c {
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
             let found = ops::find(api, &scope, &a.project, None).await?;
             ops::add_column(api, &scope, found.id, &a.title, new_column_colour(a)).await?;
-            println!("✓ added column {:?} to {:?}", a.title, found.title);
-            Ok(())
+            emit.line(&format!("✓ added column {:?} to {:?}", a.title, found.title))
         }
         ColumnCmd::Edit(a) => {
             // Nothing to change is a usage error before any request, the rule every other edit
@@ -523,8 +529,7 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
             let column = ops::column_of(&board, &a.column)?;
             let (title, color) = (a.title.as_deref(), a.color.as_ref());
             ops::edit_column(api, &scope, board.id, column, title, color).await?;
-            println!("✓ updated column {:?} on {:?}", a.column, board.title);
-            Ok(())
+            emit.line(&format!("✓ updated column {:?} on {:?}", a.column, board.title))
         }
         ColumnCmd::Move(a) => {
             let (scope, board) =
@@ -541,8 +546,7 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
             };
             let ordered = ops::reordered(&board.columns, moving, to)?;
             ops::reorder_columns(api, &scope, board.id, &ordered).await?;
-            println!("✓ moved column {:?} on {:?}", a.column, board.title);
-            Ok(())
+            emit.line(&format!("✓ moved column {:?} on {:?}", a.column, board.title))
         }
         ColumnCmd::Delete(a) => {
             let (scope, board) =
@@ -559,13 +563,18 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
                 &format!("delete column {:?} from {:?}", a.column, board.title),
             )?;
             ops::delete_column(api, &scope, board.id, column).await?;
-            println!("✓ deleted column {:?}", a.column);
-            Ok(())
+            emit.line(&format!("✓ deleted column {:?}", a.column))
         }
     }
 }
 
-async fn cmd_card(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &CardCmd) -> Result<()> {
+async fn cmd_card(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    c: &CardCmd,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     match c {
         CardCmd::Add(a) => {
             let (scope, board) =
@@ -576,8 +585,7 @@ async fn cmd_card(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &CardCmd) ->
                 None => ops::default_column(&board)?,
             };
             ops::add_card(api, &scope, board.id, column, issue).await?;
-            println!("✓ put #{} on {:?}", a.issue, board.title);
-            Ok(())
+            emit.line(&format!("✓ put #{} on {:?}", a.issue, board.title))
         }
         CardCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
@@ -587,8 +595,7 @@ async fn cmd_card(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &CardCmd) ->
             let board = locate(api, &scope, a.project.as_deref(), issue).await?;
             let column = ops::column_of(&board, &a.to)?;
             ops::move_card(api, &scope, board.id, column, issue).await?;
-            println!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title);
-            Ok(())
+            emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
         }
     }
 }
@@ -816,6 +823,76 @@ mod tests {
             testing::checkout,
         );
         insta::assert_snapshot!(report);
+    }
+
+    /// Every board mutation confirms on stdout, so the line lands in `--output` like any other
+    /// output; and since a confirmation is not a document, `--json`/`--jq`/`--template` are
+    /// refused before anything is sent rather than silently ignored.
+    #[test]
+    fn a_mutation_confirms_on_stdout_and_refuses_machine_flags_before_sending() {
+        use std::sync::Arc;
+        let reads = [
+            ("/api/v1/repos/o/r/projects", r#"[{"id":7,"title":"B","state":"open"}]"#),
+            (
+                "/api/v1/repos/o/r/projects/7/columns",
+                r#"[{"id":11,"title":"Todo","sorting":1,"default":true},
+                    {"id":12,"title":"Done","sorting":2,"default":false}]"#,
+            ),
+            ("/api/v1/repos/o/r/projects/7/columns/11/issues", "[]"),
+            ("/api/v1/repos/o/r/projects/7/columns/12/issues", r#"[{"id":4,"number":4}]"#),
+            ("/api/v1/repos/o/r/issues/4", r#"{"id":4,"number":4,"title":"t"}"#),
+        ];
+        let mut fake = gitea_core::http::FakeTransport::new()
+            .fallback(gitea_core::http::transport::Canned::json(200, r#"{"id":7,"title":"B"}"#));
+        for (path, body) in reads {
+            fake = testing::on(fake, "GET", path, testing::one_page(body));
+        }
+        let fake = Arc::new(fake);
+        let r = ["-R", "o/r"];
+        let line = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter().copied().chain(r.iter().copied()).collect()
+        };
+        let runs = [
+            line(&["project", "create", "B"]),
+            line(&["project", "close", "B"]),
+            line(&["project", "reopen", "B"]),
+            line(&["project", "delete", "B", "--yes"]),
+            line(&["project", "column", "add", "B", "Later"]),
+            line(&["project", "column", "edit", "B", "Done", "--title", "Shipped"]),
+            line(&["project", "column", "move", "B", "Done", "--first"]),
+            line(&["project", "column", "delete", "B", "Done", "--yes"]),
+            line(&["project", "card", "add", "4", "--project", "B"]),
+            line(&["project", "card", "move", "4", "--project", "B", "--to", "Todo"]),
+            line(&["project", "create", "B", "--json"]),
+            line(&["project", "close", "B", "--json", "id"]),
+            line(&["project", "card", "move", "4", "--to", "Todo", "--jq", "."]),
+            line(&["project", "delete", "B", "--yes", "--template", "{{.}}"]),
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        let report = testing::output_report(&runs[..10], &fake, testing::checkout);
+        insta::assert_snapshot!(report);
+
+        let writes = |f: &gitea_core::http::FakeTransport| {
+            f.calls().into_iter().filter(|c| c.method != *"GET").count()
+        };
+        let before = writes(&fake);
+        let refused = testing::output_report(&runs[10..], &fake, testing::checkout);
+        assert_eq!(writes(&fake), before, "a refused flag must not let a write through");
+        assert_eq!(refused.matches("-> exit 2:").count(), 4, "{refused}");
+        assert!(!refused.contains('✓'), "{refused}");
+
+        // `--output` receives the confirmation.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("out.txt");
+        let path_arg = path.to_str().expect("a UTF-8 path");
+        let (result, stdout) = testing::run_captured(
+            &["project", "close", "B", "-R", "o/r", "--output", path_arg],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        result.expect("close succeeds");
+        assert_eq!(stdout, "");
+        assert_eq!(std::fs::read_to_string(&path).expect("written"), "✓ closed board \"B\"\n");
     }
 
     /// Bug this prevents: `--json titel` printing `[{},{}]` — a board list with nothing in it —
