@@ -1,0 +1,388 @@
+//! `gea commit`, whole command lines against a fake server.
+
+use std::sync::Arc;
+
+use gitea_core::context::git::FakeGit;
+use gitea_core::error::{CheckSubject, ErrorKind};
+use gitea_core::http::FakeTransport;
+use gitea_core::http::transport::Canned;
+
+use crate::cmd::support::testing as t;
+
+const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
+const PARENT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn commit_json() -> String {
+    format!(
+        r#"{{"sha":"{SHA}","html_url":"https://forge.test/o/r/commit/{SHA}","created":"2026-01-02T03:04:05Z","author":{{"login":"alice"}},"commit":{{"message":"Add the thing\n\nWhy it matters.","author":{{"name":"Alice","email":"alice@example.org","date":"2026-01-02T03:04:05Z"}},"committer":{{"name":"Alice","email":"alice@example.org"}},"verification":{{"verified":false,"reason":"gpg.error.not_signed_commit","signature":""}}}},"parents":[{{"sha":"{PARENT}"}}],"stats":{{"additions":3,"deletions":1,"total":4}},"files":[{{"filename":"src/a.rs","status":"modified"}}]}}"#
+    )
+}
+
+/// [`commit_json`] without its date: a list shows it as "N months ago", which no snapshot can pin.
+fn listed_json() -> String {
+    commit_json().replace(r#""created":"2026-01-02T03:04:05Z","#, "")
+}
+
+fn status_json(states: &[(&str, &str)]) -> String {
+    let statuses: Vec<String> = states
+        .iter()
+        .enumerate()
+        .map(|(i, (ctx, st))| {
+            format!(
+                r#"{{"id":{i},"context":"{ctx}","status":"{st}","target_url":"https://ci.test/{ctx}"}}"#
+            )
+        })
+        .collect();
+    format!(r#"{{"sha":"{SHA}","state":"","statuses":[{}]}}"#, statuses.join(","))
+}
+
+/// A server knowing `main`, `feature` and the commit `SHA`.
+fn server(status: &str) -> FakeTransport {
+    let commit = commit_json();
+    let one = Canned::json(200, commit.clone());
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/settings/api",
+        Canned::json(200, r#"{"max_response_items":50}"#),
+    );
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/commits", move |c| {
+        t::paged(c, &format!("[{}]", listed_json()))
+    });
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/empty/commits", |c| t::paged(c, "[]"));
+    let fake = t::on(fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{SHA}"), one.clone());
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/main", one.clone());
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/f36d1a7", one);
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/git/commits/nope",
+        Canned::json(404, r#"{"message":"object does not exist"}"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        &format!("/api/v1/repos/o/r/git/commits/{SHA}.diff"),
+        Canned::text(200, "diff --git a/x b/x\n+contents\x1b]0;owned\x07\n"),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        &format!("/api/v1/repos/o/r/git/commits/{SHA}.patch"),
+        Canned::text(200, "From f36d1a7 Mon Sep 17 00:00:00 2001\n"),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/branches/feature",
+        Canned::json(200, format!(r#"{{"name":"feature","commit":{{"id":"{SHA}"}}}}"#)),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r",
+        Canned::json(200, r#"{"full_name":"o/r","default_branch":"feature"}"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/compare/main...feature",
+        Canned::json(200, format!(r#"{{"total_commits":1,"commits":[{}]}}"#, listed_json())),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/compare/feature...main",
+        Canned::json(200, r#"{"total_commits":0,"commits":[]}"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
+        Canned::json(200, status.to_owned()),
+    );
+    t::on(
+        fake,
+        "GET",
+        &format!("/api/v1/repos/o/r/commits/{SHA}/pull"),
+        Canned::json(
+            200,
+            r#"{"number":5,"title":"Add the thing","state":"closed","merged":true,"user":{"login":"alice"},"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature"},"base":{"ref":"main","label":"main"}}"#,
+        ),
+    )
+}
+
+fn fake(status: &str) -> Arc<FakeTransport> {
+    Arc::new(server(status))
+}
+
+fn green() -> String {
+    status_json(&[("ci/build", "success")])
+}
+
+/// Outside any checkout: the repository comes from `-R`.
+fn outside() -> FakeGit {
+    FakeGit::not_a_repo()
+}
+
+fn query_of(fake: &FakeTransport, path: &str) -> String {
+    let calls = t::calls(fake, "GET", path);
+    calls.first().map(|c| c.query.clone()).unwrap_or_else(|| panic!("no GET {path}"))
+}
+
+#[test]
+fn list_sends_ref_path_and_not_and_skips_costly_fields() {
+    let fake = fake(&green());
+    let (result, _) = t::run_captured(
+        &["commit", "list", "v1", "--path", "src", "--not", "v0"],
+        fake.clone(),
+        t::checkout,
+    );
+    result.unwrap();
+    let q = query_of(&fake, "/api/v1/repos/o/r/commits");
+    for want in ["sha=v1", "path=src", "not=v0", "stat=false", "files=false", "verification=false"]
+    {
+        assert!(q.contains(want), "{want} missing from {q}");
+    }
+}
+
+#[test]
+fn list_json_files_asks_for_files() {
+    let fake = fake(&green());
+    let (result, _) =
+        t::run_captured(&["commit", "list", "--json", "sha,files"], fake.clone(), t::checkout);
+    result.unwrap();
+    let q = query_of(&fake, "/api/v1/repos/o/r/commits");
+    assert!(q.contains("files=true") && q.contains("stat=false"), "{q}");
+}
+
+#[test]
+fn list_without_ref_in_a_checkout_uses_the_current_branch() {
+    let fake = fake(&green());
+    let (result, _) = t::run_captured(&["commit", "list"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert!(query_of(&fake, "/api/v1/repos/o/r/commits").contains("sha=feature"));
+}
+
+#[test]
+fn list_without_ref_outside_a_checkout_uses_the_server_default() {
+    let fake = fake(&green());
+    let (result, _) = t::run_captured(&["commit", "list", "-R", "o/r"], fake.clone(), outside);
+    result.unwrap();
+    let q = query_of(&fake, "/api/v1/repos/o/r/commits");
+    assert!(!q.contains("sha="), "{q}");
+}
+
+/// **D1, one table for every verb.** No REF in a checkout is the server's tip of the current
+/// branch; a REF is resolved by the server; outside a checkout (or for `-R`) it is the default
+/// branch's tip. `gea ci`'s "here" is the same rule (`support::resolve::here`).
+#[test]
+fn every_verb_resolves_no_ref_the_same_way() {
+    type Git = fn() -> FakeGit;
+    let cases: &[(&[&str], Git, &str)] = &[
+        (&["commit", "view"], t::checkout, "/api/v1/repos/o/r/branches/feature"),
+        (&["commit", "diff"], t::checkout, "/api/v1/repos/o/r/branches/feature"),
+        (&["commit", "status"], t::checkout, "/api/v1/repos/o/r/branches/feature"),
+        (&["commit", "view", "-R", "o/r"], outside, "/api/v1/repos/o/r"),
+        (&["commit", "status", "-R", "o/r"], outside, "/api/v1/repos/o/r"),
+        (&["commit", "view", "main"], t::checkout, "/api/v1/repos/o/r/git/commits/main"),
+        (&["commit", "status", "main"], t::checkout, "/api/v1/repos/o/r/git/commits/main"),
+    ];
+    for (argv, git, asked) in cases {
+        let fake = fake(&green());
+        let (result, _) = t::run_captured(argv, fake.clone(), *git);
+        result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert!(!t::calls(&fake, "GET", asked).is_empty(), "{argv:?}: {:?}", t::requests(&fake));
+    }
+}
+
+#[test]
+fn view_requests_files_stat_and_verification() {
+    let fake = fake(&green());
+    let (result, _) = t::run_captured(&["commit", "view", "main"], fake.clone(), t::checkout);
+    result.unwrap();
+    let q = query_of(&fake, "/api/v1/repos/o/r/git/commits/main");
+    assert!(q.contains("files=true") && q.contains("stat=true") && q.contains("verification=true"));
+    // One request for a typed REF: the view's own lookup resolves it.
+    assert_eq!(t::requests(&fake), ["GET /api/v1/repos/o/r/git/commits/main"]);
+}
+
+#[test]
+fn view_of_an_unknown_ref_is_not_found_naming_it() {
+    let fake = fake(&green());
+    let (result, _) = t::run_captured(&["commit", "view", "nope"], fake, t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5);
+    assert!(crate::cmd::support::resolve::is_missing(&err), "{err}");
+}
+
+#[test]
+fn diff_patch_requests_the_patch_route() {
+    let fake = fake(&green());
+    let (result, out) =
+        t::run_captured(&["commit", "diff", SHA, "--patch"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert!(out.starts_with("From f36d1a7"), "{out}");
+    assert_eq!(
+        t::calls(&fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{SHA}.patch")).len(),
+        1
+    );
+}
+
+/// The same defence as `pr diff`: a commit's diff is text its author chose.
+#[test]
+fn diff_defangs_escape_sequences() {
+    let fake = fake(&green());
+    let (result, out) = t::run_captured(&["commit", "diff", SHA], fake.clone(), t::checkout);
+    result.unwrap();
+    assert!(!out.contains('\x1b') && out.contains("^["), "{out:?}");
+    let (result, raw) =
+        t::run_captured(&["commit", "diff", SHA, "--allow-escape-sequences"], fake, t::checkout);
+    result.unwrap();
+    assert!(raw.contains('\x1b'), "{raw:?}");
+}
+
+#[test]
+fn compare_accepts_three_dots_and_two_positionals() {
+    use super::compare::CompareSpec;
+    let three = CompareSpec::parse(&["main...feat/x".to_owned()]).unwrap();
+    let two = CompareSpec::parse(&["main".to_owned(), "feat/x".to_owned()]).unwrap();
+    assert_eq!(three, two);
+    assert_eq!(three.basehead(), "main...feat/x");
+}
+
+#[test]
+fn compare_refuses_two_dots_before_any_request() {
+    let fake = fake(&green());
+    let (result, _) =
+        t::run_captured(&["commit", "compare", "main..feature"], fake.clone(), t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("BASE...HEAD"), "{err}");
+    assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
+    for bad in [&["a...-x"][..], &["main"][..], &["...b"][..]] {
+        let refs: Vec<String> = bad.iter().map(ToString::to_string).collect();
+        assert!(super::compare::CompareSpec::parse(&refs).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn commit_status_pending_exits_eight_and_names_commit_status() {
+    let fake = fake(&status_json(&[("ci/build", "pending"), ("lint", "success")]));
+    let (result, _) = t::run_captured(&["commit", "status", "main"], fake, t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 8);
+    let ErrorKind::ChecksPending { subject, .. } = err.kind() else { panic!("{err:?}") };
+    assert!(matches!(subject, CheckSubject::Commit { rev, .. } if rev == "main"), "{subject:?}");
+    let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(text.contains("gea commit status main"), "{text}");
+}
+
+#[test]
+fn commit_status_failed_exits_one() {
+    let fake = fake(&status_json(&[("ci/build", "failure"), ("lint", "pending")]));
+    let (result, _) = t::run_captured(&["commit", "status", "main"], fake, t::checkout);
+    assert_eq!(result.unwrap_err().exit_code(), 1);
+}
+
+#[test]
+fn commit_status_with_no_statuses_exits_zero_with_a_note() {
+    let fake = fake(&status_json(&[]));
+    let (result, out) = t::run_captured(&["commit", "status", "main"], fake, t::checkout);
+    result.unwrap();
+    assert_eq!(out, "", "no checks prints no table");
+}
+
+/// Here, the subject is the short SHA, so the advice can be typed back.
+#[test]
+fn commit_status_here_names_the_short_sha() {
+    let fake = fake(&status_json(&[("ci/build", "pending")]));
+    let (result, _) = t::run_captured(&["commit", "status"], fake, t::checkout);
+    let err = result.unwrap_err();
+    let ErrorKind::ChecksPending { subject, .. } = err.kind() else { panic!("{err:?}") };
+    assert!(matches!(subject, CheckSubject::Commit { rev, .. } if rev == "f36d1a7"), "{subject:?}");
+}
+
+#[test]
+fn commit_status_json_is_the_combined_status_and_keeps_the_exit_code() {
+    let fake = fake(&status_json(&[("ci/build", "failure")]));
+    let (result, out) =
+        t::run_captured(&["commit", "status", "main", "--json", "sha,statuses"], fake, t::checkout);
+    assert_eq!(result.unwrap_err().exit_code(), 1);
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["sha"], SHA);
+    assert_eq!(doc["statuses"][0]["context"], "ci/build");
+}
+
+fn expanding_checkout() -> FakeGit {
+    t::checkout().with_response(
+        gitea_core::context::git::GitOutput::success().with_stdout(format!("{SHA}\n")),
+    )
+}
+
+#[test]
+fn commit_pr_expands_a_short_sha_before_asking() {
+    let fake = fake(&green());
+    let (result, _) = t::run_captured(
+        &["commit", "pr", "f36d1a7", "--json", "number"],
+        fake.clone(),
+        expanding_checkout,
+    );
+    result.unwrap();
+    assert_eq!(t::requests(&fake), [format!("GET /api/v1/repos/o/r/commits/{SHA}/pull")]);
+}
+
+#[test]
+fn commit_pr_404_keeps_not_found_and_adds_the_hint() {
+    let fake = t::on(
+        server(&green()),
+        "GET",
+        &format!("/api/v1/repos/o/r/git/commits/{PARENT}"),
+        Canned::json(200, format!(r#"{{"sha":"{PARENT}"}}"#)),
+    );
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        &format!("/api/v1/repos/o/r/commits/{PARENT}/pull"),
+        Canned::json(404, r#"{"message":"pull request does not exist"}"#),
+    ));
+    let (result, _) = t::run_captured(&["commit", "pr", PARENT], fake, t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5);
+    let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(text.contains("gea commit view"), "{text}");
+    assert!(text.contains("pull request does not exist"), "the server's words stay: {text}");
+}
+
+/// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+#[test]
+fn every_leaf_in_every_output_mode() {
+    let fake = fake(&status_json(&[("ci/build", "success"), ("lint", "skipped")]));
+    let runs: &[&[&str]] = &[
+        &["commit", "list"],
+        &["commit", "list", "--json", "sha"],
+        &["commit", "list", "--jq", ".[].sha"],
+        &["commit", "list", "--json"],
+        &["commit", "list", "-R", "o/empty"],
+        &["commit", "list", "-R", "o/empty", "--json", "sha"],
+        &["commit", "view", "main"],
+        &["commit", "view", "main", "--json", "sha,stats"],
+        &["commit", "view", "main", "--jq", ".files[].filename"],
+        &["commit", "view", "--json"],
+        &["commit", "diff", SHA],
+        &["commit", "compare", "main...feature"],
+        &["commit", "compare", "main", "feature", "--json", "total_commits"],
+        &["commit", "compare", "feature...main"],
+        &["commit", "compare", "a...b", "--json"],
+        &["commit", "status", "main"],
+        &["commit", "status", "main", "--json", "state,sha"],
+        &["commit", "status", "--json"],
+        &["commit", "pr", SHA],
+        &["commit", "pr", SHA, "--json", "number,merged"],
+        &["commit", "pr", SHA, "--json"],
+    ];
+    insta::assert_snapshot!(t::output_report(runs, &fake, t::checkout));
+
+    let (printed, saved) = t::printed_and_saved(&["commit", "view", "main"], &fake, t::checkout);
+    assert_eq!(printed, saved);
+}

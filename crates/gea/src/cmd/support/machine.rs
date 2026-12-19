@@ -74,6 +74,12 @@ impl Triad {
         self.fields.is_some() || self.filter.is_some() || self.template.is_some()
     }
 
+    /// Whether the machine output will show the top-level `field`: named by `--json`/`--csv`, or
+    /// the whole document under a bare `--jq` or `--template`. False for the human view.
+    pub fn selects(&self, field: &str) -> bool {
+        self.is_explicit() && self.fields.as_ref().is_none_or(|f| f.iter().any(|n| n == field))
+    }
+
     /// Render one document through the pipeline.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<()> {
         self.pipeline().render(value, term, out)?;

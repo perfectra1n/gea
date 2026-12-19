@@ -11,8 +11,8 @@ use gitea_core::Result;
 use gitea_model::ChangedFile;
 
 use super::common;
-use crate::cmd::diff_view::sanitize;
 use crate::args::PrSelector;
+use crate::cmd::diff_view::sanitize;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;

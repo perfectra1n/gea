@@ -1,0 +1,122 @@
+//! `gea commit compare`.
+
+use clap::Args as ClapArgs;
+use gitea_core::error::Result;
+use gitea_core::http::encode;
+
+use crate::args::RevArg;
+use crate::cmd::support::{self, Emit, usage};
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+List the commits HEAD has that BASE has not, counted from their merge base.
+
+Give the two refs as BASE...HEAD (three dots, as Gitea's compare page does) or as two
+arguments. Two dots are refused: Gitea always compares from the merge base.
+
+  gea commit compare main...feature
+  gea commit compare v1.1.0 v1.2.0
+  gea commit compare main...feature --json total_commits
+  gea commit compare main...feature -w")]
+pub struct Args {
+    /// BASE...HEAD, or BASE and HEAD as two arguments
+    #[arg(value_name = "BASE...HEAD", num_args = 1..=2, required = true)]
+    pub refs: Vec<String>,
+
+    /// Open the comparison in a browser
+    #[arg(short = 'w', long)]
+    pub web: bool,
+}
+
+/// The two sides of a comparison, parsed before the runtime starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareSpec {
+    /// What HEAD is compared against.
+    pub base: RevArg,
+    /// What has the commits being listed.
+    pub head: RevArg,
+}
+
+impl CompareSpec {
+    /// `["BASE...HEAD"]` or `["BASE", "HEAD"]`. `BASE..HEAD` is a usage error naming the
+    /// three-dot form, because Gitea has no two-dot comparison and silently giving the three-dot
+    /// answer to a two-dot question is how a review misses commits.
+    pub fn parse(refs: &[String]) -> Result<Self> {
+        let rev = |s: &str| s.parse::<RevArg>().map_err(gitea_core::Error::from);
+        match refs {
+            [one] => {
+                if let Some((base, head)) = one.split_once("...") {
+                    return Ok(Self { base: rev(base)?, head: rev(head)? });
+                }
+                if one.contains("..") {
+                    return Err(usage(format!(
+                        "{one} is a two-dot range; use BASE...HEAD, because Gitea compares from \
+                         the merge base"
+                    )));
+                }
+                Err(usage(format!("{one} is one ref; pass BASE...HEAD, or BASE and HEAD")))
+            }
+            [base, head] => Ok(Self { base: rev(base)?, head: rev(head)? }),
+            _ => Err(usage("pass BASE...HEAD, or BASE and HEAD")),
+        }
+    }
+
+    /// The `{basehead}` the compare route and page take: `BASE...HEAD`.
+    pub fn basehead(&self) -> String {
+        format!("{}...{}", self.base, self.head)
+    }
+}
+
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    a: &Args,
+    spec: &CompareSpec,
+    emit: &mut Emit,
+) -> Result<()> {
+    let slug = rt.repo(globals)?.slug.clone();
+    if a.web {
+        // The page wants a branch's `/` as it is, like `pr create`'s compare link.
+        let tail = format!(
+            "{}...{}",
+            encode::path_like(spec.base.as_str()),
+            encode::path_like(spec.head.as_str())
+        );
+        let url = support::WebUrl::root(rt).repo(&slug).segment("compare").path(&tail);
+        return support::Interact::of(rt).open(&url);
+    }
+    let api = support::api(rt);
+    let q = gitea_client::query::RepoCompareDiffQuery {
+        files: Some(false),
+        verification: Some(false),
+        ..Default::default()
+    };
+    let compared = api.repo().compare_diff(&slug.owner, &slug.name, &spec.basehead(), &q).await?;
+    let term = *rt.term();
+    if !emit.machine() {
+        match compared.total_commits {
+            0 => support::note(
+                &term,
+                &format!("{} has no commits that {} has not", spec.head, spec.base),
+            ),
+            n => support::note(
+                &term,
+                &format!(
+                    "{n} commit{} in {} that {} has not",
+                    support::plural_s(u64::try_from(n).unwrap_or_default()),
+                    spec.head,
+                    spec.base
+                ),
+            ),
+        }
+    }
+    emit.one_text(&compared, |term| {
+        let mut table = crate::output::Table::new(term);
+        if !compared.commits.is_empty() {
+            super::table(&mut table, &compared.commits);
+        }
+        table.render_to_string()
+    })
+}

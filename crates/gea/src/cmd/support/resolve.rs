@@ -14,8 +14,8 @@ use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::context::{GitCtx, RepoSource};
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
-use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_core::types::ids::{LabelId, MilestoneId};
+use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
 
 use super::set_edit::{Compare, SetEdit};

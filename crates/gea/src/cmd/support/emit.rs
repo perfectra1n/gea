@@ -253,6 +253,13 @@ impl Emit {
         self.triad.is_explicit()
     }
 
+    /// Whether machine output will show the top-level `field` (always, under a bare `--jq` or
+    /// `--template`; never for the human view). Lets a command skip asking the server for a part
+    /// of the answer it costs to compute and nobody will see.
+    pub fn selects(&self, field: &str) -> bool {
+        self.triad.selects(field)
+    }
+
     /// A new [`Table`] carrying this command's terminal description.
     pub fn table(&self) -> Table {
         Table::new(&self.term)
