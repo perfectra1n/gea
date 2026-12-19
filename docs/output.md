@@ -101,6 +101,12 @@ A missing field evaluates to the empty string rather than erroring. Forgiving is
 
 `jaq` runs in-process, so **no `jq` binary is required**. Output rules match `jq`: a string result prints raw and unquoted, everything else prints as JSON, and multiple results print one per line. The filter is compiled once and reused across `--paginate` pages.
 
+## Several targets, one document
+
+A `close`, `reopen` or `delete` given several targets prints **one** JSON array under `--json`: each target's document, in the order the targets were given, once the last is done. `--jq`, `--template` and `--csv` see that array, as they see a list's, so `--jq '.[].number'` and `--jq length` work as they do on `list`. A script reads one document rather than one per target.
+
+With **one** target the output is that target's document, not an array of one, exactly as before the command took several. A target that failed has no entry: the array holds what succeeded, and the command then exits 1 naming each failure. When every target failed, nothing is printed on stdout. The human view is printed per target as each one is done.
+
 ## Pagination
 
 `--paginate` follows the collection to its last page; `--limit N` stops after N items in total, across all pages; `--slurp` (layer 1 only) wraps every page in one JSON array instead of printing each page's array in turn.

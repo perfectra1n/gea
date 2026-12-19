@@ -18,8 +18,10 @@
 //! for as a pipe is, whatever terminal the command runs on: `gea pr diff 5 --output fix.patch`
 //! is read by `git apply`, not by a person, so it gets no colour, padding or banner.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gitea_client::meta_types::FieldSpec as GenSpec;
 use gitea_core::error::Result;
@@ -164,8 +166,8 @@ enum Dest {
 }
 
 impl Dest {
-    fn sink(sink: Sink) -> Self {
-        Self::Lazy { sink, open: None }
+    fn shared(sink: Sink) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self::Lazy { sink, open: None }))
     }
 
     /// The terminal output written here is drawn for, on a command running on `console`: the
@@ -188,11 +190,14 @@ pub struct Emit {
     term: Term,
     /// The terminal the command runs on, which the stderr notes are for.
     console: Term,
-    /// Boxed: a compiled filter and template are large, and an `Emit` is moved around by value.
-    triad: Box<Triad>,
+    /// Shared, not copied: a compiled filter and template are large, an `Emit` is moved around by
+    /// value, and a document [`held`] for a plan's one array is printed through this triad.
+    triad: Rc<Triad>,
     /// The flag that asked for machine output, as typed, for a refusal to name.
     machine_flag: &'static str,
-    dest: Dest,
+    /// Shared with the documents [`held`] for a plan's one array, which are printed here after
+    /// the last target.
+    dest: Rc<RefCell<Dest>>,
 }
 
 impl Emit {
@@ -224,9 +229,9 @@ impl Emit {
             // Until `bind`: the plainest form, so nothing styled reaches an unknown destination.
             term: Term::piped(),
             console: Term::piped(),
-            triad: Box::new(triad),
+            triad: Rc::new(triad),
             machine_flag: globals.machine_flag(),
-            dest: Dest::sink(Sink::Output(globals.output.clone())),
+            dest: Dest::shared(Sink::Output(globals.output.clone())),
         }))
     }
 
@@ -237,9 +242,9 @@ impl Emit {
         Emit {
             term: Term::piped(),
             console: Term::piped(),
-            triad: Box::default(),
+            triad: Rc::default(),
             machine_flag: globals.machine_flag(),
-            dest: Dest::sink(Sink::Output(globals.output.clone())),
+            dest: Dest::shared(Sink::Output(globals.output.clone())),
         }
     }
 
@@ -248,15 +253,15 @@ impl Emit {
     #[must_use]
     pub fn bind(mut self, term: &Term) -> Self {
         self.console = *term;
-        self.term = self.dest.drawn_for(term);
+        self.term = self.dest.borrow().drawn_for(term);
         self
     }
 
     /// Write somewhere other than `--output`/stdout: a test's [`Sink::Buffer`].
     #[must_use]
     pub fn to(mut self, sink: Sink) -> Self {
-        self.dest = Dest::sink(sink);
-        self.term = self.dest.drawn_for(&self.console);
+        self.dest = Dest::shared(sink);
+        self.term = self.dest.borrow().drawn_for(&self.console);
         self
     }
 }
@@ -440,7 +445,8 @@ impl Emit {
                 self.machine_flag
             )));
         }
-        let out = open(&mut self.dest)?;
+        let mut dest = self.dest.borrow_mut();
+        let out = open(&mut dest)?;
         render(out)?;
         out.flush()?;
         Ok(())
@@ -469,22 +475,24 @@ impl Emit {
         note(&self.console, message);
     }
 
-    /// The pipeline half, with the borrows split by field: the compiled triad is read while the
-    /// destination is written.
+    /// The pipeline half: the document through the compiled triad to the destination, or, while
+    /// a plan acts on several targets, [`held`] to be printed with the others as one array.
     fn render_machine(&mut self, value: Value) -> Result<()> {
-        let Self { term, triad, dest, .. } = self;
-        triad.render(value, term, &mut open(dest)?)
+        let Some(value) = held::offer(value, self) else { return Ok(()) };
+        self.triad.render(value, &self.term, &mut open(&mut self.dest.borrow_mut())?)
     }
 
     fn write_table(&mut self, table: &Table) -> Result<()> {
-        let mut out = open(&mut self.dest)?;
+        let mut dest = self.dest.borrow_mut();
+        let mut out = open(&mut dest)?;
         table.render(&mut out)?;
         out.flush()?;
         Ok(())
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        let out = open(&mut self.dest)?;
+        let mut dest = self.dest.borrow_mut();
+        let out = open(&mut dest)?;
         out.write_all(bytes)?;
         out.flush()?;
         Ok(())
@@ -507,6 +515,100 @@ fn open(dest: &mut Dest) -> Result<&mut dyn Write> {
             };
             Ok(open.insert(writer).as_mut())
         }
+    }
+}
+
+/// The documents a command acting on several targets prints as **one** array.
+///
+/// Each target's step prints through [`Emit`] exactly as it does for a single target, so no
+/// group words its output twice; while a [`Plan`](super::targets::Plan) runs over several
+/// targets, the machine path holds each document here instead, and the plan prints them, in
+/// order, as one array through the same `--json`/`--jq`/`--template`/`--csv` pipeline once the
+/// last target is done. A script reads one JSON document, as it does from a list, rather than
+/// one per target. With one target nothing is held: the document is printed as it always was.
+pub(super) mod held {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gitea_core::error::Result;
+    use serde_json::Value;
+
+    use super::{Dest, Emit, Triad, open};
+    use crate::output::Term;
+
+    /// The documents held for one destination, with the triad and terminal to print them by.
+    struct Batch {
+        term: Term,
+        triad: Rc<Triad>,
+        dest: Rc<RefCell<Dest>>,
+        docs: Vec<Value>,
+    }
+
+    thread_local! {
+        /// `Some` while a plan over several targets runs: what it has held so far.
+        static HELD: RefCell<Option<Vec<Batch>>> = const { RefCell::new(None) };
+    }
+
+    /// Holding, from [`hold`] until [`Holding::print`]; dropped unprinted, what was held is
+    /// discarded rather than left for a later command.
+    #[must_use = "the held documents are printed by `print`"]
+    pub(in crate::cmd::support) struct Holding {
+        /// False for a plan inside another's: the outer one prints.
+        owner: bool,
+    }
+
+    /// Start holding the documents [`Emit`] would print.
+    pub(in crate::cmd::support) fn hold() -> Holding {
+        let owner = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let fresh = h.is_none();
+            if fresh {
+                *h = Some(Vec::new());
+            }
+            fresh
+        });
+        Holding { owner }
+    }
+
+    impl Holding {
+        /// Print what was held, one array per destination, and stop holding. Nothing at all
+        /// when no target printed a document (every one failed, or the command prints none).
+        pub(in crate::cmd::support) fn print(self) -> Result<()> {
+            if !self.owner {
+                return Ok(());
+            }
+            let batches = HELD.with(|h| h.borrow_mut().take()).unwrap_or_default();
+            for Batch { term, triad, dest, docs } in batches {
+                triad.render(Value::Array(docs), &term, &mut open(&mut dest.borrow_mut())?)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Holding {
+        fn drop(&mut self) {
+            if self.owner {
+                HELD.with(|h| h.borrow_mut().take());
+            }
+        }
+    }
+
+    /// `value`, back to be printed now, or `None` once it is held.
+    pub(super) fn offer(value: Value, emit: &Emit) -> Option<Value> {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let Some(batches) = h.as_mut() else { return Some(value) };
+            match batches.iter_mut().find(|b| Rc::ptr_eq(&b.dest, &emit.dest)) {
+                Some(batch) => batch.docs.push(value),
+                None => batches.push(Batch {
+                    term: emit.term,
+                    triad: Rc::clone(&emit.triad),
+                    dest: Rc::clone(&emit.dest),
+                    docs: vec![value],
+                }),
+            }
+            None
+        })
     }
 }
 

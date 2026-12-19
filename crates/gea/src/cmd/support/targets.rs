@@ -9,16 +9,23 @@
 //! 3. **Act on each in order** ([`Plan::run`]). A failure is reported on stderr as it happens and
 //!    the rest still run, because they were all checked and each is independent. A write that a
 //!    dry run withheld counts as done: it is what the preview asked for.
-//! 4. **Fail if any failed**: [`ErrorKind::TargetsFailed`], exit 1, listing each failure.
+//! 4. **Print one document**: under `--json`, `--jq`, `--template` or `--csv`, what each target
+//!    printed is printed once the last is done, as **one array**, in order, through the same
+//!    pipeline (`--jq '.[].number'` sees the array). A script reads one JSON document, as it does
+//!    from a list, rather than one per target. The human view is printed as each target goes.
+//! 5. **Fail if any failed**: [`ErrorKind::TargetsFailed`], exit 1, listing each failure, after
+//!    the array of what succeeded.
 //!
 //! With exactly one target every step is what the command did before it took several: the
-//! confirmation is the same fragment, the output is the same, and a failure is that target's own
-//! error, so `gea issue delete 9` on a missing issue still exits 5 and still names issue 9.
+//! confirmation is the same fragment, the output is the same (its document, not an array of
+//! one), and a failure is that target's own error, so `gea issue delete 9` on a missing issue
+//! still exits 5 and still names issue 9.
 
 use std::fmt::Display;
 
 use gitea_core::error::{Error, ErrorKind, Result};
 
+use super::emit::held;
 use super::interact::{self, Action};
 use crate::args::YesArg;
 
@@ -103,7 +110,8 @@ impl<T> Plan<T> {
     }
 
     /// Act on each target in order; `act` makes the change and prints what the command prints
-    /// for it.
+    /// for it. With several targets, the documents `act` prints through [`Emit`](super::Emit)
+    /// are printed as one array after the last ([`held`]).
     ///
     /// One closure rather than an act and a report, because both need the command's context
     /// (its client to act, its output to report) and two closures cannot hold it at once.
@@ -125,6 +133,7 @@ impl<T> Plan<T> {
                 None => Ok(()),
             };
         }
+        let holding = held::hold();
         let mut failed = Vec::new();
         for Target { label, value } in targets {
             match act(value).await {
@@ -137,6 +146,7 @@ impl<T> Plan<T> {
                 }
             }
         }
+        holding.print()?;
         if failed.is_empty() {
             Ok(())
         } else {
@@ -159,6 +169,7 @@ mod tests {
     use crate::cmd::support::testing::{self, BASE};
     use crate::cmd::support::{Emit, FieldTable};
     use crate::global::GlobalOpts;
+    use crate::output::Term;
 
     const ISSUE: &str = "/api/v1/repos/o/r/issues";
 
@@ -283,6 +294,109 @@ mod tests {
         let (ok, _) = delete(&api, &numbers(&[1]), &mut emit).await;
         ok.unwrap();
         assert_eq!(buf.text(), "Deleted issue #1 (issue 1)\n");
+    }
+
+    /// `delete`, printing each deleted issue as `issue delete` does: its document under
+    /// `--json`.
+    async fn delete_printing(api: &Api, raw: &[IssueIndex], emit: &mut Emit) -> Result<()> {
+        let plan = Plan::resolve(
+            raw,
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |i| i.number,
+        )
+        .await?;
+        plan.run_reporting(&mut |_| {}, async |issue| {
+            api.issue().delete("o", "r", issue.number.get()).await?;
+            emit.one_text(&issue, |_| format!("Deleted issue #{}\n", issue.number))
+        })
+        .await
+    }
+
+    const ISSUES: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_ISSUE);
+
+    /// Bug this prevents: `issue delete 1 3 --json number` printing one document per target,
+    /// two lines that are not one JSON document, so `| jq length` reads two inputs and a JSON
+    /// parser stops after the first. Several targets print one array, in order.
+    #[tokio::test]
+    async fn several_targets_print_one_array() {
+        let fake = forge(None, None);
+        let api = testing::api(fake.clone());
+        let (mut emit, buf) =
+            testing::buffered(&testing::json_globals("number,title"), ISSUES, &Term::piped());
+        delete_printing(&api, &numbers(&[1, 3]), &mut emit).await.unwrap();
+        assert_eq!(
+            buf.text(),
+            "[{\"number\":1,\"title\":\"issue 1\"},{\"number\":3,\"title\":\"issue 3\"}]\n"
+        );
+
+        // One target: its document, as before it could take several.
+        let (mut emit, buf) =
+            testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
+        delete_printing(&api, &numbers(&[2]), &mut emit).await.unwrap();
+        assert_eq!(buf.text(), "{\"number\":2}\n");
+    }
+
+    /// `--jq` and `--template` run once, on the array, as they do on a list; and a group that
+    /// prints through [`Emit::one`] (a milestone's table) is held the same way as one that prints
+    /// through [`Emit::one_text`].
+    #[tokio::test]
+    async fn the_filter_sees_the_one_array() {
+        let milestones = FieldTable::Model(gitea_client::fields::FIELDS_MILESTONE);
+        let globals = GlobalOpts { jq: Some(".[].title".into()), ..testing::json_globals("title") };
+        let (mut emit, buf) = testing::buffered(&globals, milestones, &Term::piped());
+        let titles = ["1.0", "2.0"];
+        let plan = Plan::resolve(&titles, async |t: &&str| Ok((*t).to_owned()), Clone::clone)
+            .await
+            .unwrap();
+        plan.run(async |title| {
+            let milestone = gitea_model::Milestone {
+                title: title.clone(),
+                ..gitea_model::Milestone::default()
+            };
+            emit.one(&milestone, |t| {
+                t.row([title]);
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(buf.text(), "1.0\n2.0\n");
+
+        let globals = GlobalOpts { jq: Some("length".into()), ..testing::json_globals("number") };
+        let fake = forge(None, None);
+        let api = testing::api(fake.clone());
+        let (mut emit, buf) = testing::buffered(&globals, ISSUES, &Term::piped());
+        delete_printing(&api, &numbers(&[1, 2, 3]), &mut emit).await.unwrap();
+        assert_eq!(buf.text(), "3\n");
+    }
+
+    /// A target that fails leaves the others' documents whole: the array of what succeeded is
+    /// printed, then the command fails for the one that did not.
+    #[tokio::test]
+    async fn a_failed_target_leaves_the_array_of_the_rest() {
+        let fake = forge(None, Some(2));
+        let api = testing::api(fake.clone());
+        let (mut emit, buf) =
+            testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
+        let e = delete_printing(&api, &numbers(&[1, 2, 3]), &mut emit).await.unwrap_err();
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(buf.text(), "[{\"number\":1},{\"number\":3}]\n");
+
+        // Nothing printed at all when every target failed, rather than an empty array that reads
+        // as "there was nothing to do".
+        let (mut emit, buf) =
+            testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
+        let plan =
+            Plan::resolve(&numbers(&[1, 3]), async |n: &IssueIndex| Ok(*n), |n| *n).await.unwrap();
+        let e = plan
+            .run_reporting(&mut |_| {}, async |n| {
+                let refused: Result<()> = Err(gitea_core::error::usage(format!("no {n}")));
+                refused?;
+                emit.one_text(&n, |_| String::new())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(buf.text(), "");
     }
 
     /// Bug this prevents: a dry run of several targets failing at the first withheld write, or
