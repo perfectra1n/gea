@@ -1,5 +1,135 @@
 # Changelog
 
+## [0.2.7](https://github.com/perfectra1n/gea/compare/v0.2.6...v0.2.7) (2026-12-19)
+
+
+### Features
+
+* **cli:** --page N on list commands ([3e98c15](https://github.com/perfectra1n/gea/commit/3e98c153859909c0588369e9b4af482d8e31bc6f))
+* **cli:** a global --dry-run that withholds every write a command would make ([29b3ddd](https://github.com/perfectra1n/gea/commit/29b3dddfc1034840f683bd517ed0473407a82d99))
+* **cli:** gea help &lt;topic&gt;, gea schema and gea man ([464f56a](https://github.com/perfectra1n/gea/commit/464f56a39eabb8555478c39e787a29dd49ca4f12))
+* **cli:** global --dry-run, --csv, --page, --no-input, --cwd, JSON errors, help topics, schema and man pages ([8528044](https://github.com/perfectra1n/gea/commit/85280446355ea9817057b757c7d3c0125d43680d))
+* **core:** a dry-run transport and git wrapper that withhold writes ([1adddd2](https://github.com/perfectra1n/gea/commit/1adddd2168604bac41268183e778389c7df2d315))
+* **output:** --csv renders the --json fields as CSV ([f07d093](https://github.com/perfectra1n/gea/commit/f07d0939d6a1f407364325a239364d4a47c777b2))
+
+
+### Bug Fixes
+
+* **api:** write paginated --csv under one header ([ae44259](https://github.com/perfectra1n/gea/commit/ae44259a7956d2181265bb9a2dfac1cdcb2f8dc2))
+* **auth:** honour --insecure-skip-tls-verify on every client, not only the runtime's ([bc5181c](https://github.com/perfectra1n/gea/commit/bc5181c4b6265481d1a4d2c04c0d49665a7badf0))
+* **auth:** one warning, on one line, when the credential helper cannot renew ([7e5eb51](https://github.com/perfectra1n/gea/commit/7e5eb514120e298c8e4c3d6e61071ee211486e60))
+* **cli:** a bare --json under --dry-run asks for the JSON report ([26046b9](https://github.com/perfectra1n/gea/commit/26046b983de2df0ceba105bcae208c2ecaf46022))
+* **cli:** a dry-run report that cannot be written fails, and a bad GEA_ERROR_FORMAT hides nothing ([dd35b47](https://github.com/perfectra1n/gea/commit/dd35b47df31018b23c9001755623250e9dae2ff2))
+* **cli:** a failed fetch inside a skipped page is an error, not an empty page ([223e81e](https://github.com/perfectra1n/gea/commit/223e81e9f3f18cbc1cc1fd786218aa4d6c9bce52))
+* **cli:** a refusal of machine output names the flag that was given ([228676b](https://github.com/perfectra1n/gea/commit/228676b57b6f5997ae84fbcde2abe0ed2e2e52d5))
+* **cli:** ask every question through the shared prompting gate ([b676990](https://github.com/perfectra1n/gea/commit/b6769900dffddf17d59ad3d7316fb72d565c3359))
+* **cli:** count the whole collection behind a --page, and say when a page is empty ([b277015](https://github.com/perfectra1n/gea/commit/b2770159eb56c1e45f90e1d35840c11d80bdc613))
+* **cli:** every GEA_ variable through one lookup that names what it found ([9610b75](https://github.com/perfectra1n/gea/commit/9610b75b43a623c9f187f1824d848d274e4b2c48))
+* **cli:** GITEA_INSTANCE_URL and GITEA_SERVER_URL are a last resort, not GITEA_HOST ([c2d4c4c](https://github.com/perfectra1n/gea/commit/c2d4c4cf466cbe9f52f1a011c9c17dd45b2886f2))
+* **cli:** keep a repeated form field in the JSON dry-run report ([8d31512](https://github.com/perfectra1n/gea/commit/8d3151251f0cc52f99def0f0402561bcf90fed4c))
+* **cli:** name --csv, not --json, when a --csv selection is refused ([ff34479](https://github.com/perfectra1n/gea/commit/ff344793c82609a0ec2d54e877bd2dbbeba7381a))
+* **cli:** one credential-free host resolution for the real run and its dry run ([bd27639](https://github.com/perfectra1n/gea/commit/bd2763939723e5996fbc6c4291476d772e6f64f5))
+* **cli:** one editor launcher, which an explicit --editor may always open ([d9133ac](https://github.com/perfectra1n/gea/commit/d9133acc73f864f8200ebc38476e59c724f79a10))
+* **cli:** one JSON contract for dry runs, and a git-version-aware fetch ([531159f](https://github.com/perfectra1n/gea/commit/531159fa06e2baeaf39236858518a8f815c7bf78))
+* **cli:** read a missing secret from a pipe, never from a terminal ([8b219e2](https://github.com/perfectra1n/gea/commit/8b219e28b46daa579503f5833a26eaaa45070ed0))
+* **cli:** read a piped password as one line, a piped secret to the end ([6bc0f9e](https://github.com/perfectra1n/gea/commit/6bc0f9e983b48303ff0f3c5d39476c7daf148032))
+* **cli:** read GEA_ERROR_FORMAT only for a failure that is printed ([44cd4aa](https://github.com/perfectra1n/gea/commit/44cd4aabcc3025fe6ff12262cc0b9650ed62a78e))
+* **cli:** refuse --web under --dry-run only where it opens a browser ([4ea9714](https://github.com/perfectra1n/gea/commit/4ea9714a2b635056c4e019500e4d5e101a777f0d))
+* **cli:** resolve a checkout path against --cwd exactly once ([2c51985](https://github.com/perfectra1n/gea/commit/2c51985890ac3862e281e4945ef3c07be158467b))
+* **cli:** resolve checkout paths against --cwd ([f24973e](https://github.com/perfectra1n/gea/commit/f24973ebaee2a9766f42a133f366c6c124dfe1be))
+* **cli:** say a dry run sent no write, not that it sent nothing ([6309520](https://github.com/perfectra1n/gea/commit/6309520199159d3751ff31391d32e774d6b21d56))
+* **cli:** settle round-eight review findings ([65a2a6a](https://github.com/perfectra1n/gea/commit/65a2a6af223acbff87ad3f97ded0825039e58ff3))
+* **cli:** settle round-eighteen review findings ([3f7793f](https://github.com/perfectra1n/gea/commit/3f7793f863733a5ba7a44fe74eb4b54a521d1d02))
+* **cli:** settle round-eleven review findings ([2d7b317](https://github.com/perfectra1n/gea/commit/2d7b31708278d4af5b815a9e09b8f84fe526ada9))
+* **cli:** settle round-fifteen review findings ([0008c8b](https://github.com/perfectra1n/gea/commit/0008c8bfb1915d370e922a2ea4c0a6ce2ed76892))
+* **cli:** settle round-fourteen review findings ([34f6978](https://github.com/perfectra1n/gea/commit/34f6978b1aef105a81e5e3c1d211e019a5b358a5))
+* **cli:** settle round-seven review findings on dry runs and redaction ([07068f1](https://github.com/perfectra1n/gea/commit/07068f19551e4916c5550172c0d6e55118fbaca2))
+* **cli:** settle round-seventeen review findings ([2eea9c1](https://github.com/perfectra1n/gea/commit/2eea9c139706ca4cfb363efb6c56340ce84c4d5b))
+* **cli:** settle round-six review findings on the global flags ([45eb991](https://github.com/perfectra1n/gea/commit/45eb991c2f2540ea7dc5f9ca206ccb46b1f0f897))
+* **cli:** settle round-sixteen review findings ([1ae7bfc](https://github.com/perfectra1n/gea/commit/1ae7bfc2de9e5bebe8bf660a2b22167cbcedf26a))
+* **cli:** settle round-ten review findings ([ce3898c](https://github.com/perfectra1n/gea/commit/ce3898cd3e7626921eb257a84a45e0bd474d20f2))
+* **cli:** settle round-thirteen review findings ([fd191d5](https://github.com/perfectra1n/gea/commit/fd191d50838cb547ce43fa9810f09c78b6c15863))
+* **cli:** settle round-twelve review findings ([03e9265](https://github.com/perfectra1n/gea/commit/03e9265c65ff55aeb06f12887244cb20e7ca087f))
+* **cli:** write drafts and editor buffers through one private-file helper ([6604f0b](https://github.com/perfectra1n/gea/commit/6604f0bdff3afb6d66ba80c7ca2f770401b1b1ed))
+* **cli:** write the editor's buffer to a new private file ([726b827](https://github.com/perfectra1n/gea/commit/726b82776a1def2429e542b96d725089c3277285))
+* **completion:** complete from the real command tree ([6572b32](https://github.com/perfectra1n/gea/commit/6572b329125c16dc8acaa6c1af7f2fdc934689f4))
+* **core:** one redaction rule for every request-body encoding ([9b02fd7](https://github.com/perfectra1n/gea/commit/9b02fd7d7436de78dfe4dc8d605dbc702f909407))
+* **core:** remote -v followed by a subcommand is not a read ([b788963](https://github.com/perfectra1n/gea/commit/b788963fd828d8fdcaae6d700d01eb70365d7010))
+* **core:** the dry-run git classifier allowlists options per subcommand ([176eba0](https://github.com/perfectra1n/gea/commit/176eba06988219b8f078e6d6acfe01661bf2fbce))
+* **git:** pass --insecure-skip-tls-verify to git subprocesses ([3070d62](https://github.com/perfectra1n/gea/commit/3070d6268b0cca111fce012f903377bd477c7264))
+* **git:** relax git for the instance's roots, not for collected URLs ([091dd2d](https://github.com/perfectra1n/gea/commit/091dd2d6809d021a235816a2169076ba8f831863))
+* **git:** relax TLS for the clone URL's origin too ([63fe220](https://github.com/perfectra1n/gea/commit/63fe220722b26ed27562e26a1a6fc496d7b180f7))
+* **git:** scope git's TLS relaxation to the instance and tell the credential helper ([21862d2](https://github.com/perfectra1n/gea/commit/21862d2faaa3b2c34d332d85c814a3cfbf646acf))
+* **http:** follow an https upgrade of the instance and explain refused redirects ([455b992](https://github.com/perfectra1n/gea/commit/455b99294796ac7aef53c076cca7f131637273a1))
+* **http:** match Policy::limited's hop count and keep https upgrades on their port ([e5ebebc](https://github.com/perfectra1n/gea/commit/e5ebebc019602dd7578243af6ea00c04078df5c8))
+* **output:** write a CSV cell a spreadsheet would run as text ([ddac827](https://github.com/perfectra1n/gea/commit/ddac8275741675f6e8fb71a6d78d17ed6e3940b9))
+* parity bug fixes (TLS skip flag, manually-merged commit, variable help, webhook auth header) ([f91131d](https://github.com/perfectra1n/gea/commit/f91131df187f554d2c27b0c3b81f9d68323d4ffb))
+* **pr:** expand an abbreviated --commit to the full id before a manual merge ([22fccce](https://github.com/perfectra1n/gea/commit/22fccce03e3e499987352ddd0ee4791e1c770ea6))
+* **pr:** fetch the head commit before judging a local branch after -d ([a5fab14](https://github.com/perfectra1n/gea/commit/a5fab14596f30912075fbc4630280d2850415373))
+* **pr:** keep a manual merge's outcome when -d cannot delete the head ([0c995a4](https://github.com/perfectra1n/gea/commit/0c995a4522a45c1f1ceda2a0de0dee4eb21c365b))
+* **pr:** match pr merge -s manually-merged to Gitea's manual path ([f99cabb](https://github.com/perfectra1n/gea/commit/f99cabb8453f9b6fe53461dfe492571f13577b98))
+* **pr:** prune only a same-repository head and call only short ids ambiguous ([ef2b32a](https://github.com/perfectra1n/gea/commit/ef2b32a700ae23551c9d490021ea08b02f6d31ca))
+* **pr:** refuse -d with manually-merged, always resolve --commit, keep unpushed local branches ([7bd410d](https://github.com/perfectra1n/gea/commit/7bd410d9b781ebd38fdab5bb1b7c6c3658012a0d))
+* **pr:** say nothing about a same-named branch outside a clone of the repository ([dd43896](https://github.com/perfectra1n/gea/commit/dd438961d82275383e05aea5a5c2201ab0489558))
+* **pr:** send the merge commit for -s manually-merged via --commit ([f91b503](https://github.com/perfectra1n/gea/commit/f91b50372e779f512a5c619825718a2fab5233b6))
+* **raw:** describe a dry run from the configuration, without a runtime ([e639b1c](https://github.com/perfectra1n/gea/commit/e639b1c162b9573ff3be4b64ccc0a790d9b5964e))
+* **raw:** mask form fields and non-JSON bodies in a dry-run record ([0b79507](https://github.com/perfectra1n/gea/commit/0b79507c40210190255b0f952bb4e9d880295fda))
+* **raw:** record a raw dry run like every other dry run ([f307299](https://github.com/perfectra1n/gea/commit/f30729979f3dd709ce0d5205189258ecd4630f02))
+* **runtime:** honour --insecure-skip-tls-verify instead of refusing it ([a41e82d](https://github.com/perfectra1n/gea/commit/a41e82db8b868695aee7afde9ed331f5168daf5d))
+* **secret:** preview secret set under --dry-run without asking for the value ([c7785e9](https://github.com/perfectra1n/gea/commit/c7785e93bc5fc7c49dfc51d0017ef06dad4b04d2))
+* **tls:** refuse cross-host redirects and unvouched helper relaxation ([7318345](https://github.com/perfectra1n/gea/commit/7318345bb05c8a40e3cb93fc2d33c6c723913366))
+* **tls:** relax git for exact URLs only and keep the credential helper verifying ([1a56f6e](https://github.com/perfectra1n/gea/commit/1a56f6e172b417c1634cb323fa6d7589fbc98f75))
+* **upgrade:** say that upgrade keeps verifying when given --insecure-skip-tls-verify ([6d1637c](https://github.com/perfectra1n/gea/commit/6d1637cc55e9128a75eb8886e6efaf806c9b9f56))
+* **variable:** stop calling variables secrets in --org/--user help ([0af9d91](https://github.com/perfectra1n/gea/commit/0af9d91e0b3116abfd8d0d542800f951081f0bb0))
+* **webhook:** confirm an empty Authorization header and re-enter a value ([c5208c7](https://github.com/perfectra1n/gea/commit/c5208c704acc6b2e0f8ebd5f54147e07942aeed1))
+* **webhook:** fetch the hook before prompting for its Authorization header ([635a93b](https://github.com/perfectra1n/gea/commit/635a93b8782314482b484af6df2dbe9bc10b2c6b))
+* **webhook:** require re-sending or clearing the Authorization header on edit ([567aad4](https://github.com/perfectra1n/gea/commit/567aad419bcde55fb9f5286197521f5530f1e015))
+
+
+### Code Refactoring
+
+* **issue:** ask the shared prompting gate instead of a private copy ([cbcd5f1](https://github.com/perfectra1n/gea/commit/cbcd5f16a4a39d3e454c5774aa83bc5126136cf3))
+* **output:** read the terminal environment through the one Env ([6c5422e](https://github.com/perfectra1n/gea/commit/6c5422e24f717702f5f1482f73afbab6372f735b))
+
+
+### Documentation
+
+* -d with manually-merged is refused; the TLS flag covers clone URLs ([6077e88](https://github.com/perfectra1n/gea/commit/6077e884b0fd95bb1ca10a506f2de636b3680df1))
+* describe pr merge -s manually-merged and --insecure-skip-tls-verify ([f78dd79](https://github.com/perfectra1n/gea/commit/f78dd79584ad406b11ae59c12aeef12a55178d86))
+* how commands inherit --dry-run, --csv, --page and --no-input ([3dbfcae](https://github.com/perfectra1n/gea/commit/3dbfcaef9a25495f2dc0061a509624b8196f0e58))
+
+
+### Tests
+
+* **cli:** bring two dry-run case comments up to date ([6f1b13c](https://github.com/perfectra1n/gea/commit/6f1b13c4e40a3cb653b009b65acb9d3ecfb27f58))
+* **cli:** dry-run cases for Actions and package commands ([4105732](https://github.com/perfectra1n/gea/commit/41057323716c274429f947b6af0bb95d87485916))
+* **cli:** dry-run cases for admin, org, user and the rest ([b2bcd8b](https://github.com/perfectra1n/gea/commit/b2bcd8b6e1031ef67068e0579721b2397b89f6c0))
+* **cli:** dry-run cases for issue and pr ([9d3faa7](https://github.com/perfectra1n/gea/commit/9d3faa700118c96c629d443624dcde4a4e586848))
+* **cli:** dry-run cases for repository commands ([dd58e0c](https://github.com/perfectra1n/gea/commit/dd58e0c8fc2a2ad9c50941a0c7e5b0b664f7c887))
+* **cli:** hold the paths main added to --dry-run ([32b24ad](https://github.com/perfectra1n/gea/commit/32b24ad978b31fb606605ad2c17463ef97decb2e))
+* **http:** close each connection in the redirect test server ([9eb5aa7](https://github.com/perfectra1n/gea/commit/9eb5aa774b8d30c861e6a9c9aa1195d637b80258))
+* **itest:** drive help, schema, man, --dry-run, --csv, --page and JSON errors live ([92bf460](https://github.com/perfectra1n/gea/commit/92bf4607fb7c14b38d1b39ec0d3fa5082d3f031d))
+
+
+### Continuous Integration
+
+* **renovate:** fix the preset name, run checks on every update, and keep releases to the shipped binary ([2586040](https://github.com/perfectra1n/gea/commit/2586040665a170739025b101444b37c759a26b5b))
+* **renovate:** hold actions back a fortnight, gate release-workflow actions, and fix the test-crate list ([6b4b1a6](https://github.com/perfectra1n/gea/commit/6b4b1a674fa3be2b45e1729f011c6837d3273828))
+* **renovate:** keep dependency bumps from cutting breaking or tooling-only releases ([d1f7b04](https://github.com/perfectra1n/gea/commit/d1f7b047be54eb23bfd1bdf423053606db1c1402))
+* **renovate:** keep human chores releasable, and name the test-only crates ([cf599b8](https://github.com/perfectra1n/gea/commit/cf599b87b98c31feeb1ae9d308b2a0e0154b8124))
+* **renovate:** let the CLI pin update, use the built-in toolchain manager, and type all Cargo updates alike ([65fcc9d](https://github.com/perfectra1n/gea/commit/65fcc9db25f87879dd4b42cf534959236217bdc7))
+* **renovate:** name the custom regex manager by its current id ([7134762](https://github.com/perfectra1n/gea/commit/71347621de7f32fb134bbc1e347c8f1592e747a0))
+* **renovate:** push with git, pin the CLI image by digest, and state commit types explicitly ([1957ef7](https://github.com/perfectra1n/gea/commit/1957ef730b78bac46c78ef1b682b6317ec9c61e6))
+* **renovate:** review every action update by hand, and dist-check dependency changes ([821fd38](https://github.com/perfectra1n/gea/commit/821fd384ec58152956e3bcc7ccbf89e2fbf5c041))
+* **renovate:** review lock file maintenance by hand, and commit under a dedicated author ([da02760](https://github.com/perfectra1n/gea/commit/da027602c6e6a0958417b750f3f5de293df6a3c9))
+* **renovate:** review policy and runner bumps by hand, and type every update by what it ships ([e5ca67d](https://github.com/perfectra1n/gea/commit/e5ca67d2d51f4dc9923553aec040cbc9beb3563e))
+* **renovate:** run Renovate from GitHub Actions on a schedule ([f4ff950](https://github.com/perfectra1n/gea/commit/f4ff95001c26fa2dedebf0affbeb0b231f7fd826))
+* **renovate:** run Renovate from GitHub Actions on a schedule ([beff791](https://github.com/perfectra1n/gea/commit/beff791e6460c38e3f77b643a1c8a5e43185b046))
+* **renovate:** settle round-eleven review findings ([bdacd0b](https://github.com/perfectra1n/gea/commit/bdacd0bf07fdae108c91ef8406ef725f35895c47))
+* **renovate:** settle round-thirteen review findings ([9edbd77](https://github.com/perfectra1n/gea/commit/9edbd7781b7c09b69fb8f894b4ddceffc14c75bb))
+* **renovate:** settle round-twelve review findings ([6c464b0](https://github.com/perfectra1n/gea/commit/6c464b045e1bf939876bf7316f59416c4c3b21a3))
+* **renovate:** wait three days on crates, and show release-only action bumps ([aa5108f](https://github.com/perfectra1n/gea/commit/aa5108f8868c757afb17836c3346daf928e7a572))
+
 ## [0.2.6](https://github.com/perfectra1n/gea/compare/v0.2.5...v0.2.6) (2026-12-12)
 
 
