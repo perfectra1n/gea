@@ -19,6 +19,8 @@
 //! `{workflow_id}` is `ci.yml`, not a number — unlike GitHub, where the same command takes
 //! either. `gea workflow run ci.yml` and `gea workflow run .gitea/workflows/ci.yml` both
 //! work: the path form is resolved against the discovered files and only the base name is sent.
+//! So does the workflow's display `name:` (`gea workflow run CI`), matched exactly or ignoring
+//! case; two files with the same name are refused with both listed.
 //!
 //! # `-f`, `-F`, and where `gh`'s `--json` went
 //!
@@ -44,6 +46,7 @@ use serde_json::Value;
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
+use crate::cmd::support::resolve::{Matching, Miss};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -121,7 +124,7 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
-    /// The workflow file: `ci.yml`, or its full path
+    /// The workflow: its file (`ci.yml`), its path, or its `name:`
     #[arg(value_name = "FILE")]
     pub file: String,
     /// Print the file itself instead of a summary
@@ -134,7 +137,7 @@ pub struct ViewArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct RunArgs {
-    /// The workflow file: `ci.yml`, or its full path
+    /// The workflow: its file (`ci.yml`), its path, or its `name:`
     #[arg(value_name = "FILE")]
     pub file: String,
     /// The ref to run on; defaults to the checked-out branch, else the default branch
@@ -153,7 +156,7 @@ pub struct RunArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ToggleArgs {
-    /// The workflow file: `ci.yml`, or its full path
+    /// The workflow: its file (`ci.yml`), its path, or its `name:`
     #[arg(value_name = "FILE")]
     pub file: String,
 }
@@ -313,7 +316,7 @@ async fn dispatch(
     let inputs = collect_inputs(args)?;
 
     // The file name, not a path and not an id: that is what the endpoint takes.
-    let entry = resolve_file(api, &slug, &args.file, None).await.ok();
+    let entry = best_effort(resolve_file(api, &slug, &args.file, None).await)?;
     let filename = match &entry {
         Some(e) => e.name.clone(),
         None => file_name(&args.file).to_owned(),
@@ -536,7 +539,7 @@ async fn toggle(
     enable: bool,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    let entry = resolve_file(api, &slug, &args.file, None).await.ok();
+    let entry = best_effort(resolve_file(api, &slug, &args.file, None).await)?;
     let filename = entry.map(|e| e.name).unwrap_or_else(|| file_name(&args.file).to_owned());
     let workflows = api.workflow();
     if enable {
@@ -620,8 +623,14 @@ async fn list_dir(
     Ok(entries.into_vec())
 }
 
-/// Turn what the user typed into the file we will act on.
-async fn resolve_file(
+/// Turn what the user typed into the file we will act on: its path, its file name, or its
+/// display `name:`.
+///
+/// A path or a file name is matched against the discovered files with no further request. Any
+/// other value is a display name: every file is read ([`read_all`]) and the one whose `name:` it
+/// is wins — exactly, else ignoring case — and several with that name are refused with their
+/// files listed, since only the file tells them apart.
+pub(crate) async fn resolve_file(
     api: &Api,
     slug: &RepoSlug,
     given: &str,
@@ -632,14 +641,53 @@ async fn resolve_file(
     if let Some(hit) = files.iter().find(|e| e.path == given || e.name == wanted) {
         return Ok(hit.clone());
     }
-    Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: Resource::Workflow,
-        id: given.to_owned(),
-        slug: Some(slug.clone()),
-        org: None,
-        // Discovered locally: there was no server reply to quote.
-        server_message: None,
-    }))
+    let not_found = || {
+        Error::new(ErrorKind::ResourceNotFound {
+            kind: Resource::Workflow,
+            id: given.to_owned(),
+            slug: Some(slug.clone()),
+            org: None,
+            // Discovered locally: there was no server reply to quote.
+            server_message: None,
+        })
+    };
+    if looks_like_file(given) {
+        return Err(not_found());
+    }
+    let parsed = read_all(api, slug, &files, git_ref).await?;
+    let named: Vec<(String, &ContentsResponse)> =
+        files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
+    match support::resolve::pick(&named, given, |(name, _)| name, Matching::IgnoreCase) {
+        Ok((_, entry)) => Ok((*entry).clone()),
+        Err(Miss::None { .. }) => Err(not_found()),
+        Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
+            "{} workflows in {slug} are named {given:?} ({}); pass the file name instead",
+            hits.len(),
+            hits.iter()
+                .map(|(name, e)| format!("{name} ({})", e.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// A workflow file for a command that can act on the name as typed when it cannot be read (no
+/// contents permission, a file since removed): the file when it was found, `None` otherwise — but
+/// an ambiguous display name is still refused, since acting on it would act on a guess.
+fn best_effort(found: Result<ContentsResponse>) -> Result<Option<ContentsResponse>> {
+    match found {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e) if matches!(e.kind(), ErrorKind::Usage(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Whether a workflow argument is a file (`ci.yml`, `.gitea/workflows/ci.yml`) rather than a
+/// workflow's display name. A file is what the Actions routes take, and the server knows the
+/// runs of a file that has since been removed, so a file is passed on even when no such file
+/// exists now.
+pub(crate) fn looks_like_file(given: &str) -> bool {
+    given.contains('/') || is_workflow_file(given)
 }
 
 /// Read a workflow file's text.
@@ -727,7 +775,7 @@ fn is_workflow_file(name: &str) -> bool {
     name.ends_with(".yml") || name.ends_with(".yaml")
 }
 
-fn file_name(given: &str) -> &str {
+pub(crate) fn file_name(given: &str) -> &str {
     given.rsplit('/').next().unwrap_or(given)
 }
 
@@ -768,6 +816,65 @@ mod tests {
             field: typed.iter().map(|s| (*s).to_owned()).collect(),
             input: input.map(str::to_owned),
         }
+    }
+
+    /// Two workflows, `ci.yml` named "CI" and `release.yml` and `nightly.yml` both named
+    /// "Release".
+    fn named_workflows() -> Arc<FakeTransport> {
+        let get = || "GET".parse().unwrap();
+        Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"},
+                            {"name":"nightly.yml","path":".gitea/workflows/nightly.yml","type":"file"},
+                            {"name":"release.yml","path":".gitea/workflows/release.yml","type":"file"}]"#,
+                    ),
+                )
+                .on(get(), "/api/v1/repos/o/r/raw/.gitea/workflows/ci.yml", Canned::text(200, "name: CI\non: push\n"))
+                .on(get(), "/api/v1/repos/o/r/raw/.gitea/workflows/nightly.yml", Canned::text(200, "name: Release\non: push\n"))
+                .on(get(), "/api/v1/repos/o/r/raw/.gitea/workflows/release.yml", Canned::text(200, "name: Release\non: push\n"))
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        )
+    }
+
+    /// `gea workflow view CI` and `gea run list -W CI`: the name the web UI shows reaches its
+    /// file, and a file name costs no read of any file.
+    #[tokio::test]
+    async fn a_display_name_resolves_to_its_file() {
+        let fake = named_workflows();
+        let api = api_for(fake.clone());
+        let slug = RepoSlug::new("o", "r");
+        assert_eq!(resolve_file(&api, &slug, "CI", None).await.unwrap().name, "ci.yml");
+        assert_eq!(resolve_file(&api, &slug, "ci", None).await.unwrap().name, "ci.yml");
+        let before = fake.call_count();
+        assert_eq!(resolve_file(&api, &slug, "ci.yml", None).await.unwrap().name, "ci.yml");
+        assert!(
+            fake.calls()[before..].iter().all(|c| !c.path.contains("/raw/")),
+            "a file name reads no file"
+        );
+        let err = resolve_file(&api, &slug, "gone.yml", None).await.unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+        let err = resolve_file(&api, &slug, "Deploy", None).await.unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_name_lists_candidates() {
+        let api = api_for(named_workflows());
+        let err = resolve_file(&api, &RepoSlug::new("o", "r"), "Release", None).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Release (nightly.yml)") && msg.contains("Release (release.yml)"),
+            "{msg}"
+        );
+        // And a command that would act on a guess refuses rather than falling back to the
+        // name as typed.
+        assert!(best_effort(Err(err)).is_err());
     }
 
     /// `list` must look in both directories Gitea reads, and must not fail because one of them is
