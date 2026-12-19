@@ -311,3 +311,42 @@ mod tests {
         assert_eq!(out, "repository\tada/widget\ntransfer\tnone pending\n");
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const PENDING: &str = r#"{"id":1,"name":"r","full_name":"o/r","repo_transfer":{"doer":{"id":1,"login":"o"},"recipient":{"id":2,"login":"acme"},"teams":[]}}"#;
+    const SETTLED: &str = r#"{"id":1,"name":"r","full_name":"acme/r"}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq` and bare `--json`, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r", Canned::json(200, PENDING));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/done", Canned::json(200, SETTLED));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/transfer", Canned::json(202, PENDING));
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/transfer/accept", Canned::json(202, SETTLED));
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/transfer/reject", Canned::json(200, SETTLED));
+
+        let runs: [&[&str]; 11] = [
+            &["transfer", "status"],
+            &["transfer", "status", "--json", "full_name"],
+            &["transfer", "status", "--jq", ".repo_transfer.recipient.login"],
+            &["transfer", "status", "--json"],
+            &["transfer", "status", "-R", "o/done"],
+            &["transfer", "start", "acme", "--yes"],
+            &["transfer", "start", "acme", "--yes", "--json", "full_name"],
+            &["transfer", "accept", "--yes"],
+            &["transfer", "accept", "--yes", "--jq", ".full_name"],
+            &["transfer", "reject", "--yes"],
+            &["transfer", "reject", "--yes", "--json", "full_name"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
