@@ -346,9 +346,11 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
-    let plan = Plan::resolve(&[a.name.as_str()], async |name: &&str| {
-        resolve::label(&cx.api, scope, name).await
-    })
+    let plan = Plan::resolve(
+        &[a.name.as_str()],
+        async |name: &&str| resolve::label(&cx.api, scope, name).await,
+        |label| label.id,
+    )
     .await?;
     plan.confirm(a.yes, |existing| {
         format!(

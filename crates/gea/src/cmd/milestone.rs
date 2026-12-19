@@ -290,9 +290,11 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 /// Every milestone named, looked up by title before any is changed.
 async fn titled(cx: &Cx, title: &str) -> Result<Plan<Milestone>> {
-    Plan::resolve(&[title], async |title: &&str| {
-        support::resolve::milestone(&cx.api, cx.repo()?, title).await
-    })
+    Plan::resolve(
+        &[title],
+        async |title: &&str| support::resolve::milestone(&cx.api, cx.repo()?, title).await,
+        |milestone| milestone.id,
+    )
     .await
 }
 

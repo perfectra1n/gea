@@ -531,13 +531,15 @@ async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 /// The plan for a state change. An issue number needs no lookup to be acted on: the write is
 /// what finds a missing one, so the request sequence stays one `PATCH` per issue.
 async fn numbered(number: &IssueIndex) -> Result<Plan<IssueIndex>> {
-    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n)).await
+    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n), |n| *n).await
 }
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let plan = Plan::resolve(std::slice::from_ref(&a.target.number), async |n: &IssueIndex| {
-        shared::get_issue(cx, *n).await
-    })
+    let plan = Plan::resolve(
+        std::slice::from_ref(&a.target.number),
+        async |n: &IssueIndex| shared::get_issue(cx, *n).await,
+        |issue| issue.number,
+    )
     .await?;
     let repo = cx.repo()?.to_string();
     plan.confirm(a.yes, |issue| {
