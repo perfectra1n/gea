@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
-use gitea_core::error::{Error, Result};
+use gitea_core::error::render::command_with;
+use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
 use gitea_core::types::{CommitSha, RepoSlug};
@@ -22,7 +23,7 @@ use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::transfer::{self, Holder, SaveArgs};
+use crate::cmd::support::transfer::{self, AttachmentName, Holder, SaveArgs};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -234,7 +235,7 @@ pub struct UploadArgs {
 
     /// Name the asset something other than the file's basename. Only with one file
     #[arg(long, value_name = "NAME")]
-    pub name: Option<String>,
+    pub name: Option<AttachmentName>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -296,7 +297,7 @@ pub struct EditAssetArgs {
 
     /// Its new name
     #[arg(long = "name", value_name = "NEW-NAME", required = true)]
-    pub new_name: String,
+    pub new_name: AttachmentName,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -666,37 +667,118 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len()
         )
     })?;
-    // Tags `--cleanup-tag` could not delete. Their releases are gone, so those targets are
-    // done; each tag left behind is a warning with the command that finishes the job.
-    let left = std::cell::RefCell::new(Vec::new());
+    // Tags `--cleanup-tag` could not delete. Their releases are gone, so they are reported as
+    // deleted (and are in the `--json` array); each tag left behind is a warning with the command
+    // that finishes the job, and the run fails because it did not do all that was asked.
+    let left: std::cell::RefCell<Vec<(String, StepFailure)>> = std::cell::RefCell::new(Vec::new());
+    let mut deleted_tags: Vec<String> = Vec::new();
+    let mut acted = 0usize;
     let api = &cx.api;
-    plan.run_emitting(
-        &mut cx.emit,
-        async |release| {
-            api.repo().delete_release(&repo.owner, &repo.name, release.id.get()).await?;
-            if a.cleanup_tag
-                && let Err(e) =
-                    api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
-            {
-                // A dry run withheld it: what the preview asked for.
-                if gitea_core::dry_run::withheld(&e) {
+    let result = plan
+        .run_emitting(
+            &mut cx.emit,
+            async |release| {
+                acted += 1;
+                let deleted =
+                    api.repo().delete_release(&repo.owner, &repo.name, release.id.get()).await;
+                if let Err(e) = deleted {
+                    // A dry run withheld the release DELETE; the tag DELETE belongs in the same
+                    // preview, so it is asked for too (and withheld) before the run moves on.
+                    if a.cleanup_tag && gitea_core::dry_run::withheld(&e) {
+                        let tag = &release.tag_name;
+                        let _ = api.repo().delete_tag(&repo.owner, &repo.name, tag).await;
+                    }
                     return Err(e);
                 }
-                support::warn(&tag_left_behind(&e, &repo, &release.tag_name));
-                left.borrow_mut().push(release.tag_name.clone());
+                deleted_tags.push(release.tag_name.clone());
+                if a.cleanup_tag
+                    && let Err(e) =
+                        api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
+                {
+                    // A dry run withheld it: what the preview asked for.
+                    if gitea_core::dry_run::withheld(&e) {
+                        return Err(e);
+                    }
+                    support::warn(&tag_left_behind(&e, &repo, &release.tag_name));
+                    left.borrow_mut().push((release.tag_name.clone(), StepFailure::from(&e)));
+                }
+                Ok(release)
+            },
+            |release| {
+                let kept = left.borrow().iter().any(|(tag, _)| *tag == release.tag_name);
+                let tag = match (a.cleanup_tag, kept) {
+                    (true, false) => " and its git tag",
+                    (true, true) => ", but not its git tag",
+                    (false, _) => "",
+                };
+                format!("Deleted release {}{tag}\n", release.tag_name)
+            },
+        )
+        .await;
+    let outcome = Cleanup { repo: &repo, deleted: deleted_tags, left: left.into_inner() };
+    outcome.into_result(result, acted)
+}
+
+/// What `release delete --cleanup-tag` did with the git tags, for the run's result.
+struct Cleanup<'a> {
+    repo: &'a RepoSlug,
+    /// Tags whose releases were deleted.
+    deleted: Vec<String>,
+    /// Tags whose releases were deleted but which were not, with why.
+    left: Vec<(String, StepFailure)>,
+}
+
+impl Cleanup<'_> {
+    /// The run's result with the tags left behind in it, so a script sees a failure though their
+    /// releases were deleted: [`ErrorKind::PartlyDone`] when every release went (what ran, what
+    /// failed, and the commands that finish it, exiting with the first left tag's error code), or
+    /// the tags added to the failed targets (exit 1) when some releases failed too.
+    fn into_result(self, result: Result<()>, total: usize) -> Result<()> {
+        if self.left.is_empty() {
+            return result;
+        }
+        let Cleanup { repo, deleted, left } = self;
+        match result {
+            Ok(()) => {
+                let kept = |tag: &String| left.iter().any(|(t, _)| t == tag);
+                let done = deleted
+                    .iter()
+                    .map(|tag| format!("delete release {tag}"))
+                    .chain(
+                        deleted.iter().filter(|t| !kept(t)).map(|t| format!("delete git tag {t}")),
+                    )
+                    .collect();
+                let retry = left
+                    .iter()
+                    .map(|(tag, _)| {
+                        let operands = [repo.owner.as_str(), repo.name.as_str(), tag.as_str()];
+                        command_with("raw repo delete-tag", &operands, None, None).into()
+                    })
+                    .collect();
+                let failed = left
+                    .into_iter()
+                    .map(|(tag, why)| (format!("delete git tag {tag}"), why))
+                    .collect();
+                let n = deleted.len();
+                let what = format!("{n} release{} deleted", if n == 1 { " was" } else { "s were" });
+                Err(Error::new(ErrorKind::PartlyDone { what, done, failed, retry }))
             }
-            Ok(release)
-        },
-        |release| {
-            let tag = match (a.cleanup_tag, left.borrow().contains(&release.tag_name)) {
-                (true, false) => " and its git tag",
-                (true, true) => ", but not its git tag",
-                (false, _) => "",
-            };
-            format!("Deleted release {}{tag}\n", release.tag_name)
-        },
-    )
-    .await
+            Err(e) => {
+                // One target's own failure: its tag cannot have been left behind as well.
+                let ErrorKind::TargetsFailed { phase, failed, retry, .. } = e.kind() else {
+                    return Err(e);
+                };
+                let mut failed = failed.clone();
+                failed.extend(left.into_iter().map(|(tag, why)| {
+                    let reason =
+                        format!("the release was deleted, its git tag was not: {}", why.reason);
+                    (tag, StepFailure { reason, ..why })
+                }));
+                let (phase, retry) = (*phase, retry.clone());
+                Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry }))
+            }
+        }
+    }
 }
 
 /// The warning for a `--cleanup-tag` that failed after its release was deleted: the release is
@@ -750,19 +832,19 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     let asset =
         shared::asset_by_name(&release, &a.name).ok_or_else(|| unknown_asset(&release, &a.name))?;
-    if a.new_name == a.name {
+    if a.new_name.as_str() == a.name {
         return Err(support::usage(format!("the asset is already called {:?}", a.name)));
     }
     // Gitea would accept the duplicate, and a release with two files of one name serves one of
     // them at random.
-    if shared::asset_by_name(&release, &a.new_name).is_some() {
+    if shared::asset_by_name(&release, a.new_name.as_str()).is_some() {
         return Err(support::usage(format!(
             "{} already has an asset called {:?}; delete it first with `gea release \
              delete-asset {} {}`",
             release.tag_name, a.new_name, release.tag_name, a.new_name
         )));
     }
-    let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.clone()) };
+    let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.to_string()) };
     let renamed = cx
         .api
         .repo()
@@ -798,7 +880,15 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     let mut uploaded = Vec::new();
     for path in &a.assets {
         uploaded.push(
-            upload_one(cx, release.id, path, a.name.as_deref(), a.clobber, &release.assets).await?,
+            upload_one(
+                cx,
+                release.id,
+                path,
+                a.name.as_ref().map(AttachmentName::as_str),
+                a.clobber,
+                &release.assets,
+            )
+            .await?,
         );
     }
 
@@ -1339,7 +1429,17 @@ mod tests {
             cleanup_tag: true,
             yes: YesArg { yes: true },
         };
-        delete(&mut cx, &args).await.unwrap();
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "the tag was asked for too, so a script must notice");
+        let ErrorKind::PartlyDone { what, done, failed, retry } = e.kind() else {
+            panic!("expected PartlyDone, got {:?}", e.kind());
+        };
+        assert_eq!(what, "2 releases were deleted");
+        assert_eq!(done.len(), 3, "two releases and v2.0.0's tag: {done:?}");
+        assert_eq!(failed[0].0, "delete git tag v1.0.0");
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert_eq!(retry, ["gea raw repo delete-tag perf3ct gea v1.0.0"]);
+        // Both releases are gone, so both are in the document.
         assert_eq!(text(&buf), "[{\"tag_name\":\"v1.0.0\"},{\"tag_name\":\"v2.0.0\"}]\n");
         let warning = tag_left_behind(
             &Error::new(ErrorKind::Forbidden { server_message: "protected tag".into() }),
@@ -1347,6 +1447,41 @@ mod tests {
             "v1.0.0",
         );
         assert!(warning.contains("gea raw repo delete-tag perf3ct gea v1.0.0"), "{warning}");
+    }
+
+    /// Bug this prevents: a dry run of `delete --cleanup-tag` previewing the release DELETE and
+    /// not the tag DELETE the real run would send after it.
+    #[tokio::test]
+    async fn a_dry_run_previews_the_tag_delete_too() {
+        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
+        let log = DryRunLog::new();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let api = gitea_client::Api::new(client);
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let slug = Some(RepoSlug::new("perf3ct", "gea"));
+        let mut cx = Cx::for_test(
+            api,
+            slug,
+            Term::piped(),
+            &globals,
+            gitea_client::fields::FIELDS_RELEASE,
+            &buf,
+        );
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e));
+        let previewed: Vec<String> = log.entries().iter().map(|e| format!("{e:?}")).collect();
+        assert_eq!(previewed.len(), 2, "{previewed:?}");
+        assert!(previewed[1].contains("tags/v1.0.0"), "{previewed:?}");
     }
 
     #[tokio::test]
@@ -1395,7 +1530,7 @@ mod tests {
         let args = EditAssetArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             name: "checksums.txt".to_owned(),
-            new_name: "SHA256SUMS".to_owned(),
+            new_name: "SHA256SUMS".parse().unwrap(),
         };
         edit_asset(&mut cx, &args).await.unwrap();
         let patch =
@@ -1415,7 +1550,7 @@ mod tests {
         let args = EditAssetArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             name: "checksums.txt".to_owned(),
-            new_name: "gea-x86_64.tar.gz".to_owned(),
+            new_name: "gea-x86_64.tar.gz".parse().unwrap(),
         };
         let e = edit_asset(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);

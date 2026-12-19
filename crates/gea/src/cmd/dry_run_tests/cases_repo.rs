@@ -72,7 +72,7 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
-        argv: &["release", "delete", "v1", "v2", "--yes", "-R", "o/r"],
+        argv: &["release", "delete", "v1", "v2", "--cleanup-tag", "--yes", "-R", "o/r"],
         reads: &[
             ("/api/v1/repos/o/r/releases/tags/v1", RELEASE),
             ("/api/v1/repos/o/r/releases/tags/v2", RELEASE_2),
