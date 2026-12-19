@@ -17,7 +17,7 @@ use gitea_core::context::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{LabelId, MilestoneId};
-use gitea_model::{Label, Milestone, Team};
+use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
 
 use super::usage;
 use crate::args::StateFilter;
@@ -409,6 +409,84 @@ pub async fn current_or_default_branch(
     default_branch(api, slug).await
 }
 
+// --------------------------------------------------------------------- a branch's pull request
+
+/// How [`pr_for_branch`] looks for a branch's pull request.
+#[derive(Debug, Clone, Copy)]
+pub struct PrForBranch {
+    /// The states that count.
+    pub states: StateFilter,
+    /// Only a pull request whose head branch lives in the repository it targets. A fork opening
+    /// a pull request from its own `main` has a head labelled `main` too, and is not "the pull
+    /// request for `main`" when the question is about the base repository's branch.
+    pub base_repo_only: bool,
+    /// How many pull requests to scan, newest first. Gitea's list route has no `head` filter, so
+    /// this is a scan, and an unbounded one would make a lookup on a repository with thousands
+    /// of pull requests take a minute.
+    pub scan: usize,
+}
+
+/// The pull request whose head is `branch`, if any: an open one over a closed one, and among
+/// equals the highest number.
+///
+/// A branch that has been reused — merged once, then reopened for a follow-up — has several pull
+/// requests, and acting on the merged one is a silent mistake. Newest-open-first is what a human
+/// means by "the pull request for this branch".
+pub async fn pr_for_branch(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    how: PrForBranch,
+) -> Result<Option<PullRequest>> {
+    let q =
+        gitea_client::query::RepoListPullRequestsQuery::default().with_state(how.states.as_query());
+    let candidates: Vec<PullRequest> = api
+        .repo()
+        .list_pull_requests(&slug.owner, &slug.name, &q)
+        .take(how.scan)
+        .try_filter(|pr| {
+            futures::future::ready(
+                head_matches(pr, branch) && (!how.base_repo_only || head_is_base_repo(pr, slug)),
+            )
+        })
+        .try_collect()
+        .await?;
+    Ok(newest_open_first(candidates))
+}
+
+/// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
+pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
+    let Some(head) = &pr.head else { return false };
+    head.r#ref == branch
+        || head.label == branch
+        // `owner:branch`, which is how a fork's head is labelled.
+        || head.label.rsplit_once(':').is_some_and(|(_, b)| b == branch)
+}
+
+/// Whether the pull request's head branch lives in the repository it targets — not a fork's.
+///
+/// Repository ids when the server sends both (a renamed or transferred repository keeps its id);
+/// otherwise the head repository's `full_name` against `slug`, case-insensitively as Gitea's names
+/// are. When neither is known the answer is no: a wrong yes would report another repository's
+/// branch as this one's.
+fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
+    let Some(head) = &pr.head else { return false };
+    let base_id = pr.base.as_ref().map_or(0, |b| b.repo_id);
+    let head_id = head.repo.as_ref().map_or(head.repo_id, |r| r.id.get());
+    if base_id != 0 && head_id != 0 {
+        return base_id == head_id;
+    }
+    head.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
+}
+
+/// Open before closed; among equals, the highest number.
+fn newest_open_first(candidates: Vec<PullRequest>) -> Option<PullRequest> {
+    candidates.into_iter().min_by_key(|pr| {
+        let closed = pr.state != StateType::Open;
+        (closed, std::cmp::Reverse(pr.number.get()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,5 +748,90 @@ mod tests {
         assert_eq!(fake.call_count(), 0);
         assert_eq!(current_or_default_branch(&FakeGit::repo(), &api, &slug).await.unwrap(), "main");
         assert_eq!(fake.call_count(), 1);
+    }
+
+    // ---------------------------------------------------------------- a branch's pull request
+
+    fn pr(json: &str) -> PullRequest {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn on_branch(number: i64, state: &str, head: &str) -> PullRequest {
+        pr(&format!(
+            r#"{{"number":{number},"state":"{state}","head":{{"ref":"{head}","label":"{head}"}}}}"#
+        ))
+    }
+
+    /// Bug this prevents: `gea pr merge` acting on the *merged* pull request for a reused branch
+    /// instead of the open one. That is silent — the command succeeds against the wrong object.
+    #[test]
+    fn an_open_pull_request_wins_over_a_merged_one_on_the_same_branch() {
+        let chosen = newest_open_first(vec![
+            on_branch(9, "closed", "feature"),
+            on_branch(4, "open", "feature"),
+        ]);
+        assert_eq!(chosen.unwrap().number.get(), 4);
+    }
+
+    /// With nothing open, the newest closed one is the answer — not the oldest.
+    #[test]
+    fn among_closed_ones_the_newest_wins() {
+        let chosen = newest_open_first(vec![
+            on_branch(4, "closed", "feature"),
+            on_branch(9, "closed", "feature"),
+        ]);
+        assert_eq!(chosen.unwrap().number.get(), 9);
+        assert!(newest_open_first(Vec::new()).is_none());
+    }
+
+    /// Bug this prevents: a pull request from a fork not being found by its branch name, because
+    /// its head is labelled `contributor:branch` rather than `branch`.
+    #[test]
+    fn a_forks_head_label_still_matches_the_branch_name() {
+        let forked = pr(r#"{"number":1,"head":{"ref":"x","label":"contributor:feature"}}"#);
+        assert!(head_matches(&forked, "feature"));
+        assert!(!head_matches(&forked, "other"));
+    }
+
+    /// Without ids, the head repository's name decides, and it is compared case-insensitively
+    /// as Gitea's names are.
+    #[test]
+    fn the_head_repository_is_matched_by_id_else_by_name() {
+        let slug = RepoSlug::new("o", "r");
+        let same = pr(r#"{"number":1,"base":{"repo_id":1},"head":{"ref":"main","repo_id":1}}"#);
+        let fork = pr(r#"{"number":1,"base":{"repo_id":1},"head":{"ref":"main","repo_id":2}}"#);
+        let named = pr(r#"{"number":1,"head":{"ref":"x","repo":{"full_name":"O/R"}}}"#);
+        let other = pr(r#"{"number":1,"head":{"ref":"x","repo":{"full_name":"them/r"}}}"#);
+        let unknown = pr(r#"{"number":1,"head":{"ref":"x"}}"#);
+        assert!(head_is_base_repo(&same, &slug));
+        assert!(!head_is_base_repo(&fork, &slug));
+        assert!(head_is_base_repo(&named, &slug));
+        assert!(!head_is_base_repo(&other, &slug));
+        assert!(!head_is_base_repo(&unknown, &slug), "unknown is not ours");
+    }
+
+    /// The scan keeps only the branch's pull requests, and with `base_repo_only` only those
+    /// whose head is in the base repository.
+    #[tokio::test]
+    async fn a_forks_pull_request_counts_only_when_forks_are_allowed() {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
+            testing::paged(
+                c,
+                r#"[{"number":9,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":2}},
+                    {"number":3,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":1}},
+                    {"number":5,"state":"open","base":{"repo_id":1},"head":{"ref":"other","label":"other","repo_id":1}}]"#,
+            )
+        });
+        let api = testing::api(std::sync::Arc::new(fake));
+        let slug = RepoSlug::new("o", "r");
+        let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: 200 };
+        let found = pr_for_branch(&api, &slug, "main", how).await.unwrap();
+        assert_eq!(found.unwrap().number.get(), 3);
+        let how = PrForBranch { base_repo_only: false, ..how };
+        let found = pr_for_branch(&api, &slug, "main", how).await.unwrap();
+        assert_eq!(found.unwrap().number.get(), 9);
+        let found = pr_for_branch(&api, &slug, "gone", how).await.unwrap();
+        assert!(found.is_none());
     }
 }

@@ -197,7 +197,7 @@ pub(crate) fn keep(pr: &PullRequest, args: &Args, assignee: Option<&str>) -> boo
         }
     }
     if let Some(head) = &args.head
-        && !common::head_matches(pr, head)
+        && !support::resolve::head_matches(pr, head)
     {
         return false;
     }

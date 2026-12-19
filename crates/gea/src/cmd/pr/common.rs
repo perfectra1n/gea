@@ -24,15 +24,15 @@
 //! editing the title. That is surprising enough to be worth stating once, here, rather than in five
 //! places.
 
-use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::Resource;
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{PullRequest, StateType};
+use gitea_model::PullRequest;
 
 use crate::args::{PrRef, PrSelector, PrState, StateFilter};
 use crate::cmd::support;
+use crate::cmd::support::resolve::{self, PrForBranch};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{autocolor, paint, style_by_name};
@@ -50,8 +50,7 @@ pub const WIP_PREFIXES: &[&str] = &["WIP:", "[WIP]"];
 /// How many pull requests to scan when matching a branch name.
 ///
 /// A branch lookup that walked the whole collection would make `gea pr view` on a repository with
-/// 4 000 pull requests take a minute. The server-side `head` filter is tried first and this is only
-/// the fallback's bound.
+/// 4 000 pull requests take a minute, and Gitea's list route has no `head` filter to do it for us.
 const BRANCH_SCAN: usize = 100;
 
 /// A pull request, and the repository it belongs to.
@@ -115,24 +114,23 @@ async fn locate(
     Ok(Found { slug, pr })
 }
 
-/// The pull request whose head branch is `branch`.
-///
-/// A scan, because Gitea's list route has no `head` filter — and a pull request opened from a
-/// *fork* records its head as `owner:branch` on some paths, so an exact-match lookup would miss
-/// it anyway.
+/// The pull request whose head branch is `branch`, open or closed, from this repository or a
+/// fork: see [`resolve::pr_for_branch`].
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
-    let mut candidates: Vec<PullRequest> = Vec::new();
-    let all = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state(StateFilter::All.as_query());
-    let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &all).take(BRANCH_SCAN);
-    while let Some(item) = stream.next().await {
-        let pr = item?;
-        if head_matches(&pr, branch) {
-            candidates.push(pr);
-        }
-    }
+    let how = PrForBranch { states: StateFilter::All, base_repo_only: false, scan: BRANCH_SCAN };
+    resolve::pr_for_branch(api, slug, branch, how)
+        .await?
+        .ok_or_else(|| no_pull_request_for(slug, branch))
+}
 
-    pick_best(candidates, slug, branch)
+fn no_pull_request_for(slug: &RepoSlug, branch: &str) -> Error {
+    Error::new(ErrorKind::ResourceNotFound {
+        kind: Resource::PullRequest,
+        id: format!("head branch {branch}"),
+        slug: Some(slug.clone()),
+        // Discovered locally: the listing succeeded and nothing in it matched.
+        server_message: None,
+    })
 }
 
 /// Whether the pull request arrived over AGit, with no branch in any repository.
@@ -157,41 +155,6 @@ pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
         .as_ref()
         .and_then(|h| h.repo.as_ref())
         .is_some_and(|repo| slug.is_full_name(&repo.full_name))
-}
-
-/// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
-pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
-    let Some(head) = &pr.head else { return false };
-    head.r#ref == branch
-        || head.label == branch
-        // `owner:branch`, which is how a fork's head is labelled.
-        || head.label.rsplit_once(':').is_some_and(|(_, b)| b == branch)
-}
-
-/// Prefer an open pull request over a closed one; among equals, the highest number.
-///
-/// A branch that has been reused — merged once, then reopened for a follow-up — has several pull
-/// requests, and acting on the merged one is a silent mistake. Newest-open-first is what a human
-/// means by "the pull request for this branch".
-fn pick_best(
-    mut candidates: Vec<PullRequest>,
-    slug: &RepoSlug,
-    branch: &str,
-) -> Result<PullRequest> {
-    candidates.retain(|pr| head_matches(pr, branch));
-    candidates.sort_by_key(|pr| {
-        let openness = if pr.state == StateType::Open { 0 } else { 1 };
-        (openness, -pr.number.get())
-    });
-    candidates.into_iter().next().ok_or_else(|| {
-        Error::new(ErrorKind::ResourceNotFound {
-            kind: Resource::PullRequest,
-            id: format!("head branch {branch}"),
-            slug: Some(slug.clone()),
-            // Discovered locally: the listing succeeded and nothing in it matched.
-            server_message: None,
-        })
-    })
 }
 
 // -------------------------------------------------------------------------------------- vocabulary
@@ -328,55 +291,11 @@ pub fn emit_or(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitea_core::types::ids::IssueIndex;
-    use gitea_model::{PrBranchInfo, StateType};
-
-    fn pr(number: i64, state: &str, merged: bool, head: &str) -> PullRequest {
-        PullRequest {
-            number: IssueIndex::new(number),
-            state: StateType::from(state),
-            merged,
-            head: Some(PrBranchInfo {
-                r#ref: head.to_owned(),
-                label: head.to_owned(),
-                ..PrBranchInfo::default()
-            }),
-            ..PullRequest::default()
-        }
-    }
-
-    /// Bug this prevents: `gea pr merge` acting on the *merged* pull request for a reused branch
-    /// instead of the open one. That is silent — the command succeeds against the wrong object.
-    #[test]
-    fn an_open_pull_request_wins_over_a_merged_one_on_the_same_branch() {
-        let candidates = vec![pr(9, "closed", true, "feature"), pr(4, "open", false, "feature")];
-        let chosen = pick_best(candidates, &RepoSlug::new("o", "r"), "feature").expect("a match");
-        assert_eq!(chosen.number.get(), 4);
-    }
-
-    /// With nothing open, the newest closed one is the answer — not the oldest.
-    #[test]
-    fn among_closed_ones_the_newest_wins() {
-        let candidates = vec![pr(4, "closed", true, "feature"), pr(9, "closed", false, "feature")];
-        let chosen = pick_best(candidates, &RepoSlug::new("o", "r"), "feature").expect("a match");
-        assert_eq!(chosen.number.get(), 9);
-    }
-
     #[test]
     fn no_match_is_a_not_found_with_exit_code_five() {
-        let e = pick_best(Vec::new(), &RepoSlug::new("o", "r"), "nope").unwrap_err();
+        let e = no_pull_request_for(&RepoSlug::new("o", "r"), "nope");
         assert_eq!(e.exit_code(), 5);
         assert!(e.to_string().contains("nope"), "{e}");
-    }
-
-    /// Bug this prevents: a pull request from a fork not being found by its branch name, because
-    /// its head is labelled `contributor:branch` rather than `branch`.
-    #[test]
-    fn a_forks_head_label_still_matches_the_branch_name() {
-        let mut forked = pr(1, "open", false, "feature");
-        forked.head.as_mut().expect("head").label = "contributor:feature".to_owned();
-        assert!(head_matches(&forked, "feature"));
-        assert!(!head_matches(&forked, "other"));
     }
 
     /// The draft-is-a-title-prefix rule, in both directions. Getting `strip_wip` wrong leaves a

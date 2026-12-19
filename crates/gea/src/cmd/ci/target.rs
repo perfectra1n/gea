@@ -32,7 +32,6 @@
 
 use std::str::FromStr;
 
-use futures::StreamExt;
 use gitea_client::{Api, query};
 use gitea_core::context::RepoSource;
 use gitea_core::context::git::GitCtx;
@@ -44,6 +43,7 @@ use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
 use crate::cmd::pr::common;
 use crate::cmd::run::workflow_file;
 use crate::cmd::support;
+use crate::cmd::support::resolve::PrForBranch;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -194,7 +194,11 @@ async fn resolve_branch(
     branch: &str,
     selector: Option<String>,
 ) -> Result<Resolved> {
-    if let Some(pr) = open_pr_for_branch(api, slug, branch).await? {
+    // A fork's pull request is never "the branch's pull request": a fork opening one from its own
+    // `main` has a head labelled `main` too, and matching on the name alone made `gea ci main`
+    // report the fork's commit as the base repository's `main`.
+    let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: OPEN_PR_SCAN };
+    if let Some(pr) = support::resolve::pr_for_branch(api, slug, branch, how).await? {
         return from_pr(slug.clone(), &pr, selector);
     }
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
@@ -208,48 +212,6 @@ async fn resolve_branch(
         return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
     };
     Ok(Resolved { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
-}
-
-/// The newest open pull request whose head is `branch` **in this repository**, when there is one.
-///
-/// A fork's pull request is never "the branch's pull request": a fork opening a PR from its own
-/// `main` has a head labelled `main` too, and matching on the name alone made `gea ci main` report
-/// the fork's commit as the base repository's `main`. See [`head_is_base_repo`].
-async fn open_pr_for_branch(
-    api: &Api,
-    slug: &RepoSlug,
-    branch: &str,
-) -> Result<Option<PullRequest>> {
-    let open = query::RepoListPullRequestsQuery::default().with_state(StateFilter::Open.as_query());
-    let mut stream =
-        api.repo().list_pull_requests(&slug.owner, &slug.name, &open).take(OPEN_PR_SCAN);
-    let mut best: Option<PullRequest> = None;
-    while let Some(item) = stream.next().await {
-        let pr = item?;
-        if common::head_matches(&pr, branch)
-            && head_is_base_repo(&pr, slug)
-            && best.as_ref().is_none_or(|b| pr.number.get() > b.number.get())
-        {
-            best = Some(pr);
-        }
-    }
-    Ok(best)
-}
-
-/// Whether the pull request's head branch lives in the repository it targets — not a fork's.
-///
-/// Repository ids when the server sends both (a renamed or transferred repository keeps its id);
-/// otherwise the head repository's `full_name` against `slug`, case-insensitively as Gitea's names
-/// are. When neither is known the answer is no: the cost of a wrong no is only the "PR #N" in the
-/// label (the branch's tip is the same commit), while a wrong yes reports another repository's CI.
-fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
-    let Some(head) = &pr.head else { return false };
-    let base_id = pr.base.as_ref().map_or(0, |b| b.repo_id);
-    let head_id = head.repo.as_ref().map_or(head.repo_id, |r| r.id.get());
-    if base_id != 0 && head_id != 0 {
-        return base_id == head_id;
-    }
-    head.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
 }
 
 /// Whether the repository was inferred from the current checkout's remotes, so that the
@@ -668,23 +630,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
-    }
-
-    /// The fork test's other half: without ids, the head repository's name decides, and it is
-    /// compared case-insensitively as Gitea's names are.
-    #[test]
-    fn the_head_repository_is_matched_by_id_else_by_name() {
-        let pr = |json: &str| serde_json::from_str::<PullRequest>(json).unwrap();
-        let same = pr(&pr_json(1, "main", SHA));
-        let fork = pr(&pr_json_from(1, "main", SHA, 2));
-        let named = pr(r#"{"number":1,"head":{"ref":"x","repo":{"full_name":"O/R"}}}"#);
-        let other = pr(r#"{"number":1,"head":{"ref":"x","repo":{"full_name":"them/r"}}}"#);
-        let unknown = pr(r#"{"number":1,"head":{"ref":"x"}}"#);
-        assert!(head_is_base_repo(&same, &slug()));
-        assert!(!head_is_base_repo(&fork, &slug()));
-        assert!(head_is_base_repo(&named, &slug()));
-        assert!(!head_is_base_repo(&other, &slug()));
-        assert!(!head_is_base_repo(&unknown, &slug()), "unknown is not ours");
     }
 
     #[tokio::test]
