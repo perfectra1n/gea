@@ -1024,7 +1024,8 @@ struct Run {
 ///
 /// A dry run withholds every write: each is previewed in turn rather than the run stopping at
 /// the first, and the run then ends as that first withheld write. A failure that leaves
-/// something done (an earlier upload, the created release) is [`ErrorKind::PartlyDone`].
+/// something done (an earlier upload, the created release) keeps its own error and says so in a
+/// hint; see [`stopped`].
 async fn upload_all(
     cx: &Cx,
     release: &Release,
@@ -1109,8 +1110,16 @@ fn stopped(
         return Ok(Error::new(ErrorKind::PartlyDone { what, done, failed: failed.clone(), retry }));
     }
     let mut note = so_far.unwrap_or_default();
-    if let Some(command) = upload_rest(rest)? {
-        note.push_str(&format!("; upload the rest with `{command}`"));
+    // A 413 on a `--clobber` replace carries its own advice for that file (the quota hint);
+    // re-running it with the rest would only meet the same 413, so the rest starts after it.
+    let quota_replace = run.clobber && matches!(e.kind(), ErrorKind::QuotaExceeded { .. });
+    let (files, which) = if quota_replace {
+        (rest.get(1..).unwrap_or_default(), "the files after it")
+    } else {
+        (rest, "the rest")
+    };
+    if let Some(command) = upload_rest(files)? {
+        note.push_str(&format!("; upload {which} with `{command}`"));
     }
     let hint = match &e.ctx.hint {
         Some(hint) => format!("{note}\n{hint}"),
@@ -1904,6 +1913,45 @@ mod tests {
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(hint.starts_with("release v1.0.0 was created"), "{hint}");
         assert!(hint.contains("`gea release upload v1.0.0 "), "{hint}");
+    }
+
+    /// A quota 413 on a later file's replace: the quota hint covers that file, so the command
+    /// for the rest starts after it rather than meeting the same 413 again.
+    #[tokio::test]
+    async fn a_quota_stop_partway_through_a_clobber_run_leaves_that_file_to_its_hint() {
+        let fake = Arc::new(by_tag().on_sequence(
+            method!("POST"),
+            ASSETS,
+            Vec::from([
+                Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                Canned::json(413, r#"{"message":"quota exceeded"}"#),
+            ]),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "checksums.txt", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        let rest = hint.split("upload the files after it with `").nth(1).unwrap_or_default();
+        let rest = rest.split('`').next().unwrap_or_default();
+        assert!(rest.contains("c.bin") && !rest.contains("checksums.txt"), "{hint}");
+        assert!(hint.contains("both must fit"), "the file's own quota advice stays: {hint}");
     }
 
     /// Bug this prevents: a failed delete of one old asset retrying only that one, so a twin
