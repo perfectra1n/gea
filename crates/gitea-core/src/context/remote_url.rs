@@ -195,7 +195,15 @@ pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
     // callers cannot drift apart.
     let candidates = known.iter().map(|t| t.key).filter(|k| url.matches(k));
     if let Some((host, skip)) = hosts::longest_subpath_prefix(candidates, &segments) {
-        return repo_path(host, &segments[skip..]);
+        // Gitea's SSH paths never carry the subpath, so for an SSH remote a "subpath" that
+        // leaves no `owner/name` behind was the owner: `git@example.org:gitea/tea` is the
+        // repository tea of the owner gitea on the install at example.org/gitea.
+        return match repo_path(host, &segments[skip..]) {
+            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 => {
+                repo_path(host, &segments)
+            }
+            found => found,
+        };
     }
 
     // Gitea's SSH paths are `owner/name` even on a subpath install, so an alias match takes
@@ -616,6 +624,11 @@ mod tests {
                 "{input}"
             );
         }
+        // An owner named like the subpath is an owner, over SSH.
+        assert_eq!(
+            matched(resolve("git@example.org:gitea/tea.git", &known)),
+            ("example.org/gitea".to_owned(), "gitea/tea".to_owned())
+        );
         // An HTTPS remote still has to carry the subpath.
         assert!(!matches!(
             resolve("https://example.org/owner/repo", &known),
