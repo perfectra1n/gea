@@ -436,3 +436,47 @@ fn author_names_and_subjects_are_defanged() {
         assert!(out.contains("Al^[]0;owned^Gice"), "{argv:?}: {out:?}");
     }
 }
+
+fn detached_at(sha: &str) -> FakeGit {
+    FakeGit::repo().with_remote("origin", "https://forge.test/o/r.git").with_response(
+        gitea_core::context::git::GitOutput::success().with_stdout(format!("{sha}\n")),
+    )
+}
+
+fn detached_pushed() -> FakeGit {
+    detached_at(SHA)
+}
+
+fn detached_unpushed() -> FakeGit {
+    detached_at(PARENT)
+}
+
+/// A detached HEAD the server has is checked like any other commit.
+#[test]
+fn commit_status_on_a_pushed_detached_head_reads_its_checks() {
+    let fake = fake(&status_json(&[("ci/build", "pending")]));
+    let (result, _) = t::run_captured(&["commit", "status"], fake.clone(), detached_pushed);
+    assert_eq!(result.unwrap_err().exit_code(), 8);
+    assert!(!t::calls(&fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{SHA}")).is_empty());
+}
+
+/// **Review: never exit 0 for an unpushed commit.** The status route answers an unknown commit
+/// with "no checks"; a detached HEAD the server lacks is commit-not-found, exit 5, and its checks
+/// are never asked for.
+#[test]
+fn commit_status_on_an_unpushed_detached_head_is_not_found() {
+    let fake = Arc::new(t::on(
+        server(&green()),
+        "GET",
+        &format!("/api/v1/repos/o/r/git/commits/{PARENT}"),
+        Canned::json(404, r#"{"message":"object does not exist"}"#),
+    ));
+    let (result, _) = t::run_captured(&["commit", "status"], fake.clone(), detached_unpushed);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5, "{err}");
+    let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(text.contains("push it"), "{text}");
+    assert!(
+        t::calls(&fake, "GET", &format!("/api/v1/repos/o/r/commits/{PARENT}/status")).is_empty()
+    );
+}
