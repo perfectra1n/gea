@@ -421,7 +421,7 @@ async fn view(
     // discipline `repo view` applies to its README.
     if args.web {
         let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
-        return open_url(rt, &run.html_url);
+        return support::open_web(rt, &run.html_url);
     }
 
     // Every remaining path needs both.
@@ -1208,10 +1208,6 @@ fn size(bytes: i64) -> String {
         unit += 1;
     }
     if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
-}
-
-fn open_url(rt: &Runtime, url: &str) -> Result<()> {
-    crate::cmd::browse::open(rt, url)
 }
 
 #[cfg(test)]
