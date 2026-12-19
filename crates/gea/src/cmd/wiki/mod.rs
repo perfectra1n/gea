@@ -184,11 +184,11 @@ impl Cmd {
         match self {
             Self::List => META_FIELDS,
             Self::View(a) if a.meta => PAGE_FIELDS,
-            // The point of `view` is the markdown; there is no document to select from, and
-            // saying so is more useful than listing WikiPage's fields for a command that will
-            // not print them.
+            // The point of `view` is the markdown; there is no document to select from or filter,
+            // and saying so is more useful than listing WikiPage's fields for a command that will
+            // not print them, or than a `--jq` that silently does nothing.
             Self::View(_) => {
-                FieldTable::None("`wiki view` prints the page's markdown, not a JSON document")
+                FieldTable::Prose("`wiki view` prints the page's markdown, not a JSON document")
             }
             Self::Create(_) | Self::Edit(_) => PAGE_FIELDS,
             Self::Revisions(_) => COMMIT_FIELDS,
@@ -290,11 +290,7 @@ async fn view(
     // Piped: the committed bytes, verbatim, with nothing added. This is the contract that makes
     // `gea wiki view Home > Home.md` produce the file that is in the wiki's git history.
     if !rt.term().tty || globals.output.is_some() {
-        use std::io::Write;
-        let mut out = porcelain::writer(globals)?;
-        out.write_all(content.as_bytes())?;
-        out.flush()?;
-        return Ok(());
+        return emit.text(&content);
     }
 
     let body = render_page(
