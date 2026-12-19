@@ -29,6 +29,7 @@ pub mod multipart;
 pub mod paginate;
 pub mod redact;
 pub mod retry;
+pub mod root_path;
 pub mod transport;
 
 use std::borrow::Cow;
@@ -67,6 +68,7 @@ pub use auth::{Auth, Credentials, SudoStyle};
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
+pub use root_path::RootPath;
 pub use transport::{
     ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, TlsPolicy,
     Transport,
@@ -659,6 +661,34 @@ impl Client {
             e.ctx.path = Some(req.path.clone());
             e
         })
+    }
+
+    /// The absolute URL of a web-root path: [`Client::web_base`] followed by `path`.
+    pub fn root_url(&self, path: &RootPath) -> String {
+        format!("{}{}", self.inner.web_base, path.as_str())
+    }
+
+    /// Send `method` with `body` to a web-root route outside `/api/v1` — the package registry's
+    /// `/api/packages/{owner}/{type}/…` — with the client's credential, retry policy, error
+    /// classification, redaction and dry-run seam. Any 2xx is success and its body is drained.
+    ///
+    /// `scope` is the token scope the route needs, so a 403 names it as a generated operation's
+    /// would. A body from [`Source::Stdin`] is never retried, as everywhere else; a file is.
+    /// A failure's `request:` line names `path`, not an `/api/v1/…` path that does not exist.
+    pub async fn root_empty(
+        &self,
+        method: Method,
+        path: &RootPath,
+        body: Body,
+        scope: &'static str,
+    ) -> Result<()> {
+        let url = self.root_url(path);
+        let mut req = self.web_request(method, &url)?;
+        req.body = body;
+        req.scope = Some(scope);
+        let resp = self.web_send(&req, &url).await?;
+        resp.bytes().await?;
+        Ok(())
     }
 
     /// The same instance, same transport, same retry policy — with no credential.
@@ -2140,6 +2170,86 @@ mod tests {
             "the DELETE never reached the transport, and was not retried"
         );
         assert_eq!(log.entries().len(), 1);
+    }
+
+    /// The package registry is at `/api/packages/…` on the web root: the API base must not be
+    /// prepended, the credential must be sent, and the file must be streamed, not buffered.
+    #[tokio::test]
+    async fn root_empty_puts_to_the_web_root_not_api_v1() {
+        let t = Arc::new(FakeTransport::new().on(
+            Method::PUT,
+            "/api/packages/o/generic/n/1.0/f.bin",
+            Canned::new(201),
+        ));
+        let c = Client::builder("https://git.example.org", Auth::token("tok"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let path = RootPath::new(["api", "packages", "o", "generic", "n", "1.0", "f.bin"]).unwrap();
+        let body = Body::Octets {
+            mime: "application/octet-stream".to_owned(),
+            src: Source::Path("/nonexistent/f.bin".into()),
+        };
+        c.root_empty(Method::PUT, &path, body, "write:package").await.unwrap();
+
+        let call = &t.calls()[0];
+        assert_eq!(call.url, "https://git.example.org/api/packages/o/generic/n/1.0/f.bin");
+        assert_eq!(call.headers.iter().find(|(n, _)| n == "authorization").unwrap().1, "token tok");
+        assert!(call.body.is_none(), "a file is streamed, never buffered by the client");
+    }
+
+    /// A failure names the route that was really asked for, and the scope the route needs.
+    #[tokio::test]
+    async fn a_failed_root_request_names_its_web_path_and_scope() {
+        let c = client(FakeTransport::new().on(
+            Method::PUT,
+            "/api/packages/o/generic/n/1.0/f.bin",
+            Canned::json(403, r#"{"message":"token does not have required scope"}"#),
+        ));
+        let path = RootPath::new(["api", "packages", "o", "generic", "n", "1.0", "f.bin"]).unwrap();
+        let e =
+            c.root_empty(Method::PUT, &path, Body::None, "write:package").await.expect_err("a 403");
+        assert_eq!(e.ctx.path.as_deref(), Some("/api/packages/o/generic/n/1.0/f.bin"));
+        assert!(
+            matches!(e.kind(), ErrorKind::InsufficientScope { needed, .. } if needed == &["write:package"]),
+            "{e:?}"
+        );
+    }
+
+    /// A dry run withholds the upload, reports it with the file's size and path, and never opens
+    /// the file for reading.
+    #[tokio::test]
+    async fn a_dry_run_withholds_and_reports_the_put_without_reading_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, b"twelve bytes").unwrap();
+        let fake = Arc::new(FakeTransport::new());
+        let log = crate::dry_run::DryRunLog::new();
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(fake.clone())
+            .dry_run(log.clone())
+            .build()
+            .unwrap();
+        let path = RootPath::new(["api", "packages", "o", "generic", "n", "1.0", "f.bin"]).unwrap();
+        let body = Body::Octets {
+            mime: "application/octet-stream".to_owned(),
+            src: Source::Path(file.clone()),
+        };
+        let e = c.root_empty(Method::PUT, &path, body, "write:package").await.unwrap_err();
+        assert!(crate::dry_run::withheld(&e), "{e:?}");
+        assert_eq!(fake.call_count(), 0);
+        let entries = log.entries();
+        let [crate::dry_run::Withheld::Request(r)] = entries.as_slice() else {
+            panic!("one withheld request: {entries:?}")
+        };
+        assert_eq!(r.url, "https://git.example.org/api/packages/o/generic/n/1.0/f.bin");
+        assert_eq!(
+            r.body,
+            crate::dry_run::WithheldBody::Described(format!(
+                "application/octet-stream body: <12 bytes from {}>",
+                file.display()
+            ))
+        );
     }
 
     // ------------------------------------------------------------------ the scope on a request

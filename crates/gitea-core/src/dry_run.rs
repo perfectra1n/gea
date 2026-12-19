@@ -215,9 +215,17 @@ pub fn describe_body(body: &OutBody, cx: BodyContext<'_>) -> WithheldBody {
     match body {
         OutBody::Empty => WithheldBody::None,
         OutBody::Bytes { mime, data } => describe_bytes(mime, data, cx),
-        OutBody::Stream { mime, src, .. } => {
-            WithheldBody::Described(format!("{mime} body from {}", describe_source(src)))
-        }
+        OutBody::Stream { mime, src, .. } => WithheldBody::Described(match src {
+            // The size comes from the file's metadata: a dry run never opens the file it would
+            // have uploaded, which may be large or not readable until the real run.
+            Source::Path(p) => match std::fs::metadata(p) {
+                Ok(meta) => format!("{mime} body: <{} bytes from {}>", meta.len(), p.display()),
+                Err(_) => format!("{mime} body: <unreadable file {}>", p.display()),
+            },
+            Source::Bytes(_) | Source::Stdin => {
+                format!("{mime} body from {}", describe_source(src))
+            }
+        }),
         OutBody::Multipart { parts, .. } => WithheldBody::Described(format!(
             "multipart form: {}",
             parts.iter().map(describe_part).collect::<Vec<_>>().join(", ")
