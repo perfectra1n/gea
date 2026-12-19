@@ -381,6 +381,10 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArg
     let from = resolve::labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
     if from.is_empty() {
         support::note(&cx.term, &format!("{source} has no labels to copy"));
+        if cx.out.is_machine() {
+            // Nothing copied, and the document says so, like a clone that skipped everything.
+            return cx.out.machine(serde_json::Value::Array(Vec::new()), &cx.term);
+        }
         return cx.out.table(&Table::new(&cx.term));
     }
     let existing = resolve::labels(&cx.api, scope).await?;

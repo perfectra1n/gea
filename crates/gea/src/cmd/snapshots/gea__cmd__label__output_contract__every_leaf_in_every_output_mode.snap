@@ -128,6 +128,7 @@ $ gea label clone other/none
 -> ok
 
 $ gea label clone other/none --json name
+[]
 -> ok
 
 $ gea label clone other/src --overwrite
