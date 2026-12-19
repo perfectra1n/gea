@@ -31,7 +31,7 @@ use gitea_core::web::{WebCredential, session};
 
 use crate::cmd::auth::common::{self, Setup, warn};
 use crate::cmd::auth::web_password;
-use crate::cmd::support::usage;
+use crate::cmd::support::{self, usage};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -76,13 +76,13 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     }
 
     // stderr, so stdout stays a clean pipe.
-    eprintln!(
+    support::warn(&format!(
         "warning: this is a full-account credential for {} on {}, valid until {}. It cannot be \
          scoped like a token; prefer a dedicated account for CI.",
         cred.user,
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    );
+    ));
     let mut out = crate::output::stdout();
     writeln!(out, "{}", cred.to_export_json()?)?;
     out.flush()?;
