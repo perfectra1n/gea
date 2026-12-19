@@ -100,8 +100,20 @@ pub(crate) fn parse(source: &str) -> Parsed {
     let mut options_at: Option<usize> = None;
     let mut runs_on_at: Option<usize> = None;
     let mut on_child_at: Option<usize> = None;
+    // A block scalar's key (`description: |`): the lines indented under it are its text, never
+    // keys, however much they look like `default: x` or `runs-on: y`.
+    let mut text_at: Option<usize> = None;
 
     for line in &lines {
+        if let Some(at) = text_at {
+            if line.indent > at {
+                continue;
+            }
+            text_at = None;
+        }
+        if line.key.is_some() && opens_block(line.value) {
+            text_at = Some(line.indent);
+        }
         // Close every block this line has dedented out of. A single line can close several.
         for block in [
             &mut options_at,
@@ -294,15 +306,23 @@ fn strip_comment(s: &str) -> &str {
     s.trim_end()
 }
 
-/// A scalar this line scanner reads faithfully, its quotes removed; `None` for a block scalar
-/// (`|`, `>-`, …), whose text is on the lines below, or a quoted one holding escapes.
+/// Whether `value` opens a block scalar (`|`, `>-`, `|2`, …), whose text is on the lines below.
+fn opens_block(value: &str) -> bool {
+    let v = value.trim();
+    (v.starts_with('|') || v.starts_with('>'))
+        && v[1..].chars().all(|c| matches!(c, '-' | '+' | '0'..='9'))
+}
+
+/// A scalar this line scanner reads faithfully, its quotes removed; `None` for a block scalar,
+/// a quoted one holding escapes, or a quoted one that goes on past its line.
 fn readable(value: &str) -> Option<&str> {
     let v = value.trim();
-    let block = (v.starts_with('|') || v.starts_with('>'))
-        && v[1..].chars().all(|c| matches!(c, '-' | '+' | '0'..='9'));
+    let block = opens_block(v);
+    let unclosed =
+        (v.starts_with('"') || v.starts_with('\'')) && (v.len() < 2 || !v.ends_with(&v[..1]));
     let escaped = (v.starts_with('"') && v.contains('\\'))
         || (v.starts_with('\'') && v[1..].trim_end_matches('\'').contains("''"));
-    (!block && !escaped).then(|| scalar(v))
+    (!block && !escaped && !unclosed).then(|| scalar(v))
 }
 
 /// A scalar with its quotes removed.
@@ -364,12 +384,16 @@ jobs:
     #[test]
     fn a_default_this_scanner_cannot_read_is_marked_unread() {
         let p = parse(
-            "on:\n  workflow_dispatch:\n    inputs:\n      notes:\n        description: >-\n          long\n        default: |\n          line one\n      quoted:\n        default: \"a\\tb\"\n      plain:\n        default: 'it''s'\n      ok:\n        default: \"fine\"\n",
+            "on:\n  workflow_dispatch:\n    inputs:\n      notes:\n        required: true\n        description: >-\n          long\n          default: staging\n          required: false\n        default: |\n          line one\n          type: boolean\n      open:\n        default: \"a long\n          value\"\n      quoted:\n        default: \"a\\tb\"\n      plain:\n        default: 'it''s'\n      ok:\n        default: \"fine\"\n",
         );
         let inputs = p.dispatch.unwrap();
         let by = |n: &str| inputs.iter().find(|i| i.name == n).unwrap();
         assert!(by("notes").default_unread && by("notes").default.is_empty());
         assert!(by("notes").description.is_empty());
+        // A block's text is never read as the input's keys.
+        assert!(by("notes").required, "{:?}", by("notes"));
+        assert_eq!(by("notes").kind, "");
+        assert!(by("open").default_unread, "{:?}", by("open"));
         assert!(by("quoted").default_unread);
         assert!(by("plain").default_unread);
         assert!(!by("ok").default_unread);
