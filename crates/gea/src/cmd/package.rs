@@ -224,7 +224,8 @@ it: a name the version already holds with other content is refused before anythi
 is sent, and one it holds with the same content is skipped as already stored.
 Upload a change as a new version instead. Names the generic registry refuses (a
 package name beyond letters, digits and -_+., a file name beyond those and
-=:;()[]{}~!@#$%^& and spaces, or a name or version with leading or trailing space)
+=:;()[]{}~!@#$%^& and spaces, a name or version with leading or trailing space,
+or one starting with -)
 are refused before any request too.
 
 Other registry types are published with their own tools (cargo publish, npm
@@ -527,7 +528,7 @@ async fn files(
     }
     let total: i64 = files.iter().map(|f| f.size).sum();
     emit.done(&format!(
-        "{} of quota usage. Check `gea quota status`.",
+        "{} of quota usage. Check `gea{reach} quota status`.",
         crate::cmd::support::size::human(total)
     ));
     Ok(())
@@ -640,8 +641,9 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
                 // No version showed a link, yet Gitea refuses a package that has one: it is
                 // linked to a repository the caller cannot see.
                 e.with_hint(format!(
-                    "{shown} is already linked to a repository you cannot see; unlink it first \
-                     with `{}`",
+                    "{shown} is already linked to a repository of {owner} you cannot access; \
+                     someone with write access to it (an owner of {owner}, or a site \
+                     administrator) can unlink it with `{}`",
                     package.command("unlink", &reach, &owner)
                 ))
             } else {
@@ -841,6 +843,14 @@ impl std::str::FromStr for GenericName {
                  -_+. (a one-character name must be a letter or digit)"
             )));
         }
+        // The registry would take it, but every command gea prints naming it would be read as a
+        // flag.
+        if s.starts_with('-') {
+            return Err(crate::args::Refusal::new(format!(
+                "{s:?} starts with '-', which every command naming it would read as a flag; \
+                 start it with a letter, digit or '_'"
+            )));
+        }
         Ok(Self(s.to_owned()))
     }
 }
@@ -860,10 +870,17 @@ impl std::str::FromStr for GenericVersion {
     type Err = crate::args::Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        if s.is_empty() || s.trim() != s || s == "." || s == ".." || s.contains('/') {
+        if s.is_empty()
+            || s.trim() != s
+            || s == "."
+            || s == ".."
+            || s.contains('/')
+            || s.starts_with('-')
+        {
             return Err(crate::args::Refusal::new(format!(
-                "{s:?} is not a version the generic registry accepts: it must not be empty, `.` \
-                 or `..`, hold a `/`, or start or end with a space"
+                "{s:?} is not a version gea can upload: it must not be empty, `.` or `..`, hold a \
+                 `/`, start with `-` (every command naming it would read it as a flag), or start \
+                 or end with a space"
             )));
         }
         Ok(Self(s.to_owned()))
@@ -2165,7 +2182,10 @@ mod whole_package {
         );
         let err = result.unwrap_err();
         let hint = err.ctx.hint.as_deref().unwrap_or_default();
-        assert!(hint.contains("cannot see") && hint.contains("gea package unlink tool"), "{hint}");
+        assert!(
+            hint.contains("cannot access") && hint.contains("gea package unlink tool"),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -2635,11 +2655,11 @@ mod generic_names {
         for ok in ["tool", "my-tool_1.0+x", "a", "7"] {
             assert!(ok.parse::<GenericName>().is_ok(), "{ok}");
         }
-        for bad in ["", "..", "-", "my tool", "café", "a/b"] {
+        for bad in ["", "..", "-", "my tool", "café", "a/b", "-tool"] {
             assert!(bad.parse::<GenericName>().is_err(), "{bad}");
         }
         assert!("1.0 beta".parse::<GenericVersion>().is_ok());
-        for bad in ["", " 1.0", "1.0 ", ".", "..", "1.0/x"] {
+        for bad in ["", " 1.0", "1.0 ", ".", "..", "1.0/x", "-rc1"] {
             assert!(bad.parse::<GenericVersion>().is_err(), "{bad:?}");
         }
         for ok in ["a.bin", "tool (linux) [x86_64]~{1}!@#$%^&.tar.gz", "a b"] {
