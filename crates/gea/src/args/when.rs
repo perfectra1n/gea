@@ -66,7 +66,14 @@ impl TimeBound {
             return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
         }
         if let Ok(seconds) = duration::parse_seconds(text) {
-            return Ok(Self(Timestamp::from_jiff(now - jiff::SignedDuration::from_secs(seconds))));
+            // Checked: `now - 999999999w` is before the earliest instant there is, and plain
+            // subtraction panics there rather than refusing the value.
+            let ago = now.checked_sub(jiff::SignedDuration::from_secs(seconds)).map_err(|_| {
+                Refusal::new(format!(
+                    "{input:?} is further back than a point in time can be; write a date                      (2026-09-01) instead"
+                ))
+            })?;
+            return Ok(Self(Timestamp::from_jiff(ago)));
         }
         Err(Refusal::new(format!(
             "{input:?} is not a point in time; write a date (2026-09-01), an RFC 3339 instant \
@@ -116,6 +123,18 @@ mod tests {
         assert_eq!(bound("2026-09-01T09:00:00Z").unwrap(), "2026-09-01T09:00:00Z");
         assert_eq!(bound("7d").unwrap(), "2026-09-03T12:00:00Z");
         assert_eq!(bound(" 12h ").unwrap(), "2026-09-10T00:00:00Z");
+    }
+
+    /// Bug this prevents: a duration reaching back past the earliest instant there is panicking
+    /// in the subtraction instead of being refused.
+    #[test]
+    fn a_duration_too_long_ago_is_refused_not_a_panic() {
+        for input in ["999999999w", "9223372036854775807s", &format!("{}w", "9".repeat(400))] {
+            let e = gitea_core::Error::from(bound(input).unwrap_err());
+            assert_eq!(e.exit_code(), 2, "{input}: {e}");
+        }
+        // The largest that fits still parses.
+        assert!(bound("1000w").is_ok());
     }
 
     #[test]
