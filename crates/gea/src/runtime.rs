@@ -217,6 +217,7 @@ impl Runtime {
 
         let term = term_for(globals, &config, &host);
         crate::session::ran_against(&host);
+        crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let rt = Self {
             config,
             hosts,
@@ -798,6 +799,7 @@ pub mod testing {
             Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
             None => Box::new((seam.git)()),
         };
+        crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         Ok(Runtime {
             config,
             hosts,
