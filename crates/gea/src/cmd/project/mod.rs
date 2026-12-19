@@ -511,8 +511,14 @@ fn write_board(emit: &mut Emit, board: &Board) -> Result<()> {
                 table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
             }
         }
-        let cards = board.card_type.map_or("unknown", CardType::words);
-        table.banner(format!("{} — {} columns, {cards} cards", board.title, board.columns.len()));
+        let n = board.columns.len();
+        table.banner(match board.card_type {
+            Some(card_type) => {
+                format!("{} — {n} columns, {} cards", board.title, card_type.words())
+            }
+            // An older server says nothing of the card type: nothing is better than "unknown".
+            None => format!("{} — {n} columns", board.title),
+        });
     })
 }
 
@@ -1255,6 +1261,12 @@ mod tests {
         assert_eq!(
             find(&only_case, "ops", By::TitleOrId(Some(ProjectId::new(5)))),
             Ok(ProjectId::new(5))
+        );
+        // `--id` with a title naming another board is refused, not acted on by id alone.
+        let e = find(&all, "Roadmap", By::TitleOrId(Some(ProjectId::new(2)))).unwrap_err();
+        assert_eq!(
+            e,
+            "board 2 is called \"B\", not \"Roadmap\"; give its title with --id, or drop --id"
         );
     }
 

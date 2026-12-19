@@ -187,10 +187,19 @@ pub fn find_in<'a>(
     by: By,
 ) -> Result<&'a ProjectRef> {
     if let By::TitleOrId(Some(id)) = by {
-        return all
+        let board = all
             .iter()
             .find(|p| p.id == id)
-            .ok_or_else(|| not_found(&format!("no board with id {id}")));
+            .ok_or_else(|| not_found(&format!("no board with id {id}")))?;
+        // `--id` picks between boards the title names; a title naming another board is a
+        // mistake, and acting on the id alone would change the wrong board.
+        if !same_name_ci(&board.title, name) {
+            return Err(usage(format!(
+                "board {id} is called {:?}, not {name:?}; give its title with --id, or drop --id",
+                board.title
+            )));
+        }
+        return Ok(board);
     }
     pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
         Miss::None { .. } => not_found(&format!("no board called {name:?}")),
