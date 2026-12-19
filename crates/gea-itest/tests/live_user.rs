@@ -1384,3 +1384,68 @@ fn an_explicit_slug_wins_over_git_context_outside_a_checkout() {
 
     inst.api("DELETE", &format!("user/starred/{}", repo.slug()), None);
 }
+
+// --------------------------------------------------------------------------- activity
+
+/// The feeds say what happened in words: a pushed commit and an opened issue show up as "pushed
+/// to" and "opened issue" in the repository's feed, and in your own.
+///
+/// Gitea writes feeds from a queue, so the reads poll. `--only-performed-by` is a user's filter,
+/// refused on an organization before any feed is read; a day with nothing in it is an empty
+/// feed, not an error.
+#[test]
+fn activity_feeds_tell_what_happened_in_words() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["activity", "repo activity"],
+        hits: ["userListActivityFeeds", "repoListActivityFeeds", "orgListActivityFeeds"]
+    );
+    let repo = TestRepo::create_initialized(inst, "activity");
+    let slug = repo.slug();
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"Feeds say this in words"}"#));
+    assert_eq!(code, 201, "opening an issue: {body}");
+    let scratch = Scratch::new("activity");
+    let clone = scratch.0.join("clone");
+    repo.clone_to(&clone);
+    gea_itest::commit_and_push(&clone, "main", "feed.txt", "hello\n", "Say hello to the feed");
+
+    let mut feed = None;
+    let said = wait_until(30, || {
+        let run = inst.gea(["repo", "activity", "-R", &slug, "-L", "50"]);
+        let both =
+            run.ok() && run.stdout.contains("opened issue") && run.stdout.contains("pushed to");
+        feed = Some(run);
+        both
+    });
+    let feed = feed.expect("the feed was read at least once");
+    assert!(said, "the repository feed never said both events:\n{}\n{}", feed.stdout, feed.stderr);
+    assert!(feed.stdout.contains("Say hello to the feed"), "{}", feed.stdout);
+
+    let json = inst.gea(["repo", "activity", &slug, "--json", "op_type"]);
+    json.assert_ok("gea repo activity --json op_type");
+    let ops: Vec<String> = json
+        .json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|a| a["op_type"].as_str().map(str::to_owned))
+        .collect();
+    assert!(ops.iter().any(|o| o == "create_issue"), "{ops:?}");
+
+    inst.gea(["activity", "--only-performed-by", "-L", "50"])
+        .assert_ok("gea activity --only-performed-by")
+        .assert_says(&slug);
+
+    let org = inst.unique_repo_name("activity-org");
+    let (code, body) = inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
+    assert_eq!(code, 201, "creating {org}: {body}");
+    inst.gea(["activity", &org]).assert_ok("gea activity <org>");
+    inst.gea(["activity", &org, "--only-performed-by"])
+        .assert_code(2, "--only-performed-by on an organization")
+        .assert_says("is an organization");
+    let _ = inst.api("DELETE", &format!("orgs/{org}"), None);
+
+    let empty = inst.gea(["repo", "activity", &slug, "--date", "2000-01-01"]);
+    empty.assert_ok("a day with nothing in it");
+    assert_eq!(empty.stdout, "", "an empty day prints no rows");
+}

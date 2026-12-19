@@ -30,12 +30,12 @@ pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::{Refusal, refusing};
 pub use repo::{DefaultOwner, RepoArg, refuse_other_host};
 pub use repo_kind::{RepoKind, RepoKindArgs};
-pub use scope::OwnerScope;
+pub use scope::{OwnerScope, TeamRef};
 pub use select::{PrRef, PrSelector};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
-pub use when::{Deadline, TimeBound};
+pub use when::{Day, Deadline, TimeBound};
 pub use yes::YesArg;
 
 #[cfg(test)]

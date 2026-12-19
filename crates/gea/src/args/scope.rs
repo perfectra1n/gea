@@ -58,9 +58,61 @@ impl fmt::Display for OwnerScope {
     }
 }
 
+/// A team named as `ORG/TEAM`: one `/`, both halves non-empty. Gitea's organization names cannot
+/// hold a `/`, so the split is unambiguous.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamRef {
+    /// `ORG/TEAM` as typed.
+    full: String,
+    /// Where the `/` is.
+    slash: usize,
+}
+
+impl TeamRef {
+    /// The organization.
+    pub fn org(&self) -> &str {
+        &self.full[..self.slash]
+    }
+
+    /// The team's name within it.
+    pub fn team(&self) -> &str {
+        &self.full[self.slash + 1..]
+    }
+}
+
+impl std::str::FromStr for TeamRef {
+    type Err = super::Refusal;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, super::Refusal> {
+        match raw.split_once('/') {
+            Some((org, team)) if !org.is_empty() && !team.is_empty() && !team.contains('/') => {
+                Ok(Self { full: raw.to_owned(), slash: org.len() })
+            }
+            _ => Err(super::Refusal::new(format!(
+                "{raw:?} is not ORG/TEAM; a team is its organization, one '/', and its name"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for TeamRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.full)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_ref_is_org_slash_team() {
+        let t: TeamRef = "acme/core".parse().unwrap();
+        assert_eq!((t.org(), t.team(), t.to_string().as_str()), ("acme", "core", "acme/core"));
+        for bad in ["acme", "acme/", "/core", "a/b/c", ""] {
+            assert!(bad.parse::<TeamRef>().is_err(), "{bad}");
+        }
+    }
 
     fn here() -> Result<RepoSlug> {
         Ok(RepoSlug::new("acme", "widget"))
