@@ -143,11 +143,23 @@ pub fn leaf_path(matches: &ArgMatches) -> String {
     words.join(" ")
 }
 
+/// Compile `--jq` and `--template` (and a dry-run report's `--jq`) once, before any command
+/// runs, so a typo in either is a usage error before anything is sent — never after a write that
+/// already happened. Each command compiles them again where it renders; this is only the check.
+fn check_output_syntax(globals: &GlobalOpts) -> Result<()> {
+    crate::cmd::support::machine::Triad::compile(globals, None)?;
+    if let crate::session::Report::Json { jq: Some(expr) } = &globals.report {
+        crate::output::Filter::compile(expr)?;
+    }
+    Ok(())
+}
+
 /// Everything that has to hold before a command runs, in one place: the global flags' own
 /// combinations, the leaf's policy for them, and the session they set up.
 pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) -> Result<()> {
     globals.validate(crate::cmd::policy::Effect::of(leaf, leaf_matches, globals))?;
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
+    check_output_syntax(globals)?;
     crate::session::begin(globals);
     Ok(())
 }

@@ -247,10 +247,11 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
     }
 
     if !interactive {
-        return Err(support::usage(
+        return Err(support::usage(format!(
             "no token available: pipe one in with `--with-token` (or pass `--token`), because \
-             there is no terminal here to prompt on",
-        ));
+             gea cannot prompt for one ({})",
+            support::interact::why_not_asked(None)
+        )));
     }
 
     // The hint is the whole reason this path is not just a bare prompt: Gitea's scope names are

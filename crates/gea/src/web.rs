@@ -171,6 +171,9 @@ async fn execute(
     let method = method(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
+    // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
+    // not compile — so a usage error never follows a write that already happened.
+    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
     let resp = request(rt, m, &path, body).await?;
@@ -178,7 +181,7 @@ async fn execute(
     // the server said rather than only that it said no.
     let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
     if shown {
-        write_response(rt, globals, args, &resp)?;
+        write_response(rt, globals, args, &triad, &resp)?;
     }
     classify(&resp, &path)
 }
@@ -337,6 +340,7 @@ fn write_response(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &WebArgs,
+    triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<()> {
     if args.include {
@@ -356,17 +360,19 @@ fn write_response(
     let wants_pipeline =
         globals.json.is_some() || globals.jq.is_some() || globals.template.is_some();
 
+    // Whether the answer is HTML is known only once it has come back; the request has been
+    // sent by then, and the message says so rather than reading as a refusal to send it.
     if wants_pipeline && !looks_json {
-        return Err(usage(
-            "this route answered HTML, which --json, --jq and --template cannot filter. Drop \
-             them, or use -i to see the response as it came.",
-        ));
+        return Err(usage(format!(
+            "the request was sent ({}), but this route answered HTML, which --json, --jq and \
+             --template cannot filter. Drop them, or use -i to see the response as it came.",
+            resp.status
+        )));
     }
 
     if looks_json {
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
         let mut out = std::io::stdout();
         return triad.render(value, rt.term(), &mut out);
     }

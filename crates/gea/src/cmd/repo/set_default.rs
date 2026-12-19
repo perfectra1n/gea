@@ -185,11 +185,11 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
 /// re-listing the same candidates.
 fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if !support::can_prompt(rt) {
-        return Err(Error::new(ErrorKind::Usage(
-            "there is no terminal to show a picker on; name the repository \
-             (`gea repo set-default owner/name`), or use --view / --unset"
-                .to_owned(),
-        )));
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "gea cannot show a picker ({}); name the repository \
+             (`gea repo set-default owner/name`), or use --view / --unset",
+            support::interact::why_not_asked_rt(rt)
+        ))));
     }
     if candidates.is_empty() {
         return Err(Error::new(ErrorKind::Usage("this checkout has no Git remotes".to_owned())));

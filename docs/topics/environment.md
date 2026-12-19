@@ -101,8 +101,10 @@ gea's own two settings come first; the rest is git's documented order, so an edi
 up for commit messages is the one gea opens too. An empty variable is skipped.
 
 It runs on the terminal even when stdout is a pipe. With no terminal at all, an editor
-you chose still runs (it may be one that needs none, such as `code --wait`), but the
-`vi` fallback does not: gea asks for -b/--body or -F/--body-file instead.
+chosen with GEA_EDITOR, config.toml, GIT_EDITOR or core.editor still runs (it may be one
+that needs none, such as `code --wait`); VISUAL, EDITOR and the `vi` fallback do not,
+since CI images export the first two as a matter of course: gea asks for -b/--body or
+-F/--body-file instead.
 
 ## Errors as JSON
 
@@ -114,4 +116,5 @@ text. The exit code does not change (see `gea help exit-codes`), and stdout is u
 `kind` is one of failure, usage, update_available, authentication, not_found, network,
 server, pending and cancelled, one per exit code. `status` and `request` are present
 when the failure was an answer from Gitea. `detail` is the full text report, including
-what to do. Any value other than `text` or `json` is a usage error.
+what to do. Any other value is ignored: gea warns about it once, on stderr, and reports
+the failure as text with its usual exit code.

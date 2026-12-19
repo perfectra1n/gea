@@ -94,12 +94,6 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
         elsewhere: &["auth export", "auth import", "auth login"],
     },
     EDITOR,
-    Flag {
-        id: "follow",
-        spelled: "--follow",
-        why: "there would be nothing to follow",
-        elsewhere: &[],
-    },
 ];
 
 /// `-e/--editor`, refused by a dry run and by `--no-input` alike.
@@ -386,8 +380,7 @@ mod tests {
         let mut leaves = Vec::new();
         collect_commands(&crate::cli::command(), String::new(), &mut leaves);
         // A word a leaf's help for each flag contains when it has the meaning refused.
-        const MEANINGS: &[(&str, &str)] =
-            &[("web", "browser"), ("editor", "the editor"), ("follow", "follow")];
+        const MEANINGS: &[(&str, &str)] = &[("web", "browser"), ("editor", "the editor")];
         for flag in DRY_RUN_REFUSED_FLAGS {
             let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);
             let meaning = meaning.unwrap_or_else(|| panic!("no meaning recorded for {}", flag.id));
@@ -405,6 +398,25 @@ mod tests {
         }
         check_argv(&["gea", "auth", "export", "--web", "--dry-run"])
             .expect("--web here is a session");
+    }
+
+    /// Bug this prevents: a refused flag naming no argument any command has (a `--follow` was
+    /// listed before any command took one), which reads as a rule and enforces nothing. Every
+    /// entry must match a real argument, with its meaning, on at least one leaf.
+    #[test]
+    fn every_refused_flag_names_a_real_argument() {
+        let mut leaves = Vec::new();
+        collect_commands(&crate::cli::command(), String::new(), &mut leaves);
+        for flag in DRY_RUN_REFUSED_FLAGS {
+            let found = leaves.iter().any(|(leaf, cmd)| {
+                !flag.elsewhere.contains(&leaf.as_str())
+                    && cmd.get_arguments().any(|a| {
+                        a.get_id() == flag.id
+                            && a.get_long().is_some_and(|l| format!("--{l}") == flag.spelled)
+                    })
+            });
+            assert!(found, "{} is refused but no command has it", flag.spelled);
+        }
     }
 
     fn collect_commands(cmd: &clap::Command, path: String, out: &mut Vec<(String, clap::Command)>) {

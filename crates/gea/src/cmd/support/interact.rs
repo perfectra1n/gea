@@ -138,6 +138,22 @@ pub fn can_prompt(rt: &Runtime) -> bool {
     may_prompt_for(rt.config(), Some(rt.host().as_str()))
 }
 
+/// Why gea cannot ask, as the clause a refusal quotes: `--no-input was given`, `GEA_PROMPT_DISABLED
+/// is set`, `stdin or stdout is not a terminal`, … — so a refusal names the real reason rather
+/// than assuming there is no terminal. A caller whose own gate said no while [`prompting`] would
+/// allow it (a terminal description forced by `GEA_FORCE_TTY`) gets the terminal reason.
+pub fn why_not_asked(config: Option<(&Config, Option<&str>)>) -> String {
+    match prompting(config) {
+        Prompting::Disabled(why) => why.to_string(),
+        Prompting::Allowed => Why::NotATerminal.to_string(),
+    }
+}
+
+/// [`why_not_asked`] for a command that has a [`Runtime`].
+pub fn why_not_asked_rt(rt: &Runtime) -> String {
+    why_not_asked(Some((rt.config(), Some(rt.host().as_str()))))
+}
+
 /// What a question supplies, as a refusal or a failed prompt names it — never the prompt's own
 /// wording, which reads wrongly in a sentence ("could not prompt for Gitea instance::").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,13 +326,13 @@ enum EditorStdio {
 ///    that works on every platform, mintty included.
 /// 2. otherwise, on Unix, if `/dev/tty` opens: the editor runs on it, so `-e --json | jq` (or a
 ///    JSON dry-run report, which points stdout at stderr) still gets a working editor.
-/// 3. otherwise, if stdin is a terminal (Windows with stdout redirected) or someone chose the
-///    editor (`GEA_EDITOR`, `editor` in config.toml, `GIT_EDITOR`, `core.editor`, `VISUAL`,
-///    `EDITOR`): the editor inherits gea's streams and runs. A chosen editor may be a GUI one
-///    (`code --wait`) that needs no terminal.
-/// 4. otherwise — no terminal at all, and only the platform default `vi`/`notepad` to run — a
-///    usage error naming `-b/--body` and `-F/--body-file`. `vi` with no terminal can only hang or
-///    fail obscurely.
+/// 3. otherwise, if stdin is a terminal (Windows with stdout redirected) or the editor was chosen
+///    for gea or git (`GEA_EDITOR`, `editor` in config.toml, `GIT_EDITOR`, `core.editor`; see
+///    [`super::editor::EditorSource::is_chosen`]): the editor inherits gea's streams and runs. A
+///    chosen editor may be a GUI one (`code --wait`) that needs no terminal.
+/// 4. otherwise — no terminal at all, and only `VISUAL`, `EDITOR` or the platform default to run,
+///    which CI images export without meaning anything by it — a usage error naming `-b/--body`
+///    and `-F/--body-file`. A terminal editor with no terminal can only hang or fail obscurely.
 ///
 /// No `CONIN$`/`CONOUT$` on Windows: under mintty those name a hidden console, and an editor
 /// drawn there is invisible.
@@ -687,7 +703,9 @@ mod tests {
     /// for a chosen editor when there is no terminal at all; refused for the platform default.
     #[test]
     fn the_editor_s_streams_follow_the_one_rule() {
-        use super::super::editor::EditorSource::{Config, PlatformDefault, Visual};
+        use super::super::editor::EditorSource::{
+            Config, CoreEditor, Editor, GeaEditor, GitEditor, PlatformDefault, Visual,
+        };
         let file = || tempfile::tempfile().ok();
         assert!(matches!(
             editor_stdio(true, true, file, PlatformDefault),
@@ -699,20 +717,23 @@ mod tests {
         } else {
             assert!(matches!(redirected, EditorStdio::Inherit), "never CONIN$/CONOUT$");
         }
-        // No terminal at all: a chosen editor runs (it may be a GUI one) ...
-        for chosen in [Config, Visual] {
+        // No terminal at all: an editor chosen for gea or git runs (it may be a GUI one) ...
+        for chosen in [GeaEditor, Config, GitEditor, CoreEditor] {
             assert!(matches!(
                 editor_stdio(false, false, || None, chosen),
                 Ok(EditorStdio::Inherit)
             ));
         }
-        // ... and the default `vi` is refused, naming the flags that work instead.
-        let e = editor_stdio(false, false, || None, PlatformDefault).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(
-            e.to_string().contains("-b/--body") && e.to_string().contains("-F/--body-file"),
-            "{e}"
-        );
+        // ... and `VISUAL`, `EDITOR` (exported by CI images) and the default are refused, naming
+        // the flags that work instead.
+        for unchosen in [Visual, Editor, PlatformDefault] {
+            let e = editor_stdio(false, false, || None, unchosen).unwrap_err();
+            assert_eq!(e.exit_code(), 2);
+            assert!(
+                e.to_string().contains("-b/--body") && e.to_string().contains("-F/--body-file"),
+                "{e}"
+            );
+        }
         // Stdin a terminal with stdout redirected (Windows): the default still runs there.
         assert!(matches!(
             editor_stdio(true, false, || None, PlatformDefault),
@@ -788,6 +809,8 @@ mod tests {
         }
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         assert_eq!(refusal(Asking::Editor, false), Some(Why::NoInput));
+        // A refusal quotes the real reason, not an assumed missing terminal.
+        assert_eq!(why_not_asked(None), "--no-input was given");
         crate::session::begin(&crate::global::GlobalOpts::default());
     }
 

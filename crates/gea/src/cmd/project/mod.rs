@@ -305,6 +305,10 @@ pub struct CardMoveArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // The output flags are checked before anything is sent: several of these commands write and
+    // then print what they wrote, and a bare `--csv` refused after the write would be a change
+    // made by a command that then exits 2.
+    crate::cmd::support::machine::Triad::untabled(globals)?;
     let rt = Runtime::new(globals)?;
     let api = Api::new(rt.client().clone());
     crate::runtime::block_on(dispatch(&rt, globals, &api, args))

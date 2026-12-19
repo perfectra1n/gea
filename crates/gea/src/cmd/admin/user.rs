@@ -436,10 +436,11 @@ fn prompt_password(emit: &Emit<'_>) -> Result<String> {
         return Ok(gitea_core::http::redact::MASK.to_owned());
     }
     if !emit.term().tty || !support::may_prompt() {
-        return Err(support::usage(
-            "creating an account needs a password; pass --password, or run this on a terminal to \
-             be prompted for one",
-        ));
+        return Err(support::usage(format!(
+            "creating an account needs a password, and gea cannot ask for one ({}); pass \
+             --password",
+            support::interact::why_not_asked(None)
+        )));
     }
     support::interact::secret(support::interact::Needed::Flag("--password"), "Initial password:")
 }

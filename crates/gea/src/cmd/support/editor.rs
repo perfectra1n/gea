@@ -177,18 +177,20 @@ pub enum EditorSource {
 }
 
 impl EditorSource {
-    /// Whether someone chose this editor. A chosen one is run even with no terminal (it may be
-    /// `code --wait`); the platform default never is, since `vi` with no terminal can only hang
-    /// or fail obscurely.
+    /// Whether someone chose this editor for gea or for git, deliberately enough to run it with
+    /// no terminal at all (it may be `code --wait`).
+    ///
+    /// `GEA_EDITOR`, `editor` in config.toml and `GIT_EDITOR` are each set for this purpose.
+    /// `core.editor` counts too: it lives in a git config file someone wrote by hand or with
+    /// `git config`, for exactly this job, and CI images do not ship one. `VISUAL` and `EDITOR`
+    /// do not count: they are exported wholesale by shell profiles and CI images, usually naming
+    /// a terminal editor, so finding them says nothing about whether a terminal-less run is
+    /// wanted. The platform default never counts: `vi` with no terminal can only hang or fail
+    /// obscurely.
     pub fn is_chosen(self) -> bool {
         match self {
-            Self::GeaEditor
-            | Self::Config
-            | Self::GitEditor
-            | Self::CoreEditor
-            | Self::Visual
-            | Self::Editor => true,
-            Self::PlatformDefault => false,
+            Self::GeaEditor | Self::Config | Self::GitEditor | Self::CoreEditor => true,
+            Self::Visual | Self::Editor | Self::PlatformDefault => false,
         }
     }
 }

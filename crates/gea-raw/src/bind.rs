@@ -96,13 +96,44 @@ impl PlannedRequest {
                 uploads.chain(fields).collect::<Vec<_>>().join(", ")
             ));
         }
-        // Masked the same way whatever the content type: the body is built as a JSON value
-        // either way, and a secret is no less a secret for being sent as text.
-        let Some(mut v) = self.body.clone() else { return WithheldBody::None };
-        redact::json_body(cx, &mut v);
-        match self.content_type() {
-            Some(ct) if !ct.contains("json") => WithheldBody::Described(format!("{ct} body: {v}")),
-            Some(_) | None => WithheldBody::Json(v),
+        let Some(v) = self.body.clone() else { return WithheldBody::None };
+        labelled_body(self.content_type(), v, cx)
+    }
+}
+
+/// A body as a dry run shows it, by what it would be sent as: JSON as JSON, a URL-encoded form
+/// as its fields, anything else described with its content type. Masked the same way whatever
+/// the type: the body is built as a JSON value either way, and a secret is no less a secret for
+/// being sent as text. (Multipart forms, the upload operations, are described by the caller.)
+fn labelled_body(
+    content_type: Option<&str>,
+    mut v: Value,
+    cx: redact::BodyContext<'_>,
+) -> WithheldBody {
+    let essence = content_type.map(|ct| ct.split(';').next().unwrap_or(ct).trim());
+    match essence {
+        Some("application/x-www-form-urlencoded") => {
+            let pairs: Vec<(String, String)> = match &v {
+                Value::Object(map) => map
+                    .iter()
+                    .map(|(k, x)| {
+                        (k.clone(), x.as_str().map_or_else(|| x.to_string(), str::to_owned))
+                    })
+                    .collect(),
+                other => vec![(String::new(), other.to_string())],
+            };
+            WithheldBody::Form(redact::body_pairs(
+                cx,
+                pairs.iter().map(|(k, x)| (k.as_str(), x.as_str())),
+            ))
+        }
+        Some(ct) if !ct.contains("json") => {
+            redact::json_body(cx, &mut v);
+            WithheldBody::Described(format!("{ct} body: {v}"))
+        }
+        Some(_) | None => {
+            redact::json_body(cx, &mut v);
+            WithheldBody::Json(v)
         }
     }
 }
@@ -323,6 +354,35 @@ fn matched_json(m: &ArgMatches, id: &str, ty: ValueTy, flag: &str) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: every body that was not JSON described the same way, so a URL-encoded
+    /// form read as an opaque string instead of the fields it sends.
+    #[test]
+    fn a_withheld_body_is_labelled_by_its_content_type() {
+        let cx = redact::BodyContext::for_request("https://h/api/v1/x");
+        let v = serde_json::json!({"name": "bug", "password": "hunter2"});
+        let form =
+            labelled_body(Some("application/x-www-form-urlencoded; charset=utf-8"), v.clone(), cx);
+        assert_eq!(
+            form,
+            WithheldBody::Form(vec![
+                ("name".into(), "bug".into()),
+                ("password".into(), redact::MASK.into())
+            ])
+        );
+        let WithheldBody::Json(json) = labelled_body(Some("application/json"), v.clone(), cx)
+        else {
+            panic!("JSON stays JSON")
+        };
+        assert_eq!(json["password"], redact::MASK);
+        assert!(matches!(labelled_body(None, v.clone(), cx), WithheldBody::Json(_)));
+        let WithheldBody::Described(text) =
+            labelled_body(Some("text/plain"), serde_json::json!("hi"), cx)
+        else {
+            panic!("described")
+        };
+        assert!(text.starts_with("text/plain body:"), "{text}");
+    }
     use crate::fixtures::{self, op};
     use std::io::Cursor;
 

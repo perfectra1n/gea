@@ -99,7 +99,9 @@ fn confirm_delete(rt: &Runtime, slug: &RepoSlug, yes: bool) -> Result<()> {
         yes,
         &slug.to_string(),
         format!(
-            "deleting {slug} cannot be undone, and there is no terminal to confirm on; pass --yes"
+            "deleting {slug} cannot be undone, and gea cannot ask you to confirm it ({}); pass \
+             --yes",
+            support::interact::why_not_asked_rt(rt)
         ),
     )
 }

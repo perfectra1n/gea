@@ -473,3 +473,62 @@ fn gea_prompt_disabled_refuses_an_editor_like_no_input() {
         .code(2)
         .stderr(contains("an editor cannot be opened").and(contains("GEA_PROMPT_DISABLED")));
 }
+
+/// A loopback port that counts the connections made to it and answers none: proof that a
+/// command sent nothing.
+fn counting_host() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let host = format!("http://{}", listener.local_addr().expect("an address"));
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (host, seen)
+}
+
+/// Bug this prevents: `gea web POST … --csv` (or a broken `--jq`) sending the write and only
+/// then failing on the output flags, so the change was made and the command exited 2. Every
+/// output flag is checked before anything is sent.
+#[test]
+fn a_bad_output_flag_on_a_web_write_sends_nothing() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    for (flags, said) in [
+        (&["--csv"][..], "name the columns"),
+        (&["--jq", ".bad["], "invalid --jq expression"),
+        (&["-t", "{{"], "invalid --template syntax"),
+    ] {
+        cmd(dir.path())
+            .env("GEA_HOST", &host)
+            .env("GEA_TOKEN", "t")
+            .env("GEA_WEB_SESSION", "not-a-session")
+            .args(["web", "POST", "o/r/projects/3/12/move", "-f", "a=b"])
+            .args(flags)
+            .assert()
+            .code(2)
+            .stderr(contains(said));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
+/// The same rule for the porcelain that prints what it wrote: `project` checks its output flags
+/// before building anything, so a bare `--csv` on a board move sends nothing.
+#[test]
+fn a_bare_csv_on_a_project_write_sends_nothing() {
+    let (host, seen) = counting_host();
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        .args(["project", "close", "3", "-R", "o/r", "--csv"])
+        .assert()
+        .code(2)
+        .stderr(contains("name the columns"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}

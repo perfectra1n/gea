@@ -219,11 +219,10 @@ fn visibility(rt: &Runtime, args: &Args) -> Result<bool> {
         return Ok(false);
     }
     if !support::can_prompt(rt) {
-        return Err(Error::new(ErrorKind::Usage(
-            "visibility is not guessed, and there is no terminal to ask on; pass --public or \
-             --private"
-                .to_owned(),
-        )));
+        return Err(Error::new(ErrorKind::Usage(format!(
+            "visibility is not guessed, and gea cannot ask ({}); pass --public or --private",
+            support::interact::why_not_asked_rt(rt)
+        ))));
     }
     let labels: Vec<String> = VISIBILITY.iter().map(|s| (*s).to_owned()).collect();
     Ok(support::interact::select(
