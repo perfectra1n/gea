@@ -1129,22 +1129,30 @@ fn logs_words_an_unreadable_run_as_the_status_note_does() {
     );
 }
 
-/// Bug this prevents: `gea ci logs -R o/r` naming `gea run view 8`, which run from anywhere but
-/// the checkout reads another repository's run 8 or none. The command carries `-R` by the rule
-/// every `gea ci` hint follows.
+/// Bug this prevents: `gea ci logs -R o/r`, or `gea ci logs <pull request URL>`, naming
+/// `gea run view 8`, which run from anywhere but the checkout reads another repository's run 8 or
+/// none. A run id names no repository, so the command carries `-R` whenever the user named one,
+/// with the host when it is not the one a bare `-R owner/name` reaches.
 #[test]
-fn logs_names_run_view_with_the_repository_ci_hints_carry() {
+fn logs_names_run_view_with_the_repository_it_was_given() {
     let runs = [run(8, "ci.yml", "completed", "cancelled")];
     let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
-    for (target, globals, want) in [
-        (None, &flagged, "`gea run view 8 -R o/r`"),
-        (None, &GlobalOpts::default(), "`gea run view 8`"),
-        (Some("https://h/o/r/pulls/1"), &flagged, "`gea run view 8`"),
+    let plain = GlobalOpts::default();
+    let other = gitea_core::config::HostKey::parse("other.example:3000").unwrap();
+    let url = Some("https://h/o/r/pulls/1");
+    for (target, globals, elsewhere, want) in [
+        (None, &flagged, None, "`gea run view 8 -R o/r`"),
+        (None, &plain, None, "`gea run view 8`"),
+        (None, &plain, Some(&other), "`gea run view 8`"),
+        (url, &flagged, None, "`gea run view 8 -R o/r`"),
+        (url, &plain, None, "`gea run view 8 -R o/r`"),
+        (url, &plain, Some(&other), "`gea run view 8 -R other.example:3000/o/r`"),
+        (None, &flagged, Some(&other), "`gea run view 8 -R other.example:3000/o/r`"),
     ] {
         let resolved = resolved(target);
-        let said =
-            logs::nothing_to_print(&resolved, &selected, false, repo_flag(&resolved, globals));
-        assert!(said.contains(want), "{target:?}: {said}");
+        let repo = run_repo_flag(&resolved, globals, elsewhere);
+        let said = logs::nothing_to_print(&resolved, &selected, false, repo.as_deref());
+        assert!(said.contains(want), "{target:?} {elsewhere:?}: {said}");
     }
 }

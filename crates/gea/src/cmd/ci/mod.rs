@@ -37,6 +37,7 @@ use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
+use gitea_core::config::HostKey;
 use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ActionWorkflowRun;
@@ -283,6 +284,25 @@ pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> Str
 pub(crate) fn repo_flag<'a>(resolved: &'a Resolved, globals: &GlobalOpts) -> Option<&'a RepoSlug> {
     let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
     (globals.repo.is_some() && !is_url).then_some(&resolved.slug)
+}
+
+/// The `-R` a `gea run` hint must carry, or `None` when it reaches the same repository without.
+///
+/// A run id names no repository, so unlike a `gea ci` target, which a URL leaves to name its own,
+/// the repository is carried whenever the user named one: with `-R` or in a URL. `elsewhere` is
+/// the host the command talks to when a bare `-R owner/name` would reach another
+/// ([`Runtime::elsewhere`](crate::runtime::Runtime::elsewhere)); the value then names it,
+/// `host/owner/name`.
+pub(crate) fn run_repo_flag(
+    resolved: &Resolved,
+    globals: &GlobalOpts,
+    elsewhere: Option<&HostKey>,
+) -> Option<String> {
+    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
+    (globals.repo.is_some() || is_url).then(|| match elsewhere {
+        Some(host) => format!("{host}/{}", resolved.slug),
+        None => resolved.slug.to_string(),
+    })
 }
 
 /// The `slug` of a `gea ci` error: [`repo_flag`], as the taxonomy carries it.

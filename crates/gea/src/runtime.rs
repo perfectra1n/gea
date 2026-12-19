@@ -70,6 +70,9 @@ pub struct Runtime {
     config: Config,
     hosts: Hosts,
     host: HostKey,
+    /// The host a command reaches when nothing names one ([`Hosts::resolve_host`] with no
+    /// flag), for [`Runtime::elsewhere`]; `None` when there is none.
+    default_host: Option<HostKey>,
     login: Option<String>,
     client: Client,
     term: Term,
@@ -217,10 +220,12 @@ impl Runtime {
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
+        let default_host = hosts.resolve_host(None, env).ok();
         let rt = Self {
             config,
             hosts,
             host,
+            default_host,
             login,
             client,
             term,
@@ -268,6 +273,12 @@ impl Runtime {
 
     pub fn host(&self) -> &HostKey {
         &self.host
+    }
+
+    /// The host, when it is not the one a command reaches with nothing naming one: chosen by
+    /// `--host` or a checkout's remote. A hint meant to run from anywhere names it then.
+    pub fn elsewhere(&self) -> Option<&HostKey> {
+        (self.default_host.as_ref() != Some(&self.host)).then_some(&self.host)
     }
 
     pub fn term(&self) -> &Term {
@@ -833,6 +844,7 @@ pub mod testing {
         Ok(Runtime {
             config,
             hosts,
+            default_host: Some(host.clone()),
             host,
             login: Some("tester".to_owned()),
             client,
