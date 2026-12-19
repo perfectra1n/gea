@@ -460,7 +460,7 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
                 hits.len(),
                 a.name,
                 names.join(", "),
-                by_id(scope)
+                by_id(cx, scope)
             )));
         }
     };
@@ -471,7 +471,7 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
                  or `gea label edit {}{}` to change it",
                 taken.name,
                 shell_word(&taken.name),
-                org_flag(scope)
+                scope_args(cx, scope)
             )));
         }
         // Only what was given: `create bug -c b60205 --update-existing` recolours `bug` and
@@ -534,12 +534,7 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
     // also the check that the label exists: a PATCH against a guessed id would hit a *different*
     // label.
     let all = resolve::labels(&cx.api, scope).await?;
-    let existing = resolve::pick(&all, &a.name, |l| l.name.as_str(), resolve::Matching::IgnoreCase)
-        .map_err(|miss| {
-            miss.into_error(resolve::LABEL, &a.name, scope, &scope.collection(), |l| {
-                l.id.to_string()
-            })
-        })?;
+    let existing = named(cx, scope, &all, &a.name)?;
     // A rename onto another label's name makes two labels no lookup can tell apart.
     if let Some(new) = &a.new_name
         && let Some(other) =
@@ -558,9 +553,11 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
+    // Read once, so every name is checked against the same listing.
+    let all = resolve::labels(&cx.api, scope).await?;
     let plan = Plan::resolve(
         &a.names,
-        async |name: &String| resolve::label(&cx.api, scope, name).await,
+        async |name: &String| named(cx, scope, &all, name).cloned(),
         |label| label.id,
     )
     .await?;
@@ -680,19 +677,41 @@ fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> Str
     cx.emit.one_text(&touched, |_| format!("{}\n{}", headline(touched.len()), left_alone(report)))
 }
 
-/// The words a suggested `gea label` command needs to act on `scope` again: ` --org X` for an
-/// organization's labels, nothing for the repository's.
-fn org_flag(scope: &LabelScope) -> String {
+/// The words a suggested `gea label` command needs to act on `scope` again, wherever it is
+/// pasted: ` --org X` for an organization's labels, ` --host <saved> -R owner/name` for a
+/// repository's.
+fn scope_args(cx: &Cx, scope: &LabelScope) -> String {
     match scope {
-        LabelScope::Repo(_) => String::new(),
+        LabelScope::Repo(slug) => {
+            format!(" --host {} -R {}", shell_word(cx.host()), shell_word(&slug.to_string()))
+        }
         LabelScope::Org(org) => format!(" --org {}", shell_word(org)),
     }
+}
+
+/// The one label of `all` (`scope`'s) that `name` names, by the lookup rule. Several of one name
+/// get the by-id advice rather than the shared "rename or delete one": `gea label edit` and
+/// `delete` take a name, so they cannot be how two labels of the very same name are told apart.
+fn named<'a>(cx: &Cx, scope: &LabelScope, all: &'a [Label], name: &str) -> Result<&'a Label> {
+    resolve::pick(all, name, |l| l.name.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
+        Miss::Ambiguous { hits } => support::usage(format!(
+            "{scope} has {} labels matching {name:?} ignoring case (ids {}); rename or delete one \
+             by id with {}",
+            hits.len(),
+            hits.iter().map(|l| l.id.to_string()).collect::<Vec<_>>().join(", "),
+            by_id(cx, scope)
+        )),
+        miss @ Miss::None { .. } => {
+            miss.into_error(resolve::LABEL, name, scope, &scope.collection(), |l| l.id.to_string())
+        }
+    })
 }
 
 /// The `gea raw` commands that rename and delete one of `scope`'s labels by id: the way out
 /// when several labels match one name, since `gea label edit` and `gea label delete` take a name
 /// and so cannot tell two labels of the very same name apart.
-fn by_id(scope: &LabelScope) -> String {
+fn by_id(cx: &Cx, scope: &LabelScope) -> String {
+    let hosted = format!(" --host {}", shell_word(cx.host()));
     let (group, path) = match scope {
         LabelScope::Repo(slug) => {
             ("issue", format!("{} {}", shell_word(&slug.owner), shell_word(&slug.name)))
@@ -700,8 +719,8 @@ fn by_id(scope: &LabelScope) -> String {
         LabelScope::Org(org) => ("org", shell_word(org)),
     };
     format!(
-        "`gea raw {group} edit-label {path} <ID> --name <NEW>` or \
-         `gea raw {group} delete-label {path} <ID>`"
+        "`gea raw {group} edit-label{hosted} {path} <ID> --name <NEW>` or \
+         `gea raw {group} delete-label{hosted} {path} <ID>`"
     )
 }
 
@@ -744,7 +763,8 @@ async fn export(cx: &mut Cx, scope: &LabelScope) -> Result<()> {
     if labels.is_empty() {
         support::note(&cx.term, &format!("{scope} has no labels"));
     }
-    cx.emit.text(&LabelFile::render(&labels)?)
+    let json_export = format!("gea label export --json{}", scope_args(cx, scope));
+    cx.emit.text(&LabelFile::render(&labels, &json_export)?)
 }
 
 // ------------------------------------------------------------------------------- helpers
@@ -939,28 +959,104 @@ mod tests {
         assert_eq!(text(&buf), "", "no partial list");
     }
 
-    /// Two labels of the very same name cannot be told apart by `gea label edit` or `delete`, so
-    /// the advice is the by-id commands, for the scope the labels are in.
     /// Bug this prevents: `label create bug --org acme` advising `gea label edit "bug"`, which
-    /// edits the repository's `bug`, not the organization's.
+    /// edits the repository's `bug`, not the organization's; and a repository's advice without
+    /// the repository, which acts on whichever one the shell it is pasted in is in.
     #[test]
-    fn a_suggested_label_command_keeps_the_org() {
-        assert_eq!(org_flag(&LabelScope::Repo(slug())), "");
-        assert_eq!(org_flag(&LabelScope::Org("my org".to_owned())), " --org 'my org'");
+    fn a_suggested_label_command_keeps_its_scope() {
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let cx = cx(Arc::new(label_routes()), &buf, &globals, Term::piped());
+        assert_eq!(
+            scope_args(&cx, &LabelScope::Repo(slug())),
+            " --host git.example.org -R perf3ct/gea"
+        );
+        assert_eq!(scope_args(&cx, &LabelScope::Org("my org".to_owned())), " --org 'my org'");
     }
 
+    /// Two labels of the very same name cannot be told apart by `gea label edit` or `delete`, so
+    /// the advice is the by-id commands, for the scope the labels are in, on this host.
     #[test]
     fn labels_of_one_name_are_renamed_or_deleted_by_id() {
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let cx = cx(Arc::new(label_routes()), &buf, &globals, Term::piped());
         assert_eq!(
-            by_id(&LabelScope::Repo(slug())),
-            "`gea raw issue edit-label perf3ct gea <ID> --name <NEW>` or \
-             `gea raw issue delete-label perf3ct gea <ID>`"
+            by_id(&cx, &LabelScope::Repo(slug())),
+            "`gea raw issue edit-label --host git.example.org perf3ct gea <ID> --name <NEW>` or \
+             `gea raw issue delete-label --host git.example.org perf3ct gea <ID>`"
         );
         assert_eq!(
-            by_id(&LabelScope::Org("my org".to_owned())),
-            "`gea raw org edit-label 'my org' <ID> --name <NEW>` or \
-             `gea raw org delete-label 'my org' <ID>`"
+            by_id(&cx, &LabelScope::Org("my org".to_owned())),
+            "`gea raw org edit-label --host git.example.org 'my org' <ID> --name <NEW>` or \
+             `gea raw org delete-label --host git.example.org 'my org' <ID>`"
         );
+    }
+
+    /// Two labels exactly `bug`: the labels a name answers to when `label edit` and `label
+    /// delete` look it up.
+    fn twin_bugs() -> Arc<FakeTransport> {
+        Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":50}"#),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/labels",
+                    Vec::from([
+                        Canned::json(
+                            200,
+                            r#"[{"id":4,"name":"bug","color":"ee0701"},{"id":9,"name":"bug","color":"ee0701"}]"#,
+                        ),
+                        Canned::json(200, "[]"),
+                    ]),
+                ),
+        )
+    }
+
+    /// Bug this prevents: `label edit bug` and `label delete bug`, with two labels exactly
+    /// `bug`, advising a rename or delete that `gea label` could not do either (it takes a name);
+    /// the advice is the `gea raw` commands that act by id.
+    #[tokio::test]
+    async fn edit_and_delete_of_a_shared_name_point_at_the_by_id_commands() {
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(twin_bugs(), &buf, &globals, Term::piped());
+        let scope = LabelScope::Repo(slug());
+        let args = EditArgs {
+            name: "bug".to_owned(),
+            scope: ScopeArgs { org: None },
+            new_name: Some("bug-old".to_owned()),
+            color: None,
+            description: None,
+            exclusive: None,
+            archived: None,
+        };
+        let e = edit(&mut cx, &scope, &args).await.unwrap_err().to_string();
+        assert!(e.contains("(ids 4, 9)"), "{e}");
+        assert!(
+            e.contains("gea raw issue edit-label --host git.example.org perf3ct gea <ID>"),
+            "{e}"
+        );
+
+        let mut cx = cx_again(&buf, &globals);
+        let args = DeleteArgs {
+            names: vec!["bug".to_owned()],
+            scope: ScopeArgs { org: None },
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &scope, &args).await.unwrap_err().to_string();
+        assert!(
+            e.contains("gea raw issue delete-label --host git.example.org perf3ct gea <ID>"),
+            "{e}"
+        );
+    }
+
+    fn cx_again(buf: &Buffer, globals: &GlobalOpts) -> Cx {
+        cx(twin_bugs(), buf, globals, Term::piped())
     }
 
     #[tokio::test]

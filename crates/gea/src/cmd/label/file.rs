@@ -168,14 +168,15 @@ impl LabelFile {
     }
 
     /// `labels` as a label file, descriptions trimmed. A label no row can hold is refused,
-    /// saying why, rather than written as a row that would import as something else.
-    pub fn render(labels: &[Label]) -> Result<String> {
+    /// saying why, rather than written as a row that would import as something else, pointing
+    /// at `json_export`: the command that exports them whole.
+    pub fn render(labels: &[Label], json_export: &str) -> Result<String> {
         let mut text = String::new();
         for label in labels {
             let row = LabelSpec::from(label).row().map_err(|why| {
                 support::usage(format!(
-                    "label {:?} cannot be written as a label file row: {why}; use `gea label \
-                     export --json` to keep it whole",
+                    "label {:?} cannot be written as a label file row: {why}; use `{json_export}` \
+                     to keep it whole",
                     label.name
                 ))
             })?;
@@ -358,7 +359,7 @@ mod tests {
             label("scope/one", "#0075CA", "", true),
             label("plain", "fff", "", false),
         ];
-        let text = LabelFile::render(&labels).unwrap();
+        let text = LabelFile::render(&labels, "gea label export --json").unwrap();
         assert_eq!(
             text,
             "#e11d21 bug ;Something is broken\n#0075ca scope/one ; ;exclusive\n#fff plain\n"
@@ -373,7 +374,8 @@ mod tests {
     /// trimmed, as Gitea's own template parser trims them.
     #[test]
     fn a_description_is_trimmed_on_export() {
-        let text = LabelFile::render(&[label("bug", "e11d21", "  spaced out \t", false)]).unwrap();
+        let text =
+            LabelFile::render(&[label("bug", "e11d21", "  spaced out \t", false)], "x").unwrap();
         assert_eq!(text, "#e11d21 bug ;spaced out\n");
     }
 
@@ -388,8 +390,13 @@ mod tests {
             (label(" padded", "e11d21", "", false), "repeated spaces"),
             (label("z", "red", "", false), "is not RRGGBB hex"),
         ] {
-            let e = LabelFile::render(&[bad]).unwrap_err().to_string();
-            assert!(e.contains(why) && e.contains("--json"), "{why}: {e}");
+            let e = LabelFile::render(&[bad], "gea label export --json -R o/r")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(why) && e.contains("`gea label export --json -R o/r`"),
+                "{why}: {e}"
+            );
         }
     }
 
