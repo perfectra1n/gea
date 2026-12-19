@@ -78,6 +78,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     }
     // Stats, files and signatures cost the server work for every commit listed, so they are
     // asked for only when the output will show them. The signature lives in `commit`.
+    // Whether a request has reached the repository yet: REF, --not or "here" was looked up.
+    let reached = from.is_some() || a.not.is_some();
     let query = gitea_client::query::RepoGetAllCommitsQuery {
         sha: from,
         path: path.map(str::to_owned),
@@ -97,18 +99,25 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     .await;
     let commits = match fetched {
         Ok(commits) => commits,
-        // With `--path`, the server answers "no commit touched it" with a resource 404; the refs
-        // were checked above, so that is an empty list. A repository 404 stays an error.
-        Err(e) if path.is_some() && matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => {
-            support::Fetched {
-                items: Vec::new(),
-                total: Some(0),
-                window: support::Window::new(a.limit, globals),
-            }
-        }
+        // With `--path`, the server answers "no commit touched it" with a 404. Once a request has
+        // reached the repository (REF, --not or "here" were looked up), that is an empty list, in
+        // whichever shape the client classified it; before that, it may be the repository that
+        // is missing, and only a resource 404 is the path's.
+        Err(e) if path.is_some() && no_history(&e, reached) => support::Fetched {
+            items: Vec::new(),
+            total: None,
+            window: support::Window::new(a.limit, globals),
+        },
         Err(e) => return Err(e),
     };
     let shown = commits.counted("commits");
     let commits = commits.items;
     emit.list(&commits, shown, |table| super::table(table, &commits))
+}
+
+/// Whether a 404 from the history of a path means no commit touched it: a resource 404, or, once
+/// the repository is known to exist (`reached`), one the client could not tell from a missing
+/// repository ([`resolve::is_missing`]).
+fn no_history(e: &gitea_core::Error, reached: bool) -> bool {
+    matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) || (reached && resolve::is_missing(e))
 }
