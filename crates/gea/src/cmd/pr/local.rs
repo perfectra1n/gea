@@ -116,7 +116,7 @@ async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
 
 /// `branch`'s pull request: the first in `prs` (open ones come first) whose head is this branch
 /// by name in this repository; failing that, by commit anywhere, but never for the pull
-/// request's base or the default branch ([`super::cleanup::never_by_commit`]), whose tip is the
+/// request's base or the default branch ([`super::cleanup::protected`]), whose tip is the
 /// head commit after a fast-forward merge.
 fn matching<'a>(
     slug: &RepoSlug,
@@ -128,7 +128,7 @@ fn matching<'a>(
     };
     let by_commit = |pr: &&PullRequest| {
         pr.head.as_ref().is_some_and(|h| !h.sha.is_empty() && h.sha == branch.tip)
-            && !super::cleanup::never_by_commit(branch, pr)
+            && !super::cleanup::protected(branch, pr)
     };
     prs.iter().find(by_name).or_else(|| prs.iter().find(by_commit))
 }

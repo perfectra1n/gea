@@ -54,12 +54,12 @@ pub enum KeptBecause {
     Refused,
 }
 
-/// Whether `branch` must never be taken for the pull request's by its tip commit: the base
-/// branch, the repository's default branch, or any branch tracking the base.
+/// Whether `name` is the pull request's base branch or the repository's default branch, which
+/// nothing here ever takes for the pull request's or deletes, locally or on the server.
 ///
-/// After a fast-forward-only (or rebase) merge the base's tip *is* the head commit, so a match by
-/// commit alone would find `main` and delete it. Shared by `pr clean` and `pr list --local`.
-pub fn never_by_commit(branch: &LocalBranch, pr: &PullRequest) -> bool {
+/// git-flow's `develop` → `main` is why the head side needs it too: `develop` is the head, it is
+/// often the default branch, and it must outlive every release.
+pub fn protected_name(name: &str, pr: &PullRequest) -> bool {
     let base = pr.base.as_ref().map(|b| b.r#ref.as_str()).filter(|b| !b.is_empty());
     let default = pr
         .base
@@ -67,15 +67,23 @@ pub fn never_by_commit(branch: &LocalBranch, pr: &PullRequest) -> bool {
         .and_then(|b| b.repo.as_ref())
         .map(|r| r.default_branch.as_str())
         .filter(|d| !d.is_empty());
-    let protected = |name: &str| base == Some(name) || default == Some(name);
-    protected(&branch.name) || branch.upstream.as_deref().is_some_and(protected)
+    base == Some(name) || default == Some(name)
+}
+
+/// Whether the local `branch` must never be taken for the pull request's: [`protected_name`],
+/// or a branch tracking one. After a fast-forward-only (or rebase) merge the base's tip *is* the
+/// head commit, so a match by commit alone would find `main` and delete it. Shared by `pr clean`
+/// and `pr list --local`, by name and by commit alike.
+pub fn protected(branch: &LocalBranch, pr: &PullRequest) -> bool {
+    protected_name(&branch.name, pr)
+        || branch.upstream.as_deref().is_some_and(|up| protected_name(up, pr))
 }
 
 /// The local branch the pull request's head would have under `by`, if one exists.
 ///
 /// The name comes first: the branch named after a head in this repository. Only failing that,
 /// under [`Match::HeadSha`], a branch whose tip is the head commit, never the base or default
-/// branch ([`never_by_commit`]).
+/// branch ([`protected`]).
 fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<String> {
     let pr = &found.pr;
     let head = pr.head.as_ref()?;
@@ -84,7 +92,12 @@ fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<Stri
     // `main`, say — is somebody else's work that merely shares the name.
     if common::head_in_repo(&found.slug, pr) {
         let branch = head.r#ref.as_str();
-        if git.rev_exists(&format!("refs/heads/{branch}")).unwrap_or(false) {
+        let branches = git.local_branches().unwrap_or_default();
+        let guarded = match branches.iter().find(|b| b.name == branch) {
+            Some(local) => protected(local, pr),
+            None => protected_name(branch, pr),
+        };
+        if !guarded && git.rev_exists(&format!("refs/heads/{branch}")).unwrap_or(false) {
             return Some(branch.to_owned());
         }
     }
@@ -95,7 +108,7 @@ fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<Stri
     // The current branch first, so a renamed branch you are on wins over a stray copy.
     let current = git.current_branch().ok().flatten();
     let mut hits: Vec<_> =
-        branches.iter().filter(|b| b.tip == head.sha && !never_by_commit(b, pr)).collect();
+        branches.iter().filter(|b| b.tip == head.sha && !protected(b, pr)).collect();
     hits.sort_by_key(|b| Some(&b.name) != current.as_ref());
     hits.first().map(|hit| hit.name.clone())
 }
@@ -193,6 +206,11 @@ pub enum RemoteHead {
     NotOurs,
     /// An AGit pull request has no head branch at all.
     Agit,
+    /// The head is the base or the default branch ([`protected_name`]): never deleted.
+    Protected(String),
+    /// The branch has moved past the pull request's head since it was merged or closed: these
+    /// commits (`short subject`, oldest first) would be lost, so it was kept.
+    Moved { branch: String, now: String, commits: Vec<String> },
 }
 
 /// Delete the pull request's head branch on the server, when it is in the base repository.
@@ -209,11 +227,59 @@ pub async fn delete_remote_head(
         return Ok(RemoteHead::NotOurs);
     }
     let branch = head.r#ref.clone();
-    match api.repo().delete_branch(&slug.owner, &slug.name, &branch).await {
+    if protected_name(&branch, pr) {
+        return Ok(RemoteHead::Protected(branch));
+    }
+    // Read first: a branch somebody pushed to after the merge carries work the pull request
+    // does not, and deleting it would lose that work.
+    let (owner, name) = (&slug.owner, &slug.name);
+    let now = match api.repo().get_branch(owner, name, &branch).await {
+        Ok(found) => found.commit.map(|c| c.id).unwrap_or_default(),
+        Err(e) if support::resolve::is_missing(&e) => return Ok(RemoteHead::AlreadyGone(branch)),
+        Err(e) => return Err(e),
+    };
+    if !head.sha.is_empty() && !now.is_empty() && now != head.sha {
+        let commits = new_commits(api, slug, &head.sha, &now).await;
+        return Ok(RemoteHead::Moved { branch, now, commits });
+    }
+    match api.repo().delete_branch(owner, name, &branch).await {
         Ok(()) => Ok(RemoteHead::Deleted(branch)),
         Err(e) if support::resolve::is_missing(&e) => Ok(RemoteHead::AlreadyGone(branch)),
         Err(e) => Err(e),
     }
+}
+
+/// The commits in `from..to` as `short subject`, oldest first; empty when the server cannot say
+/// (the list is only for the message).
+async fn new_commits(api: &Api, slug: &RepoSlug, from: &str, to: &str) -> Vec<String> {
+    let q = gitea_client::query::RepoCompareDiffQuery::default();
+    let Ok(compare) =
+        api.repo().compare_diff(&slug.owner, &slug.name, &format!("{from}...{to}"), &q).await
+    else {
+        return Vec::new();
+    };
+    compare
+        .commits
+        .iter()
+        .map(|c| {
+            let subject =
+                c.commit.as_ref().and_then(|r| r.message.lines().next()).unwrap_or_default();
+            let short: String = c.sha.chars().take(7).collect();
+            crate::output::table::defang_line(&format!("{short} {subject}"))
+        })
+        .collect()
+}
+
+/// The sentence for a [`RemoteHead::Moved`] branch.
+pub fn moved(branch: &str, now: &str, commits: &[String]) -> String {
+    let short: String = now.chars().take(7).collect();
+    let list = if commits.is_empty() { String::new() } else { format!(": {}", commits.join("; ")) };
+    crate::output::table::defang_line(&format!(
+        "kept branch {branch} on the server: it is now at {short}, past the pull request's head, \
+         with {} commit{} the pull request does not have{list}",
+        commits.len().max(1),
+        if commits.len() == 1 { "" } else { "s" }
+    ))
 }
 
 /// Say what [`delete_remote_head`] did, on stderr.
@@ -227,6 +293,10 @@ pub fn note_remote_head(term: &Term, done: &RemoteHead) {
         RemoteHead::Agit => {
             "no head branch to delete: this pull request arrived over AGit".to_owned()
         }
+        RemoteHead::Protected(branch) => {
+            format!("kept branch {branch}: it is the base or the default branch")
+        }
+        RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
     };
     support::note(term, &said);
 }

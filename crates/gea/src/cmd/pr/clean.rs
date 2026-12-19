@@ -97,6 +97,13 @@ async fn tidy(
     }
 
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
+    if let cleanup::RemoteHead::Moved { branch, now, commits } = &done {
+        return Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(format!("branch {branch}")),
+            state: Some("moved past the pull request".to_owned()),
+            server_message: cleanup::moved(branch, now, commits),
+        }));
+    }
     cleanup::note_remote_head(term, &done);
 
     if let Some(fork) = fork_slug(found)
@@ -168,6 +175,7 @@ mod tests {
 
     use gitea_core::context::git::FakeGit;
     use gitea_core::http::FakeTransport;
+    use gitea_core::http::transport::Canned;
     use gitea_core::types::ids::IssueIndex;
     use gitea_model::{PrBranchInfo, PullRequest, Repository};
 
@@ -202,8 +210,26 @@ mod tests {
         }
     }
 
+    /// The head branch `topic` on the server at `tip`, and its delete route.
+    fn server_at(tip: &str) -> Arc<FakeTransport> {
+        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{tip}"}}}}"#);
+        let fake = testing::on(testing::transport(), "GET", BRANCH, Canned::json(200, branch));
+        let fake = testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/compare/{HEAD}...{tip}"),
+            Canned::json(
+                200,
+                format!(
+                    r#"{{"total_commits":1,"commits":[{{"sha":"{tip}","commit":{{"message":"late fix\n\nbody"}}}}]}}"#
+                ),
+            ),
+        );
+        Arc::new(testing::on(fake, "DELETE", BRANCH, testing::empty()))
+    }
+
     fn server() -> Arc<FakeTransport> {
-        Arc::new(testing::on(testing::transport(), "DELETE", BRANCH, testing::empty()))
+        server_at(HEAD)
     }
 
     async fn clean(
@@ -324,5 +350,42 @@ mod tests {
         let err = kept("x\u{1b}]0;pwn\u{7}", KeptBecause::Unpushed, 7);
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(!said.contains('\u{1b}'), "{said:?}");
+    }
+
+    /// Somebody pushed to the head branch after the merge: the branch on the server is kept,
+    /// and the error names the commits that would have been lost.
+    #[tokio::test]
+    async fn a_head_branch_that_moved_is_kept_on_the_server() {
+        let later = "def0000000000000000000000000000000000000";
+        let fake = server_at(later);
+        let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("def0000 late fix"), "{said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
+    }
+
+    /// git-flow: `develop` → `main`, with `develop` the default branch. Neither the local
+    /// `develop` nor the server's is ever deleted.
+    #[tokio::test]
+    async fn git_flows_develop_is_never_deleted() {
+        let mut flow = found("o/r", "closed");
+        if let Some(head) = flow.pr.head.as_mut() {
+            head.r#ref = "develop".to_owned();
+        }
+        if let Some(base) = flow.pr.base.as_mut() {
+            base.repo =
+                Some(Repository { default_branch: "develop".to_owned(), ..Repository::default() });
+        }
+        let git = merged_checkout()
+            .with_local_branch("develop", HEAD, Some("origin"))
+            .with_rev("refs/heads/develop")
+            .with_ancestor("refs/heads/develop", HEAD);
+        let fake = Arc::new(testing::transport());
+        clean(&git, &fake, &flow, Match::HeadSha).await.unwrap();
+        assert!(!deleted(&git, "develop"), "the local default branch stays");
+        assert_eq!(fake.call_count(), 0, "the server's default branch is not even read");
     }
 }
