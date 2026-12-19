@@ -8,10 +8,12 @@
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::UserBadgeOption;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Result};
 
 use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::output::table::defang_line;
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -94,15 +96,37 @@ async fn add(api: &Api, emit: &mut Emit, args: &ChangeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Detach the named badges. Gitea answers a slug the account does not wear with the same success
+/// as one it does, so the account's badges are read first and the report names only what was
+/// attached; a slug that was not is said so, never reported as detached.
 async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs) -> Result<()> {
     let ChangeArgs { username, slugs } = &args.change;
+    let worn = api.admin().list_user_badges(username).await?;
+    let (attached, absent): (Vec<&String>, Vec<&String>) =
+        slugs.iter().partition(|slug| worn.iter().any(|b| &b.slug == *slug));
+    if !absent.is_empty() {
+        support::warn(&format!(
+            "note: {username} does not wear {}; list theirs with `gea admin user badge list {}`",
+            join(&absent),
+            shell_word(username)
+        ));
+    }
+    if attached.is_empty() {
+        return Ok(());
+    }
     support::confirm(
         args.yes,
-        support::Action::Fragment(&format!("detach {} from {username}", slugs.join(", "))),
+        support::Action::Fragment(&format!("detach {} from {username}", join(&attached))),
     )?;
-    api.admin().delete_user_badges(username, &body(slugs)).await?;
-    emit.done(&format!("detached {} from {username}", slugs.join(", ")));
+    let attached_owned: Vec<String> = attached.iter().map(|s| (*s).clone()).collect();
+    api.admin().delete_user_badges(username, &body(&attached_owned)).await?;
+    emit.done(&format!("detached {} from {username}", join(&attached)));
     Ok(())
+}
+
+/// Slugs as a reader sees them: defanged, comma-separated.
+fn join(slugs: &[&String]) -> String {
+    slugs.iter().map(|s| defang_line(s)).collect::<Vec<_>>().join(", ")
 }
 
 /// A refused attach, explained: Gitea answers a slug it does not define with a 500 ("badge does
@@ -187,5 +211,40 @@ mod tests {
         let e = result.unwrap_err();
         assert_eq!(e.exit_code(), 5, "{e}");
         assert!(e.ctx.hint.is_none(), "{:?}", e.ctx.hint);
+    }
+
+    /// Bug this prevents: `remove` reporting a slug the account never wore as detached, because
+    /// Gitea answers that DELETE with success too. Only worn badges are sent and reported.
+    #[test]
+    fn remove_detaches_only_what_the_account_wears() {
+        let worn = r#"[{"id":1,"slug":"helper","description":"","image_url":""}]"#;
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/admin/users/ada/badges", Canned::json(200, worn));
+        let fake = Arc::new(t::on(fake, "DELETE", "/api/v1/admin/users/ada/badges", t::empty()));
+        let (result, _) = t::run_captured(
+            &["admin", "user", "badge", "remove", "ada", "helper", "typo", "--yes"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::body(&fake, "DELETE", "/api/v1/admin/users/ada/badges"),
+            serde_json::json!({"badge_slugs": ["helper"]})
+        );
+
+        // Nothing worn: nothing is sent.
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/admin/users/ada/badges",
+            Canned::json(200, worn),
+        ));
+        let (result, _) = t::run_captured(
+            &["admin", "user", "badge", "remove", "ada", "typo", "--yes"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/badges").is_empty());
     }
 }

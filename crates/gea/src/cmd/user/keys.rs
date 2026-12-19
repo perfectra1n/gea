@@ -41,11 +41,6 @@ impl KeyRef {
     fn id(&self) -> Option<i64> {
         self.0.bytes().all(|b| b.is_ascii_digit()).then(|| self.0.parse().ok()).flatten()
     }
-
-    /// Whether the value has a GPG key id's shape: 16 hex digits.
-    fn looks_like_key_id(&self) -> bool {
-        self.0.len() == 16 && self.0.bytes().all(|b| b.is_ascii_hexdigit())
-    }
 }
 
 impl FromStr for KeyRef {
@@ -210,14 +205,11 @@ pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs) -> Result<
 
 pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs) -> Result<()> {
     let keys = my_gpg_keys(api).await?;
-    let key = find(
-        &keys,
-        &args.key,
-        &GPG_KEYS,
-        args.key.looks_like_key_id(),
-        |k| k.id,
-        |k| k.key_id.as_str(),
-    )?;
+    // A value with a GPG key id's shape (16 hex digits, `0x` allowed, as `verify` takes it) is
+    // looked up as one first, in the spelling Gitea reports.
+    let gpg_id = args.key.0.parse::<GpgKeyId>().ok();
+    let wanted = gpg_id.as_ref().map_or_else(|| args.key.clone(), |id| KeyRef(id.0.clone()));
+    let key = find(&keys, &wanted, &GPG_KEYS, gpg_id.is_some(), |k| k.id, |k| k.key_id.as_str())?;
     let emails: Vec<String> = key
         .emails
         .iter()
@@ -348,6 +340,23 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out.trim(), r#"{"id":7}"#, "the key id must win over the database id");
+    }
+
+    /// `0x`-prefixed and lower-case, as `verify` takes a key id, finds the key too.
+    #[test]
+    fn a_gpg_key_id_is_found_with_0x_and_in_any_case() {
+        let gpg = r#"[{"id":7,"key_id":"ABCDEF0123456789"}]"#;
+        let fake =
+            Arc::new(t::on(t::transport(), "GET", "/api/v1/user/gpg_keys", t::one_page(gpg)));
+        for key in ["0xABCDEF0123456789", "0xabcdef0123456789", "abcdef0123456789"] {
+            let (result, out) = t::run_captured(
+                &["user", "gpg-key", "view", key, "--json", "id"],
+                Arc::clone(&fake),
+                t::checkout,
+            );
+            result.unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(out.trim(), r#"{"id":7}"#, "{key}");
+        }
     }
 
     #[test]

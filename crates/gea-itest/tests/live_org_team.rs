@@ -3,8 +3,8 @@
 //! This is the corner of the API where a mock is least useful, because almost nothing about it
 //! is addressed the way a user thinks about it. Team routes take a **numeric id**
 //! (`PUT /teams/{id}/members/{u}`), organization membership *is* team membership, and the two
-//! routes that publicise a membership refuse the instance admin outright — Gitea answers
-//! `403 Cannot publicize another member`, so only the member's own token can drive them. A
+//! routes that publicise a membership let only the member, an owner of the organization or a
+//! site administrator change it (`checkCanChangeOrgUserStatus`), so an outsider is refused. A
 //! `FakeTransport` test cannot discover any of that: it returns whatever the test author
 //! believed, which is exactly the belief under examination.
 //!

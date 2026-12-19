@@ -189,8 +189,8 @@ pub struct VisibilityArgs {
     /// The organization's name
     #[arg(value_name = "ORG")]
     pub org: String,
-    /// Whose membership; you when omitted. Gitea lets only the member change it: a site
-    /// administrator acts for someone else with --sudo USER
+    /// Whose membership; you when omitted. Gitea lets the member, an owner of the organization
+    /// or a site administrator change it
     #[arg(value_name = "USER")]
     pub user: Option<UserArg>,
 }
@@ -440,8 +440,9 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
 
 /// Publicize or conceal a membership: whether people outside the organization can see it.
 ///
-/// Gitea lets only the member change their own membership's visibility; a site administrator
-/// does it for them by acting as them (`--sudo`). A refusal keeps the server's words and says who can do it.
+/// Gitea lets the member, an owner of the organization or a site administrator change a
+/// membership's visibility (`checkCanChangeOrgUserStatus`). A refusal keeps the server's words and
+/// says who can do it.
 async fn member_visibility(
     rt: &Runtime,
     api: &Api,
@@ -455,7 +456,7 @@ async fn member_visibility(
         api.org().conceal_member(&args.org, &user).await
     };
     let verb = if public { "publicize" } else { "conceal" };
-    sent.map_err(|e| only_their_own(e, &args.org, &user, verb))?;
+    sent.map_err(|e| who_can_change(e, &args.org, &user, verb))?;
     let done = if public { "publicized" } else { "concealed" };
     support::note(
         rt.term(),
@@ -466,15 +467,15 @@ async fn member_visibility(
 
 /// A 403 on someone else's membership, explained. Anything else, and a withheld dry-run write,
 /// passes through unchanged.
-fn only_their_own(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gitea_core::Error {
+fn who_can_change(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gitea_core::Error {
     if gitea_core::dry_run::withheld(&e) {
         return e;
     }
     match e.kind() {
         gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
-            "only {who} can {verb} their own membership; ask them to run `gea org member {verb} \
-             {org_q}`, or, as a site administrator, act as them: `gea org member {verb} {org_q} \
-             --sudo {user_q}`",
+            "only {who}, an owner of {org_shown} or a site administrator can {verb} {who}'s \
+             membership; ask one of them to run `gea org member {verb} {org_q} {user_q}`",
+            org_shown = defang_line(org),
             who = defang_line(user),
             org_q = shell_word(org),
             user_q = shell_word(user)
@@ -639,8 +640,8 @@ mod tests {
         assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(
-            hint.contains("only bob can publicize")
-                && hint.contains("`gea org member publicize acme --sudo bob`"),
+            hint.contains("only bob, an owner of acme or a site administrator can publicize")
+                && hint.contains("`gea org member publicize acme bob`"),
             "{hint}"
         );
     }

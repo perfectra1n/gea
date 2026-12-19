@@ -45,7 +45,10 @@ pub const CASES: &[Case] = &[
     Case { argv: &["admin", "user", "badge", "add", "u", "early"], reads: &[], git: no_checkout },
     Case {
         argv: &["admin", "user", "badge", "remove", "u", "early", "--yes"],
-        reads: &[],
+        reads: &[(
+            "/api/v1/admin/users/u/badges",
+            r#"[{"id":1,"slug":"early","description":"","image_url":""}]"#,
+        )],
         git: no_checkout,
     },
     Case {

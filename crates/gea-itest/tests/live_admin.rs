@@ -1076,7 +1076,8 @@ fn a_read_only_admin_token_may_list_but_may_not_create() {
 /// and not a 404; attaching a slug that does not exist is refused — with a **500** and the
 /// server's own "badge does not exist", which `gea` must relay rather than swallow; and
 /// detaching one is a quiet 204, because the server deletes by slug and deleting nothing is not
-/// an error. A mock would have answered all three however the fixture said.
+/// an error — which is why `remove` reads the account's badges first and reports only those it
+/// wore. A mock would have answered all three however the fixture said.
 #[test]
 fn badges_can_be_listed_and_detached_but_only_existing_ones_attached() {
     let inst = instance_or_skip!();
@@ -1095,8 +1096,14 @@ fn badges_can_be_listed_and_detached_but_only_existing_ones_attached() {
     refused.assert_says("badge does not exist");
     refused.assert_says("/-/admin/badges");
 
+    // The account wears no badge, so `remove` sends nothing and says the slug was not worn,
+    // rather than reporting it detached as the server's 204 would suggest.
     inst.gea(["admin", "user", "badge", "remove", &user.name, "no-such-badge", "--yes"])
-        .assert_ok("gea admin user badge remove");
+        .assert_ok("gea admin user badge remove")
+        .assert_says("does not wear no-such-badge");
+    // The route itself: a slug the account does not wear is a quiet 204, not an error.
+    inst.gea(["raw", "admin", "delete-user-badges", &user.name, "--badge-slugs", "no-such-badge"])
+        .assert_ok("gea raw admin delete-user-badges");
 }
 
 /// The instance-wide Actions listings answer with a count beside the list, never `null`.
