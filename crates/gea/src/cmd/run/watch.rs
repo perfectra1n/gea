@@ -118,7 +118,9 @@ pub(super) async fn poll(
 ) -> Result<Watched> {
     let id = int(run.id.get())?;
     let mut announced_wait = false;
-    let mut outage = support::Outage::default();
+    // One grace per route, as the log follow keeps: the run's reads succeeding in between must
+    // not excuse a jobs read that keeps failing, nor restart its warning every poll.
+    let (mut outage, mut jobs_outage) = (support::Outage::default(), support::Outage::default());
     loop {
         if run.run_status().is_finished() {
             support::note(
@@ -139,7 +141,7 @@ pub(super) async fn poll(
         // Its read rides out a blip as the run's own does; the diagnosis waits for the next poll.
         if !announced_wait
             && run.run_status().is_queued()
-            && let Some(jobs) = outage.record(fetch_jobs(api, slug, run.id).await)?
+            && let Some(jobs) = jobs_outage.record(fetch_jobs(api, slug, run.id).await)?
         {
             for line in diagnose_waiting(api, slug, &jobs).await {
                 support::note(term, &line);
