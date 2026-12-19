@@ -278,6 +278,7 @@ impl<R: Read + Seek> Unpack<R> {
                 placed.push((i, path));
             }
         }
+        refuse_blocked_dirs(dir, &dirs, &placed)?;
         let mut files = Vec::with_capacity(placed.len());
         for (i, path) in placed {
             if existing.check(&path, term)? == Existing::Write {
@@ -313,6 +314,43 @@ impl<R: Read + Seek> Unpack<R> {
         }
         Ok(written)
     }
+}
+
+/// Refuse, before anything is written, an unpack that would fail half-way: a directory it must
+/// create where a file is (on disk, or another entry of the archive), or a file it must write
+/// where a directory is.
+fn refuse_blocked_dirs(dir: &Path, dirs: &[PathBuf], placed: &[(usize, PathBuf)]) -> Result<()> {
+    let files: std::collections::BTreeSet<&Path> =
+        placed.iter().map(|(_, p)| p.as_path()).collect();
+    let mut needed: std::collections::BTreeSet<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    needed.insert(dir);
+    for (_, path) in placed {
+        needed.extend(path.ancestors().skip(1).take_while(|a| a.starts_with(dir)));
+    }
+    let shown = |p: &Path| defang_line(&p.display().to_string());
+    for d in needed {
+        if files.contains(d) {
+            return Err(usage(format!(
+                "the archive holds {} both as a file and as a directory; nothing was extracted",
+                shown(d)
+            )));
+        }
+        if d.exists() && !d.is_dir() {
+            return Err(usage(format!(
+                "{} exists and is not a directory, so nothing can be extracted under it; move it \
+                 or pick another directory with -D",
+                shown(d)
+            )));
+        }
+    }
+    if let Some(path) = files.iter().find(|p| p.is_dir()) {
+        return Err(usage(format!(
+            "{} is a directory, and the archive holds a file there; move it or pick another \
+             directory with -D",
+            shown(path)
+        )));
+    }
+    Ok(())
 }
 
 fn bad_archive(e: &dyn std::fmt::Display) -> gitea_core::Error {
@@ -376,6 +414,30 @@ pub(crate) mod tests {
 
     /// Bug this prevents: an archive whose second file already exists leaving its first file
     /// written before the refusal. Conflicts are found before any write.
+    /// Bug this prevents: an unpack that failed half-way, after earlier artifacts were written,
+    /// on a directory it could not create.
+    #[test]
+    fn a_directory_blocked_by_a_file_is_refused_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("docs"), "a file").unwrap();
+        let bytes = zip_of(&[("docs/a.txt", "x")]);
+        let err =
+            extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped()).unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+
+        let into = tmp.path().join("out");
+        let err =
+            extract_zip(&bytes, &tmp.path().join("docs"), &Destination::default(), &Term::piped())
+                .unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "{err}");
+        assert!(!into.exists());
+
+        let both = zip_of(&[("a", "file"), ("a/b", "under it")]);
+        let err = extract_zip(&both, &into, &Destination::default(), &Term::piped()).unwrap_err();
+        assert!(err.to_string().contains("both as a file and as a directory"), "{err}");
+        assert!(!into.exists());
+    }
+
     #[test]
     fn a_conflict_anywhere_in_the_archive_writes_nothing() {
         let tmp = tempfile::tempdir().unwrap();

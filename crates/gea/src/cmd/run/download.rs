@@ -54,6 +54,8 @@ pub(super) async fn download(
     let everything = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
     let listed = list_artifacts(api, slug, Some(run.id), None, everything).await?;
     let chosen = choose(slug, &run, &listed.items, &args.name)?;
+    // One `-n` (however often it was repeated) unpacks straight into the directory.
+    let one = !args.name.is_empty() && chosen.len() == 1;
     if chosen.is_empty() {
         support::note(&term, &format!("run {} has no artifacts", run.id));
         return Ok(());
@@ -76,7 +78,6 @@ pub(super) async fn download(
     // Every archive is spooled to a temporary file and placed before any is unpacked, so a file
     // already there under the last artifact, or one two artifacts would both write, refuses the
     // download before the first artifact is written.
-    let one = args.name.len() == 1;
     let mut planned = Vec::with_capacity(live.len());
     let mut claimed: BTreeMap<PathBuf, &str> = BTreeMap::new();
     for artifact in &live {
@@ -166,13 +167,18 @@ fn claim<'a>(
 
 /// `-O` names one file: the log archive, or one artifact kept as its archive.
 fn check_output(args: &DownloadArgs) -> Result<()> {
-    if args.dest.output.is_some() && !args.logs && !(args.zip && args.name.len() == 1) {
+    if args.dest.output.is_some() && !args.logs && !(args.zip && distinct(&args.name) == 1) {
         return Err(usage(
             "-O writes one file: use it with --logs, or with --zip and a single -n/--name; \
              -D/--dir takes every artifact",
         ));
     }
     Ok(())
+}
+
+/// How many different names `names` holds: `-n dist -n dist` is one.
+fn distinct(names: &[String]) -> usize {
+    names.iter().collect::<std::collections::BTreeSet<_>>().len()
 }
 
 /// `run-<id>-logs.zip`, the run's log archive.
