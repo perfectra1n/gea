@@ -549,7 +549,7 @@ mod tests {
             Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/o/r/pulls/7", patch))
         };
         let run = |argv: &[&str], fake: Arc<FakeTransport>| {
-            seam::install(seam::Seam { transport: fake, git: testing::checkout });
+            seam::install(seam::Seam { transport: fake, git: testing::checkout, prefs: &[] });
             let globals = GlobalOpts::default();
             let line = Line::try_parse_from(argv).expect("parses");
             let (labels, assignees) = (
