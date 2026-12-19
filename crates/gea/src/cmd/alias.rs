@@ -30,7 +30,9 @@ use gitea_core::error::{Error, ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
 use super::auth::common::{self};
+use crate::args::YesArg;
 use crate::cmd::support;
+use crate::cmd::support::Action;
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::{Term, project::FieldKind, project::FieldSpec};
@@ -91,7 +93,8 @@ whoami -> auth status. They are hidden from `alias list`; user aliases can repla
   gea co 42 --force                                # -> pr checkout 42 --force
   gea alias set co 'pr checkout $1 --force' --clobber
   gea alias list
-  gea alias delete co
+  gea alias delete co prs
+  gea alias delete --all --yes
   gea alias import my-aliases.toml
   gea alias import -                               # from stdin";
 
@@ -101,7 +104,7 @@ pub enum Cmd {
     Set(SetArgs),
     /// Print every alias
     List(ListArgs),
-    /// Remove an alias
+    /// Remove aliases, or every alias with --all
     Delete(DeleteArgs),
     /// Add aliases from a TOML file; `-` reads stdin
     Import(ImportArgs),
@@ -124,8 +127,14 @@ pub struct ListArgs {}
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    /// Aliases to delete
+    #[arg(value_name = "NAME", conflicts_with = "all")]
+    pub names: Vec<String>,
+    /// Delete every alias
+    #[arg(long)]
+    pub all: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -310,16 +319,52 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
 
 fn delete(args: &DeleteArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
-    let name = args.name.trim();
-    let Some(expansion) = config.alias(name) else {
-        return Err(support::usage(format!(
-            "no alias {name:?}; `gea alias list` shows the ones you have"
-        )));
+    let term = Term::detect();
+    let names: Vec<String> = if args.all {
+        let all: Vec<String> = config.aliases().into_keys().collect();
+        if all.is_empty() {
+            support::note(&term, "no aliases to delete");
+            return Ok(());
+        }
+        support::confirm(args.yes, Action::Fragment(&format!("delete all {} aliases", all.len())))?;
+        all
+    } else if args.names.is_empty() {
+        // Checked here rather than by clap's `required_unless_present`, which would also demand
+        // a NAME of `alias delete --dry-run`, a line the dry-run refusal exists to answer.
+        return Err(support::usage(
+            "name the aliases to delete, or pass --all; `gea alias list` shows them",
+        ));
+    } else {
+        args.names.iter().map(|n| n.trim().to_owned()).collect()
     };
-    config.remove_alias(name);
+    let deleted = delete_in(&mut config, &names)?;
     config.save()?;
-    support::note(&Term::detect(), &format!("deleted {name} ({expansion:?})"));
+    for (name, expansion) in &deleted {
+        support::note(&term, &format!("deleted {name} ({expansion:?})"));
+    }
     Ok(())
+}
+
+/// Delete `names` from `config`, unsaved, returning each with the expansion it had. Every name is
+/// checked first: with any missing, nothing is deleted and the error names them all, so a typo in
+/// a list never leaves half of it done.
+fn delete_in(config: &mut Config, names: &[String]) -> Result<Vec<(String, String)>> {
+    let mut found = Vec::with_capacity(names.len());
+    let mut missing = Vec::new();
+    for name in names {
+        match config.alias(name) {
+            Some(expansion) => found.push((name.clone(), expansion)),
+            None => missing.push(format!("{name:?}")),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(support::usage(format!(
+            "no alias {}; nothing was deleted. `gea alias list` shows the ones you have",
+            missing.join(", ")
+        )));
+    }
+    config.remove_aliases(found.iter().map(|(name, _)| name.as_str()));
+    Ok(found)
 }
 
 // --------------------------------------------------------------------------------- import
@@ -922,6 +967,53 @@ mod tests {
         // `--clobber` does not waive the other checks.
         assert_eq!(set_in(&mut c, "prs", "nonsense", true).unwrap_err().exit_code(), 2);
         assert_eq!(c.alias("prs").as_deref(), Some("issue list"));
+    }
+
+    #[test]
+    fn delete_several_validates_all_first() {
+        let (_dir, mut c) = config();
+        set_in(&mut c, "a", "pr list", false).unwrap();
+        set_in(&mut c, "b", "issue list", false).unwrap();
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        let e = delete_in(&mut c, &names(&["a", "nope", "b", "gone"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let msg = e.to_string();
+        assert!(msg.contains(r#""nope", "gone""#) && msg.contains("nothing was deleted"), "{msg}");
+        assert_eq!(c.aliases().len(), 2, "nothing deleted when one name is missing");
+
+        let deleted = delete_in(&mut c, &names(&["b", "a"])).unwrap();
+        assert_eq!(
+            deleted,
+            [("b".to_owned(), "issue list".to_owned()), ("a".to_owned(), "pr list".to_owned())]
+        );
+        assert!(c.aliases().is_empty());
+    }
+
+    /// `--all` needs `--yes` when nobody can answer, and NAME and --all exclude each other.
+    #[test]
+    fn delete_all_needs_yes_without_a_prompt() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: DeleteArgs,
+        }
+        let parse = |words: &[&str]| {
+            <Harness as clap::Parser>::try_parse_from(
+                std::iter::once("gea").chain(words.iter().copied()),
+            )
+            .map(|h| h.args)
+        };
+        assert!(parse(&["a", "--all"]).is_err(), "not both");
+        let all = parse(&["--all"]).unwrap();
+        assert!(all.all && !all.yes.given());
+        assert_eq!(parse(&["a", "b"]).unwrap().names, ["a", "b"]);
+
+        crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
+        let e = support::confirm(all.yes, Action::Fragment("delete all 2 aliases")).unwrap_err();
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--yes"), "{e}");
     }
 
     #[test]

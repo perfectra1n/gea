@@ -1000,7 +1000,53 @@ fn an_ssh_alias_remote_resolves_once_ssh_host_names_it() {
 
 // ------------------------------------------------------------------------------------- alias
 
-/// The claim the whole alias feature makes: `gea alias set X '<command>'` then `gea X` runs that
+/// `alias set` refuses to replace an alias silently, `--clobber` replaces it (and the new
+/// expansion really runs), and `alias delete` takes several names, all or nothing, or `--all`.
+#[test]
+fn aliases_refuse_silent_replacement_and_delete_in_bulk() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["alias set", "alias delete", "alias list", "issue list"],
+        hits: ["issueListIssues"],
+    );
+
+    let repo = TestRepo::create(inst, "alias-bulk");
+    let (code, body) = repo.api("POST", "issues", Some(r#"{"title":"only issue"}"#));
+    assert!((200..300).contains(&code), "seeding failed: HTTP {code}: {body}");
+    let cfg = Config::new("alias-bulk");
+    let env = cfg.env();
+    let gea = |args: &[&str]| inst.gea_env(Path::new("."), &env, args);
+    let prs = format!("pr list -R {}", repo.slug());
+    let issues = format!("issue list -R {}", repo.slug());
+
+    gea(&["alias", "set", "prs", &prs]).assert_ok("gea alias set prs");
+    gea(&["alias", "set", "prs", &prs]).assert_ok("the same expansion again");
+    let refused = gea(&["alias", "set", "prs", &issues]);
+    refused.assert_code(2, "gea alias set over a different expansion");
+    refused.assert_says("--clobber");
+    gea(&["alias", "set", "prs", &issues, "--clobber"]).assert_ok("gea alias set --clobber");
+    let ran = gea(&["prs", "--json", "number,title"]);
+    ran.assert_ok("gea prs, now an alias for issue list");
+    assert_eq!(ran.json()[0]["title"].as_str(), Some("only issue"), "{}", ran.stdout);
+
+    let names = || {
+        let listed = gea(&["alias", "list", "--json", "name"]);
+        listed.assert_ok("gea alias list");
+        listed.json()
+    };
+    gea(&["alias", "set", "a", &prs]).assert_ok("gea alias set a");
+    gea(&["alias", "delete", "prs", "a", "nope"]).assert_code(2, "a missing name deletes nothing");
+    assert_eq!(names(), serde_json::json!([{ "name": "a" }, { "name": "prs" }]));
+    gea(&["alias", "delete", "prs", "a"]).assert_ok("gea alias delete prs a");
+    assert_eq!(names(), serde_json::json!([]));
+
+    gea(&["alias", "set", "b", &prs]).assert_ok("gea alias set b");
+    gea(&["alias", "delete", "--all"]).assert_code(2, "--all without --yes and no terminal");
+    gea(&["alias", "delete", "--all", "--yes"]).assert_ok("gea alias delete --all --yes");
+    assert_eq!(names(), serde_json::json!([]));
+}
+
+/// The claim the whole alias feature makes:/// The claim the whole alias feature makes: `gea alias set X '<command>'` then `gea X` runs that
 /// command — including its positional placeholders — against the server.
 ///
 /// `crates/gea/tests/setup.rs` proves expansion happens, using `completion fish` because it is
