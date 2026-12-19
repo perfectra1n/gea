@@ -38,7 +38,6 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::config::HostKey;
 use gitea_core::error::FailedCheck;
 use gitea_core::types::{RepoRef, RepoSlug};
@@ -48,7 +47,7 @@ use gitea_model::{CombinedStatus, CommitStatus, CommitStatusState};
 use super::common;
 use crate::args::PrSelector;
 use crate::cmd::run_ref::parse_run_url;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::autocolor;
@@ -96,94 +95,86 @@ pub struct StatusArgs {
     pub pr: Option<PrSelector>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_COMBINED_STATUS))?
-    else {
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+
+    if args.web {
+        return support::open_web(rt, &format!("{}/checks", found.pr.html_url));
+    }
+
+    let Some(sha) = head_sha(&found.pr) else {
+        support::note(
+            rt.term(),
+            &format!("#{} has no head commit, so there is nothing to check", found.pr.number),
+        );
         return Ok(());
     };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
+    let status = combined(&api, &found.slug, &sha).await?;
 
-        if args.web {
-            return support::open_web(&rt, &format!("{}/checks", found.pr.html_url));
+    if emit.machine() {
+        emit.json(&status)?;
+    } else {
+        write_report(
+            &status,
+            rt.term(),
+            &found,
+            Hint { host: rt.host() },
+            &mut crate::output::stdout(),
+            &mut std::io::stderr().lock(),
+        )?;
+        if status.statuses.is_empty() {
+            support::empty_note(rt.term(), "checks");
         }
-
-        let Some(sha) = head_sha(&found.pr) else {
-            support::note(
-                rt.term(),
-                &format!("#{} has no head commit, so there is nothing to check", found.pr.number),
-            );
-            return Ok(());
-        };
-        let status = combined(&api, &found.slug, &sha).await?;
-
-        if emit.machine() {
-            emit.json(&status)?;
-        } else {
-            write_report(
-                &status,
-                rt.term(),
-                &found,
-                Hint { host: rt.host() },
-                &mut crate::output::stdout(),
-                &mut std::io::stderr().lock(),
-            )?;
-            if status.statuses.is_empty() {
-                support::empty_note(rt.term(), "checks");
-            }
-        }
-        let repo = RepoRef { host: Some(rt.host().to_string()), slug: found.slug.clone() };
-        finish(verdict(&status), &repo, &found.pr.number.to_string(), &status)
-    })
+    }
+    let repo = RepoRef { host: Some(rt.host().to_string()), slug: found.slug.clone() };
+    finish(verdict(&status), &repo, &found.pr.number.to_string(), &status)
 }
 
-pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
+pub async fn run_status(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &StatusArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
-        let checks = status_for(&api, &found, !emit.machine()).await;
+    let checks = status_for(&api, &found, !emit.machine()).await;
 
-        common::emit_or(&mut emit, &found.pr, || {
-            let mut out = crate::output::stdout();
-            out.write_all(common::detail(&found.pr, rt.term(), false).as_bytes())?;
-            let mut table = Table::new(rt.term());
-            table.row([
-                "mergeable".to_owned(),
-                if found.pr.merged {
-                    "already merged".to_owned()
-                } else if found.pr.mergeable {
-                    "yes".to_owned()
-                } else {
-                    "no (conflict or merge rule)".to_owned()
-                },
-            ]);
-            table.row([
-                "checks".to_owned(),
-                match &checks {
-                    Some(s) if s.statuses.is_empty() => "none configured".to_owned(),
-                    Some(s) => summary(s),
-                    None => "unknown".to_owned(),
-                },
-            ]);
-            table.row(["comments".to_owned(), found.pr.comments.to_string()]);
-            table.row(["review comments".to_owned(), found.pr.review_comments.to_string()]);
-            out.write_all(b"\n")?;
-            out.write_all(table.render_to_string().as_bytes())?;
-            out.flush()?;
-            Ok(())
-        })
+    common::emit_or(emit, &found.pr, || {
+        let mut out = crate::output::stdout();
+        out.write_all(common::detail(&found.pr, rt.term(), false).as_bytes())?;
+        let mut table = Table::new(rt.term());
+        table.row([
+            "mergeable".to_owned(),
+            if found.pr.merged {
+                "already merged".to_owned()
+            } else if found.pr.mergeable {
+                "yes".to_owned()
+            } else {
+                "no (conflict or merge rule)".to_owned()
+            },
+        ]);
+        table.row([
+            "checks".to_owned(),
+            match &checks {
+                Some(s) if s.statuses.is_empty() => "none configured".to_owned(),
+                Some(s) => summary(s),
+                None => "unknown".to_owned(),
+            },
+        ]);
+        table.row(["comments".to_owned(), found.pr.comments.to_string()]);
+        table.row(["review comments".to_owned(), found.pr.review_comments.to_string()]);
+        out.write_all(b"\n")?;
+        out.write_all(table.render_to_string().as_bytes())?;
+        out.flush()?;
+        Ok(())
     })
 }
 

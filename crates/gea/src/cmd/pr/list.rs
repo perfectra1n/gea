@@ -17,7 +17,6 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::Result;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
@@ -26,7 +25,7 @@ use gitea_model::PullRequest;
 use super::common;
 use crate::args::{PrState, PrStateFilter, UserArg};
 use crate::cmd::support::resolve::same_name_ci;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
@@ -89,40 +88,36 @@ pub struct Args {
     pub web: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let slug = rt.repo(globals)?.slug.clone();
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let slug = rt.repo(globals)?.slug.clone();
 
-        if args.web {
-            let url = format!(
-                "{}/{slug}/pulls?state={}",
-                rt.client().web_base().trim_end_matches('/'),
-                // The web UI has no `merged` tab either; `closed` is where merged ones live.
-                args.state.server_state().as_query()
-            );
-            return support::open_web(&rt, &url);
-        }
+    if args.web {
+        let url = format!(
+            "{}/{slug}/pulls?state={}",
+            rt.client().web_base().trim_end_matches('/'),
+            // The web UI has no `merged` tab either; `closed` is where merged ones live.
+            args.state.server_state().as_query()
+        );
+        return support::open_web(rt, &url);
+    }
 
-        let limit = support::limit(args.limit, globals);
-        let prs = fetch(&api, &slug, args, limit).await?;
+    let limit = support::limit(args.limit, globals);
+    let prs = fetch(&api, &slug, args, limit).await?;
 
-        if emit.machine() {
-            return emit.json(&prs);
-        }
-        if prs.is_empty() {
-            support::empty_note(rt.term(), &format!("{} pull requests", args.state));
-        }
-        crate::output::stdout().write_all(table(&prs, rt.term()).as_bytes())?;
-        Ok(())
-    })
+    if emit.machine() {
+        return emit.json(&prs);
+    }
+    if prs.is_empty() {
+        support::empty_note(rt.term(), &format!("{} pull requests", args.state));
+    }
+    crate::output::stdout().write_all(table(&prs, rt.term()).as_bytes())?;
+    Ok(())
 }
 
 async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<Vec<PullRequest>> {
