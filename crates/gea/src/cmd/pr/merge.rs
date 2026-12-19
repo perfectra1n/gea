@@ -416,11 +416,22 @@ pub async fn run(
         }
         Strategy::ManuallyMerged(commit) => rt.trace(&format!("merge_commit_id {commit}")),
         Strategy::Merge { style, message, .. } => {
-            // Said before the request (and before the editor, so nobody writes a message for a
-            // merge the server will refuse), because the server's refusal for a draft is technically
+            // Said before the request, because the server's refusal for a draft is technically
             // correct and completely unhelpful ("Not mergeable") when the cause is a `WIP:`
             // prefix the user forgot about. Not for a manual merge: Gitea skips every check on
-            // that path, the draft one included, so there is no refusal to explain.
+            // that path, the draft one included, so there is no refusal to explain. With `-e`
+            // it is a refusal instead: the editor would cover the note, and the message
+            // written in it would be for a merge the server refuses.
+            if found.pr.draft && args.body.editor {
+                return Err(Error::new(ErrorKind::StateConflict {
+                    resource: Some(format!("pull request #{number}")),
+                    state: Some("a draft".to_owned()),
+                    server_message: format!(
+                        "Gitea will not merge a draft; mark it ready with `gea pr ready \
+                         {number}`, then run the merge again"
+                    ),
+                }));
+            }
             if found.pr.draft {
                 support::note(
                     rt.term(),
@@ -1204,6 +1215,26 @@ mod tests {
         let mut argv = vec!["pr", "merge", "5", "-R", "o/r"];
         argv.extend_from_slice(flags);
         testing::run_argv(&argv, fake.clone(), testing::checkout)
+    }
+
+    /// Bug this prevents: `-e` on a draft opening the editor over the draft note, for a message
+    /// the server then refuses to merge with. Refused first, with no editor and no merge.
+    #[test]
+    fn a_draft_with_the_editor_is_refused_before_it_opens() {
+        let draft = format!(
+            r#"{{"id":50,"number":5,"title":"WIP: thing","state":"open","draft":true,"head":{{"ref":"feature","sha":"{HEAD}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            Canned::json(200, draft),
+        ));
+        let err = run_merge(&fake, &["-e"]).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::StateConflict { .. }), "{err:?}");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("gea pr ready 5"), "{said}");
+        assert!(merge_calls(&fake, "POST").is_empty());
     }
 
     #[test]
