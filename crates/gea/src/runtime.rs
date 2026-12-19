@@ -855,7 +855,8 @@ mod tests {
     #[test]
     fn a_relative_cwd_is_resolved_once() {
         let globals = GlobalOpts { cwd: ".".parse().ok(), ..GlobalOpts::default() };
-        let here = std::fs::canonicalize(".").unwrap();
+        // `--cwd` is made absolute, not canonical; compared like with like.
+        let here = std::path::absolute(".").unwrap();
         assert_eq!(globals.cwd.as_ref().map(|c| c.path().to_path_buf()), Some(here.clone()));
         crate::session::begin(&globals);
         let dir = crate::session::checkout_path(Some(Path::new("proj")));

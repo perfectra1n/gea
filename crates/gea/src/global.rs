@@ -864,6 +864,38 @@ mod tests {
         assert!(Page::from_str("0").is_err());
     }
 
+    /// Every spelling of a global flag that takes a value — long, alias, short — on the real
+    /// command tree: what peeking and alias expansion must skip to find the command word.
+    fn value_flags_of(cmd: &Command) -> BTreeSet<String> {
+        // Built, so every argument's value count is settled rather than left to defaults.
+        let mut cmd = cmd.clone();
+        cmd.build();
+        let mut out = BTreeSet::new();
+        for arg in cmd.get_arguments().filter(|a| a.is_global_set()) {
+            let takes_value = arg.get_num_args().is_some_and(|n| n.max_values() > 0);
+            if !takes_value || !arg.get_action().takes_values() {
+                continue;
+            }
+            out.extend(arg.get_long().map(|l| format!("--{l}")));
+            out.extend(
+                arg.get_all_aliases().unwrap_or_default().into_iter().map(|a| format!("--{a}")),
+            );
+            out.extend(arg.get_short().map(|c| format!("-{c}")));
+        }
+        out
+    }
+
+    /// Bug this prevents: `gea --cwd DIR <alias>` and `gea --cwd DIR raw …` mistaking DIR for
+    /// the command word, because two hand-kept lists of value-taking flags had missed `--cwd` and
+    /// `--page`. There is one list now, in `gea-raw`, and it is held to the real globals here.
+    #[test]
+    fn the_shared_value_flag_list_is_exactly_the_value_taking_globals() {
+        let derived = value_flags_of(&crate::cli::command());
+        let listed: BTreeSet<String> =
+            gea_raw::GLOBAL_VALUE_FLAGS.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(listed, derived, "update gea_raw::GLOBAL_VALUE_FLAGS");
+    }
+
     #[test]
     fn hostname_is_accepted_as_a_hidden_alias_of_host() {
         assert_eq!(parse(&["gea", "--hostname", "x.example"]).host.as_deref(), Some("x.example"));

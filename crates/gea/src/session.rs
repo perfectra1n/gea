@@ -230,7 +230,8 @@ mod tests {
         let cwd = base.to_string_lossy().parse().ok();
         begin(&GlobalOpts { cwd, ..GlobalOpts::default() });
         let at = |p: Option<&str>| checkout_path(p.map(Path::new)).map(ResolvedPath::into_path_buf);
-        let base = std::fs::canonicalize(&base).unwrap();
+        // `--cwd` is made absolute, not canonical; compared like with like.
+        let base = std::path::absolute(&base).unwrap();
         assert_eq!(at(Some("clone")), Some(base.join("clone")));
         assert_eq!(at(Some("/abs")), Some(PathBuf::from("/abs")));
         assert_eq!(at(None), Some(base.clone()));

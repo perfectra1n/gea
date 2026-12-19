@@ -41,6 +41,14 @@ impl<E: Env> Env for CompatEnv<E> {
     fn lookup(&self, key: &str) -> Option<EnvValue> {
         lookup(key, |k| self.0.get(k))
     }
+
+    /// The same fall-through as [`CompatEnv::get`]: an empty (or unset) `GEA_X` gives way to
+    /// `GITEA_CLI_X`, so a path variable is not the one exception to the rule.
+    fn get_os(&self, key: &str) -> Option<std::ffi::OsString> {
+        self.0.get_os(key).or_else(|| {
+            key.strip_prefix("GEA_").and_then(|rest| self.0.get_os(&format!("GITEA_CLI_{rest}")))
+        })
+    }
 }
 
 /// Read `key` through `raw`, applying the fallbacks, and say which name answered. Shared with
@@ -122,6 +130,21 @@ mod tests {
         assert!(!on(MapEnv::new()));
         assert!(on(MapEnv::new().with("GITEA_CLI_X", "yes")), "the gt spelling counts");
         assert!(on(MapEnv::new().with("GEA_X", "").with("GITEA_CLI_X", "0")), "gea's name wins");
+    }
+
+    /// Bug this prevents: `GEA_CONFIG_DIR=` with `GITEA_CLI_CONFIG_DIR` set ignoring the
+    /// latter, because the path accessor stopped at the empty `GEA_` name where `get` did not.
+    #[test]
+    fn a_path_lookup_falls_through_an_empty_name_like_get() {
+        let env =
+            CompatEnv(MapEnv::new().with("GEA_CONFIG_DIR", "").with("GITEA_CLI_CONFIG_DIR", "/b"));
+        assert_eq!(env.get_os("GEA_CONFIG_DIR"), Some("/b".into()));
+        assert_eq!(env.get("GEA_CONFIG_DIR").as_deref(), Some("/b"));
+        let env = CompatEnv(
+            MapEnv::new().with("GEA_CONFIG_DIR", "/a").with("GITEA_CLI_CONFIG_DIR", "/b"),
+        );
+        assert_eq!(env.get_os("GEA_CONFIG_DIR"), Some("/a".into()), "gea's own name wins");
+        assert_eq!(CompatEnv(MapEnv::new().with("GEA_X", "")).get_os("GEA_X"), None);
     }
 
     #[test]

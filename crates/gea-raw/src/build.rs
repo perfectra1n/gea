@@ -79,27 +79,35 @@ pub struct Peeked<'a> {
     pub leaf: Option<&'a str>,
 }
 
-/// Global options that take their value as a *separate* token.
+/// Global options that take their value as a *separate* token: every long name, alias and short
+/// of a global flag that accepts a value. Shared with `gea`'s alias expansion, which has to find
+/// the command word past the same flags.
 ///
-/// Without this list, `gea --host example.org raw repo get` would see `example.org` as the
-/// first non-flag token and conclude the user did not ask for layer 2 at all. The list only
-/// needs to cover options that can legally appear *before* a subcommand; a wrong guess costs a
-/// mis-peek, which clap then reports as an ordinary unknown-subcommand error, never a crash.
-const VALUE_FLAGS: &[&[u8]] = &[
-    b"--host",
-    b"--hostname",
-    b"--login",
-    b"--repo",
-    b"-R",
-    b"--token",
-    b"--otp",
-    b"--sudo",
-    b"--config",
-    b"--jq",
-    b"-q",
-    b"--template",
-    b"-t",
-    b"--output",
+/// Without it, `gea --host example.org raw repo get` would see `example.org` as the first
+/// non-flag token and conclude the user did not ask for layer 2 at all. It lives here, as a
+/// constant, because peeking must not build the command tree it is deciding whether to build —
+/// and `gea` holds it to the tree: a test there derives the same set from the real global flags
+/// and fails on any difference, so a new global cannot be forgotten.
+pub const GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--color",
+    "--csv",
+    "--cwd",
+    "--host",
+    "--hostname",
+    "--jq",
+    "--json",
+    "--limit",
+    "--login",
+    "--max-retries",
+    "--otp",
+    "--output",
+    "--page",
+    "--repo",
+    "--sudo",
+    "--template",
+    "-R",
+    "-q",
+    "-t",
 ];
 
 /// Find the next token that is not a flag or a flag's value.
@@ -117,7 +125,7 @@ where
             continue;
         }
         // `--host=x` carries its value inline; `--host x` does not.
-        if !b.contains(&b'=') && VALUE_FLAGS.contains(&b) {
+        if !b.contains(&b'=') && GLOBAL_VALUE_FLAGS.iter().any(|f| f.as_bytes() == b) {
             it.next();
         }
     }
@@ -530,7 +538,7 @@ mod tests {
         assert_eq!(peeked(&["gea"]), None);
     }
 
-    /// A global option's *value* is not the subcommand. Without the VALUE_FLAGS list this
+    /// A global option's *value* is not the subcommand. Without GLOBAL_VALUE_FLAGS this
     /// returned `Some(group: "raw")` for `--host x raw repo get` — or worse, `None`.
     #[test]
     fn peek_skips_global_flags_and_their_values() {
@@ -544,6 +552,15 @@ mod tests {
         );
         assert_eq!(
             peeked(&["gea", "raw", "--host", "x", "repo", "get"]),
+            Some((Some("repo".into()), Some("get".into())))
+        );
+        // `--cwd` and `--page` too, wherever they appear.
+        assert_eq!(
+            peeked(&["gea", "--cwd", "d", "raw", "repo", "get"]),
+            Some((Some("repo".into()), Some("get".into())))
+        );
+        assert_eq!(
+            peeked(&["gea", "raw", "--cwd", "x", "repo", "get"]),
             Some((Some("repo".into()), Some("get".into())))
         );
         // `--help` takes no value, so the next word is still the group.

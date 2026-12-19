@@ -52,7 +52,10 @@ take `--page` say so rather than ignoring it.
     Dry run: would run git push origin HEAD:refs/for/main/topic
 
 Values under secret-looking keys (`password`, `token`, `secret`, …), `?token=` and any
-`user@` in URLs are masked. A URL under a key ending in `url` (a webhook's target) that
+`user@` or `user:password@` in URLs are masked, all of it, since a token is often written
+where a user name goes. The one exception is an `ssh://` login name with no password
+(`ssh://git@host/…`), which is not a credential and is kept so the remote stays
+recognisable. A URL under a key ending in `url` (a webhook's target) that
 points anywhere but the instance shows only `scheme://host/<redacted>`: for Slack, Discord
 and the like the path is the secret. With `--json` or `--jq` the report is JSON instead:
 

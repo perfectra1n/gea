@@ -436,3 +436,25 @@ fn a_dry_run_that_failed_prints_no_json_report() {
         assert!(!stderr.contains("warning:"), "{filter:?}: no report, no report failure: {stderr}");
     }
 }
+
+/// Bug this prevents: a global flag's value taken for the command word, because the lists of
+/// value-taking flags that alias expansion and layer-2 peeking keep had no `--cwd`: `gea --cwd
+/// DIR <alias>` then tried to run DIR, and `gea --cwd DIR raw …` never reached layer 2.
+#[test]
+fn a_global_value_before_the_command_word_is_skipped_by_aliases_and_raw() {
+    let dir = tmp();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    cmd(dir.path()).args(["alias", "set", "ls", "config list"]).assert().success();
+    cmd(dir.path()).args(["--cwd", &cwd, "ls"]).assert().success().stdout(contains("prompt"));
+    cmd(dir.path()).args(["--page", "2", "ls"]).assert().code(2).stderr(contains("--page"));
+    for words in [
+        &["--cwd", cwd.as_str(), "raw", "repo", "get", "--help"][..],
+        &["raw", "--cwd", cwd.as_str(), "repo", "get", "--help"],
+    ] {
+        cmd(dir.path())
+            .args(words)
+            .assert()
+            .success()
+            .stdout(contains("GET /repos/{owner}/{repo}"));
+    }
+}
