@@ -62,6 +62,20 @@ impl Table {
         self
     }
 
+    /// A row of text the server sent (names, subjects, contexts), every cell [`defang_line`]d.
+    ///
+    /// The constructor for a row of untrusted text: anything a user other than the reader chose
+    /// reaches the terminal through here, so an escape sequence in a commit author's name cannot
+    /// retitle the window. A cell styled on purpose (a coloured state) needs [`Table::row`].
+    pub fn text_row<I, S>(&mut self, cells: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.rows.push(cells.into_iter().map(|c| defang_line(c.as_ref())).collect());
+        self
+    }
+
     pub fn row<I, S>(&mut self, cells: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
@@ -263,9 +277,76 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
     assigned.into_iter().map(|w| w.unwrap_or(1).max(1)).collect()
 }
 
+/// Text a user chose that is printed as **one line**, a table cell or a detail value (a name, a
+/// subject, a check's context): every control character, `\t`, `\n` and `\r` included, becomes
+/// caret notation. A newline in a cell would forge a row of its own, and a tab a column, in
+/// exactly the TSV a script splits. [`Table::text_row`] and `render::fact` always use this.
+pub fn defang_line(text: &str) -> String {
+    defang(text, Keep::Nothing)
+}
+
+/// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message):
+/// control characters become caret notation, but `\t`, `\n` and `\r` survive, because a diff of
+/// a file containing tabs has to remain one, and none of the three can reprogram a terminal.
+pub fn defang_block(text: &str) -> String {
+    defang(text, Keep::Layout)
+}
+
+/// Which harmless control characters survive [`defang`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// None: the text is one cell.
+    Nothing,
+    /// `\t`, `\n`, `\r`: the text is a block with its own layout.
+    Layout,
+}
+
+/// Control characters as caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
+/// visible, harmless, and reversible by eye.
+fn defang(text: &str, keep: Keep) -> String {
+    let dangerous = |c: char| match (c, keep) {
+        ('\t' | '\n' | '\r', Keep::Layout) => false,
+        (c, Keep::Layout | Keep::Nothing) => c.is_control(),
+    };
+    if !text.chars().any(dangerous) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if !dangerous(c) {
+            out.push(c);
+            continue;
+        }
+        match u32::from(c) {
+            // C0 and DEL have the classic caret spelling: ESC is `^[`, DEL is `^?`.
+            n @ 0..=0x1f => {
+                out.push('^');
+                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
+            }
+            0x7f => out.push_str("^?"),
+            // C1 has no caret spelling; `\u{…}` is unambiguous and still obviously not text.
+            n => out.push_str(&format!("\\u{{{n:x}}}")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    /// **Security.** A cell holding `alice\nfake\trow` must not become a second row (or a
+    /// second column) in the TSV a script splits, and an escape sequence must not reach the
+    /// terminal.
+    #[test]
+    fn a_text_row_cell_cannot_forge_a_row_or_reprogram_the_terminal() {
+        let mut t = Table::new(&Term::piped());
+        t.text_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
+        let out = t.render_to_string();
+        assert_eq!(out, "1\talice^Jforged^Irow^[]0;x^G\n");
+        assert_eq!(defang_block("a\tb\n\u{1b}"), "a\tb\n^[");
+    }
 
     fn sample(term: &Term) -> Table {
         let mut t = Table::new(term);
