@@ -171,6 +171,16 @@ pub enum LabelScope {
     Org(String),
 }
 
+impl LabelScope {
+    /// Who owns the labels: the repository's owner, or the organization.
+    pub fn owner(&self) -> &str {
+        match self {
+            Self::Repo(slug) => &slug.owner,
+            Self::Org(org) => org,
+        }
+    }
+}
+
 impl fmt::Display for LabelScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

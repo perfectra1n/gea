@@ -158,7 +158,8 @@ pub struct DeleteArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct CloneArgs {
-    /// Repository to copy labels from
+    /// Repository to copy labels from. A bare NAME is a repository of the owner whose labels are
+    /// filled: the repository's, or --org's
     #[arg(value_name = "OWNER/NAME")]
     pub source: RepoArg,
 
@@ -198,7 +199,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Edit(a) => edit(&cx, &scope, a).await,
             Cmd::Delete(a) => delete(&cx, &scope, a).await,
             Cmd::Clone(a) => {
-                let source = a.source.complete(rt.host(), &cx.api, DefaultOwner::Me).await?;
+                let source = source_of(&cx, rt.host(), &scope, a).await?;
                 clone_from(&cx, &scope, &source, a).await
             }
         }
@@ -364,6 +365,17 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
 }
 
 // --------------------------------------------------------------------------------- clone
+
+/// The repository `clone` copies from: a bare name is one of the owner whose labels are being
+/// filled, the repository's or `--org`'s, as `OWNER/NAME` in the help says.
+async fn source_of(
+    cx: &Cx,
+    host: &gitea_core::config::HostKey,
+    scope: &LabelScope,
+    a: &CloneArgs,
+) -> Result<RepoSlug> {
+    a.source.complete(host, &cx.api, DefaultOwner::Owner(scope.owner())).await
+}
 
 async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArgs) -> Result<()> {
     let from = resolve::labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
@@ -645,6 +657,33 @@ mod tests {
             "an --org command must not touch the repository route: {:?}",
             fake.calls()
         );
+    }
+
+    /// Bug this prevents: `gea label clone templates` inside `acme/web` copying from the
+    /// signed-in user's `templates`, where the help's `OWNER/NAME` and every other bare name in
+    /// the group mean the target's owner. A bare name is a repository of the owner whose labels
+    /// are being filled: the repository's, or `--org`'s. It costs no request.
+    #[tokio::test]
+    async fn a_bare_source_is_a_repository_of_the_targets_owner() {
+        let fake = Arc::new(FakeTransport::new());
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let host = gitea_core::config::HostKey::parse("git.example.org").unwrap();
+        let args = |source: &str| CloneArgs {
+            source: source.parse().unwrap(),
+            scope: ScopeArgs { org: None },
+            overwrite: false,
+        };
+        let acme_web = LabelScope::Repo(RepoSlug::new("acme", "web"));
+        let got = source_of(&cx, &host, &acme_web, &args("templates")).await.unwrap();
+        assert_eq!(got, RepoSlug::new("acme", "templates"));
+        let org = LabelScope::Org("guild".into());
+        let got = source_of(&cx, &host, &org, &args("templates")).await.unwrap();
+        assert_eq!(got, RepoSlug::new("guild", "templates"));
+        let got = source_of(&cx, &host, &acme_web, &args("gitea/gitea")).await.unwrap();
+        assert_eq!(got, RepoSlug::new("gitea", "gitea"));
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     }
 
     /// Bug this prevents: `clone` overwriting labels that already exist in the target. A

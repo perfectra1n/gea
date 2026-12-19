@@ -1,5 +1,6 @@
 ---
 source: crates/gea/tests/cli.rs
+assertion_line: 800
 expression: help
 ---
 Copy labels from another repository
@@ -8,7 +9,8 @@ Usage: gea label clone [OPTIONS] <OWNER/NAME>
 
 Arguments:
   <OWNER/NAME>
-          Repository to copy labels from
+          Repository to copy labels from. A bare NAME is a repository of the owner whose labels are
+          filled: the repository's, or --org's
 
 Options:
       --org <ORG>

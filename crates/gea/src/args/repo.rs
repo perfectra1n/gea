@@ -29,8 +29,8 @@ pub struct RepoArg {
 pub enum DefaultOwner<'a> {
     /// The authenticated user's, which costs a `GET /user`.
     Me,
-    /// This organization's.
-    Org(&'a str),
+    /// This owner's: an organization or a user, named without a request.
+    Owner(&'a str),
 }
 
 impl RepoArg {
@@ -65,7 +65,7 @@ impl RepoArg {
         }
         let owner = match (&self.owner, default) {
             (Some(owner), _) => owner.clone(),
-            (None, DefaultOwner::Org(org)) => org.to_owned(),
+            (None, DefaultOwner::Owner(owner)) => owner.to_owned(),
             (None, DefaultOwner::Me) => super::user::me(api).await?,
         };
         Ok(RepoSlug::new(owner, self.name.clone()))
@@ -141,7 +141,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bare_name_takes_the_default_owner_and_a_named_one_is_kept() {
-        let org = DefaultOwner::Org("acme");
+        let org = DefaultOwner::Owner("acme");
         assert_eq!(complete("anvil", org).await.unwrap(), RepoSlug::new("acme", "anvil"));
         assert_eq!(complete("them/anvil", org).await.unwrap(), RepoSlug::new("them", "anvil"));
         let here = complete("GIT.example.org/them/anvil", DefaultOwner::Me).await.unwrap();

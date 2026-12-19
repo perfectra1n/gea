@@ -507,7 +507,7 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     // repositories of its *own* organization — so a bare `name` is completed with the org, and an
     // `owner/name` that disagrees is a mistake worth catching here rather than as a 404. Checked
     // before the team is looked up, since it needs nothing but the command line.
-    let slug = args.repo.complete(rt.host(), api, DefaultOwner::Org(&args.org)).await?;
+    let slug = args.repo.complete(rt.host(), api, DefaultOwner::Owner(&args.org)).await?;
     in_org(&slug, &args.repo, &args.org)?;
     let (owner, name) = (slug.owner, slug.name);
     let team = resolve::team(api, &args.org, &args.team).await?;
