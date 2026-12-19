@@ -55,6 +55,7 @@ creating branches from issues.
   gea issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
   gea issue view 42 --comments
   gea issue edit 42 --add-label bug --remove-assignee @me
+  gea issue close 42 43 44 -c 'duplicate of #41'
   gea issue depends add 42 --blocked-by 7";
 
 #[derive(Debug, Subcommand)]
@@ -65,15 +66,15 @@ pub enum Cmd {
     List(ListArgs),
     /// Show one issue
     View(ViewArgs),
-    /// Close an issue
+    /// Close one or more issues
     Close(CloseArgs),
-    /// Reopen a closed issue
-    Reopen(TargetArgs),
+    /// Reopen one or more closed issues
+    Reopen(TargetsArgs),
     /// Add a comment to an issue
     Comment(CommentArgs),
     /// Change an issue's title, body, labels, assignees or milestone
     Edit(EditArgs),
-    /// Delete an issue permanently
+    /// Delete one or more issues permanently
     Delete(DeleteArgs),
     /// Pin an issue, optionally at a position
     Pin(PinArgs),
@@ -90,6 +91,20 @@ pub struct TargetArgs {
     /// Issue number, as you would write it: 42 or '#42'
     #[arg(value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub number: IssueIndex,
+}
+
+/// One or more issue numbers, for the verbs that act on each. All are checked before any is
+/// changed.
+#[derive(Debug, ClapArgs)]
+pub struct TargetsArgs {
+    /// Issue numbers, as you would write them: 42 or '#42'. All are checked before any is changed
+    #[arg(
+        value_name = "NUMBER",
+        required = true,
+        num_args = 1..,
+        value_parser = crate::args::refusing::<IssueIndex>
+    )]
+    pub numbers: Vec<IssueIndex>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -187,9 +202,9 @@ pub struct ViewArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CloseArgs {
     #[command(flatten)]
-    pub target: TargetArgs,
+    pub targets: TargetsArgs,
 
-    /// Leave a comment before closing
+    /// Leave a comment before closing (on each issue)
     #[arg(short = 'c', long, value_name = "TEXT")]
     pub comment: Option<String>,
 }
@@ -270,7 +285,7 @@ pub struct EditArgs {
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     #[command(flatten)]
-    pub target: TargetArgs,
+    pub targets: TargetsArgs,
 
     #[command(flatten)]
     pub yes: YesArg,
