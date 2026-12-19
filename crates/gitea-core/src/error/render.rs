@@ -571,15 +571,25 @@ fn settings_hint(ctx: &RequestCtx) -> String {
 /// The rule here is deliberately dumb — slug present, `-R` printed — because the decision of
 /// whether the command *needs* `-R` belongs to the caller, which knows whether the user gave
 /// one and whether the target already names the repository (a pull request URL does). `gea ci`
-/// sets `slug` only when its own `next:` hint carries `-R`, so the two never disagree.
-fn ci_args(target: Option<&str>, slug: Option<&RepoSlug>) -> String {
+/// builds its own `next:` hint with this too, and sets `slug` only when that hint carries `-R`,
+/// so the two never disagree.
+///
+/// What is printed is meant to be pasted, so it is pasteable: a target written as a URL loses
+/// its userinfo and any sensitive query parameter rather than showing them masked (a command
+/// with `<redacted>` in it does not run), and every word is quoted where a shell would split it.
+pub fn ci_args(target: Option<&str>, slug: Option<&RepoSlug>) -> String {
     let mut out = String::new();
     if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
+        let t = if crate::types::written_as_url(t) {
+            crate::http::redact::without_credentials(t)
+        } else {
+            t.to_owned()
+        };
         out.push(' ');
-        out.push_str(t);
+        out.push_str(&crate::dry_run::shell_word(&t));
     }
     if let Some(s) = slug {
-        out.push_str(&format!(" -R {s}"));
+        out.push_str(&format!(" -R {}", crate::dry_run::shell_word(&s.to_string())));
     }
     out
 }
@@ -1846,16 +1856,13 @@ fn installer_command(tag: Option<&str>, dir: Option<&std::path::Path>, windows: 
         let _ = write!(vars, "GEA_VERSION={t} ");
     }
     if let Some(d) = dir {
-        let _ = write!(vars, "GEA_INSTALL_DIR={} ", shell_word(&d.display().to_string()));
+        let _ = write!(
+            vars,
+            "GEA_INSTALL_DIR={} ",
+            crate::dry_run::shell_word(&d.display().to_string())
+        );
     }
     format!("curl -fsSL {INSTALL_SH} | {vars}sh")
-}
-
-/// Quote a path for a POSIX shell only when it needs it, so the common case stays readable.
-fn shell_word(s: &str) -> String {
-    let plain = !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'));
-    if plain { s.to_owned() } else { format!("'{}'", s.replace('\'', "'\\''")) }
 }
 
 /// The remedy for each way `gea upgrade` can stop.

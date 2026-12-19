@@ -152,8 +152,9 @@ impl fmt::Display for WithheldCommand {
 }
 
 /// Quote a word only when a shell would split or expand it, so the common case stays readable
-/// and the uncommon one stays pasteable.
-fn shell_word(s: &str) -> String {
+/// and the uncommon one stays pasteable. The one quoting for every command gea prints for a
+/// reader to paste.
+pub fn shell_word(s: &str) -> String {
     let plain = !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:=@,+%^".contains(&b));
     if plain { s.to_owned() } else { format!("'{}'", s.replace('\'', r"'\''")) }

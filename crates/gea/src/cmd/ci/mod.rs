@@ -258,16 +258,15 @@ pub(crate) fn select<'a>(
 /// `-R` is added exactly when [`repo_flag`] says so, the same rule the advice of a
 /// `CiFailed`/`CiPending`/`CiNoRuns` error follows, so the `next:` line and the error under it
 /// never name two different commands.
+///
+/// Built by the same [`ci_args`](gitea_core::error::render::ci_args) as that advice, so it is as
+/// pasteable: no credentials, and shell-quoted.
 pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
-    let mut cmd = format!("gea ci {verb}");
-    if let Some(sel) = &resolved.selector {
-        cmd.push(' ');
-        cmd.push_str(sel);
-    }
-    if let Some(slug) = repo_flag(resolved, globals) {
-        cmd.push_str(&format!(" -R {slug}"));
-    }
-    cmd
+    let args = gitea_core::error::render::ci_args(
+        resolved.selector.as_deref(),
+        repo_flag(resolved, globals),
+    );
+    format!("gea ci {verb}{args}")
 }
 
 /// The repository a follow-up `gea ci` command must name with `-R`, or `None` when it reaches

@@ -559,6 +559,33 @@ fn error_advice_carries_r_exactly_when_the_next_line_does() {
     check(Some(url), &flagged, &format!("gea ci logs {url}"));
 }
 
+/// Bug this prevents: a hint naming a pull request typed as a URL with credentials in it as
+/// `https://<redacted>@…?token=<redacted>`, a command that cannot run when pasted, and a branch
+/// with shell metacharacters printed bare. The `next:` line and the error's advice both drop the
+/// credentials and quote what a shell would split.
+#[test]
+fn hints_and_advice_are_pasteable() {
+    let runs = [run(1, "ci.yml", "completed", "failure")];
+    let views = red_views(&runs);
+    let g = GlobalOpts::default();
+    for (selector, want) in [
+        ("https://<redacted>@h/o/r/pulls/7?token=<redacted>", "gea ci logs https://h/o/r/pulls/7"),
+        (
+            "https://<redacted>@h/o/r/pulls/7?token=<redacted>&tab=files",
+            "gea ci logs 'https://h/o/r/pulls/7?tab=files'",
+        ),
+        ("//<redacted>@h/o/r/pulls/7", "gea ci logs //h/o/r/pulls/7"),
+        ("fix/$(rm -rf x)", "gea ci logs 'fix/$(rm -rf x)'"),
+        ("it's", r"gea ci logs 'it'\''s'"),
+    ] {
+        let r = resolved(Some(selector));
+        assert_eq!(hint("logs", &r, &g), want, "{selector}");
+        let out = rendered(&view::verdict(&r, &views, advice_slug(&r, &g)).unwrap_err());
+        assert!(out.contains(&format!("1. {want}  (")), "{selector}:\n{out}");
+        assert!(!out.contains("gea ci rerun https://<redacted>"), "{out}");
+    }
+}
+
 /// The same rule for pending and for no runs at all.
 #[test]
 fn pending_and_no_runs_advice_follow_the_same_r_rule() {
