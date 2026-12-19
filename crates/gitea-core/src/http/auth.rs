@@ -102,6 +102,11 @@ impl Auth {
         matches!(self, Auth::None)
     }
 
+    /// Whether each request is signed rather than carrying a credential.
+    pub fn is_signed(&self) -> bool {
+        matches!(self, Auth::Signed(_))
+    }
+
     /// Whether a credential was actually presented. A `401` means "your token was rejected"
     /// when this is true and "you are not logged in" when it is false — two different errors
     /// with two different remedies.

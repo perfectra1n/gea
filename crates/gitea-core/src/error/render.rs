@@ -426,6 +426,9 @@ pub fn headline(kind: &ErrorKind) -> String {
                 "ssh-agent signing is not available on this system".to_owned()
             }
             SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
+            SignFailure::AgentNoRsaSha512 => {
+                "ssh-agent signed with SHA-1, which Gitea does not accept".to_owned()
+            }
             SignFailure::KeyNotInAgent => "ssh-agent does not hold that key".to_owned(),
             SignFailure::AgentKeyAmbiguous(_) => {
                 "ssh-agent holds several keys; name one".to_owned()
@@ -1786,6 +1789,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 SignFailure::AgentRefused => a
                     .todo(Line::text("check that the agent still holds the key:"))
                     .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoRsaSha512 => a
+                    .todo(Line::text(
+                        "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
+                    ))
+                    .todo(Line::step(1, login("--ssh-agent-key SHA256:…  (an ed25519 key)"))),
                 SignFailure::KeyNotInAgent => a
                     .todo(Line::text("add the key to the agent, or name one it holds:"))
                     .todo(Line::step(1, "ssh-add -l").and_text("  (the keys it holds)"))
