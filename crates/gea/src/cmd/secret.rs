@@ -491,3 +491,46 @@ mod tests {
         assert_eq!(s.scope.org.as_deref(), Some("acme"));
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const SECRETS: &str = r#"[{"name":"REGISTRY_TOKEN","created_at":"2020-01-01T00:00:00Z"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/secrets", t::one_page(SECRETS));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/actions/secrets", t::one_page("[]"));
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/actions/secrets/TOKEN", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/secrets/TOKEN", t::empty());
+
+        let runs: [&[&str]; 12] = [
+            &["secret", "list", "--json", "name"],
+            &["secret", "list", "--jq", ".[].name"],
+            &["secret", "list", "--json"],
+            &["secret", "list", "--org", "acme"],
+            &["secret", "list", "--org", "acme", "--json", "name"],
+            &["secret", "list", "--user"],
+            &["secret", "set", "TOKEN", "-b", "v"],
+            &["secret", "set", "TOKEN", "-b", "v", "--json"],
+            &["secret", "set", "TOKEN", "-b", "v", "--json", "name"],
+            &["secret", "set", "TOKEN", "-b", "v", "--jq", "."],
+            &["secret", "delete", "TOKEN", "--yes"],
+            &["secret", "get", "TOKEN"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

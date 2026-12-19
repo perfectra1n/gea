@@ -2030,3 +2030,87 @@ mod tests {
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const RUN: &str = r#"{"id":7,"run_number":3,"display_title":"Add a thing","status":"completed","conclusion":"success","path":"ci.yml@refs/heads/main","event":"push","head_branch":"main","head_sha":"abc123","run_attempt":1,"html_url":"https://forge.test/o/r/actions/runs/3"}"#;
+    const JOBS: &str = r#"{"total_count":2,"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"success","labels":["ubuntu-latest"],"run_attempt":1,"runner_name":"r1"},{"id":12,"name":"test","status":"completed","conclusion":"success","labels":["ubuntu-latest"],"run_attempt":1,"runner_name":"r1"}]}"#;
+    const ARTIFACTS: &str = r#"{"total_count":1,"artifacts":[{"id":5,"name":"dist","size_in_bytes":2048,"expired":false,"workflow_run":{"id":7}}]}"#;
+    const RUNNERS: &str = r#"{"total_count":1,"runners":[{"id":2,"name":"r1","status":"online","busy":false,"disabled":false,"labels":[{"id":1,"name":"ubuntu-latest","type":"custom"}]}]}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the log text,
+    /// and the leaves that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/runs",
+            Canned::json(200, format!(r#"{{"total_count":1,"workflow_runs":[{RUN}]}}"#)),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty/actions/runs",
+            Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty",
+            Canned::json(200, r#"{"id":2,"full_name":"o/empty","has_actions":true}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7", Canned::json(200, RUN));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7/jobs", Canned::json(200, JOBS));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/11/logs",
+            Canned::text(200, "building\n"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/12/logs",
+            Canned::text(200, "testing\n"),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/runs/7", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/artifacts", Canned::json(200, ARTIFACTS));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/runners", Canned::json(200, RUNNERS));
+
+        let runs: [&[&str]; 22] = [
+            &["run", "list"],
+            &["run", "list", "--json", "id,status"],
+            &["run", "list", "--jq", ".[].display_title"],
+            &["run", "list", "--json"],
+            &["run", "list", "-R", "o/empty"],
+            &["run", "list", "-R", "o/empty", "--json", "id"],
+            &["run", "view", "7"],
+            &["run", "view", "7", "--json", "id,conclusion"],
+            &["run", "view", "7", "--log"],
+            &["run", "view", "7", "--log", "--json", "id"],
+            &["run", "logs", "7"],
+            &["run", "logs", "7", "--job", "11"],
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--json"],
+            &["run", "jobs", "7"],
+            &["run", "jobs", "7", "--json", "id,name"],
+            &["run", "artifacts"],
+            &["run", "artifacts", "--jq", ".[].name"],
+            &["run", "runners"],
+            &["run", "runners", "--json", "name,status"],
+            &["run", "delete", "7", "--yes", "--json"],
+            &["run", "watch", "7", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
