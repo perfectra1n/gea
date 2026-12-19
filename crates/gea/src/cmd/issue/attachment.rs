@@ -427,12 +427,11 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
     if !a.clobber {
         refuse_taken(host, &existing, &names, "pass --clobber to replace it, or rename the file")?;
     }
-    let what = format!("every file for {} was checked", here.holder.name);
-    let mut steps = FollowUps::new(what, here.carried.cloned());
+    let mut steps = FollowUps::new(String::new(), here.carried.cloned());
     let mut uploaded = Vec::with_capacity(names.len());
     for (path, name) in a.files.iter().zip(&names) {
         let shown = path.display().to_string();
-        let mut retry = host.retry(&steps, group, "upload", &[&shown]);
+        let mut retry = host.retry(&steps, group, "upload", &[&retry_path(path)]);
         if a.name.is_some() {
             retry = retry.flag_value("--name", name);
         }
@@ -460,13 +459,25 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
         }
         uploaded.push(new);
     }
-    emit.one_text(&uploaded, |_| {
-        uploaded
-            .iter()
-            .map(|a| format!("Uploaded {} ({})\n", a.name, support::size::human(a.size)))
-            .collect()
-    })?;
+    // Said by how many went up: "every file was checked" over a report of failures read as
+    // success. With none up there is nothing to print: `[]` would read as success too.
+    let (up, total) = (uploaded.len(), names.len());
+    steps.retitle(format!("{up} of {total} files went up to {}", here.holder.name));
+    if up > 0 || steps.is_done() {
+        emit.one_text(&uploaded, |_| {
+            uploaded
+                .iter()
+                .map(|a| format!("Uploaded {} ({})\n", a.name, support::size::human(a.size)))
+                .collect()
+        })?;
+    }
     steps.finish()
+}
+
+/// `path` as a retry names it: absolute, since the retry carries `-R` to run from anywhere and a
+/// relative path would then name another file, or none. As typed when it cannot be made so.
+fn retry_path(path: &Path) -> String {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).display().to_string()
 }
 
 /// The name each of `files` is uploaded as, every file checked readable first. Two files that
@@ -659,7 +670,7 @@ impl AttachArg {
                 Ok(name) => upload_one(rt, api, slug, host, path, &name).await.map(drop),
                 Err(e) => Err(e),
             };
-            let retry = host.retry(steps, group, "upload", &[&shown]);
+            let retry = host.retry(steps, group, "upload", &[&retry_path(path)]);
             steps.record(format!("attach {shown}"), retry, uploaded)?;
         }
         Ok(())
@@ -821,6 +832,31 @@ mod tests {
             "{retry:?}"
         );
         assert!(out.contains("Uploaded one.txt") && out.contains("Uploaded three.txt"), "{out}");
+    }
+
+    /// Bug this prevents: every upload failing and `--json` still printing `[]`, under a
+    /// headline saying the files were checked. Nothing is printed; the headline counts what went
+    /// up; the retry names the file by its absolute path.
+    #[test]
+    fn every_upload_failing_prints_nothing_and_says_none_went_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (file(&dir, "one.txt"), file(&dir, "two.txt"));
+        let fake =
+            t::on(t::transport(), "POST", ISSUE, Canned::json(413, r#"{"message":"quota"}"#));
+        let fake = Arc::new(t::on(fake, "GET", ISSUE, Canned::json(200, "[]")));
+        let (result, out) = t::run_captured(
+            &["issue", "attachment", "upload", "4", &one, &two, "--json", "name", "-R", "o/r"],
+            fake,
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        let gitea_core::error::ErrorKind::PartlyDone { what, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(out, "");
+        assert!(what.starts_with("0 of 2 files went up to "), "{what}");
+        let absolute = std::path::absolute(&one).unwrap().display().to_string();
+        assert!(retry[0].to_string().contains(&absolute), "{retry:?}");
     }
 
     /// `--clobber` replaces the old file only once the new one is there; a failed delete of the

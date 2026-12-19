@@ -53,6 +53,17 @@ impl FollowUps {
         command_with(&words.to_string(), operands, host, repo.map(|r| &r.slug))
     }
 
+    /// Say the main write as `what` instead, for a command that knows it only once the steps
+    /// have run (`2 of 3 files went up to #4`).
+    pub fn retitle(&mut self, what: String) {
+        self.what = what;
+    }
+
+    /// Whether every step so far succeeded.
+    pub fn is_done(&self) -> bool {
+        self.failed.is_empty() && self.retry.is_empty()
+    }
+
     /// The repository a retry names, when it names one.
     pub fn repo(&self) -> Option<&RepoRef> {
         self.repo.as_ref()
@@ -95,7 +106,7 @@ impl FollowUps {
 
     /// `Ok` when every step ran; otherwise [`ErrorKind::PartlyDone`] listing them.
     pub fn finish(self) -> Result<()> {
-        if self.failed.is_empty() && self.retry.is_empty() {
+        if self.is_done() {
             return Ok(());
         }
         let Self { what, done, failed, retry, .. } = self;
