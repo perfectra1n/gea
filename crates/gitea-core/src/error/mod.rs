@@ -202,6 +202,7 @@ impl std::error::Error for Error {
             | AgitRefused { .. }
             | UpdateAvailable { .. }
             | Upgrade(_)
+            | TargetsFailed { .. }
             | Cancelled
             | DryRunWithheld { .. } => None,
         }
@@ -1153,6 +1154,17 @@ pub enum ErrorKind {
     /// `gea upgrade` could not, or would not, replace the running binary.
     Upgrade(UpgradeProblem),
     Io(std::io::Error),
+    /// A command given several targets (`gea issue close 3 4 5`) could not act on all of them.
+    ///
+    /// `failed` holds each target that failed, as the user named it, with the one-line reason;
+    /// `total` is how many were named. Every target is checked before any is changed, so a
+    /// failed check means nothing was changed; a failure while acting leaves the others done.
+    /// With a single target the command returns that target's own error instead, so its exit
+    /// code (5 for a not-found, 2 for a refusal) is what a script already branches on.
+    TargetsFailed {
+        failed: Vec<(String, String)>,
+        total: usize,
+    },
     Cancelled,
     /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
     /// `POST https://…` or `git push …`.
@@ -1292,6 +1304,8 @@ impl ErrorKind {
             | CiFailed { .. }
             | GitFailed { .. }
             | AgitRefused { .. } => 1,
+            // Some of several targets failed; each one's own code is in the per-target report.
+            TargetsFailed { .. } => 1,
             // A credential store or web session that needs attention, which is not the
             // token-was-refused condition 4 reports.
             WebSessionMissing { .. }
