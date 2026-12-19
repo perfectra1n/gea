@@ -144,9 +144,9 @@ fn seconds(s: &str) -> std::result::Result<Duration, Refusal> {
     }
     const NANOS: i128 = 1_000_000_000;
     let nanos = duration::parse_nanos(s)?;
-    u64::try_from((nanos + NANOS / 2) / NANOS)
-        .map(Duration::from_secs)
-        .map_err(|_| Refusal::new(format!("{s:?} is too long")))
+    let too_long = || Refusal::new(format!("{s:?} is too long"));
+    let rounded = nanos.checked_add(NANOS / 2).ok_or_else(too_long)? / NANOS;
+    u64::try_from(rounded).map(Duration::from_secs).map_err(|_| too_long())
 }
 
 /// Whole seconds in the duration grammar, compact: `5s`, `1m30s`, `2h`.
@@ -191,16 +191,22 @@ impl Ticker {
 
     /// Sleep one interval, cut short by the deadline, then say whether to poll again.
     pub async fn next(&mut self) -> Tick {
-        let wake = Instant::now() + self.interval;
-        match self.deadline {
-            Some(deadline) if deadline <= wake => {
-                tokio::time::sleep_until(deadline).await;
-                Tick::TimedOut
-            }
-            Some(_) | None => {
+        // Checked, as the deadline is: an instant the clock cannot count is never reached.
+        let wake = Instant::now().checked_add(self.interval);
+        match (self.deadline, wake) {
+            (Some(deadline), Some(wake)) if wake < deadline => {
                 tokio::time::sleep_until(wake).await;
                 Tick::Poll
             }
+            (Some(deadline), _) => {
+                tokio::time::sleep_until(deadline).await;
+                Tick::TimedOut
+            }
+            (None, Some(wake)) => {
+                tokio::time::sleep_until(wake).await;
+                Tick::Poll
+            }
+            (None, None) => std::future::pending().await,
         }
     }
 
@@ -328,6 +334,26 @@ mod tests {
         assert_eq!(timeout("10m").get(), Some(Duration::from_secs(600)));
         assert!("-1".parse::<Timeout>().is_err());
         assert!("ten".parse::<Timeout>().is_err());
+    }
+
+    /// Bug this prevents: a wait too long to count panicking in the arithmetic instead of
+    /// being refused, or, for a timeout the clock cannot reach, waiting with no deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_too_long_to_count_is_refused_or_never_comes() {
+        let nines = "9".repeat(400);
+        for bad in
+            [format!("{nines}w"), format!("{nines}w {nines}w"), "99999999999999999999".into()]
+        {
+            let e = bad.parse::<Timeout>().expect_err(&bad);
+            assert_eq!(Error::from(e).exit_code(), 2, "{bad}");
+            assert!(bad.parse::<Interval>().is_err(), "{bad}");
+        }
+        // The longest timeout that parses is further than the clock counts: no deadline, and
+        // the ticker polls as usual rather than panicking.
+        let far = timeout(&u64::MAX.to_string());
+        assert_eq!(far.get(), Some(Duration::from_secs(u64::MAX)));
+        let mut ticker = Ticker::start(interval("5"), far).unwrap();
+        assert_eq!(ticker.next().await, Tick::Poll);
     }
 
     /// A "resume" command repeats the flags it was given, so each prints as it parses.
