@@ -29,6 +29,13 @@
   // waits for it.
   automergeType: "pr",
 
+  // Automerge waits for CI, checked by Renovate itself. This repo has no branch
+  // protection, so GitHub's native auto-merge (platformAutomerge) would merge a PR
+  // with no required checks the moment it opened, if the repo setting were ever
+  // turned on. Both are restated in a final rule so a preset change cannot undo them.
+  platformAutomerge: false,
+  ignoreTests: false,
+
   // Lock file maintenance gets its own branch and schedule in Renovate, so it cannot
   // join the weekly Cargo groups. It refreshes every transitive crate, shipped ones
   // included, so it is a releasable fix; monthly rather than weekly, so it does not
@@ -200,6 +207,16 @@
       automerge: false,
     },
     {
+      // These crates are used only by tests (gea-itest, dev-dependencies) and codegen
+      // (xtask), so their own updates do not change the shipped binary. Crates shared
+      // with the binary (syn, quote, heck, tempfile, ...) are not listed. A grouped
+      // branch still takes `fix` from any shipped crate in it.
+      description: "Test- and codegen-only crates are development tooling",
+      matchManagers: ["cargo"],
+      matchPackageNames: ["testcontainers", "insta", "assert_cmd", "predicates", "prettyplease"],
+      semanticCommitType: "dev",
+    },
+    {
       // Actions only the release workflow uses decide how the published image and
       // release assets are built, so their bumps get a visible changelog entry.
       // Actions shared with CI stay `dev`: Renovate gives an action one branch across
@@ -214,9 +231,13 @@
       // The Renovate CLI pin in renovate.yaml is read as the ghcr.io image, and GHCR
       // gives no release dates, so a release-age wait would never end and the CLI
       // would never update. Its updates are reviewed by hand (below) instead.
+      // That makes the reviewer the only release-age gate, so the PR says so.
       description: "The Renovate CLI image has no release dates to wait on",
       matchPackageNames: ["ghcr.io/renovatebot/renovate"],
       minimumReleaseAgeBehaviour: "timestamp-optional",
+      prBodyNotes: [
+        "GHCR gives no release dates, so Renovate could not hold this update back. Before merging, check on https://github.com/renovatebot/renovate/releases that this version is at least 14 days old, the wait every action update gets.",
+      ],
     },
     {
       // The shared preset decides automerge and commit types for everything else, so
@@ -232,6 +253,14 @@
       description: "Renovate itself is reviewed by hand",
       matchPackageNames: ["renovatebot/github-action", "ghcr.io/renovatebot/renovate", "renovate"],
       automerge: false,
+    },
+    {
+      // Restates the top-level gates last, over anything a preset rule sets, so a
+      // moved preset tag cannot make automerge skip CI.
+      description: "Automerge always waits for CI",
+      matchPackageNames: ["*"],
+      ignoreTests: false,
+      platformAutomerge: false,
     },
   ],
 }

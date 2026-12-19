@@ -56,7 +56,7 @@ permissions: {}
 jobs:
   renovate:
     name: Renovate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Runs start cold (no cache between them), and the first one opens every
     # pending branch at once, each Cargo.lock update fetching the index.
     timeout-minutes: 60
