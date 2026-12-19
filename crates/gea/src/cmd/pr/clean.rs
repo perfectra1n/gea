@@ -11,12 +11,13 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::config::HostKey;
 use gitea_core::context::git::GitCtx;
 use gitea_core::context::remote_url::RemoteTarget;
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 
-use super::cleanup::{self, Inspected, KeptBecause, Match, Pruned, RemoteHead};
+use super::cleanup::{self, FastForward, Inspected, KeptBecause, Match, Pruned, RemoteHead};
 use super::common;
 use crate::args::{PrSelector, PrState};
 use crate::cmd::support::{self, usage};
@@ -97,7 +98,7 @@ async fn tidy(
             }
         }
         Inspected::Stays(stays) => {
-            if let Some(refused) = refusal(&stays) {
+            if let Some(refused) = refusal(&stays, host) {
                 return Err(refused);
             }
         }
@@ -105,15 +106,22 @@ async fn tidy(
     }
     let pruned = cleanup::prune(git, found, remote, by);
     match &pruned {
-        Pruned::Kept { branch, why } => return Err(kept(branch, *why, n.get())),
+        Pruned::Kept { branch, why } => return Err(kept(branch, why, n.get())),
         Pruned::NothingLocal => support::note(term, &format!("no local branch belongs to #{n}")),
         Pruned::Deleted { branch, switched_to } => {
             if let Some(base) = switched_to {
-                let level = remote.is_some_and(|r| cleanup::fast_forward(git, base, r));
-                let said = if level {
-                    format!("switched to {base} and fast-forwarded it")
-                } else {
-                    format!("switched to {base}; it could not be fast-forwarded, so `git pull` it")
+                let level =
+                    remote.map_or(FastForward::Failed, |r| cleanup::fast_forward(git, base, r));
+                let said = match level {
+                    FastForward::Done => format!("switched to {base} and fast-forwarded it"),
+                    FastForward::Failed => format!(
+                        "switched to {base}; it could not be fast-forwarded, so `git pull` it"
+                    ),
+                    FastForward::InTheWay(paths) => format!(
+                        "switched to {base}; fast-forwarding it would overwrite untracked or \
+                         ignored files ({}), so move them aside and `git pull` it",
+                        paths.join(", ")
+                    ),
                 };
                 support::note(term, &defang_line(&said));
             }
@@ -122,7 +130,7 @@ async fn tidy(
     }
 
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
-    if let Some(refused) = refusal(&done) {
+    if let Some(refused) = refusal(&done, host) {
         // It changed since the first look, while the local steps above ran; those stand.
         if matches!(pruned, Pruned::Deleted { .. }) {
             support::note(term, "the server branch changed while the local branch was cleaned up");
@@ -152,13 +160,13 @@ async fn tidy(
 /// The error for a head branch on the server that has to stay, which `pr clean` exits with;
 /// `None` for the reasons that are only a note (a fork's head, an AGit one, the base branch, a
 /// protected one: none of them will change, so the local branch is still cleaned up).
-fn refusal(stays: &RemoteHead) -> Option<Error> {
+fn refusal(stays: &RemoteHead, host: &HostKey) -> Option<Error> {
     let (branch, state, message) = match stays {
         RemoteHead::Moved { branch, now, commits } => {
             (branch, "moved past the pull request", cleanup::moved(branch, now, commits))
         }
-        RemoteHead::InUse { branch, by } => {
-            (branch, "in use by open pull requests", cleanup::in_use(branch, by))
+        RemoteHead::InUse { branch, slug, by, rule } => {
+            (branch, "in use by open pull requests", cleanup::in_use(branch, host, slug, by, *rule))
         }
         RemoteHead::Deleted(_)
         | RemoteHead::AlreadyGone(_)
@@ -201,7 +209,7 @@ fn fork_slug(found: &common::Found) -> Option<RepoSlug> {
 }
 
 /// Why the local branch was kept, as the error `pr clean` exits with.
-fn kept(branch: &str, why: KeptBecause, n: i64) -> Error {
+fn kept(branch: &str, why: &KeptBecause, n: i64) -> Error {
     let branch = defang_line(branch);
     let (state, message) = match why {
         KeptBecause::Unpushed => (
@@ -223,6 +231,15 @@ fn kept(branch: &str, why: KeptBecause, n: i64) -> Error {
             format!(
                 "{branch} is checked out and the base branch could not be checked out instead \
                  (uncommitted changes?), so nothing was deleted; switch away and run again"
+            ),
+        ),
+        KeptBecause::InTheWay(paths) => (
+            "checked out",
+            format!(
+                "{branch} is checked out and switching to the base branch would overwrite \
+                 untracked or ignored files ({}), so nothing was deleted; move them aside and run \
+                 again",
+                defang_line(&paths.join(", "))
             ),
         ),
         KeptBecause::Refused => (
@@ -249,7 +266,6 @@ mod tests {
 
     use super::*;
     use crate::cmd::support::testing;
-    use gitea_core::config::HostKey;
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
     const BRANCH: &str = "/api/v1/repos/o/r/branches/topic";
@@ -382,6 +398,45 @@ mod tests {
         assert!(deleted(&git, "topic"));
     }
 
+    /// Bug this prevents: switching to the base replacing an ignored file the base tracks, or
+    /// a refusal read as "uncommitted changes?". git refuses (`--no-overwrite-ignore`), and the
+    /// branch is kept with the files named; nothing is deleted, here or on the server.
+    #[tokio::test]
+    async fn files_in_the_way_of_the_base_keep_the_branch_and_are_named() {
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD)
+            .with_in_the_way(&["config/local.toml"]);
+        let fake = server();
+        let e = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("config/local.toml"), "{said}");
+        assert!(!said.contains("uncommitted changes?"), "{said}");
+        assert!(!deleted(&git, "topic"));
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// The base's fast-forward refused for a file in the way says so, rather than "`git pull`
+    /// it", which would refuse the same way.
+    #[test]
+    fn a_fast_forward_refused_for_files_names_them() {
+        let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
+        assert_eq!(
+            cleanup::fast_forward(&git, "main", "origin"),
+            cleanup::FastForward::InTheWay(vec!["local.toml".to_owned()])
+        );
+        let diverged = FakeGit::repo().with_diverged_branch();
+        assert_eq!(
+            cleanup::fast_forward(&diverged, "main", "origin"),
+            cleanup::FastForward::Failed
+        );
+        assert_eq!(
+            cleanup::fast_forward(&FakeGit::repo(), "main", "origin"),
+            cleanup::FastForward::Done
+        );
+    }
+
     #[tokio::test]
     async fn a_forks_branch_is_left_on_the_server() {
         let git = merged_checkout()
@@ -454,7 +509,10 @@ mod tests {
         assert_eq!(err.exit_code(), 1);
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(said.contains("#8 (based on it), #10 (its head) use it"), "{said}");
-        assert!(said.contains("retarget the ones based on it"), "{said}");
+        assert!(
+            said.contains("--base <branch> --host git.example.com -R o/r`"),
+            "the retarget command reaches this repository: {said}"
+        );
         assert!(said.contains("merge or close the ones whose head it is"), "{said}");
         for other in ["#9", "#11", "#7"] {
             assert!(!said.contains(other), "{other} does not use it: {said}");
@@ -508,7 +566,6 @@ mod tests {
             .unwrap_err();
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(said.contains("up/r#30 (its head) uses it"), "{said}");
-        assert!(said.contains("-R owner/name"), "{said}");
         assert!(!said.contains("retarget"), "a head use is not retargeted: {said}");
         assert!(!said.contains("#31"), "up/r's own topic is another branch: {said}");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
@@ -532,10 +589,7 @@ mod tests {
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
         let host = HostKey::parse("git.example.com").unwrap();
         let said = cleanup::rule_protected("topic", &host, &RepoSlug::new("o", "r"));
-        assert!(
-            said.contains("gea branch protection list --host git.example.com -R o/r"),
-            "{said}"
-        );
+        assert!(said.contains("gea branch view topic --host git.example.com -R o/r"), "{said}");
     }
 
     /// git-flow: a protected `develop` that open pull requests are based on is still refused
@@ -555,6 +609,9 @@ mod tests {
         let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
         assert_eq!(err.exit_code(), 1);
         assert!(!deleted(&git, "topic"), "{:?}", git.command_lines());
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("protection rule"), "{said}");
+        assert!(!said.contains("retarget"), "retargeting would not free it: {said}");
     }
 
     /// Two pull requests from one fork branch: cleaning the closed one leaves the local branch
@@ -578,7 +635,7 @@ mod tests {
     /// A branch name is the author's text: an escape sequence in it reaches the error defanged.
     #[test]
     fn hostile_branch_names_are_defanged() {
-        let err = kept("x\u{1b}]0;pwn\u{7}", KeptBecause::Unpushed, 7);
+        let err = kept("x\u{1b}]0;pwn\u{7}", &KeptBecause::Unpushed, 7);
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(!said.contains('\u{1b}'), "{said:?}");
     }

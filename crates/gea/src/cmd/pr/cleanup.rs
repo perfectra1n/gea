@@ -14,7 +14,7 @@ use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::{Checkout, FetchSpec, GitCtx, LocalBranch};
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx, LocalBranch, in_the_way};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_model::PullRequest;
@@ -46,7 +46,7 @@ pub enum Pruned {
 }
 
 /// Why [`prune`] left a branch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeptBecause {
     /// It has commits the pull request does not.
     Unpushed,
@@ -54,6 +54,9 @@ pub enum KeptBecause {
     HeadUnavailable,
     /// It is checked out, and switching to the base branch failed.
     OnIt,
+    /// It is checked out, and switching to the base branch would overwrite these untracked or
+    /// ignored files, so git refused.
+    InTheWay(Vec<String>),
     /// git refused the delete.
     Refused,
 }
@@ -144,8 +147,12 @@ pub fn prune(git: &dyn GitCtx, found: &common::Found, remote: Option<&str>, by: 
         // git refuses to delete the branch you are on, and the base branch is where the user
         // wants to be once the pull request is done anyway.
         let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
-        if base.is_empty() || !git.try_checkout(&Checkout::Rev(base.clone())).unwrap_or(false) {
+        if base.is_empty() {
             return kept(KeptBecause::OnIt);
+        }
+        if let Err(e) = git.checkout(&Checkout::Rev(base.clone())) {
+            let why = in_the_way(&e).map_or(KeptBecause::OnIt, KeptBecause::InTheWay);
+            return kept(why);
         }
         switched_to = Some(base);
     }
@@ -178,6 +185,15 @@ pub fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote:
         Pruned::Kept { branch, why: KeptBecause::OnIt } => support::note(
             term,
             &format!("you are on {branch}, which was merged; switch away to delete it locally"),
+        ),
+        Pruned::Kept { branch, why: KeptBecause::InTheWay(paths) } => support::note(
+            term,
+            &crate::output::table::defang_line(&format!(
+                "you are on {branch}, which was merged; switching to the base would overwrite \
+                 untracked or ignored files ({}), so it was kept; move them aside, switch away, \
+                 and delete it with `git branch -D {branch}`",
+                paths.join(", ")
+            )),
         ),
         Pruned::Kept { why: KeptBecause::Refused, .. } | Pruned::NothingLocal => {}
     }
@@ -220,7 +236,8 @@ pub enum RemoteHead {
     /// Other open pull requests use the branch, as their base (stacked on it) or as their head:
     /// deleting it would close them (only Gitea's own post-merge deletion retargets a stacked
     /// one), so it was kept.
-    InUse { branch: String, by: Vec<UsedBy> },
+    /// `rule`: a protection rule covers it as well, so freeing it would not let it be deleted.
+    InUse { branch: String, slug: RepoSlug, by: Vec<UsedBy>, rule: bool },
 }
 
 /// An open pull request that uses a branch: in the same repository (`repo` is `None`), or in
@@ -323,7 +340,7 @@ pub async fn inspect_remote_head(
     }
     let by = in_use_by(api, slug, pr, &branch).await?;
     if !by.is_empty() {
-        return Ok(Stays(RemoteHead::InUse { branch, by }));
+        return Ok(Stays(RemoteHead::InUse { branch, slug: slug.clone(), by, rule }));
     }
     // Last: a moved or used branch is a reason to keep the local one too, which a protection
     // rule (a reason to keep only the server's) must not hide.
@@ -423,28 +440,34 @@ async fn open_pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullReques
     api.repo().list_pull_requests(&slug.owner, &slug.name, &query).try_collect().await
 }
 
-/// The sentence for a [`RemoteHead::InUse`] branch, saying what frees it: retargeting the ones
-/// based on it, merging or closing the ones whose head it is (`-R` names another repository's).
-pub fn in_use(branch: &str, by: &[UsedBy]) -> String {
+/// The sentence for a [`RemoteHead::InUse`] branch of `slug` on `host`, saying what frees it:
+/// retargeting the ones based on it, merging or closing the ones whose head it is. Under a
+/// protection rule (`rule`) nothing frees it for deletion, so it says only why it was kept.
+pub fn in_use(branch: &str, host: &HostKey, slug: &RepoSlug, by: &[UsedBy], rule: bool) -> String {
     let list: Vec<String> = by.iter().map(UsedBy::to_string).collect();
-    let (s, them) = if by.len() == 1 { ("", "it") } else { ("s", "them") };
+    let (s, verb, them) = if by.len() == 1 { ("", "uses", "it") } else { ("s", "use", "them") };
+    let used = format!("open pull request{s} {} {verb} it", list.join(", "));
+    if rule {
+        return crate::output::table::defang_line(&format!(
+            "kept branch {branch} on the server, which a branch protection rule covers, and \
+             {used}"
+        ));
+    }
     let mut steps = Vec::new();
     if by.iter().any(|u| u.how == Use::Base) {
-        steps.push("retarget the ones based on it with `gea pr edit <number> --base <branch>`");
+        let retarget = gitea_core::error::render::command(
+            "pr edit <number> --base <branch>",
+            Some(&host.to_string()),
+            Some(slug),
+        );
+        steps.push(format!("retarget the ones based on it with `{retarget}`"));
     }
     if by.iter().any(|u| u.how == Use::Head) {
-        steps.push("merge or close the ones whose head it is");
+        steps.push("merge or close the ones whose head it is".to_owned());
     }
-    let elsewhere = if by.iter().any(|u| u.repo.is_some()) {
-        " (`-R owner/name` for one in another repository)"
-    } else {
-        ""
-    };
     crate::output::table::defang_line(&format!(
-        "kept branch {branch} on the server: open pull request{s} {} use{} it, and deleting it \
-         would close {them}; {}{elsewhere} first",
-        list.join(", "),
-        if by.len() == 1 { "s" } else { "" },
+        "kept branch {branch} on the server: {used}, and deleting it would close {them}; {} \
+         first",
         steps.join(", and "),
     ))
 }
@@ -472,14 +495,14 @@ async fn new_commits(api: &Api, slug: &RepoSlug, from: &str, to: &str) -> Vec<St
 
 /// The sentence for a [`RemoteHead::RuleProtected`] branch.
 pub fn rule_protected(branch: &str, host: &HostKey, slug: &RepoSlug) -> String {
-    let list = gitea_core::error::render::command(
-        "branch protection list",
+    let view = gitea_core::error::render::command(
+        &format!("branch view {}", gitea_core::dry_run::shell_word(branch)),
         Some(&host.to_string()),
         Some(slug),
     );
     crate::output::table::defang_line(&format!(
         "kept branch {branch} on the server: a branch protection rule covers it, and Gitea will \
-         not delete it; `{list}` shows the rule"
+         not delete it; `{view}` shows the rule"
     ))
 }
 
@@ -511,17 +534,34 @@ pub fn note_remote_head(term: &Term, host: &HostKey, done: &RemoteHead) {
         }
         RemoteHead::RuleProtected { branch, slug } => rule_protected(branch, host, slug),
         RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
-        RemoteHead::InUse { branch, by } => in_use(branch, by),
+        RemoteHead::InUse { branch, slug, by, rule } => in_use(branch, host, slug, by, *rule),
     };
     support::note(term, &said);
 }
 
+/// How [`fast_forward`] went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastForward {
+    Done,
+    /// The fetch or the merge did not work (a diverged base, say).
+    Failed,
+    /// git refused to overwrite these untracked or ignored files.
+    InTheWay(Vec<String>),
+}
+
 /// After switching to `base`, bring it up to date with `remote` (`fetch`, then
-/// `merge --ff-only`). `false` when either step did not work; the caller says so.
-pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> bool {
+/// `merge --ff-only`, which leaves ignored files alone); the caller says how it went.
+pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
     let fetched =
         git.fetch(&FetchSpec::new(remote).with_refspec(format!("refs/heads/{base}")).quiet());
-    fetched.is_ok() && git.merge_ff_only(&format!("{remote}/{base}")).unwrap_or(false)
+    if fetched.is_err() {
+        return FastForward::Failed;
+    }
+    match git.merge_ff_only(&format!("{remote}/{base}")) {
+        Ok(true) => FastForward::Done,
+        Ok(false) => FastForward::Failed,
+        Err(e) => in_the_way(&e).map_or(FastForward::Failed, FastForward::InTheWay),
+    }
 }
 
 /// The `remote.<name>.<key>` gea sets to `true` on a remote it added itself. Only a remote marked
