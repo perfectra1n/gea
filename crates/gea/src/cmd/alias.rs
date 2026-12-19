@@ -347,11 +347,12 @@ fn delete(args: &DeleteArgs) -> Result<()> {
 
 /// Delete `names` from `config`, unsaved, returning each with the expansion it had. Every name is
 /// checked first: with any missing, nothing is deleted and the error names them all, so a typo in
-/// a list never leaves half of it done.
+/// a list never leaves half of it done. A name given twice is acted on, and reported, once.
 fn delete_in(config: &mut Config, names: &[String]) -> Result<Vec<(String, String)>> {
     let mut found = Vec::with_capacity(names.len());
     let mut missing = Vec::new();
-    for name in names {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names.iter().filter(|n| seen.insert(n.as_str())) {
         match config.alias(name) {
             Some(expansion) => found.push((name.clone(), expansion)),
             None => missing.push(format!("{name:?}")),
@@ -925,7 +926,7 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: `alias list`'s `--json` field table drifting from the object it emits.
+    /// An empty `config.toml` in a directory of its own, kept alive by the guard.
     fn config() -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::empty_at(dir.path());
@@ -982,7 +983,8 @@ mod tests {
         assert!(msg.contains(r#""nope", "gone""#) && msg.contains("nothing was deleted"), "{msg}");
         assert_eq!(c.aliases().len(), 2, "nothing deleted when one name is missing");
 
-        let deleted = delete_in(&mut c, &names(&["b", "a"])).unwrap();
+        // A name given twice is deleted, and reported, once.
+        let deleted = delete_in(&mut c, &names(&["b", "a", "b"])).unwrap();
         assert_eq!(
             deleted,
             [("b".to_owned(), "issue list".to_owned()), ("a".to_owned(), "pr list".to_owned())]
@@ -1016,6 +1018,7 @@ mod tests {
         assert!(e.to_string().contains("--yes"), "{e}");
     }
 
+    /// Bug this prevents: `alias list`'s `--json` field table drifting from the object it emits.
     #[test]
     fn the_json_row_emits_exactly_the_declared_fields() {
         let v = json!({ "name": "prs", "expansion": "pr list" });
