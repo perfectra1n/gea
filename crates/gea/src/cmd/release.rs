@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_core::dry_run::{WithheldBody, shell_word};
-use gitea_core::error::render::{Command, command_with};
+use gitea_core::error::render::{Carried, Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
 use gitea_core::http::Method;
 use gitea_core::types::ids::ReleaseId;
@@ -503,7 +503,8 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         Err(e) => return Err(e),
     };
 
-    let uploaded = upload_all(cx, &release, &a.assets, &names, false, &[]).await?;
+    let run = Run { clobber: false, created: true };
+    let uploaded = upload_all(cx, &release, &a.assets, &names, run, &[]).await?;
 
     if cx.emit.machine() {
         // The release as it is *after* the uploads, so `--json assets` is not empty.
@@ -950,7 +951,8 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         }
     }
 
-    let uploaded = upload_all(cx, &release, &a.assets, &names, a.clobber, &release.assets).await?;
+    let run = Run { clobber: a.clobber, created: false };
+    let uploaded = upload_all(cx, &release, &a.assets, &names, run, &release.assets).await?;
 
     cx.emit.one_text(&uploaded, |_| {
         uploaded
@@ -1009,30 +1011,38 @@ fn asset_taken(name: &str, path: &Path) -> Error {
     ))
 }
 
+/// How a run of uploads came about, for what its error says when it stops partway.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    /// `--clobber`, which the command finishing the job needs too.
+    clobber: bool,
+    /// `release create` made the release first: a failure, even on the first file, leaves it.
+    created: bool,
+}
+
 /// Upload each of `paths` as its name in `names`, in order.
 ///
 /// A dry run withholds every write: each is previewed in turn rather than the run stopping at
-/// the first, and the run then ends as that first withheld write.
+/// the first, and the run then ends as that first withheld write. A failure that leaves
+/// something done (an earlier upload, the created release) is [`ErrorKind::PartlyDone`].
 async fn upload_all(
     cx: &Cx,
     release: &Release,
     paths: &[PathBuf],
     names: &[String],
-    clobber: bool,
+    run: Run,
     existing: &[Attachment],
 ) -> Result<Vec<Attachment>> {
     let mut uploaded = Vec::new();
     let mut withheld = None;
     for (i, (path, name)) in paths.iter().zip(names).enumerate() {
-        match upload_one(cx, release, path, name, clobber, existing, names).await {
+        match upload_one(cx, release, path, name, run.clobber, existing, names).await {
             Ok(asset) => uploaded.push(asset),
             Err(e) if gitea_core::dry_run::withheld(&e) => {
                 withheld.get_or_insert(e);
             }
-            // The first file's failure is the command's own; a later one leaves earlier files
-            // up, which the error must say, with the command that uploads the rest.
-            Err(e) if uploaded.is_empty() => return Err(e),
-            Err(e) => return Err(partly_uploaded(cx, release, &uploaded, &paths[i..], &e)?),
+            Err(e) if uploaded.is_empty() && !run.created => return Err(e),
+            Err(e) => return Err(partly_uploaded(cx, release, &uploaded, &paths[i..], run, e)?),
         }
     }
     match withheld {
@@ -1041,28 +1051,55 @@ async fn upload_all(
     }
 }
 
-/// A run of several uploads that failed at `rest[0]` after `uploaded` went up.
+/// A run of uploads that stopped at `rest[0]` with `e`, after the release was made (`run`) or
+/// `uploaded` went up. When `e` is itself partly done (a `--clobber` replace that stopped after
+/// its upload), its steps and retries are kept, and the re-upload covers only the files after it.
 fn partly_uploaded(
     cx: &Cx,
     release: &Release,
     uploaded: &[Attachment],
     rest: &[PathBuf],
-    e: &Error,
+    run: Run,
+    e: Error,
 ) -> Result<Error> {
+    let tag = &release.tag_name;
     let n = uploaded.len();
-    let files: Vec<String> = rest.iter().map(|p| p.display().to_string()).collect();
-    let operands: Vec<&str> = std::iter::once(release.tag_name.as_str())
-        .chain(files.iter().map(String::as_str))
-        .collect();
-    Ok(Error::new(ErrorKind::PartlyDone {
-        what: format!("{n} asset{} uploaded", if n == 1 { " was" } else { "s were" }),
-        done: uploaded.iter().map(|a| format!("upload {}", a.name)).collect(),
-        failed: vec![(
-            format!("upload {}", rest.first().map(|p| p.display().to_string()).unwrap_or_default()),
-            StepFailure::from(e),
-        )],
-        retry: vec![hint_command(cx, "release upload", &operands)?.into()],
-    }))
+    let assets = format!("{n} asset{}", if n == 1 { "" } else { "s" });
+    let what = match (run.created, n) {
+        (true, 0) => format!("release {tag} was created"),
+        (true, _) => format!("release {tag} was created, and {assets} uploaded"),
+        (false, _) => format!("{assets} {} uploaded", if n == 1 { "was" } else { "were" }),
+    };
+    let mut done: Vec<String> =
+        run.created.then(|| format!("create release {tag}")).into_iter().collect();
+    done.extend(uploaded.iter().map(|a| format!("upload {}", a.name)));
+    let upload_rest = |files: &[PathBuf]| -> Result<Option<Carried>> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        let operands: Vec<&str> =
+            std::iter::once(tag.as_str()).chain(files.iter().map(String::as_str)).collect();
+        // A file named like a flag puts every operand after `--`, so it stays a file.
+        let command = hint_command(cx, "release upload", &operands)?;
+        Ok(Some(if run.clobber { command.flag("--clobber") } else { command }.into()))
+    };
+    let (failed, retry) = match e.kind() {
+        ErrorKind::PartlyDone { done: inner, failed, retry, .. } => {
+            done.extend(inner.iter().cloned());
+            let mut retry = retry.clone();
+            retry.extend(upload_rest(rest.get(1..).unwrap_or_default())?);
+            (failed.clone(), retry)
+        }
+        _ => {
+            let file = rest.first().map(|p| p.display().to_string()).unwrap_or_default();
+            (
+                vec![(format!("upload {file}"), StepFailure::from(&e))],
+                upload_rest(rest)?.into_iter().collect(),
+            )
+        }
+    };
+    Ok(Error::new(ErrorKind::PartlyDone { what, done, failed, retry }))
 }
 
 async fn upload_one(
@@ -1224,8 +1261,9 @@ fn quota_hint(
     let ErrorKind::QuotaExceeded { server_message, .. } = e.kind() else { return String::new() };
     if !server_message.to_lowercase().contains("quota") {
         return "the old asset is unchanged: --clobber uploads the new file before deleting the \
-                old one. The server refused the new file's size; it may be over the instance's \
-                attachment size limit, which deleting the old one would not change"
+                old one. The server did not say a quota refused it, so the file may instead be \
+                over a size limit (the instance's attachment limit, or a proxy's), which \
+                deleting the old one would not change"
             .to_owned();
     }
     format!(
@@ -1715,6 +1753,97 @@ mod tests {
         let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
         assert!(retry[0].contains("b.bin") && retry[0].contains("c.bin"), "{retry:?}");
         assert!(!retry[0].contains("a.bin"), "{retry:?}");
+        assert!(retry[0].starts_with("gea release upload v1.0.0 "), "{retry:?}");
+        assert!(retry[0].ends_with(" --host git.example.org -R perf3ct/gea"), "{retry:?}");
+    }
+
+    /// Bug this prevents: a `--clobber` run stopping partway advising a retry without
+    /// `--clobber` (refused at once), and losing the commands that finish a replace that itself
+    /// stopped partway (the temporary asset's rename).
+    #[tokio::test]
+    async fn a_clobber_run_stopping_partway_keeps_clobber_and_the_replace_steps() {
+        let fake = Arc::new(
+            by_tag()
+                .on_sequence(
+                    method!("POST"),
+                    ASSETS,
+                    Vec::from([
+                        Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                        Canned::json(201, r#"{"id": 31, "name": "gea-replacing-checksums.txt"}"#),
+                    ]),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/31",
+                    Canned::json(500, r#"{"message":"boom"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "checksums.txt", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(failed[0].0, "rename gea-replacing-checksums.txt to checksums.txt");
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert!(
+            retry[0].starts_with("gea release edit-asset v1.0.0 gea-replacing-checksums.txt"),
+            "{retry:?}"
+        );
+        assert_eq!(retry.len(), 2, "{retry:?}");
+        assert!(retry[1].contains("c.bin") && retry[1].ends_with(" --clobber"), "{retry:?}");
+        assert!(!retry[1].contains("checksums.txt"), "{retry:?}");
+    }
+
+    /// Bug this prevents: `create v1 big.tgz` failing on the upload with only the upload's
+    /// error, never saying a published, empty v1 now exists.
+    #[tokio::test]
+    async fn a_failed_upload_after_create_says_the_release_was_created() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("POST"),
+                    "/api/v1/repos/perf3ct/gea/releases",
+                    Canned::json(201, RELEASE),
+                )
+                .on(method!("POST"), ASSETS, Canned::json(500, r#"{"message":"boom"}"#)),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.tgz");
+        std::fs::write(&path, "x").unwrap();
+        let mut args = create_args("v1.0.0");
+        args.assets = vec![path];
+        let e = create(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert!(what.contains("v1.0.0 was created"), "{what}");
+        assert_eq!(done, &["create release v1.0.0"]);
+        assert!(retry[0].to_string().starts_with("gea release upload v1.0.0 "), "{retry:?}");
     }
 
     /// Bug this prevents: a failed delete of one old asset retrying only that one, so a twin
