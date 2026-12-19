@@ -64,6 +64,7 @@ pub mod size;
 pub mod targets;
 #[cfg(test)]
 pub mod testing;
+pub mod value_file;
 pub mod web;
 
 pub use editor::{
@@ -77,6 +78,7 @@ pub use page::{
     plural_s, total_if_truncated, truncation_banner,
 };
 pub use set_edit::{Compare, SetEdit};
+pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;
 
 /// A usage error: exit 2, and the message is the whole content.
