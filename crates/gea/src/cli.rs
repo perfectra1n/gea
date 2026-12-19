@@ -154,11 +154,9 @@ fn check_fields_before_a_dry_run(globals: &GlobalOpts, leaf: &str) -> Result<()>
     let table = crate::cmd::schema::SCHEMA.iter().find(|(l, _)| *l == leaf).map(|(_, f)| f.specs());
     match table {
         Some(specs) => crate::output::project::resolve(raw, &specs).map(drop),
-        None if raw.split(',').any(|name| name.trim().is_empty()) => {
-            Err(gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
-                "the field list {raw:?} has an empty name in it; separate names with a single comma"
-            ))))
-        }
+        None if raw.split(',').any(|name| name.trim().is_empty()) => Err(usage(format!(
+            "the field list {raw:?} has an empty name in it; separate names with a single comma"
+        ))),
         None => Ok(()),
     }
 }

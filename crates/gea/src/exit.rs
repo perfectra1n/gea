@@ -14,7 +14,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
-use gitea_core::error::{compat, render};
+use gitea_core::error::{compat, render, usage};
 use gitea_core::{Error, ErrorKind};
 
 /// A command failed, either while clap was still parsing or after.
@@ -303,7 +303,7 @@ fn warning_text(warning: &Error, color: render::Color) -> String {
     };
     // The copy keeps the command's hint, which the remedy shows as its last note: for a kind
     // reconstructed only as its headline it may be the one useful detail.
-    let mut copy = Error::new(clone_kindless(warning));
+    let mut copy = clone_kindless(warning);
     if let Some(hint) = &warning.ctx.hint {
         copy = copy.with_hint(hint.clone());
     }
@@ -322,22 +322,22 @@ fn warning_text(warning: &Error, color: render::Color) -> String {
 /// variant that always survives: for everything else we hand the renderer a `Usage` carrying
 /// the headline, which yields the generic remedy, and for the variants that actually appear as
 /// warnings we would rather have the real advice — so those are reconstructed.
-fn clone_kindless(warning: &Error) -> ErrorKind {
+fn clone_kindless(warning: &Error) -> Error {
     match warning.kind() {
         ErrorKind::KeyringUnavailable { cause } => {
-            ErrorKind::KeyringUnavailable { cause: cause.clone() }
+            Error::new(ErrorKind::KeyringUnavailable { cause: cause.clone() })
         }
         ErrorKind::CredFilePermissions { path, mode } => {
-            ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode }
+            Error::new(ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode })
         }
         ErrorKind::SavedHostName { problem, fix } => {
-            ErrorKind::SavedHostName { problem: problem.clone(), fix: fix.clone() }
+            Error::new(ErrorKind::SavedHostName { problem: problem.clone(), fix: fix.clone() })
         }
         ErrorKind::UnknownHost { given, known } => {
-            ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
+            Error::new(ErrorKind::UnknownHost { given: given.clone(), known: known.clone() })
         }
-        ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
-        _ => ErrorKind::Usage(render::error_headline(warning)),
+        ErrorKind::TlsVerificationDisabled => Error::new(ErrorKind::TlsVerificationDisabled),
+        _ => usage(render::error_headline(warning)),
     }
 }
 
@@ -519,8 +519,7 @@ mod tests {
     fn a_keyring_warning_keeps_its_advice() {
         let kind =
             ErrorKind::KeyringUnavailable { cause: gitea_core::error::KeyringCause::NoBackend };
-        let rendered =
-            render::render(&Error::new(clone_kindless(&Error::new(kind))), render::Color::Never);
+        let rendered = render::render(&clone_kindless(&Error::new(kind)), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
         assert!(rendered.contains("GEA_CREDENTIAL_STORE"), "{rendered}");
     }
