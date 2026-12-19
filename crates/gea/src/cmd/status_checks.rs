@@ -136,8 +136,10 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on. A caller that needs the commit to exist checks that first.
 ///
-/// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
-/// passes a commit whose failed check is on the second.
+/// Every page of `statuses` is read, until one comes back empty or with nothing new: the route pages them, and a
+/// verdict over the first page alone passes a commit whose failed check is on the second. The
+/// body's `total_count` and `state` describe only the page they came with (the collection's size
+/// is in a header), so both are recomputed over every status read.
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
     let ops = api.repo();
     let mut first: Option<CombinedStatus> = None;
@@ -152,25 +154,60 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
                 .get_combined_status_by_ref(&slug.owner, &slug.name, sha.as_str(), &query)
                 .await?;
             let items = std::mem::take(&mut got.statuses);
-            let total = got.total_count;
             first.get_or_insert(got);
-            Ok((items, total))
+            // Never the body's `total_count`: it is this page's size, so it would end the walk here.
+            Ok((items, i64::MAX))
         },
         |items| {
-            statuses.extend(items);
-            ControlFlow::Continue(())
+            // A page with nothing new ends the walk too: a server that ignores `page` would
+            // otherwise answer the same statuses for ever.
+            let before = statuses.len();
+            for item in items {
+                if !statuses.iter().any(|s: &CommitStatus| s.id == item.id) {
+                    statuses.push(item);
+                }
+            }
+            if statuses.len() == before {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         },
     )
     .await;
     match walked {
         Ok(_) => Ok(match first {
-            Some(status) => CombinedStatus { statuses, ..status },
+            Some(status) => {
+                let state = statuses.iter().map(|c| &c.status).min_by_key(|s| precedence(s));
+                CombinedStatus {
+                    state: state.cloned().unwrap_or_else(|| status.state.clone()),
+                    total_count: i64::try_from(statuses.len()).unwrap_or(i64::MAX),
+                    statuses,
+                    ..status
+                }
+            }
             None => CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() },
         }),
         Err(e) if e.is_not_found() => {
             Ok(CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() })
         }
         Err(e) => Err(e),
+    }
+}
+
+/// How strongly one state colours the combined one, strongest first, as Gitea combines them: any
+/// error makes the whole `error`, then failure, warning, pending, success, skipped. A state this
+/// build does not know ranks last.
+fn precedence(state: &CommitStatusState) -> u8 {
+    match state {
+        CommitStatusState::Error => 0,
+        CommitStatusState::Failure => 1,
+        CommitStatusState::Warning => 2,
+        CommitStatusState::Pending => 3,
+        CommitStatusState::Success => 4,
+        CommitStatusState::Skipped => 5,
+        // The enum is open and non-exhaustive: `Unknown` and any state added later rank last.
+        _ => 6,
     }
 }
 
@@ -461,12 +498,18 @@ mod tests {
         let id = sha.to_string();
         let fake = std::sync::Arc::new(t::on_fn(t::transport(), "GET", &path, move |c| {
             let page = c.query_param("page").and_then(|p| p.parse::<u32>().ok()).unwrap_or(1);
-            let (context, state) =
-                if page == 1 { ("build", "success") } else { ("lint", "failure") };
+            // Gitea's body counts the page it came with, not the collection; a page past the end
+            // is empty.
+            let body = match page {
+                1 => r#"[{"id":1,"context":"build","status":"success"}]"#,
+                2 => r#"[{"id":2,"context":"lint","status":"failure"}]"#,
+                _ => "[]",
+            };
+            let count = u32::from(page <= 2);
             gitea_core::http::transport::Canned::json(
                 200,
                 format!(
-                    r#"{{"sha":"{id}","state":"failure","total_count":2,"statuses":[{{"id":{page},"context":"{context}","status":"{state}"}}]}}"#
+                    r#"{{"sha":"{id}","state":"success","total_count":{count},"statuses":{body}}}"#
                 ),
             )
         }));
@@ -474,7 +517,8 @@ mod tests {
         let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
         assert_eq!(got.statuses.len(), 2, "{got:?}");
         assert_eq!(verdict(&got), Verdict::Failed);
-        assert_eq!(t::calls(&fake, "GET", &path).len(), 2);
+        assert_eq!((got.state, got.total_count), (CommitStatusState::Failure, 2), "--json agrees");
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 3, "until an empty page");
     }
 
     /// **The exit-code test.** `gh pr checks` exits 8 while checks are running, and every wrapper
