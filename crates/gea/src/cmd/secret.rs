@@ -34,6 +34,7 @@ use gitea_model::CreateOrUpdateSecretOption;
 use crate::args::YesArg;
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -242,19 +243,21 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    support::confirm(
-        args.yes,
-        support::Action::Fragment(&format!("delete the secret {} from {scope}", args.name)),
-    )?;
-    match &scope {
-        Scope::Repo(slug) => {
-            api.repo().delete_repo_secret(&slug.owner, &slug.name, &args.name).await?
+    // A name is acted on as typed: the delete is what finds a missing one.
+    let plan = Plan::resolve(&[args.name.as_str()], async |name: &&str| Ok(*name)).await?;
+    plan.confirm(args.yes, |name| format!("delete the secret {name} from {scope}"))?;
+    plan.run(async |name| {
+        match &scope {
+            Scope::Repo(slug) => {
+                api.repo().delete_repo_secret(&slug.owner, &slug.name, name).await?
+            }
+            Scope::Org(org) => api.org().delete_org_secret(org, name).await?,
+            Scope::User => api.user().delete_user_secret(name).await?,
         }
-        Scope::Org(org) => api.org().delete_org_secret(org, &args.name).await?,
-        Scope::User => api.user().delete_user_secret(&args.name).await?,
-    }
-    support::note(rt.term(), &format!("deleted {} from {}", args.name, scope));
-    Ok(())
+        support::note(rt.term(), &format!("deleted {name} from {scope}"));
+        Ok(())
+    })
+    .await
 }
 
 /// Where a secret's value comes from, in order.
