@@ -104,8 +104,8 @@ pub async fn sync(
             }
             (Err(Miss::Ambiguous { hits }), _) => {
                 support::warn(&format!(
-                    "note: left {:?} alone: {scope} has {} labels called that ignoring case, and \
-                     none exactly",
+                    "note: left {:?} alone: {} labels in {scope} match it ignoring case, and no \
+                     single one exactly",
                     spec.name,
                     hits.len()
                 ));
