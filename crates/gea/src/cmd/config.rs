@@ -9,8 +9,12 @@
 //! belongs to. Reads of a preference prefer the override and fall back to the top-level value,
 //! which is what makes `editor` global while `pager` differs for one slow instance.
 
+use std::path::PathBuf;
+
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_core::config::{Config, HostKey, Hosts, InstanceKey, Key};
+use gitea_core::config::{
+    CONFIG_FILE, Config, Env, HOSTS_FILE, HostKey, Hosts, InstanceKey, Key, PrefKey,
+};
 use gitea_core::error::{ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
@@ -30,6 +34,12 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
         kind: FieldKind::Enum(&["host", "config", "instance", "default"]),
         doc: "where the effective value came from",
     },
+];
+
+/// `--json` selectable fields for `config path`.
+pub(crate) const PATH_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "config", kind: FieldKind::Str, doc: "path of config.toml" },
+    FieldSpec { name: "hosts", kind: FieldKind::Str, doc: "path of hosts.toml" },
 ];
 
 #[derive(Debug, ClapArgs)]
@@ -86,12 +96,17 @@ pub enum Cmd {
     Unset(UnsetArgs),
     /// Print every recognized key with its effective value
     List(ListArgs),
+    /// Print where config.toml and hosts.toml live
+    Path(PathArgs),
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct GetArgs {
     #[arg(value_name = "KEY", value_parser = KeyParser, hide_possible_values = true)]
     pub key: Key,
+    /// Print the effective value and where it comes from (host, config, instance, default)
+    #[arg(long)]
+    pub show_source: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -110,6 +125,9 @@ pub struct UnsetArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {}
+
+#[derive(Debug, ClapArgs)]
+pub struct PathArgs {}
 
 /// The KEY parser: [`Key`]'s refusal, which lists every key, as gea's usage error.
 fn key(s: &str) -> std::result::Result<Key, Refusal> {
@@ -147,6 +165,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Set(a) => set(globals, a),
         Cmd::Unset(a) => unset(globals, a),
         Cmd::List(a) => list(globals, a),
+        Cmd::Path(a) => path(globals, a),
     }
 }
 
@@ -234,24 +253,96 @@ fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
         return Ok(());
     };
     let mut loaded = Loaded::of(globals)?;
-    let (value, source) = match args.key {
-        Key::Pref(k) => {
-            let host = loaded.section().map(HostKey::as_str);
-            let value = loaded.config.get(host, k.as_str());
-            (value, pref_source(&loaded.config, host, k.as_str()))
-        }
+    let found = match args.key {
+        Key::Pref(k) => pref_value(&loaded.config, loaded.section().map(HostKey::as_str), k),
         Key::Instance(k) => {
             let (hosts, host) = loaded.instance(k)?;
-            let value = hosts.instance_get(&host, k);
-            let source = if value.is_some() { Source::Instance } else { Source::Default };
-            (value, source)
+            instance_value(hosts, &host, k)
         }
     };
-    // An unset key prints an empty line, not the default: see the group's `--help`. The JSON
-    // view says so through `source`.
-    let value = value.unwrap_or_default();
-    let doc = json!({ "key": args.key.as_str(), "value": value, "source": source.as_str() });
-    emit.bind(&Term::detect()).one_text(&doc, |_| format!("{value}\n"))
+    let doc = json!({
+        "key": args.key.as_str(),
+        "value": found.effective,
+        "source": found.source.as_str(),
+    });
+    let human = found.human(args.show_source);
+    emit.bind(&Term::detect()).one_text(&doc, |_| human)
+}
+
+/// One key's value, as `config get` reports it.
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    /// The value stored, or `None` when the key is unset.
+    stored: Option<String>,
+    /// The value in effect: the stored one, else the documented default (empty when there is
+    /// none).
+    effective: String,
+    source: Source,
+}
+
+impl Found {
+    /// The human line. Bare `get` prints the *stored* value, so an unset key is an empty line and
+    /// a script can tell "unset" from "set to the default" (see the group's `--help`).
+    /// `--show-source` answers the other question, "what is in effect, and why": the effective
+    /// value and its source, a tab apart.
+    fn human(&self, show_source: bool) -> String {
+        if show_source {
+            format!("{}\t{}\n", self.effective, self.source.as_str())
+        } else {
+            format!("{}\n", self.stored.as_deref().unwrap_or_default())
+        }
+    }
+}
+
+/// Preference `key` for `host`: stored, effective and source. The source comes from
+/// [`pref_source`], which `list` uses too.
+fn pref_value(config: &Config, host: Option<&str>, key: PrefKey) -> Found {
+    Found {
+        stored: config.get(host, key.as_str()),
+        effective: config.effective(host, key),
+        source: pref_source(config, host, key.as_str()),
+    }
+}
+
+/// Instance setting `key` of `host`. An unset one has no default value to show.
+fn instance_value(hosts: &Hosts, host: &HostKey, key: InstanceKey) -> Found {
+    let stored = hosts.instance_get(host, key);
+    let source = if stored.is_some() { Source::Instance } else { Source::Default };
+    Found { effective: stored.clone().unwrap_or_default(), stored, source }
+}
+
+/// `config path`: where the two files live. Reads neither, so it answers on a machine with no
+/// configuration at all, which is when the question is usually asked.
+fn path(globals: &GlobalOpts, _args: &PathArgs) -> Result<()> {
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(PATH_FIELDS))? else {
+        return Ok(());
+    };
+    let files = Files::of(common::env())?;
+    emit.bind(&Term::detect()).one_text(&files.doc(), |_| files.human())
+}
+
+/// The two configuration files, under [`gitea_core::config::config_dir`].
+#[derive(Debug, PartialEq, Eq)]
+struct Files {
+    config: PathBuf,
+    hosts: PathBuf,
+}
+
+impl Files {
+    fn of(env: &dyn Env) -> Result<Self> {
+        let dir = gitea_core::config::config_dir(env)?;
+        Ok(Self { config: dir.join(CONFIG_FILE), hosts: dir.join(HOSTS_FILE) })
+    }
+
+    /// The `--json` object: exactly [`PATH_FIELDS`].
+    fn doc(&self) -> Value {
+        json!({ "config": self.config.display().to_string(), "hosts": self.hosts.display().to_string() })
+    }
+
+    /// One `name<TAB>path` line per file, the shape `gt config path` prints.
+    fn human(&self) -> String {
+        format!("config\t{}\nhosts\t{}\n", self.config.display(), self.hosts.display())
+    }
 }
 
 fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
@@ -407,8 +498,6 @@ pub(crate) fn unknown_keys(path: &std::path::Path, keys: &[String]) -> ErrorKind
 
 #[cfg(test)]
 mod tests {
-    use gitea_core::config::PrefKey;
-
     use super::*;
 
     /// Bug this prevents: rejecting a mistyped key without saying what the real ones are, which
@@ -479,6 +568,67 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         let msg = e.to_string();
         assert!(msg.contains("--host") && msg.contains("a.example"), "{msg}");
+    }
+
+    #[test]
+    fn path_prints_both_files_under_gea_config_dir() {
+        let env = gitea_core::config::MapEnv::new()
+            .with("GEA_CONFIG_DIR", "/etc/gea-test")
+            .with("XDG_CONFIG_HOME", "/elsewhere");
+        let files = Files::of(&env).unwrap();
+        assert_eq!(files.config, PathBuf::from("/etc/gea-test/config.toml"));
+        assert_eq!(files.hosts, PathBuf::from("/etc/gea-test/hosts.toml"));
+        assert_eq!(
+            files.human(),
+            "config\t/etc/gea-test/config.toml\nhosts\t/etc/gea-test/hosts.toml\n"
+        );
+    }
+
+    /// Bug this prevents: the `config path` field table drifting from the object it emits.
+    #[test]
+    fn path_json_has_exactly_the_declared_fields() {
+        let env = gitea_core::config::MapEnv::new().with("GEA_CONFIG_DIR", "/d");
+        let doc = Files::of(&env).unwrap().doc();
+        let keys: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
+        let declared: Vec<&str> = PATH_FIELDS.iter().map(|f| f.name).collect();
+        assert_eq!(keys, declared);
+        assert_eq!(doc["hosts"], "/d/hosts.toml");
+    }
+
+    /// `--show-source` names each of the four places a value can come from, and shows the
+    /// default for an unset preference rather than an empty value.
+    #[test]
+    fn show_source_attributes_host_override_config_instance_and_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::empty_at(dir.path());
+        config.set(None, "editor", "hx").unwrap();
+        config.set(Some(&HostKey::parse("git.example.org").unwrap()), "pager", "cat").unwrap();
+        let mut hosts = Hosts::empty_at(&dir.path().join("hosts.toml"));
+        let key = hosts.add_host("git.example.org").unwrap().name.clone();
+        hosts.instance_set(&key, InstanceKey::Insecure, "true", dir.path()).unwrap();
+
+        let shown = |found: Found| found.human(true);
+        let host = Some("git.example.org");
+        assert_eq!(shown(pref_value(&config, host, PrefKey::Pager)), "cat\thost\n");
+        assert_eq!(shown(pref_value(&config, host, PrefKey::Editor)), "hx\tconfig\n");
+        assert_eq!(shown(pref_value(&config, None, PrefKey::Prompt)), "enabled\tdefault\n");
+        assert_eq!(shown(pref_value(&config, None, PrefKey::Pager)), "\tdefault\n");
+        assert_eq!(shown(instance_value(&hosts, &key, InstanceKey::Insecure)), "true\tinstance\n");
+        assert_eq!(shown(instance_value(&hosts, &key, InstanceKey::CaFile)), "\tdefault\n");
+    }
+
+    /// Bug this prevents: `--show-source`'s default leaking into bare `get`, whose documented
+    /// contract is an empty line for an unset key.
+    #[test]
+    fn get_without_show_source_is_unchanged_for_unset_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::empty_at(dir.path());
+        let prompt = pref_value(&config, None, PrefKey::Prompt);
+        assert_eq!(prompt.human(false), "\n");
+        assert_eq!(prompt.effective, "enabled", "--json value keeps the effective value");
+        let mut config = config;
+        config.set(None, "prompt", "disabled").unwrap();
+        assert_eq!(pref_value(&config, None, PrefKey::Prompt).human(false), "disabled\n");
     }
 
     /// Bug this prevents: `config list`'s `--json` field table drifting from the object it emits,
