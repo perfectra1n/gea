@@ -261,6 +261,7 @@ impl<R: Read + Seek> Unpack<R> {
             .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
         let mut dirs = Vec::new();
         let mut placed: Vec<(usize, PathBuf)> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
             let Some(inside) = entry.enclosed_name() else {
@@ -274,7 +275,7 @@ impl<R: Read + Seek> Unpack<R> {
             let path = dir.join(inside);
             if entry.is_dir() {
                 dirs.push(path);
-            } else if placed.iter().any(|(_, p)| *p == path) {
+            } else if !seen.insert(collision_key(&path)) {
                 // The second copy would silently replace the first.
                 return Err(usage(format!(
                     "the archive holds {} twice; nothing was extracted",
@@ -320,6 +321,14 @@ impl<R: Read + Seek> Unpack<R> {
         }
         Ok(written)
     }
+}
+
+/// The key two archive entries collide on: the path itself, and on the platforms whose file
+/// systems ignore case by default (macOS, Windows), the path ignoring case, where `README.md` and
+/// `readme.md` are one file.
+fn collision_key(path: &Path) -> String {
+    let key = path.to_string_lossy();
+    if cfg!(any(target_os = "macos", windows)) { key.to_lowercase() } else { key.into_owned() }
 }
 
 /// Refuse, before anything is written, an unpack that would fail half-way: a directory it must
