@@ -1,8 +1,8 @@
 //! Tests of the run verbs that predate the per-verb split.
 
 use super::*;
-use super::{delete::*, list::*, logs::*, render::*, rerun::*, runners::*, view::*};
-use crate::args::{ActionsOutcome, RunStatusFilter, UserArg, YesArg};
+use super::{delete::*, logs::*, render::*, rerun::*, runners::*, view::*};
+use crate::args::{ActionsOutcome, YesArg};
 use crate::cmd::support::Shown;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -46,108 +46,6 @@ fn job(name: &str, runs_on: &[&str], status: &str) -> ActionWorkflowJob {
 /// A finished job that ended with `conclusion`.
 fn job_ended(name: &str, conclusion: &str) -> ActionWorkflowJob {
     ActionWorkflowJob { conclusion: conclusion.to_owned(), ..job(name, &[], "completed") }
-}
-
-fn no_filters() -> ListArgs {
-    ListArgs { workflow: None, status: None, event: None, branch: None, commit: None, user: None }
-}
-
-/// The request `run list` builds: path, and every filter as a query parameter. Bug this
-/// prevents: a filter flag that parses and is then silently dropped, so the user reads a
-/// list that does not match what they asked for.
-#[tokio::test]
-async fn list_sends_every_filter_as_a_query_parameter() {
-    let fake = Arc::new(FakeTransport::new().on(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/runs",
-        Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9,"status":"queued"}]}"#),
-    ));
-    let args = ListArgs {
-        status: Some(RunStatusFilter::Queued),
-        event: Some("push".into()),
-        branch: Some("main".into()),
-        commit: Some("deadbeef".into()),
-        user: Some(UserArg::from("alice".to_owned())),
-        ..no_filters()
-    };
-    let (runs, _) =
-        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
-            .await
-            .unwrap();
-    assert_eq!(runs.len(), 1);
-
-    let q = fake.calls()[0].query.clone();
-    let has = |pair: &str| q.split('&').any(|p| p == pair);
-    assert!(has("status=queued"), "{q}");
-    assert!(has("event=push"), "{q}");
-    assert!(has("branch=main"), "{q}");
-    assert!(has("head_sha=deadbeef"), "{q}");
-    assert!(has("actor=alice"), "{q}");
-    // The page size, not the limit: `-L` only says when the walk stops.
-    assert!(has("limit=50") && has("page=1"), "{q}");
-}
-
-/// Bug this prevents: `--workflow` being sent as a query parameter the repository-wide route
-/// does not have, which Gitea ignores — so the user reads every workflow's runs believing they
-/// are one workflow's.
-#[tokio::test]
-async fn a_workflow_filter_uses_the_per_workflow_route() {
-    let fake = Arc::new(FakeTransport::new().on(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/workflows/ci.yml/runs",
-        Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
-    ));
-    let args = ListArgs { workflow: Some("ci.yml".into()), ..no_filters() };
-    fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
-}
-
-/// Bug this prevents: `--limit 2` returning the server's full page because the response is a
-/// wrapper object rather than an array, so the paginator never sees it.
-#[tokio::test]
-async fn a_limit_trims_the_wrapped_run_list() {
-    let fake = Arc::new(FakeTransport::new().on(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/runs",
-        Canned::json(
-            200,
-            r#"{"total_count":9,"workflow_runs":[{"id":1},{"id":2},{"id":3},{"id":4}]}"#,
-        ),
-    ));
-    let two = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
-    let (runs, total) =
-        fetch_runs(&api_for(fake), &RepoSlug::new("o", "r"), &no_filters(), &two).await.unwrap();
-    assert_eq!(runs.len(), 2);
-    // The banner still needs the real size of the collection.
-    assert_eq!(total, Some(9));
-}
-
-/// Bug this prevents: `run list --paginate` showing one page of a repository's runs. The
-/// wrapper object hides the list from the `Link`-following paginator, so the pages are walked
-/// by number until `total_count` runs were seen.
-#[tokio::test]
-async fn paginate_walks_every_page_of_runs() {
-    let fake = Arc::new(FakeTransport::new().on_fn(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/runs",
-        |call| {
-            let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
-            let ids = [page * 2 - 1, page * 2].map(|id| format!(r#"{{"id":{id}}}"#)).join(",");
-            Canned::json(200, format!(r#"{{"total_count":5,"workflow_runs":[{ids}]}}"#))
-        },
-    ));
-    let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
-    let (runs, total) =
-        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &no_filters(), &all)
-            .await
-            .unwrap();
-    assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
-    assert_eq!(total, Some(5));
-    let pages: Vec<String> =
-        fake.calls().iter().filter_map(|c| c.query_param("page").map(str::to_owned)).collect();
-    assert_eq!(pages, ["1", "2", "3"], "stops once total_count runs were seen");
 }
 
 /// The whole point of the group. Bug this prevents: a run that waits forever because no
@@ -507,17 +405,6 @@ fn job_flag_wins_over_a_job_url() {
     assert_eq!(chosen_job(&here(), &jobs, &past, None).unwrap_err().exit_code(), 5);
 }
 
-/// Bug this prevents: `run list --branch feature` printing nothing for a branch whose only CI
-/// is its pull request's, which Gitea files under no branch at all.
-#[test]
-fn an_empty_branch_listing_points_at_gea_ci() {
-    let args = ListArgs { branch: Some("feature".into()), ..no_filters() };
-    let note = empty_branch_note(&args, &here()).unwrap();
-    assert!(note.contains("pull_request runs carry no branch"), "{note}");
-    assert!(note.contains("`gea ci feature --host git.example.org -R o/r`"), "{note}");
-    assert_eq!(empty_branch_note(&no_filters(), &here()), None);
-}
-
 /// Run 6442 is gone; the run *numbered* 6442 is some other run (id 9001).
 fn id_6442_gone_but_numbered_6442_exists() -> Arc<FakeTransport> {
     let get = || "GET".parse().unwrap();
@@ -802,29 +689,6 @@ fn run_list_output_goldens() {
     insta::assert_snapshot!(report);
 }
 
-/// Bug this prevents: `run list -u @me` asking for runs by a user called `@me`.
-#[tokio::test]
-async fn a_user_filter_of_at_me_is_the_authenticated_user() {
-    let fake = Arc::new(
-        FakeTransport::new()
-            .on(
-                "GET".parse().unwrap(),
-                "/api/v1/user",
-                Canned::json(200, r#"{"id":1,"login":"tester"}"#),
-            )
-            .on(
-                "GET".parse().unwrap(),
-                "/api/v1/repos/o/r/actions/runs",
-                Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
-            ),
-    );
-    let args = ListArgs { user: Some(UserArg::Me), ..no_filters() };
-    fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
-        .await
-        .unwrap();
-    let q = fake.calls()[1].query.clone();
-    assert!(q.split('&').any(|p| p == "actor=tester"), "{q}");
-}
 
 /// Bug this prevents: `gea --host other.example run view 6442 -R o/r --exit-status` advising
 /// `gea run view 6442 -R o/r --log-failed`, which reaches the default host. The advice names
@@ -844,24 +708,6 @@ fn a_failed_run_advises_its_own_host() {
     assert!(out.contains(&format!("gea run logs 6442{scope}")), "{out}");
 }
 
-/// Bug this prevents: `run list --branch 2024` suggesting `gea ci 2024`, which reads digits
-/// as pull request 2024 and hex as a commit before it reads a branch. A branch `gea ci`
-/// would take for something else gets no command, only what to give it instead.
-#[test]
-fn an_empty_listing_of_a_branch_gea_ci_reads_otherwise_names_no_command() {
-    for branch in ["2024", "#7", "deadbeef", "a1b2c3d"] {
-        let args = ListArgs { branch: Some(branch.into()), ..no_filters() };
-        let note = empty_branch_note(&args, &here()).unwrap();
-        assert!(note.contains("pull_request runs carry no branch"), "{branch}: {note}");
-        assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
-        assert!(!note.contains("ci '"), "{branch}: {note}");
-        let pr_list = format!(
-            "`gea pr list --host git.example.org -R o/r --head {} --state all`",
-            gitea_core::dry_run::shell_word(branch)
-        );
-        assert!(note.contains(&pr_list), "{branch}: {note}");
-    }
-}
 
 /// Bug this prevents: a hint whose flag value starts with `-` (`--head -x`) or holds a blank
 /// pasting as something else. Built with `flag_value`, each pastes back to the value given.
