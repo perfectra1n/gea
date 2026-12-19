@@ -173,7 +173,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let from = starting_point(git)?;
     let mut opened = Vec::new();
     let mut failed = Vec::new();
-    for to in &targets {
+    for (i, to) in targets.iter().enumerate() {
         let branch =
             args.branch.as_ref().map_or_else(|| default_branch(n, to), |b| b.as_str().to_owned());
         let job = Job { git, remote: &remote, number: n, picks: &picks, to, branch: &branch };
@@ -196,8 +196,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Ok(Outcome::Conflict { branch, files, kept }) => {
                 let said = conflict(to, &branch, &files, kept);
                 if kept {
+                    // Stopped on purpose: what was opened is still shown, and the targets not
+                    // reached are named, before the conflict ends the command (exit 1).
                     back.armed = false;
-                    return Err(usage(said));
+                    show_opened(emit, &opened)?;
+                    return Err(kept_conflict(n, said, &failed, &targets[i + 1..]));
                 }
                 failed.push((to.clone(), said));
             }
@@ -208,6 +211,37 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     report(emit, &opened, failed, targets.len())
 }
 
+/// The created pull requests: their URLs, or the documents under `--json`.
+fn show_opened(emit: &mut Emit, opened: &[PullRequest]) -> Result<()> {
+    if emit.machine() {
+        return emit.json(&opened);
+    }
+    let urls: String = opened.iter().map(|p| format!("{}\n", defang_line(&p.html_url))).collect();
+    emit.text(&urls)
+}
+
+/// The error a conflict kept with `--keep` ends the command with: a partial success (exit 1)
+/// naming the conflict, the targets that failed before it, and those never attempted.
+fn kept_conflict(n: i64, said: String, failed: &[(String, String)], skipped: &[String]) -> Error {
+    let mut message = said;
+    for (to, why) in failed {
+        message.push_str(&format!("; {to} failed: {why}"));
+    }
+    if !skipped.is_empty() {
+        let again: Vec<String> = skipped.iter().map(|t| format!("--to {t}")).collect();
+        message.push_str(&format!(
+            "; not attempted: {} (backport them afterwards with `gea pr backport {n} {}`)",
+            skipped.join(", "),
+            again.join(" ")
+        ));
+    }
+    Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("backport of #{n}")),
+        state: Some("stopped at a conflict".to_owned()),
+        server_message: defang_line(&message),
+    })
+}
+
 /// The created pull requests, then exit 1 naming every target that failed.
 fn report(
     emit: &mut Emit,
@@ -215,13 +249,7 @@ fn report(
     failed: Vec<(String, String)>,
     total: usize,
 ) -> Result<()> {
-    if emit.machine() {
-        emit.json(&opened)?;
-    } else {
-        let urls: String =
-            opened.iter().map(|p| format!("{}\n", defang_line(&p.html_url))).collect();
-        emit.text(&urls)?;
-    }
+    show_opened(emit, opened)?;
     if failed.is_empty() {
         return Ok(());
     }
@@ -652,6 +680,25 @@ mod tests {
         // The state `--continue` reads is recorded on the branch.
         assert!(lines.contains("branch.backport-42-release-1.gea-backport 42"), "{lines}");
         assert!(conflict("release/1", "b", &[], true).contains("gea pr backport --continue"));
+    }
+
+    /// A conflict kept with `--keep` is a partial success: exit 1 (not a usage error), naming
+    /// what failed before it and the targets it never reached.
+    #[test]
+    fn a_kept_conflict_names_the_skipped_targets_and_exits_one() {
+        let failed = vec![("release/0".to_owned(), "push refused".to_owned())];
+        let skipped = vec!["release/2".to_owned(), "release/3".to_owned()];
+        let e = kept_conflict(
+            42,
+            "cherry-picking to release/1 conflicts".to_owned(),
+            &failed,
+            &skipped,
+        );
+        assert_eq!(e.exit_code(), 1);
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("release/0 failed: push refused"), "{said}");
+        assert!(said.contains("not attempted: release/2, release/3"), "{said}");
+        assert!(said.contains("gea pr backport 42 --to release/2 --to release/3"), "{said}");
     }
 
     #[test]
