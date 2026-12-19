@@ -780,3 +780,59 @@ mod tests {
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const CORE: &str = r#"{"id":3,"name":"core","description":"Maintainers","permission":"write","includes_all_repositories":false,"can_create_org_repo":true,"units_map":{"repo.code":"write","repo.wiki":"none"}}"#;
+    const MEMBERS: &str = r#"[{"id":1,"login":"ada","full_name":"Ada L","email":"ada@acme.test"}]"#;
+    const REPOS: &str =
+        r#"[{"id":9,"full_name":"acme/anvil","private":true,"description":"Heavy"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/teams", t::one_page(&format!("[{CORE}]")));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/empty/teams", t::one_page("[]"));
+        let fake = t::on(fake, "POST", "/api/v1/orgs/acme/teams", Canned::json(201, CORE));
+        let fake = t::on(fake, "PATCH", "/api/v1/teams/3", Canned::json(200, CORE));
+        let fake = t::on(fake, "DELETE", "/api/v1/teams/3", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/teams/3/members", t::one_page(MEMBERS));
+        let fake = t::on(fake, "PUT", "/api/v1/teams/3/members/ada", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/teams/3/repos", t::one_page(REPOS));
+
+        let runs: [&[&str]; 18] = [
+            &["team", "list", "acme"],
+            &["team", "list", "acme", "--json", "id,name"],
+            &["team", "list", "acme", "--jq", ".[].name"],
+            &["team", "list", "acme", "--json"],
+            &["team", "list", "empty"],
+            &["team", "list", "empty", "--json", "id"],
+            &["team", "view", "acme", "core"],
+            &["team", "view", "acme", "core", "--json", "name,permission"],
+            &["team", "create", "acme", "core", "--jq", ".id"],
+            &["team", "edit", "acme", "core", "-d", "Maintainers"],
+            &["team", "delete", "acme", "core", "--yes"],
+            &["team", "delete", "acme", "core", "--yes", "--json", "id"],
+            &["team", "member", "list", "acme", "core"],
+            &["team", "member", "list", "acme", "core", "--json", "login"],
+            &["team", "member", "add", "acme", "core", "ada"],
+            &["team", "member", "add", "acme", "core", "ada", "--jq", "."],
+            &["team", "repo", "list", "acme", "core"],
+            &["team", "repo", "list", "acme", "core", "--jq", ".[].full_name"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
