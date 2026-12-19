@@ -310,11 +310,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             due_on: due,
             ..MilestonePatch::default()
         };
-        let milestone = if patch.is_empty() {
-            existing
-        } else {
-            shared::patch_milestone(cx, existing.id, &patch).await?
-        };
+        if patch.is_empty() {
+            // Nothing was asked to change, so nothing was sent: not "Updated".
+            let said = format!("Milestone {:?} already exists, unchanged", existing.title);
+            return emit_said(cx, &existing, &said);
+        }
+        let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
         return emit(cx, &milestone, "Updated");
     }
     let body = gitea_model::CreateMilestoneOption {
@@ -554,10 +555,14 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()>
 // ------------------------------------------------------------------------------- helpers
 
 fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
+    emit_said(cx, milestone, &format!("{verb} milestone {:?}", milestone.title))
+}
+
+/// `milestone`, said for a person as `said` and its state and due date.
+fn emit_said(cx: &mut Cx, milestone: &Milestone, said: &str) -> Result<()> {
     cx.emit.one_text(milestone, |_| {
         format!(
-            "{verb} milestone {:?} ({}, due {})\n",
-            milestone.title,
+            "{said} ({}, due {})\n",
             milestone.state,
             support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
         )
@@ -830,7 +835,7 @@ mod output_contract {
             }
         });
 
-        let runs: [&[&str]; 28] = [
+        let runs: [&[&str]; 29] = [
             &["milestone", "list"],
             &["milestone", "list", "--json", "title,open_issues"],
             &["milestone", "list", "--jq", ".[].title"],
@@ -842,6 +847,7 @@ mod output_contract {
             &["milestone", "create", "3.0", "--jq", ".due_on"],
             &["milestone", "create", "1.0"],
             &["milestone", "create", "1.0", "--update-existing", "-s", "closed"],
+            &["milestone", "create", "1.0", "--update-existing"],
             &["milestone", "edit", "1.0", "--description", "x"],
             &["milestone", "edit", "1.0", "--description", "x", "--json", "state"],
             &["milestone", "close", "1.0"],
