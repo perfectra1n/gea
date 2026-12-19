@@ -530,7 +530,7 @@ mod tests {
             )),
             "warning: --login alice was ignored: this token belongs to bob, and a login is \
              always filed under the account it actually authenticates as\n\nwhat to do:\n  \
-             to save a token as alice, log in with one alice created:\n  \
+             to log in as alice, use a token alice created, or a key on alice's account:\n  \
              gea auth login --host git.example.org\n"
         );
         assert_eq!(

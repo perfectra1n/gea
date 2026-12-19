@@ -1940,11 +1940,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
         }
         Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
-            .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
-            .todo(
-                Line::text("")
-                    .and_cmd(command("auth login", Some(host), None)),
-            ),
+            .todo(Line::text(format!(
+                "to log in as {asked}, use a token {asked} created, or a key on {asked}'s account:"
+            )))
+            .todo(Line::text("").and_cmd(command("auth login", Some(host), None))),
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
@@ -4177,13 +4176,13 @@ mod tests {
         );
         ends(
             WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
-            "  to save a token as alice, log in with one alice created:\n  \
+            "  to log in as alice, use a token alice created, or a key on alice's account:\n  \
              gea auth login --host git.example.org",
         );
         // The host as one shell word, so the command pastes whatever the saved name is.
         ends(
             WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org/my gitea".into() },
-            "  to save a token as alice, log in with one alice created:\n  \
+            "  to log in as alice, use a token alice created, or a key on alice's account:\n  \
              gea auth login --host 'git.example.org/my gitea'",
         );
         ends(
