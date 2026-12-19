@@ -72,6 +72,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("commit pr", FieldTable::Model(f::FIELDS_PULL_REQUEST)),
     ("commit status", FieldTable::Model(f::FIELDS_COMBINED_STATUS)),
     ("commit view", FieldTable::Model(f::FIELDS_COMMIT)),
+    ("config get", FieldTable::Local(super::config::FIELDS)),
     ("config list", FieldTable::Local(super::config::FIELDS)),
     ("deploy-key add", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
     ("deploy-key list", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
