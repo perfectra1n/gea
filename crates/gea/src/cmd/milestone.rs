@@ -285,24 +285,25 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- create
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
-    let description = create_description(cx, a)?;
-    let due = a.deadline.map(|Deadline(due)| due);
     // Gitea does not require titles to be unique, and a second `1.0` makes every later title
     // lookup refuse as ambiguous. So an existing title is refused, or with `--update-existing`
-    // updated, before anything is sent.
-    if let Some(existing) =
-        support::resolve::milestone_if_any(&cx.api, cx.repo()?, &a.title).await?
+    // updated, and that is settled before the description is read or the editor opens.
+    let existing = support::resolve::milestone_if_any(&cx.api, cx.repo()?, &a.title).await?;
+    if let Some(existing) = &existing
+        && !a.update_existing
     {
-        if !a.update_existing {
-            return Err(support::usage(format!(
-                "{} already has a milestone titled {:?} (id {}); pass --update-existing to \
-                 change it, or use `gea milestone edit {:?}`",
-                cx.repo()?,
-                existing.title,
-                existing.id,
-                existing.title
-            )));
-        }
+        return Err(support::usage(format!(
+            "{} already has a milestone titled {:?} (id {}); pass --update-existing to change \
+             it, or use `gea milestone edit {}`",
+            cx.repo()?,
+            existing.title,
+            existing.id,
+            support::shell_quote(&existing.title)
+        )));
+    }
+    let description = create_description(cx, a)?;
+    let due = a.deadline.map(|Deadline(due)| due);
+    if let Some(existing) = existing {
         let patch = MilestonePatch {
             description,
             state: a.state,
@@ -918,6 +919,19 @@ mod output_contract {
                 .filter(|c| c.method.as_str() == "PATCH")
                 .map(|c| (c.path.clone(), c.body_str()))
                 .collect()
+        }
+
+        /// Bug this prevents: a description typed into the editor and then thrown away by the
+        /// title clash. The clash is refused before the editor opens.
+        #[test]
+        fn a_title_clash_is_refused_before_the_editor_opens() {
+            let (result, _) = t::run_captured(
+                &["milestone", "create", "1.0", "-e", "-R", "o/r"],
+                forge(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--update-existing"), "{e}");
         }
 
         /// A new title is created with its state and a description read from a file.
