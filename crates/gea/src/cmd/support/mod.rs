@@ -41,8 +41,8 @@
 //! [`emit::Emit`] is the output facade: [`emit::Emit::prepare`] answers `--json` against a
 //! [`emit::FieldTable`] before the runtime exists, and the bound `Emit` decides between the
 //! machine document and the human view, writing to `--output` or stdout (or, in a test, a
-//! buffer). [`listing`] and [`machine::plan`] are older entry points onto the same
-//! [`machine::Triad`] and the same [`fields`] adapter, still used by some groups.
+//! buffer). [`listing`] is an older entry point onto the same [`machine::Triad`] and the same
+//! [`fields`] adapter, still used by some groups.
 
 use std::io::Write;
 
