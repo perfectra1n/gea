@@ -26,10 +26,11 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
-use crate::args::{UserArg, YesArg, known_enum};
+use crate::args::{Switch, UserArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
@@ -68,6 +69,10 @@ pub enum MemberCmd {
     Add(MemberAddArgs),
     /// Remove a user from the organization and from every team in it
     Remove(MemberRemoveArgs),
+    /// Make a membership visible to people outside the organization
+    Publicize(VisibilityArgs),
+    /// Hide a membership from people outside the organization
+    Conceal(VisibilityArgs),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -110,6 +115,9 @@ pub struct CreateArgs {
     /// Contact email
     #[arg(long, value_name = "EMAIL")]
     pub email: Option<String>,
+    /// Let repository admins add and remove teams' access to their repositories
+    #[arg(long)]
+    pub repo_admins_change_team_access: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -135,6 +143,12 @@ pub struct EditArgs {
     /// Contact email
     #[arg(long, value_name = "EMAIL")]
     pub email: Option<String>,
+    /// Let repository admins add and remove teams' access to their repositories
+    #[arg(long, conflicts_with = "no_repo_admins_change_team_access")]
+    pub repo_admins_change_team_access: bool,
+    /// Only organization owners change teams' access to repositories
+    #[arg(long)]
+    pub no_repo_admins_change_team_access: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -170,6 +184,17 @@ pub struct MemberAddArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+pub struct VisibilityArgs {
+    /// The organization's name
+    #[arg(value_name = "ORG")]
+    pub org: String,
+    /// Whose membership; you when omitted. Only the organization's owners and site administrators
+    /// may change someone else's
+    #[arg(value_name = "USER")]
+    pub user: Option<UserArg>,
+}
+
+#[derive(Debug, ClapArgs)]
 pub struct MemberRemoveArgs {
     /// The organization's name
     #[arg(value_name = "ORG")]
@@ -196,6 +221,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
+            Cmd::Member(MemberCmd::Publicize(a)) => member_visibility(rt, &api, a, true).await,
+            Cmd::Member(MemberCmd::Conceal(a)) => member_visibility(rt, &api, a, false).await,
         }
     })
 }
@@ -205,11 +232,15 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) => FieldTable::Op("orgGetAll"),
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
         Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
-        Cmd::Delete(_) | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_)) => {
-            FieldTable::Prose(
-                "this command reports what it changed on stderr and prints no document",
-            )
-        }
+        Cmd::Delete(_)
+        | Cmd::Member(
+            MemberCmd::Add(_)
+            | MemberCmd::Remove(_)
+            | MemberCmd::Publicize(_)
+            | MemberCmd::Conceal(_),
+        ) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
@@ -278,9 +309,9 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
         location: args.location.clone(),
         email: args.email.clone(),
         visibility: args.visibility.clone(),
-        // Gitea's own default. Sent explicitly because the field is not an `Option` in the
-        // generated model, so "not set" and "false" are the same bytes on the wire either way.
-        repo_admin_change_team_access: Some(false),
+        // Gitea's own default unless the flag says otherwise, sent either way so the body says
+        // what the organization will be.
+        repo_admin_change_team_access: Some(args.repo_admins_change_team_access),
     };
     let org = api.org().create(&body).await?;
     support::note(rt.term(), &format!("created {}", org.username));
@@ -312,7 +343,14 @@ fn merge_edit(args: &EditArgs, current: Organization) -> EditOrgOption {
                 .clone()
                 .unwrap_or_else(|| VisibilityMode::from(current.visibility.as_str())),
         ),
-        repo_admin_change_team_access: Some(current.repo_admin_change_team_access),
+        repo_admin_change_team_access: Some(
+            Switch::from_flags(
+                args.repo_admins_change_team_access,
+                args.no_repo_admins_change_team_access,
+            )
+            .get()
+            .unwrap_or(current.repo_admin_change_team_access),
+        ),
     }
 }
 
@@ -397,6 +435,45 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
     api.org().delete_member(&args.org, &user).await?;
     support::note(rt.term(), &format!("removed {user} from {}", args.org));
     Ok(())
+}
+
+/// Publicize or conceal a membership: whether people outside the organization can see it.
+///
+/// Gitea lets a member change only their own membership's visibility; an owner of the
+/// organization or a site administrator may change anyone's. A refusal keeps the server's words and says who can do it.
+async fn member_visibility(
+    rt: &Runtime,
+    api: &Api,
+    args: &VisibilityArgs,
+    public: bool,
+) -> Result<()> {
+    let user = UserArg::resolve_or_me(args.user.as_ref(), api).await?;
+    let sent = if public {
+        api.org().publicize_member(&args.org, &user).await
+    } else {
+        api.org().conceal_member(&args.org, &user).await
+    };
+    let verb = if public { "publicize" } else { "conceal" };
+    sent.map_err(|e| only_their_own(e, &args.org, &user, verb))?;
+    let done = if public { "publicized" } else { "concealed" };
+    support::note(rt.term(), &format!("{done} {user}'s membership of {}", args.org));
+    Ok(())
+}
+
+/// A 403 on someone else's membership, explained. Anything else, and a withheld dry-run write,
+/// passes through unchanged.
+fn only_their_own(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gitea_core::Error {
+    if gitea_core::dry_run::withheld(&e) {
+        return e;
+    }
+    match e.kind() {
+        gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
+            "only {user}, an owner of {org} or a site administrator can {verb} {user}'s \
+             membership; ask them to run `gea org member {verb} {}`",
+            shell_word(org)
+        )),
+        _ => e,
+    }
 }
 
 #[cfg(test)]
@@ -498,14 +575,84 @@ mod tests {
             website: None,
             location: None,
             email: None,
+            repo_admins_change_team_access: false,
+            no_repo_admins_change_team_access: false,
         };
-        let body = merge_edit(&args, current);
+        let body = merge_edit(&args, current.clone());
         assert_eq!(body.description.as_deref(), Some("new"));
         assert_eq!(body.website.as_deref(), Some("https://acme.example"));
         assert_eq!(body.full_name.as_deref(), Some("Acme Corp"));
         assert_eq!(body.email.as_deref(), Some("hi@acme.example"));
         assert_eq!(body.visibility, Some(VisibilityMode::Limited));
         assert_eq!(body.repo_admin_change_team_access, Some(true));
+
+        // A toggle overrides the current value; its absence (above) keeps it.
+        let args = EditArgs { no_repo_admins_change_team_access: true, ..args };
+        assert_eq!(merge_edit(&args, current).repo_admin_change_team_access, Some(false));
+    }
+
+    /// No user means you: one `GET /user`, then the membership route under your login.
+    #[test]
+    fn publicize_defaults_to_me() {
+        use crate::cmd::support::testing as t;
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"ada"}"#));
+        let fake = t::on(fake, "PUT", "/api/v1/orgs/acme/public_members/ada", t::empty());
+        let fake =
+            Arc::new(t::on(fake, "DELETE", "/api/v1/orgs/acme/public_members/bob", t::empty()));
+        let (result, _) = t::run_captured(
+            &["org", "member", "publicize", "acme"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "PUT", "/api/v1/orgs/acme/public_members/ada").len(), 1);
+        let (result, _) = t::run_captured(
+            &["org", "member", "conceal", "acme", "bob"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "DELETE", "/api/v1/orgs/acme/public_members/bob").len(), 1);
+    }
+
+    /// Bug this prevents: a member trying to publicize someone else seeing a bare 403.
+    #[test]
+    fn another_members_visibility_is_refused_naming_who_can_change_it() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/orgs/acme/public_members/bob",
+            Canned::json(403, r#"{"message":"Cannot publicize another member"}"#),
+        ));
+        let (result, _) =
+            t::run_captured(&["org", "member", "publicize", "acme", "bob"], fake, t::checkout);
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(
+            hint.contains("only bob") && hint.contains("`gea org member publicize acme`"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn create_sends_the_team_access_flag() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "POST",
+            "/api/v1/orgs",
+            Canned::json(201, r#"{"username":"acme"}"#),
+        ));
+        let (result, _) = t::run_captured(
+            &["org", "create", "acme", "--repo-admins-change-team-access"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::body(&fake, "POST", "/api/v1/orgs")["repo_admin_change_team_access"], true);
     }
 
     /// `member add` without `--team` must explain the API's shape and list the teams, not guess.
