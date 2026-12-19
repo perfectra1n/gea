@@ -89,6 +89,10 @@ Two kinds of variable are the exception, because for them empty is an answer:
 gea's own two settings come first; the rest is git's documented order, so an editor set
 up for commit messages is the one gea opens too. An empty variable is skipped.
 
+It runs on the terminal even when stdout is a pipe. With no terminal at all, an editor
+you chose still runs (it may be one that needs none, such as `code --wait`), but the
+`vi` fallback does not: gea asks for -b/--body or -F/--body-file instead.
+
 ## Errors as JSON
 
 With `GEA_ERROR_FORMAT=json` a failure prints one line of JSON on stderr instead of

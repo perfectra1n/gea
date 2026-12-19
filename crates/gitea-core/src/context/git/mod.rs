@@ -203,6 +203,17 @@ pub trait GitCtx {
         Ok(self.remotes()?.iter().any(|r| r.name == name))
     }
 
+    /// The object id `remote` advertises for exactly `refname` (`git ls-remote REMOTE REF`), or
+    /// `None` when it advertises no such ref. A read: nothing local changes, and no object is
+    /// fetched.
+    fn ls_remote_ref(&self, remote: &str, refname: &str) -> Result<Option<String>> {
+        let out = self.run(&["ls-remote", remote, refname])?;
+        Ok(out.stdout.lines().find_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            (name.trim() == refname && !id.trim().is_empty()).then(|| id.trim().to_owned())
+        }))
+    }
+
     fn remote_add(&self, name: &str, url: &str) -> Result<()> {
         self.run(&["remote", "add", name, url]).map(|_| ())
     }

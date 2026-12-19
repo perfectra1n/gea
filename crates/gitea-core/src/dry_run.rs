@@ -485,6 +485,7 @@ enum Positionals {
     Any,
     /// At most this many (`symbolic-ref NAME` reads; `symbolic-ref NAME REF` writes).
     AtMost(usize),
+
     /// A remote and at least one refspec, each a single ref name (`src:dst` writes `dst`, and
     /// `tag NAME` writes the tag). Without a refspec git fetches the configured ones, which update remote-tracking
     /// refs, and `--refmap=` cannot stop that (git refuses it without command-line refspecs).
@@ -1095,6 +1096,7 @@ mod tests {
             &["config", "--get-regexp", "remote\\..*\\.url"],
             &["remote", "get-url", "origin"],
             &["fetch", "--quiet", "origin", "main"],
+            &["ls-remote", "origin", "refs/pull/5/head"],
             &["tag", "--list", "v*"],
             // How `GitCli` carries `--insecure-skip-tls-verify`'s trusted roots, should they ever
             // reach an argv: git's own options, skipped before the subcommand is classified.
@@ -1110,6 +1112,8 @@ mod tests {
             &["branch", "new-branch"],
             &["fetch", "origin", "pull/5/head:pr-5"],
             &["fetch", "--prune", "origin"],
+            // `--upload-pack` runs a program of the caller's choosing.
+            &["ls-remote", "--upload-pack=x", "origin", "refs/pull/5/head"],
             // `tag NAME` fetches into refs/tags/NAME.
             &["fetch", "origin", "tag", "v1.0"],
             &["fetch", "origin", "main", "tag", "v1.0"],

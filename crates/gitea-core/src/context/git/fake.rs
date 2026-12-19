@@ -51,6 +51,8 @@ pub struct FakeGit {
     config: RefCell<BTreeMap<String, String>>,
     branch: Option<String>,
     remote_heads: BTreeMap<String, String>,
+    /// What `git ls-remote <remote> <ref>` advertises, by ref.
+    advertised: BTreeMap<String, String>,
 
     // ---- canned answers for the derived reads
     revs: BTreeSet<String>,
@@ -138,6 +140,13 @@ impl FakeGit {
     #[must_use]
     pub fn with_rev(mut self, rev: &str) -> Self {
         self.revs.insert(rev.to_owned());
+        self
+    }
+
+    /// The remote advertises `refname` at `id` (`git ls-remote`).
+    #[must_use]
+    pub fn with_advertised(mut self, refname: &str, id: &str) -> Self {
+        self.advertised.insert(refname.to_owned(), id.to_owned());
         self
     }
 
@@ -234,6 +243,14 @@ impl GitCtx for FakeGit {
         match as_str.as_slice() {
             ["rev-parse", "--verify", "--quiet", rev] => {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
+            }
+            ["ls-remote", _remote, refname] => {
+                let line = self
+                    .advertised
+                    .get(*refname)
+                    .map(|id| format!("{id}\t{refname}\n"))
+                    .unwrap_or_default();
+                return Ok(GitOutput::success().with_stdout(line));
             }
             ["merge-base", "--is-ancestor", a, b] => {
                 let pair = ((*a).to_owned(), (*b).to_owned());

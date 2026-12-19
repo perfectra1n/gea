@@ -100,8 +100,7 @@ fn checkout(
         // No local ref at all: fetch the pull request's head and detach onto its commit, named by
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
-        let head = head_commit(pr)?;
-        git.fetch(&FetchSpec::new(remote).with_refspec(&pull_ref).forced(args.force))?;
+        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
         git.checkout(&Checkout::Detach(head))?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
@@ -111,7 +110,8 @@ fn checkout(
     let refspec = format!("{pull_ref}:{branch}");
     let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
     if exists && !args.force {
-        guard_existing_branch(git, remote, &pull_ref, &branch, &head_commit(pr)?, index)?;
+        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        guard_existing_branch(git, &branch, &head, index)?;
     }
     git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(args.force || exists))?;
     git.checkout(&Checkout::Rev(branch.clone()))?;
@@ -147,35 +147,44 @@ fn checkout(
     post(rt, git, args)
 }
 
-/// The pull request's head commit, as `<sha>^{commit}`: what a fetched head is compared with or
-/// checked out by. By id rather than through `FETCH_HEAD`, which a dry run's fetch does not
-/// write and which another fetch can replace in between.
-fn head_commit(pr: &PullRequest) -> Result<String> {
-    pr.head
-        .as_ref()
-        .map(|h| h.sha.as_str())
-        .filter(|sha| !sha.is_empty())
-        .map(|sha| format!("{sha}^{{commit}}"))
-        .ok_or_else(|| {
-            Error::new(ErrorKind::Usage(format!(
-                "the server did not report the head commit of #{}, so it cannot be checked out",
-                pr.number.get()
-            )))
-        })
+/// Fetch the pull request's head into no ref, and name its commit, as `<id>^{commit}`.
+///
+/// The commit is whatever `refs/pull/N/head` points at on the remote — `git ls-remote`, asked
+/// before the fetch — not the API's `head.sha`, which can lag a push by a moment and, for a
+/// fork, name a commit the fetch does not bring. Named by id rather than through `FETCH_HEAD`,
+/// which a dry run's fetch does not write. A server that advertises no such ref (AGit, an odd
+/// proxy) falls back to the API's id, but only once the fetch has made that commit present;
+/// anything else is an honest "could not resolve", never a guess that would later read as
+/// diverged history.
+fn fetch_head_commit(
+    git: &dyn GitCtx,
+    remote: &str,
+    pull_ref: &str,
+    pr: &PullRequest,
+) -> Result<String> {
+    let advertised = git.ls_remote_ref(remote, pull_ref)?;
+    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref))?;
+    if let Some(id) = advertised {
+        return Ok(format!("{id}^{{commit}}"));
+    }
+    let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
+    if let Some(sha) = from_api {
+        let commit = format!("{sha}^{{commit}}");
+        if git.rev_exists(&commit)? {
+            return Ok(commit);
+        }
+    }
+    Err(Error::new(ErrorKind::Usage(format!(
+        "could not resolve the pull request's head commit: {remote} advertises no {pull_ref}, and \
+         the commit the server reports for #{} is not in this checkout after fetching",
+        pr.number.get()
+    ))))
 }
 
 /// Fetching over an existing branch that has diverged loses commits. So the head is fetched
 /// first (objects only, into no ref) and the branch compared with it by commit id; refusing and
 /// naming the two ways out beats either silently discarding work or silently doing nothing.
-fn guard_existing_branch(
-    git: &dyn GitCtx,
-    remote: &str,
-    pull_ref: &str,
-    branch: &str,
-    head: &str,
-    index: i64,
-) -> Result<()> {
-    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref))?;
+fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64) -> Result<()> {
     if git.is_ancestor(branch, head)? {
         return Ok(());
     }
@@ -297,31 +306,55 @@ mod tests {
     }
 
     /// `--detach` creates no branch, so `-b` and `--worktree` have nothing to name.
-    /// Bug this prevents: comparing an existing branch with `FETCH_HEAD`, which a dry run's
-    /// fetch (`--no-write-fetch-head`) leaves unwritten — so the check read a stale or missing
-    /// ref. The head is compared by commit id, and nothing names `FETCH_HEAD`.
-    #[test]
-    fn an_existing_branch_is_compared_with_the_head_commit_not_fetch_head() {
-        use gitea_core::context::git::FakeGit;
-        let head = "abc123^{commit}";
-        let ahead = FakeGit::repo().with_ancestor("feature", head);
-        guard_existing_branch(&ahead, "origin", "refs/pull/5/head", "feature", head, 5)
-            .expect("the branch is behind the head: fine");
-        let diverged = FakeGit::repo();
-        let e = guard_existing_branch(&diverged, "origin", "refs/pull/5/head", "feature", head, 5)
-            .unwrap_err();
-        assert!(e.to_string().contains("-b <name>"), "{e}");
-        for git in [&ahead, &diverged] {
-            let lines = git.command_lines().join("\n");
-            assert!(!lines.contains("FETCH_HEAD"), "{lines}");
-            assert!(lines.contains("merge-base --is-ancestor feature abc123^{commit}"), "{lines}");
-        }
+    fn with_sha(sha: &str) -> PullRequest {
         let mut p = pr("feature", None, 0);
-        assert!(head_commit(&p).is_err(), "no head sha: refused, not guessed");
         if let Some(h) = p.head.as_mut() {
-            h.sha = "abc123".to_owned();
+            h.sha = sha.to_owned();
         }
-        assert_eq!(head_commit(&p).unwrap(), head);
+        p
+    }
+
+    /// Bug this prevents: trusting the API's `head.sha`, which lags a push and, for a fork, may
+    /// name a commit the fetch never brings — so the existing-branch check compared with the
+    /// wrong commit and reported divergence that was not there. The ref the fetch takes is what
+    /// names the commit; nothing names `FETCH_HEAD`.
+    #[test]
+    fn the_head_commit_is_the_one_the_pull_ref_advertises() {
+        use gitea_core::context::git::FakeGit;
+        let pull = "refs/pull/5/head";
+        let git = FakeGit::repo()
+            .with_advertised(pull, "fresh")
+            .with_ancestor("feature", "fresh^{commit}");
+        let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale")).unwrap();
+        assert_eq!(head, "fresh^{commit}", "the advertised commit, not the API's");
+        guard_existing_branch(&git, "feature", &head, 5).expect("behind the real head: fine");
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("ls-remote origin refs/pull/5/head"), "{lines}");
+        assert!(!lines.contains("FETCH_HEAD") && !lines.contains("stale"), "{lines}");
+
+        let diverged = FakeGit::repo().with_advertised(pull, "fresh");
+        let e = guard_existing_branch(&diverged, "feature", "fresh^{commit}", 5).unwrap_err();
+        assert!(e.to_string().contains("-b <name>"), "{e}");
+    }
+
+    /// No advertised ref (AGit): the API's commit, but only if the fetch made it present; if not,
+    /// a clear refusal rather than a divergence claim based on a commit that is not there.
+    #[test]
+    fn an_unadvertised_head_falls_back_to_the_api_commit_only_when_present() {
+        use gitea_core::context::git::FakeGit;
+        let pull = "refs/pull/5/head";
+        let present = FakeGit::repo().with_rev("apisha^{commit}");
+        let head = fetch_head_commit(&present, "origin", pull, &with_sha("apisha")).unwrap();
+        assert_eq!(head, "apisha^{commit}");
+
+        for p in [with_sha("apisha"), with_sha("")] {
+            let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p).unwrap_err();
+            assert_eq!(e.exit_code(), 2);
+            assert!(
+                e.to_string().contains("could not resolve the pull request's head commit"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

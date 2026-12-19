@@ -310,8 +310,13 @@ enum EditorStdio {
 ///    that works on every platform, mintty included.
 /// 2. otherwise, on Unix, if `/dev/tty` opens: the editor runs on it, so `-e --json | jq` (or a
 ///    JSON dry-run report, which points stdout at stderr) still gets a working editor.
-/// 3. otherwise — no terminal at all, or Windows with a redirected stream — the editor inherits
-///    gea's streams and runs anyway. A GUI editor needs no terminal, and refusing would break it.
+/// 3. otherwise, if stdin is a terminal (Windows with stdout redirected) or someone chose the
+///    editor (`GEA_EDITOR`, `editor` in config.toml, `GIT_EDITOR`, `core.editor`, `VISUAL`,
+///    `EDITOR`): the editor inherits gea's streams and runs. A chosen editor may be a GUI one
+///    (`code --wait`) that needs no terminal.
+/// 4. otherwise — no terminal at all, and only the platform default `vi`/`notepad` to run — a
+///    usage error naming `-b/--body` and `-F/--body-file`. `vi` with no terminal can only hang or
+///    fail obscurely.
 ///
 /// No `CONIN$`/`CONOUT$` on Windows: under mintty those name a hidden console, and an editor
 /// drawn there is invisible.
@@ -319,16 +324,24 @@ fn editor_stdio(
     stdin_tty: bool,
     stdout_tty: bool,
     open_tty: impl FnOnce() -> Option<std::fs::File>,
-) -> EditorStdio {
+    source: super::editor::EditorSource,
+) -> Result<EditorStdio> {
     if stdin_tty && stdout_tty {
-        return EditorStdio::Inherit;
+        return Ok(EditorStdio::Inherit);
     }
     if cfg!(unix)
         && let Some(tty) = open_tty()
     {
-        return EditorStdio::Tty(tty);
+        return Ok(EditorStdio::Tty(tty));
     }
-    EditorStdio::Inherit
+    if stdin_tty || source.is_chosen() {
+        return Ok(EditorStdio::Inherit);
+    }
+    Err(usage(
+        "an editor needs a terminal, and there is none; pass the text with -b/--body or \
+         -F/--body-file instead, or set GEA_EDITOR to an editor that runs without one \
+         (`code --wait`)",
+    ))
 }
 
 fn controlling_tty() -> Option<std::fs::File> {
@@ -414,7 +427,8 @@ pub fn edit_text(editor: &super::editor::Editor, seed: &str, ext: &str) -> Resul
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
         controlling_tty,
-    );
+        editor.source(),
+    )?;
     edit_on(&stdio, editor.command(), seed, ext)
 }
 
@@ -670,18 +684,40 @@ mod tests {
 
     /// The editor's streams, by the rule on [`editor_stdio`]: inherited when gea's own are a
     /// terminal; the controlling terminal when they are not and one opens (on Unix); inherited
-    /// again, and the editor run regardless, when there is none.
+    /// for a chosen editor when there is no terminal at all; refused for the platform default.
     #[test]
     fn the_editor_s_streams_follow_the_one_rule() {
+        use super::super::editor::EditorSource::{Config, PlatformDefault, Visual};
         let file = || tempfile::tempfile().ok();
-        assert!(matches!(editor_stdio(true, true, file), EditorStdio::Inherit));
-        let redirected = editor_stdio(true, false, file);
+        assert!(matches!(
+            editor_stdio(true, true, file, PlatformDefault),
+            Ok(EditorStdio::Inherit)
+        ));
+        let redirected = editor_stdio(true, false, file, PlatformDefault).unwrap();
         if cfg!(unix) {
             assert!(matches!(redirected, EditorStdio::Tty(_)), "stdout piped: the terminal");
         } else {
             assert!(matches!(redirected, EditorStdio::Inherit), "never CONIN$/CONOUT$");
         }
-        assert!(matches!(editor_stdio(false, false, || None), EditorStdio::Inherit), "no tty");
+        // No terminal at all: a chosen editor runs (it may be a GUI one) ...
+        for chosen in [Config, Visual] {
+            assert!(matches!(
+                editor_stdio(false, false, || None, chosen),
+                Ok(EditorStdio::Inherit)
+            ));
+        }
+        // ... and the default `vi` is refused, naming the flags that work instead.
+        let e = editor_stdio(false, false, || None, PlatformDefault).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(
+            e.to_string().contains("-b/--body") && e.to_string().contains("-F/--body-file"),
+            "{e}"
+        );
+        // Stdin a terminal with stdout redirected (Windows): the default still runs there.
+        assert!(matches!(
+            editor_stdio(true, false, || None, PlatformDefault),
+            Ok(EditorStdio::Inherit)
+        ));
     }
 
     /// Bug this prevents: `-e --json | jq` drawing the editor into the pipe. With the terminal
