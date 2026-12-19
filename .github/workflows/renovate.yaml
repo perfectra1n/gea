@@ -43,7 +43,9 @@ on:
     paths:
       - .renovaterc.json5
 
-# One run at a time: two overlapping runs would race on the same branches.
+# One run at a time: two overlapping runs would race on the same branches. GitHub
+# keeps only one pending run per group, so a manual run queued behind a running one
+# can be replaced by a later trigger; dispatch it again if that happens.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false

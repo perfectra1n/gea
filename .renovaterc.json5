@@ -57,7 +57,7 @@
     // nothing use the `dev` type, which release-please-config.json hides and which no
     // hand-written commit uses, so a person's `chore` still reaches the changelog.
     {
-      description: "Updates outside the shipped binary are chores: CI actions, tools, the Renovate runner, this config's preset",
+      description: "Updates outside the shipped binary are dev: CI actions, tools, the Renovate runner, this config's preset",
       matchManagers: ["github-actions", "mise", "custom.regex", "renovate-config"],
       semanticCommitType: "dev",
     },
@@ -110,17 +110,21 @@
       // Crates only tests and build tooling use (gea-itest, xtask, dev-dependencies).
       // Every dependency here is declared once in the root [workspace.dependencies],
       // so Renovate sees no dev-dependency type or crate path to tell them apart: they
-      // are listed by name. Their own group keeps them out of the shipped batch, whose
-      // commit type comes from whichever update sorts first.
-      // Re-derive with: cargo metadata --no-deps (crates used only outside gea,
-      // gitea-core, gitea-client, gitea-model and gea-raw's normal dependencies).
+      // are listed by name. Their own group keeps them out of the shipped batch: a
+      // mixed group would take one commit type for all of its updates.
       description: "Test and tooling crates ship nothing: their own weekly batch",
       matchManagers: ["cargo"],
-      matchPackageNames: ["assert_cmd", "heck", "insta", "predicates", "prettyplease", "proc-macro2", "quote", "syn", "tempfile", "testcontainers"],
+      // Only crates absent from gea's own build graph count: a crate that also has a
+      // shipped user (tempfile via inquire, heck via clap_derive, quote, proc-macro2
+      // and syn via the derive macros) shares its single Cargo.lock entry with the
+      // binary, so its update ships. Checked with
+      // `cargo tree -p gea -e normal,build -i <crate>` printing nothing.
+      matchPackageNames: ["assert_cmd", "insta", "predicates", "prettyplease", "testcontainers"],
       groupName: "Cargo test and tooling dependencies",
       groupSlug: "cargo-dev-deps",
       semanticCommitType: "dev",
       semanticCommitScope: "deps",
+      schedule: ["on monday"],
     },
     {
       // Renovate releases several times a day; pinning its version exactly would
@@ -132,11 +136,18 @@
       schedule: ["on monday"],
     },
     {
-      // The preset prefixes every major update, and every 0.x minor, with `!`, which
-      // release-please reads as a breaking change in gea. A dependency's major version
-      // says nothing about gea's own interface, so no Renovate commit carries `!`.
-      description: "A dependency's breaking change is not gea's",
-      matchUpdateTypes: ["major", "minor", "patch", "digest", "pin", "pinDigest", "lockFileMaintenance"],
+      // The preset prefixes majors, and 0.x minors, with `!`, which release-please
+      // reads as a breaking change in gea. A dependency's major version says nothing
+      // about gea's own interface. Overridden only where the preset adds the `!`:
+      // setting the prefix also turns off Renovate's lower-casing of the subject.
+      description: "A dependency's breaking change is not gea's (majors)",
+      matchUpdateTypes: ["major"],
+      commitMessagePrefix: "{{semanticCommitType}}({{semanticCommitScope}}):",
+    },
+    {
+      description: "A dependency's breaking change is not gea's (0.x minors)",
+      matchUpdateTypes: ["minor"],
+      matchCurrentVersion: "/^v?0\\./",
       commitMessagePrefix: "{{semanticCommitType}}({{semanticCommitScope}}):",
     },
     {
@@ -179,6 +190,25 @@
       ],
       groupName: "CI gate tooling",
       groupSlug: "ci-gate-tooling",
+      automerge: false,
+    },
+    {
+      // CI cannot tell a compromised action from a good one, and a moved tag is how
+      // the known GitHub Actions supply-chain attacks spread. A fortnight's wait lets
+      // the ecosystem notice before Renovate even proposes the update.
+      description: "GitHub Actions: only releases at least 14 days old",
+      matchManagers: ["github-actions"],
+      minimumReleaseAge: "14 days",
+    },
+    {
+      // These workflows hold the release credentials (contents: write, GHCR push) and
+      // build what users download, so their actions are reviewed by hand and count as
+      // a change to what ships.
+      description: "Actions in the release workflows: reviewed by hand, and releasable",
+      matchManagers: ["github-actions"],
+      matchFileNames: [".github/workflows/release.yaml", ".github/workflows/release-please.yaml"],
+      semanticCommitType: "fix",
+      semanticCommitScope: "release",
       automerge: false,
     },
     {
