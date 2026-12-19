@@ -55,8 +55,13 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
     let dry_run = crate::session::dry_run();
     // A report that could not be written (a `--jq` that fails on it, a full disk) is the
     // command's failure: exit 0 would claim a preview nobody saw. A broken pipe stays silent.
+    let outcome = match &result {
+        Ok(()) => crate::dry_run::Outcome::Completed,
+        Err(Fail::Run(e)) if gitea_core::dry_run::withheld(e) => crate::dry_run::Outcome::Completed,
+        Err(_) => crate::dry_run::Outcome::Failed,
+    };
     let report_failed = dry_run.as_ref().and_then(|dr| {
-        crate::dry_run::write_report_to_dest(dr).err().filter(|e| !is_broken_pipe(e))
+        crate::dry_run::write_report_to_dest(dr, outcome).err().filter(|e| !is_broken_pipe(e))
     });
     let settled = match (settle(result, dry_run.is_some()), report_failed) {
         (Settled::Quiet(_), Some(e)) => Settled::Printed(Printed::Run(e)),

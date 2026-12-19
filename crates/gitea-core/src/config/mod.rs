@@ -54,9 +54,17 @@ pub trait Env {
     /// implementation provides; the others are derived from it.
     fn presence(&self, key: &str) -> Presence;
 
-    /// `key`'s value, with an empty variable counted as unset.
+    /// `key`'s value, with an empty variable counted as unset — and one that is not valid
+    /// UTF-8 too: no token, URL or name is made of such bytes, and a lossy copy would be wrong.
     fn get(&self, key: &str) -> Option<String> {
         self.presence(key).into_value()
+    }
+
+    /// `key`'s value as the operating system has it, for a variable that names a path
+    /// (`GEA_CONFIG_DIR`, `XDG_*`): a path need not be UTF-8, and dropping one that is not would
+    /// silently put the configuration somewhere else. Empty still counts as unset.
+    fn get_os(&self, key: &str) -> Option<std::ffi::OsString> {
+        self.presence(key).into_os()
     }
 
     /// `key`'s value together with the name it was actually found under.
@@ -77,14 +85,16 @@ pub enum Presence {
     Empty,
     /// Set, to something non-empty.
     Value(String),
+    /// Set, to something non-empty that is not valid UTF-8. Kept as it is, for a path.
+    NotUnicode(std::ffi::OsString),
 }
 
 impl Presence {
-    fn of(value: Option<String>) -> Self {
+    pub fn of(value: Option<std::ffi::OsString>) -> Self {
         match value {
             None => Self::Unset,
             Some(v) if v.is_empty() => Self::Empty,
-            Some(v) => Self::Value(v),
+            Some(v) => v.into_string().map_or_else(Self::NotUnicode, Self::Value),
         }
     }
 
@@ -92,10 +102,20 @@ impl Presence {
         matches!(self, Self::Unset)
     }
 
-    /// The value, if there is a non-empty one.
+    /// The value, if there is a non-empty UTF-8 one. See [`Env::get`].
     pub fn into_value(self) -> Option<String> {
         match self {
             Self::Value(v) => Some(v),
+            Self::Unset | Self::Empty | Self::NotUnicode(_) => None,
+        }
+    }
+
+    /// The value as the operating system has it, if there is a non-empty one. See
+    /// [`Env::get_os`].
+    pub fn into_os(self) -> Option<std::ffi::OsString> {
+        match self {
+            Self::Value(v) => Some(v.into()),
+            Self::NotUnicode(v) => Some(v),
             Self::Unset | Self::Empty => None,
         }
     }
@@ -113,16 +133,14 @@ pub struct EnvValue {
 pub struct SystemEnv;
 
 impl Env for SystemEnv {
-    /// A value that is not valid UTF-8 is read lossily: it is still *set*, which is what a switch
-    /// or a pager override cares about, and no meaningful token or URL contains such bytes.
     fn presence(&self, key: &str) -> Presence {
-        Presence::of(std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()))
+        Presence::of(std::env::var_os(key))
     }
 }
 
 /// A fixed environment for tests.
 #[derive(Debug, Clone, Default)]
-pub struct MapEnv(BTreeMap<String, String>);
+pub struct MapEnv(BTreeMap<String, std::ffi::OsString>);
 
 impl MapEnv {
     pub fn new() -> Self {
@@ -131,7 +149,14 @@ impl MapEnv {
 
     #[must_use]
     pub fn with(mut self, key: &str, value: &str) -> Self {
-        self.0.insert(key.to_owned(), value.to_owned());
+        self.0.insert(key.to_owned(), value.into());
+        self
+    }
+
+    /// A value as the operating system may have it, not necessarily UTF-8.
+    #[must_use]
+    pub fn with_os(mut self, key: &str, value: impl Into<std::ffi::OsString>) -> Self {
+        self.0.insert(key.to_owned(), value.into());
         self
     }
 }
@@ -155,10 +180,10 @@ impl Env for MapEnv {
 /// `$XDG_CONFIG_HOME` is honoured explicitly rather than left to `etcetera` so that it also
 /// works on Windows, where someone running under MSYS/Git-Bash may well have set it.
 pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
-    if let Some(dir) = env.get("GEA_CONFIG_DIR") {
+    if let Some(dir) = env.get_os("GEA_CONFIG_DIR") {
         return Ok(PathBuf::from(dir));
     }
-    if let Some(dir) = env.get("XDG_CONFIG_HOME") {
+    if let Some(dir) = env.get_os("XDG_CONFIG_HOME") {
         return Ok(PathBuf::from(dir).join("gea"));
     }
     let base = etcetera::choose_base_strategy().map_err(|e| {
@@ -687,6 +712,22 @@ mod tests {
         assert_eq!(config_dir(&e).unwrap(), PathBuf::from("/a"));
         let e = MapEnv::new().with("XDG_CONFIG_HOME", "/b");
         assert_eq!(config_dir(&e).unwrap(), PathBuf::from("/b/gea"));
+    }
+
+    /// Bug this prevents: a value that is not UTF-8 read lossily, so a token or host came out
+    /// with U+FFFD in it, and a configuration directory with such bytes in its name was replaced
+    /// by a different, lossy path. A string lookup counts it as unset; a path lookup keeps it.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_unset_as_text_and_kept_as_a_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"/tmp/caf\xe9".to_vec());
+        let e =
+            MapEnv::new().with_os("GEA_CONFIG_DIR", raw.clone()).with_os("GEA_TOKEN", raw.clone());
+        assert_eq!(e.presence("GEA_TOKEN"), Presence::NotUnicode(raw.clone()));
+        assert_eq!(e.get("GEA_TOKEN"), None, "not a lossy token");
+        assert_eq!(config_dir(&e).unwrap(), PathBuf::from(raw), "the path, byte for byte");
+        assert_eq!(MapEnv::new().with("X", "").get_os("X"), None, "empty is still unset");
     }
 
     #[test]

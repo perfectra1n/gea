@@ -397,10 +397,15 @@ const fn gated(option: &'static str, since: GitVersion, essential: bool) -> Gate
     GatedOption { option, since, essential }
 }
 
-/// `--no-optional-locks` (git's spelling of `GIT_OPTIONAL_LOCKS=0`), so a read such as `status`
-/// does not refresh the index behind an editor's back. Before 2.15 git takes no optional locks
-/// to skip, so leaving it out there loses nothing.
+/// `--no-optional-locks` (git's spelling of `GIT_OPTIONAL_LOCKS=0`), so a read does not refresh
+/// the index behind an editor's back. `status` is the read that does that: it takes the index
+/// lock and writes refreshed stat data back opportunistically, and before 2.15 nothing turns
+/// that off. So on an older git a `status` is withheld ([`OPTIONAL_LOCK_TAKERS`]); every other
+/// read gea runs leaves the index alone either way and runs without the option.
 pub const NO_OPTIONAL_LOCKS: GatedOption = gated("--no-optional-locks", GitVersion(2, 15), false);
+
+/// Reads that write the index when allowed to, for which [`NO_OPTIONAL_LOCKS`] is essential.
+pub const OPTIONAL_LOCK_TAKERS: &[&str] = &["status"];
 
 /// Options a fetch runs with under a dry run, so that it adds objects and changes nothing a user
 /// can see: no tags, no pruning, no `FETCH_HEAD`, no submodules, and — `--refmap=` with the
@@ -432,6 +437,8 @@ pub fn read_argv(argv: &[OsString], version: Option<GitVersion>) -> Option<Vec<O
     let mut out: Vec<OsString> = Vec::with_capacity(argv.len() + 1 + DRY_RUN_FETCH.len());
     if has(&NO_OPTIONAL_LOCKS) {
         out.push(NO_OPTIONAL_LOCKS.option.into());
+    } else if words.get(sub_at).is_some_and(|s| OPTIONAL_LOCK_TAKERS.contains(&s.as_str())) {
+        return None;
     }
     out.extend(argv[..sub_at].iter().cloned());
     if let Some(sub) = argv.get(sub_at) {
@@ -972,10 +979,13 @@ mod tests {
         let e = ancient.fetch(&fetch()).unwrap_err();
         assert!(withheld(&e), "no --refmap: withheld, not run: {e:?}");
         assert!(ancient.inner.actions().is_empty());
-        let status = ancient.exec(&os(&["status", "--porcelain"]), GitIo::Capture);
-        assert!(status.is_ok());
+        // Before 2.15 a `status` would write the index, so it is withheld; a read that leaves
+        // the index alone runs, without the option git does not know.
+        let status = ancient.exec(&os(&["status", "--porcelain"]), GitIo::Capture).unwrap_err();
+        assert!(withheld(&status), "{status:?}");
+        ancient.exec(&os(&["rev-parse", "--git-dir"]), GitIo::Capture).unwrap();
         let ran = ancient.inner.actions()[0].argv.join(" ");
-        assert_eq!(ran, "status --porcelain", "no --no-optional-locks before 2.15");
+        assert_eq!(ran, "rev-parse --git-dir", "no --no-optional-locks before 2.15");
     }
 
     /// The rewrite against a real `git`: a fetch under a dry run brings the commit in, so a

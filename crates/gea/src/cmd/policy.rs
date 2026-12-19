@@ -207,13 +207,15 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("workflow view"),
 ];
 
-/// What a leaf does, as far as a dry run is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a leaf does, as far as a dry run is concerned. A leaf not yet classified is taken to
+/// write, the side on which a mistake costs a preview rather than a promise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Effect {
     /// Listed in [`READ_ONLY`] and given none of its writing flags, or `gea api`/`gea web` with
     /// a reading method.
     ReadOnly,
     /// Anything else: a porcelain write, a write through `api` or `web`, a raw operation.
+    #[default]
     MayWrite,
 }
 

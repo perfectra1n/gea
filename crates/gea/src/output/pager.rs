@@ -31,6 +31,8 @@ pub fn resolve(env: &dyn Env, term: &Term, config: Option<&str>) -> Option<Vec<S
     // off rather than falling through to the next source.
     let raw = match (env.presence("GEA_PAGER"), env.presence("PAGER")) {
         (Presence::Value(v), _) | (Presence::Unset, Presence::Value(v)) => v,
+        // A pager command is split into words and run; one that is not text cannot be.
+        (Presence::NotUnicode(_), _) | (Presence::Unset, Presence::NotUnicode(_)) => return None,
         (Presence::Empty, _) | (Presence::Unset, Presence::Empty) => return None,
         (Presence::Unset, Presence::Unset) => config?.to_owned(),
     };

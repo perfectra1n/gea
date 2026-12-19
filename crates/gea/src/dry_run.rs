@@ -14,15 +14,30 @@ use serde_json::{Value, json};
 use crate::output::{Dest, Filter, Term, jq, open_report_file, write_json};
 use crate::session::{DryRun, Report};
 
+/// How the command ended, as far as its report is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// It finished, or stopped at a withheld write: the report says what it would have sent.
+    Completed,
+    /// It failed on its own account (a read that 404ed, a bad argument).
+    Failed,
+}
+
 /// Write the report for `dry_run` where the invocation's output goes: `--output`'s file when one
 /// was given (plain, as for any other output written to a file), else stdout.
 ///
-/// The text report is printed only when something was withheld; a command that wrote nothing has
+/// The text report is printed whenever something was withheld; a command that wrote nothing has
 /// said everything in its own output, and `--output` is not truncated. The JSON report is the
-/// whole of stdout in its mode, so it is **always** printed, `{"dry_run":true,"requests":[]}`
-/// included, and a `--jq` on it always runs.
-pub fn write_report_to_dest(dry_run: &DryRun) -> Result<()> {
-    if dry_run.report() == &Report::Text && dry_run.log().entries().is_empty() {
+/// whole of stdout in its mode, so for a command that completed it is **always** printed,
+/// `{"dry_run":true,"requests":[]}` included, and its `--jq` always runs. For one that failed it
+/// is not printed at all: stdout stays empty and the error, on stderr, decides the exit code —
+/// an empty report there would read as "nothing to do".
+pub fn write_report_to_dest(dry_run: &DryRun, outcome: Outcome) -> Result<()> {
+    let print = match dry_run.report() {
+        Report::Text => !dry_run.log().entries().is_empty(),
+        Report::Json { .. } => outcome == Outcome::Completed,
+    };
+    if !print {
         return Ok(());
     }
     match dry_run.dest() {

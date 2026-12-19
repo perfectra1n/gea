@@ -105,6 +105,9 @@ pub struct GlobalOpts {
     pub cwd: Option<WorkDir>,
     /// How a dry run's report is written, decided once by [`GlobalOpts::validate`].
     pub report: Report,
+    /// What the leaf does, recorded by [`GlobalOpts::validate`]; what a dry run turns off (a
+    /// prompt, an editor) depends on it.
+    pub effect: Effect,
 }
 
 /// `--page N`: a 1-based page number, parsed at the command line so `0` and `-1` never get
@@ -225,6 +228,7 @@ impl GlobalOpts {
             no_input: flag(m, NO_INPUT),
             cwd: one::<WorkDir>(m, CWD),
             report: Report::Text,
+            effect: Effect::default(),
         }
     }
 
@@ -271,6 +275,7 @@ impl GlobalOpts {
             no_input: self.no_input || other.no_input,
             cwd: self.cwd.or(other.cwd),
             report: if self.report == Report::Text { other.report } else { self.report },
+            effect: self.effect,
         }
     }
 
@@ -280,6 +285,7 @@ impl GlobalOpts {
     ///
     /// Idempotent: `--csv` is consumed, so a second call finds nothing left to move.
     pub fn validate(&mut self, effect: Effect) -> Result<()> {
+        self.effect = effect;
         if let Some(fields) = self.csv.take() {
             if self.json.is_some() || self.jq.is_some() || self.template.is_some() {
                 return Err(usage(

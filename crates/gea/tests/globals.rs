@@ -414,21 +414,25 @@ fn a_read_made_a_write_by_its_flag_reports_its_writes() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("two"), "the listing went to stderr");
 }
 
-/// Bug this prevents: a command that failed and a report that could not be written either, with
-/// only the first said. The command's failure decides the exit code; the report's is a warning.
+/// Bug this prevents: a dry run that failed before reaching any write printing the empty JSON
+/// report, which reads as "nothing to do". The error decides the exit code, stdout stays empty,
+/// and the report's `--jq` is not run on a report that was never produced.
 #[test]
-fn a_failed_command_still_says_its_report_could_not_be_written() {
+fn a_dry_run_that_failed_prints_no_json_report() {
     let host = stub(&[]);
     let dir = tmp();
-    let out = cmd(dir.path())
-        .env("GEA_HOST", &host)
-        .env("GEA_TOKEN", "t")
-        .args(["issue", "pin", "4", "-R", "o/r", "--dry-run", "--jq", ".bad["])
-        .output()
-        .expect("runs");
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("warning:"), "the report's failure is said: {stderr}");
-    assert!(stderr.contains("error"), "and the command's: {stderr}");
-    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    for filter in [&["--json"][..], &["--jq", ".bad["]] {
+        let out = cmd(dir.path())
+            .env("GEA_HOST", &host)
+            .env("GEA_TOKEN", "t")
+            .args(["issue", "pin", "4", "-R", "o/r", "--dry-run"])
+            .args(filter)
+            .output()
+            .expect("runs");
+        assert!(!out.status.success(), "{filter:?}");
+        assert!(out.stdout.is_empty(), "{filter:?}: {}", String::from_utf8_lossy(&out.stdout));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("error"), "{filter:?}: {stderr}");
+        assert!(!stderr.contains("warning:"), "{filter:?}: no report, no report failure: {stderr}");
+    }
 }

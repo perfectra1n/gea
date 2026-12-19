@@ -46,7 +46,8 @@ pub struct Host {
 
 impl Host {
     pub fn from_env() -> Self {
-        let path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        use gitea_core::config::Env as _;
+        let path = |k: &str| crate::env::PROCESS.get_os(k).map(PathBuf::from);
         Self {
             container: crate::env::switch(CONTAINER_MARKER),
             cargo_home: path("CARGO_HOME"),

@@ -89,6 +89,7 @@ Five global flags change what a command does without the command asking for them
 ## Interaction rules
 
 - **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`--no-input`, `--dry-run`, `GEA_PROMPT_DISABLED`, or `prompt = "disabled"` in config). `support::interact::prompting` is the one place that decides.
+- An editor (`-e`, and every editor fallback) runs on the controlling terminal — `/dev/tty`, or `CONIN$`/`CONOUT$` on Windows — like git's and gh's, so it works with stdout redirected. Open one only through `support::interact::edit_text`; with no terminal to open it is a usage error naming `-b`/`-F`.
 - When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess. Every `support::interact` question takes a `Needed` (`Needed::Flag("--host")`, or `Needed::Value("the redirect URL")` where no flag exists), and both the refusal and a failed prompt name that, not the prompt's wording.
 - Destructive actions confirm on a terminal and require `--yes` otherwise.
 - `@me` is resolved for any user-valued flag.

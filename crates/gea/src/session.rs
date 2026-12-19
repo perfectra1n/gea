@@ -43,6 +43,9 @@ struct Session {
 pub struct DryRun {
     log: Arc<DryRunLog>,
     report: Report,
+    /// Whether the leaf can write. A dry run of one that cannot changes nothing about how it
+    /// runs: it prompts, and opens an editor, as usual.
+    effect: crate::global::Effect,
     /// `--output`, which the report honours like any other output.
     dest: Dest,
 }
@@ -79,6 +82,7 @@ pub fn begin(globals: &GlobalOpts) {
     let dry_run = globals.dry_run.then(|| DryRun {
         log: DryRunLog::new(),
         report: globals.report.clone(),
+        effect: globals.effect,
         dest: crate::output::dest_for(globals.output.as_deref()),
     });
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
@@ -123,6 +127,16 @@ pub fn report_owns_stdout() -> bool {
 /// one ([`report_owns_stdout`]).
 pub fn report_owns_output(path: &Path) -> bool {
     report_owns_stdout() && CURRENT.with(|s| s.borrow().output.as_deref() == Some(path))
+}
+
+/// Whether this is a dry run of a leaf that can write: the run in which nothing may be asked —
+/// no prompt, no editor — because the command is previewed exactly as it was typed, and a
+/// confirmation is answered yes, since nothing it guards will be sent. A dry run of a read is
+/// just the read.
+pub fn previews_writes() -> bool {
+    CURRENT.with(|s| {
+        s.borrow().dry_run.as_ref().is_some_and(|d| d.effect == crate::global::Effect::MayWrite)
+    })
 }
 
 /// The active dry run, if this invocation is one.

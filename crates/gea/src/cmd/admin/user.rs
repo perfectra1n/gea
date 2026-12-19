@@ -432,7 +432,7 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 fn prompt_password(emit: &Emit<'_>) -> Result<String> {
     // The account a dry run would create is withheld, so the password it would carry is never
     // sent; asking for one would make the preview cost a secret, as with `user token create`.
-    if crate::session::dry_run().is_some() {
+    if crate::session::previews_writes() {
         return Ok(gitea_core::http::redact::MASK.to_owned());
     }
     if !emit.term().tty || !support::may_prompt() {

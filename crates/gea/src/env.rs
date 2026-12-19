@@ -88,6 +88,8 @@ fn switch_in(env: &dyn Env, key: &str) -> bool {
         Presence::Unset => false,
         Presence::Empty => true,
         Presence::Value(v) => v != "0",
+        // Set, to something that is certainly not `0`.
+        Presence::NotUnicode(_) => true,
     }
 }
 

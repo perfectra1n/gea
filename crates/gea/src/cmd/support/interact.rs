@@ -77,7 +77,7 @@ impl std::fmt::Display for Why {
 /// Decide, from the session, the environment, the terminal and (when there is one) the
 /// configuration for `host`.
 pub fn prompting(config: Option<(&Config, Option<&str>)>) -> Prompting {
-    let why = if crate::session::dry_run().is_some() {
+    let why = if crate::session::previews_writes() {
         Some(Why::DryRun)
     } else if crate::session::no_input() {
         Some(Why::NoInput)
@@ -177,7 +177,7 @@ pub fn prompt_error(needed: Needed<'_>, e: inquire::InquireError) -> Error {
 /// A dry run is answered yes without asking: nothing it confirms will be sent, and the point of
 /// the preview is to show the request the confirmation guards.
 pub fn confirm(may_prompt: bool, yes: bool, question: &str, refusal: String) -> Result<()> {
-    if yes || crate::session::dry_run().is_some() {
+    if yes || crate::session::previews_writes() {
         return Ok(());
     }
     // The caller's gate and the process-wide one: a caller that computed `may_prompt` from a
@@ -269,33 +269,78 @@ pub fn ask_with_help(
 /// shares.
 ///
 /// An editor the user asked for is not an unsolicited prompt, so neither a redirected stdout nor
-/// `GEA_PROMPT_DISABLED` stops it. A dry run and `--no-input` do (a dry run previews the command
-/// as typed), and so does a stdin that is not a terminal — there is nothing for the editor to run
-/// on.
+/// `GEA_PROMPT_DISABLED` stops it: like git and gh, gea runs it on the controlling terminal
+/// ([`Terminal`]), whatever stdin and stdout are, so `-e --json > out.json` works. A dry run of a
+/// write and `--no-input` do stop it (a dry run previews the command as typed), and so does the
+/// absence of any terminal to run it on.
 pub fn editor_allowed() -> Result<()> {
-    if crate::session::dry_run().is_some() {
+    if crate::session::previews_writes() {
         return Err(usage(format!("an editor cannot be opened: {}", Why::DryRun)));
     }
     if crate::session::no_input() {
         return Err(usage(format!("an editor cannot be opened: {}", Why::NoInput)));
     }
-    if !std::io::stdin().is_terminal() {
-        return Err(usage(
-            "an editor needs a terminal; pass the text with -b/--body or -F/--body-file instead",
-        ));
-    }
-    Ok(())
+    Terminal::controlling().map(drop)
 }
 
-/// Open `command` (an editor, with its arguments) on a temporary file holding `seed`, and return
-/// what came back. The one editor launcher.
+/// The controlling terminal, opened for an editor's stdin, stdout and stderr: `/dev/tty` on Unix,
+/// `CONIN$`/`CONOUT$` on Windows. The editor draws there and reads keys there even when gea's own
+/// stdout is a pipe or a file — including when a JSON dry-run report has pointed it at stderr.
+#[derive(Debug)]
+pub struct Terminal {
+    input: std::fs::File,
+    output: std::fs::File,
+}
+
+impl Terminal {
+    #[cfg(unix)]
+    const PATHS: (&'static str, &'static str) = ("/dev/tty", "/dev/tty");
+    #[cfg(windows)]
+    const PATHS: (&'static str, &'static str) = ("CONIN$", "CONOUT$");
+    #[cfg(not(any(unix, windows)))]
+    const PATHS: (&'static str, &'static str) = ("", "");
+
+    /// The process's controlling terminal, or the usage error that says there is none.
+    pub fn controlling() -> Result<Self> {
+        let (input, output) = Self::PATHS;
+        Self::open(std::path::Path::new(input), std::path::Path::new(output))
+    }
+
+    /// The terminal at these paths. Split from [`Terminal::controlling`] so a test can stand
+    /// files in for a terminal, and a path that does not exist for the lack of one.
+    fn open(input: &std::path::Path, output: &std::path::Path) -> Result<Self> {
+        let rw = |p: &std::path::Path| std::fs::OpenOptions::new().read(true).write(true).open(p);
+        let opened = rw(input).and_then(|i| rw(output).map(|o| (i, o)));
+        match opened {
+            Ok((input, output)) => Ok(Self { input, output }),
+            Err(e) => Err(usage(format!(
+                "an editor needs a terminal, and none could be opened ({e}); pass the text with \
+                 -b/--body or -F/--body-file instead"
+            ))),
+        }
+    }
+
+    /// stdin from the terminal, stdout and stderr to it.
+    fn attach(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+        cmd.stdin(self.input.try_clone()?)
+            .stdout(self.output.try_clone()?)
+            .stderr(self.output.try_clone()?);
+        Ok(())
+    }
+}
+
+/// Run `command` on a private temporary file holding `seed`, and return what the user saved.
 ///
-/// `ext` is the file's extension, which is how an editor picks its highlighting: `md` for a body,
-/// `sh` for a hook. An editor that exits non-zero usually means the user aborted (`:cq`), and
-/// sending whatever was in the buffer would publish something they rejected, so that is a usage
-/// error saying nothing was sent.
+/// The single editor launcher: `-e/--editor`, the editor fallbacks, `git-hook edit` and the
+/// `times` notes all come through here, so the rules above, the private temporary file, and the
+/// terminal the editor runs on cannot differ between them. `ext` gives the file a suffix so the
+/// editor picks the right syntax.
 pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
     editor_allowed()?;
+    edit_on(&Terminal::controlling()?, command, seed, ext)
+}
+
+fn edit_on(terminal: &Terminal, command: &str, seed: &str, ext: &str) -> Result<String> {
     let mut argv = crate::output::pager::split_command(command);
     if argv.is_empty() {
         return Err(usage(
@@ -308,7 +353,9 @@ pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
         seed.as_bytes(),
     )
     .map_err(|e| usage(format!("could not create a private file for the editor: {e}")))?;
-    let status = std::process::Command::new(&program).args(&argv).arg(&path).status();
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&argv).arg(&path);
+    let status = terminal.attach(&mut cmd).and_then(|()| cmd.status());
     let text = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
     let status = status.map_err(|e| usage(format!("could not run the editor {program:?}: {e}")))?;
@@ -326,7 +373,7 @@ pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
 /// by reflex. Same rules as [`confirm`]: `--yes` and a dry run skip it, and with nobody to ask
 /// `refusal` is the usage error.
 pub fn confirm_typed(may_prompt: bool, yes: bool, expected: &str, refusal: String) -> Result<()> {
-    if yes || crate::session::dry_run().is_some() {
+    if yes || crate::session::previews_writes() {
         return Ok(());
     }
     if !may_prompt || !prompting(None).allowed() {
@@ -547,6 +594,35 @@ mod tests {
         assert!(!may_prompt_for(&config, None));
     }
 
+    /// Bug this prevents: an editor drawn into a pipe or a file — `-e --json > out.json`, or a
+    /// JSON dry-run report's stdout — instead of on the terminal. The editor's three streams are
+    /// the terminal's, whatever gea's own are; files stand in for the terminal here.
+    #[cfg(unix)]
+    #[test]
+    fn the_editor_runs_on_the_terminal_not_on_gea_s_own_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output) = (dir.path().join("tty-in"), dir.path().join("tty-out"));
+        std::fs::write(&input, "typed\n").unwrap();
+        std::fs::write(&output, "").unwrap();
+        let terminal = Terminal::open(&input, &output).unwrap();
+        // The file to edit is `$0`: read a line from the terminal, save it, and draw on both
+        // the terminal's output streams.
+        let editor = r#"sh -c 'read line; printf %s "$line" >> "$0"; echo drawn; echo noise >&2'"#;
+        let text = edit_on(&terminal, editor, "seed ", "md").unwrap();
+        assert_eq!(text, "seed typed", "stdin came from the terminal");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "drawn\nnoise\n");
+    }
+
+    /// No terminal to open is the one reason an editor the user asked for is refused, and the
+    /// refusal names the flags that work instead.
+    #[test]
+    fn no_terminal_is_a_usage_error_naming_the_alternatives() {
+        let missing = std::path::Path::new("/nonexistent/gea-test/tty");
+        let e = Terminal::open(missing, missing).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("-b/--body"), "{e}");
+    }
+
     /// Bug this prevents: a question helper that forgot the gate (`ask_yes_no` did) and so
     /// waited at a prompt under `--no-input`. Every helper is run, and each must refuse.
     #[test]
@@ -681,6 +757,16 @@ mod tests {
 
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
         assert_eq!(prompting(None), Prompting::Disabled(Why::DryRun));
+
+        // A dry run of a read is just the read: it may ask, as it would without the flag
+        // (here it cannot only because the test has no terminal).
+        crate::session::begin(&GlobalOpts {
+            dry_run: true,
+            effect: crate::global::Effect::ReadOnly,
+            ..GlobalOpts::default()
+        });
+        assert_ne!(prompting(None), Prompting::Disabled(Why::DryRun));
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
         assert!(confirm_action(false, false, "delete webhook 4").is_ok());
         assert!(confirm_typed(false, false, "o/r", "pass --yes".into()).is_ok());
 
