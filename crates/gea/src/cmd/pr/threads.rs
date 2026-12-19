@@ -452,9 +452,16 @@ pub(crate) fn targets(
         )));
     }
 
+    // One pull request, compared as Gitea compares repositories: `Them/Proj` is `them/proj`.
+    let same = |a: Option<(&RepoSlug, IssueIndex)>, b: Option<(&RepoSlug, IssueIndex)>| match (a, b)
+    {
+        (Some((a, i)), Some((b, j))) => a.same_repo(b) && i == j,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    };
     let mut urls = refs.iter().filter_map(|r| r.pr_url.as_ref()).map(url_of);
     let Some(first) = urls.next() else { return Ok((selector, refs)) };
-    if urls.any(|u| u != first) {
+    if urls.any(|u| !same(u, first)) {
         return Err(support::usage("the comment URLs are on different pull requests"));
     }
     let Some(chosen) = selector.as_ref() else {
@@ -462,7 +469,7 @@ pub(crate) fn targets(
         return Ok((url, refs));
     };
     let agrees = match chosen.named() {
-        PrRef::Url { slug, index, .. } => Some((slug, *index)) == first,
+        PrRef::Url { slug, index, .. } => same(Some((slug, *index)), first),
         PrRef::Number(index) => first.is_some_and(|(_, i)| i == *index),
         PrRef::Branch(_) => false,
     };
@@ -671,6 +678,19 @@ mod tests {
         assert!(targets(Some(&sel("9")), &strings(&[one]), "--comment").is_err());
         assert!(targets(Some(&sel(one)), &strings(&[three]), "--comment").is_err());
         assert!(targets(Some(&sel("my-branch")), &strings(&[one]), "--comment").is_err());
+    }
+
+    /// Bug this prevents: one pull request refused as two because its URLs spelled the owner or
+    /// the repository in different case, which Gitea ignores.
+    #[test]
+    fn urls_naming_one_pull_request_in_different_case_agree() {
+        let lower = "https://h/them/proj/pulls/1#issuecomment-2";
+        let upper = "https://h/Them/PROJ/pulls/1#issuecomment-3";
+        let (_, refs) = targets(None, &strings(&[lower, upper]), "--comment").unwrap();
+        assert_eq!(ids(&refs), vec![2, 3]);
+        let (pr, _) =
+            targets(Some(&sel("https://h/THEM/proj/pulls/1")), &strings(&[lower]), "--to").unwrap();
+        assert_eq!(typed(pr.as_ref()), Some("https://h/THEM/proj/pulls/1"));
     }
 
     /// Bug this prevents: `-e` losing the first line of a reply, which an editor session splits

@@ -16,8 +16,8 @@ use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::Result;
-use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
+use gitea_core::types::{RepoSlug, same_name};
 use gitea_model::PullRequest;
 
 use super::common;
@@ -190,8 +190,8 @@ pub(crate) fn keep(pr: &PullRequest, args: &Args, assignee: Option<&str>) -> boo
         return false;
     }
     if let Some(who) = assignee {
-        let assigned = pr.assignees.iter().any(|u| u.login.eq_ignore_ascii_case(who))
-            || pr.assignee.as_ref().is_some_and(|u| u.login.eq_ignore_ascii_case(who));
+        let assigned = pr.assignees.iter().any(|u| same_name(&u.login, who))
+            || pr.assignee.as_ref().is_some_and(|u| same_name(&u.login, who));
         if !assigned {
             return false;
         }

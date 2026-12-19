@@ -258,11 +258,11 @@ fn excluded(raw: &str) -> std::result::Result<RepoSlug, Refusal> {
 
 /// Whether an item belongs to an excluded repository.
 ///
-/// Compared against `repository.full_name` exactly. A prefix match would make `-e noisy/repo` also
-/// hide `noisy/repo-two`, which is a different repository.
+/// Compared against `repository.full_name` as a whole name, ignoring case as Gitea does. A prefix
+/// match would make `-e noisy/repo` also hide `noisy/repo-two`, which is a different repository.
 fn is_excluded(item: &Value, excluded: &[RepoSlug]) -> bool {
-    match item["repository"]["full_name"].as_str().and_then(|n| n.split_once('/')) {
-        Some((owner, name)) => excluded.iter().any(|e| e.owner == owner && e.name == name),
+    match item["repository"]["full_name"].as_str() {
+        Some(full_name) => excluded.iter().any(|e| e.is_full_name(full_name)),
         None => false,
     }
 }
@@ -363,6 +363,8 @@ mod tests {
         // A prefix must not match: `noisy/repo-two` is a different repository.
         assert!(!is_excluded(&issue("noisy/repo-two", 1, "x"), &excluded));
         assert!(!is_excluded(&issue("other/repo", 1, "x"), &excluded));
+        // Gitea ignores case in owner and repository names, so `-e noisy/repo` is `Noisy/Repo`.
+        assert!(is_excluded(&issue("Noisy/REPO", 1, "x"), &excluded));
         // An item with no repository at all is never excluded, rather than always excluded.
         assert!(!is_excluded(&json!({ "number": 1 }), &excluded));
     }

@@ -21,8 +21,8 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result, usage};
-use gitea_core::types::HexColor;
 use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
+use gitea_core::types::{HexColor, same_name};
 use gitea_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
@@ -71,11 +71,7 @@ impl Scope {
             Err(e) => return Err(e),
         }
         let me = api.user().get_current().await?;
-        if me.login.eq_ignore_ascii_case(owner) {
-            Ok(Self::Me)
-        } else {
-            Ok(Self::User(owner.to_owned()))
-        }
+        if same_name(&me.login, owner) { Ok(Self::Me) } else { Ok(Self::User(owner.to_owned())) }
     }
 }
 
