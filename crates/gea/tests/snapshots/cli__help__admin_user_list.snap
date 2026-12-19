@@ -19,6 +19,9 @@ Options:
       --sort <ORDER>
           Ordering: oldest, newest, alphabetically, reversealphabetically, recentupdate, leastupdate
 
+      --query <TEXT>
+          Only accounts whose login, name or email contains this text
+
   -h, --help
           Print help (see a summary with '-h')
 

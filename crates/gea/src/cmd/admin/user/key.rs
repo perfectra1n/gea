@@ -1,0 +1,218 @@
+//! `gea admin user key` — the SSH keys of another account.
+//!
+//! `gea user ssh-key` manages your own keys; these routes (`/admin/users/{u}/keys`) let a site
+//! administrator add a key to somebody else's account, or take one away. The listing is the
+//! account's public `/users/{u}/keys`, so it shows exactly what `delete` can act on.
+//!
+//! `delete` checks that the id is one of *that* account's keys before deleting: Gitea's route
+//! takes the account and the id, and an id copied from the wrong listing must be refused rather
+//! than answered with a 404 that reads like the account is missing.
+
+use clap::{Args as ClapArgs, Subcommand};
+use futures::TryStreamExt;
+use gitea_client::{Api, query};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
+use gitea_core::types::ids::KeyId;
+use gitea_model::PublicKey;
+
+use crate::args::YesArg;
+use crate::cmd::support::{self, Emit, FieldTable, FileArg, Shape, Shown, shell_quote};
+use crate::cmd::user::{ssh_key_body, ssh_key_table};
+use crate::global::GlobalOpts;
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// List an account's SSH keys
+    List(ListArgs),
+    /// Add an SSH key to an account, from a file, or from stdin with `-`
+    Add(AddArgs),
+    /// Delete one of an account's SSH keys by id
+    Delete(DeleteArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ListArgs {
+    /// The account's login
+    #[arg(value_name = "USERNAME")]
+    pub username: String,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct AddArgs {
+    /// The account's login
+    #[arg(value_name = "USERNAME")]
+    pub username: String,
+    /// A file containing one public key; `-` reads stdin
+    #[arg(value_name = "FILE")]
+    pub file: FileArg,
+    /// A label for the key; defaults to the key's own comment
+    #[arg(long, value_name = "TEXT")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct DeleteArgs {
+    /// The account's login
+    #[arg(value_name = "USERNAME")]
+    pub username: String,
+    /// The key's id, as `gea admin user key list` prints it
+    #[arg(value_name = "ID", value_parser = crate::args::refusing::<KeyId>)]
+    pub id: KeyId,
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
+pub fn fields(cmd: &Cmd) -> FieldTable {
+    match cmd {
+        Cmd::List(_) | Cmd::Add(_) => FieldTable::Model(gitea_client::fields::FIELDS_PUBLIC_KEY),
+        Cmd::Delete(_) => FieldTable::Ignored,
+    }
+}
+
+pub fn writes(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::List(_) => false,
+        Cmd::Add(_) | Cmd::Delete(_) => true,
+    }
+}
+
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
+    match cmd {
+        Cmd::List(a) => list(api, globals, emit, a).await,
+        Cmd::Add(a) => add(api, emit, a).await,
+        Cmd::Delete(a) => delete(api, emit, a).await,
+    }
+}
+
+async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs) -> Result<()> {
+    let q = query::UserListKeysQuery::default();
+    let keys: Vec<PublicKey> =
+        support::Window::new(None, globals).drain(api.user().list_keys(&args.username, &q)).await?;
+    emit.list_value(support::to_value(&keys)?, keys.len(), Shown::truncated("SSH keys"), |t| {
+        ssh_key_table(t, &keys);
+    })
+}
+
+async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
+    let material = support::value_file::read_value("<FILE>", &args.file, Shape::Verbatim)?;
+    let body = ssh_key_body(&material, args.title.as_deref())?;
+    let created = api.admin().create_public_key(&args.username, &body).await?;
+    emit.done(&format!("added SSH key {} ({}) to {}", created.id, created.title, args.username));
+    emit.detail(
+        support::to_value(&created)?,
+        vec![
+            ("id".to_owned(), created.id.to_string()),
+            ("title".to_owned(), created.title.clone()),
+            ("fingerprint".to_owned(), created.fingerprint.clone()),
+        ],
+    )
+}
+
+async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
+    let q = query::UserListKeysQuery::default();
+    let keys: Vec<PublicKey> = api.user().list_keys(&args.username, &q).try_collect().await?;
+    let Some(key) = keys.iter().find(|k| k.id == args.id) else {
+        return Err(not_theirs(args));
+    };
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "delete SSH key {} (id {}) of {}",
+            key.title, key.id, args.username
+        )),
+    )?;
+    api.admin().delete_user_public_key(&args.username, args.id.get()).await?;
+    emit.done(&format!("deleted SSH key {} (id {}) of {}", key.title, key.id, args.username));
+    Ok(())
+}
+
+/// An id that is not among the account's keys: refused before anything is deleted.
+fn not_theirs(args: &DeleteArgs) -> Error {
+    Error::new(ErrorKind::ResourceNotFound {
+        kind: Resource::Key,
+        id: args.id.to_string(),
+        slug: None,
+        server_message: None,
+    })
+    .with_hint(format!(
+        "{} has no SSH key with that id; list theirs with `gea admin user key list {}`",
+        args.username,
+        shell_quote(&args.username)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const KEYS: &str = r#"[{"id":4,"title":"laptop","key":"ssh-ed25519 AAAA ada@laptop","fingerprint":"SHA256:x"}]"#;
+
+    /// Bug this prevents: an id copied from another account's listing deleting nothing, or
+    /// worse, reading as "no such account". It is refused, naming the listing, and nothing is
+    /// deleted.
+    #[test]
+    fn delete_refuses_another_users_key_id_without_deleting() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/users/ada/keys", t::one_page(KEYS));
+        let fake = t::on(fake, "DELETE", "/api/v1/admin/users/ada/keys/9", t::empty());
+        let fake = Arc::new(t::on(fake, "DELETE", "/api/v1/admin/users/ada/keys/4", t::empty()));
+        let (result, _) = t::run_captured(
+            &["admin", "user", "key", "delete", "ada", "9", "--yes"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("`gea admin user key list ada`"), "{hint}");
+        assert!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/keys/9").is_empty());
+
+        let (result, _) = t::run_captured(
+            &["admin", "user", "key", "delete", "ada", "4", "--yes"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/keys/4").len(), 1);
+    }
+
+    /// The key is read through the shared value-file reader, so `-` and a path behave as they do
+    /// for `user ssh-key add`, and lands on the named account with its comment as the title.
+    #[test]
+    fn add_reads_the_key_through_value_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id.pub");
+        std::fs::write(&path, "ssh-ed25519 AAAAC3Nz ada@laptop\n").unwrap();
+        let created = r#"{"id":5,"title":"ada@laptop","fingerprint":"SHA256:y"}"#;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "POST",
+            "/api/v1/admin/users/ada/keys",
+            Canned::json(201, created),
+        ));
+        let file = path.display().to_string();
+        let (result, out) = t::run_captured(
+            &["admin", "user", "key", "add", "ada", &file],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::body(&fake, "POST", "/api/v1/admin/users/ada/keys"),
+            serde_json::json!({
+                "key": "ssh-ed25519 AAAAC3Nz ada@laptop",
+                "title": "ada@laptop",
+                "read_only": false,
+            })
+        );
+        assert!(out.contains("SHA256:y"), "{out}");
+
+        let missing = dir.path().join("nope.pub").display().to_string();
+        let (result, _) =
+            t::run_captured(&["admin", "user", "key", "add", "ada", &missing], fake, t::checkout);
+        assert!(result.unwrap_err().to_string().starts_with("<FILE> "));
+    }
+}
