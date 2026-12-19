@@ -64,6 +64,7 @@ pub const DRY_RUN_REFUSED: &[Refused] = &[
     Refused::always("issue attachment download", "it writes the attachments to disk"),
     Refused::always("pr attachment download", "it writes the attachments to disk"),
     Refused::always("release download", "it writes the assets to disk"),
+    Refused::always("run download", "it writes the artifacts or the log archive to disk"),
     // `--check` only asks GitHub for the newest release.
     Refused { leaf: "upgrade", unless: &["check"], why: "it replaces the gea executable" },
 ];

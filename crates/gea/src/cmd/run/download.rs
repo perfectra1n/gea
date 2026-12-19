@@ -1,0 +1,312 @@
+//! `gea run download`: a run's artifacts, unpacked, or its log archive.
+//!
+//! Every way gea writes a run's files to disk is this one leaf, which `--dry-run` refuses as a
+//! whole; `run logs` stays a text pump that the global `--output` can redirect.
+//!
+//! * **Artifacts.** Gitea serves each as a ZIP archive. They are unpacked by default, as `gh run
+//!   download` does — into `<dir>/<name>/`, or straight into `<dir>` when one `-n` picks a single
+//!   artifact — and `--zip` keeps the archive as `<dir>/<name>.zip` instead. A rerun uploads its
+//!   artifacts again under the same names; the newest of each name (the highest id) is the one
+//!   downloaded. Expired artifacts are skipped with a note.
+//! * **`--logs`.** The run's log archive, a ZIP of every job's log, written as
+//!   `run-<id>-logs.zip`.
+
+use std::path::Path;
+
+use gitea_client::{Api, query};
+use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::types::RepoSlug;
+use gitea_model::{ActionArtifact, ActionWorkflowRun};
+
+use super::pick::{Pickable, run_or_pick};
+use super::run_ref::{Fallback, resolve_run};
+use super::{DownloadArgs, here, int};
+use crate::cmd::support::download::{self, Destination, Existing, ProgressBar};
+use crate::cmd::support::resolve::{Matching, Noun, pick};
+use crate::cmd::support::{self, Emit, usage};
+use crate::global::GlobalOpts;
+use crate::output::Term;
+use crate::runtime::Runtime;
+
+/// An artifact, called by its name.
+const ARTIFACT: Noun =
+    Noun { one: "artifact", many: "artifacts", called: "named", keys: "names", field: "name" };
+
+pub(super) async fn download(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &DownloadArgs,
+) -> Result<()> {
+    check_output(args)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
+    let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
+    let run = resolve_run(api, here, &given, Fallback::ToNumber).await?;
+    let term = *rt.term();
+    if args.logs {
+        return log_archive(emit, &term, globals, api, slug, &run, &args.dest).await;
+    }
+    let q = query::GetArtifactsOfRunQuery::default();
+    let listed = api.run().artifacts(&slug.owner, &slug.name, int(run.id.get())?, &q).await?;
+    let chosen = choose(slug, &run, &listed.artifacts, &args.name)?;
+    if chosen.is_empty() {
+        support::note(&term, &format!("run {} has no artifacts", run.id));
+        return Ok(());
+    }
+    let (live, expired): (Vec<&ActionArtifact>, Vec<&ActionArtifact>) =
+        chosen.into_iter().partition(|a| !a.expired);
+    for a in &expired {
+        support::note(&term, &format!("{} has expired; skipping", a.name));
+    }
+    if live.is_empty() {
+        return Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(format!("the artifacts of run {}", run.id)),
+            state: Some("expired".to_owned()),
+            server_message: String::new(),
+        }));
+    }
+    let one = args.name.len() == 1;
+    for artifact in live {
+        let (mime, mut body) =
+            api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
+        let size = u64::try_from(artifact.size_in_bytes).ok();
+        let bar = ProgressBar::new(&term, &artifact.name, size);
+        if args.zip {
+            let name = format!("{}.zip", artifact.name);
+            let dest = args.dest.file_for(&name)?;
+            if args.dest.check_dest(&dest, &term)? == Existing::Skip {
+                continue;
+            }
+            let written =
+                download::write_stream(mime.as_str(), &mut body, &dest, &term, globals.force, &bar)
+                    .await?;
+            bar.finish();
+            download::report_written(emit, &term, &dest, &name, written)?;
+            continue;
+        }
+        let bytes = download::read_all(&mut body, &bar).await?;
+        bar.finish();
+        let dir = args.dest.dir()?;
+        let into = if one { dir } else { dir.join(base_name(&artifact.name)?) };
+        let written = download::extract_zip(&bytes, &into, &args.dest, &term)?;
+        if !emit.machine() {
+            emit.text(&format!(
+                "Downloaded {} into {} ({} files)\n",
+                artifact.name,
+                into.display(),
+                written.len()
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// `-O` names one file: the log archive, or one artifact kept as its archive.
+fn check_output(args: &DownloadArgs) -> Result<()> {
+    if args.dest.output.is_some() && !args.logs && !(args.zip && args.name.len() == 1) {
+        return Err(usage(
+            "-O writes one file: use it with --logs, or with --zip and a single -n/--name; \
+             -D/--dir takes every artifact",
+        ));
+    }
+    Ok(())
+}
+
+/// `run-<id>-logs.zip`, the run's log archive.
+async fn log_archive(
+    emit: &mut Emit,
+    term: &Term,
+    globals: &GlobalOpts,
+    api: &Api,
+    slug: &RepoSlug,
+    run: &ActionWorkflowRun,
+    dest: &Destination,
+) -> Result<()> {
+    let name = format!("run-{}-logs.zip", run.id);
+    let to = dest.file_for(&name)?;
+    if dest.check_dest(&to, term)? == Existing::Skip {
+        return Ok(());
+    }
+    let (mime, mut body) =
+        api.repo().get_workflow_run_logs(&slug.owner, &slug.name, int(run.id.get())?).await?;
+    let bar = ProgressBar::new(term, &name, None);
+    let written =
+        download::write_stream(mime.as_str(), &mut body, &to, term, globals.force, &bar).await?;
+    bar.finish();
+    download::report_written(emit, term, &to, &name, written)
+}
+
+/// The artifacts to download: the newest of each name (a rerun uploads again under the same
+/// name), narrowed to `names` when given. A name the run has no artifact of is refused with the
+/// names it has.
+pub(super) fn choose<'a>(
+    slug: &RepoSlug,
+    run: &ActionWorkflowRun,
+    artifacts: &'a [ActionArtifact],
+    names: &[String],
+) -> Result<Vec<&'a ActionArtifact>> {
+    let mut newest: Vec<&ActionArtifact> = Vec::new();
+    for a in artifacts {
+        match newest.iter_mut().find(|n| n.name == a.name) {
+            Some(n) if n.id.get() < a.id.get() => *n = a,
+            Some(_) => {}
+            None => newest.push(a),
+        }
+    }
+    if names.is_empty() {
+        return Ok(newest);
+    }
+    let place = format!("run {}", run.id);
+    let collection = format!("repos/{slug}/actions/artifacts");
+    names
+        .iter()
+        .map(|name| {
+            pick(&newest, name, |a| a.name.as_str(), Matching::Exact).copied().map_err(|miss| {
+                miss.into_error(ARTIFACT, name, &place, &collection, |a| a.id.to_string())
+            })
+        })
+        .collect()
+}
+
+/// The directory an artifact unpacks into: its name, which the server chose, as one path
+/// component and nothing more.
+fn base_name(name: &str) -> Result<&std::ffi::OsStr> {
+    Path::new(name)
+        .file_name()
+        .filter(|base| *base == std::ffi::OsStr::new(name))
+        .ok_or_else(|| usage(format!("the artifact name {name:?} is not a usable directory name")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+    use gitea_core::types::ids::{ArtifactId, RunId};
+
+    use super::*;
+    use crate::cmd::support::testing;
+
+    fn artifact(id: i64, name: &str, expired: bool) -> ActionArtifact {
+        ActionArtifact { id: ArtifactId::new(id), name: name.into(), expired, ..Default::default() }
+    }
+
+    fn run() -> ActionWorkflowRun {
+        ActionWorkflowRun { id: RunId::new(7), ..Default::default() }
+    }
+
+    #[test]
+    fn newest_artifact_per_name_wins_after_a_rerun() {
+        let all =
+            [artifact(1, "dist", false), artifact(3, "dist", false), artifact(2, "docs", false)];
+        let ids = |names: &[String]| -> Vec<i64> {
+            choose(&RepoSlug::new("o", "r"), &run(), &all, names)
+                .unwrap()
+                .iter()
+                .map(|a| a.id.get())
+                .collect()
+        };
+        assert_eq!(ids(&[]), [3, 2]);
+        assert_eq!(ids(&["dist".into()]), [3]);
+        let err = choose(&RepoSlug::new("o", "r"), &run(), &all, &["nope".into()]).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("dist, docs"), "{err}");
+    }
+
+    #[test]
+    fn o_needs_zip_and_one_name() {
+        let args = |name: &[&str], zip: bool, logs: bool| DownloadArgs {
+            run: None,
+            name: name.iter().map(|s| (*s).to_owned()).collect(),
+            zip,
+            logs,
+            dest: Destination { output: Some("out.zip".into()), ..Destination::default() },
+        };
+        assert!(check_output(&args(&[], false, true)).is_ok());
+        assert!(check_output(&args(&["dist"], true, false)).is_ok());
+        assert_eq!(check_output(&args(&["dist"], false, false)).unwrap_err().exit_code(), 2);
+        assert_eq!(check_output(&args(&["a", "b"], true, false)).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn an_artifact_name_cannot_choose_the_directory() {
+        assert!(base_name("dist").is_ok());
+        assert!(base_name("../dist").is_err());
+        assert!(base_name("a/b").is_err());
+    }
+
+    fn fake_run(artifacts: &str) -> Arc<gitea_core::http::FakeTransport> {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7",
+            Canned::json(200, r#"{"id":7,"status":"completed","conclusion":"success"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7/artifacts",
+            Canned::json(200, artifacts),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7/logs",
+            Canned::bytes(200, "application/zip", "PK\x03\x04logs"),
+        );
+        Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/artifacts/5/zip",
+            Canned::bytes(
+                200,
+                "application/zip",
+                crate::cmd::support::download::tests::zip_of(&[("hello.txt", "hi")]),
+            ),
+        ))
+    }
+
+    #[test]
+    fn logs_archive_is_written_to_run_id_logs_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().display().to_string();
+        let fake = fake_run(r#"{"total_count":0,"artifacts":[]}"#);
+        let (result, out) = testing::run_captured(
+            &["run", "download", "7", "--logs", "-D", &dir, "-R", "o/r"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        result.unwrap();
+        let bytes = std::fs::read(tmp.path().join("run-7-logs.zip")).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(out.contains("run-7-logs.zip"), "{out}");
+    }
+
+    #[test]
+    fn an_artifact_is_unpacked_into_a_directory_of_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().display().to_string();
+        let fake = fake_run(
+            r#"{"total_count":2,"artifacts":[{"id":5,"name":"dist"},{"id":4,"name":"old","expired":true}]}"#,
+        );
+        let (result, _) = testing::run_captured(
+            &["run", "download", "7", "-D", &dir, "-R", "o/r"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join("dist/hello.txt")).unwrap(), "hi");
+
+        // Every chosen artifact expired: an error, not an empty success.
+        let (result, _) = testing::run_captured(
+            &["run", "download", "7", "-n", "old", "-D", &dir, "-R", "o/r"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
+        assert!(err.to_string().contains("expired"), "{err}");
+    }
+}

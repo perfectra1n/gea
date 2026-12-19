@@ -276,7 +276,7 @@ fn bad_archive(e: &dyn std::fmt::Display) -> gitea_core::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An archive holding `entries` (`(name, contents)`), stored uncompressed.

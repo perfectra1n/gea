@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn no_run_without_a_terminal_is_a_usage_error_naming_run_list() {
         let fake = Arc::new(testing::transport());
-        for verb in ["view", "logs", "jobs", "watch", "rerun", "cancel"] {
+        for verb in ["view", "logs", "jobs", "watch", "rerun", "cancel", "download"] {
             let (result, out) = testing::run_captured(
                 &["run", verb, "-R", "o/r"],
                 Arc::clone(&fake),
