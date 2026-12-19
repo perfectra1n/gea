@@ -12,8 +12,6 @@
 //!   body.** `PUT /issues/{i}/labels` replaces the whole set, so an edit that used it would
 //!   silently discard a label somebody else added between the read and the write.
 
-use std::io::Write as _;
-
 use futures::TryStreamExt;
 use gitea_client::fields;
 use gitea_client::query::{
@@ -40,7 +38,7 @@ use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::Needed;
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Compare, SetEdit, usage};
+use crate::cmd::support::{self, Compare, SetEdit};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
@@ -878,20 +876,6 @@ fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
     cx.emit.one_text(issue, |_| {
         format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
     })
-}
-
-/// `ErrorKind` for a wrong-kind index, kept here so the wording is identical wherever it is
-/// raised.
-#[allow(dead_code, reason = "used by tests and by future verbs that reject a pull request")]
-fn not_an_issue(index: IssueIndex) -> Error {
-    usage(format!("#{index} is a pull request, not an issue; use `gea pr` for it"))
-}
-
-/// Write a line to stderr. Used for progress, never for results.
-#[allow(dead_code, reason = "kept beside `note` so both spellings live in one place")]
-fn progress(message: &str) {
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "{message}");
 }
 
 #[cfg(test)]
