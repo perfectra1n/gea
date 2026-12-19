@@ -35,7 +35,7 @@ use gitea_model::TrackedTime;
 use serde_json::{Value, json};
 
 use crate::args::duration::{self, WorkDuration};
-use crate::args::{TimeBound, UserArg, YesArg};
+use crate::args::{EndBound, TimeBound, UserArg, YesArg};
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, Term};
 use crate::runtime::Runtime;
@@ -139,9 +139,9 @@ pub struct ListArgs {
     #[arg(long, value_name = "WHEN")]
     pub from: Option<TimeBound>,
 
-    /// Only entries updated before this point, same formats as --from
+    /// Only entries updated up to this point, same formats as --from; a date includes that day
     #[arg(long, value_name = "WHEN")]
-    pub until: Option<TimeBound>,
+    pub until: Option<EndBound>,
 
     /// Print the sum instead of the entries
     #[arg(long)]
@@ -252,7 +252,7 @@ async fn add(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &AddArgs) -> R
 
 async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) -> Result<()> {
     let since = args.from.map(|TimeBound(at)| at);
-    let before = args.until.map(|TimeBound(at)| at);
+    let before = args.until.map(|EndBound(at)| at);
 
     // `--total` has to sum every entry in scope, not the first page of them: a total that
     // silently covers 30 of 400 entries is worse than no total at all. So the default limit of

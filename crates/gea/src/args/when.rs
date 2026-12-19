@@ -102,33 +102,80 @@ pub struct TimeBound(pub Timestamp);
 impl TimeBound {
     /// Parse `input` as seen at `now` from the time zone `tz`.
     pub fn parse_at(input: &str, now: jiff::Timestamp, tz: &TimeZone) -> Result<Self, Refusal> {
-        let text = input.trim();
-        match Written::read(text)? {
-            Some(Written::Instant(t)) => return Ok(Self(Timestamp::from_jiff(t))),
-            Some(Written::Date(date)) => {
-                let zoned = date
-                    .to_zoned(tz.clone())
-                    .map_err(|e| Refusal::new(format!("{text:?} is not a usable date: {e}")))?;
-                return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
-            }
-            None => {}
-        }
-        if let Ok(seconds) = duration::parse_seconds(text) {
-            // Checked: `now - 999999999w` is before the earliest instant there is, and plain
-            // subtraction panics there rather than refusing the value.
-            let ago = now.checked_sub(jiff::SignedDuration::from_secs(seconds)).map_err(|_| {
-                Refusal::new(format!(
-                    "{input:?} is further back than a point in time can be; write a date \
-                     (2026-09-01) instead"
-                ))
-            })?;
-            return Ok(Self(Timestamp::from_jiff(ago)));
-        }
-        Err(Refusal::new(format!(
-            "{input:?} is not a point in time; write a date (2026-09-01), an RFC 3339 instant \
-             (2026-09-01T09:00:00Z), or a duration meaning \"ago\" (7d, 12h)"
-        )))
+        point(input, now, tz, Day::Start).map(Self)
     }
+}
+
+/// The end of a time window (`--until`): a [`TimeBound`], except that a bare date is the *last*
+/// second of that local day rather than its first, so `--until 2026-09-30` keeps the 30th.
+///
+/// The last second, inclusive, because that is how the API reads it: Gitea's `before` keeps
+/// what was recorded at or before the given second, and records whole seconds. An instant or a
+/// duration is the same point as it is for a [`TimeBound`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndBound(pub Timestamp);
+
+impl EndBound {
+    /// Parse `input` as seen at `now` from the time zone `tz`.
+    pub fn parse_at(input: &str, now: jiff::Timestamp, tz: &TimeZone) -> Result<Self, Refusal> {
+        point(input, now, tz, Day::End).map(Self)
+    }
+}
+
+impl FromStr for EndBound {
+    type Err = Refusal;
+
+    /// Parse against the system's time zone and the current time.
+    fn from_str(input: &str) -> Result<Self, Refusal> {
+        Self::parse_at(input, jiff::Timestamp::now(), &TimeZone::system())
+    }
+}
+
+/// Which instant of a bare date's local day a bound means.
+#[derive(Clone, Copy)]
+enum Day {
+    /// Its first: where a window starts.
+    Start,
+    /// Its last whole second: where a window ends, inclusively.
+    End,
+}
+
+/// One end of a window, read as [`TimeBound`] documents, with a bare date read as `day` says.
+fn point(input: &str, now: jiff::Timestamp, tz: &TimeZone, day: Day) -> Result<Timestamp, Refusal> {
+    let text = input.trim();
+    let unusable = |e: jiff::Error| Refusal::new(format!("{text:?} is not a usable date: {e}"));
+    match Written::read(text)? {
+        Some(Written::Instant(t)) => return Ok(Timestamp::from_jiff(t)),
+        Some(Written::Date(date)) => {
+            let at = match day {
+                Day::Start => date.to_zoned(tz.clone()).map_err(unusable)?.timestamp(),
+                Day::End => date
+                    .tomorrow()
+                    .and_then(|next| next.to_zoned(tz.clone()))
+                    .and_then(|next| {
+                        next.timestamp().checked_sub(jiff::SignedDuration::from_secs(1))
+                    })
+                    .map_err(unusable)?,
+            };
+            return Ok(Timestamp::from_jiff(at));
+        }
+        None => {}
+    }
+    if let Ok(seconds) = duration::parse_seconds(text) {
+        // Checked: `now - 999999999w` is before the earliest instant there is, and plain
+        // subtraction panics there rather than refusing the value.
+        let ago = now.checked_sub(jiff::SignedDuration::from_secs(seconds)).map_err(|_| {
+            Refusal::new(format!(
+                "{input:?} is further back than a point in time can be; write a date \
+                 (2026-09-01) instead"
+            ))
+        })?;
+        return Ok(Timestamp::from_jiff(ago));
+    }
+    Err(Refusal::new(format!(
+        "{input:?} is not a point in time; write a date (2026-09-01), an RFC 3339 instant \
+         (2026-09-01T09:00:00Z), or a duration meaning \"ago\" (7d, 12h)"
+    )))
 }
 
 impl FromStr for TimeBound {
@@ -172,6 +219,28 @@ mod tests {
         assert_eq!(bound("2026-09-01T09:00:00Z").unwrap(), "2026-09-01T09:00:00Z");
         assert_eq!(bound("7d").unwrap(), "2026-09-03T12:00:00Z");
         assert_eq!(bound(" 12h ").unwrap(), "2026-09-10T00:00:00Z");
+    }
+
+    fn end(input: &str) -> Result<String, Refusal> {
+        let now: jiff::Timestamp = "2026-09-10T12:00:00Z".parse().expect("an instant");
+        let tz = TimeZone::fixed(jiff::tz::offset(13));
+        EndBound::parse_at(input, now, &tz).map(|EndBound(ts)| ts.as_jiff().to_string())
+    }
+
+    /// Bug this prevents: `times list --until 2026-09-30` dropping the whole of the 30th, because
+    /// the bare date was read as that day's first instant. As the end of a window a bare date is
+    /// its last second (local), which the API's inclusive, whole-second `before` keeps; an
+    /// instant or a duration is the same point either way, and the offset rule is the same.
+    #[test]
+    fn a_bare_end_is_the_last_second_of_that_local_day() {
+        // The 30th ends at midnight of the 1st in UTC+13, which is 11:00 on the 30th in UTC.
+        assert_eq!(end("2026-09-30").unwrap(), "2026-09-30T10:59:59Z");
+        assert_eq!(end("2026-09-01T09:00:00Z").unwrap(), "2026-09-01T09:00:00Z");
+        assert_eq!(end("7d").unwrap(), bound("7d").unwrap());
+        for input in ["2026-09-30T13:45:00", "garbage", "7"] {
+            let e = gitea_core::Error::from(end(input).unwrap_err());
+            assert_eq!(e.exit_code(), 2, "{input}: {e}");
+        }
     }
 
     /// Bug this prevents: a duration reaching back past the earliest instant there is panicking

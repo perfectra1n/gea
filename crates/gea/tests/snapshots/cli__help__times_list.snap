@@ -25,7 +25,7 @@ Options:
           duration meaning "ago" (7d)
 
       --until <WHEN>
-          Only entries updated before this point, same formats as --from
+          Only entries updated up to this point, same formats as --from; a date includes that day
 
       --total
           Print the sum instead of the entries

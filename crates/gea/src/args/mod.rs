@@ -33,7 +33,7 @@ pub use select::{PrRef, PrSelector};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
-pub use when::{Deadline, TimeBound};
+pub use when::{Deadline, EndBound, TimeBound};
 pub use yes::YesArg;
 
 #[cfg(test)]
