@@ -7,11 +7,12 @@
 //!
 //! # What Gitea's API cannot do, and so neither can this
 //!
-//! `gh issue` has four verbs with no Gitea endpoint behind them at Forgejo API version 16.0.4 (as measured for fjo):
-//! `lock`/`unlock` (`Issue.is_locked` is reported but not writable), `transfer`, and `develop`.
-//! They are deliberately absent rather than present-and-failing: a subcommand that exists and
-//! always errors is worse than one that was never offered, because it survives into scripts.
-//! The group's `--help` says so, so the absence is discoverable without reading this file.
+//! `gh issue` has two verbs with no Gitea endpoint behind them: `transfer` and `develop`. They
+//! are deliberately absent rather than present-and-failing: a subcommand that exists and always
+//! errors is worse than one that was never offered, because it survives into scripts. The
+//! group's `--help` says so, so the absence is discoverable without reading this file. (`lock`
+//! and `unlock` were once on this list; Gitea has served `PUT`/`DELETE /issues/{index}/lock`
+//! for a long time, and both verbs are here.)
 //!
 //! # What Gitea can do that GitHub cannot
 //!
@@ -27,6 +28,7 @@
 //! `/issues/42/dependencies` is *what blocks 42*, `/issues/42/blocks` is *what 42 blocks*.
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
+pub mod lock;
 pub mod ops;
 pub mod shared;
 
@@ -48,14 +50,15 @@ pub struct Args {
 const LONG_ABOUT: &str = "\
 Manage issues, including dependencies and pinned issues.
 
-The API does not support locking issues, moving them between repositories, or
-creating branches from issues.
+The API does not support moving issues between repositories, or creating
+branches from issues.
 
   gea issue list -s all -l bug
   gea issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
   gea issue view 42 --comments
   gea issue edit 42 --add-label bug --remove-assignee @me
   gea issue close 42 43 44 -c 'duplicate of #41'
+  gea issue lock 42 -r resolved
   gea issue depends add 42 --blocked-by 7";
 
 #[derive(Debug, Subcommand)]
@@ -80,6 +83,10 @@ pub enum Cmd {
     Pin(PinArgs),
     /// Unpin an issue
     Unpin(TargetArgs),
+    /// Lock the conversation on one or more issues, so only collaborators can comment
+    Lock(LockArgs),
+    /// Unlock the conversation on one or more issues
+    Unlock(TargetsArgs),
     /// Issue dependencies
     #[command(subcommand)]
     Depends(DependsCmd),
@@ -289,6 +296,15 @@ pub struct DeleteArgs {
 
     #[command(flatten)]
     pub yes: YesArg,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct LockArgs {
+    #[command(flatten)]
+    pub targets: TargetsArgs,
+
+    #[command(flatten)]
+    pub reason: lock::ReasonArg,
 }
 
 #[derive(Debug, ClapArgs)]

@@ -288,6 +288,8 @@ pub enum IssueVerb {
     Close,
     Reopen,
     Delete,
+    Lock,
+    Unlock,
 }
 
 impl IssueVerb {
@@ -297,6 +299,19 @@ impl IssueVerb {
             Self::Close => "close",
             Self::Reopen => "reopen",
             Self::Delete => "delete",
+            Self::Lock => "lock",
+            Self::Unlock => "unlock",
+        }
+    }
+
+    /// What the confirmation line says happened: `Closed issue #4 (…)`.
+    pub fn done(self) -> &'static str {
+        match self {
+            Self::Close => "Closed",
+            Self::Reopen => "Reopened",
+            Self::Delete => "Deleted",
+            Self::Lock => "Locked",
+            Self::Unlock => "Unlocked",
         }
     }
 
@@ -307,7 +322,7 @@ impl IssueVerb {
                 "#{n} is a pull request, and `gea issue delete` deletes only issues; close it \
                  with `gea pr close {n}`"
             )),
-            Self::Close | Self::Reopen => support::usage(format!(
+            Self::Close | Self::Reopen | Self::Lock | Self::Unlock => support::usage(format!(
                 "#{n} is a pull request; use `gea pr {} {n}`",
                 self.as_str()
             )),
