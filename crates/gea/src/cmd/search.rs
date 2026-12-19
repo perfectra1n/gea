@@ -188,7 +188,7 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
         q.uid = Some(api.user().get(owner).await?.id.get());
     }
     let (repos, _): (Vec<Repository>, _) = support::pages(globals, async |page, size| {
-        let q = query::RepoSearchQuery { page, limit: Some(size), ..q.clone() };
+        let q = query::RepoSearchQuery { page: Some(page), limit: Some(size), ..q.clone() };
         Ok((api.repo().search(&q).await?.data, None))
     })
     .await?;
@@ -234,7 +234,8 @@ async fn issues(
         // `prs` and `issues` are one endpoint with a `type` filter, which is why they share these
         // arguments rather than being two half-identical commands.
         r#type: Some(if pulls { "pulls".to_owned() } else { "issues".to_owned() }),
-        limit: Some(i32::try_from(window.cap()).unwrap_or(i32::MAX)),
+        // The page size, not `-L`: the window decides how many are kept.
+        limit: Some(support::PAGE_SIZE),
         ..Default::default()
     };
     let found: Vec<Issue> = window.drain(api.issue().search_issues(&q)).await?;
@@ -259,7 +260,7 @@ async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArg
     let (found, _): (Vec<User>, _) = support::pages(globals, async |page, size| {
         let q = query::UserSearchQuery {
             q: terms(&args.query),
-            page,
+            page: Some(page),
             limit: Some(size),
             ..Default::default()
         };
@@ -282,7 +283,8 @@ async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArg
 
 async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
     let (found, _): (Vec<TopicResponse>, _) = support::pages(globals, async |page, size| {
-        let q = query::TopicSearchQuery { q: terms(&args.query), page, limit: Some(size) };
+        let q =
+            query::TopicSearchQuery { q: terms(&args.query), page: Some(page), limit: Some(size) };
         Ok((api.topic().search(&q).await?.topics, None))
     })
     .await?;
@@ -414,6 +416,51 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: `-L 5` sent as `limit=5`, the page size. The search asks for full pages
+    /// and stops reading once it has five, so a server that clamps the page size loses nothing
+    /// and `-L` means the same on every instance.
+    #[tokio::test]
+    async fn a_limit_stops_the_walk_and_is_never_the_page_size() {
+        use crate::cmd::support::testing;
+        // Fifty users, all on page 1.
+        let fifty = || {
+            Arc::new(FakeTransport::new().on_fn(
+                "GET".parse().unwrap(),
+                "/api/v1/users/search",
+                |call| {
+                    let first = matches!(call.query_param("page"), None | Some("1"));
+                    let users: Vec<String> = (1..=50)
+                        .filter(|_| first)
+                        .map(|n| format!(r#"{{"login":"u{n}"}}"#))
+                        .collect();
+                    Canned::json(200, format!(r#"{{"ok":true,"data":[{}]}}"#, users.join(",")))
+                },
+            ))
+        };
+        for (limit, rows, asked) in [
+            (5, 5, &["page=1 limit=50"][..]),
+            (60, 50, &["page=1 limit=50", "page=2 limit=50"][..]),
+        ] {
+            let fake = fifty();
+            let globals = GlobalOpts { limit: Some(limit), ..GlobalOpts::default() };
+            let out = testing::emitted(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                |e| {
+                    futures::executor::block_on(users(
+                        e,
+                        &globals,
+                        &api_for(fake.clone()),
+                        &QueryArgs { query: vec!["u".into()] },
+                    ))
+                },
+            );
+            assert_eq!(out.lines().count(), rows, "-L {limit}: {out}");
+            assert_eq!(testing::page_requests(&fake, "/api/v1/users/search"), asked, "-L {limit}");
+        }
+    }
+
     /// Bug this prevents: `search users --paginate` printing the first page and stopping, because
     /// the search routes answer an envelope the `Link`-following paginator never sees.
     #[tokio::test]
@@ -543,20 +590,18 @@ mod output_contract {
             "/api/v1/settings/api",
             Canned::json(200, r#"{"max_response_items":50}"#),
         );
-        let fake = t::on(
-            fake,
-            "GET",
-            "/api/v1/repos/search",
-            Canned::json(200, format!(r#"{{"ok":true,"data":[{REPO}]}}"#)),
-        );
+        let repos = format!(r#"{{"ok":true,"data":[{REPO}]}}"#);
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/search", move |c| {
+            t::numbered(c, &repos, r#"{"ok":true,"data":[]}"#)
+        });
         let fake = t::on(fake, "GET", "/api/v1/repos/issues/search", t::one_page(ISSUE));
-        let fake = t::on(
-            fake,
-            "GET",
-            "/api/v1/users/search",
-            Canned::json(200, format!(r#"{{"ok":true,"data":[{USER}]}}"#)),
-        );
-        let fake = t::on(fake, "GET", "/api/v1/topics/search", Canned::json(200, TOPICS));
+        let users = format!(r#"{{"ok":true,"data":[{USER}]}}"#);
+        let fake = t::on_fn(fake, "GET", "/api/v1/users/search", move |c| {
+            t::numbered(c, &users, r#"{"ok":true,"data":[]}"#)
+        });
+        let fake = t::on_fn(fake, "GET", "/api/v1/topics/search", |c| {
+            t::numbered(c, TOPICS, r#"{"topics":[]}"#)
+        });
 
         let runs: [&[&str]; 14] = [
             &["search", "repos", "anvil"],

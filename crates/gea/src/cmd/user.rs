@@ -310,7 +310,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     let (users, _): (Vec<User>, _) = support::pages(globals, async |page, size| {
         let q = query::UserSearchQuery {
             q: args.query.clone(),
-            page,
+            page: Some(page),
             limit: Some(size),
             ..Default::default()
         };
@@ -1035,12 +1035,10 @@ mod output_contract {
         );
         let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, ADA));
         let fake = t::on(fake, "GET", "/api/v1/users/ada", Canned::json(200, ADA));
-        let fake = t::on(
-            fake,
-            "GET",
-            "/api/v1/users/search",
-            Canned::json(200, format!(r#"{{"ok":true,"data":[{ADA}]}}"#)),
-        );
+        let found = format!(r#"{{"ok":true,"data":[{ADA}]}}"#);
+        let fake = t::on_fn(fake, "GET", "/api/v1/users/search", move |c| {
+            t::numbered(c, &found, r#"{"ok":true,"data":[]}"#)
+        });
         let fake = t::on(fake, "GET", "/api/v1/user/keys", t::one_page(KEYS));
         let fake = t::on(fake, "GET", "/api/v1/users/bob/keys", t::one_page("[]"));
         let fake = t::on(fake, "DELETE", "/api/v1/user/keys/5", t::empty());
