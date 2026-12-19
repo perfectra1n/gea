@@ -94,8 +94,39 @@ pub struct LocalBranch {
     pub tip: String,
     /// `branch.<name>.remote`, when the branch tracks one.
     pub remote: Option<String>,
-    /// The branch it tracks on that remote (`main` for `origin/main`), when it tracks one.
+    /// The branch it tracks on that remote (`main` for `origin/main`; for remote `.`, the local
+    /// branch it tracks), when it tracks one.
     pub upstream: Option<String>,
+}
+
+/// [`GitCtx::local_branches`]'s `for-each-ref` lines: name, tip, upstream remote and upstream
+/// ref, NUL-separated.
+///
+/// The upstream ref is read whole and stripped by its remote, because `lstrip` cannot know how
+/// many components the remote's name has (`team/origin`), and a branch tracking a local one
+/// (remote `.`) has `refs/heads/<name>` there, not `refs/remotes/...`.
+pub(crate) fn parse_local_branches(out: &str) -> Vec<LocalBranch> {
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\0');
+            let name = parts.next().filter(|n| !n.is_empty())?.to_owned();
+            let tip = parts.next().unwrap_or_default().to_owned();
+            let remote = parts.next().filter(|r| !r.is_empty()).map(str::to_owned);
+            let full = parts.next().unwrap_or_default();
+            let upstream = remote.as_deref().and_then(|r| upstream_branch(r, full));
+            Some(LocalBranch { name, tip, remote, upstream })
+        })
+        .collect()
+}
+
+/// The branch name in the upstream ref `full` of a branch tracking `remote`.
+fn upstream_branch(remote: &str, full: &str) -> Option<String> {
+    let name = if remote == "." {
+        full.strip_prefix("refs/heads/")
+    } else {
+        full.strip_prefix("refs/remotes/")?.strip_prefix(remote)?.strip_prefix('/')
+    };
+    name.filter(|n| !n.is_empty()).map(str::to_owned)
 }
 
 impl Remote {
@@ -215,20 +246,10 @@ pub trait GitCtx {
     fn local_branches(&self) -> Result<Vec<LocalBranch>> {
         let out = self.stdout_of(&[
             "for-each-ref",
-            "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:remotename)%00%(upstream:lstrip=3)",
+            "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:remotename)%00%(upstream)",
             "refs/heads",
         ])?;
-        Ok(out
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split('\0');
-                let name = parts.next().filter(|n| !n.is_empty())?.to_owned();
-                let tip = parts.next().unwrap_or_default().to_owned();
-                let remote = parts.next().filter(|r| !r.is_empty()).map(str::to_owned);
-                let upstream = parts.next().filter(|u| !u.is_empty()).map(str::to_owned);
-                Some(LocalBranch { name, tip, remote, upstream })
-            })
-            .collect())
+        Ok(parse_local_branches(&out))
     }
 
     /// Whether the work tree has no uncommitted changes.

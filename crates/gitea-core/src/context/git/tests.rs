@@ -453,3 +453,27 @@ fn local_branches_lists_name_tip_and_remote() {
     assert_eq!(branches[1].remote, None);
     assert!(git.actions()[0].line().starts_with("for-each-ref --format="));
 }
+
+/// The upstream branch is read whole, whatever the remote's name: one with a `/` in it, and `.`
+/// for a branch tracking a local one.
+#[test]
+fn local_branches_read_the_upstream_whatever_the_remote() {
+    let out = "main\0aaa\0origin\0refs/remotes/origin/main\n\
+               stable\0bbb\0.\0refs/heads/main\n\
+               team\0ccc\0team/origin\0refs/remotes/team/origin/release/1\n\
+               solo\0ddd\0\0\n";
+    let got: Vec<(String, Option<String>, Option<String>)> = super::parse_local_branches(out)
+        .into_iter()
+        .map(|b| (b.name, b.remote, b.upstream))
+        .collect();
+    let some = |s: &str| Some(s.to_owned());
+    assert_eq!(
+        got,
+        [
+            ("main".to_owned(), some("origin"), some("main")),
+            ("stable".to_owned(), some("."), some("main")),
+            ("team".to_owned(), some("team/origin"), some("release/1")),
+            ("solo".to_owned(), None, None),
+        ]
+    );
+}
