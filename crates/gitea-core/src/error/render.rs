@@ -554,6 +554,11 @@ pub fn headline(kind: &ErrorKind) -> String {
             "" => format!("workflow run {run} did not succeed"),
             c => format!("workflow run {run} ended in {c}"),
         },
+        RunHeadMismatch { run, run_sha, expected, .. } => format!(
+            "workflow run {run} is of commit {}, not the expected {}",
+            run_sha.short(),
+            expected.short()
+        ),
         CiFailed { sha, failed, .. } => match failed.len() {
             0 => format!("CI did not pass for commit {}", sha.short()),
             1 => format!("1 workflow run failed for commit {}", sha.short()),
@@ -2561,6 +2566,24 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("      ").and_cmd(command("run runners", host, slug)))
         }
 
+        // Watching this run would report on another commit's CI. The run for the expected
+        // commit may not exist yet (it was never pushed, or Gitea has not started it).
+        RunHeadMismatch { slug, run, run_sha, expected } => {
+            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
+            a.fact("run", run)
+                .fact("run's commit", run_sha.as_str())
+                .fact("expected", expected.as_str())
+                .todo(Line::text("this run is not the one for your commit."))
+                .todo(
+                    Line::step(1, "git push")
+                        .and_text("  (if the commit is not on the server yet)"),
+                )
+                .todo(
+                    Line::step(2, format!("gea run list --commit {}{scope}", expected.short()))
+                        .and_text("  (find the run of the expected commit)"),
+                )
+        }
+
         // The commands are the whole remedy, and they are `gea ci` ones rather than one
         // `gea run view` per run: the user asked about a commit, and `ci logs`/`ci rerun` act on
         // every failed run of it at once. The target is repeated exactly as the user gave it
@@ -3433,6 +3456,7 @@ mod tests {
             ChecksPending { .. } => "ChecksPending",
             ChecksFailed { .. } => "ChecksFailed",
             RunFailed { .. } => "RunFailed",
+            RunHeadMismatch { .. } => "RunHeadMismatch",
             CiFailed { .. } => "CiFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
@@ -3901,6 +3925,12 @@ mod tests {
                 conclusion: String::new(),
                 failed_jobs: vec![],
                 url: None,
+            },
+            RunHeadMismatch {
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                run: "918".into(),
+                run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
+                expected: "0000000c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
             },
             CiFailed {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
@@ -5352,6 +5382,27 @@ mod tests {
             },
             c
         ));
+    }
+
+    /// `run watch --expect-head` on a run of another commit: both commits named, and the way to
+    /// the right run.
+    #[test]
+    fn snapshot_run_head_mismatch() {
+        let out = snap(
+            ErrorKind::RunHeadMismatch {
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                run: "918".into(),
+                run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"
+                    .parse()
+                    .expect("a whole commit id"),
+                expected: "0000000c0ffee0ddba11f00dfeedface0b5e55ed"
+                    .parse()
+                    .expect("a whole commit id"),
+            },
+            RequestCtx::default(),
+        );
+        assert!(out.contains("gea run list --commit 0000000 -R perf3ct/gea"), "{out}");
+        insta::assert_snapshot!(out);
     }
 
     /// A red commit with two failed workflows: the headline counts them, each is a fact with its
