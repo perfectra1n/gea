@@ -37,12 +37,13 @@ use gitea_model::StopWatch;
 
 use crate::args::{YesArg, duration};
 use crate::cmd::support::usage;
-use crate::cmd::times::porcelain::{self, Fields, Machine};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
 
-const STOPWATCH_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_STOP_WATCH);
+const STOPWATCH_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_STOP_WATCH);
 
 const LONG_ABOUT: &str = "\
 Time work on an issue. Only one timer can run per user on a server.
@@ -112,38 +113,41 @@ pub struct CancelArgs {
 }
 
 impl Cmd {
-    fn fields(&self) -> Option<Fields> {
+    fn fields(&self) -> FieldTable {
         match self {
             // `start` re-reads the timer it created, and `stop` reports the timer as it stood
             // when it was stopped, so all three answer with a StopWatch document.
-            Self::Start(_) | Self::Stop(_) | Self::Cancel(_) | Self::Status => {
-                Some(STOPWATCH_FIELDS)
-            }
+            Self::Start(_) | Self::Stop(_) | Self::Cancel(_) | Self::Status => STOPWATCH_FIELDS,
         }
     }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if let Some(fields) = args.command.fields()
-        && porcelain::discovery(globals, fields)?
-    {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
+        let mut emit = emit.bind(rt.term());
         match &args.command {
-            Cmd::Start(a) => start(&rt, &api, globals, a).await,
-            Cmd::Stop(a) => stop(&rt, &api, globals, a).await,
-            Cmd::Cancel(a) => cancel(&rt, &api, globals, a).await,
-            Cmd::Status => status(&rt, &api, globals).await,
+            Cmd::Start(a) => start(&rt, &api, globals, a, &mut emit).await,
+            Cmd::Stop(a) => stop(&rt, &api, globals, a, &mut emit).await,
+            Cmd::Cancel(a) => cancel(&rt, &api, globals, a, &mut emit).await,
+            Cmd::Status => status(&api, &mut emit).await,
         }
     })
 }
 
 // ------------------------------------------------------------------------------------- start
 
-async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) -> Result<()> {
+async fn start(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &StartArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
 
     // Read before writing. The server would refuse anyway, but its refusal does not say which
@@ -154,7 +158,7 @@ async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) 
                 rt.term(),
                 &format!("Already timing {} ({})", label(&running), elapsed(&running)),
             );
-            return report(rt, globals, &running);
+            return report(emit, &running);
         }
         return Err(already_running(&running));
     }
@@ -167,10 +171,10 @@ async fn start(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StartArgs) 
 
     // Only re-read when someone is going to look at the document; the note above is the whole
     // answer for a human, and a second round trip for it would be waste.
-    if globals.wants_machine_output()
+    if emit.machine()
         && let Some(started) = running(api).await?
     {
-        return report(rt, globals, &started);
+        return report(emit, &started);
     }
     Ok(())
 }
@@ -197,7 +201,13 @@ fn already_running(running: &StopWatch) -> Error {
 
 // -------------------------------------------------------------------------------- stop/cancel
 
-async fn stop(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StopArgs) -> Result<()> {
+async fn stop(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &StopArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let target = target(rt, api, globals, args.issue).await?;
     api.issue()
         .stop_stop_watch(&target.slug.owner, &target.slug.name, target.issue.get())
@@ -218,7 +228,7 @@ async fn stop(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StopArgs) ->
                     w.issue_index
                 ),
             );
-            report(rt, globals, w)
+            report(emit, w)
         }
         None => {
             porcelain::note(rt.term(), &format!("Stopped the timer on {}", target.describe()));
@@ -227,7 +237,13 @@ async fn stop(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &StopArgs) ->
     }
 }
 
-async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs) -> Result<()> {
+async fn cancel(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &CancelArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let target = target(rt, api, globals, args.issue).await?;
     let question = match &target.watch {
         Some(w) => format!("Discard {} of untimed work on {}?", elapsed(w), label(w)),
@@ -245,7 +261,7 @@ async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs
                 rt.term(),
                 &format!("Discarded {} on {}. No time recorded.", elapsed(w), label(w)),
             );
-            report(rt, globals, w)
+            report(emit, w)
         }
         None => {
             porcelain::note(rt.term(), &format!("Discarded the timer on {}", target.describe()));
@@ -256,23 +272,16 @@ async fn cancel(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &CancelArgs
 
 // ------------------------------------------------------------------------------------ status
 
-async fn status(rt: &Runtime, api: &Api, globals: &GlobalOpts) -> Result<()> {
-    let machine = Machine::compile(globals, STOPWATCH_FIELDS)?;
+async fn status(api: &Api, emit: &mut Emit<'_>) -> Result<()> {
     let Some(w) = running(api).await? else {
-        // Nothing running is not an error — the same rule as an empty list. A shell script
-        // asking "am I timing anything?" should read the output, not the exit code.
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            "No timer running. `gea stopwatch start <issue>` starts one.",
-        );
+        // Nothing running is not an error — the same rule as an empty list, and printed as one:
+        // `[]` for a machine, a note for a human. A shell script asking "am I timing anything?"
+        // should read the output, not the exit code.
+        let none = Shown::counted("timers")
+            .when_empty("No timer running. `gea stopwatch start <issue>` starts one.");
+        return emit.list::<StopWatch>(&[], none, |_| {});
     };
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&w)?);
-    }
-
-    porcelain::print(globals, &render_status(rt.term(), &w))
+    emit.one_text(&w, |term| render_status(term, &w))
 }
 
 /// The `status` view.
@@ -373,12 +382,9 @@ fn elapsed(w: &StopWatch) -> String {
     duration::format(w.seconds)
 }
 
-/// Emit the stopwatch document when machine output was asked for.
-fn report(rt: &Runtime, globals: &GlobalOpts, w: &StopWatch) -> Result<()> {
-    match Machine::compile(globals, STOPWATCH_FIELDS)? {
-        Some(m) => m.write(globals, rt.term(), porcelain::json_of(w)?),
-        None => Ok(()),
-    }
+/// Emit the stopwatch document when machine output was asked for; a human already has the note.
+fn report(emit: &mut Emit<'_>, w: &StopWatch) -> Result<()> {
+    if emit.machine() { emit.json(w) } else { Ok(()) }
 }
 
 /// A 404 from a stopwatch endpoint is usually time tracking being switched off, not a missing
@@ -496,7 +502,7 @@ mod tests {
             testing::as_json(
                 STOPWATCH_FIELDS,
                 "issue_index,issue_title,repo_name,repo_owner_name,seconds",
-                porcelain::json_of(&w).unwrap()
+                &w
             )
         );
     }

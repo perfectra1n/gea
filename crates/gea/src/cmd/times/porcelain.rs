@@ -1,226 +1,27 @@
 //! Shared plumbing for the Gitea-native groups (`times`, `stopwatch`, `wiki`, `mirror`,
-//! `package`, `nodeinfo`).
+//! `package`, `nodeinfo`): their cell formatting and their interaction helpers.
 //!
 //! It lives under `times` for a mechanical reason that has since expired: `cmd/mod.rs` was frozen
 //! while several waves of work ran in parallel, so a neutral `cmd/support.rs` could not be
-//! declared. [`crate::cmd::support`] now exists and owns the genuinely common half — the field
-//! adapter, the prompting gate, the `--output` writer, the test scaffolding — which this module
-//! delegates to. What is left is this wave's own `Fields`/`Machine`/`discovery` facade and its
-//! rendering helpers; folding those into `support` would mean merging a fourth output facade
-//! into the two that are there, which is a change of behaviour rather than of location.
+//! declared. [`crate::cmd::support`] now exists and owns the genuinely common half — the output
+//! facade, the prompting gate, the `--output` writer, the test scaffolding — which this module
+//! delegates to.
 //!
-//! # What is actually shared
-//!
-//! Three decisions that every layer-3 command has to make identically, or the tool stops
-//! feeling like one tool:
-//!
-//! 1. **Bare `--json` is answered before any request.** `gea wiki list --json` prints the
-//!    selectable field names and exits 0 — see `docs/output.md`, divergence 2 — and that has to
-//!    work with no token, no network, and no configured host. So [`discovery`] is called from a
-//!    group's synchronous `run`, *outside* `runtime::block_on`.
-//! 2. **`--json`/`--jq`/`--template` suppress the human view entirely**, and are compiled once
-//!    rather than per page.
-//! 3. **A destructive action confirms on a terminal and demands `--yes` otherwise.** Never
-//!    prompt when stdin is not a terminal: a command that blocks forever inside a CI job is
-//!    worse than one that fails.
+//! A destructive action confirms on a terminal and demands `--yes` otherwise. Never prompt when
+//! stdin is not a terminal: a command that blocks forever inside a CI job is worse than one that
+//! fails.
 
-use std::io::Write;
-
-use gitea_client::fields::FieldSpec as ClientFieldSpec;
 use gitea_core::config::Config;
-use gitea_core::error::{Error, Result};
-use serde_json::Value;
+use gitea_core::error::Result;
 
-use crate::cmd::support::machine::Triad;
-use crate::global::GlobalOpts;
-use crate::output::{Pipeline, Selection, Table, Term, project};
 use crate::runtime::Runtime;
 
-/// The default for `-L/--limit`, from `docs/porcelain-conventions.md`.
 /// Everything general this module used to define now lives in [`crate::cmd::support`]; these
-/// re-exports keep the seven groups' call sites reading the same while there is one
+/// re-exports keep the six groups' call sites reading the same while there is one
 /// implementation behind each name.
-pub use crate::cmd::support::{
-    banner, item_cap as item_limit, note, to_value as json_of, usage, writer,
-};
-
-// -------------------------------------------------------------------------------- field tables
-
-/// Translate a generated field table into the output layer's own.
-///
-/// One line, because the adapter itself lives in [`crate::cmd::support::fields`]. There were six
-/// copies of it and they had diverged over how an array of strings describes itself; see that
-/// module.
-pub fn specs(fields: &'static [ClientFieldSpec]) -> Vec<project::FieldSpec> {
-    crate::cmd::support::fields::for_table(fields)
-}
-
-/// A field table for a document `gea` computes rather than fetches — `times list --total`.
-///
-/// `docs/porcelain-conventions.md` says never to invent field names, and this is the one
-/// exception the rule allows for: the object is not the API's, so there are no API names to be
-/// faithful to. Anything that *is* an API document uses the generated table instead.
-pub const fn local(name: &'static str, kind: project::FieldKind, doc: &'static str) -> LocalField {
-    LocalField { name, kind, doc }
-}
-
-/// One entry of a locally-defined field table. See [`local`].
-#[derive(Debug, Clone, Copy)]
-pub struct LocalField {
-    pub name: &'static str,
-    pub kind: project::FieldKind,
-    pub doc: &'static str,
-}
-
-impl LocalField {
-    fn to_spec(self) -> project::FieldSpec {
-        project::FieldSpec { name: self.name, kind: self.kind, doc: self.doc }
-    }
-}
-
-/// Which field table a subcommand's output follows.
-///
-/// `Generated` is the normal case. `Local` is for a computed document, and `None` is for a
-/// command that produces no JSON document at all (`wiki view` emits markdown), where bare
-/// `--json` must say so rather than print an empty list.
-#[derive(Debug, Clone, Copy)]
-pub enum Fields {
-    Generated(&'static [ClientFieldSpec]),
-    Local(&'static [LocalField]),
-    None(&'static str),
-}
-
-impl Fields {
-    /// The fields, or why there are none, naming `flag` (`--json` or `--csv`) as typed.
-    fn resolve(self, flag: &str) -> std::result::Result<Vec<project::FieldSpec>, Error> {
-        match self {
-            Self::Generated(f) => Ok(specs(f)),
-            Self::Local(f) => Ok(f.iter().copied().map(LocalField::to_spec).collect()),
-            Self::None(why) => Err(usage(format!(
-                "{why}, so there are no {flag} fields to select; drop {flag} to see it"
-            ))),
-        }
-    }
-}
-
-// ------------------------------------------------------------------------------- output plans
-
-/// Answer a bare `--json`, and validate a named field list, **before any request**.
-///
-/// Returns `true` when the field listing was printed and the command is done. Call this from
-/// the group's synchronous `run`, before [`crate::runtime::block_on`]: field discovery needs
-/// neither a credential nor a network, and answering it with "no Gitea host is set up yet"
-/// would send a user to fix the wrong thing.
-pub fn discovery(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
-    let Some(raw) = globals.json.as_deref() else { return Ok(false) };
-    let table = fields.resolve(globals.fields_flag())?;
-    match project::resolve(raw, &table)? {
-        Selection::Discover => {
-            let term = Term::detect();
-            let mut out = crate::output::stdout();
-            project::write_field_list(&table, &term, &mut out)?;
-            out.flush()?;
-            Ok(true)
-        }
-        // Validated here so a mistyped field name is reported before a request is sent, with
-        // the "did you mean" suggestion the taxonomy carries.
-        Selection::Fields(_) => Ok(false),
-    }
-}
-
-/// The compiled `--json`/`--jq`/`--template` triad.
-///
-/// Owned separately from the borrowed [`Pipeline`] so one compiled filter and one parsed
-/// template are reused across pages instead of rebuilt per page.
-#[derive(Debug)]
-pub struct Machine {
-    triad: Triad,
-}
-
-impl Machine {
-    /// `None` when the user asked for none of the three, which is the signal to render the
-    /// command's own human view.
-    pub fn compile(globals: &GlobalOpts, fields: Fields) -> Result<Option<Self>> {
-        if !globals.wants_machine_output() {
-            return Ok(None);
-        }
-        let selected = match globals.json.as_deref() {
-            None => None,
-            Some(raw) => match project::resolve(raw, &fields.resolve(globals.fields_flag())?)? {
-                // `discovery` already handled and printed this; reaching here means a caller
-                // forgot to call it, so behave as if no fields were named rather than
-                // printing the listing a second time from inside the async body.
-                Selection::Discover => None,
-                Selection::Fields(f) => Some(f),
-            },
-        };
-        Ok(Some(Self { triad: Triad::compile(globals, selected)? }))
-    }
-
-    fn pipeline(&self) -> Pipeline<'_> {
-        self.triad.pipeline()
-    }
-
-    /// Transform and write one JSON document.
-    pub fn write(&self, globals: &GlobalOpts, term: &Term, value: Value) -> Result<()> {
-        let mut out = writer(globals)?;
-        out.write_all(self.render_to_string(term, value)?.as_bytes())?;
-        out.flush()?;
-        Ok(())
-    }
-
-    /// The same bytes, as a `String`.
-    ///
-    /// Exists so a test can snapshot `--json` output without a process, a socket, or a
-    /// temporary file — which is what makes the machine-readable half of the output contract
-    /// checkable at all.
-    pub fn render_to_string(&self, term: &Term, value: Value) -> Result<String> {
-        let mut buf: Vec<u8> = Vec::new();
-        self.pipeline().render(value, term, &mut buf)?;
-        // The pipeline writes JSON and template output, both of which are UTF-8 by construction.
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
-}
+pub use crate::cmd::support::{item_cap as item_limit, note, usage, writer};
 
 // ------------------------------------------------------------------------------ human output
-
-/// A table pre-loaded with the terminal's shape.
-pub fn table(term: &Term) -> Table {
-    Table::new(term)
-}
-
-/// A table plus its banner, as a `String`, so it can be snapshotted.
-pub fn rendered_table(term: &Term, mut t: Table, noun: &str, total: Option<u64>) -> String {
-    if term.tty && !t.is_empty() {
-        t.banner(banner(t.len(), total, noun));
-    }
-    t.render_to_string()
-}
-
-/// Write already-rendered human output to `--output` or stdout.
-pub fn print(globals: &GlobalOpts, text: &str) -> Result<()> {
-    let mut out = writer(globals)?;
-    out.write_all(text.as_bytes())?;
-    out.flush()?;
-    Ok(())
-}
-
-/// The empty-list contract: exit 0, an empty table (or `[]`), and a note on a terminal.
-///
-/// Emptiness is not an error. `if gea mirror list; then` must test reachability, not whether
-/// any mirror happens to exist.
-pub fn empty(
-    globals: &GlobalOpts,
-    term: &Term,
-    machine: Option<&Machine>,
-    note_text: &str,
-) -> Result<()> {
-    match machine {
-        Some(m) => m.write(globals, term, Value::Array(Vec::new()))?,
-        None => note(term, note_text),
-    }
-    Ok(())
-}
 
 /// `-` for an absent value, so a column never collapses.
 pub fn dash(s: &str) -> String {
@@ -354,9 +155,7 @@ pub fn edit(rt: &Runtime, initial: &str, ext: &str) -> Result<String> {
 /// would only be able to reach them by widening their visibility for no other reason.
 #[cfg(test)]
 pub mod testing {
-    use super::*;
-
-    pub use crate::cmd::support::testing::{json_globals, method, one_page, term};
+    pub use crate::cmd::support::testing::{as_json, emitted, listed, method, one_page, term};
 
     /// An `Api` over a fake transport, at the base this wave's snapshots name.
     pub fn api(
@@ -364,46 +163,11 @@ pub mod testing {
     ) -> gitea_client::Api {
         crate::cmd::support::testing::api_at(crate::cmd::support::testing::EXAMPLE, fake)
     }
-
-    /// Render a value the way `--json` would, piped (so: compact, one line).
-    pub fn as_json(fields: Fields, select: &str, value: Value) -> String {
-        let globals = json_globals(select);
-        Machine::compile(&globals, fields)
-            .expect("the field list is valid")
-            .expect("--json was set")
-            .render_to_string(&Term::piped(), value)
-            .expect("rendering a JSON document cannot fail")
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use gitea_core::error::ErrorKind;
-
     use super::*;
-
-    /// Bug this prevents: bare `--json` on a command with no JSON document printing an empty
-    /// listing, which reads as "this resource has no fields" rather than "wrong flag".
-    #[test]
-    fn a_command_with_no_json_document_says_so() {
-        let g = GlobalOpts { json: Some(String::new()), ..GlobalOpts::default() };
-        let e = discovery(&g, Fields::None("`wiki view` prints the page's markdown")).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("markdown"), "{e}");
-    }
-
-    /// Bug this prevents: an unknown `--json` field reaching the server, so the user pays a
-    /// round trip (and possibly a write) to learn they made a typo.
-    #[test]
-    fn an_unknown_json_field_is_rejected_before_any_request() {
-        let g = GlobalOpts { json: Some("issue_idx".to_owned()), ..GlobalOpts::default() };
-        let e = discovery(&g, Fields::Generated(gitea_client::fields::FIELDS_TRACKED_TIME))
-            .unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        // The taxonomy carries the suggestion; this asserts we route through it rather than
-        // building our own string.
-        assert!(matches!(&*e.kind, ErrorKind::UnknownJsonField { .. }), "{e:?}");
-    }
 
     #[test]
     fn an_absent_value_becomes_a_dash_so_a_column_never_collapses() {
