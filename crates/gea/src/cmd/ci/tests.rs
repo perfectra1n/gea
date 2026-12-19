@@ -14,8 +14,9 @@ use gitea_model::ActionWorkflowJob;
 use serde_json::json;
 
 use super::view::{self, RunView};
-use super::watch::{Poll, appeared, changes, follow, states};
+use super::watch::{Poll, appeared, follow, states};
 use super::*;
+use crate::cmd::support::poll::changes;
 use crate::cmd::support::testing::{self, on, on_fn};
 
 const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
@@ -155,13 +156,18 @@ fn logs_all_and_job_are_exclusive() {
 fn the_watch_interval_cannot_be_zero_and_defaults_are_as_documented() {
     assert!(parse(&["watch", "--interval", "0"]).is_err());
     let Some(Cmd::Watch(w)) = parse(&["watch"]).unwrap().command else { panic!("watch") };
-    assert_eq!((w.interval, w.appear_timeout), (5, 60));
+    assert_eq!((w.interval.get(), w.appear_timeout), (Duration::from_secs(5), 60));
     let Some(Cmd::Watch(w)) =
         parse(&["watch", "-i", "2", "--appear-timeout", "0"]).unwrap().command
     else {
         panic!("watch")
     };
-    assert_eq!((w.interval, w.appear_timeout), (2, 0));
+    assert_eq!((w.interval.get(), w.appear_timeout), (Duration::from_secs(2), 0));
+    // The duration grammar works too, and the help is unchanged: SECONDS, default 5.
+    let Some(Cmd::Watch(w)) = parse(&["watch", "-i", "1m"]).unwrap().command else {
+        panic!("watch")
+    };
+    assert_eq!(w.interval.get(), Duration::from_secs(60));
 }
 
 #[test]
