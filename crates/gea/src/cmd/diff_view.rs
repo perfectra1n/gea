@@ -17,10 +17,374 @@
 //! be a diff of a file containing tabs, and those three cannot reprogram a terminal.
 //!
 //! Colour follows the **global** `--color` flag through [`Term::color`]; no leaf declares its own.
+//!
+//! # Filters and summaries
+//!
+//! [`DiffFilterArgs`] (`--path`, `--exclude`, `--name-only`, `--name-status`, `--stat`) is
+//! flattened into every diff leaf. [`shown`] splits a unified diff into [`files`], keeps the ones
+//! the [`PathFilter`] admits, and prints them, or a [`Summary`] of them, sanitised. One request
+//! for the diff serves every shape, so a summary never disagrees with the diff it summarises.
 
+use clap::Args as ClapArgs;
+
+use crate::args::PathGlob;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
+
+/// `--path`, `--exclude` and the summary switches, shared by `pr diff` and `commit diff`.
+///
+/// None of them applies to `--patch`: a patch's per-commit headers cannot be split by file.
+#[derive(Debug, Clone, Default, ClapArgs)]
+pub struct DiffFilterArgs {
+    /// Only files matching: a file, a directory/, or a glob such as '*.rs' or 'src/**/mod.rs'.
+    /// Repeatable
+    #[arg(long = "path", value_name = "PATTERN", conflicts_with = "patch")]
+    pub paths: Vec<PathGlob>,
+
+    /// Leave out files matching PATTERN (written like --path). Repeatable
+    #[arg(long, value_name = "PATTERN", conflicts_with = "patch")]
+    pub exclude: Vec<PathGlob>,
+
+    /// List the changed file names instead of the diff
+    #[arg(long, group = "summary", conflicts_with = "patch")]
+    pub name_only: bool,
+
+    /// List the changed files with A, M, D, R or C instead of the diff
+    #[arg(long, group = "summary", conflicts_with = "patch")]
+    pub name_status: bool,
+
+    /// Lines added and removed per file, and the total, instead of the diff
+    #[arg(long, group = "summary", conflicts_with = "patch")]
+    pub stat: bool,
+}
+
+impl DiffFilterArgs {
+    /// Which shape of output the switches ask for.
+    pub fn summary(&self) -> Summary {
+        if self.name_only {
+            Summary::NameOnly
+        } else if self.name_status {
+            Summary::NameStatus
+        } else if self.stat {
+            Summary::Stat
+        } else {
+            Summary::Diff
+        }
+    }
+
+    /// The path filter the flags describe.
+    pub fn filter(&self) -> PathFilter {
+        PathFilter::new(&self.paths, &self.exclude)
+    }
+}
+
+/// The diff to print, filtered and summarised as `how` asks, sanitised and (for a diff)
+/// coloured. With no filter and no summary it is [`render`] of the whole text, byte for byte.
+pub fn shown(diff: &str, how: &DiffFilterArgs, term: &Term, allow_escapes: bool) -> String {
+    let filter = how.filter();
+    let summary = how.summary();
+    if filter.is_empty() && summary == Summary::Diff {
+        return render(diff, term, allow_escapes);
+    }
+    let kept: Vec<FileDiff<'_>> = files(diff).into_iter().filter(|f| filter.keeps(f)).collect();
+    match summary {
+        Summary::Diff => {
+            let text: String = kept.iter().map(|f| f.text).collect();
+            render(&text, term, allow_escapes)
+        }
+        other => summarise(&kept, other, term, allow_escapes),
+    }
+}
+
+/// How a file changed, as `git diff --name-status` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Added,
+    Deleted,
+    Modified,
+    Renamed,
+    Copied,
+}
+
+impl Change {
+    /// The `--name-status` letter.
+    pub fn letter(self) -> char {
+        match self {
+            Self::Added => 'A',
+            Self::Deleted => 'D',
+            Self::Modified => 'M',
+            Self::Renamed => 'R',
+            Self::Copied => 'C',
+        }
+    }
+}
+
+/// One file's section of a unified diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff<'a> {
+    /// The path before the change (the same as `new_path` unless renamed or copied).
+    pub old_path: &'a str,
+    /// The path after the change (the old one, for a deleted file).
+    pub new_path: &'a str,
+    pub change: Change,
+    /// A binary file: no line counts.
+    pub binary: bool,
+    /// The section, from its `diff --git` line up to the next one.
+    pub text: &'a str,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Split a unified `git diff` at each `diff --git a/X b/Y`, reading each section's paths, change
+/// and line counts. Text before the first header (there is none in a plain diff) is dropped.
+pub fn files(diff: &str) -> Vec<FileDiff<'_>> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| {
+            let end = starts.get(i + 1).copied().unwrap_or(diff.len());
+            section(&diff[start..end])
+        })
+        .collect()
+}
+
+/// One section's paths, change and counts.
+fn section(text: &str) -> FileDiff<'_> {
+    let mut lines = text.split_inclusive('\n').map(|l| l.trim_end_matches(['\n', '\r']));
+    let header = lines.next().unwrap_or_default();
+    let (mut old_path, mut new_path) = header_paths(header.trim_start_matches("diff --git "));
+    let mut file = FileDiff {
+        old_path,
+        new_path,
+        change: Change::Modified,
+        binary: false,
+        text,
+        added: 0,
+        removed: 0,
+    };
+    let mut in_hunk = false;
+    for line in lines {
+        if in_hunk {
+            if line.starts_with('+') {
+                file.added += 1;
+            } else if line.starts_with('-') {
+                file.removed += 1;
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = true;
+        } else if line.starts_with("new file mode") {
+            file.change = Change::Added;
+        } else if line.starts_with("deleted file mode") {
+            file.change = Change::Deleted;
+        } else if let Some(p) = line.strip_prefix("rename from ") {
+            file.change = Change::Renamed;
+            old_path = unquote(p);
+        } else if let Some(p) = line.strip_prefix("rename to ") {
+            new_path = unquote(p);
+        } else if let Some(p) = line.strip_prefix("copy from ") {
+            file.change = Change::Copied;
+            old_path = unquote(p);
+        } else if let Some(p) = line.strip_prefix("copy to ") {
+            new_path = unquote(p);
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            if p != "/dev/null" {
+                old_path = strip_side(unquote(p), "a/");
+            }
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            if p != "/dev/null" {
+                new_path = strip_side(unquote(p), "b/");
+            }
+        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            file.binary = true;
+        }
+    }
+    match file.change {
+        Change::Added => old_path = new_path,
+        Change::Deleted => new_path = old_path,
+        Change::Modified | Change::Renamed | Change::Copied => {}
+    }
+    file.old_path = old_path;
+    file.new_path = new_path;
+    file
+}
+
+/// `a/X b/Y` from a `diff --git` header. When both sides name the same path (every change but a
+/// rename or copy, whose own lines override this) the split is unambiguous even with spaces in
+/// the path; otherwise it is at the first ` b/`.
+fn header_paths(rest: &str) -> (&str, &str) {
+    let rest = rest.trim();
+    if let Some(both) = rest.strip_prefix("a/") {
+        // `P b/P`: the path is the first half.
+        let half = both.len().saturating_sub(3) / 2;
+        if both.is_char_boundary(half)
+            && both.get(half..half + 3) == Some(" b/")
+            && both[..half] == both[half + 3..]
+        {
+            return (&both[..half], &both[half + 3..]);
+        }
+        if let Some((old, new)) = both.split_once(" b/") {
+            return (old, new);
+        }
+    }
+    let unquoted = unquote(rest);
+    (unquoted, unquoted)
+}
+
+/// A path git quoted (`"a/caf\303\251"`), with the quotes taken off. Escapes are left as git
+/// wrote them: the path is for display and matching, and sanitising handles the rest.
+fn unquote(p: &str) -> &str {
+    p.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(p)
+}
+
+fn strip_side<'a>(p: &'a str, side: &str) -> &'a str {
+    p.strip_prefix(side).unwrap_or(p)
+}
+
+/// `--path` and `--exclude`: a file is kept when either of its paths matches a `--path` (or
+/// there is none) and neither matches an `--exclude`. An exclusion wins.
+#[derive(Debug, Clone, Default)]
+pub struct PathFilter {
+    include: Vec<PathGlob>,
+    exclude: Vec<PathGlob>,
+}
+
+impl PathFilter {
+    pub fn new(include: &[PathGlob], exclude: &[PathGlob]) -> Self {
+        Self { include: include.to_vec(), exclude: exclude.to_vec() }
+    }
+
+    /// Whether the filter keeps everything.
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
+    pub fn keeps(&self, f: &FileDiff<'_>) -> bool {
+        let hits = |globs: &[PathGlob]| {
+            globs.iter().any(|g| g.matches(f.old_path) || g.matches(f.new_path))
+        };
+        (self.include.is_empty() || hits(&self.include)) && !hits(&self.exclude)
+    }
+}
+
+/// What to print instead of the diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Summary {
+    /// The diff itself.
+    Diff,
+    /// One path per line.
+    NameOnly,
+    /// `M<TAB>path`, and `R<TAB>old<TAB>new` for a rename or copy.
+    NameStatus,
+    /// `git diff --stat`: ` path | 12 +++---`, then the totals.
+    Stat,
+}
+
+/// The widest a `--stat` bar grows; longer changes are scaled down to it.
+const STAT_BAR: usize = 40;
+
+/// `files` summarised as `how` asks, sanitised. ([`Summary::Diff`] is [`shown`]'s, and here
+/// gives the files' text unrendered.)
+pub fn summarise(files: &[FileDiff<'_>], how: Summary, term: &Term, allow_escapes: bool) -> String {
+    let text: String = match how {
+        Summary::Diff => files.iter().map(|f| f.text).collect(),
+        Summary::NameOnly => files.iter().map(|f| format!("{}\n", f.new_path)).collect(),
+        Summary::NameStatus => files.iter().map(name_status).collect(),
+        Summary::Stat => return stat(files, term, allow_escapes),
+    };
+    sanitize(&text, allow_escapes)
+}
+
+fn name_status(f: &FileDiff<'_>) -> String {
+    match f.change {
+        Change::Renamed | Change::Copied => {
+            format!("{}\t{}\t{}\n", f.change.letter(), f.old_path, f.new_path)
+        }
+        Change::Added | Change::Deleted | Change::Modified => {
+            format!("{}\t{}\n", f.change.letter(), f.new_path)
+        }
+    }
+}
+
+/// `git diff --stat`'s shape: one row per file, names padded to one column, counts right-aligned,
+/// a bar of `+` and `-` scaled to at most [`STAT_BAR`], then ` N files changed, …`.
+fn stat(files: &[FileDiff<'_>], term: &Term, allow_escapes: bool) -> String {
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let name = match f.change {
+                Change::Renamed | Change::Copied => format!("{} => {}", f.old_path, f.new_path),
+                Change::Added | Change::Deleted | Change::Modified => f.new_path.to_owned(),
+            };
+            sanitize(&name, allow_escapes)
+        })
+        .collect();
+    let name_width = names.iter().map(|n| unicode_width::UnicodeWidthStr::width(n.as_str())).max();
+    let name_width = name_width.unwrap_or(0);
+    let most = files.iter().map(|f| f.added + f.removed).max().unwrap_or(0);
+    // Wide enough for the largest count, and for `Bin` when a binary file is listed.
+    let bin = if files.iter().any(|f| f.binary) { "Bin".len() } else { 0 };
+    let count_width = most.to_string().len().max(bin);
+    let add = style_by_name("green").unwrap_or_default();
+    let remove = style_by_name("red").unwrap_or_default();
+    let mut out = String::new();
+    for (f, name) in files.iter().zip(&names) {
+        let pad = name_width - unicode_width::UnicodeWidthStr::width(name.as_str());
+        out.push_str(&format!(" {name}{} | ", " ".repeat(pad)));
+        if f.binary {
+            out.push_str(&format!("{:>count_width$}\n", "Bin"));
+            continue;
+        }
+        let total = f.added + f.removed;
+        let (plus, minus) = scaled(f.added, f.removed, most);
+        out.push_str(&format!("{total:>count_width$}"));
+        if total > 0 {
+            out.push(' ');
+            out.push_str(&paint(term, add, &"+".repeat(plus)));
+            out.push_str(&paint(term, remove, &"-".repeat(minus)));
+        }
+        out.push('\n');
+    }
+    out.push_str(&totals(files));
+    out
+}
+
+/// A file's bar, scaled so the largest change in the set is [`STAT_BAR`] wide; a non-zero side
+/// never rounds away to nothing.
+fn scaled(added: usize, removed: usize, most: usize) -> (usize, usize) {
+    if most <= STAT_BAR {
+        return (added, removed);
+    }
+    let scale = |n: usize| if n == 0 { 0 } else { (n * STAT_BAR / most).max(1) };
+    (scale(added), scale(removed))
+}
+
+/// ` 3 files changed, 10 insertions(+), 2 deletions(-)`, leaving out a zero side as git does.
+fn totals(files: &[FileDiff<'_>]) -> String {
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let added: usize = files.iter().map(|f| f.added).sum();
+    let removed: usize = files.iter().map(|f| f.removed).sum();
+    let mut line = format!(" {}", plural(files.len(), "file changed", "files changed"));
+    if added > 0 {
+        line.push_str(&format!(", {}", plural(added, "insertion(+)", "insertions(+)")));
+    }
+    if removed > 0 {
+        line.push_str(&format!(", {}", plural(removed, "deletion(-)", "deletions(-)")));
+    }
+    line.push('\n');
+    line
+}
 
 /// Sanitise, then colourise if colour is on.
 ///
@@ -117,7 +481,8 @@ impl Dest {
     }
 }
 
-/// What a diff or patch leaf prints.
+/// What a diff or patch leaf prints. `how` is the leaf's `--path`, `--exclude` and summary
+/// flags, which apply to a diff ([`shown`]); clap refuses them beside `--patch`.
 ///
 /// * A patch going anywhere but a terminal is the text as the client decoded it, neither
 ///   defanged nor coloured: it is input for `git am`, and one whose form feeds had become `^L`,
@@ -129,6 +494,7 @@ impl Dest {
 ///   ends in a pager or a log read on a terminal, and keeps colour there only when forced.
 pub fn for_output(
     text: &str,
+    how: &DiffFilterArgs,
     term: &Term,
     kind: DiffKind,
     dest: Dest,
@@ -136,12 +502,11 @@ pub fn for_output(
 ) -> String {
     match (kind, dest) {
         (DiffKind::Patch, Dest::Pipe | Dest::File) => text.to_owned(),
+        (DiffKind::Patch, Dest::Terminal) => render(text, term, allow_escapes),
         (DiffKind::Diff, Dest::File) => {
-            render(text, &Term { color: false, ..*term }, allow_escapes)
+            shown(text, how, &Term { color: false, ..*term }, allow_escapes)
         }
-        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal) | (DiffKind::Diff, Dest::Pipe) => {
-            render(text, term, allow_escapes)
-        }
+        (DiffKind::Diff, Dest::Terminal | Dest::Pipe) => shown(text, how, term, allow_escapes),
     }
 }
 
@@ -257,16 +622,44 @@ mod tests {
         let coloured = Term { tty: true, width: 80, color: true, hyperlinks: false };
         for dest in [Dest::Pipe, Dest::File] {
             assert_eq!(
-                for_output(patch, &coloured, DiffKind::Patch, dest, false),
+                for_output(
+                    patch,
+                    &DiffFilterArgs::default(),
+                    &coloured,
+                    DiffKind::Patch,
+                    dest,
+                    false
+                ),
                 patch,
                 "{dest:?}"
             );
         }
-        let shown = for_output(patch, &coloured, DiffKind::Patch, Dest::Terminal, false);
+        let shown = for_output(
+            patch,
+            &DiffFilterArgs::default(),
+            &coloured,
+            DiffKind::Patch,
+            Dest::Terminal,
+            false,
+        );
         assert!(shown.contains("^L") && shown.contains("\x1b["), "{shown:?}");
-        let piped = for_output(patch, &coloured, DiffKind::Diff, Dest::Pipe, false);
+        let piped = for_output(
+            patch,
+            &DiffFilterArgs::default(),
+            &coloured,
+            DiffKind::Diff,
+            Dest::Pipe,
+            false,
+        );
         assert!(piped.contains("^L"), "a diff stays defanged in a pipe: {piped:?}");
-        let saved = for_output(patch, &coloured, DiffKind::Diff, Dest::File, false);
+        let saved = for_output(
+            patch,
+            &DiffFilterArgs::default(),
+            &coloured,
+            DiffKind::Diff,
+            Dest::File,
+            false,
+        );
         assert!(saved.contains("^L") && !saved.contains('\x1b'), "{saved:?}");
     }
 
@@ -300,5 +693,144 @@ mod tests {
         assert_eq!(marker_path("b/tab\t\t"), "b/tab\t", "only one");
         assert_eq!(marker_path("\"b/caf\\303\\251 x.txt\"\t"), "b/café x.txt");
         assert_eq!(marker_path("b/plain"), "b/plain");
+    }
+
+    /// A diff touching five files, one of each kind `files` must tell apart.
+    const MIXED: &str = "\
+diff --git a/src/a.rs b/src/a.rs
+index 1..2 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,2 +1,3 @@
+ keep
+-old
++new
++more
+diff --git a/docs/new.md b/docs/new.md
+new file mode 100644
+index 0..1
+--- /dev/null
++++ b/docs/new.md
+@@ -0,0 +1 @@
++hello
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+index 1..0
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+diff --git a/old name.txt b/new name.txt
+similarity index 90%
+rename from old name.txt
+rename to new name.txt
+diff --git a/logo.png b/logo.png
+index 1..2 100644
+Binary files a/logo.png and b/logo.png differ
+diff --git a/with space.txt b/with space.txt
+--- a/with space.txt
++++ b/with space.txt
+@@ -1 +1 @@
+--- a line that looks like a header
++++ and one more
+";
+
+    fn summary<'a>(f: &FileDiff<'a>) -> (&'a str, &'a str, Change, bool, usize, usize) {
+        (f.old_path, f.new_path, f.change, f.binary, f.added, f.removed)
+    }
+
+    #[test]
+    fn files_reads_paths_changes_and_counts_of_every_kind() {
+        let all = files(MIXED);
+        let got: Vec<_> = all.iter().map(summary).collect();
+        assert_eq!(
+            got,
+            [
+                ("src/a.rs", "src/a.rs", Change::Modified, false, 2, 1),
+                ("docs/new.md", "docs/new.md", Change::Added, false, 1, 0),
+                ("gone.txt", "gone.txt", Change::Deleted, false, 0, 1),
+                ("old name.txt", "new name.txt", Change::Renamed, false, 0, 0),
+                ("logo.png", "logo.png", Change::Modified, true, 0, 0),
+                // `---`/`+++` inside a hunk are lines, not headers.
+                ("with space.txt", "with space.txt", Change::Modified, false, 1, 1),
+            ]
+        );
+        assert_eq!(all.iter().map(|f| f.text).collect::<String>(), MIXED, "sections tile the diff");
+        assert!(all[1].text.starts_with("diff --git a/docs/new.md"));
+    }
+
+    fn filter(paths: &[&str], exclude: &[&str]) -> PathFilter {
+        let parse = |v: &[&str]| v.iter().map(|p| p.parse().unwrap()).collect::<Vec<PathGlob>>();
+        PathFilter::new(&parse(paths), &parse(exclude))
+    }
+
+    fn kept(f: &PathFilter) -> Vec<&'static str> {
+        files(MIXED).into_iter().filter(|d| f.keeps(d)).map(|d| d.new_path).collect()
+    }
+
+    #[test]
+    fn path_filter_matches_file_dir_and_glob() {
+        assert_eq!(kept(&filter(&["src/a.rs"], &[])), ["src/a.rs"]);
+        assert_eq!(kept(&filter(&["docs/"], &[])), ["docs/new.md"]);
+        assert_eq!(kept(&filter(&["*.txt"], &[])), ["gone.txt", "new name.txt", "with space.txt"]);
+        // A rename is kept for a match on either side.
+        assert_eq!(kept(&filter(&["old name.txt"], &[])), ["new name.txt"]);
+        assert_eq!(kept(&filter(&[], &[])).len(), 6);
+    }
+
+    #[test]
+    fn exclude_wins_over_path() {
+        assert_eq!(kept(&filter(&["*.txt"], &["gone.txt"])), ["new name.txt", "with space.txt"]);
+        assert_eq!(kept(&filter(&[], &["*.txt", "docs/", "*.png"])), ["src/a.rs"]);
+    }
+
+    #[test]
+    fn name_only_and_name_status_list_what_is_kept() {
+        let all = files(MIXED);
+        let term = Term::piped();
+        assert_eq!(
+            summarise(&all[..4], Summary::NameOnly, &term, false),
+            "src/a.rs\ndocs/new.md\ngone.txt\nnew name.txt\n"
+        );
+        assert_eq!(
+            summarise(&all[..4], Summary::NameStatus, &term, false),
+            "M\tsrc/a.rs\nA\tdocs/new.md\nD\tgone.txt\nR\told name.txt\tnew name.txt\n"
+        );
+    }
+
+    /// `git diff --stat`'s layout: names padded to one column, counts right-aligned, a bar, and
+    /// a totals line that leaves out a zero side.
+    #[test]
+    fn stat_totals_match_git_stat_shape() {
+        let out = summarise(&files(MIXED), Summary::Stat, &Term::piped(), false);
+        insta::assert_snapshot!(out);
+        let only_added = summarise(&files(MIXED)[1..2], Summary::Stat, &Term::piped(), false);
+        assert!(only_added.ends_with(" 1 file changed, 1 insertion(+)\n"), "{only_added}");
+    }
+
+    #[test]
+    fn a_large_change_scales_its_bar() {
+        assert_eq!(scaled(30, 10, 40), (30, 10));
+        assert_eq!(scaled(400, 0, 400), (STAT_BAR, 0));
+        assert_eq!(scaled(1, 399, 400), (1, 39), "a non-zero side never rounds away");
+    }
+
+    /// A file name is contributor text too.
+    #[test]
+    fn summaries_are_sanitised() {
+        let hostile = "diff --git a/x\x1b[2J b/x\x1b[2J\n--- a/x\x1b[2J\n+++ b/x\x1b[2J\n";
+        for how in [Summary::NameOnly, Summary::NameStatus, Summary::Stat] {
+            let out = summarise(&files(hostile), how, &Term::piped(), false);
+            assert!(!out.contains('\x1b') && out.contains("^["), "{how:?}: {out:?}");
+        }
+    }
+
+    /// No filter and no summary: the diff exactly as before.
+    #[test]
+    fn unfiltered_is_the_whole_diff_unchanged() {
+        assert_eq!(shown(MIXED, &DiffFilterArgs::default(), &Term::piped(), false), MIXED);
+        let how =
+            DiffFilterArgs { paths: vec!["src/".parse().unwrap()], ..DiffFilterArgs::default() };
+        assert_eq!(shown(MIXED, &how, &Term::piped(), false), files(MIXED)[0].text);
     }
 }

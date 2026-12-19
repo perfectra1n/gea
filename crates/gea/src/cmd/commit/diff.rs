@@ -5,7 +5,7 @@ use gitea_core::error::Result;
 
 use super::target;
 use crate::args::RevArg;
-use crate::cmd::diff_view::{self, Dest, DiffKind};
+use crate::cmd::diff_view::{self, Dest, DiffFilterArgs, DiffKind};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -20,8 +20,11 @@ A --patch that is piped, redirected or saved with --output is written without ca
 or color, so it applies with git am.
 Color is controlled by the global --color option.
 
+--path, --exclude, --name-only, --name-status and --stat work as in `gea pr diff`.
+
   gea commit diff
   gea commit diff f36d1a7
+  gea commit diff f36d1a7 --path docs/ --name-status
   gea commit diff v1.2.0 --patch > v1.2.0.patch
   gea commit diff main --color always | less -R")]
 pub struct Args {
@@ -32,6 +35,9 @@ pub struct Args {
     /// Produce a `git am`-applicable patch rather than a diff
     #[arg(long)]
     pub patch: bool,
+
+    #[command(flatten)]
+    pub filter: DiffFilterArgs,
 
     /// Print escape sequences in the diff verbatim. See this command's help for why you would not
     #[arg(long)]
@@ -61,6 +67,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         .await?;
     emit.text(&diff_view::for_output(
         &text,
+        &a.filter,
         rt.term(),
         kind,
         Dest::of(globals),
