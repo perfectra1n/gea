@@ -1022,3 +1022,72 @@ mod tests {
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const ADA: &str = r#"{"id":1,"login":"ada","full_name":"Ada L","email":"ada@forge.test","description":"","location":"London","website":"","followers_count":2,"following_count":3,"starred_repos_count":4,"is_admin":false,"visibility":"public","html_url":"https://forge.test/ada"}"#;
+    const KEYS: &str = r#"[{"id":5,"title":"laptop","key":"ssh-ed25519 AAAA ada@laptop","fingerprint":"SHA256:abc"}]"#;
+    const GPG: &str = r#"[{"id":6,"key_id":"ABCDEF","emails":[{"email":"ada@forge.test","verified":true}],"can_sign":true,"verified":true}]"#;
+    const TOKENS: &str =
+        r#"[{"id":8,"name":"ci","scopes":["read:repository"],"token_last_eight":"deadbeef"}]"#;
+    const STARRED: &str = r#"[{"id":9,"full_name":"o/r","stars_count":12,"description":"A repo"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, ADA));
+        let fake = t::on(fake, "GET", "/api/v1/users/ada", Canned::json(200, ADA));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/users/search",
+            Canned::json(200, format!(r#"{{"ok":true,"data":[{ADA}]}}"#)),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/user/keys", t::one_page(KEYS));
+        let fake = t::on(fake, "GET", "/api/v1/users/bob/keys", t::one_page("[]"));
+        let fake = t::on(fake, "DELETE", "/api/v1/user/keys/5", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/user/gpg_keys", t::one_page(GPG));
+        let fake = t::on(fake, "GET", "/api/v1/users/ada/tokens", t::one_page(TOKENS));
+        let fake = t::on(fake, "GET", "/api/v1/user/starred", t::one_page(STARRED));
+        let fake = t::on(fake, "PUT", "/api/v1/user/following/bob", t::empty());
+
+        let runs: [&[&str]; 22] = [
+            &["user", "view"],
+            &["user", "view", "ada", "--json", "login,email"],
+            &["user", "view", "--jq", ".location"],
+            &["user", "view", "--json"],
+            &["user", "list", "ad"],
+            &["user", "list", "ad", "--json", "login"],
+            &["user", "ssh-key", "list"],
+            &["user", "ssh-key", "list", "--json", "id,title"],
+            &["user", "ssh-key", "list", "bob"],
+            &["user", "ssh-key", "list", "bob", "--json", "id"],
+            &["user", "ssh-key", "delete", "5", "--yes"],
+            &["user", "ssh-key", "delete", "5", "--yes", "--json", "id"],
+            &["user", "gpg-key", "list"],
+            &["user", "gpg-key", "list", "--jq", ".[].key_id"],
+            &["user", "token", "list", "--username", "ada"],
+            &["user", "token", "list", "--username", "ada", "--json", "name"],
+            &["user", "stars"],
+            &["user", "stars", "--json", "full_name"],
+            &["user", "follow", "bob"],
+            &["user", "follow", "bob", "--json"],
+            &["user", "follow", "bob", "--jq", "."],
+            &["user", "stars", "--json"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

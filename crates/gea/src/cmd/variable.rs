@@ -469,3 +469,57 @@ mod tests {
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const VARS: &str =
+        r#"[{"name":"REGISTRY","data":"ghcr.io"},{"name":"DEPLOY_ENV","data":"staging"}]"#;
+    const VAR: &str = r#"{"name":"REGISTRY","data":"ghcr.io"}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/variables", t::one_page(VARS));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/actions/variables", t::one_page("[]"));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/variables/REGISTRY",
+            Canned::json(200, VAR),
+        );
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/actions/variables/REGISTRY", t::empty());
+        let fake =
+            t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/variables/REGISTRY", t::empty());
+
+        let runs: [&[&str]; 14] = [
+            &["variable", "list"],
+            &["variable", "list", "--json", "name,data"],
+            &["variable", "list", "--jq", ".[].name"],
+            &["variable", "list", "--json"],
+            &["variable", "list", "--org", "acme"],
+            &["variable", "list", "--org", "acme", "--json", "name"],
+            &["variable", "get", "REGISTRY"],
+            &["variable", "get", "REGISTRY", "--json", "data"],
+            &["variable", "get", "REGISTRY", "--jq", ".data"],
+            &["variable", "set", "REGISTRY", "quay.io"],
+            &["variable", "set", "REGISTRY", "quay.io", "--json"],
+            &["variable", "set", "REGISTRY", "quay.io", "--jq", "."],
+            &["variable", "delete", "REGISTRY", "--yes"],
+            &["variable", "delete", "REGISTRY", "--yes", "--json", "name"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
