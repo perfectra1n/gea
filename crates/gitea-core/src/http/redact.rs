@@ -402,6 +402,11 @@ pub fn url(u: &str) -> Cow<'_, str> {
     {
         spans.push(span);
     }
+    masked(u, spans)
+}
+
+/// `u` with each of `spans` replaced by [`MASK`], spans that overlap or abut written as one.
+fn masked(u: &str, mut spans: Vec<Range<usize>>) -> Cow<'_, str> {
     if spans.is_empty() {
         return Cow::Borrowed(u);
     }
@@ -439,16 +444,29 @@ pub fn typed(value: &str) -> String {
 /// no userinfo, and no sensitive query parameter. A hint that printed [`MASK`] into a command
 /// would hand the reader one that cannot run.
 ///
-/// What [`url()`] masks is what is left out: its masked userinfo with the `@`, and each query pair
-/// it masked a value in. A value [`url()`] masks in a way that is neither keeps its mask.
+/// The userinfo is left out only when [`TypedUrl`](crate::types::TypedUrl) reads the value as
+/// having one, so a command never names another host than the value did: the `@` of
+/// `https://h/o/r/src/branch/a@b` is in a path, and the value keeps its host `h`. Each query pair
+/// with a value [`url()`] masks is left out. A value `TypedUrl` refuses is [`url()`]'s, masks
+/// and all: no reading of it can say which host it names.
 pub fn without_credentials(u: &str) -> String {
-    let masked = url(u);
-    let start = authority_start(&masked);
-    let (lead, after) = masked.split_at(start);
-    let after = after.strip_prefix(MASK).and_then(|a| a.strip_prefix('@')).unwrap_or(after);
+    let u = u.trim();
+    let Ok(typed) = crate::types::TypedUrl::parse(u) else {
+        return url(u).into_owned();
+    };
+    let (lead, mut after) = u.split_at(authority_start(u));
+    if typed.has_credentials() {
+        let authority = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+        if let Some(at) = authority.rfind('@') {
+            after = &after[at + 1..];
+        }
+    }
+    // Only the query rule: what is left of the value has been read, and an `@` in it is no
+    // userinfo.
+    let after = masked(after, secret_query_spans(after));
     let mut out = lead.to_owned();
     let Some((before, query)) = after.split_once('?') else {
-        out.push_str(after);
+        out.push_str(&after);
         return out;
     };
     out.push_str(before);
@@ -665,13 +683,41 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a command built for a URL with an `@` in its path aimed at another
+    /// host: `https://h/o/r/src/branch/a@b` lost what the masking took for a userinfo and came
+    /// out `https://b`. Only credentials the URL is read as having are left out; a URL with
+    /// none is kept as it is, apart from a sensitive query parameter.
+    #[test]
+    fn leaving_out_credentials_never_changes_the_host() {
+        for (value, kept) in [
+            ("https://h/o/r/src/branch/a@b", "https://h/o/r/src/branch/a@b"),
+            ("https://h/o/r/src/branch/a@b?token=Qz8Vt4&x=1", "https://h/o/r/src/branch/a@b?x=1"),
+            ("https://h/o/r/pulls/1#a@b", "https://h/o/r/pulls/1#a@b"),
+            ("https://u:P@ssW0rdQ@h/o/r/pulls/1", "https://h/o/r/pulls/1"),
+            ("//TOKEN@h:3000/o/r", "//h:3000/o/r"),
+            ("u:p@h/o/r?token=Qz8Vt4", "h/o/r"),
+            ("https://h/o/r?a=1?token=Qz8Vt4#f", "https://h/o/r#f"),
+            ("https://h/o/r?next=a@b&token=Qz8Vt4", "https://h/o/r?next=a@b"),
+        ] {
+            assert_eq!(without_credentials(value), kept, "{value}");
+        }
+        // Read as no URL at all, a value keeps its masks rather than lose a host.
+        assert_eq!(without_credentials("https://u:S3cr?tZq9@h/o"), "https://<redacted>@h/o");
+    }
+
     /// Every masker, every shape: no fragment of any password survives.
     #[test]
     fn no_masker_prints_a_fragment_of_any_shape() {
         for (value, fragments) in LEAKY {
             let mut said =
                 vec![url(value).into_owned(), typed(value), typed(&format!(" {value}\n"))];
-            said.push(without_credentials(value));
+            // A command is built for a value read as a host and a path, and names that host: a
+            // value `TypedUrl` reads with no userinfo comes back as it is (see
+            // `leaving_out_credentials_never_changes_the_host`). Every other one loses them.
+            let bare = crate::types::TypedUrl::parse(value).is_ok_and(|t| !t.has_credentials());
+            if !bare {
+                said.push(without_credentials(value));
+            }
             if value.contains("://") {
                 said.push(text(value, &[]).into_owned());
                 said.push(urls_in_text(&format!("see {value} now")).into_owned());
