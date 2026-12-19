@@ -169,7 +169,7 @@ pub(crate) struct RunUrl {
 /// recognised segments is ignored rather than refused, so a link copied from a deeper page still
 /// names its run.
 pub(crate) fn parse_run_url(raw: &str) -> Option<RunUrl> {
-    let (slug, (run, job)) = RepoSlug::from_web_path(raw, &["actions/runs"], |rest| {
+    let url = RepoSlug::from_web_path(raw, &["actions/runs"], |rest| {
         let mut segs = rest.split('/').filter(|s| !s.is_empty());
         let run = RunId::new(positive(segs.next()?)?);
         let job = match segs.next() {
@@ -178,7 +178,8 @@ pub(crate) fn parse_run_url(raw: &str) -> Option<RunUrl> {
         };
         Some((run, job))
     })?;
-    Some(RunUrl { slug, run, job })
+    let (run, job) = url.page;
+    Some(RunUrl { slug: url.slug, run, job })
 }
 
 /// Whether a bare number that is not a run id may be retried as a run number. See the module

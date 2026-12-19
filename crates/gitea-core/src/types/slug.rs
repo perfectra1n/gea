@@ -34,8 +34,8 @@ impl RepoSlug {
         })
     }
 
-    /// The repository a web page belongs to, and what `read` makes of the path after the page's
-    /// marker segment.
+    /// The instance and repository a web page belongs to, and what `read` makes of the path
+    /// after the page's marker segment.
     ///
     /// `url` is `https://host[/subpath]/owner/name/<marker>/<rest>`, or the same path without
     /// scheme and host (`/owner/name/<marker>/<rest>`, which is what Gitea puts in an Actions
@@ -54,11 +54,15 @@ impl RepoSlug {
         url: &'a str,
         markers: &[&str],
         mut read: impl FnMut(&'a str) -> Option<T>,
-    ) -> Option<(RepoSlug, T)> {
+    ) -> Option<WebPath<T>> {
         let url = url.trim();
-        let path = match url.split_once("://") {
-            Some((_scheme, rest)) => rest.split_once('/')?.1,
-            None => url.strip_prefix('/')?,
+        let (authority, path) = match url.split_once("://") {
+            Some((_scheme, rest)) => {
+                let (authority, path) = rest.split_once('/')?;
+                // Userinfo ends at the authority's last `@`, and is never kept.
+                (Some(authority.rsplit_once('@').map_or(authority, |(_creds, a)| a)), path)
+            }
+            None => (None, url.strip_prefix('/')?),
         };
         let path = path.split(['?', '#']).next().unwrap_or_default();
 
@@ -87,9 +91,26 @@ impl RepoSlug {
             let (name, _) = segments.get(at - 1)?;
             let (_, end) = segments.get(at + len - 1)?;
             let rest = path.get(*end..)?.trim_start_matches('/');
-            Some((RepoSlug::new(*owner, *name), read(rest)?))
+            let page = read(rest)?;
+            let site = authority.map(|authority| {
+                let prefix = segments[..at - 2].iter().map(|(seg, _)| *seg);
+                std::iter::once(authority).chain(prefix).collect::<Vec<_>>().join("/")
+            });
+            Some(WebPath { site, slug: RepoSlug::new(*owner, *name), page })
         })
     }
+}
+
+/// What [`RepoSlug::from_web_path`] reads out of a web page's URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPath<T> {
+    /// `host[:port][/subpath]`: the instance, with a subpath install's prefix and without the
+    /// scheme or any credentials. `None` for a path without scheme and host.
+    pub site: Option<String>,
+    /// The repository the page belongs to.
+    pub slug: RepoSlug,
+    /// What the caller's reader made of the path after the marker.
+    pub page: T,
 }
 
 /// Whether two owner, repository or user names are the same name to Gitea, which ignores case.
@@ -250,7 +271,7 @@ mod tests {
         let pulls = &["pulls", "pull"][..];
         let runs = &["actions/runs"][..];
         let parse = |url, markers| {
-            RepoSlug::from_web_path(url, markers, Some).map(|(slug, rest)| (slug.to_string(), rest))
+            RepoSlug::from_web_path(url, markers, Some).map(|w| (w.slug.to_string(), w.page))
         };
         let hit = |slug: &str, rest: &'static str| Some((slug.to_owned(), rest));
         assert_eq!(parse("https://h/o/r/pulls/42", pulls), hit("o/r", "42"));
@@ -276,9 +297,8 @@ mod tests {
     fn a_marker_that_is_also_a_name_is_passed_over_for_a_later_one() {
         let pulls = &["pulls", "pull"][..];
         let number = |rest: &str| rest.split('/').next()?.parse::<u32>().ok();
-        let parse = |url| {
-            RepoSlug::from_web_path(url, pulls, number).map(|(slug, n)| (slug.to_string(), n))
-        };
+        let parse =
+            |url| RepoSlug::from_web_path(url, pulls, number).map(|w| (w.slug.to_string(), w.page));
         let hit = |slug: &str, n| Some((slug.to_owned(), n));
         assert_eq!(parse("https://h/pull/pulls/pulls/3"), hit("pull/pulls", 3));
         assert_eq!(parse("/pull/pulls/pulls/3"), hit("pull/pulls", 3));
@@ -286,6 +306,16 @@ mod tests {
         assert_eq!(parse("https://h/gitea/o/pulls/pulls/3"), hit("o/pulls", 3));
         assert_eq!(parse("https://h/pulls/pull/pull/3"), hit("pulls/pull", 3));
         assert_eq!(parse("https://h/o/pulls/pulls"), None);
+    }
+
+    /// The instance a URL names is kept, subpath and port included, so a caller can tell a URL
+    /// on another instance from one on its own.
+    #[test]
+    fn a_web_path_keeps_the_instance_it_names() {
+        let site = |url| RepoSlug::from_web_path(url, &["pulls"], Some).and_then(|w| w.site);
+        assert_eq!(site("https://h/o/r/pulls/1").as_deref(), Some("h"));
+        assert_eq!(site("https://u:p@w@h:3000/sub/o/r/pulls/1").as_deref(), Some("h:3000/sub"));
+        assert_eq!(site("/o/r/pulls/1"), None);
     }
 
     #[test]

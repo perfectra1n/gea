@@ -27,7 +27,7 @@ pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
 pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::Refusal;
-pub use repo::{DefaultOwner, RepoArg};
+pub use repo::{DefaultOwner, RepoArg, refuse_other_host};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
 pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};

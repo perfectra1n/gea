@@ -418,7 +418,7 @@ impl CommentRef {
 /// The repository and number a pull request URL names.
 fn url_of(selector: &PrSelector) -> Option<(&RepoSlug, IssueIndex)> {
     match selector.named() {
-        PrRef::Url { slug, index } => Some((slug, *index)),
+        PrRef::Url { slug, index, .. } => Some((slug, *index)),
         PrRef::Number(_) | PrRef::Branch(_) => None,
     }
 }
@@ -462,7 +462,7 @@ pub(crate) fn targets(
         return Ok((url, refs));
     };
     let agrees = match chosen.named() {
-        PrRef::Url { slug, index } => Some((slug, *index)) == first,
+        PrRef::Url { slug, index, .. } => Some((slug, *index)) == first,
         PrRef::Number(index) => first.is_some_and(|(_, i)| i == *index),
         PrRef::Branch(_) => false,
     };
