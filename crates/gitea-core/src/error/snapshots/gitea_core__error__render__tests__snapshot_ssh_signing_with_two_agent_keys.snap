@@ -1,0 +1,14 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: "snap(ErrorKind::SshSigning\n{\n    host: \"git.example.org\".into(), key: \"ssh-agent\".into(), failure:\n    SignFailure::AgentKeyAmbiguous(vec![\"SHA256:aaaa\".into(),\n    \"SHA256:bbbb\".into(),]),\n}, RequestCtx::default())"
+---
+error: ssh-agent holds several keys; name one
+
+  host:       git.example.org
+  key:        ssh-agent
+  agent keys: SHA256:aaaa
+              SHA256:bbbb
+
+what to do:
+  name the key to sign with:
+  1. gea auth login --host git.example.org --ssh-agent-key SHA256:…

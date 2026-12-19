@@ -50,6 +50,8 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
     "x-gitea-otp",
     "cookie",
     "set-cookie",
+    // An HTTP signature authenticates its request until it expires.
+    "signature",
 ];
 
 /// Query parameter names whose values must never be printed.
@@ -368,6 +370,10 @@ pub fn is_sensitive_query(name: &str) -> bool {
 pub fn header_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
     if !is_sensitive_header(name) {
         return Cow::Borrowed(value);
+    }
+    // An HTTP signature has no scheme word: its first space falls inside the parameters.
+    if name.eq_ignore_ascii_case("signature") {
+        return Cow::Borrowed(MASK);
     }
     match value.split_once(' ') {
         Some((scheme, _)) if !scheme.is_empty() => Cow::Owned(format!("{scheme} {MASK}")),

@@ -164,6 +164,7 @@ impl std::error::Error for Error {
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
             | BasicAuthRefused { .. }
+            | SshSigning { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
@@ -322,6 +323,8 @@ pub enum CredentialKind {
     Pat,
     /// An OAuth2 access token. A JWT, and expires within the hour.
     Oauth2,
+    /// No token at all: the request was signed with an SSH key.
+    SshSignature,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +385,30 @@ pub enum Phase {
     Connect,
     Headers,
     Body,
+}
+
+/// Why a request could not be signed with an SSH key: a local problem, found before or while
+/// signing, each with its own way out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignFailure {
+    /// `$SSH_AUTH_SOCK` is unset, or nothing answers on it.
+    AgentUnavailable,
+    /// ssh-agent signing needs a Unix socket, which this platform has not.
+    AgentUnsupported,
+    /// The agent answered, but not with what was asked.
+    AgentRefused,
+    /// The agent holds no usable key, or not the one named.
+    KeyNotInAgent,
+    /// The agent holds several usable keys and none was named; their fingerprints.
+    AgentKeyAmbiguous(Vec<String>),
+    /// The key file is encrypted and nobody can be asked for its passphrase.
+    EncryptedKeyNoPrompt,
+    /// A key type Gitea does not verify (ECDSA, DSA, a security key); its name.
+    UnsupportedKeyType(String),
+    /// An RSA key file: gea signs RSA only through ssh-agent.
+    RsaFile,
+    /// The key file cannot be read or parsed, or its passphrase is wrong; why.
+    Unreadable(String),
 }
 
 /// Why the server refused a password, as opposed to rejecting it: each has its own way out.
@@ -918,6 +945,13 @@ pub enum ErrorKind {
     BasicAuthRefused {
         host: String,
         reason: BasicRefusal,
+    },
+    /// A request could not be signed with the login's SSH key (`key` is its path or
+    /// fingerprint); nothing was sent.
+    SshSigning {
+        host: String,
+        key: String,
+        failure: SignFailure,
     },
     KeyringUnavailable {
         cause: KeyringCause,
@@ -1475,6 +1509,7 @@ impl ErrorKind {
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
             | BasicAuthRefused { .. }
+            | SshSigning { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | OauthNotSupported { .. }
@@ -1619,6 +1654,7 @@ impl ErrorKind {
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
             | BasicAuthRefused { .. }
+            | SshSigning { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. } => true,
             // The instance not reached, or reached in a way gea refuses.

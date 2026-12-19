@@ -29,8 +29,8 @@ use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
     ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase,
-    RedirectRefusal, RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem,
-    TokenSource, UpgradeProblem, WarningFix,
+    RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SignFailure, StepFailure, TargetsPhase,
+    TlsProblem, TokenSource, UpgradeProblem, WarningFix,
 };
 use crate::http::InsecureSource;
 use crate::types::{RepoRef, RepoSlug};
@@ -418,6 +418,27 @@ pub fn headline(kind: &ErrorKind) -> String {
         TokenRejected { host, .. } => format!("{host} refused your token (HTTP 401)"),
         InsufficientScope { .. } => "token is missing a required scope (HTTP 403)".to_owned(),
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
+        SshSigning { failure, .. } => match failure {
+            SignFailure::AgentUnavailable => {
+                "ssh-agent is not running or cannot be reached".to_owned()
+            }
+            SignFailure::AgentUnsupported => {
+                "ssh-agent signing is not available on this system".to_owned()
+            }
+            SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
+            SignFailure::KeyNotInAgent => "ssh-agent does not hold that key".to_owned(),
+            SignFailure::AgentKeyAmbiguous(_) => {
+                "ssh-agent holds several keys; name one".to_owned()
+            }
+            SignFailure::EncryptedKeyNoPrompt => {
+                "the SSH key is encrypted and no passphrase can be asked for".to_owned()
+            }
+            SignFailure::UnsupportedKeyType(t) => {
+                format!("Gitea cannot verify a signature made with a {t} key")
+            }
+            SignFailure::RsaFile => "an RSA key signs requests only through ssh-agent".to_owned(),
+            SignFailure::Unreadable(_) => "the SSH key cannot be used".to_owned(),
+        },
         BasicAuthRefused { host, reason } => match reason {
             BasicRefusal::WebAuthnEnrolled => {
                 format!("{host} does not accept a password for an account with a security key")
@@ -1592,7 +1613,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::note(
                         "OAuth sessions lapse after about 30 days; a token made in the web UI does not.",
                     )),
-                _ => a
+                Some(CredentialKind::SshSignature) => a
+                    .todo(Line::text(
+                        "the server did not accept the request's SSH signature: the key is not on \
+                         this account, or this machine's clock is more than a few seconds off.",
+                    ))
+                    .todo(Line::step(1, "gea user key add ~/.ssh/id_ed25519.pub").and_text("  (with a working login)"))
+                    .todo(Line::step(2, format!("gea auth status --host {host}"))),
+                Some(CredentialKind::Pat) | None => a
                     .todo(Line::text(
                         "the token may be expired, revoked, or from another server.",
                     ))
@@ -1737,6 +1765,58 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, here(ctx, Some(host), "--otp 123456 <command>", None)).and_text("  (the current code)"))
             .todo(Line::step(2, format!("gea auth login --host {host}")).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
+
+        SshSigning { host, key, failure } => {
+            let a = if host.is_empty() { a } else { a.fact("host", host) };
+            let a = a.fact("key", key);
+            let login = |extra: &str| {
+                if host.is_empty() {
+                    format!("gea auth login {extra}")
+                } else {
+                    format!("gea auth login --host {host} {extra}")
+                }
+            };
+            match failure {
+                SignFailure::AgentUnavailable => a
+                    .todo(Line::text("start ssh-agent and add the key, then retry:"))
+                    .todo(Line::step(1, "eval \"$(ssh-agent)\" && ssh-add ~/.ssh/id_ed25519")),
+                SignFailure::AgentUnsupported => a
+                    .todo(Line::text("sign with an ed25519 key file instead:"))
+                    .todo(Line::step(1, login("--ssh-key ~/.ssh/id_ed25519"))),
+                SignFailure::AgentRefused => a
+                    .todo(Line::text("check that the agent still holds the key:"))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::KeyNotInAgent => a
+                    .todo(Line::text("add the key to the agent, or name one it holds:"))
+                    .todo(Line::step(1, "ssh-add -l").and_text("  (the keys it holds)"))
+                    .todo(Line::step(2, "ssh-add <key file>")),
+                SignFailure::AgentKeyAmbiguous(ids) => {
+                    let mut a = a;
+                    for (i, id) in ids.iter().enumerate() {
+                        a = if i == 0 { a.fact("agent keys", id) } else { a.cont(id.clone()) };
+                    }
+                    a.todo(Line::text("name the key to sign with:"))
+                        .todo(Line::step(1, login("--ssh-agent-key SHA256:…")))
+                }
+                SignFailure::EncryptedKeyNoPrompt => a
+                    .todo(Line::text("let ssh-agent hold the decrypted key, and sign through it:"))
+                    .todo(Line::step(1, "ssh-add <key file>"))
+                    .todo(Line::step(2, login("--ssh-agent-key"))),
+                SignFailure::UnsupportedKeyType(_) => a
+                    .todo(Line::text(
+                        "Gitea verifies only ed25519 and RSA signatures; use an ed25519 key, or an RSA key through ssh-agent.",
+                    ))
+                    .todo(Line::step(1, "ssh-keygen -t ed25519")),
+                SignFailure::RsaFile => a
+                    .todo(Line::text("add the key to ssh-agent and sign through it:"))
+                    .todo(Line::step(1, "ssh-add <key file>"))
+                    .todo(Line::step(2, login("--ssh-agent-key"))),
+                SignFailure::Unreadable(reason) => a
+                    .fact("reason", reason)
+                    .todo(Line::text("check the file, or log in again with another key:"))
+                    .todo(Line::step(1, login("--ssh-key <key file>"))),
+            }
+        }
 
         BasicAuthRefused { host, reason } => match reason {
             BasicRefusal::WebAuthnEnrolled => a
@@ -3072,6 +3152,7 @@ mod tests {
             InsufficientScope { .. } => "InsufficientScope",
             TwoFactorRequired { .. } => "TwoFactorRequired",
             BasicAuthRefused { .. } => "BasicAuthRefused",
+            SshSigning { .. } => "SshSigning",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
@@ -3333,6 +3414,11 @@ mod tests {
             BasicAuthRefused {
                 host: "git.example.org".into(),
                 reason: BasicRefusal::WebAuthnEnrolled,
+            },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "/home/u/.ssh/id_rsa".into(),
+                failure: SignFailure::RsaFile,
             },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
@@ -5310,6 +5396,21 @@ mod tests {
     fn snapshot_tls_verification_disabled() {
         insta::assert_snapshot!(snap(
             ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_ssh_signing_with_two_agent_keys() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::SshSigning {
+                host: "git.example.org".into(),
+                key: "ssh-agent".into(),
+                failure: SignFailure::AgentKeyAmbiguous(vec![
+                    "SHA256:aaaa".into(),
+                    "SHA256:bbbb".into(),
+                ]),
+            },
             RequestCtx::default()
         ));
     }
