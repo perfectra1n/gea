@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
@@ -799,7 +800,6 @@ fn left_behind(why: &str, repo: &RepoSlug, tag: &str) -> String {
 
 /// The command that deletes git tag `tag` from `repo`, quoted for pasting.
 fn delete_tag_command(repo: &RepoSlug, tag: &str) -> String {
-    use gitea_core::dry_run::shell_word;
     format!(
         "gea raw repo delete-tag {} {} {}",
         shell_word(&repo.owner),
@@ -858,7 +858,10 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         return Err(support::usage(format!(
             "{} already has an asset called {:?}; delete it first with `gea release \
              delete-asset {} {}`",
-            release.tag_name, a.new_name, release.tag_name, a.new_name
+            release.tag_name,
+            a.new_name.as_str(),
+            shell_word(&release.tag_name),
+            shell_word(a.new_name.as_str())
         )));
     }
     let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.to_string()) };
@@ -1654,7 +1657,11 @@ mod tests {
         };
         let e = edit_asset(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("already has an asset"), "{e}");
+        assert_eq!(
+            e.to_string(),
+            "v1.0.0 already has an asset called \"gea-x86_64.tar.gz\"; delete it first with \
+             `gea release delete-asset v1.0.0 gea-x86_64.tar.gz`"
+        );
         assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "no write was sent");
     }
 
