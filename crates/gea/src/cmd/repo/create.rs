@@ -274,7 +274,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
 /// `--source`, `--push` and `--clone`, in the only order that works.
 fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     rt.learn_instance_root(repo);
-    let url = remote_url(repo, args.protocol.resolve(rt));
+    let url = remote_url(repo, args.protocol.resolve(rt), rt.remote_target().ssh_host);
     if let Some(source) = &args.source {
         let git = rt.git_in(source);
         // Refusing here rather than running `git init` ourselves: `git init` in the wrong

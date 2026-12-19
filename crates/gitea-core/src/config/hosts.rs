@@ -30,6 +30,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::instance::{HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath};
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
+use crate::context::remote_url::RemoteTarget;
 use crate::error::{Error, ErrorKind, Result, local_failure, usage};
 use crate::http::connection::{load_identity, load_roots};
 use crate::types::Scope;
@@ -318,6 +319,10 @@ pub struct HostEntry {
 }
 
 impl HostEntry {
+    fn remote_target(&self) -> RemoteTarget<'_> {
+        RemoteTarget { key: &self.name, ssh_host: self.settings.ssh_host.as_ref() }
+    }
+
     /// Builds an entry from anything the user might type for `--host`: `git.example.org`,
     /// `localhost:3000`, `https://example.org/gitea`.
     pub fn from_input(input: &str) -> Result<Self> {
@@ -495,6 +500,18 @@ impl Hosts {
         self.data.hosts.iter().map(|h| h.name.clone()).collect()
     }
 
+    /// What a remote URL is matched against: every host with its `ssh_host`. The one way to
+    /// build the list [`crate::context::remote_url::resolve`] takes, so no caller forgets the
+    /// alias.
+    pub fn remote_targets(&self) -> Vec<RemoteTarget<'_>> {
+        self.data.hosts.iter().map(HostEntry::remote_target).collect()
+    }
+
+    /// [`Hosts::remote_targets`] for one host, or `None` when it is not configured.
+    pub fn remote_target(&self, key: &HostKey) -> Option<RemoteTarget<'_>> {
+        self.get(key).map(HostEntry::remote_target)
+    }
+
     /// The configured hosts as strings, for `UnknownHost { known }` — which exists so the
     /// error can suggest the host the user meant instead of just rejecting the one they typed.
     pub fn known(&self) -> Vec<String> {
@@ -640,6 +657,7 @@ impl Hosts {
                 settings.headers.set(value.parse::<HeaderSpec>()?);
             }
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
+            InstanceKey::SshHost => settings.ssh_host = Some(value.parse()?),
         }
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
@@ -674,6 +692,7 @@ impl Hosts {
             InstanceKey::Insecure => {
                 take(k, !std::mem::take(&mut settings.insecure).is_verify());
             }
+            InstanceKey::SshHost => take(k, settings.ssh_host.take().is_some()),
         }
         if !removed.is_empty() {
             self.dirty = true;

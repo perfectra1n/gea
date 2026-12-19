@@ -63,6 +63,8 @@ Instance settings live on the host's entry in hosts.toml and always need --host:
   headers      \"Name: value\" sent with every request; \"Name:\" removes one, and a
                value of $NAME is read from the environment each time
   insecure     true skips certificate checks for the instance (prefer ca_file)
+  ssh_host     the host[:port] or ~/.ssh/config alias the instance goes by in SSH
+               remotes, so git@ALIAS:owner/repo remotes resolve to it
 Files are checked when set and stored as absolute paths. Header values are
 never printed: `config get headers` shows <set>, or the $NAME they come from.
 
@@ -85,6 +87,7 @@ or hosts.toml, not config.toml.
   gea config set pager cat --host git.example.org     # only for that host
   gea config unset pager --host git.example.org
   gea config set ca_file ./corp-ca.pem --host git.internal
+  gea config set ssh_host work-forge --host git.example.org
   gea config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
   gea config set http_timeout 2m";
 

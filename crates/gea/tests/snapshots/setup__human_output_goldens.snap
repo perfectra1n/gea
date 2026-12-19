@@ -41,6 +41,7 @@ client_cert                default
 client_key                 default
 headers                    default
 insecure                   default
+ssh_host                   default
 
 == gea alias list
 NAME  EXPANSION

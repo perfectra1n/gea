@@ -21,6 +21,7 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::GitProtocol;
 use gitea_core::context::git::{CloneSpec, FetchSpec};
+use gitea_core::context::remote_url::with_ssh_host;
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::types::RepoSlug;
 use gitea_core::{ErrorKind, Result};
@@ -163,14 +164,15 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
     // wired into the directory the clone actually landed in — see `repo clone`, which does the
     // same for the same reason.
     let protocol = args.protocol.resolve(rt);
-    let url = remote_url(fork, protocol);
+    let ssh_host = rt.remote_target().ssh_host;
+    let url = remote_url(fork, protocol, ssh_host);
     let spec = CloneSpec::new(&url).into_dir(&fork.name);
     rt.learn_instance_root(fork);
     let dir = rt.git().clone_repo(&spec)?;
     let git = rt.git_in(&dir);
     let upstream = &args.upstream_name;
     if !git.remote_exists(upstream)? {
-        git.remote_add(upstream, &remote_url(source, protocol))?;
+        git.remote_add(upstream, &remote_url(source, protocol, ssh_host))?;
         if git.fetch(&FetchSpec::new(upstream).quiet()).is_err() {
             support::note(
                 rt.term(),
@@ -227,7 +229,7 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
     if git.remote_exists(name)? {
         support::note(rt.term(), &format!("remote {name} already exists; leaving it alone"));
     } else {
-        let url = remote_url(fork, protocol);
+        let url = remote_url(fork, protocol, rt.remote_target().ssh_host);
         git.remote_add(name, &url)?;
         support::note(rt.term(), &format!("added remote {name} -> {url}"));
     }
@@ -240,8 +242,13 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
 fn source_url(rt: &Runtime, source: &RepoSlug, protocol: GitProtocol) -> String {
     if protocol == GitProtocol::Ssh {
         // No API field to read here, so this is assembled: `git@<host>:<owner>/<name>.git` is the
-        // shape Gitea advertises, and `insteadOf` rules still get their say.
-        return format!("git@{}:{source}.git", rt.client().host());
+        // shape Gitea advertises, and `insteadOf` rules still get their say. An `ssh_host`
+        // names the host, as for every SSH remote gea writes.
+        let url = format!("git@{}:{source}.git", rt.client().host());
+        return match rt.remote_target().ssh_host {
+            Some(alias) => with_ssh_host(&url, alias).unwrap_or(url),
+            None => url,
+        };
     }
     crate::cmd::support::WebUrl::root(rt)
         .segment(&source.owner)

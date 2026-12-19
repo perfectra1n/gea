@@ -958,6 +958,45 @@ fn git_protocol_ssh_makes_clone_use_the_ssh_url() {
     assert!(!here.path().join(&repo.name).exists(), "a dry run cloned");
 }
 
+/// A checkout whose remote goes through an `~/.ssh/config` alias resolves once the instance's
+/// `ssh_host` names the alias. Only remote parsing is involved: no SSH connection is made.
+#[test]
+fn an_ssh_alias_remote_resolves_once_ssh_host_names_it() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["config set", "pr list"], hits: ["repoListPullRequests"]);
+
+    let repo = TestRepo::create_initialized(inst, "ssh-alias");
+    let work = Scratch::new("ssh-alias");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let alias_url = format!("git@work-forge:{}.git", repo.slug());
+    gea_itest::git(&dir, &["remote", "set-url", "origin", &alias_url]);
+
+    let cfg = Config::new("ssh-alias");
+    login(inst, &cfg, &inst.token);
+    // The host comes from hosts.toml and the checkout, not from the harness's GEA_HOST, which
+    // would skip remote resolution altogether. Empty counts as unset.
+    let mut env = cfg.env();
+    env.extend([("GEA_HOST", ""), ("GEA_TOKEN", "")]);
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let unknown = inst.gea_env(Path::new("."), &env, ["pr", "list", "--cwd", &cwd]);
+    unknown.assert_code(1, "gea pr list in a checkout on an unnamed SSH alias");
+    unknown.assert_says("work-forge");
+    unknown.assert_says("gea config set ssh_host work-forge --host");
+
+    inst.gea_env(
+        Path::new("."),
+        &env,
+        ["config", "set", "ssh_host", "work-forge", "--host", &inst.base_url],
+    )
+    .assert_ok("gea config set ssh_host");
+    let listed =
+        inst.gea_env(Path::new("."), &env, ["pr", "list", "--cwd", &cwd, "--json", "number"]);
+    listed.assert_ok("gea pr list once ssh_host names the alias");
+    assert_eq!(listed.json(), serde_json::json!([]), "{}", listed.stdout);
+}
+
 // ------------------------------------------------------------------------------------- alias
 
 /// The claim the whole alias feature makes: `gea alias set X '<command>'` then `gea X` runs that

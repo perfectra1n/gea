@@ -24,7 +24,7 @@ use crate::types::HttpTimeout;
 pub use hosts::{HostEntry, HostKey, Hosts, Login};
 pub use instance::{
     HeaderKey, HeaderSpec, HeaderValueSpec, Headers, Insecure, InstanceKey, InstanceSettings,
-    PemPath,
+    PemPath, SshHost,
 };
 pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Token};
 
