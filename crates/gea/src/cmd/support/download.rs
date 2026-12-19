@@ -1,0 +1,342 @@
+//! Writing what the server sends to disk: where each file goes, what to do about one already
+//! there, the progress bar, and unpacking a ZIP archive.
+//!
+//! Shared by `release download` and `run download`, so `-D`, `-O`, `--clobber` and
+//! `--skip-existing` mean the same on both, and so a name the server chose can never choose the
+//! directory: only its base name is used, and a ZIP entry that would land outside the directory
+//! is refused.
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use clap::Args as ClapArgs;
+use futures::StreamExt;
+use gitea_core::error::Result;
+use gitea_core::http::{ByteStream, Progress};
+
+use super::{Emit, size, usage};
+use crate::output::{self, Dest, Term};
+
+/// Where downloaded files go; flattened into each download command.
+#[derive(Debug, Clone, Default, ClapArgs)]
+pub struct Destination {
+    /// Directory to write into. Created if missing
+    #[arg(short = 'D', long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// Write to this file; '-' is stdout. Only with a single file
+    #[arg(short = 'O', value_name = "FILE")]
+    pub output: Option<String>,
+
+    /// Overwrite files that already exist
+    #[arg(long, conflicts_with = "skip_existing")]
+    pub clobber: bool,
+
+    /// Leave files that already exist alone
+    #[arg(long)]
+    pub skip_existing: bool,
+}
+
+/// What to do about a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    /// Nothing is there, or `--clobber` said to write over it.
+    Write,
+    /// Something is there and `--skip-existing` said to leave it.
+    Skip,
+}
+
+impl Destination {
+    /// `-D`, or the working directory. Created up front, so that a download of several files
+    /// does not fail on the second.
+    pub fn dir(&self) -> Result<PathBuf> {
+        let dir = self.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| usage(format!("-D/--dir {}: {e}", dir.display())))?;
+        Ok(dir)
+    }
+
+    /// Where a file the server named goes: `-O` wins, then `-D`, then the working directory.
+    ///
+    /// The server chose the name, so it must not be able to choose the *directory*: a file
+    /// called `../../.ssh/authorized_keys` would otherwise escape `-D`. Only its base name is
+    /// used.
+    pub fn file_for(&self, name: &str) -> Result<Dest> {
+        if let Some(out) = &self.output {
+            return Ok(if out == "-" { Dest::Stdout } else { Dest::File(PathBuf::from(out)) });
+        }
+        let base = Path::new(name)
+            .file_name()
+            .ok_or_else(|| usage(format!("{name:?} is not a usable file name")))?;
+        Ok(Dest::File(self.dir()?.join(base)))
+    }
+
+    /// What to do about `path`, which is about to be written: write it when it is new or
+    /// `--clobber` was given, skip it (saying so) with `--skip-existing`, refuse otherwise.
+    pub fn check(&self, path: &Path, term: &Term) -> Result<Existing> {
+        if !path.exists() {
+            return Ok(Existing::Write);
+        }
+        if self.skip_existing {
+            super::note(term, &format!("{} exists; skipping", path.display()));
+            return Ok(Existing::Skip);
+        }
+        if self.clobber {
+            return Ok(Existing::Write);
+        }
+        Err(usage(format!(
+            "{} already exists; pass --clobber to overwrite it or --skip-existing to leave it \
+             alone",
+            path.display()
+        )))
+    }
+
+    /// [`Self::check`] for a destination that may be stdout, which always takes the bytes.
+    pub fn check_dest(&self, dest: &Dest, term: &Term) -> Result<Existing> {
+        match dest {
+            Dest::Stdout => Ok(Existing::Write),
+            Dest::File(path) => self.check(path, term),
+        }
+    }
+}
+
+/// A progress bar on stderr, drawn only on a terminal: into a pipe it would become thousands of
+/// carriage-return-separated lines in a CI log, and on stderr it leaves `--json` on stdout
+/// parseable while it runs.
+pub struct ProgressBar(Option<indicatif::ProgressBar>);
+
+impl ProgressBar {
+    /// A bar for `name`, `total` bytes long when that is known, else a spinner.
+    pub fn new(term: &Term, name: &str, total: Option<u64>) -> Self {
+        if !term.tty {
+            return Self(None);
+        }
+        let bar = match total {
+            Some(n) => indicatif::ProgressBar::new(n),
+            // An unknown length (a stream) gets a spinner rather than a bar that never fills.
+            None => indicatif::ProgressBar::new_spinner(),
+        };
+        bar.set_style(
+            indicatif::ProgressStyle::with_template(
+                "{msg} {bar:30} {bytes}/{total_bytes} {bytes_per_sec}",
+            )
+            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
+        );
+        bar.set_message(name.to_owned());
+        Self(Some(bar))
+    }
+
+    /// A [`Progress`] that drives the bar. Safe to hand to the client either way: with no bar
+    /// the callback is absent and the client's counter is the only cost.
+    pub fn hook(&self) -> Progress {
+        match &self.0 {
+            None => Progress::new(),
+            Some(bar) => {
+                let bar = bar.clone();
+                Progress::new().with_callback(move |sent, total| {
+                    if let Some(t) = total {
+                        bar.set_length(t);
+                    }
+                    bar.set_position(sent);
+                })
+            }
+        }
+    }
+
+    /// Move the bar to `sent` of `total`.
+    pub fn set(&self, sent: u64, total: Option<u64>) {
+        if let Some(bar) = &self.0 {
+            if let Some(t) = total {
+                bar.set_length(t);
+            }
+            bar.set_position(sent);
+        }
+    }
+
+    /// Take the bar off the screen.
+    pub fn finish(&self) {
+        if let Some(bar) = &self.0 {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+/// Copy a byte stream to its destination, refusing to put binary on a terminal.
+///
+/// The guard runs **before the first byte is written**: a few kilobytes of a tarball interpreted
+/// as terminal input can leave a session needing `reset`. `--force` overrides it, and a pipe or a
+/// file never triggers it.
+pub async fn write_stream(
+    mime: &str,
+    body: &mut ByteStream,
+    dest: &Dest,
+    term: &Term,
+    force: bool,
+    bar: &ProgressBar,
+) -> Result<u64> {
+    output::guard_binary(mime, term, dest, force)?;
+    let mut sink = output::open_dest(dest)?;
+    let mut total = 0u64;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        total += chunk.len() as u64;
+        sink.write_all(&chunk)?;
+        bar.set(total, None);
+    }
+    sink.flush()?;
+    Ok(total)
+}
+
+/// A whole body in memory, for an archive that has to be read before it can be unpacked.
+pub async fn read_all(body: &mut ByteStream, bar: &ProgressBar) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = body.next().await {
+        buf.extend_from_slice(&chunk?);
+        bar.set(buf.len() as u64, None);
+    }
+    Ok(buf)
+}
+
+/// Say what was written: `Downloaded ./x.tgz (1.5 MiB)` on stdout for a file, a note on stderr
+/// for stdout (whose bytes *are* the output), and nothing under machine output, which has no
+/// document to give.
+pub fn report_written(
+    emit: &mut Emit,
+    term: &Term,
+    dest: &Dest,
+    name: &str,
+    bytes: u64,
+) -> Result<()> {
+    let human = size::human(i64::try_from(bytes).unwrap_or(i64::MAX));
+    match dest {
+        Dest::Stdout => {
+            super::note(term, &format!("wrote {human} of {name} to stdout"));
+            Ok(())
+        }
+        Dest::File(_) if emit.machine() => Ok(()),
+        Dest::File(path) => emit.text(&format!("Downloaded {} ({human})\n", path.display())),
+    }
+}
+
+/// Unpack a ZIP archive held in memory into `dir`, which is created; the files written, in
+/// archive order.
+///
+/// Every entry's path is checked before anything is written: one that is absolute or climbs
+/// out with `..` would let whoever produced the archive write anywhere the user can, so the
+/// whole archive is refused. Files already there follow `existing` (`--clobber`,
+/// `--skip-existing`).
+pub fn extract_zip(
+    bytes: &[u8],
+    dir: &Path,
+    existing: &Destination,
+    term: &Term,
+) -> Result<Vec<PathBuf>> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
+    let mut entries = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
+        let Some(inside) = entry.enclosed_name() else {
+            return Err(usage(format!(
+                "the archive holds {:?}, which would be written outside {}; nothing was \
+                 extracted",
+                entry.name(),
+                dir.display()
+            )));
+        };
+        entries.push((i, inside, entry.is_dir()));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| usage(format!("{}: {e}", dir.display())))?;
+    let mut written = Vec::new();
+    for (i, inside, is_dir) in entries {
+        let path = dir.join(inside);
+        if is_dir {
+            std::fs::create_dir_all(&path)?;
+            continue;
+        }
+        if existing.check(&path, term)? == Existing::Skip {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
+        let mut contents = Vec::new();
+        entry.read_to_end(&mut contents).map_err(|e| bad_archive(&e))?;
+        let mut sink = output::open_dest(&Dest::File(path.clone()))?;
+        sink.write_all(&contents)?;
+        sink.flush()?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+fn bad_archive(e: &dyn std::fmt::Display) -> gitea_core::Error {
+    usage(format!("the ZIP archive could not be read: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An archive holding `entries` (`(name, contents)`), stored uncompressed.
+    pub(crate) fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut w = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, contents) in entries {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(contents.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn an_archive_is_extracted_under_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = zip_of(&[("a.txt", "one"), ("sub/b.txt", "two")]);
+        let written =
+            extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped()).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(std::fs::read_to_string(tmp.path().join("sub/b.txt")).unwrap(), "two");
+    }
+
+    /// The security test: an entry named `../x` would write outside `-D`. Nothing is written.
+    #[test]
+    fn extract_refuses_an_entry_that_escapes_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let bytes = zip_of(&[("fine.txt", "ok"), ("../escaped.txt", "owned")]);
+        let err = extract_zip(&bytes, &dir, &Destination::default(), &Term::piped()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("outside"), "{err}");
+        assert!(!tmp.path().join("escaped.txt").exists());
+        assert!(!dir.join("fine.txt").exists(), "checked before anything is written");
+    }
+
+    #[test]
+    fn an_existing_file_is_refused_unless_clobbered_or_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = zip_of(&[("a.txt", "new")]);
+        let piped = Term::piped();
+        extract_zip(&bytes, tmp.path(), &Destination::default(), &piped).unwrap();
+        let again = extract_zip(&bytes, tmp.path(), &Destination::default(), &piped);
+        assert_eq!(again.unwrap_err().exit_code(), 2);
+        let skip = Destination { skip_existing: true, ..Destination::default() };
+        assert!(extract_zip(&bytes, tmp.path(), &skip, &piped).unwrap().is_empty());
+        let clobber = Destination { clobber: true, ..Destination::default() };
+        assert_eq!(extract_zip(&bytes, tmp.path(), &clobber, &piped).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_server_name_cannot_choose_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = Destination { dir: Some(tmp.path().to_owned()), ..Destination::default() };
+        let Dest::File(path) = dest.file_for("../../.ssh/authorized_keys").unwrap() else {
+            panic!("a file")
+        };
+        assert_eq!(path, tmp.path().join("authorized_keys"));
+    }
+}

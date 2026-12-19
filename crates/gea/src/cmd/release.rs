@@ -21,13 +21,12 @@
 //! Downloads therefore go to `Attachment.browser_download_url`, which is under the instance's
 //! *web* root. See [`web_get`] for how that is reached, and for what should replace it.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_core::error::{Error, Result};
-use gitea_core::http::{Accept, Part, Progress, Request};
+use gitea_core::http::{Accept, Part, Request};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
 use gitea_core::types::{CommitSha, RepoSlug};
@@ -36,12 +35,13 @@ use gitea_model::{Attachment, Release};
 use crate::args::YesArg;
 use crate::cmd::issue::shared::{self, Cx, ReleasePatch};
 use crate::cmd::support;
+use crate::cmd::support::download::{self, Destination, Existing, ProgressBar};
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
-use crate::output::{self, Dest, Table, Term};
+use crate::output::{Dest, Table, Term};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -235,21 +235,8 @@ pub struct DownloadArgs {
     #[arg(short = 'A', long, value_name = "FORMAT", value_enum)]
     pub archive: Option<Archive>,
 
-    /// Directory to write into. Created if missing
-    #[arg(short = 'D', long, value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-
-    /// Write to this file; '-' is stdout. Only with a single asset
-    #[arg(short = 'O', value_name = "FILE")]
-    pub output: Option<String>,
-
-    /// Overwrite files that already exist
-    #[arg(long, conflicts_with = "skip_existing")]
-    pub clobber: bool,
-
-    /// Leave files that already exist alone
-    #[arg(long)]
-    pub skip_existing: bool,
+    #[command(flatten)]
+    pub dest: Destination,
 }
 
 /// The two archive formats Gitea serves for a tag.
@@ -708,8 +695,7 @@ async fn upload_one(
             .await?;
     }
 
-    let bar =
-        ProgressBar::for_upload(&cx.term, &name, std::fs::metadata(path).ok().map(|m| m.len()));
+    let bar = ProgressBar::new(&cx.term, &name, std::fs::metadata(path).ok().map(|m| m.len()));
     let progress = bar.hook();
     let part = Part::file("attachment", path.to_path_buf()).with_filename(name.clone());
     let query = gitea_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(&name);
@@ -728,66 +714,6 @@ async fn upload_one(
         .await;
     bar.finish();
     result
-}
-
-/// An `indicatif` bar on a terminal, and nothing at all otherwise.
-///
-/// A progress bar drawn into a pipe becomes thousands of carriage-return-separated lines in a CI
-/// log, so this is a no-op unless stdout is a terminal. It also draws to **stderr**, so
-/// `gea release upload … --json` stays parseable while the bar is running.
-struct ProgressBar(Option<indicatif::ProgressBar>);
-
-impl ProgressBar {
-    fn for_upload(term: &Term, name: &str, total: Option<u64>) -> Self {
-        if !term.tty {
-            return Self(None);
-        }
-        let bar = match total {
-            Some(n) => indicatif::ProgressBar::new(n),
-            // An unknown length (a stream) gets a spinner rather than a bar that never fills.
-            None => indicatif::ProgressBar::new_spinner(),
-        };
-        bar.set_style(
-            indicatif::ProgressStyle::with_template(
-                "{msg} {bar:30} {bytes}/{total_bytes} {bytes_per_sec}",
-            )
-            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
-        );
-        bar.set_message(name.to_owned());
-        Self(Some(bar))
-    }
-
-    /// A [`Progress`] that drives the bar. Safe to hand to the client either way: with no bar
-    /// the callback is absent and the client's counter is the only cost.
-    fn hook(&self) -> Progress {
-        match &self.0 {
-            None => Progress::new(),
-            Some(bar) => {
-                let bar = bar.clone();
-                Progress::new().with_callback(move |sent, total| {
-                    if let Some(t) = total {
-                        bar.set_length(t);
-                    }
-                    bar.set_position(sent);
-                })
-            }
-        }
-    }
-
-    fn set(&self, sent: u64, total: Option<u64>) {
-        if let Some(bar) = &self.0 {
-            if let Some(t) = total {
-                bar.set_length(t);
-            }
-            bar.set_position(sent);
-        }
-    }
-
-    fn finish(&self) {
-        if let Some(bar) = &self.0 {
-            bar.finish_and_clear();
-        }
-    }
 }
 
 // ------------------------------------------------------------------------------ download
@@ -824,7 +750,7 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
             if names.is_empty() { "none".to_owned() } else { names.join(", ") }
         )));
     }
-    if a.output.is_some() && wanted.len() > 1 {
+    if a.dest.output.is_some() && wanted.len() > 1 {
         return Err(support::usage(format!(
             "-O writes one file, and {} assets matched; use -D/--dir, or narrow -p/--pattern",
             wanted.len()
@@ -832,19 +758,9 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
     }
 
     for asset in wanted {
-        let dest = destination(a, &asset.name)?;
-        if let Some(path) = existing_path(&dest) {
-            if a.skip_existing {
-                support::note(&cx.term, &format!("{} exists; skipping", path.display()));
-                continue;
-            }
-            if !a.clobber {
-                return Err(support::usage(format!(
-                    "{} already exists; pass --clobber to overwrite it or --skip-existing to \
-                     leave it alone",
-                    path.display()
-                )));
-            }
+        let dest = a.dest.file_for(&asset.name)?;
+        if a.dest.check_dest(&dest, &cx.term)? == Existing::Skip {
+            continue;
         }
         stream_to(
             cx,
@@ -868,50 +784,20 @@ async fn download_archive(
     // `{tag}.zip` / `{tag}.tar.gz` — the format is part of the path, and this is one of the few
     // API routes that answers with bytes rather than JSON.
     let name = format!("{}.{}", a.target.tag, format.suffix());
-    let dest = destination(a, &name)?;
-    if let Some(path) = existing_path(&dest) {
-        if a.skip_existing {
-            support::note(&cx.term, &format!("{} exists; skipping", path.display()));
-            return Ok(());
-        }
-        if !a.clobber {
-            return Err(support::usage(format!(
-                "{} already exists; pass --clobber to overwrite it",
-                path.display()
-            )));
-        }
+    let dest = a.dest.file_for(&name)?;
+    if a.dest.check_dest(&dest, &cx.term)? == Existing::Skip {
+        return Ok(());
     }
 
     let (mime, mut body) =
         cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name, &Default::default()).await?;
-    let bar = ProgressBar::for_upload(&cx.term, &name, None);
-    let written = write_stream(mime.as_str(), &mut body, &dest, cx, globals, &bar).await?;
+    let bar = ProgressBar::new(&cx.term, &name, None);
+    let written =
+        download::write_stream(mime.as_str(), &mut body, &dest, &cx.term, globals.force, &bar)
+            .await?;
     bar.finish();
-    report_written(cx, &dest, &name, written)
-}
-
-/// Where one asset goes: `-O` wins, then `-D`, then the working directory.
-fn destination(a: &DownloadArgs, name: &str) -> Result<Dest> {
-    if let Some(out) = &a.output {
-        return Ok(if out == "-" { Dest::Stdout } else { Dest::File(PathBuf::from(out)) });
-    }
-    let dir = a.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    // Created up front so that a whole multi-asset download does not fail on the second file.
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| support::usage(format!("-D/--dir {}: {e}", dir.display())))?;
-    // The server chose the name, so it must not be able to choose the *directory*: an asset
-    // called `../../.ssh/authorized_keys` would otherwise escape `-D`.
-    let base = Path::new(name).file_name().ok_or_else(|| {
-        support::usage(format!("the asset name {name:?} is not a usable file name"))
-    })?;
-    Ok(Dest::File(dir.join(base)))
-}
-
-fn existing_path(dest: &Dest) -> Option<PathBuf> {
-    match dest {
-        Dest::File(p) if p.exists() => Some(p.clone()),
-        _ => None,
-    }
+    let term = cx.term;
+    download::report_written(&mut cx.emit, &term, &dest, &name, written)
 }
 
 async fn stream_to(
@@ -923,55 +809,12 @@ async fn stream_to(
     globals: &GlobalOpts,
 ) -> Result<()> {
     let (mime, mut body) = web_get(cx, url).await?;
-    let bar = ProgressBar::for_upload(&cx.term, name, size);
-    let written = write_stream(&mime, &mut body, dest, cx, globals, &bar).await?;
+    let bar = ProgressBar::new(&cx.term, name, size);
+    let written =
+        download::write_stream(&mime, &mut body, dest, &cx.term, globals.force, &bar).await?;
     bar.finish();
-    report_written(cx, dest, name, written)
-}
-
-/// Copy a byte stream to its destination, refusing to put binary on a terminal.
-///
-/// The guard runs **before the first byte is written**: a few kilobytes of a tarball interpreted
-/// as terminal input can leave a session needing `reset`. `--force` overrides it, and a pipe or a
-/// file never triggers it.
-async fn write_stream(
-    mime: &str,
-    body: &mut gitea_core::http::ByteStream,
-    dest: &Dest,
-    cx: &Cx,
-    globals: &GlobalOpts,
-    bar: &ProgressBar,
-) -> Result<u64> {
-    output::guard_binary(mime, &cx.term, dest, globals.force)?;
-    let mut sink = output::open_dest(dest)?;
-    let mut total = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        total += chunk.len() as u64;
-        sink.write_all(&chunk)?;
-        bar.set(total, None);
-    }
-    sink.flush()?;
-    Ok(total)
-}
-
-fn report_written(cx: &mut Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
-    match dest {
-        // Nothing on stdout: the bytes *are* the output, and a "wrote N bytes" line would be
-        // appended to the file the user is piping into.
-        Dest::Stdout => {
-            support::note(
-                &cx.term,
-                &format!("wrote {} of {name} to stdout", human_size(bytes as i64)),
-            );
-            Ok(())
-        }
-        // Under machine output there is no document to give, so nothing at all.
-        Dest::File(_) if cx.emit.machine() => Ok(()),
-        Dest::File(path) => {
-            cx.emit.text(&format!("Downloaded {} ({})\n", path.display(), human_size(bytes as i64)))
-        }
-    }
+    let term = cx.term;
+    download::report_written(&mut cx.emit, &term, dest, name, written)
 }
 
 /// GET an absolute URL under the instance's **web** root rather than its API root.
@@ -1295,10 +1138,12 @@ mod tests {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             pattern: Vec::from(["checksums*".to_owned()]),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            dest: Destination {
+                dir: Some(dir.path().to_path_buf()),
+                output: None,
+                clobber: false,
+                skip_existing: false,
+            },
         };
         download(&mut cx, &globals, &args).await.unwrap();
 
@@ -1376,10 +1221,7 @@ mod tests {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             pattern: Vec::from(["*.deb".to_owned()]),
             archive: None,
-            dir: None,
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            dest: Destination { dir: None, output: None, clobber: false, skip_existing: false },
         };
         let e = download(&mut cx, &globals, &args).await.unwrap_err();
         assert!(e.to_string().contains("checksums.txt"), "{e}");
@@ -1404,10 +1246,12 @@ mod tests {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             pattern: Vec::new(),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: true,
-            skip_existing: false,
+            dest: Destination {
+                dir: Some(dir.path().to_path_buf()),
+                output: None,
+                clobber: true,
+                skip_existing: false,
+            },
         };
         download(&mut cx, &globals, &args).await.unwrap();
         for name in ["gea-x86_64.tar.gz", "checksums.txt"] {
@@ -1425,12 +1269,14 @@ mod tests {
             target: TagArgs { tag: "v1".to_owned() },
             pattern: Vec::new(),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            dest: Destination {
+                dir: Some(dir.path().to_path_buf()),
+                output: None,
+                clobber: false,
+                skip_existing: false,
+            },
         };
-        let dest = destination(&args, "../../etc/passwd").unwrap();
+        let dest = args.dest.file_for("../../etc/passwd").unwrap();
         assert_eq!(dest, Dest::File(dir.path().join("passwd")));
     }
 
@@ -1440,12 +1286,14 @@ mod tests {
             target: TagArgs { tag: "v1".to_owned() },
             pattern: Vec::new(),
             archive: None,
-            dir: None,
-            output: Some("-".to_owned()),
-            clobber: false,
-            skip_existing: false,
+            dest: Destination {
+                dir: None,
+                output: Some("-".to_owned()),
+                clobber: false,
+                skip_existing: false,
+            },
         };
-        assert_eq!(destination(&args, "x.tgz").unwrap(), Dest::Stdout);
+        assert_eq!(args.dest.file_for("x.tgz").unwrap(), Dest::Stdout);
     }
 
     #[test]

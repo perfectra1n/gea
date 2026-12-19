@@ -39,6 +39,7 @@ bytes.workspace = true
 # `gea upgrade` verifies its download. Already linked through gitea-core, which uses it for
 # OAuth PKCE, so this names an existing dependency rather than adding one.
 sha2.workspace = true
+zip.workspace = true
 
 jaq-core.workspace = true
 jaq-json.workspace = true
