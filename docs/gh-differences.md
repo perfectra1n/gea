@@ -22,6 +22,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `GEA_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after gea's settings; see 10 below |
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
+| accounts, teams, keys | none | `admin user`, `team`, `user gpg-key verify` | Edits merge, the owners team is guarded, passwords come from files; see 12 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -167,7 +168,7 @@ An empty list is success, exactly as in `gh`: `gea pr list --json number` on a r
 These come from the official Gitea CLI (`gt`), so a script written for it carries over.
 
 - **`--dry-run` is global and stops at the first write.** `gh` has `--dry-run` on a handful of commands, each implemented separately. In `gea` the API client and the `git` runner withhold every write, so any command can be previewed; the command stops at its first write, because the steps after it usually depend on the server's answer (the number of the pull request it would have created). The report is printed and the exit code is 0. Commands whose effect is local — `config set`, `auth login`, `upgrade`, `release download`, `browse` — refuse `--dry-run` rather than pretending. For a single `gea raw` operation, `--dry-run` describes the request and sends nothing at all, reads included.
-- **`--page N`** shows the Nth slice of `--limit` items, counted by items rather than by the server's pages (Gitea clamps page sizes, so its page 3 is not the same items on every instance). The lists that take it: `issue list`, `label list`, `milestone list`, `milestone issues`, `release list`, `org list`, `org member list`, `pr list`, `repo list`, `webhook list`, `deploy-key list`, `block list`, `reaction list`, and `admin user list`, `admin org list`, `admin email search`, `admin cron list`, `admin adopt list`. `pr list` and `repo list` count their pages in the rows that pass their client-side filters, so `--page 1` is what the list shows without `--page`. Lists that do not support it refuse it.
+- **`--page N`** shows the Nth slice of `--limit` items, counted by items rather than by the server's pages (Gitea clamps page sizes, so its page 3 is not the same items on every instance). The lists that take it: `issue list`, `label list`, `milestone list`, `milestone issues`, `release list`, `org list`, `org member list`, `pr list`, `repo list`, `webhook list`, `deploy-key list`, `block list`, `reaction list`, and `admin user list`, `admin user key list`, `admin org list`, `admin email search`, `admin cron list`, `admin adopt list`. `pr list` and `repo list` count their pages in the rows that pass their client-side filters, so `--page 1` is what the list shows without `--page`. Lists that do not support it refuse it.
 - **`--csv FIELDS`** writes the `--json` fields as CSV.
 - **`--no-input`** never prompts and never opens an editor; a missing value is a usage error naming its flag. `GEA_PROMPT_DISABLED` does the same from the environment.
 - **`--cwd DIR`** runs git in DIR: the checkout is found there, and a path that names a checkout (the directory `repo clone` or `repo fork --clone` clones into, `pr checkout --worktree`, `repo create --source`) is relative to it. Files a command reads or writes (`-F file`, `--output`) stay relative to the shell's directory.
@@ -188,3 +189,16 @@ And several groups have no GitHub counterpart to copy from, so their shape is `g
 `gh` has `--paginate` on `gh api` only; its lists take `-L` and nothing else. In `gea`, `--paginate` and `--limit` are global and every porcelain list honours them, so `gea issue list --paginate` shows the whole collection and `--limit N` stops after N, exactly as they do for `gea api`.
 
 `-w/--web` (and `gea browse`) opens a browser only when stdout is a terminal, and then detached, so `gea` returns at once. In a pipe it prints the URL instead: `gea pr view 42 --web | pbcopy` copies the address, and a script never starts a browser nobody is looking at.
+
+## 12. Accounts, teams and keys: what `gea` asks and refuses
+
+`gh` has no account administration, teams or GPG verification commands; these are `gea`'s own, and where they differ from what the API would let you do, it is on purpose:
+
+- **Verbs.** Another account's SSH keys are `gea admin user key list|add|delete`, matching `gea user ssh-key`. Badges are attached and detached, so `gea admin user badge list|add|remove`, like `org member add|remove`. A badge cannot be created through the API; `add` with an unknown slug keeps Gitea's error and says badges are made in the site administration UI.
+- **`admin user rename` asks first** (`--yes` off a terminal): the account's repositories move with it, and the confirmation says how many.
+- **Passwords from a file.** `admin user create` and `edit` take `--password-file FILE`, of which only the first line is the password, so a file written by `echo` works; `--password-file -` reads one line of stdin. `--password` still works but lands in shell history, and says so. `create` with neither asks twice on a terminal, or reads one piped line.
+- **`team edit --unit` merges.** `--unit repo.code=write` changes that unit and leaves the others at their levels; `--unit repo.wiki=none` takes one away. A bare `--unit repo.code` takes `--permission`'s level. Units are checked before anything is sent: an unknown unit, `admin` as a unit's level (it is `--permission admin`), or `write` on an external tracker or wiki (they can at most be read) is a usage error.
+- **The owners team is guarded.** Changing its permission, units, repository access or name, deleting it, and `team repo remove` on it are refused before any request, with no override: Gitea ignores access changes to that team and finds it by name, so the alternatives are a silent no-op or an organization without owners. Its description can be edited.
+- **`org member publicize|conceal`** default to your own membership. Only the member, an owner of the organization or a site administrator may change it, and a refusal says so.
+- **Keys are viewed by id or by name**: `user ssh-key view` takes an id or a title, `user gpg-key view` an id or the GPG key id, matched ignoring case with an exact match winning.
+- **`user gpg-key token` and `verify`** prove a GPG key is yours in one pipe: `gea user gpg-key token | gpg -a --default-key KEY-ID --detach-sig | gea user gpg-key verify KEY-ID -`.
