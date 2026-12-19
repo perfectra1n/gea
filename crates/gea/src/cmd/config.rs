@@ -1,18 +1,21 @@
-//! `gea config` — read and write `config.toml`.
+//! `gea config` — read and write preferences (`config.toml`) and instance settings (on the
+//! host's entry in `hosts.toml`).
 //!
-//! The key set is [`gitea_core::config::KEYS`], not a list maintained here. That matters twice:
+//! The key set is [`gitea_core::config::Key`], not a list maintained here. That matters twice:
 //! an unknown key is rejected with the real list rather than a guess, and a key added to
 //! `gitea-core` becomes settable with no edit to this file.
 //!
-//! `--host` selects a per-host override. Reads prefer the override and fall back to the top-level
-//! value, which is what makes `editor` global while `pager` differs for one slow instance.
+//! `--host` selects a per-host preference override, and names the instance an instance setting
+//! belongs to. Reads of a preference prefer the override and fall back to the top-level value,
+//! which is what makes `editor` global while `pager` differs for one slow instance.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_core::config::{Config, HostKey, KEYS};
+use gitea_core::config::{Config, HostKey, Hosts, InstanceKey, Key, PrefKey};
 use gitea_core::error::Result;
 use serde_json::{Value, json};
 
 use super::auth::common::{self};
+use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
@@ -20,11 +23,11 @@ use crate::output::{Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields for `config list`.
 pub(crate) const FIELDS: &[FieldSpec] = &[
-    FieldSpec { name: "key", kind: FieldKind::Str, doc: "preference name" },
+    FieldSpec { name: "key", kind: FieldKind::Str, doc: "setting name" },
     FieldSpec { name: "value", kind: FieldKind::Str, doc: "effective value, default included" },
     FieldSpec {
         name: "source",
-        kind: FieldKind::Enum(&["host", "config", "default"]),
+        kind: FieldKind::Enum(&["host", "config", "instance", "default"]),
         doc: "where the effective value came from",
     },
 ];
@@ -39,8 +42,26 @@ pub struct Args {
 const LONG_HELP: &str = "\
 Read and write gea configuration.
 
-`config get` prints the stored value, or nothing if unset. `config list` includes
-defaults. Use --host for host-specific settings.
+Preferences live in config.toml: browser, color, credential_store, editor,
+http_timeout, oauth_client_id, pager, prompt. Each may be set globally or, with
+--host, for one instance only.
+
+Instance settings live on the host's entry in hosts.toml and always need --host:
+  ca_file      PEM CA certificate(s) to trust for the instance
+  client_cert  PEM client certificate, for an instance that requires one
+  client_key   unencrypted PEM key for client_cert (default: inside client_cert)
+  headers      \"Name: value\" sent with every request; \"Name:\" removes one, and a
+               value of $NAME is read from the environment each time
+  insecure     true skips certificate checks for the instance (prefer ca_file)
+Files are checked when set and stored as absolute paths. Header values are
+never printed: `config get headers` shows <set>, or the $NAME they come from.
+
+http_timeout is how long a connection may stall, waiting for the next byte,
+before a request fails: 30s, 2m, or 0 for no limit (the default). A transfer
+that keeps moving is never cut off.
+
+`config get` prints the stored value, or nothing if unset. `config list`
+includes defaults, and with --host the instance settings too.
 
 Manage aliases with `gea alias`. Tokens are stored separately in the keyring
 or hosts.toml, not config.toml.
@@ -49,11 +70,14 @@ or hosts.toml, not config.toml.
   gea config get editor
   gea config set editor 'code --wait'
   gea config set pager cat --host git.example.org     # only for that host
-  gea config unset pager --host git.example.org";
+  gea config unset pager --host git.example.org
+  gea config set ca_file ./corp-ca.pem --host git.internal
+  gea config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
+  gea config set http_timeout 2m";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Print one key's stored value
+    /// Print one key's stored value (--json adds where it comes from)
     Get(GetArgs),
     /// Set one key
     Set(SetArgs),
@@ -65,26 +89,56 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct GetArgs {
-    #[arg(value_name = "KEY")]
-    pub key: String,
+    #[arg(value_name = "KEY", value_parser = KeyParser, hide_possible_values = true)]
+    pub key: Key,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct SetArgs {
-    #[arg(value_name = "KEY")]
-    pub key: String,
+    #[arg(value_name = "KEY", value_parser = KeyParser, hide_possible_values = true)]
+    pub key: Key,
     #[arg(value_name = "VALUE")]
     pub value: String,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct UnsetArgs {
-    #[arg(value_name = "KEY")]
-    pub key: String,
+    #[arg(value_name = "KEY", value_parser = KeyParser, hide_possible_values = true)]
+    pub key: Key,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {}
+
+/// The KEY parser: [`Key`]'s refusal, which lists every key, as gea's usage error.
+fn key(s: &str) -> std::result::Result<Key, Refusal> {
+    s.parse().map_err(|e: gitea_core::Error| Refusal::new(e.to_string()))
+}
+
+/// [`key`], offering every key's name for completion. The help describes them in prose, so the
+/// list is hidden there.
+#[derive(Debug, Clone, Copy)]
+struct KeyParser;
+
+impl clap::builder::TypedValueParser for KeyParser {
+    type Value = Key;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> std::result::Result<Key, clap::Error> {
+        let parse: fn(&str) -> std::result::Result<Key, Refusal> = key;
+        parse.parse_ref(cmd, arg, value)
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(Key::all().map(|k| clap::builder::PossibleValue::new(k.as_str()))))
+    }
+}
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     match &args.command {
@@ -92,6 +146,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Set(a) => set(globals, a),
         Cmd::Unset(a) => unset(globals, a),
         Cmd::List(a) => list(globals, a),
+    }
+}
+
+/// Where a value came from: the `source` field of `config list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A per-host preference override in `config.toml`.
+    Host,
+    /// A top-level preference in `config.toml`.
+    Config,
+    /// An instance setting in `hosts.toml`.
+    Instance,
+    /// Nothing is stored; the documented default applies.
+    Default,
+}
+
+impl Source {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Config => "config",
+            Self::Instance => "instance",
+            Self::Default => "default",
+        }
     }
 }
 
@@ -108,60 +186,116 @@ fn host_of(globals: &GlobalOpts) -> Result<Option<String>> {
     }
 }
 
-/// A key, checked against [`KEYS`].
-///
-/// `Config::set` validates on the way in, but `Config::get` deliberately does not — it is also the
-/// path `gea` itself reads through. So `config get` and `config unset` check here, and the message
-/// lists the whole vocabulary: a user who mistyped `credentials_store` needs to see
-/// `credential_store`, not merely to be told they are wrong.
-fn checked_key(key: &str) -> Result<&str> {
-    if KEYS.contains(&key) {
-        return Ok(key);
+/// The configured host an instance setting belongs to: `--host` is required, and must name a host
+/// `hosts.toml` has.
+fn instance_host(globals: &GlobalOpts, key: InstanceKey, hosts: &Hosts) -> Result<HostKey> {
+    let Some(given) = globals.host.as_deref() else {
+        let known = hosts.known();
+        let configured = if known.is_empty() { "none yet".to_owned() } else { known.join(", ") };
+        return Err(support::usage(format!(
+            "{key} is an instance setting; name the instance with --host <HOST> (configured: \
+             {configured})"
+        )));
+    };
+    hosts.resolve_host(Some(given), common::env())
+}
+
+fn load_hosts(config: &Config) -> Result<Hosts> {
+    let mut hosts = Hosts::load_at(&config.hosts_path())?;
+    for kind in hosts.take_warnings() {
+        common::warn(&kind);
     }
-    Err(support::usage(format!(
-        "unknown config key {key:?}; the keys gea recognises are: {}",
-        KEYS.join(", ")
-    )))
+    Ok(hosts)
 }
 
 fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
-    let key = checked_key(args.key.trim())?;
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
+        return Ok(());
+    };
     let config = Config::load(common::env())?;
-    let host = host_of(globals)?;
-    // An unset key prints an empty line, not the default: see the group's `--help`.
-    Emit::plain(globals).line(&config.get(host.as_deref(), key).unwrap_or_default())
+    let (value, source) = match args.key {
+        Key::Pref(k) => {
+            let host = host_of(globals)?;
+            let value = config.get(host.as_deref(), k.as_str());
+            (value, pref_source(&config, host.as_deref(), k.as_str()))
+        }
+        Key::Instance(k) => {
+            let hosts = load_hosts(&config)?;
+            let host = instance_host(globals, k, &hosts)?;
+            let value = hosts.instance_get(&host, k);
+            let source = if value.is_some() { Source::Instance } else { Source::Default };
+            (value, source)
+        }
+    };
+    // An unset key prints an empty line, not the default: see the group's `--help`. The JSON
+    // view says so through `source`.
+    let value = value.unwrap_or_default();
+    let doc = json!({ "key": args.key.as_str(), "value": value, "source": source.as_str() });
+    emit.bind(&Term::detect()).one_text(&doc, |_| format!("{value}\n"))
 }
 
 fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
-    let mut config = Config::load(common::env())?;
-    let host = host_of(globals)?;
-    // `Config::set` owns both the key check and the value vocabulary, so `config set prompt off`
-    // fails naming `enabled`/`disabled` instead of being silently ignored forever.
-    config.set(host.as_deref(), args.key.trim(), args.value.trim())?;
-    config.save()?;
-
+    let config = Config::load(common::env())?;
     let term = Term::detect();
+    match args.key {
+        Key::Pref(k) => set_pref(globals, config, k, args.value.trim(), &term),
+        Key::Instance(k) => {
+            let mut hosts = load_hosts(&config)?;
+            let host = instance_host(globals, k, &hosts)?;
+            // Files the user names resolve against the shell's directory, not `--cwd`.
+            let cwd = std::env::current_dir()?;
+            hosts.instance_set(&host, k, &args.value, &cwd)?;
+            hosts.save()?;
+            support::note(&term, &format!("{k} set for {host}"));
+            Ok(())
+        }
+    }
+}
+
+fn set_pref(
+    globals: &GlobalOpts,
+    mut config: Config,
+    key: PrefKey,
+    value: &str,
+    term: &Term,
+) -> Result<()> {
+    let host = host_of(globals)?;
+    // `Config::set` owns the value vocabulary, so `config set prompt off` fails naming
+    // `enabled`/`disabled` instead of being silently ignored forever.
+    config.set(host.as_deref(), key.as_str(), value)?;
+    config.save()?;
     match &host {
-        Some(h) => support::note(&term, &format!("{} set for {h}", args.key.trim())),
-        None => support::note(&term, &format!("{} set", args.key.trim())),
+        Some(h) => support::note(term, &format!("{key} set for {h}")),
+        None => support::note(term, &format!("{key} set")),
     }
     Ok(())
 }
 
 fn unset(globals: &GlobalOpts, args: &UnsetArgs) -> Result<()> {
-    let key = checked_key(args.key.trim())?;
     let mut config = Config::load(common::env())?;
-    let host = host_of(globals)?;
-    let removed = config.unset(host.as_deref(), key)?;
-    if removed {
-        config.save()?;
-    }
     let term = Term::detect();
-    if removed {
-        support::note(&term, &format!("{key} unset"));
-    } else {
+    let removed: Vec<&'static str> = match args.key {
+        Key::Pref(k) => {
+            let removed = config.unset(host_of(globals)?.as_deref(), k.as_str())?;
+            if removed {
+                config.save()?;
+            }
+            if removed { vec![k.as_str()] } else { Vec::new() }
+        }
+        Key::Instance(k) => {
+            let mut hosts = load_hosts(&config)?;
+            let host = instance_host(globals, k, &hosts)?;
+            let removed = hosts.instance_unset(&host, k)?;
+            hosts.save_if_dirty()?;
+            removed.iter().map(|k| k.as_str()).collect()
+        }
+    };
+    if removed.is_empty() {
         // Not an error: `config unset` in a provisioning script must be idempotent.
-        support::note(&term, &format!("{key} is not set"));
+        support::note(&term, &format!("{} is not set", args.key));
+    } else {
+        // `client_cert` takes `client_key` with it; say so rather than leave it to be found.
+        support::note(&term, &format!("{} unset", removed.join(" and ")));
     }
     Ok(())
 }
@@ -187,37 +321,61 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
         ));
     }
 
-    let rows = rows(&config, host.as_deref());
+    let mut rows = rows(&config, host.as_deref());
+    // Instance settings have no meaning without an instance, so they are listed only for one
+    // that is configured; per-host preferences may be listed for any host.
+    if let Some(h) = &host {
+        let hosts = load_hosts(&config)?;
+        let key = HostKey::parse(h)?;
+        if hosts.contains(&key) {
+            rows.extend(instance_rows(&hosts, &key));
+        }
+    }
     let payload = Value::Array(
-        rows.iter().map(|(k, v, s)| json!({ "key": k, "value": v, "source": s })).collect(),
+        rows.iter()
+            .map(|(k, v, s)| json!({ "key": k, "value": v, "source": s.as_str() }))
+            .collect(),
     );
     emit.bind(&term).value(payload, |table| {
         table.headers(["KEY", "VALUE", "SOURCE"]);
         for (k, v, s) in &rows {
-            table.row([k.as_str(), v.as_str(), s]);
+            table.row([k.as_str(), v.as_str(), s.as_str()]);
         }
     })
 }
 
-/// Every recognized key with its effective value and where that value came from.
+/// Every preference with its effective value and where that value came from.
 ///
 /// `source` is the part `Config::list` cannot tell you and the part a user actually wants: "why is
 /// my pager `cat`?" is answered by `host`, and "why is my editor `vi` when I set it?" by
 /// `default`.
-fn rows(config: &Config, host: Option<&str>) -> Vec<(String, String, &'static str)> {
+fn rows(config: &Config, host: Option<&str>) -> Vec<(String, String, Source)> {
     config
         .list(host)
         .into_iter()
-        .map(|(key, value)| {
-            let source = if host.is_some_and(|h| config.get(Some(h), key) != config.get(None, key))
-            {
-                "host"
-            } else if config.get(None, key).is_some() {
-                "config"
-            } else {
-                "default"
-            };
-            (key.to_owned(), value, source)
+        .map(|(key, value)| (key.to_owned(), value, pref_source(config, host, key)))
+        .collect()
+}
+
+/// Where preference `key`'s effective value comes from. Shared by `get` and `list`, so the two
+/// cannot disagree.
+fn pref_source(config: &Config, host: Option<&str>, key: &str) -> Source {
+    if host.is_some_and(|h| config.get(Some(h), key) != config.get(None, key)) {
+        Source::Host
+    } else if config.get(None, key).is_some() {
+        Source::Config
+    } else {
+        Source::Default
+    }
+}
+
+/// Every instance setting of `host`: `instance` when set, else `default` with an empty value.
+fn instance_rows(hosts: &Hosts, host: &HostKey) -> Vec<(String, String, Source)> {
+    InstanceKey::ALL
+        .iter()
+        .map(|&k| match hosts.instance_get(host, k) {
+            Some(v) => (k.as_str().to_owned(), v, Source::Instance),
+            None => (k.as_str().to_owned(), String::new(), Source::Default),
         })
         .collect()
 }
@@ -231,12 +389,12 @@ mod tests {
     /// `credential-store`.
     #[test]
     fn an_unknown_key_is_refused_with_the_whole_list() {
-        let e = checked_key("credentials_store").unwrap_err();
+        let e = gitea_core::Error::from(key("credentials_store").unwrap_err());
         assert_eq!(e.exit_code(), 2);
-        for key in KEYS {
-            assert!(e.to_string().contains(key), "{key} missing from: {e}");
+        for k in Key::all() {
+            assert!(e.to_string().contains(k.as_str()), "{k} missing from: {e}");
         }
-        assert!(checked_key("credential_store").is_ok());
+        assert_eq!(key("credential_store").unwrap(), Key::Pref(PrefKey::CredentialStore));
     }
 
     /// Bug this prevents: writing a per-host override under the spelling the user typed, so
@@ -257,24 +415,49 @@ mod tests {
         config.set(None, "editor", "hx").unwrap();
         config.set(Some("git.example.org"), "pager", "cat").unwrap();
 
-        let by_key = |host: Option<&str>, want: &str| -> (String, &'static str) {
+        let by_key = |host: Option<&str>, want: &str| -> (String, Source) {
             rows(&config, host)
                 .into_iter()
                 .find(|(k, _, _)| k == want)
                 .map(|(_, v, s)| (v, s))
                 .expect("every recognized key is listed")
         };
-        assert_eq!(by_key(None, "editor"), ("hx".to_owned(), "config"));
-        assert_eq!(by_key(Some("git.example.org"), "pager"), ("cat".to_owned(), "host"));
+        assert_eq!(by_key(None, "editor"), ("hx".to_owned(), Source::Config));
+        assert_eq!(by_key(Some("git.example.org"), "pager"), ("cat".to_owned(), Source::Host));
         // Not set anywhere: `prompt` still lists, with its documented default.
-        assert_eq!(by_key(None, "prompt"), ("enabled".to_owned(), "default"));
+        assert_eq!(by_key(None, "prompt"), ("enabled".to_owned(), Source::Default));
+    }
+
+    #[test]
+    fn list_with_host_shows_instance_rows_with_source_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hosts = Hosts::empty_at(&dir.path().join("hosts.toml"));
+        let key = hosts.add_host("git.example.org").unwrap().name.clone();
+        hosts.instance_set(&key, InstanceKey::Headers, "X-A: secret", dir.path()).unwrap();
+        let rows = instance_rows(&hosts, &key);
+        assert_eq!(rows.len(), InstanceKey::ALL.len());
+        let headers = rows.iter().find(|(k, _, _)| k == "headers").unwrap();
+        assert_eq!((headers.1.as_str(), headers.2), ("x-a: <set>", Source::Instance));
+        let ca = rows.iter().find(|(k, _, _)| k == "ca_file").unwrap();
+        assert_eq!((ca.1.as_str(), ca.2), ("", Source::Default));
+    }
+
+    #[test]
+    fn an_instance_key_without_host_names_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hosts = Hosts::empty_at(&dir.path().join("hosts.toml"));
+        hosts.add_host("a.example").unwrap();
+        let e = instance_host(&GlobalOpts::default(), InstanceKey::CaFile, &hosts).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let msg = e.to_string();
+        assert!(msg.contains("--host") && msg.contains("a.example"), "{msg}");
     }
 
     /// Bug this prevents: `config list`'s `--json` field table drifting from the object it emits,
     /// so `--json source` rejects a field the payload has.
     #[test]
     fn the_json_row_emits_exactly_the_declared_fields() {
-        let v = json!({ "key": "editor", "value": "hx", "source": "config" });
+        let v = json!({ "key": "editor", "value": "hx", "source": Source::Config.as_str() });
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         let declared: Vec<&str> = FIELDS.iter().map(|f| f.name).collect();
         assert_eq!(keys, declared);

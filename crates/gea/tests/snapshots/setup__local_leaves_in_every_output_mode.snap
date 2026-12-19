@@ -20,7 +20,7 @@ expansion
 -> Some(0)
 
 == gea config list --json key,value
-[{"key":"browser","value":""},{"key":"color","value":"auto"},{"key":"credential_store","value":"keyring"},{"key":"editor","value":"hx"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"enabled"}]
+[{"key":"browser","value":""},{"key":"color","value":"auto"},{"key":"credential_store","value":"keyring"},{"key":"editor","value":"hx"},{"key":"http_timeout","value":"none"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"enabled"}]
 -> Some(0)
 
 == gea config list --jq .[0].key
@@ -37,8 +37,8 @@ source
 hx
 -> Some(0)
 
-== gea config get editor --json x
-hx
+== gea config get editor --json value,source
+{"value":"hx","source":"config"}
 -> Some(0)
 
 == gea auth status --json

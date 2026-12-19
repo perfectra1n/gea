@@ -587,6 +587,99 @@ fn config_set_rejects_a_value_outside_a_keys_vocabulary() {
         .stderr(contains("enabled"));
 }
 
+/// The TLS fixtures gitea-core's tests use: a test CA and a client certificate with its key.
+fn tls_fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../gitea-core/tests/fixtures/tls").join(name)
+}
+
+/// Bug this prevents: a CA path stored relative to wherever `config set` ran, so it stops
+/// resolving from any other directory, or hosts.toml left readable by other accounts.
+#[test]
+fn set_ca_file_stores_an_absolute_path_in_hosts_toml_at_0600() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let cwd = tmp();
+    std::fs::copy(tls_fixture("ca.pem"), cwd.path().join("ca.pem")).unwrap();
+    cmd(dir.path())
+        .current_dir(cwd.path())
+        .args(["config", "set", "ca_file", "ca.pem", "--host", "localhost:1"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    let want = cwd.path().join("ca.pem");
+    assert!(text.contains(&format!("ca_file = {:?}", want.display().to_string())), "{text}");
+    assert!(text.contains(PLANTED_TOKEN), "the login survives: {text}");
+    #[cfg(unix)]
+    assert_eq!(mode_of(&dir.path().join("hosts.toml")), 0o600);
+    let out = cmd(dir.path())
+        .args(["config", "get", "ca_file", "--host", "localhost:1", "--json", "value,source"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "instance");
+    assert_eq!(v["value"], want.display().to_string());
+}
+
+#[test]
+fn instance_settings_are_checked_when_set() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+    let junk = dir.path().join("junk.pem");
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", junk.to_str().unwrap(), "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("ca_file"));
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", "/x.pem"])
+        .assert()
+        .code(2)
+        .stderr(contains("--host"))
+        .stderr(contains("localhost:1"));
+    let key = tls_fixture("client.key");
+    cmd(dir.path())
+        .args(["config", "set", "client_key", key.to_str().unwrap(), "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("client_cert"));
+    cmd(dir.path())
+        .args(["config", "set", "headers", "Authorization: x", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("login"));
+}
+
+#[test]
+fn unsetting_client_cert_clears_client_key_and_headers_print_masked() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let set = |key: &str, value: &str| {
+        cmd(dir.path())
+            .args(["config", "set", key, value, "--host", "localhost:1"])
+            .assert()
+            .success();
+    };
+    set("client_cert", tls_fixture("client.pem").to_str().unwrap());
+    set("client_key", tls_fixture("client.key").to_str().unwrap());
+    set("headers", "X-Secret: hunter2");
+    set("headers", "X-Ref: $SOME_VAR");
+    let out = cmd(dir.path())
+        .args(["config", "get", "headers", "--host", "localhost:1"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(shown, "x-ref: $SOME_VAR\nx-secret: <set>\n");
+    let out = cmd(dir.path()).args(["config", "list", "--host", "localhost:1"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+    cmd(dir.path())
+        .args(["config", "unset", "client_cert", "--host", "localhost:1"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!text.contains("client_key"), "{text}");
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `gea alias set X '<command>'` then `gea X`.
@@ -794,7 +887,7 @@ fn local_leaves_in_every_output_mode() {
         &["config", "list", "--jq", ".[0].key"][..],
         &["config", "list", "--json"][..],
         &["config", "get", "editor"][..],
-        &["config", "get", "editor", "--json", "x"][..],
+        &["config", "get", "editor", "--json", "value,source"][..],
         &["auth", "status", "--json"][..],
         &["auth", "status", "--jq", ".[].login"][..],
         &["auth", "token", "--jq", "."][..],

@@ -19,6 +19,7 @@ browser                    default
 color             auto     default
 credential_store  keyring  default
 editor            hx       config
+http_timeout      none     default
 oauth_client_id            default
 pager                      default
 prompt            enabled  default
@@ -29,9 +30,15 @@ browser                    default
 color             auto     default
 credential_store  keyring  default
 editor            hx       config
+http_timeout      none     default
 oauth_client_id            default
 pager             cat      host
 prompt            enabled  default
+ca_file                    default
+client_cert                default
+client_key                 default
+headers                    default
+insecure                   default
 
 == gea alias list
 NAME  EXPANSION
