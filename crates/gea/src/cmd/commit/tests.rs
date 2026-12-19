@@ -599,3 +599,21 @@ fn compare_names_the_missing_side() {
     assert!(err.to_string().contains("gone"), "{err}");
     assert!(!err.to_string().contains("main...gone"), "{err}");
 }
+
+/// `commit diff` takes `pr diff`'s filters and summaries: one `diff_view`, two leaves.
+#[test]
+fn commit_diff_takes_the_same_filters() {
+    let fake = fake(&green());
+    let (result, out) =
+        t::run_captured(&["commit", "diff", SHA, "--name-status"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(out, "M\tx\n");
+    let (result, out) =
+        t::run_captured(&["commit", "diff", SHA, "--exclude", "x"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(out, "", "the only file is excluded");
+    let err = crate::cli::command()
+        .try_get_matches_from(["gea", "commit", "diff", SHA, "--patch", "--stat"])
+        .expect_err("a patch has no per-file summary");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+}

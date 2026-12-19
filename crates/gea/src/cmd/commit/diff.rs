@@ -5,7 +5,7 @@ use gitea_core::error::Result;
 
 use super::target;
 use crate::args::RevArg;
-use crate::cmd::diff_view::{self, Dest, DiffKind};
+use crate::cmd::diff_view::{self, Dest, DiffFilterArgs, DiffKind};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -21,8 +21,11 @@ without caret notation or color, so it applies with git am. A piped --patch is d
 a diff, because a pipe often ends on a terminal.
 Color is controlled by the global --color option.
 
+--path, --exclude, --name-only, --name-status and --stat work as in `gea pr diff`.
+
   gea commit diff
   gea commit diff f36d1a7
+  gea commit diff f36d1a7 --path docs/ --name-status
   gea commit diff v1.2.0 --patch --output v1.2.0.patch
   gea commit diff main --color always | less -R")]
 pub struct Args {
@@ -34,6 +37,9 @@ pub struct Args {
     /// or --allow-escape-sequences; elsewhere it is defanged
     #[arg(long)]
     pub patch: bool,
+
+    #[command(flatten)]
+    pub filter: DiffFilterArgs,
 
     /// Print escape sequences in the diff verbatim. See this command's help for why you would not
     #[arg(long)]
@@ -56,7 +62,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     let body = api
         .commit_diff_bytes(&rev.slug.owner, &rev.slug.name, rev.sha.as_str(), kind.route())
         .await?;
-    let out =
-        diff_view::for_output(&body, rt.term(), kind, Dest::of(globals), a.allow_escape_sequences);
+    let out = diff_view::for_output(
+        &body,
+        &a.filter,
+        rt.term(),
+        kind,
+        Dest::of(globals),
+        a.allow_escape_sequences,
+    );
     emit.render_text(|w| w.write_all(&out))
 }

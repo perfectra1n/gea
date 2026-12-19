@@ -13,6 +13,7 @@ pub mod actions;
 pub mod color;
 pub mod dotenv;
 pub mod duration;
+pub mod glob;
 pub mod merge_style;
 pub mod open_enum;
 pub mod principal;
@@ -36,6 +37,7 @@ pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter, Verdic
 pub use color::ColorEdit;
 pub use dotenv::{DotEnv, Entry, parse_dotenv};
 pub use duration::MirrorInterval;
+pub use glob::PathGlob;
 pub use merge_style::MergeStyleUnit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use principal::{Principal, TeamRef};
