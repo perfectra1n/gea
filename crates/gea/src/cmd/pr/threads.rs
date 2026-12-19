@@ -162,9 +162,9 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         let [target] = checked.refs.as_slice() else {
             return Err(support::usage("a reply answers one comment; pass --to once"));
         };
+        checked.in_repo(&rt, globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
-        checked.in_repo(&found)?;
 
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
@@ -256,9 +256,9 @@ fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Resul
         let named = targets(args.pr.as_deref(), &args.comments, "--comment")?;
         let rt = Runtime::new(globals)?;
         let checked = named.on(rt.host())?;
+        checked.in_repo(&rt, globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
-        checked.in_repo(&found)?;
         let targets = checked.refs;
         let threads = load(&api, &found.slug, found.index()).await?;
 
@@ -478,22 +478,29 @@ pub(crate) struct Checked {
     /// The comments, in the order given.
     pub refs: Vec<CommentRef>,
     /// The repository a comment URL names when the pull request was given by number, which
-    /// [`Checked::in_repo`] holds against the repository the number resolved in.
+    /// [`Checked::in_repo`] holds against the repository the number is resolved in.
     comment_repo: Option<(RepoSlug, IssueIndex)>,
 }
 
 impl Checked {
     /// A usage error unless the comment URLs, when the pull request was given by number, are in
-    /// `found`'s repository. The number agrees with the URL's, but a number is resolved in the
-    /// repository the command works on (`-R` or the checkout), which need not be the URL's; the
-    /// comment ids would then be looked up, and written to, on a different pull request. Called
-    /// before any write.
-    pub(crate) fn in_repo(&self, found: &common::Found) -> Result<()> {
+    /// the repository the number is resolved in: the one the command works on (`-R` or the
+    /// checkout), which need not be the URL's. The number agrees with the URL's, but the comment
+    /// ids would then be looked up, and written to, on a different pull request. Needs no
+    /// request, so it is called before the pull request is looked up.
+    pub(crate) fn in_repo(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
         match &self.comment_repo {
-            Some((slug, index)) if !slug.same_repo(&found.slug) => Err(support::usage(format!(
-                "the comment URL is on {slug}#{index}, but pull request #{index} was looked up \
-                 in {}; pass the comment URL alone, or -R {slug}",
-                found.slug
+            Some(_) => self.in_slug(&rt.repo(globals)?.slug),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Checked::in_repo`], for a number resolved in `here`.
+    fn in_slug(&self, here: &RepoSlug) -> Result<()> {
+        match &self.comment_repo {
+            Some((slug, index)) if !slug.same_repo(here) => Err(support::usage(format!(
+                "the comment URL is on {slug}#{index}, but pull request #{index} is looked up \
+                 in {here}; pass the comment URL alone, or -R {slug}"
             ))),
             Some(_) | None => Ok(()),
         }
@@ -512,7 +519,7 @@ impl Named {
     /// agree would take a lookup, and passing both is never needed.
     ///
     /// A number next to a comment URL is held to the URL's repository too, by
-    /// [`Checked::in_repo`] once the number is resolved.
+    /// [`Checked::in_repo`] before the number is looked up.
     pub(crate) fn on(self, host: &HostKey) -> Result<Checked> {
         let Self { selector, refs } = self;
         let mut urls = Vec::new();
@@ -883,14 +890,12 @@ mod tests {
         let checked = targets(Some("1"), &strings(&[url]), "--comment")
             .and_then(|n| n.on(&HostKey::parse("h").expect("a host")))
             .expect("the numbers agree");
-        let found = |owner: &str, name: &str| common::Found {
-            slug: RepoSlug::new(owner, name),
-            pr: gitea_model::PullRequest::default(),
-        };
-        let e = checked.in_repo(&found("o", "r")).unwrap_err();
+        let e = checked.in_slug(&RepoSlug::new("o", "r")).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("-R them/proj"), "{e}");
-        checked.in_repo(&found("Them", "PROJ")).expect("the same repository, as Gitea compares");
+        checked
+            .in_slug(&RepoSlug::new("Them", "PROJ"))
+            .expect("the same repository, as Gitea compares");
 
         let pr = r#"{"number":1,"html_url":"https://forge.test/o/r/pulls/1"}"#;
         for argv in [
@@ -920,9 +925,9 @@ mod tests {
             let e = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
             assert!(e.to_string().contains("-R them/proj"), "{argv:?}: {e}");
-            let writes: Vec<_> =
-                fake.calls().into_iter().filter(|c| c.method.as_str() != "GET").collect();
-            assert!(writes.is_empty(), "{argv:?} wrote {writes:?}");
+            // The repository a number resolves in is known without asking the server, so the
+            // refusal costs no request at all.
+            assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
         }
     }
 
