@@ -14,7 +14,7 @@ use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::diff_view::{keeps_escapes, render, sanitize};
+use crate::cmd::diff_view::{DiffKind, for_output, sanitize};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -25,7 +25,8 @@ Show a pull request diff.
 
 Terminal escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
-A --patch that is piped or redirected is written byte for byte, so it applies with git am.
+A --patch that is piped, redirected or saved with --output is written without caret notation
+or color, so it applies with git am.
 Color is controlled by the global --color option.
 
   gea pr diff
@@ -79,20 +80,20 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if args.binary {
         query = query.with_binary(true);
     }
-    let kind = if args.patch { "patch" } else { "diff" };
+    let kind = DiffKind::from_patch_flag(args.patch);
     let text = api
         .repo()
         .download_pull_diff_or_patch(
             &found.slug.owner,
             &found.slug.name,
             found.index(),
-            kind,
+            kind.route(),
             &query,
         )
         .await?;
 
-    let keep = keeps_escapes(args.allow_escape_sequences, args.patch, rt.term());
-    emit.text(&render(&text, rt.term(), keep))
+    let off_terminal = !rt.term().tty || globals.output.is_some();
+    emit.text(&for_output(&text, rt.term(), kind, off_terminal, args.allow_escape_sequences))
 }
 
 #[cfg(test)]
