@@ -47,6 +47,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt as _;
 use gitea_client::Api;
 use gitea_core::dry_run::shell_word;
+use gitea_core::error::render::Command;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::http::{Body, Method, RootPath, Source};
 use gitea_model::Package;
@@ -1119,8 +1120,21 @@ async fn upload(
                         defang_line(&file.name)
                     )),
                     held => {
+                        // Another file now under that name: rerunning cannot store this one.
+                        let next = if held == Held::Different || e.ctx.status == Some(409) {
+                            Rerun::Futile
+                        } else {
+                            Rerun::Converges
+                        };
                         let e = upload_failed(api, e, &reach, &target, file, held).await;
-                        return Err(partly_uploaded(e, &target, &done, &to_send[i..], &reach));
+                        return Err(partly_uploaded(
+                            e,
+                            &target,
+                            &done,
+                            &to_send[i..],
+                            &reach,
+                            next,
+                        ));
                     }
                 }
             }
@@ -1213,7 +1227,8 @@ async fn token_works(api: &Api) -> bool {
 /// A failure after some files are in the version: a version cannot be changed, so the user is
 /// told exactly what it now holds, why the next file failed (with that error's request, hint and
 /// exit code), and the command that uploads the rest — which skips anything already stored, so
-/// running it converges. Before anything is in the version, the failure is reported as it is.
+/// running it converges (unless `next` says it cannot, when no retry is printed). Before anything
+/// is in the version, the failure is reported as it is.
 ///
 /// `reach` is [`support::reach_args`], so the retry reaches the same instance as the same user.
 fn partly_uploaded(
@@ -1222,20 +1237,15 @@ fn partly_uploaded(
     done: &[String],
     rest: &[&Upload],
     reach: &str,
+    next: Rerun,
 ) -> Error {
     let ([failed, ..], false) = (rest, done.is_empty()) else { return e };
-    let retry = gitea_core::error::render::Command::new("package upload")
-        .operand(&defang_line(target.name))
-        .operand(&defang_line(target.version));
-    // A path starting with `-` puts `--` before the operands, so it is not read as a flag.
-    let retry = rest
-        .iter()
-        .fold(retry, |cmd, file| cmd.operand(&file.path.display().to_string()))
-        .flag_value("--owner", &defang_line(target.owner));
-    // `reach` is already a run of quoted flags.
-    let retry = match reach.trim_start() {
-        "" => retry,
-        flags => retry.flag(flags),
+    let retry = match next {
+        // The failed step's own hint (a new version, or delete this one) is the way on.
+        Rerun::Futile => Vec::new(),
+        Rerun::Converges => {
+            vec![upload_command(target, rest, reach).into()]
+        }
     };
     Error::new(ErrorKind::PartlyDone {
         what: format!(
@@ -1249,8 +1259,35 @@ fn partly_uploaded(
             format!("upload {}", defang_line(&failed.name)),
             gitea_core::error::StepFailure::from(&e),
         )],
-        retry: vec![retry.into()],
+        retry,
     })
+}
+
+/// `gea package upload` of `files` to `target`, ready to paste; `reach` is
+/// [`support::reach_args`]. A path starting with `-` puts `--` before the operands, so it is not
+/// read as a flag.
+fn upload_command(target: &Target<'_>, files: &[&Upload], reach: &str) -> Command {
+    let cmd = Command::new("package upload")
+        .operand(&defang_line(target.name))
+        .operand(&defang_line(target.version));
+    let cmd = files
+        .iter()
+        .fold(cmd, |cmd, f| cmd.operand(&f.path.display().to_string()))
+        .flag_value("--owner", &defang_line(target.owner));
+    // `reach` is already a run of quoted flags.
+    match reach.trim_start() {
+        "" => cmd,
+        flags => cmd.flag(flags),
+    }
+}
+
+/// Whether running the upload again for the files left can finish the version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rerun {
+    /// A transient failure: the rerun skips what is stored and sends the rest.
+    Converges,
+    /// Another file is now under the failed one's name, so a rerun is refused the same way.
+    Futile,
 }
 
 /// A file the version already holds: packages are immutable, so the answer is a new version.
@@ -2492,6 +2529,33 @@ mod whole_package {
         assert!(retry.starts_with("gea package upload tool 1.0 "), "{retry}");
         assert!(retry.contains("b.bin") && retry.contains("--owner acme"), "{retry}");
         assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin").len(), 1);
+    }
+
+    /// A 409 after one file is stored: another file is under that name now, so no retry is
+    /// printed (it would be refused the same way); the step's own hint is the way on.
+    #[test]
+    fn a_partial_409_prints_no_futile_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin", Canned::new(201));
+        let fake = t::on(
+            fake,
+            "PUT",
+            "/api/packages/acme/generic/tool/1.0/b.bin",
+            Canned::json(409, r#"{"message":"package file already exists"}"#),
+        );
+        let (result, _) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        let ErrorKind::PartlyDone { retry, failed, .. } = err.kind() else { panic!("{err:?}") };
+        assert!(retry.is_empty(), "{retry:?}");
+        assert!(failed[0].1.reason.contains("immutable"), "{failed:?}");
     }
 
     /// A refusal partway keeps its hint: a 413 after one file is stored still says why.
