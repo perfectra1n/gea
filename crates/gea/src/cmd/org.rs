@@ -222,8 +222,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
-            Cmd::Member(MemberCmd::Publicize(a)) => member_visibility(rt, &api, a, true).await,
-            Cmd::Member(MemberCmd::Conceal(a)) => member_visibility(rt, &api, a, false).await,
+            Cmd::Member(MemberCmd::Publicize(a)) => {
+                member_visibility(rt, &api, a, true, &support::reach_args(globals)).await
+            }
+            Cmd::Member(MemberCmd::Conceal(a)) => {
+                member_visibility(rt, &api, a, false, &support::reach_args(globals)).await
+            }
         }
     })
 }
@@ -448,6 +452,7 @@ async fn member_visibility(
     api: &Api,
     args: &VisibilityArgs,
     public: bool,
+    reach: &str,
 ) -> Result<()> {
     let user = UserArg::resolve_or_me(args.user.as_ref(), api).await?;
     let sent = if public {
@@ -462,7 +467,7 @@ async fn member_visibility(
         let forbidden = matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. });
         let explain =
             forbidden && !gitea_core::dry_run::withheld(&e) && !is_me(api, args, &user).await;
-        return Err(if explain { who_can_change(e, &args.org, &user, verb) } else { e });
+        return Err(if explain { who_can_change(e, reach, &args.org, &user, verb) } else { e });
     }
     let done = if public { "publicized" } else { "concealed" };
     support::note(
@@ -489,7 +494,15 @@ async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> bool {
 /// and a withheld dry-run write, passes through unchanged. An older Gitea lets only the member
 /// change it, and says so ("Cannot publicize another member"); a current one also lets an owner
 /// of the organization or a site administrator.
-fn who_can_change(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gitea_core::Error {
+///
+/// `reach` is [`support::reach_args`], for the command the hint names.
+fn who_can_change(
+    e: gitea_core::Error,
+    reach: &str,
+    org: &str,
+    user: &str,
+    verb: &str,
+) -> gitea_core::Error {
     if gitea_core::dry_run::withheld(&e) {
         return e;
     }
@@ -498,8 +511,8 @@ fn who_can_change(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gi
             if server_message.contains("another member") =>
         {
             let hint = format!(
-                "only {who} can {verb} their own membership on this Gitea; ask them to run `gea \
-                 org member {verb} {org_q}`",
+                "only {who} can {verb} their own membership on this Gitea; ask them to run \
+                 `gea{reach} org member {verb} {org_q}`",
                 who = defang_line(user),
                 org_q = shell_word(org),
             );
@@ -507,7 +520,7 @@ fn who_can_change(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gi
         }
         gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
             "only {who}, an owner of {org_shown} or a site administrator can {verb} {who}'s \
-             membership; ask one of them to run `gea org member {verb} {org_q} {user_q}`",
+             membership; ask one of them to run `gea{reach} org member {verb} {org_q} {user_q}`",
             org_shown = defang_line(org),
             who = defang_line(user),
             org_q = shell_word(org),
@@ -677,6 +690,26 @@ mod tests {
                 && hint.contains("`gea org member publicize acme`"),
             "{hint}"
         );
+    }
+
+    /// The command the hint names reaches the instance this one ran against.
+    #[test]
+    fn the_who_can_change_hint_carries_the_host() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/orgs/acme/public_members/bob",
+            Canned::json(403, r#"{"message":"permission denied"}"#),
+        ));
+        let (result, _) = t::run_captured(
+            &["org", "member", "publicize", "acme", "bob", "--host", "forge.test"],
+            fake,
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("`gea --host forge.test org member publicize acme bob`"), "{hint}");
     }
 
     /// A 403 on your own membership is not about who may change it: the server's words stand.

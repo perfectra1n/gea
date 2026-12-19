@@ -64,11 +64,12 @@ pub fn writes(cmd: &Cmd) -> bool {
     }
 }
 
-pub async fn run(api: &Api, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
+/// `reach` is [`support::reach_args`], for the commands a note names.
+pub async fn run(api: &Api, emit: &mut Emit, cmd: &Cmd, reach: &str) -> Result<()> {
     match cmd {
         Cmd::List(a) => list(api, emit, a).await,
         Cmd::Add(a) => add(api, emit, a).await,
-        Cmd::Remove(a) => remove(api, emit, a).await,
+        Cmd::Remove(a) => remove(api, emit, a, reach).await,
     }
 }
 
@@ -99,7 +100,7 @@ async fn add(api: &Api, emit: &mut Emit, args: &ChangeArgs) -> Result<()> {
 /// Detach the named badges. Gitea answers a slug the account does not wear with the same success
 /// as one it does, so the account's badges are read first and the report names only what was
 /// attached; a slug that was not is said so, never reported as detached.
-async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs) -> Result<()> {
+async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs, reach: &str) -> Result<()> {
     let ChangeArgs { username, slugs } = &args.change;
     let worn = api.admin().list_user_badges(username).await?;
     // Matched ignoring ASCII case, and sent as the account wears it: how the server compares
@@ -114,7 +115,7 @@ async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs) -> Result<()> {
     }
     if !absent.is_empty() {
         support::warn(&format!(
-            "note: {username} does not wear {}; list theirs with `gea admin user badge list {}`",
+            "note: {username} does not wear {}; list theirs with `gea{reach} admin user badge list {}`",
             join(&absent),
             shell_word(username)
         ));

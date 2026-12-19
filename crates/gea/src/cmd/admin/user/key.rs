@@ -82,7 +82,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
     match cmd {
         Cmd::List(a) => list(api, globals, emit, a).await,
         Cmd::Add(a) => add(api, emit, a).await,
-        Cmd::Delete(a) => delete(api, emit, a).await,
+        Cmd::Delete(a) => delete(api, emit, a, &support::reach_args(globals)).await,
     }
 }
 
@@ -115,14 +115,15 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
     )
 }
 
-async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
+/// `reach` is [`support::reach_args`], for the listing a refusal names.
+async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs, reach: &str) -> Result<()> {
     let q = query::UserListKeysQuery::default();
     let keys: Vec<PublicKey> = api.user().list_keys(&args.username, &q).try_collect().await?;
     // Refused before anything is sent when the id is not in the listing: Gitea skips its owner
     // check when the account is a site administrator, so an id copied from another listing would
     // delete someone else's key.
     let Some(key) = keys.iter().find(|k| k.id == args.id) else {
-        return Err(not_listed(args));
+        return Err(not_listed(args, reach));
     };
     let shown = describe(key, &args.username);
     support::confirm(args.yes, support::Action::Fragment(&format!("delete {shown}")))?;
@@ -130,7 +131,7 @@ async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
         if gitea_core::dry_run::withheld(&e) || !refused_as_not_theirs(&e) {
             e
         } else {
-            not_theirs(args, e)
+            not_theirs(args, reach, e)
         }
     })?;
     emit.done(&format!("deleted {shown}"));
@@ -157,12 +158,12 @@ fn describe(key: &PublicKey, username: &str) -> String {
 
 /// An id that is not among the account's keys, as Gitea's refusal of the delete says.
 /// The server's request stays on it.
-fn not_theirs(args: &DeleteArgs, e: Error) -> Error {
-    not_listed(args).with_ctx(*e.ctx).with_hint(not_listed_hint(args))
+fn not_theirs(args: &DeleteArgs, reach: &str, e: Error) -> Error {
+    not_listed(args, reach).with_ctx(*e.ctx).with_hint(not_listed_hint(args, reach))
 }
 
 /// An id the account's listing does not show: refused before anything is deleted.
-fn not_listed(args: &DeleteArgs) -> Error {
+fn not_listed(args: &DeleteArgs, reach: &str) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::Key,
         id: args.id.to_string(),
@@ -170,14 +171,14 @@ fn not_listed(args: &DeleteArgs) -> Error {
         org: None,
         server_message: None,
     })
-    .with_hint(not_listed_hint(args))
+    .with_hint(not_listed_hint(args, reach))
 }
 
 /// Where the account's keys are listed. Principal (certificate) keys are not in that listing,
 /// so they are deleted in the site administration UI instead.
-fn not_listed_hint(args: &DeleteArgs) -> String {
+fn not_listed_hint(args: &DeleteArgs, reach: &str) -> String {
     format!(
-        "{} has no SSH key with that id; list theirs with `gea admin user key list {}` (a \
+        "{} has no SSH key with that id; list theirs with `gea{reach} admin user key list {}` (a \
          principal key is not listed: remove it in the site administration UI)",
         defang_line(&args.username),
         shell_word(&args.username)

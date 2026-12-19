@@ -228,20 +228,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    // The global flags every command a refusal names carries, to reach this same instance.
+    let reach = support::reach_args(globals);
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(emit, globals, &api, a).await,
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::Create(a) => create(rt, emit, &api, a).await,
-            Cmd::Edit(a) => edit(emit, &api, a).await,
-            Cmd::Delete(a) => delete(rt, &api, a).await,
+            Cmd::Edit(a) => edit(emit, &api, a, &reach).await,
+            Cmd::Delete(a) => delete(rt, &api, a, &reach).await,
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_change(rt, &api, a, true).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_change(rt, &api, a, false).await,
             Cmd::Repo(RepoCmd::List(a)) => repo_list(emit, globals, &api, a).await,
-            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true).await,
-            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false).await,
+            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true, &reach).await,
+            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false, &reach).await,
         }
     })
 }
@@ -356,10 +358,10 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
     detail(emit, &team)
 }
 
-async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
+async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs, reach: &str) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
     if is_owners(&current) && narrows(args, &current) {
-        return Err(owners_refusal(&args.org, &current));
+        return Err(owners_refusal(reach, &args.org, &current));
     }
     // Gitea declares this one route's `{id}` as int32 where every other team route says int64.
     let id = i32::try_from(current.id.get()).map_err(|_| {
@@ -452,12 +454,13 @@ fn narrows(args: &EditArgs, current: &Team) -> bool {
         || args.no_can_create_repos
 }
 
-/// The refusal for narrowing, renaming or deleting the owners team, before any request.
-fn owners_refusal(org: &str, team: &Team) -> gitea_core::Error {
+/// The refusal for narrowing, renaming or deleting the owners team, before any request. `reach`
+/// is [`support::reach_args`], for the command it suggests.
+fn owners_refusal(reach: &str, org: &str, team: &Team) -> gitea_core::Error {
     support::usage(format!(
         "{} is the owners team of {org}: it always has full access to every repository, and it \
          cannot be renamed or deleted (only its description can change). Create another team for \
-         narrower access: `gea team create {} NAME --permission read`",
+         narrower access: `gea{reach} team create {} NAME --permission read`",
         defang_line(&team.name),
         shell_word(org)
     ))
@@ -470,10 +473,10 @@ fn unit_names(team: &Team) -> String {
     defang_line(&names)
 }
 
-async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
+async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs, reach: &str) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     if is_owners(&team) {
-        return Err(owners_refusal(&args.org, &team));
+        return Err(owners_refusal(reach, &args.org, &team));
     }
     support::confirm(
         args.yes,
@@ -555,7 +558,13 @@ async fn repo_list(
     )
 }
 
-async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) -> Result<()> {
+async fn repo_change(
+    rt: &Runtime,
+    api: &Api,
+    args: &TeamRepoArgs,
+    add: bool,
+    reach: &str,
+) -> Result<()> {
     // `PUT /teams/{id}/repos/{org}/{repo}` names the owner separately, and a team can only reach
     // repositories of its *own* organization — so a bare `name` is completed with the org, and an
     // `owner/name` that disagrees is a mistake worth catching here rather than as a 404. Checked
@@ -565,7 +574,7 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     let (owner, name) = (slug.owner, slug.name);
     let team = resolve::team(api, &args.org, &args.team).await?;
     if !add && is_owners(&team) {
-        return Err(owners_refusal(&args.org, &team));
+        return Err(owners_refusal(reach, &args.org, &team));
     }
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
@@ -846,6 +855,24 @@ mod tests {
             assert!(e.to_string().contains("owners team"), "{e}");
         }
         assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+    }
+
+    /// The command the refusal suggests reaches the instance this one ran against.
+    #[test]
+    fn the_owners_refusal_suggests_a_command_on_the_same_host() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/teams",
+            testing::one_page(OWNERS),
+        ));
+        let (result, _) = testing::run_captured(
+            &["team", "delete", "acme", "Owners", "--yes", "--host", "forge.test"],
+            fake,
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("`gea --host forge.test team create acme NAME"), "{e}");
     }
 
     #[test]

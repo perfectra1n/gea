@@ -411,7 +411,7 @@ pub async fn run(
         Cmd::Edit(a) => edit(api, emit, a).await,
         Cmd::Rename(a) => rename(api, emit, a).await,
         Cmd::Delete(a) => delete(api, emit, a).await,
-        Cmd::Badge(c) => badge::run(api, emit, c).await,
+        Cmd::Badge(c) => badge::run(api, emit, c, &support::reach_args(globals)).await,
         Cmd::Key(c) => key::run(api, globals, emit, c).await,
     }
 }

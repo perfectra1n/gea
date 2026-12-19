@@ -239,14 +239,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
             Cmd::SshKey(KeyCmd::List(a)) => ssh_list(emit, globals, &api, a).await,
             Cmd::SshKey(KeyCmd::Add(a)) => ssh_add(rt, emit, &api, a).await,
-            Cmd::SshKey(KeyCmd::View(a)) => keys::ssh_view(emit, &api, a).await,
+            Cmd::SshKey(KeyCmd::View(a)) => {
+                keys::ssh_view(emit, &api, a, &support::reach_args(globals)).await
+            }
             Cmd::SshKey(KeyCmd::Delete(a)) => ssh_delete(rt, &api, a).await,
 
             Cmd::GpgKey(GpgCmd::List(a)) => gpg_list(emit, globals, &api, a).await,
             Cmd::GpgKey(GpgCmd::Add(a)) => gpg_add(rt, emit, &api, a).await,
-            Cmd::GpgKey(GpgCmd::View(a)) => keys::gpg_view(emit, &api, a).await,
+            Cmd::GpgKey(GpgCmd::View(a)) => {
+                keys::gpg_view(emit, &api, a, &support::reach_args(globals)).await
+            }
             Cmd::GpgKey(GpgCmd::Token) => keys::gpg_token(emit, &api).await,
-            Cmd::GpgKey(GpgCmd::Verify(a)) => keys::gpg_verify(emit, &api, a).await,
+            Cmd::GpgKey(GpgCmd::Verify(a)) => {
+                keys::gpg_verify(emit, &api, a, &support::reach_args(globals)).await
+            }
             Cmd::GpgKey(GpgCmd::Delete(a)) => gpg_delete(rt, &api, a).await,
 
             Cmd::Token(TokenCmd::List(a)) => token_list(rt, emit, globals, &api, a).await,
@@ -713,7 +719,9 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
     // wrong credential.
     let password = match (crate::session::dry_run(), then) {
         (Some(_), Then::Write) => String::new(),
-        (Some(_) | None, Then::Read) | (None, Then::Write) => read_password(rt, username)?,
+        (Some(_) | None, Then::Read) | (None, Then::Write) => {
+            read_password(rt, username, &support::reach_args(globals))?
+        }
     };
     let mut creds = Credentials::new(Auth::basic(username, password));
     if let Some(code) = &globals.otp {
@@ -730,8 +738,9 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
 /// The password: a hidden prompt, or stdin when there is no terminal.
 ///
 /// Read even in a dry run ([`InDryRun::Read`]): the caller asks for it only when a request it
-/// authenticates is really sent.
-fn read_password(rt: &Runtime, username: &str) -> Result<String> {
+/// authenticates is really sent. `reach` is [`support::reach_args`], for the command the refusal
+/// names.
+fn read_password(rt: &Runtime, username: &str, reach: &str) -> Result<String> {
     use support::interact::{Ask, InDryRun, Needed, SecretAsk};
     support::interact::read_secret(
         None,
@@ -741,8 +750,8 @@ fn read_password(rt: &Runtime, username: &str) -> Result<String> {
             prompt: &format!("Password for {username}"),
             missing: &format!(
                 "this endpoint needs {username}'s password (a token is refused there by design), \
-                 and gea cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | gea user \
-                 token …"
+                 and gea cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | gea{reach} \
+                 user token …"
             ),
             piped: support::Shape::FirstLine,
             ask: Ask::Once,

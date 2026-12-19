@@ -143,24 +143,26 @@ async fn my_gpg_keys(api: &Api) -> Result<Vec<GpgKey>> {
         .await
 }
 
-/// Which of your keys a lookup is among: the words its refusal uses, and the command that lists
-/// them.
+/// Which of your keys a lookup is among: the words its refusal uses, and the `gea` subcommand that
+/// lists them.
 struct Keys {
     noun: Noun,
     list: &'static str,
 }
 
-const SSH_KEYS: Keys = Keys { noun: SSH_KEY, list: "gea user ssh-key list" };
-const GPG_KEYS: Keys = Keys { noun: GPG_KEY, list: "gea user gpg-key list" };
+const SSH_KEYS: Keys = Keys { noun: SSH_KEY, list: "user ssh-key list" };
+const GPG_KEYS: Keys = Keys { noun: GPG_KEY, list: "user gpg-key list" };
 
 /// The one item `key` names in `items`. All digits is tried as an id first, then as a name (an
 /// SSH key may be titled `2024`); with `name_first` (a GPG key id's 16 hex digits, which can be
 /// all digits too) the name is tried first. A name matches under the name-matching rule: case
-/// ignored, an exact match wins.
+/// ignored, an exact match wins. `reach` is [`support::reach_args`], for the listing a refusal
+/// names.
 fn find<'a, T>(
     items: &'a [T],
     key: &KeyRef,
     keys: &Keys,
+    reach: &str,
     name_first: bool,
     id_of: impl Fn(&T) -> i64,
     name_of: impl Fn(&T) -> &str,
@@ -174,7 +176,7 @@ fn find<'a, T>(
     }
     by_name().map_err(|miss| match (key.id(), miss) {
         (Some(id), Miss::None { .. }) => support::usage(format!(
-            "you have no {} with id or {} {id}; list yours with `{}`",
+            "you have no {} with id or {} {id}; list yours with `gea{reach} {}`",
             keys.noun.one, keys.noun.called, keys.list
         )),
         (_, miss) => {
@@ -183,9 +185,11 @@ fn find<'a, T>(
     })
 }
 
-pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs) -> Result<()> {
+/// `reach` is [`support::reach_args`], for the commands a refusal names.
+pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs, reach: &str) -> Result<()> {
     let keys = my_ssh_keys(api).await?;
-    let key = find(&keys, &args.key, &SSH_KEYS, false, |k| k.id.get(), |k| k.title.as_str())?;
+    let key =
+        find(&keys, &args.key, &SSH_KEYS, reach, false, |k| k.id.get(), |k| k.title.as_str())?;
     emit.detail(
         support::to_value(key)?,
         vec![
@@ -203,7 +207,8 @@ pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs) -> Result<
     )
 }
 
-pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs) -> Result<()> {
+/// `reach` is [`support::reach_args`], for the commands a refusal names.
+pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs, reach: &str) -> Result<()> {
     let keys = my_gpg_keys(api).await?;
     // A value with a GPG key id's shape (16 hex digits, `0x` allowed, as `verify` takes it) is
     // looked up as one first, in the spelling Gitea reports.
@@ -217,9 +222,15 @@ pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs) -> Result<
     let primary = |id: &GpgKeyId| keys.iter().any(|k| k.key_id.eq_ignore_ascii_case(&id.0));
     let key = match by_subkey {
         Some(key) if !gpg_id.as_ref().is_some_and(primary) => key,
-        Some(_) | None => {
-            find(&keys, &wanted, &GPG_KEYS, gpg_id.is_some(), |k| k.id, |k| k.key_id.as_str())?
-        }
+        Some(_) | None => find(
+            &keys,
+            &wanted,
+            &GPG_KEYS,
+            reach,
+            gpg_id.is_some(),
+            |k| k.id,
+            |k| k.key_id.as_str(),
+        )?,
     };
     let emails: Vec<String> = key
         .emails
@@ -256,8 +267,14 @@ struct VerifyGpgKey<'a> {
 /// The armour every detached signature `gpg -a` writes starts with.
 const ARMOR: &str = "-----BEGIN PGP SIGNATURE-----";
 
-pub async fn gpg_verify(emit: &mut Emit, api: &Api, args: &GpgVerifyArgs) -> Result<()> {
-    let signature = read_signature(args)?;
+/// `reach` is [`support::reach_args`], for the recipe a refusal prints.
+pub async fn gpg_verify(
+    emit: &mut Emit,
+    api: &Api,
+    args: &GpgVerifyArgs,
+    reach: &str,
+) -> Result<()> {
+    let signature = read_signature(args, reach)?;
     let body = VerifyGpgKey { key_id: args.key_id.as_str(), armored_signature: &signature };
     let req = Request::post("/user/gpg_key_verify").scope("write:user").json_body(&body)?;
     let key: GpgKey = api.client().json(req).await?;
@@ -274,27 +291,27 @@ pub async fn gpg_verify(emit: &mut Emit, api: &Api, args: &GpgVerifyArgs) -> Res
 
 /// The signature from its file, `-`, or a pipe; refused before any request when it is not an
 /// armoured signature, and, with nothing to read, refused with the recipe that makes one.
-fn read_signature(args: &GpgVerifyArgs) -> Result<String> {
+fn read_signature(args: &GpgVerifyArgs, reach: &str) -> Result<String> {
     let signature = match &args.signature {
         Some(file) => support::value_file::read_value("SIGNATURE-FILE", file, Shape::Verbatim)?,
-        None => support::value_file::read_piped(&recipe(&args.key_id), Shape::Verbatim)?,
+        None => support::value_file::read_piped(&recipe(&args.key_id, reach), Shape::Verbatim)?,
     };
     if signature.contains(ARMOR) {
         Ok(signature)
     } else {
         Err(support::usage(format!(
             "that is not an armoured signature (no {ARMOR} line); {}",
-            recipe(&args.key_id)
+            recipe(&args.key_id, reach)
         )))
     }
 }
 
-/// How to make and send the signature, as one pipe.
-fn recipe(key_id: &GpgKeyId) -> String {
+/// How to make and send the signature, as one pipe, both `gea` steps reaching this instance.
+fn recipe(key_id: &GpgKeyId, reach: &str) -> String {
     let id = shell_word(key_id.as_str());
     format!(
-        "sign the token and pipe the signature in: `gea user gpg-key token | gpg -a --default-key \
-         {id} --detach-sig | gea user gpg-key verify {id} -`"
+        "sign the token and pipe the signature in: `gea{reach} user gpg-key token | gpg -a \
+         --default-key {id} --detach-sig | gea{reach} user gpg-key verify {id} -`"
     )
 }
 
@@ -458,8 +475,12 @@ mod tests {
     #[test]
     fn verify_without_a_signature_prints_the_recipe() {
         let id: GpgKeyId = "ABCDEF0123456789".parse().unwrap();
-        let r = recipe(&id);
+        let r = recipe(&id, "");
         assert!(r.contains("--default-key ABCDEF0123456789"), "{r}");
         assert!(r.contains("gea user gpg-key verify ABCDEF0123456789 -"), "{r}");
+        // Both gea steps reach the instance the command ran against.
+        let r = recipe(&id, " --host forge.test");
+        assert!(r.contains("gea --host forge.test user gpg-key token |"), "{r}");
+        assert!(r.contains("| gea --host forge.test user gpg-key verify"), "{r}");
     }
 }
