@@ -86,12 +86,16 @@ pub async fn delete(
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let api = support::api(rt);
-    let plan = Plan::resolve(&a.tags, async |t: &RefName| {
-        api.repo()
-            .get_tag(&slug.owner, &slug.name, t.as_str())
-            .await
-            .map_err(|e| e.retarget_not_found(Resource::Tag, t, Some(&slug)))
-    })
+    let plan = Plan::resolve(
+        &a.tags,
+        async |t: &RefName| {
+            api.repo()
+                .get_tag(&slug.owner, &slug.name, t.as_str())
+                .await
+                .map_err(|e| e.retarget_not_found(Resource::Tag, t, Some(&slug)))
+        },
+        |t: &gitea_model::Tag| t.name.clone(),
+    )
     .await?;
     plan.confirm(a.yes, |t| format!("delete tag {} of {slug}", t.name))?;
     plan.run(async |t| {

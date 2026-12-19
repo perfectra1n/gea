@@ -18,8 +18,14 @@ const V_RULE: &str =
     r#"{"id":7,"name_pattern":"v*","whitelist_usernames":["alice"],"whitelist_teams":[]}"#;
 
 fn server() -> FakeTransport {
+    server_from(t::transport())
+}
+
+/// [`server`], on top of `fake`: a route `fake` already answers wins, so a test overrides one by
+/// registering it first.
+fn server_from(fake: FakeTransport) -> FakeTransport {
     let fake = t::on(
-        t::transport(),
+        fake,
         "GET",
         "/api/v1/settings/api",
         Canned::json(200, r#"{"max_response_items":50}"#),
@@ -162,6 +168,52 @@ fn unprotect_unknown_pattern_lists_the_patterns_there_are() {
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("it has: v*"), "{err}");
     assert!(writes(&fake).is_empty());
+}
+
+/// Two names for one tag, or one rule, act once.
+#[test]
+fn duplicate_targets_act_once() {
+    let (result, _, fake) = run(&["tag", "delete", "v1", "v1", "--yes"]);
+    result.unwrap();
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/tags/v1"]);
+    let (result, _, fake) = run(&["tag", "unprotect", "v*", "v*", "--yes"]);
+    result.unwrap();
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/tag_protections/7"]);
+}
+
+/// Removing somebody who is not on the allow-list changes nothing, and is refused.
+#[test]
+fn removing_someone_not_allowed_is_refused() {
+    let (result, _, fake) =
+        run(&["tag", "protect", "v*", "--remove-allowed", "bob", "--add-allowed", "carol"]);
+    assert!(result.unwrap_err().to_string().contains("changes nothing"));
+    assert!(writes(&fake).is_empty());
+}
+
+/// **Security.** A tag's message and a rule's pattern are text others chose.
+#[test]
+fn server_text_in_tag_views_is_defanged() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/tags/v1",
+        Canned::json(200, tag("v1", "re\\u001b]0;x\\u0007lease")),
+    );
+    let fake = Arc::new(server_from(t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/tag_protections",
+        Canned::json(
+            200,
+            r#"[{"id":7,"name_pattern":"v\u001b[2J*","whitelist_usernames":["a\u0007"]}]"#,
+        ),
+    )));
+    for argv in [&["tag", "view", "v1"][..], &["tag", "protection", "list"][..]] {
+        let (result, out) = t::run_captured(argv, fake.clone(), t::checkout);
+        result.unwrap();
+        assert!(!out.contains('\x1b') && !out.contains('\x07'), "{argv:?}: {out:?}");
+        assert!(out.contains("^["), "the hostile text was shown, defanged: {out:?}");
+    }
 }
 
 /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
