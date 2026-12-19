@@ -281,6 +281,11 @@ impl GitCtx for FakeGit {
             ["status", "--porcelain"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
             }
+            ["status", "--porcelain", "--untracked-files=no"] => {
+                let tracked: Vec<&str> =
+                    self.status.lines().filter(|l| !l.starts_with("??")).collect();
+                return Ok(GitOutput::success().with_stdout(tracked.join("\n")));
+            }
             ["merge", "--ff-only", _] => {
                 return Ok(if self.ff_only_succeeds {
                     GitOutput::success()

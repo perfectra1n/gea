@@ -157,8 +157,12 @@ fn update_branch(
     let pull_ref = format!("refs/pull/{index}/head");
     if git.current_branch()?.as_deref() == Some(branch) {
         let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        if git.is_ancestor(&head, branch)? && git.is_ancestor(branch, &head)? {
+            // Already the pull request's head: nothing to do, whatever the working tree holds.
+            return Ok(());
+        }
         if force {
-            if !git.is_clean()? {
+            if !git.tracked_clean()? {
                 return Err(usage(format!(
                     "{branch} is checked out and has uncommitted changes, which -f would \
                      discard; commit or stash them first"
@@ -170,7 +174,7 @@ fn update_branch(
         if !git.is_ancestor(branch, &head)? {
             return Err(diverged(branch, index));
         }
-        if !git.is_clean()? {
+        if !git.tracked_clean()? {
             return Err(usage(format!(
                 "{branch} is checked out and has uncommitted changes; commit or stash them, then \
                  run `gea pr checkout {index}` again to fast-forward it"
@@ -530,5 +534,26 @@ mod tests {
         assert!(e.to_string().contains("uncommitted changes"), "{e}");
         assert!(!e.to_string().contains("has commits"), "{e}");
         assert!(!git.command_lines().join("\n").contains("merge --ff-only"), "nothing merged");
+    }
+
+    /// Bug this prevents (round 1 regression): re-running `pr checkout` on a branch already at
+    /// the pull request's head refused because of a dirty tree. Nothing to do is success.
+    #[test]
+    fn a_branch_already_at_the_head_is_up_to_date_whatever_the_tree() {
+        let git =
+            current_feature().with_ancestor("fresh^{commit}", "feature").with_status(" M f.txt\n");
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
+        assert!(!git.command_lines().join("\n").contains("merge --ff-only"));
+    }
+
+    /// Untracked files never block a fast-forward or `-f`: only tracked changes do.
+    #[test]
+    fn untracked_files_do_not_block_a_fast_forward_or_a_reset() {
+        let git = current_feature().with_status("?? scratch.txt\n");
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
+        assert!(git.command_lines().join("\n").contains("merge --ff-only fresh^{commit}"));
+        let git = diverged_feature().with_status("?? scratch.txt\n");
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
+        assert!(git.command_lines().join("\n").contains("reset --hard fresh^{commit}"));
     }
 }

@@ -206,6 +206,13 @@ pub trait GitCtx {
         Ok(self.porcelain_status()?.is_empty())
     }
 
+    /// Whether no *tracked* file has uncommitted changes. Untracked files do not count: a
+    /// checkout, reset or merge leaves them alone (git refuses one it would overwrite itself).
+    fn tracked_clean(&self) -> Result<bool> {
+        let out = self.run(&["status", "--porcelain", "--untracked-files=no"])?;
+        Ok(out.stdout.trim().is_empty())
+    }
+
     /// Subject lines of `<range>`, oldest first — what `pr create --fill` reads.
     ///
     /// `%s` and not `%B`: the body of every commit concatenated is not a pull request
