@@ -161,7 +161,9 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.editor {
         // The first line is the title. Seeded with whatever we already have so that
         // `-t 'x' -e` opens an editor with `x` on line one rather than an empty buffer.
-        let text = cx.edit_text(&support::editor_seed(&draft.title, &draft.body))?;
+        let text = cx
+            .interact
+            .edit(&support::editor_seed(&draft.title, &draft.body), support::Ext::Markdown)?;
         let (title, body) = support::split_editor_text(&text).parts();
         draft.title = title;
         draft.body = body;
@@ -511,7 +513,7 @@ async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
             Some(id) => existing_comment(cx, id).await?.body,
             None => body.clone(),
         };
-        body = cx.edit_text(&seed)?;
+        body = cx.interact.edit(&seed, support::Ext::Markdown)?;
     }
     if body.trim().is_empty() {
         if !cx.can_prompt() {
@@ -602,7 +604,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
             patch.title.as_deref().unwrap_or(&issue.title),
             patch.body.as_deref().unwrap_or(&issue.body),
         );
-        let (title, body) = support::split_editor_text(&cx.edit_text(&seed)?).parts();
+        let (title, body) =
+            support::split_editor_text(&cx.interact.edit(&seed, support::Ext::Markdown)?).parts();
         if title.trim().is_empty() {
             return Err(support::usage(
                 "the first line of the editor buffer is the title, and it was empty",
