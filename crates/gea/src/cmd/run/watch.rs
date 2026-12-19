@@ -139,14 +139,25 @@ pub(super) async fn poll(
         // Diagnose once, not every poll: a run waiting on a label nobody offers will still be
         // waiting on the next poll, and repeating the explanation every three seconds is noise.
         // Its read rides out a blip as the run's own does; the diagnosis waits for the next poll.
-        if !announced_wait
-            && run.run_status().is_queued()
-            && let Some(jobs) = jobs_outage.record(fetch_jobs(api, slug, run.id).await)?
-        {
-            for line in diagnose_waiting(api, slug, &jobs).await {
-                support::note(term, &line);
+        // The diagnosis is a courtesy: a jobs read that keeps failing gives it up, said once,
+        // and never ends a watch whose run reads fine.
+        if !announced_wait && run.run_status().is_queued() {
+            match jobs_outage.record(fetch_jobs(api, slug, run.id).await) {
+                Ok(Some(jobs)) => {
+                    for line in diagnose_waiting(api, slug, &jobs).await {
+                        support::note(term, &line);
+                    }
+                    announced_wait = true;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    support::warn(&format!(
+                        "warning: could not read the run's jobs ({e}); watching without saying \
+                         why it waits"
+                    ));
+                    announced_wait = true;
+                }
             }
-            announced_wait = true;
         }
         support::note(term, &format!("run {} is {} …", run.id, defang_line(&run.status)));
         if ticker.next().await == Tick::TimedOut {

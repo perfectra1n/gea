@@ -326,7 +326,7 @@ impl<R: Read + Seek> Unpack<R> {
 /// The key two archive entries collide on: the path itself, and on the platforms whose file
 /// systems ignore case by default (macOS, Windows), the path ignoring case, where `README.md` and
 /// `readme.md` are one file.
-fn collision_key(path: &Path) -> String {
+pub(crate) fn collision_key(path: &Path) -> String {
     let key = path.to_string_lossy();
     if cfg!(any(target_os = "macos", windows)) { key.to_lowercase() } else { key.into_owned() }
 }
@@ -337,6 +337,8 @@ fn collision_key(path: &Path) -> String {
 fn refuse_blocked_dirs(dir: &Path, dirs: &[PathBuf], placed: &[(usize, PathBuf)]) -> Result<()> {
     let files: std::collections::BTreeSet<&Path> =
         placed.iter().map(|(_, p)| p.as_path()).collect();
+    let file_keys: std::collections::BTreeSet<String> =
+        files.iter().map(|p| collision_key(p)).collect();
     let mut needed: std::collections::BTreeSet<&Path> = dirs.iter().map(PathBuf::as_path).collect();
     needed.insert(dir);
     for (_, path) in placed {
@@ -344,7 +346,7 @@ fn refuse_blocked_dirs(dir: &Path, dirs: &[PathBuf], placed: &[(usize, PathBuf)]
     }
     let shown = |p: &Path| defang_line(&p.display().to_string());
     for d in needed {
-        if files.contains(d) {
+        if file_keys.contains(&collision_key(d)) {
             return Err(usage(format!(
                 "the archive holds {} both as a file and as a directory; nothing was extracted",
                 shown(d)

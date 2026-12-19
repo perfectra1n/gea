@@ -12,7 +12,7 @@
 //!   `run-<id>-logs.zip`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -79,7 +79,7 @@ pub(super) async fn download(
     // already there under the last artifact, or one two artifacts would both write, refuses the
     // download before the first artifact is written.
     let mut planned = Vec::with_capacity(live.len());
-    let mut claimed: BTreeMap<PathBuf, &str> = BTreeMap::new();
+    let mut claimed: BTreeMap<String, &str> = BTreeMap::new();
     for artifact in &live {
         let (_, mut body) =
             api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
@@ -121,7 +121,7 @@ async fn keep_archives(
     dest: &Destination,
 ) -> Result<()> {
     let mut wanted = Vec::with_capacity(live.len());
-    let mut claimed: BTreeMap<PathBuf, &str> = BTreeMap::new();
+    let mut claimed: BTreeMap<String, &str> = BTreeMap::new();
     for artifact in live {
         let name = format!("{}.zip", artifact.name);
         let to = dest.file_for(&name)?;
@@ -149,11 +149,13 @@ async fn keep_archives(
 /// Record that `artifact` writes `path`, refusing a path another artifact of the same download
 /// already writes: the second would silently replace the first, whatever `--clobber` says.
 fn claim<'a>(
-    claimed: &mut BTreeMap<PathBuf, &'a str>,
+    claimed: &mut BTreeMap<String, &'a str>,
     path: &Path,
     artifact: &'a str,
 ) -> Result<()> {
-    match claimed.insert(path.to_owned(), artifact) {
+    // Keyed as the file system tells names apart: `Build/out.txt` and `build/out.txt` are one
+    // file where it ignores case.
+    match claimed.insert(download::collision_key(path), artifact) {
         Some(other) => Err(usage(format!(
             "artifacts {} and {} would both write {}; download them one at a time with -n, into \
              different directories with -D",
