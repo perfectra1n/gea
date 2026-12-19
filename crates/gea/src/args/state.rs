@@ -213,6 +213,14 @@ impl PrState {
             Self::Closed => "closed",
         }
     }
+
+    /// Whether the pull request is still open: a draft is an open pull request too.
+    pub fn is_open(self) -> bool {
+        match self {
+            Self::Open | Self::Draft => true,
+            Self::Merged | Self::Closed => false,
+        }
+    }
 }
 
 impl From<&PullRequest> for PrState {
