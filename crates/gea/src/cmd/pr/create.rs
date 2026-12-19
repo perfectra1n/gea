@@ -60,7 +60,9 @@ use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
+use gitea_model::{
+    CreatePullRequestOption, EditPullRequestOption, PullRequest, PullReviewRequestOptions,
+};
 
 use super::common;
 use crate::args::{StateFilter, UserArg, resolve_users};
@@ -136,6 +138,9 @@ pub struct Args {
     /// Request a review. Repeatable; `@me` is you
     #[arg(short = 'r', long, value_name = "USER")]
     pub reviewer: Vec<UserArg>,
+
+    #[command(flatten)]
+    pub deadline: crate::cmd::issue::meta::DeadlineArg,
 
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
@@ -231,6 +236,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     request_reviews(&api, args, &slug, &pr).await?;
+    let pr = finish(&api, args, &slug, pr).await?;
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
 }
 
@@ -453,6 +459,7 @@ async fn classic(
         body: Some(draft.body.clone()),
         base: Some(base.to_owned()),
         head: Some(head.clone()),
+        due_date: args.deadline.due(),
         ..CreatePullRequestOption::default()
     };
     // Three read-only lookups that depend on nothing but the command line, so they run at the
@@ -509,6 +516,16 @@ async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullReque
         .create_pull_review_requests(&slug.owner, &slug.name, pr.number.get(), &body)
         .await
         .map(|_| ())
+}
+
+/// What the create request could not carry, written once the pull request exists: an AGit
+/// push has no field for a due date, so it is set on the pull request the push opened.
+async fn finish(api: &Api, args: &Args, slug: &RepoSlug, pr: PullRequest) -> Result<PullRequest> {
+    let Some(due) = args.deadline.due().filter(|_| args.agit && pr.number.get() != 0) else {
+        return Ok(pr);
+    };
+    let option = EditPullRequestOption { due_date: Some(due), ..EditPullRequestOption::default() };
+    api.repo().edit_pull_request(&slug.owner, &slug.name, pr.number.get(), &option).await
 }
 
 // ------------------------------------------------------------------------------------------ AGit

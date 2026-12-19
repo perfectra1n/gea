@@ -29,6 +29,7 @@ use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
+use super::meta::IssueRef;
 use super::shared::{self, Cx, IssuePatch, IssueVerb, Outcome};
 use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
@@ -115,6 +116,11 @@ struct Draft {
     assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
+    /// The due date to send, already the end of its day.
+    #[serde(default)]
+    deadline: Option<gitea_core::types::Timestamp>,
+    #[serde(default)]
+    issue_ref: Option<IssueRef>,
 }
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
@@ -164,6 +170,8 @@ async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Draft> {
             labels: a.label.clone(),
             assignees: a.assignee.clone(),
             milestone: a.milestone.clone(),
+            deadline: a.deadline.due(),
+            issue_ref: a.issue_ref.clone(),
             ..Draft::default()
         },
     };
@@ -212,6 +220,8 @@ fn recovered(a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
         labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
+        deadline: a.deadline.due().or(saved.deadline),
+        issue_ref: a.issue_ref.clone().or(saved.issue_ref),
         title: saved.title,
         body: saved.body,
     })
@@ -284,6 +294,8 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssu
         assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         milestone: milestone.map(|m| m.get()),
+        due_date: draft.deadline,
+        r#ref: draft.issue_ref.as_ref().map(|r| r.as_str().to_owned()),
         ..gitea_model::CreateIssueOption::default()
     })
 }
@@ -794,6 +806,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
+    patch.due = a.deadline.change();
+    patch.r#ref = a.issue_ref.change();
 
     let notes = edit_labels(cx, a, &mut current).await?;
 
@@ -819,12 +833,14 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
         && labels.is_empty()
         && assignees.is_empty()
         && a.milestone.is_none()
-        && !a.remove_milestone;
+        && !a.remove_milestone
+        && a.deadline.is_empty()
+        && a.issue_ref.is_empty();
     if nothing {
         return Err(support::usage(
             "nothing to change; pass --title, -b/--body, -e/--editor, --add-label, \
-             --remove-label, --add-assignee, --remove-assignee, -m/--milestone or \
-             --remove-milestone",
+             --remove-label, --add-assignee, --remove-assignee, -m/--milestone, \
+             --remove-milestone, --deadline, --remove-deadline, --ref or --remove-ref",
         ));
     }
     Ok(assignees)
@@ -1269,6 +1285,8 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1317,6 +1335,8 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1775,6 +1795,90 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out, "https://forge.test/o/r/pulls?state=closed&q=crash\n");
+    }
+
+    /// `o/r` answering a create and a PATCH of issue 1 with issue 1.
+    fn writable() -> Arc<FakeTransport> {
+        let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1"}"#;
+        let fake = testing::on(testing::transport(), "POST", ISSUES, Canned::json(201, one));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", Canned::json(200, one));
+        Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", Canned::json(200, one)))
+    }
+
+    /// The deadline is the end of its UTC day, and the ref goes as typed.
+    #[test]
+    fn create_sends_deadline_and_ref() {
+        let fake = writable();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "t",
+                "-b",
+                "",
+                "--deadline",
+                "2026-12-31",
+                "--ref",
+                "main",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let sent = testing::body(&fake, "POST", ISSUES);
+        assert_eq!(sent["due_date"], "2026-12-31T23:59:59Z", "{sent}");
+        assert_eq!(sent["ref"], "main", "{sent}");
+    }
+
+    /// `--remove-deadline` sends the clear alone, never a date beside it.
+    #[test]
+    fn edit_remove_deadline_sends_unset_due_date_only() {
+        let fake = writable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--remove-deadline", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
+            serde_json::json!({"unset_due_date": true})
+        );
+    }
+
+    /// A deadline alone, or a ref alone, is something to change.
+    #[test]
+    fn edit_with_only_deadline_is_not_nothing_to_change() {
+        let fake = writable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--deadline", "2026-12-31", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
+            serde_json::json!({"due_date": "2026-12-31T23:59:59Z"})
+        );
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--remove-ref", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let (result, _) =
+            testing::run_captured(&["issue", "edit", "1", "-R", "o/r"], fake, testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("--remove-deadline"));
+    }
+
+    /// A draft saved before the deadline and ref existed still recovers.
+    #[test]
+    fn a_recovered_draft_without_deadline_still_parses() {
+        let draft: Draft = serde_json::from_str(r#"{"title":"t","body":"b"}"#).unwrap();
+        assert_eq!((draft.deadline, draft.issue_ref), (None, None));
     }
 
     /// One confirmation names every issue; without `--yes` and no one to ask, nothing is
@@ -2317,6 +2421,8 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
         };
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -2353,6 +2459,8 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
         };
         let e = edit(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);

@@ -50,6 +50,9 @@ Options:
   -r, --reviewer <USER>
           Request a review. Repeatable; `@me` is you
 
+      --deadline <DATE>
+          Due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
+
       --recover
           Reuse the title and body saved by a run that failed
 
