@@ -215,6 +215,14 @@ total_count
 url
 -> ok
 
+$ gea pr checks 5 --required
+ci/build	success		https://ci.test/1
+-> ok
+
+$ gea pr checks 5 --required --json state
+{"state":"success"}
+-> ok
+
 $ gea pr files 5
 src/a.rs	modified	+2	-1
 README.md	added	+1	-0
@@ -299,6 +307,18 @@ diff --git a/src/a.rs b/src/a.rs
 $ gea pr diff 5 --name-only
 src/a.rs
 README.md
+-> ok
+
+$ gea pr diff 5 --name-status
+M	src/a.rs
+-> ok
+
+$ gea pr diff 5 --stat
+ src/a.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+-> ok
+
+$ gea pr diff 5 --path nothing/
 -> ok
 
 $ gea pr diff 5 --json
@@ -510,4 +530,7 @@ $ gea pr ready 5
 -> ok
 
 $ gea pr resolve 5 --comment 123
+-> ok
+
+$ gea pr update-branch 5
 -> ok

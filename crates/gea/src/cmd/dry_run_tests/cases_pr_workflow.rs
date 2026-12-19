@@ -1,5 +1,5 @@
-//! Dry-run cases for the pull-request workflow verbs (`pr review` and its lifecycle). See the
-//! module docs in `mod.rs`.
+//! Dry-run cases for the pull-request workflow leaves (`pr review` and its lifecycle,
+//! `pr update-branch`). See the module docs in `mod.rs`.
 
 use super::{Case, checkout};
 
@@ -38,6 +38,11 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["pr", "review", "undismiss", "5", "-R", "o/r", "--review", "9"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "update-branch", "5", "-R", "o/r", "--rebase"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
         git: checkout,
     },
