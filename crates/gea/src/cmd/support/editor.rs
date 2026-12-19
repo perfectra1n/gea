@@ -122,23 +122,91 @@ pub struct BodyOpts {
 }
 
 impl BodyOpts {
+    /// Whether any of the three was given.
+    pub fn given(&self) -> bool {
+        self.body.is_some() || self.body_file.is_some() || self.editor
+    }
+
     /// Resolve to a title/body pair. `template` seeds an editor session.
     ///
     /// Only `--editor` can produce a title, and it always may: that is the documented contract of
     /// the flag, and it is why this returns a pair rather than just a body.
     pub fn resolve(&self, rt: &Runtime, template: &str) -> Result<TitleBody> {
-        if let Some(b) = &self.body {
-            return Ok(TitleBody { title: None, body: Some(b.clone()) });
-        }
-        if let Some(path) = &self.body_file {
-            let body = read_flagged("--body-file", path, &mut std::io::stdin())?;
-            return Ok(TitleBody { title: None, body: Some(body) });
+        Ok(match self.text(rt, template, Ext::Markdown)? {
+            Some(Text::Given(body)) => TitleBody { title: None, body: Some(body) },
+            Some(Text::Edited(text)) => split_editor_text(&text),
+            None => TitleBody::default(),
+        })
+    }
+
+    /// The body alone, or `None` when no source was named: for a command whose title is not in
+    /// the editor buffer (`wiki edit`). `seed` starts the editor session, which is what makes
+    /// `wiki edit -e` an edit rather than a retype; `ext` is the buffer's kind.
+    pub fn read(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<String>> {
+        Ok(self.text(rt, seed, ext)?.map(|t| match t {
+            Text::Given(text) | Text::Edited(text) => text,
+        }))
+    }
+
+    fn text(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<Text>> {
+        let given = BodySource {
+            text: self.body.as_deref(),
+            file: self.body_file.as_deref(),
+            names: BodyNames { text: "--body", file: "--body-file", what: "body" },
+        };
+        if let Some(text) = given.read(&mut std::io::stdin())? {
+            return Ok(Some(Text::Given(text)));
         }
         if self.editor {
-            let text = Interact::of(rt).edit(template, Ext::Markdown)?;
-            return Ok(split_editor_text(&text));
+            return Ok(Some(Text::Edited(Interact::of(rt).edit(seed, ext)?)));
         }
-        Ok(TitleBody::default())
+        Ok(None)
+    }
+}
+
+/// Where a body came from: the command line, or an editor session.
+enum Text {
+    Given(String),
+    Edited(String),
+}
+
+/// How a pair of text flags is named in an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyNames {
+    /// The inline flag, as the reader typed it: `-b/--body`.
+    pub text: &'static str,
+    /// The file flag: `-F/--body-file`.
+    pub file: &'static str,
+    /// What the two supply, for a sentence: `body`, `notes`.
+    pub what: &'static str,
+}
+
+/// `-b/--body` and `-F/--body-file`, for an issue or a comment.
+pub const BODY: BodyNames = BodyNames { text: "-b/--body", file: "-F/--body-file", what: "body" };
+
+/// Text given inline or in a file (`-` reads stdin), for the commands whose flags are not
+/// [`BodyOpts`]' (`issue`'s own `-b`/`-F`, `release`'s `--notes`/`--notes-file`). The editor is
+/// the caller's, because what it is seeded with differs per command.
+#[derive(Debug, Clone, Copy)]
+pub struct BodySource<'a> {
+    pub text: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub names: BodyNames,
+}
+
+impl BodySource<'_> {
+    /// The text, or `None` when neither flag was given. Both at once is a usage error: one of
+    /// them would silently lose. The reader is a parameter so a test needs no real stdin.
+    pub fn read(&self, stdin: &mut dyn Read) -> Result<Option<String>> {
+        let BodyNames { text, file, what } = self.names;
+        match (self.text, self.file) {
+            (Some(_), Some(_)) => {
+                Err(usage(format!("{text} and {file} both set the {what}; use one of them")))
+            }
+            (Some(t), None) => Ok(Some(t.to_owned())),
+            (None, Some(path)) => read_flagged(file, path, stdin).map(Some),
+            (None, None) => Ok(None),
+        }
     }
 }
 
@@ -189,6 +257,24 @@ mod tests {
         let tb = split_editor_text("Title\r\n\r\nfirst\r\nsecond\r\n");
         assert_eq!(tb.title.as_deref(), Some("Title"));
         assert_eq!(tb.body.as_deref(), Some("first\nsecond"));
+    }
+
+    #[test]
+    fn a_body_file_of_dash_reads_stdin_and_two_sources_are_refused() {
+        let piped = BodySource { text: None, file: Some("-"), names: BODY };
+        let mut stdin: &[u8] = b"from a pipe";
+        assert_eq!(piped.read(&mut stdin).unwrap().as_deref(), Some("from a pipe"));
+
+        let both = BodySource { text: Some("x"), file: Some("y"), names: BODY };
+        let e = both.read(&mut std::io::empty()).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            "-b/--body and -F/--body-file both set the body; use one of them"
+        );
+
+        let none = BodySource { text: None, file: None, names: BODY };
+        assert_eq!(none.read(&mut std::io::empty()).unwrap(), None);
     }
 
     #[test]
