@@ -549,6 +549,17 @@ async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
+    let (issue, notes) = apply_edit(cx, a).await?;
+    for note in &notes {
+        support::note(&cx.term, note);
+    }
+    emit_issue(cx, &issue, "Updated")
+}
+
+/// The edit `a` asks for, written, and the issue as it is now with the notes about the edit (a
+/// `--remove-label` naming a label that is not attached). The notes come back only once the last
+/// write has gone through, so a failed edit never prints a note about a change it did not make.
+async fn apply_edit(cx: &Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
@@ -627,12 +638,15 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
     // exactly the silent data loss `--add-label` exists to avoid. Every name is resolved before
     // the first write, so a typo in the second name changes nothing.
+    let mut notes = Vec::new();
     if !labels.is_empty() {
         let attached = match &current {
             Some(issue) => issue.labels.clone(),
             None => shared::get_issue(cx, a.target.number).await?.labels,
         };
-        let change = support::resolve::label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+        let (change, label_notes) =
+            support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+        notes = label_notes;
         if !change.add.is_empty() {
             shared::add_labels(cx, a.target.number, &change.add).await?;
         }
@@ -649,7 +663,7 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     } else {
         shared::patch_issue(cx, a.target.number, &patch).await?
     };
-    emit_issue(cx, &issue, "Updated")
+    Ok((issue, notes))
 }
 
 // ------------------------------------------------------------------------------ pin, unpin
@@ -1511,6 +1525,53 @@ mod tests {
         };
         list(&cx, &globals, &args).await.unwrap();
         assert_eq!(text(&buf), "", "an empty table, not a message, on stdout");
+    }
+
+    /// Bug this prevents: `issue edit --remove-label docs --title x` printing "label docs is
+    /// not attached" before its writes, so an edit whose `PATCH` then failed had already told the
+    /// user about a change. The notes come back with the updated issue, after the last write.
+    #[tokio::test]
+    async fn label_notes_come_back_only_after_the_last_write() {
+        let routes = |patch: Canned| {
+            let issue = r#"{"number":4,"title":"t","state":"open","labels":[]}"#;
+            let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/perf3ct/gea/issues/4",
+                Canned::json(200, issue),
+            );
+            let fake = testing::on_fn(fake, "GET", "/api/v1/repos/perf3ct/gea/labels", |c| {
+                testing::paged(c, r#"[{"id":2,"name":"docs"}]"#)
+            });
+            Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/perf3ct/gea/issues/4", patch))
+        };
+        let args = EditArgs {
+            target: TargetArgs { number: IssueIndex::new(4) },
+            title: Some("x".to_owned()),
+            body: None,
+            body_file: None,
+            editor: false,
+            add_label: Vec::new(),
+            remove_label: vec!["docs".to_owned()],
+            add_assignee: Vec::new(),
+            remove_assignee: Vec::new(),
+            milestone: None,
+            remove_milestone: false,
+        };
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+
+        let fake = routes(Canned::json(500, r#"{"message":"boom"}"#));
+        let failing = cx(fake, &buf, &globals, crate::output::Term::piped());
+        apply_edit(&failing, &args).await.expect_err("the PATCH fails");
+
+        let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
+        let fake = routes(Canned::json(200, patched));
+        let working = cx(fake, &buf, &globals, crate::output::Term::piped());
+        let (issue, notes) = apply_edit(&working, &args).await.expect("edited");
+        assert_eq!(issue.title, "x");
+        assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }
 
     /// Bug this prevents: `edit` with no flags silently doing nothing (or worse, sending an

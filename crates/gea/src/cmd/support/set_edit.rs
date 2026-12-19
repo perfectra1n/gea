@@ -10,7 +10,7 @@
 //! - [`SetEdit::apply`] computes the new set from the current one, for the commands whose API
 //!   only offers "replace the whole list".
 //! - Labels are the exception, since a label is named by name and attached by id: they go
-//!   through [`super::resolve::label_change`], which keeps the attached labels by id and works
+//!   through [`super::resolve::plan_label_change`], which keeps the attached labels by id and works
 //!   out both the per-label writes (`gea issue edit`) and the replacement set (`gea pr edit`).
 
 use std::fmt;

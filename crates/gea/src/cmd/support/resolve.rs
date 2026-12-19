@@ -298,7 +298,8 @@ pub struct LabelChange {
     pub result: Vec<LabelId>,
 }
 
-/// The label edit `labels` makes to an issue or pull request carrying `current`, in `slug`.
+/// The label edit `labels` makes to an issue or pull request carrying `current`, in `slug`, and
+/// the notes to print about it.
 ///
 /// Only the names being added are looked up. A label already attached is kept by its id, as it
 /// is: looking its name up again would read an organization label as the repository label of the
@@ -308,27 +309,11 @@ pub struct LabelChange {
 /// a label there is but not attached removes nothing, with a note; a name no label has is
 /// refused, as a typo would otherwise be ignored in silence. Everything is settled before the
 /// caller writes. `gea issue edit` and `gea pr edit` both go through here.
-pub async fn label_change(
-    api: &Api,
-    slug: &RepoSlug,
-    current: &[Label],
-    labels: SetEdit<'_>,
-) -> Result<LabelChange> {
-    let (change, notes) = plan_label_change(api, slug, current, labels).await?;
-    let term = crate::output::Term::detect();
-    for note in notes {
-        super::note(&term, &note);
-    }
-    Ok(change)
-}
-
-/// [`label_change`]'s work, and the notes it prints once every name is settled: a name that is
-/// refused means no note is printed for an earlier one. The labels there are are read at most
-/// once (the repository's, then the organization's only when a name needs them), however many
-/// names are removed and added.
 ///
-/// For a caller with more to settle before it writes (`gea pr edit`), which prints the notes
-/// itself once everything has gone through.
+/// The notes are handed back rather than printed, for the caller to print once its last write
+/// has gone through, so a failed edit never notes a change it did not make. The labels there are
+/// are read at most once (the repository's, then the organization's only when a name needs
+/// them), however many names are removed and added.
 pub async fn plan_label_change(
     api: &Api,
     slug: &RepoSlug,
@@ -797,7 +782,11 @@ mod tests {
             let add: Vec<String> = add.iter().map(|s| (*s).to_owned()).collect();
             let remove: Vec<String> = remove.iter().map(|s| (*s).to_owned()).collect();
             let (api, slug, current) = (&api, &slug, &current);
-            async move { label_change(api, slug, current, SetEdit::new(&add, &remove)).await }
+            async move {
+                plan_label_change(api, slug, current, SetEdit::new(&add, &remove))
+                    .await
+                    .map(|(change, _)| change)
+            }
         };
         let ids = |ids: &[i64]| ids.iter().copied().map(LabelId::new).collect::<Vec<_>>();
 
