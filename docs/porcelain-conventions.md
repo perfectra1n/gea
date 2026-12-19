@@ -71,7 +71,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | `--json` fields | `FieldTable::Op("opId")` or `Model(FIELDS_…)`; `Local` only for a document `gea` computes; `None`/`Prose`/`Ignored` to refuse or skip |
 | Print a result | `Emit::one` / `one_text` / `detail` (one object), `list` / `list_value` (a collection, with `Shown::counted` or `Shown::truncated`), `line` (one line of prose), `text` (verbatim text), `done` (stderr confirmation) |
 | A note or warning | `support::note(term, ..)` (stderr, terminal only), `support::warn(..)` (stderr, always) |
-| A list under `-L`, `--limit`, `--paginate`, `--page` | `support::fetch(globals, a.limit, stream, \|p\| ops.x_page(.., p))` → `Fetched::counted(noun)`; `Window::new(..).drain(stream)` with no `_page` twin; `support::pages` for `{data}` / `{total_count}` routes |
+| A list under `-L`, `--limit`, `--paginate`, `--page` | `support::fetch(globals, a.limit, stream, \|p\| ops.x_page(.., p))` → `Fetched::counted(noun)`; `Window::new(..).drain(stream)` with no `_page` twin; `support::pages` for `{data}` / `{total_count}` routes; `support::scan(window, max_scan, judge, fetch)` for an Actions `{total_count}` route at a fixed page size, with a client-side filter (`Scan::{Keep, Skip, Stop}`) and a scan cap |
 | A state flag | `args::StateFilter` (`open`/`closed`/`all`), `OpenClosed`, `PrStateFilter` + `PrState`, `ThreadState` |
 | An Actions status | `args::ActionsOutcome` → `RunStatus` / `Conclusion`; `RunStatusFilter` for `--status` |
 | A flag whose values the spec enumerates | `value_parser = args::open_enum::<E>()` (passes unknown values through) or `known_enum::<E>()` (rejects them, as `value_parser = [..]` did) |
@@ -92,6 +92,10 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A short SHA a user typed | `gitea_core::types::AbbrevSha` → `resolve::expand_sha(local, api, slug, &short)` (local `git` only when `from_checkout`); `resolve::is_missing(&err)` for either 404 shape |
 | A commit's status checks, exit 0/1/8 | `cmd::status_checks::show(rt, emit, api, Checked { slug, sha, subject: CheckSubject::…, scoped: status_checks::needs_repo_flag(..) })`; a summary only: `combined` + `summary`; the parts: `verdict`, `table`, `report`, `finish` |
 | A diff, or any text a contributor chose | `cmd::diff_view::render(text, term, allow_escapes)` (defang, then colour); `diff_view::sanitize(text, allow)` for a file name or a subject |
+| Any revision (`HEAD~2`, a branch, a short or whole SHA) as a whole commit id | `commit::target::revision(git, api, slug, &RevArg)` (local `git` only when `from_checkout`) |
+| An Actions run positional | `run::run_ref::RunRef` (id, `#number`, URL), optional where a picker makes sense: `run::pick::run_or_pick(rt, api, slug, given, Pickable::…)` |
+| Job logs | flatten `run::LogShape` (`--timestamps`, `--tail`); `log_shape::shape(log, &how, &steps)`, `log_shape::for_terminal(term, text)` before printing; tail a running job with `run::follow::follow_jobs` (the one log-polling loop) |
+| Files written to disk | flatten `support::download::Destination` (`-D`, `-O`, `--clobber`, `--skip-existing`); `file_for(name)` + `check_dest`, `write_stream`, `extract_zip`, `report_written`; refuse the leaf under `--dry-run` in `cmd::policy::DRY_RUN_REFUSED` |
 | A branch, tag or commit to resolve on the server | `args::RevArg` (not classified locally); a new branch or tag name: `args::RefName` (`git check-ref-format`) |
 | A user or a team in an allow-list or a review request | `args::Principal` (`USER` \| `ORG/TEAM`, `@me` included); `Principal::split`; `protection::check_teams` before any write; `protection::AllowListEdit::resolve(api, set_edit)` then `.apply(users, teams)` |
 | `--x` / `--no-x` | two `bool` fields with `overrides_with` each other, read with `args::Switch::from_flags(on, off).get()` |
