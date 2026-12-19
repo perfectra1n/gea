@@ -2229,3 +2229,84 @@ fn a_server_failure_is_one_json_line_with_gea_error_format() {
     assert_eq!(v["error"]["kind"], "not_found");
     assert_eq!(v["error"]["status"], 404);
 }
+
+// -------------------------------------------------------------------- several targets, lock
+
+/// Open a pull request on `repo` (initialised) over the API: one commit on a new `branch` through
+/// the contents route, then the pull request. No clone, so it costs two requests.
+fn seed_pull(repo: &TestRepo<'_>, branch: &str) -> i64 {
+    let (code, body) = repo.api(
+        "POST",
+        &format!("contents/{branch}.txt"),
+        Some(&format!(r#"{{"content":"eAo=","branch":"main","new_branch":"{branch}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "committing to {branch} failed: HTTP {code}: {body}");
+    let (code, body) = repo.api(
+        "POST",
+        "pulls",
+        Some(&format!(r#"{{"title":"pull {branch}","head":"{branch}","base":"main"}}"#)),
+    );
+    assert_eq!(code, 201, "opening a pull request from {branch} failed: {body}");
+    let pr: serde_json::Value = serde_json::from_str(&body).expect("a pull request");
+    pr["number"].as_i64().expect("a pull request number")
+}
+
+/// `close`, `reopen` and `delete` with several numbers: every number is checked before any issue
+/// changes, so a missing one or a pull request leaves everything as it was.
+#[test]
+fn several_issues_close_reopen_and_delete_together() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue close", "issue reopen", "issue delete"],
+        hits: ["issueGetIssue", "issueEditIssue", "issueDelete"]
+    );
+    let repo = TestRepo::create_initialized(inst, "several");
+    let slug = repo.slug();
+    let (first, second) = (seed_issue(&repo, "first"), seed_issue(&repo, "second"));
+    let (a, b) = (first.to_string(), second.to_string());
+    let c = seed_issue(&repo, "third").to_string();
+    let pr = seed_pull(&repo, "several-pr").to_string();
+    let state = |n: &str| read_issue(&repo, n.parse().expect("a number"))["state"].clone();
+
+    inst.gea(["issue", "close", &a, &b, "-R", &slug]).assert_ok("gea issue close a b");
+    assert_eq!((state(&a), state(&b)), ("closed".into(), "closed".into()));
+
+    // One missing number: exit 1, and `c` (checked first) is still open.
+    inst.gea(["issue", "close", &c, "99999", "-R", &slug])
+        .assert_code(1, "closing with one missing number");
+    assert_eq!(state(&c), "open", "an issue was closed although another number was missing");
+
+    // A pull request is refused before anything is written.
+    inst.gea(["issue", "close", &pr, "-R", &slug])
+        .assert_code(2, "issue close on a pull request")
+        .assert_says(&format!("gea pr close {pr}"));
+    assert_eq!(state(&pr), "open", "issue close closed a pull request");
+    inst.gea(["issue", "reopen", &a, &pr, "-R", &slug])
+        .assert_code(1, "issue reopen with a pull request among the numbers");
+    assert_eq!(state(&a), "closed", "reopen changed an issue although a number was refused");
+
+    inst.gea(["issue", "reopen", &a, &b, "-R", &slug]).assert_ok("gea issue reopen a b");
+    assert_eq!((state(&a), state(&b)), ("open".into(), "open".into()));
+
+    let deleted = inst
+        .gea(["issue", "delete", &a, &b, "--yes", "-R", &slug, "--json", "number"])
+        .assert_ok("gea issue delete a b --yes")
+        .json();
+    assert_eq!(numbers_in(&deleted), [first, second], "{deleted}");
+    for n in [&a, &b] {
+        let (code, _) = repo.api("GET", &format!("issues/{n}"), None);
+        assert_eq!(code, 404, "issue {n} survived `gea issue delete`");
+    }
+}
+
+/// The `number` of every object in an array, sorted.
+fn numbers_in(v: &serde_json::Value) -> Vec<i64> {
+    let mut out: Vec<i64> = v
+        .as_array()
+        .unwrap_or_else(|| panic!("expected an array: {v}"))
+        .iter()
+        .filter_map(|o| o["number"].as_i64())
+        .collect();
+    out.sort();
+    out
+}

@@ -257,19 +257,80 @@ impl ReleasePatch {
 // speaks in newtypes, so `IssueIndex` and `CommentId` cannot be swapped by accident. `.get()`
 // appears once per operation, here, where the surrounding line names the route it builds.
 
-pub async fn get_issue(cx: &Cx, index: IssueIndex) -> Result<Issue> {
-    // GET /repos/{owner}/{repo}/issues/{index} — the number users type as `#42`.
-    cx.api.issue().get_issue(cx.owner()?, cx.name()?, index.get()).await
+/// An issue (or a pull request, which is an issue too) by the number users type as `#42`.
+///
+/// Takes the client and the repository rather than a [`Cx`], so a closure acting on several
+/// targets can hold these two while the command's [`Emit`] prints.
+pub async fn get_issue(api: &Api, slug: &RepoSlug, index: IssueIndex) -> Result<Issue> {
+    // GET /repos/{owner}/{repo}/issues/{index}
+    api.issue().get_issue(&slug.owner, &slug.name, index.get()).await
 }
 
-pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Result<Issue> {
+pub async fn patch_issue(
+    api: &Api,
+    slug: &RepoSlug,
+    index: IssueIndex,
+    patch: &IssuePatch,
+) -> Result<Issue> {
     let path = format!(
         "/repos/{}/{}/issues/{}",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        gitea_core::http::encode::seg(&slug.owner),
+        gitea_core::http::encode::seg(&slug.name),
         index
     );
-    cx.api.client().json(Request::patch(path).json_body(patch)?).await
+    api.client().json(Request::patch(path).json_body(patch)?).await
+}
+
+/// A verb that acts on issues and that `gea pr` has its own spelling of, so a refusal can name
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueVerb {
+    Close,
+    Reopen,
+    Delete,
+}
+
+impl IssueVerb {
+    /// The verb as typed.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Reopen => "reopen",
+            Self::Delete => "delete",
+        }
+    }
+
+    /// The refusal for `gea issue <verb> N` on a pull request, naming what to run instead.
+    fn refuse_pull_request(self, n: IssueIndex) -> gitea_core::Error {
+        match self {
+            Self::Delete => support::usage(format!(
+                "#{n} is a pull request, and `gea issue delete` deletes only issues; close it \
+                 with `gea pr close {n}`"
+            )),
+            Self::Close | Self::Reopen => support::usage(format!(
+                "#{n} is a pull request; use `gea pr {} {n}`",
+                self.as_str()
+            )),
+        }
+    }
+}
+
+/// The issue `n`, checked for `verb`: read (so a missing number fails the check before anything
+/// is written) and refused when it is a pull request.
+///
+/// `/issues/{index}` answers for pull requests too, so without the check `gea issue close 7`
+/// closes pull request 7 — the damage `issue list`'s `type=issues` exists to prevent.
+pub async fn issue_target(
+    api: &Api,
+    slug: &RepoSlug,
+    n: IssueIndex,
+    verb: IssueVerb,
+) -> Result<Issue> {
+    let issue = get_issue(api, slug, n).await?;
+    if issue.pull_request.is_some() {
+        return Err(verb.refuse_pull_request(n));
+    }
+    Ok(issue)
 }
 
 /// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.

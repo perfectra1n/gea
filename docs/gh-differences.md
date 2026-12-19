@@ -22,6 +22,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `GEA_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after gea's settings; see 10 below |
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
+| `issue close`, `reopen`, `delete` | one issue | one or more | Checked together before any is changed; see 12 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -188,3 +189,9 @@ And several groups have no GitHub counterpart to copy from, so their shape is `g
 `gh` has `--paginate` on `gh api` only; its lists take `-L` and nothing else. In `gea`, `--paginate` and `--limit` are global and every porcelain list honours them, so `gea issue list --paginate` shows the whole collection and `--limit N` stops after N, exactly as they do for `gea api`.
 
 `-w/--web` (and `gea browse`) opens a browser only when stdout is a terminal, and then detached, so `gea` returns at once. In a pipe it prints the URL instead: `gea pr view 42 --web | pbcopy` copies the address, and a script never starts a browser nobody is looking at.
+
+## 12. `issue close`, `reopen` and `delete` take several numbers
+
+`gh issue close` takes one issue. `gea issue close 4 5 6` (and `reopen`, and `delete`) takes several, the way the official Gitea CLI does, with one rule `gt` does not have: **every number is checked before any issue is changed.** A typo in the third number is reported, with exit 1, and the first two are left as they were, rather than closed with the user left to work out which. When every check passes, each issue is changed in turn; one that then fails is reported on stderr, the rest still run, and the command exits 1. `delete` asks once, naming every issue.
+
+With one number nothing differs from `gh`: the same output, and the same exit code (a missing issue is 5). With several, `--json` prints one array of the issues that changed rather than one document per issue. An issue already in the state asked for is left alone with a note on stderr and counts as done, and a number that is a pull request is refused before anything is written, naming `gea pr close N`: Gitea's issue routes accept pull requests, so without the check `gea issue close 7` would close pull request 7.

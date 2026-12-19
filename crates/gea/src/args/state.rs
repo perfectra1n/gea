@@ -72,6 +72,22 @@ impl TryFrom<StateFilter> for OpenClosed {
     }
 }
 
+/// The state Gitea reports for an issue or pull request, when it is one of the two this build
+/// knows; an unknown state word comes back as the error.
+impl<'a> TryFrom<&'a StateType> for OpenClosed {
+    type Error = &'a StateType;
+
+    fn try_from(state: &'a StateType) -> Result<Self, Self::Error> {
+        match state {
+            StateType::Open => Ok(Self::Open),
+            StateType::Closed => Ok(Self::Closed),
+            // `StateType` is `#[non_exhaustive]` across the crate boundary; everything that is
+            // not one of the two (`Unknown`, or a state a later spec adds) is the error.
+            other => Err(other),
+        }
+    }
+}
+
 /// Which pull requests `pr list` shows: `open` (the default), `closed`, `merged`, or `all`.
 ///
 /// `merged` is not a state Gitea has: a merged pull request is a closed one with `merged: true`.

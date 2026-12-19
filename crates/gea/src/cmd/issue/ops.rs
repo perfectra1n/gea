@@ -28,10 +28,10 @@ use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
-use super::shared::{self, Cx, IssuePatch};
+use super::shared::{self, Cx, IssuePatch, IssueVerb};
 use super::{
-    Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
-    PinArgs, TargetArgs, ViewArgs,
+    Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
+    ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
 };
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
@@ -68,7 +68,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
-            Cmd::Close(a) => close(cx, &a.target, a.comment.as_deref()).await,
+            Cmd::Close(a) => close(cx, a).await,
             Cmd::Reopen(a) => reopen(cx, a).await,
             Cmd::Comment(a) => comment(cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
@@ -418,7 +418,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
     // for output nobody reads. That is the guard `gea pr view` was missing.
     let (issue, comments) = if a.comments && !a.web && !cx.emit.machine() {
         let both = futures::join!(
-            shared::get_issue(cx, a.target.number),
+            shared::get_issue(&cx.api, cx.repo()?, a.target.number),
             all_comments(cx, a.target.number)
         );
         // Unwrapped in the order the two requests used to run in, rather than through
@@ -426,7 +426,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
         // arm the network happened to fail first.
         (both.0?, both.1?)
     } else {
-        (shared::get_issue(cx, a.target.number).await?, Vec::new())
+        (shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?, Vec::new())
     };
     if a.web {
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
@@ -503,52 +503,79 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 
 // ------------------------------------------------------------------- close, reopen, delete
 
-async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
-    let plan = numbered(&target.number).await?;
-    plan.run(async |index| {
-        // The comment goes first: closing and *then* failing to explain why is the worse order.
-        if let Some(text) = comment_text {
-            let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
-            cx.api.issue().create_comment(cx.owner()?, cx.name()?, index.get(), &body).await?;
-        }
-        let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await?;
-        emit_issue(cx, &issue, "Closed")
-    })
-    .await
+async fn close(cx: &mut Cx, a: &CloseArgs) -> Result<()> {
+    set_state(cx, &a.targets, OpenClosed::Closed, a.comment.as_deref()).await
 }
 
-async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
-    let plan = numbered(&a.number).await?;
-    plan.run(async |index| {
-        let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await?;
-        emit_issue(cx, &issue, "Reopened")
-    })
-    .await
+async fn reopen(cx: &mut Cx, a: &TargetsArgs) -> Result<()> {
+    set_state(cx, a, OpenClosed::Open, None).await
 }
 
-/// The plan for a state change. An issue number needs no lookup to be acted on: the write is
-/// what finds a missing one, so the request sequence stays one `PATCH` per issue.
-async fn numbered(number: &IssueIndex) -> Result<Plan<IssueIndex>> {
-    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n), |n| *n).await
-}
-
-async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+/// Close or reopen every issue in `targets`, each checked first.
+///
+/// An issue already in `state` is left alone (a note says so, the close comment is not posted)
+/// and counts as done: the user asked for a state, and it has that state.
+async fn set_state(
+    cx: &mut Cx,
+    targets: &TargetsArgs,
+    state: OpenClosed,
+    comment_text: Option<&str>,
+) -> Result<()> {
+    let (verb, done) = match state {
+        OpenClosed::Closed => (IssueVerb::Close, "Closed"),
+        OpenClosed::Open => (IssueVerb::Reopen, "Reopened"),
+    };
+    let slug = cx.repo()?.clone();
+    let api = &cx.api;
     let plan = Plan::resolve(
-        std::slice::from_ref(&a.target.number),
-        async |n: &IssueIndex| shared::get_issue(cx, *n).await,
+        &targets.numbers,
+        async |n: &IssueIndex| shared::issue_target(api, &slug, *n, verb).await,
         |issue| issue.number,
     )
     .await?;
-    let repo = cx.repo()?.to_string();
+    plan.run_emitting(
+        &mut cx.emit,
+        async |issue| {
+            if OpenClosed::try_from(&issue.state).ok() == Some(state) {
+                support::warn(&format!("#{} is already {state}", issue.number));
+                return Ok(issue);
+            }
+            // The comment goes first: closing and *then* failing to explain why is the worse
+            // order.
+            if let Some(text) = comment_text {
+                let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
+                api.issue()
+                    .create_comment(&slug.owner, &slug.name, issue.number.get(), &body)
+                    .await?;
+            }
+            let patch = IssuePatch { state: Some(state), ..IssuePatch::default() };
+            shared::patch_issue(api, &slug, issue.number, &patch).await
+        },
+        |issue| issue_line(issue, done),
+    )
+    .await
+}
+
+async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+    let slug = cx.repo()?.clone();
+    let api = &cx.api;
+    let plan = Plan::resolve(
+        &a.targets.numbers,
+        async |n: &IssueIndex| shared::issue_target(api, &slug, *n, IssueVerb::Delete).await,
+        |issue| issue.number,
+    )
+    .await?;
     plan.confirm(a.yes, |issue| {
-        format!("Delete issue #{} ({}) from {repo}", issue.number, issue.title)
+        format!("Delete issue #{} ({}) from {slug}", issue.number, issue.title)
     })?;
-    plan.run(async |issue| {
-        cx.api.issue().delete(cx.owner()?, cx.name()?, issue.number.get()).await?;
-        cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
-    })
+    plan.run_emitting(
+        &mut cx.emit,
+        async |issue| {
+            api.issue().delete(&slug.owner, &slug.name, issue.number.get()).await?;
+            Ok(issue)
+        },
+        |issue| format!("Deleted issue #{} ({})\n", issue.number, issue.title),
+    )
     .await
 }
 
@@ -556,7 +583,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
-        let issue = shared::get_issue(cx, a.target.number).await?;
+        let issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
 
@@ -658,9 +685,9 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     let notes = edit_labels(cx, a, &mut current).await?;
 
     let issue = if patch.is_empty() {
-        shared::get_issue(cx, a.target.number).await?
+        shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?
     } else {
-        shared::patch_issue(cx, a.target.number, &patch).await?
+        shared::patch_issue(&cx.api, cx.repo()?, a.target.number, &patch).await?
     };
     Ok((issue, notes))
 }
@@ -785,7 +812,7 @@ impl Current {
     async fn get(&mut self, cx: &Cx) -> Result<&Issue> {
         let issue = match self.issue.take() {
             Some(issue) => issue,
-            None => shared::get_issue(cx, self.number).await?,
+            None => shared::get_issue(&cx.api, cx.repo()?, self.number).await?,
         };
         Ok(self.issue.insert(issue))
     }
@@ -806,7 +833,7 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     // Pinning something already pinned is a 400 from Gitea, and `gea issue pin 42
     // --position 1` on an already-pinned issue is a completely reasonable thing to type. One
     // read makes it work instead of failing on the first of two calls.
-    let issue = shared::get_issue(cx, a.target.number).await?;
+    let issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
     let mut wrote = false;
     if issue.pin_order == 0 {
         cx.api.issue().pin_issue(cx.owner()?, cx.name()?, a.target.number.get()).await?;
@@ -825,7 +852,8 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     // the write has to come from a fresh read. When nothing was written — an issue that was
     // already pinned and no `--position` to move it to — the issue already in hand *is* the
     // current one, and re-reading it is a round trip that can only answer with what we have.
-    let issue = if wrote { shared::get_issue(cx, a.target.number).await? } else { issue };
+    let issue =
+        if wrote { shared::get_issue(&cx.api, cx.repo()?, a.target.number).await? } else { issue };
     emit_issue(cx, &issue, "Pinned")
 }
 
@@ -833,7 +861,7 @@ async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
     cx.api.issue().unpin_issue(cx.owner()?, cx.name()?, a.number.get()).await?;
     if cx.emit.machine() {
         // Unpinning answers with no body, so the document comes from a fresh read.
-        let issue = shared::get_issue(cx, a.number).await?;
+        let issue = shared::get_issue(&cx.api, cx.repo()?, a.number).await?;
         return cx.emit.json(&issue);
     }
     cx.emit.text(&format!("Unpinned issue #{}\n", a.number))
@@ -966,9 +994,12 @@ fn push_dependencies(table: &mut Table, direction: &str, issues: &[Issue]) {
 /// One issue, rendered the way every mutating verb renders it: JSON when asked, otherwise the
 /// line a human wants — what happened, and the URL to look at.
 fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
-    cx.emit.one_text(issue, |_| {
-        format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
-    })
+    cx.emit.one_text(issue, |_| issue_line(issue, verb))
+}
+
+/// What a mutating verb prints for a person: what happened, and the URL to look at.
+fn issue_line(issue: &Issue, verb: &str) -> String {
+    format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
 }
 
 #[cfg(test)]
@@ -1190,16 +1221,182 @@ mod tests {
     /// sends `body:""` (erasing the body) and `assignees:[]` (unassigning everybody).
     #[tokio::test]
     async fn close_sends_only_the_state() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/issues/42",
-            Canned::json(200, issue_42()),
-        ));
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    Canned::json(200, issue_42()),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    Canned::json(200, issue_42()),
+                ),
+        );
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        close(&mut cx, &TargetArgs { number: IssueIndex::new(42) }, None).await.unwrap();
-        assert_eq!(fake.calls()[0].body_str(), r#"{"state":"closed"}"#);
+        let args = CloseArgs { targets: targets(&[42]), comment: None };
+        close(&mut cx, &args).await.unwrap();
+        let patch = testing::calls(&fake, "PATCH", "/api/v1/repos/perf3ct/gea/issues/42");
+        assert_eq!(patch[0].body_str(), r#"{"state":"closed"}"#);
+    }
+
+    fn targets(ns: &[i64]) -> TargetsArgs {
+        TargetsArgs { numbers: ns.iter().copied().map(IssueIndex::new).collect() }
+    }
+
+    /// Issues 1 to 3 of `o/r`, open, where `missing` is a 404 and `pull` is a pull request;
+    /// each answers a PATCH with itself closed.
+    fn several(missing: Option<i64>, pull: Option<i64>, closed: Option<i64>) -> Arc<FakeTransport> {
+        let mut fake = testing::transport();
+        for n in 1..=3 {
+            let path = format!("/api/v1/repos/o/r/issues/{n}");
+            let state = if Some(n) == closed { "closed" } else { "open" };
+            let extra = if Some(n) == pull { r#","pull_request":{"merged":false}"# } else { "" };
+            let read = if Some(n) == missing {
+                Canned::json(404, r#"{"message":"issue does not exist"}"#)
+            } else {
+                Canned::json(
+                    200,
+                    format!(
+                        r#"{{"number":{n},"title":"t{n}","state":"{state}","html_url":"https://forge.test/o/r/issues/{n}"{extra}}}"#
+                    ),
+                )
+            };
+            let closed = Canned::json(
+                200,
+                format!(
+                    r#"{{"number":{n},"title":"t{n}","state":"closed","html_url":"https://forge.test/o/r/issues/{n}"}}"#
+                ),
+            );
+            fake = testing::on(fake, "GET", &path, read);
+            fake = testing::on(fake, "PATCH", &path, closed);
+            fake = testing::on(fake, "DELETE", &path, testing::empty());
+        }
+        Arc::new(fake)
+    }
+
+    fn writes(fake: &FakeTransport) -> Vec<String> {
+        testing::requests(fake).into_iter().filter(|r| !r.starts_with("GET")).collect()
+    }
+
+    /// Bug this prevents: closing #1 and then stopping at a typo in #2, leaving the user to
+    /// work out what changed. Every number is read first; one bad one means no write at all.
+    #[test]
+    fn close_checks_every_issue_before_closing_any() {
+        let fake = several(Some(2), None, None);
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "2", "3", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        assert_eq!(out, "");
+    }
+
+    /// Bug this prevents: `gea issue close 2` on a pull request closing the pull request.
+    #[test]
+    fn close_refuses_a_pull_request_before_any_write() {
+        let fake = several(None, Some(2), None);
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("gea pr close 2"), "{e}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 1);
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
+    /// Closing a closed issue changes nothing, says so, and succeeds.
+    #[test]
+    fn closing_a_closed_issue_writes_nothing_and_succeeds() {
+        let fake = several(None, None, Some(1));
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "-c", "why", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "not even the comment: {:?}", testing::requests(&fake));
+        assert_eq!(out, "Closed issue #1 (t1)\nhttps://forge.test/o/r/issues/1\n");
+    }
+
+    /// With one target, today's output and exit code: a missing issue is exit 5 naming it.
+    #[test]
+    fn one_target_keeps_its_output_and_exit_code() {
+        let fake = several(Some(3), None, None);
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "3", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let (result, out) =
+            testing::run_captured(&["issue", "close", "1", "-R", "o/r"], fake, testing::checkout);
+        result.unwrap();
+        assert_eq!(out, "Closed issue #1 (t1)\nhttps://forge.test/o/r/issues/1\n");
+    }
+
+    /// Several targets under `--json` are one array; one target is the bare object.
+    #[test]
+    fn several_targets_print_one_json_array_and_one_the_bare_object() {
+        let fake = several(None, None, None);
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r", "--json", "number,state"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            out,
+            "[{\"number\":1,\"state\":\"closed\"},{\"number\":2,\"state\":\"closed\"}]\n"
+        );
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "3", "-R", "o/r", "--json", "number,state"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "{\"number\":3,\"state\":\"closed\"}\n");
+    }
+
+    /// One confirmation names every issue; without `--yes` and no one to ask, nothing is
+    /// deleted.
+    #[test]
+    fn delete_confirms_once_naming_each_issue() {
+        let fake = several(None, None, None);
+        let (result, _) = testing::run_captured(
+            &["issue", "delete", "1", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("#1 (t1)") && e.contains("#2 (t2)"), "{e}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+
+        let (result, out) = testing::run_captured(
+            &["issue", "delete", "1", "2", "--yes", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "Deleted issue #1 (t1)\nDeleted issue #2 (t2)\n");
+        assert_eq!(writes(&fake).len(), 2);
     }
 
     /// Bug this prevents: `gea issue list` showing pull requests, because
