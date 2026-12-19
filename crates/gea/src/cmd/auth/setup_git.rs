@@ -384,9 +384,13 @@ fn stale_only(steps: Vec<Step>, values: impl Fn(&str) -> Vec<String>) -> (Vec<St
 /// What to say about `key`, which git still has for `entry`'s instance though gea no longer
 /// sets it: it is left, as it may be the user's own, with the command that removes it.
 fn left_note(key: &str, entry: &HostEntry, scope: &ConfigScope) -> String {
+    // The checkout `--local` means, named, so the line works from wherever it is pasted.
+    let at = scope_dir(scope)
+        .map(|dir| format!("-C {} ", shell_word(&dir.display().to_string())))
+        .unwrap_or_default();
     format!(
         "note: git still has {key}, which gea no longer sets for {}; if gea wrote it, remove it: \
-         git config {} --unset-all {}",
+         git {at}config {} --unset-all {}",
         entry.name,
         scope.flag(),
         shell_word(key)
@@ -428,13 +432,14 @@ fn helper_command() -> Result<String> {
             "cannot find the gea executable path for the Git credential helper: {e}"
         ))
     })?;
-    let path = exe.display().to_string();
-    // git runs the value through a shell, so a path with a space in it needs quoting. Single
-    // quotes with the usual `'\''` escape, which is safe for every byte a path can hold.
-    if path.contains(['\'', ' ', '"', '$', '\\']) {
-        return Ok(format!("!'{}' auth git-credential", path.replace('\'', r"'\''")));
-    }
-    Ok(format!("!{path} auth git-credential"))
+    Ok(helper_for(&exe.display().to_string()))
+}
+
+/// The helper value for the gea at `path`. git runs it through a shell, so a path with anything
+/// a shell would split or expand (a space, `&`, `;`, `$`) is single-quoted, with the usual
+/// `'\''` escape, which is safe for every byte a path can hold.
+fn helper_for(path: &str) -> String {
+    format!("!{} auth git-credential", shell_word(path))
 }
 
 /// `git config` has no writer on [`gitea_core::context::GitCtx`] for the global file, which
@@ -510,18 +515,11 @@ mod tests {
     /// `/Users/a b/bin/gea`.
     #[test]
     fn a_path_with_a_space_is_quoted() {
-        // Exercised through the same expression the function uses, because `current_exe` cannot
-        // be made to contain a space from inside a test.
-        let quote = |path: &str| {
-            if path.contains(['\'', ' ', '"', '$', '\\']) {
-                format!("!'{}' auth git-credential", path.replace('\'', r"'\''"))
-            } else {
-                format!("!{path} auth git-credential")
-            }
-        };
-        assert_eq!(quote("/a b/gea"), "!'/a b/gea' auth git-credential");
-        assert_eq!(quote("/a/gea"), "!/a/gea auth git-credential");
-        assert_eq!(quote("/it's/gea"), r"!'/it'\''s/gea' auth git-credential");
+        assert_eq!(helper_for("/a b/gea"), "!'/a b/gea' auth git-credential");
+        assert_eq!(helper_for("/a/gea"), "!/a/gea auth git-credential");
+        // Anything sh would act on is quoted too, not just a space.
+        assert_eq!(helper_for("/opt/a&b/gea"), "!'/opt/a&b/gea' auth git-credential");
+        assert_eq!(helper_for("/o'neil/gea"), r"!'/o'\''neil/gea' auth git-credential");
     }
 
     fn entry(url: &str) -> HostEntry {
