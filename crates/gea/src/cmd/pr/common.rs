@@ -210,6 +210,25 @@ pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
     ]
 }
 
+/// Who is asked to review: the users, then the teams as `ORG/TEAM`. A team's organization is
+/// the base repository's owner when the server leaves it out, as only that owner's teams can be
+/// asked.
+pub fn requested_reviewers(pr: &PullRequest) -> Vec<String> {
+    let owner = pr.base.as_ref().and_then(|b| b.repo.as_ref()).and_then(|r| r.owner.as_ref());
+    let users = pr.requested_reviewers.iter().map(|u| u.login.clone());
+    let teams = pr.requested_reviewers_teams.iter().map(|t| {
+        let org = t
+            .organization
+            .as_ref()
+            .map(|o| o.name.as_str())
+            .filter(|n| !n.is_empty())
+            .or_else(|| owner.map(|o| o.login.as_str()))
+            .unwrap_or_default();
+        if org.is_empty() { t.name.clone() } else { format!("{org}/{}", t.name) }
+    });
+    users.chain(teams).collect()
+}
+
 /// The detail view, shared by `pr view` and the tail of `pr create`.
 pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     let bold = style_by_name("bold").unwrap_or_default();
@@ -247,11 +266,9 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
             pr.assignees.iter().map(|u| u.login.clone()).collect::<Vec<_>>().join(", "),
         ));
     }
-    if !pr.requested_reviewers.is_empty() {
-        facts.push((
-            "reviewers",
-            pr.requested_reviewers.iter().map(|u| u.login.clone()).collect::<Vec<_>>().join(", "),
-        ));
+    let reviewers = requested_reviewers(pr);
+    if !reviewers.is_empty() {
+        facts.push(("reviewers", reviewers.join(", ")));
     }
     if let Some(m) = &pr.milestone {
         facts.push(("milestone", m.title.clone()));

@@ -50,8 +50,8 @@ Options:
   -m, --milestone <TITLE>
           Milestone, by title
 
-  -r, --reviewer <USER>
-          Request a review. Repeatable; `@me` is you
+  -r, --reviewer <USER|ORG/TEAM>
+          Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
 
       --deadline <DATE>
           Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written

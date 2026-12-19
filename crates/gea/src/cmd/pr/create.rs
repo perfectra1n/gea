@@ -66,7 +66,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
 use super::common;
-use crate::args::{StateFilter, UserArg, resolve_users};
+use crate::args::{Principal, StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, BodyOpts, Emit, usage};
@@ -140,9 +140,9 @@ pub struct Args {
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
 
-    /// Request a review. Repeatable; `@me` is you
-    #[arg(short = 'r', long, value_name = "USER")]
-    pub reviewer: Vec<UserArg>,
+    /// Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
+    #[arg(short = 'r', long, value_name = "USER|ORG/TEAM")]
+    pub reviewer: Vec<Principal>,
 
     #[command(flatten)]
     pub deadline: meta::DeadlineArg,
@@ -244,8 +244,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
     let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
-    // The reviewers too (`@me` is a request), so a failed lookup opens no pull request.
-    let reviewers = resolve_users(&api, &args.reviewer).await?;
+    // A team that cannot review here is refused before the pull request is opened, and the users
+    // are looked up (`@me` is a request), so a failed lookup opens no pull request.
+    super::reviewers::check(&api, &slug, &args.reviewer.iter().collect::<Vec<_>>()).await?;
+    let reviewers = super::reviewers::options(&api, &args.reviewer).await?;
     let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
@@ -279,7 +281,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     let carried = follow_ups::carried(rt, globals, &slug);
     let mut steps = FollowUps::new(format!("pull request #{} was opened", pr.number), carried);
-    let after = After { boards: &boards, reviewers: &reviewers };
+    let after = After { boards: &boards, reviewers: reviewers.as_ref() };
     let pr = finish(rt, &api, args, &slug, pr, after, &mut steps).await?;
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
     steps.finish()
@@ -595,7 +597,8 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     support::resolve::current_branch(rt.git(), "-H/--head")
 }
 
-/// Ask `reviewers` (resolved before the create) to review `pr`, a step in `steps`. A separate
+/// Ask `reviewers` (users and teams, resolved before the create) to review `pr`, a step in
+/// `steps`. A separate
 /// endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second call that
 /// makes `-r` work at all. Its retry is a `gea api` call, since no porcelain verb asks for a
 /// review.
@@ -603,29 +606,29 @@ async fn request_reviews(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
-    reviewers: &[String],
+    reviewers: Option<&PullReviewRequestOptions>,
     steps: &mut FollowUps,
 ) -> Result<()> {
-    if reviewers.is_empty() {
-        return Ok(());
-    }
-    let body = PullReviewRequestOptions {
-        reviewers: Some(reviewers.to_vec()),
-        team_reviewers: Some(Vec::new()),
-    };
+    let Some(body) = reviewers else { return Ok(()) };
     let n = pr.number;
     let requested = api
         .repo()
-        .create_pull_review_requests(&slug.owner, &slug.name, n.get(), &body)
+        .create_pull_review_requests(&slug.owner, &slug.name, n.get(), body)
         .await
         .map(drop);
     let host = steps.repo().and_then(|r| r.host.as_deref());
     let path = format!("repos/{slug}/pulls/{n}/requested_reviewers");
-    let retry = reviewers.iter().fold(command_with("api", &[&path], host, None), |cmd, login| {
-        cmd.flag_value("-f", &format!("reviewers[]={login}"))
-    });
-    let who = reviewers.join(", ");
-    steps.record(format!("ask {who} to review"), retry, requested)?;
+    let users = body.reviewers.iter().flatten();
+    let teams = body.team_reviewers.iter().flatten();
+    let retry = command_with("api", &[&path], host, None);
+    let retry = users
+        .clone()
+        .fold(retry, |cmd, login| cmd.flag_value("-f", &format!("reviewers[]={login}")));
+    let retry = teams
+        .clone()
+        .fold(retry, |cmd, team| cmd.flag_value("-f", &format!("team_reviewers[]={team}")));
+    let who: Vec<&str> = users.chain(teams).map(String::as_str).collect();
+    steps.record(format!("ask {} to review", who.join(", ")), retry, requested)?;
     Ok(())
 }
 
@@ -633,7 +636,8 @@ async fn request_reviews(
 #[derive(Debug, Clone, Copy)]
 struct After<'a> {
     boards: &'a [meta::Board],
-    reviewers: &'a [String],
+    /// The review request, users and teams, resolved before the create; `None` asks nobody.
+    reviewers: Option<&'a PullReviewRequestOptions>,
 }
 
 /// What the create request could not carry, written once the pull request exists: its
