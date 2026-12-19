@@ -31,8 +31,8 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::PullRequest;
 
 use crate::args::{PrRef, PrSelector, PrState, StateFilter};
+use crate::cmd::support;
 use crate::cmd::support::resolve::{self, PrForBranch};
-use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{autocolor, paint, style_by_name};
@@ -287,15 +287,6 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
         &format!("\nView this pull request on the web: {}\n", pr.html_url),
     ));
     out
-}
-
-/// Do not print the human view when `--json`/`--jq`/`--template` asked for machine output.
-pub fn emit_or(
-    emit: &mut Emit<'_>,
-    pr: &PullRequest,
-    human: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    if emit.machine() { emit.json(pr) } else { human() }
 }
 
 #[cfg(test)]

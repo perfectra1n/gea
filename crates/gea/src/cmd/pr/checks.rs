@@ -120,14 +120,13 @@ pub async fn run(
     if emit.machine() {
         emit.json(&status)?;
     } else {
-        write_report(
-            &status,
-            rt.term(),
-            &found,
-            Hint { host: rt.host() },
-            &mut crate::output::stdout(),
-            &mut std::io::stderr().lock(),
-        )?;
+        let (out, err) = report(&status, rt.term(), &found, Hint { host: rt.host() });
+        emit.text(&out)?;
+        if !err.is_empty() {
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(err.as_bytes())?;
+            stderr.flush()?;
+        }
         if status.statuses.is_empty() {
             support::empty_note(rt.term(), "checks");
         }
@@ -147,10 +146,9 @@ pub async fn run_status(
 
     let checks = status_for(&api, &found, !emit.machine()).await;
 
-    common::emit_or(emit, &found.pr, || {
-        let mut out = crate::output::stdout();
-        out.write_all(common::detail(&found.pr, rt.term(), false).as_bytes())?;
-        let mut table = Table::new(rt.term());
+    emit.one_text(&found.pr, |term| {
+        let mut view = common::detail(&found.pr, term, false);
+        let mut table = Table::new(term);
         table.row([
             "mergeable".to_owned(),
             if found.pr.merged {
@@ -171,10 +169,9 @@ pub async fn run_status(
         ]);
         table.row(["comments".to_owned(), found.pr.comments.to_string()]);
         table.row(["review comments".to_owned(), found.pr.review_comments.to_string()]);
-        out.write_all(b"\n")?;
-        out.write_all(table.render_to_string().as_bytes())?;
-        out.flush()?;
-        Ok(())
+        view.push('\n');
+        view.push_str(&table.render_to_string());
+        view
     })
 }
 
@@ -186,7 +183,7 @@ pub async fn run_status(
 ///   should still get the pull request's state and mergeability rather than an error — which is
 ///   why this answers `Option` and not `Result`.
 /// * Bug this prevents: `gea pr status --json state` paying for a status request that only the
-///   human table reads. `emit_or` renders the pull request alone on the machine path, and
+///   human table reads. The machine path renders the pull request alone on the machine path, and
 ///   `pr status --json` is precisely the shape a script polls in a loop, so that wasted call was
 ///   being made once a second.
 ///
@@ -200,35 +197,31 @@ async fn status_for(api: &Api, found: &common::Found, wanted: bool) -> Option<Co
     combined(api, &found.slug, &sha).await.ok()
 }
 
-/// Write what `pr checks` prints for a human: the table, the summary line and the `next:` hint.
+/// What `pr checks` prints for a human, as `(stdout, stderr)`: the table, the summary line and
+/// the `next:` hint.
 ///
 /// The summary and the hint are human output only: under `--json` the command emits the combined
 /// status alone, so a script parsing it sees exactly the document it always did.
 ///
 /// Where the summary and hint go depends on the layout, the same switch that makes the table TSV:
-/// on a terminal they follow the table on `out`; piped, `out` stays pure TSV (`gea pr checks |
-/// cut -f2` keeps working, as it does with `gh`) and they go to `err` instead, which an agent
+/// on a terminal they follow the table on stdout; piped, stdout stays pure TSV (`gea pr checks |
+/// cut -f2` keeps working, as it does with `gh`) and they go to stderr instead, which an agent
 /// capturing both streams still reads.
-fn write_report(
+fn report(
     status: &CombinedStatus,
     term: &Term,
     found: &common::Found,
     hint: Hint<'_>,
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> Result<()> {
-    out.write_all(render(status, term).as_bytes())?;
+) -> (String, String) {
+    let mut out = render(status, term);
     let footer = footer(status, hint, &found.slug, found.index());
     if term.tty {
-        out.write_all(footer.as_bytes())?;
-        out.flush()?;
+        out.push_str(&footer);
+        (out, String::new())
     } else {
-        out.flush()?;
         // No blank separator line on stderr: there is no table above it to set the summary off from.
-        err.write_all(footer.trim_start_matches('\n').as_bytes())?;
-        err.flush()?;
+        (out, footer.trim_start_matches('\n').to_owned())
     }
-    Ok(())
 }
 
 /// The commit the checks are attached to.
@@ -396,7 +389,7 @@ fn is_own_actions_run(check: &CommitStatus, host: &HostKey, slug: &RepoSlug) -> 
 /// What the human view prints after the table: the summary line and, when `gea ci` can help,
 /// one `next:` line.
 ///
-/// On a terminal this follows the table on stdout; piped, [`write_report`] sends it to stderr so
+/// On a terminal this follows the table on stdout; piped, [`report`] sends it to stderr so
 /// stdout stays pure TSV. Printed before [`finish`] turns the verdict into an error, so a pending
 /// or failed run still shows it. Empty when there are no checks, which keeps that path's output
 /// as it was.
@@ -496,7 +489,7 @@ mod tests {
     }
 
     /// Bug this prevents — the reported one. `gea pr status --json state` fetched the combined
-    /// commit status and then threw it away: `emit_or` prints the pull request alone on the
+    /// commit status and then threw it away: the machine path prints the pull request alone on the
     /// machine path, and the status only ever reaches the human table. `pr status --json` is
     /// exactly the shape a script polls in a loop, so that was a wasted request once a second.
     #[tokio::test]
@@ -690,9 +683,7 @@ mod tests {
 
     /// `(stdout, stderr)` of the human path under `term`.
     fn streams(s: &CombinedStatus, term: &Term) -> (String, String) {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        write_report(s, term, &found(), Hint { host: &host() }, &mut out, &mut err).unwrap();
-        (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        report(s, term, &found(), Hint { host: &host() })
     }
 
     /// Bug this prevents: `gea pr checks | cut -f2` choking on a summary line that is not TSV.
