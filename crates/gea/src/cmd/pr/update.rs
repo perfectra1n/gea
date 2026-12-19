@@ -12,6 +12,8 @@
 //! * a **merged or closed** pull request, which has nothing left to update.
 
 use clap::Args as ClapArgs;
+use gitea_core::config::HostKey;
+use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 
 use super::common;
@@ -105,25 +107,38 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
 
     let base = pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default();
     support::note(rt.term(), &format!("Updated #{n} with {base} ({})", style.as_query()));
-    if checkout_is_the_head(rt.git(), &found) {
+    if checkout_is_the_head(rt.git(), rt.host(), &found) {
         support::note(rt.term(), &format!("your checkout is behind; run `{}`", style.pull()));
     }
     Ok(())
 }
 
 /// Whether the branch checked out here is the pull request's head: its namesake in this
-/// repository, or any branch whose upstream is the head branch (a fork's head checked out under
-/// another name). A local `patch-1` of your own is not a fork's `patch-1`.
-fn checkout_is_the_head(git: &dyn gitea_core::context::git::GitCtx, found: &common::Found) -> bool {
-    let Some(head) = found.pr.head.as_ref().map(|h| h.r#ref.as_str()) else { return false };
+/// repository, or a branch tracking the head branch on a remote that names the head's
+/// repository (a fork's head checked out under another name). A local `patch-1` of your own is
+/// not a fork's `patch-1`, and a `main` tracking `origin/main` is not a fork's `main`.
+fn checkout_is_the_head(
+    git: &dyn gitea_core::context::git::GitCtx,
+    host: &HostKey,
+    found: &common::Found,
+) -> bool {
+    let Some(head) = found.pr.head.as_ref() else { return false };
     let Some(current) = git.current_branch().ok().flatten() else { return false };
-    if common::head_in_repo(&found.slug, &found.pr) && current == head {
+    if common::head_in_repo(&found.slug, &found.pr) && current == head.r#ref {
         return true;
     }
-    git.local_branches()
-        .unwrap_or_default()
-        .iter()
-        .any(|b| b.name == current && b.remote.is_some() && b.upstream.as_deref() == Some(head))
+    let Some(head_repo) = head.repo.as_ref().and_then(|r| r.full_name.parse::<RepoSlug>().ok())
+    else {
+        return false;
+    };
+    let Ok(Some(head_remote)) = crate::cmd::repo::remote_in(git, host, &head_repo) else {
+        return false;
+    };
+    git.local_branches().unwrap_or_default().iter().any(|b| {
+        b.name == current
+            && b.remote.as_deref() == Some(head_remote.as_str())
+            && b.upstream.as_deref() == Some(head.r#ref.as_str())
+    })
 }
 
 #[cfg(test)]
@@ -210,12 +225,25 @@ mod tests {
                 ..PullRequest::default()
             },
         };
-        let on_patch = FakeGit::repo().with_branch("patch-1");
-        assert!(super::checkout_is_the_head(&on_patch, &found("o/r")));
-        assert!(!super::checkout_is_the_head(&on_patch, &found("alice/r")), "a fork's namesake");
-        let tracking = FakeGit::repo()
+        let host = gitea_core::config::HostKey::parse("git.example.com").unwrap();
+        let is_head = |git: &FakeGit, head_repo: &str| {
+            super::checkout_is_the_head(git, &host, &found(head_repo))
+        };
+        let remotes = || {
+            FakeGit::repo()
+                .with_remote("origin", "https://git.example.com/o/r.git")
+                .with_remote("alice", "https://git.example.com/alice/r.git")
+        };
+        let on_patch = remotes().with_branch("patch-1");
+        assert!(is_head(&on_patch, "o/r"));
+        assert!(!is_head(&on_patch, "alice/r"), "a fork's namesake");
+        let tracking =
+            remotes().with_branch("review").with_tracking_branch("review", "1", "alice", "patch-1");
+        assert!(is_head(&tracking, "alice/r"));
+        // Tracking `origin/patch-1` is tracking this repository's branch, not alice's.
+        let ours = remotes()
             .with_branch("review")
-            .with_tracking_branch("review", "1", "alice", "patch-1");
-        assert!(super::checkout_is_the_head(&tracking, &found("alice/r")));
+            .with_tracking_branch("review", "1", "origin", "patch-1");
+        assert!(!is_head(&ours, "alice/r"), "the same branch name on another remote");
     }
 }
