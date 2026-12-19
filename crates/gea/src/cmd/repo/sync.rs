@@ -103,7 +103,7 @@ async fn remote_sync(
 ) -> Result<()> {
     let branch = match branch {
         Some(b) => b.to_owned(),
-        None => api.repo().get(&slug.owner, &slug.name).await?.default_branch,
+        None => support::resolve::default_branch(api, slug).await?,
     };
     let body = MergeUpstreamRequest { branch: Some(branch.clone()), ff_only: Some(!merge) };
     let resp = api
@@ -166,12 +166,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
 
     let branch = match &args.branch {
         Some(b) => b.clone(),
-        None => rt.git().current_branch()?.ok_or_else(|| {
-            usage(
-                "HEAD is detached, so there is no current branch to sync; pass -b <branch>"
-                    .to_owned(),
-            )
-        })?,
+        None => support::resolve::current_branch(rt.git(), "-b <branch>")?,
     };
 
     let current = rt.git().current_branch()?;

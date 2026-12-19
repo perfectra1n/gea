@@ -321,7 +321,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
 
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
-        None => default_ref(rt, api, &slug).await?,
+        None => support::resolve::current_or_default_branch(rt.git(), api, &slug).await?,
     };
 
     let body = gitea_model::CreateActionWorkflowDispatch {
@@ -684,14 +684,6 @@ async fn read_all(
     .buffered(READ_CONCURRENCY)
     .try_collect()
     .await
-}
-
-/// The ref to dispatch on: the checked-out branch, else the repository's default branch.
-async fn default_ref(rt: &Runtime, api: &Api, slug: &RepoSlug) -> Result<String> {
-    if let Ok(Some(branch)) = rt.git().current_branch() {
-        return Ok(branch);
-    }
-    Ok(api.repo().get(&slug.owner, &slug.name).await?.default_branch)
 }
 
 /// Each workflow's `state` from the Actions listing, keyed by file name (which is what Gitea uses

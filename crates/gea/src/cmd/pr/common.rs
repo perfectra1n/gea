@@ -33,7 +33,6 @@ use gitea_model::{PullRequest, StateType};
 
 use crate::args::{PrRef, PrSelector, PrState, StateFilter};
 use crate::cmd::support;
-use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{autocolor, paint, style_by_name};
@@ -96,13 +95,10 @@ async fn locate(
 ) -> Result<Found> {
     let Some(selector) = selector else {
         let slug = rt.repo(globals)?.slug.clone();
-        let branch = rt.git().current_branch()?.ok_or_else(|| {
-            usage(
-                "no pull request was named and HEAD is detached, so there is no branch to look \
-                 one up by; pass a number, a URL, or a branch name"
-                    .to_owned(),
-            )
-        })?;
+        let branch = support::resolve::current_branch(
+            rt.git(),
+            "a pull request's number, URL or branch name",
+        )?;
         let pr = by_branch(api, &slug, &branch).await?;
         return Ok(Found { slug, pr });
     };

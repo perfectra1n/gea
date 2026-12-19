@@ -43,7 +43,7 @@ use gitea_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use gitea_core::context::git::TrustedRoots;
 use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use gitea_core::dry_run::DryRunGit;
-use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render, usage};
+use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use gitea_core::http::{
     Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
 };
@@ -322,17 +322,6 @@ impl Runtime {
             self.trace(&format!("repo {} via {}", ctx.slug, ctx.source));
         }
         Ok(self.repo.get_or_init(|| ctx))
-    }
-
-    /// The current branch, for `{branch}` substitution.
-    pub fn branch(&self) -> Result<String> {
-        self.git.current_branch()?.ok_or_else(|| {
-            usage(
-                "{branch} needs a checked-out branch, and HEAD is detached (or this is not a \
-                 git repository); name the branch in the path instead"
-                    .to_owned(),
-            )
-        })
     }
 
     /// One `--debug` line. Deliberately never prints headers or request bodies: the

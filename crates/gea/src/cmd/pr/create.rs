@@ -181,7 +181,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         // integration harness read as "AGit is broken" for a full CI round trip.
         let base = match args.base.clone() {
             Some(base) => base,
-            None => api.repo().get(&slug.owner, &slug.name).await?.default_branch,
+            None => support::resolve::default_branch(&api, &slug).await?,
         };
         // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
         // needs it to know where to push.
@@ -504,9 +504,7 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     if let Some(head) = &args.head {
         return Ok(head.clone());
     }
-    rt.git()
-        .current_branch()?
-        .ok_or_else(|| usage("HEAD is detached; specify a branch with -H/--head".to_owned()))
+    support::resolve::current_branch(rt.git(), "-H/--head")
 }
 
 async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {
@@ -637,11 +635,10 @@ fn topic_for(rt: &Runtime, args: &Args) -> Result<String> {
         }
         return Ok(topic.to_owned());
     }
-    rt.git().current_branch()?.ok_or_else(|| {
-        usage(
-            "an AGit pull request needs a topic, and HEAD is detached so there is no branch name \
-             to use as one; pass --topic. Use the same topic again to update the pull request"
-                .to_owned(),
+    support::resolve::current_branch(rt.git(), "--topic").map_err(|e| {
+        e.with_hint(
+            "an AGit pull request is named by its topic, which is the branch name unless --topic \
+             says otherwise; use the same topic again to update the pull request",
         )
     })
 }

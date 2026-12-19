@@ -13,6 +13,7 @@ use std::fmt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use gitea_client::Api;
+use gitea_core::context::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{LabelId, MilestoneId};
@@ -372,6 +373,42 @@ pub async fn team(api: &Api, org: &str, name: &str) -> Result<Team> {
     )
 }
 
+// --------------------------------------------------------------------------------- branches
+
+/// The repository's default branch, as the server has it. One request.
+pub async fn default_branch(api: &Api, slug: &RepoSlug) -> Result<String> {
+    Ok(api.repo().get(&slug.owner, &slug.name).await?.default_branch)
+}
+
+/// The branch checked out in `git`.
+///
+/// There is none on a detached HEAD, or outside a git checkout, and then the error says what to
+/// pass instead: `instead` completes "pass …" (`-H/--head`, `-b <branch>`).
+pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
+    git.current_branch()?.ok_or_else(|| {
+        usage(format!(
+            "no branch is checked out (HEAD is detached, or this is not a git checkout); pass \
+             {instead}"
+        ))
+    })
+}
+
+/// The branch checked out in `git`, else the repository's default branch.
+///
+/// The request is made only when there is no checked-out branch, so a command run inside a
+/// checkout stays offline. Failing to ask git is the same as having no branch: the default is
+/// still a good answer.
+pub async fn current_or_default_branch(
+    git: &dyn GitCtx,
+    api: &Api,
+    slug: &RepoSlug,
+) -> Result<String> {
+    if let Ok(Some(branch)) = git.current_branch() {
+        return Ok(branch);
+    }
+    default_branch(api, slug).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +630,45 @@ mod tests {
         let err = team(&api, "acme", "OWNERS").await.unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("Owners (id 1), owners (id 2)"), "{err}");
+    }
+
+    // ----------------------------------------------------------------------------- branches
+
+    /// One message for a detached HEAD, naming what to pass instead.
+    #[test]
+    fn a_detached_head_names_what_to_pass_instead() {
+        use gitea_core::context::git::FakeGit;
+        assert_eq!(
+            current_branch(&FakeGit::repo().with_branch("feature"), "-b <b>").unwrap(),
+            "feature"
+        );
+        let err = current_branch(&FakeGit::repo(), "-H/--head").unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert_eq!(
+            err.to_string(),
+            "no branch is checked out (HEAD is detached, or this is not a git checkout); pass \
+             -H/--head"
+        );
+    }
+
+    /// The default branch costs a request, so it is asked for only without a checked-out one.
+    #[tokio::test]
+    async fn the_default_branch_is_asked_for_only_without_a_current_one() {
+        use crate::cmd::support::testing;
+        use gitea_core::context::git::FakeGit;
+        use gitea_core::http::transport::Canned;
+        let fake = std::sync::Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r",
+            Canned::json(200, r#"{"default_branch":"main"}"#),
+        ));
+        let api = testing::api(fake.clone());
+        let slug = RepoSlug::new("o", "r");
+        let here = FakeGit::repo().with_branch("feature");
+        assert_eq!(current_or_default_branch(&here, &api, &slug).await.unwrap(), "feature");
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(current_or_default_branch(&FakeGit::repo(), &api, &slug).await.unwrap(), "main");
+        assert_eq!(fake.call_count(), 1);
     }
 }

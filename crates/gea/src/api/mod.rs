@@ -485,7 +485,10 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
-            "branch" => rt.branch()?,
+            "branch" => crate::cmd::support::resolve::current_branch(
+                rt.git(),
+                "the branch in the path instead of {branch}",
+            )?,
             other => {
                 return Err(usage(format!(
                     "{{{other}}} is not a placeholder gea substitutes; \
