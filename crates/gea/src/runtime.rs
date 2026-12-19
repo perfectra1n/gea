@@ -551,18 +551,20 @@ pub fn locate(
 pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<HostKey> {
     match hosts.resolve_host(flag, env) {
         Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
-            fallback_host(hosts, env).ok_or(e)
+            fallback_host(hosts, env)?.ok_or(e)
         }
         other => other,
     }
 }
 
-fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Option<HostKey> {
-    let url = crate::env::fallback_host(env)?;
-    if let Some(saved) = hosts.find(&url).ok()? {
-        return Some(saved.name.clone());
+/// The environment's last-resort instance, when it is usable: saved, or adoptable. A refusal
+/// (an instance saved twice, a URL that is not a host) is passed on, not taken for "no host".
+fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
+    let Some(url) = crate::env::fallback_host(env) else { return Ok(None) };
+    if let Some(saved) = hosts.resolve(&url)? {
+        return Ok(Some(saved.name.clone()));
     }
-    hosts.adopt_env_host(Some(&url), env).ok().flatten()
+    hosts.adopt_env_host(Some(&url), env)
 }
 
 /// Whether the user named a host outright, in either of the three places that count.
@@ -846,6 +848,26 @@ mod tests {
         // hosts.toml knows it but has no `active` and two hosts, so it names none itself.
         known.add_host("https://other.example").unwrap();
         assert_eq!(resolve_host(None, &mut known, &no_token).unwrap().as_str(), "ci.example");
+    }
+
+    /// Bug this prevents: the environment's last-resort instance URL naming an instance
+    /// `hosts.toml` saves twice reported as "no host is set up", hiding the refusal that names
+    /// both entries and how to remove either.
+    #[test]
+    fn the_env_fallback_passes_on_a_refusal() {
+        use gitea_core::config::MapEnv;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"ci.example\"\nurl = \"https://ci.example\"\n\
+             [[hosts]]\nname = \"CI.Example\"\nurl = \"https://ci.example\"\n",
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let env = MapEnv::new().with("GITEA_INSTANCE_URL", "https://ci.example");
+        let e = resolve_host(None, &mut hosts, &env).expect_err("refused");
+        assert!(e.to_string().contains("for the same instance"), "{e}");
     }
 
     /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into
