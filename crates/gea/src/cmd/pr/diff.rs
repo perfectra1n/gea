@@ -14,7 +14,7 @@ use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::diff_view::{DiffKind, for_output, sanitize};
+use crate::cmd::diff_view::{Dest, DiffKind, for_output, sanitize};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -92,8 +92,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         )
         .await?;
 
-    let off_terminal = !rt.term().tty || globals.output.is_some();
-    emit.text(&for_output(&text, rt.term(), kind, off_terminal, args.allow_escape_sequences))
+    emit.text(&for_output(&text, rt.term(), kind, Dest::of(globals), args.allow_escape_sequences))
 }
 
 #[cfg(test)]

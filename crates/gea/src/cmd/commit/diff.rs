@@ -5,7 +5,7 @@ use gitea_core::error::Result;
 
 use super::target;
 use crate::args::RevArg;
-use crate::cmd::diff_view::{self, DiffKind};
+use crate::cmd::diff_view::{self, Dest, DiffKind};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -59,12 +59,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
             kind.route(),
         )
         .await?;
-    let off_terminal = !rt.term().tty || globals.output.is_some();
     emit.text(&diff_view::for_output(
         &text,
         rt.term(),
         kind,
-        off_terminal,
+        Dest::of(globals),
         a.allow_escape_sequences,
     ))
 }
