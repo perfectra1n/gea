@@ -23,7 +23,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use gitea_core::ErrorKind;
-use gitea_core::config::{HostEntry, HostKey};
+use gitea_core::config::{Grant, HostEntry, HostKey};
 use gitea_core::error::{Error, Result, TokenSource};
 use gitea_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use gitea_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
@@ -131,15 +131,12 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let me = common::whoami(&authed).await?;
 
         let mut creds = setup.credentials(Some(&ctx.key)).insecure_storage(ctx.insecure_storage);
-        // No scopes recorded: Gitea does not enforce scopes on an OAuth token, so a list here
-        // would make `InsufficientScope` print a restriction that was never applied.
         let source = creds.store(
             &mut setup.hosts,
             &ctx.key,
             &me.login,
             &stored.to_json()?,
-            Vec::new(),
-            Some("oauth2"),
+            Grant::OAUTH2,
         )?;
 
         setup.hosts.set_active(&ctx.key)?;
