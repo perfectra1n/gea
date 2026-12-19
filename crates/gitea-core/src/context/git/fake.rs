@@ -278,7 +278,7 @@ impl GitCtx for FakeGit {
                     None => GitOutput::failure(128, "fatal: not a git repository"),
                 });
             }
-            ["status", "--porcelain"] => {
+            ["status", "--porcelain", "--untracked-files=normal"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
             }
             ["status", "--porcelain", "--untracked-files=no"] => {
