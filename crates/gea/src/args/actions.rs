@@ -148,11 +148,46 @@ impl RunStatusFilter {
             Self::Skipped => "skipped",
         }
     }
+
+    /// Whether `run` is one the server would list for this filter: a status word compares the
+    /// run's status, a conclusion word its conclusion. For several `--status` values, which the
+    /// server's single `status` parameter cannot carry, so they are matched on the client.
+    pub fn matches(self, run: &ActionWorkflowRun) -> bool {
+        let status = run.run_status();
+        let conclusion = run.conclusion();
+        match self {
+            Self::Queued => status == RunStatus::Queued,
+            Self::Waiting => status == RunStatus::Waiting,
+            Self::InProgress => status == RunStatus::InProgress,
+            Self::Completed => status.is_finished(),
+            Self::Success => conclusion == Conclusion::Success,
+            Self::Failure => conclusion == Conclusion::Failure,
+            Self::Cancelled => conclusion == Conclusion::Cancelled,
+            Self::Skipped => conclusion == Conclusion::Skipped,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_filter_reads_the_status_or_the_conclusion_as_the_server_does() {
+        let run = |status: &str, conclusion: &str| ActionWorkflowRun {
+            status: status.into(),
+            conclusion: conclusion.into(),
+            ..Default::default()
+        };
+        let failed = run("completed", "failure");
+        assert!(RunStatusFilter::Failure.matches(&failed));
+        assert!(RunStatusFilter::Completed.matches(&failed));
+        assert!(!RunStatusFilter::Success.matches(&failed));
+        let queued = run("queued", "");
+        assert!(RunStatusFilter::Queued.matches(&queued));
+        assert!(!RunStatusFilter::Completed.matches(&queued));
+        assert!(RunStatusFilter::InProgress.matches(&run("in_progress", "")));
+    }
 
     /// Bug this prevents: `run logs --failed` skipping a job that was cancelled or timed out,
     /// while the run's own verdict counted it as failed.

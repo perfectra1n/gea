@@ -309,6 +309,7 @@ pub const PAGED: &[&str] = &[
     "release list",
     "reaction list",
     "repo list",
+    "run list",
     "tag list",
     "webhook list",
 ];
@@ -399,6 +400,12 @@ mod tests {
             ("/api/v1/admin/cron", named("name")),
             ("/api/v1/admin/users", named("login")),
             ("/api/v1/admin/orgs", named("username")),
+            (
+                "/api/v1/repos/o/r/actions/runs",
+                t::one_page(
+                    r#"{"total_count":2,"workflow_runs":[{"id":1,"display_title":"one"},{"id":2,"display_title":"two"}]}"#,
+                ),
+            ),
         ];
         let fake = routes
             .into_iter()
@@ -414,6 +421,7 @@ mod tests {
             &["admin", "cron", "list"],
             &["admin", "user", "list"],
             &["admin", "org", "list"],
+            &["run", "list"],
         ] {
             let mut argv = leaf.to_vec();
             argv.extend(["--limit", "1", "--page", "2", "--jq", ".[] | tostring"]);

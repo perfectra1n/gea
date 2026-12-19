@@ -810,3 +810,53 @@ fn whole_run_controls_cancel_force_cancel_approve_and_download_logs() {
         assert_eq!(after["conclusion"], "cancelled", "{command} left the run {after}");
     }
 }
+
+/// Bug this prevents: `gea run list --commit <short sha>` sending the seven digits as `head_sha`,
+/// which Gitea compares whole, so it silently listed nothing; and `-L N` used as the server's
+/// page size. Two commits: the first runs `ci.yml` (failing), the second adds `pass.yml`, so it
+/// has one failed and one passed run.
+#[test]
+fn run_list_finds_runs_by_short_commit_head_status_and_window() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(porcelain: ["run list"], hits: ["getWorkflowRuns", "repoGetSingleCommit"]);
+    let p = Pushed::new(inst, "run-list", "main", "[push]", &[("bad", "exit 1")]);
+    p.wait(1, runner);
+    commit_and_push(
+        &p.clone,
+        "main",
+        ".github/workflows/pass.yml",
+        &workflow_yaml("[push]", &[("ok", "true")]),
+        "Add a passing workflow",
+    );
+    let second = git(&p.clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    p.repo
+        .wait_for_runs_completed(&second, 2, RUN_DEADLINE)
+        .unwrap_or_else(|e| panic!("{e}\nrunner logs:\n{}", runner.logs()));
+    let slug = p.slug();
+
+    let ids = |args: &[&str]| -> Vec<i64> {
+        let mut argv = vec!["run", "list", "--json", "id", "-R", &slug];
+        argv.extend_from_slice(args);
+        let run = inst.gea(argv);
+        run.assert_ok(&format!("gea run list {args:?}"));
+        run.json().as_array().expect("a list").iter().map(id_of).collect()
+    };
+    let short = &second[..7];
+    assert_eq!(ids(&["--commit", short]).len(), 2, "a short SHA is expanded first");
+    assert_eq!(ids(&["--commit", short, "-s", "success,failure"]).len(), 2);
+    assert_eq!(ids(&["--commit", short, "-s", "failure"]).len(), 1);
+    assert_eq!(ids(&["--since", "1h"]).len(), 3);
+    assert_eq!(ids(&["-L", "1"]).len(), 1);
+    assert_eq!(ids(&["-L", "1", "--page", "2"]).len(), 1);
+    assert!(ids(&["--until", "2000-01-01"]).is_empty(), "nothing that old, and exit 0");
+
+    let csv = inst.gea(["run", "list", "--csv", "id,status", "-R", &slug]);
+    csv.assert_ok("gea run list --csv");
+    assert_eq!(csv.stdout.lines().next(), Some("id,status"), "{}", csv.stdout);
+
+    // In the checkout, `HEAD` is the commit on screen.
+    let here = inst.gea_in(&p.clone, ["run", "list", "--commit", "HEAD", "--json", "id"]);
+    here.assert_ok("gea run list --commit HEAD in a checkout");
+    assert_eq!(here.json().as_array().map(Vec::len), Some(2), "{}", here.stdout);
+}

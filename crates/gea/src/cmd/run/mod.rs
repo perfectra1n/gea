@@ -71,7 +71,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{JobRef, RunRef};
 
-use crate::args::{RunStatusFilter, YesArg};
+use crate::args::{RevArg, RunStatusFilter, TimeBound, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 
@@ -150,24 +150,33 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
-    /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(long, value_name = "FILE")]
+    /// Maximum number of runs (also settable as --limit)
+    #[arg(short = 'L', value_name = "N")]
+    pub limit: Option<usize>,
+    /// Only runs of this workflow: its file (`ci.yml`) or its `name:`
+    #[arg(short = 'W', long, value_name = "WORKFLOW")]
     pub workflow: Option<String>,
-    /// Only runs with this status or conclusion
-    #[arg(long, value_name = "STATUS", value_enum)]
-    pub status: Option<RunStatusFilter>,
+    /// Only runs with this status or conclusion; several (`-s failure,cancelled`) match any
+    #[arg(short = 's', long, value_name = "STATUS", value_enum, value_delimiter = ',')]
+    pub status: Vec<RunStatusFilter>,
     /// Only runs triggered by this event, e.g. `push`, `workflow_dispatch`
     #[arg(long, value_name = "EVENT")]
     pub event: Option<String>,
     /// Only runs on this branch
     #[arg(short = 'b', long, value_name = "BRANCH")]
     pub branch: Option<String>,
-    /// Only runs for this commit
-    #[arg(long, value_name = "SHA")]
-    pub commit: Option<String>,
-    /// Only runs triggered by this user
+    /// Only runs of this commit: a SHA, short or whole, or a revision such as `HEAD`
+    #[arg(long, value_name = "REV")]
+    pub commit: Option<RevArg>,
+    /// Only runs triggered by this user; `@me` for yourself
     #[arg(short = 'u', long, value_name = "LOGIN")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
+    /// Only runs created at or after this: a date, an RFC 3339 instant, or a duration ago (`24h`)
+    #[arg(long, value_name = "WHEN")]
+    pub since: Option<TimeBound>,
+    /// Only runs created at or before this: a date, an RFC 3339 instant, or a duration ago
+    #[arg(long, value_name = "WHEN")]
+    pub until: Option<TimeBound>,
 }
 
 #[derive(Debug, ClapArgs)]

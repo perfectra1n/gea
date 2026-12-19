@@ -55,107 +55,6 @@ fn job_ended(name: &str, conclusion: &str) -> ActionWorkflowJob {
     ActionWorkflowJob { conclusion: conclusion.to_owned(), ..job(name, &[], "completed") }
 }
 
-fn no_filters() -> ListArgs {
-    ListArgs { workflow: None, status: None, event: None, branch: None, commit: None, user: None }
-}
-
-/// The request `run list` builds: path, and every filter as a query parameter. Bug this
-/// prevents: a filter flag that parses and is then silently dropped, so the user reads a
-/// list that does not match what they asked for.
-#[tokio::test]
-async fn list_sends_every_filter_as_a_query_parameter() {
-    let fake = Arc::new(FakeTransport::new().on(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/runs",
-        Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9,"status":"queued"}]}"#),
-    ));
-    let args = ListArgs {
-        status: Some(RunStatusFilter::Queued),
-        event: Some("push".into()),
-        branch: Some("main".into()),
-        commit: Some("deadbeef".into()),
-        user: Some("alice".into()),
-        ..no_filters()
-    };
-    let (runs, _) =
-        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
-            .await
-            .unwrap();
-    assert_eq!(runs.len(), 1);
-
-    let q = fake.calls()[0].query.clone();
-    let has = |pair: &str| q.split('&').any(|p| p == pair);
-    assert!(has("status=queued"), "{q}");
-    assert!(has("event=push"), "{q}");
-    assert!(has("branch=main"), "{q}");
-    assert!(has("head_sha=deadbeef"), "{q}");
-    assert!(has("actor=alice"), "{q}");
-    assert!(has("limit=30"), "{q}");
-}
-
-/// Bug this prevents: `--workflow` being sent as a query parameter the repository-wide route
-/// does not have, which Gitea ignores — so the user reads every workflow's runs believing they
-/// are one workflow's.
-#[tokio::test]
-async fn a_workflow_filter_uses_the_per_workflow_route() {
-    let fake = Arc::new(FakeTransport::new().on(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/workflows/ci.yml/runs",
-        Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
-    ));
-    let args = ListArgs { workflow: Some("ci.yml".into()), ..no_filters() };
-    fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
-}
-
-/// Bug this prevents: `--limit 2` returning the server's full page because the response is a
-/// wrapper object rather than an array, so the paginator never sees it.
-#[tokio::test]
-async fn a_limit_trims_the_wrapped_run_list() {
-    let fake = Arc::new(FakeTransport::new().on(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/runs",
-        Canned::json(
-            200,
-            r#"{"total_count":9,"workflow_runs":[{"id":1},{"id":2},{"id":3},{"id":4}]}"#,
-        ),
-    ));
-    let two = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
-    let (runs, total) =
-        fetch_runs(&api_for(fake), &RepoSlug::new("o", "r"), &no_filters(), &two).await.unwrap();
-    assert_eq!(runs.len(), 2);
-    // The banner still needs the real size of the collection.
-    assert_eq!(total, Some(9));
-}
-
-/// Bug this prevents: `run list --paginate` showing one page of a repository's runs. The
-/// wrapper object hides the list from the `Link`-following paginator, so the pages are walked
-/// by number until `total_count` runs were seen.
-#[tokio::test]
-async fn paginate_walks_every_page_of_runs() {
-    let fake = Arc::new(FakeTransport::new().on_fn(
-        "GET".parse().unwrap(),
-        "/api/v1/repos/o/r/actions/runs",
-        |call| {
-            let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
-            let ids = [page * 2 - 1, page * 2].map(|id| format!(r#"{{"id":{id}}}"#)).join(",");
-            Canned::json(200, format!(r#"{{"total_count":5,"workflow_runs":[{ids}]}}"#))
-        },
-    ));
-    let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
-    let (runs, total) =
-        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &no_filters(), &all)
-            .await
-            .unwrap();
-    assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
-    assert_eq!(total, Some(5));
-    let pages: Vec<String> =
-        fake.calls().iter().filter_map(|c| c.query_param("page").map(str::to_owned)).collect();
-    assert_eq!(pages, ["1", "2", "3"], "stops once total_count runs were seen");
-}
-
 /// The whole point of the group. Bug this prevents: a run that waits forever because no
 /// runner carries its label, with `gea` reporting nothing but `queued`.
 #[test]
@@ -470,17 +369,6 @@ fn job_flag_wins_over_a_job_url() {
     );
     let past: RunRef = "https://h/o/r/actions/runs/6442/jobs/9".parse().unwrap();
     assert_eq!(chosen_job(&jobs, &past, None).unwrap_err().exit_code(), 5);
-}
-
-/// Bug this prevents: `run list --branch feature` printing nothing for a branch whose only CI
-/// is its pull request's, which Gitea files under no branch at all.
-#[test]
-fn an_empty_branch_listing_points_at_gea_ci() {
-    let args = ListArgs { branch: Some("feature".into()), ..no_filters() };
-    let note = empty_branch_note(&args).unwrap();
-    assert!(note.contains("pull_request runs carry no branch"), "{note}");
-    assert!(note.contains("`gea ci feature`"), "{note}");
-    assert_eq!(empty_branch_note(&no_filters()), None);
 }
 
 /// Run 6442 is gone; the run *numbered* 6442 is some other run (id 9001).
