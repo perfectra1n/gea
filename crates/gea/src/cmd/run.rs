@@ -2019,8 +2019,14 @@ mod tests {
         let jobs =
             fetch_jobs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), RunId::new(7)).await;
         let jobs = jobs.unwrap();
-        assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
-        assert!(fake.calls()[1].query.contains("page=2"), "{:?}", fake.calls());
+        assert_eq!(
+            crate::cmd::support::testing::page_requests(
+                &fake,
+                "/api/v1/repos/o/r/actions/runs/7/jobs"
+            ),
+            ["page=1 limit=50", "page=2 limit=50"],
+            "until total_count jobs were seen"
+        );
         assert_eq!(jobs.len(), 2);
     }
 
