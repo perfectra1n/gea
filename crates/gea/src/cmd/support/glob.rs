@@ -30,7 +30,7 @@ enum Token {
     Star,
     /// `**`, alone or between separators.
     Globstar,
-    /// `**/`: nothing, or any run of whole directories.
+    /// `**/`: nothing, or any run of whole directories (in a context, `**` then `/`).
     Dirs,
     /// `[...]`: inclusive ranges, negated with `!` or `^`.
     Class {
@@ -219,21 +219,25 @@ fn class(body: &[char]) -> Token {
         Some('!' | '^') => (true, &body[1..]),
         _ => (false, body),
     };
+    // Each member with whether it was escaped: only an unescaped `-` makes a range, so `[a\-z]`
+    // is the three characters `a`, `-` and `z`.
     let mut members = Vec::new();
-    let mut chars = body.iter().copied().peekable();
+    let mut chars = body.iter().copied();
     while let Some(c) = chars.next() {
-        let c = if c == '\\' { chars.next().unwrap_or('\\') } else { c };
-        members.push(c);
+        members.push(if c == '\\' { (chars.next().unwrap_or('\\'), true) } else { (c, false) });
     }
     let mut ranges = Vec::new();
     let mut i = 0;
-    while i < members.len() {
-        if members.get(i + 1) == Some(&'-') && i + 2 < members.len() {
-            ranges.push((members[i], members[i + 2]));
-            i += 3;
-        } else {
-            ranges.push((members[i], members[i]));
-            i += 1;
+    while let Some(&(lo, _)) = members.get(i) {
+        match (members.get(i + 1), members.get(i + 2)) {
+            (Some(('-', false)), Some(&(hi, _))) => {
+                ranges.push((lo, hi));
+                i += 3;
+            }
+            _ => {
+                ranges.push((lo, lo));
+                i += 1;
+            }
         }
     }
     Token::Class { negated, ranges }
@@ -291,9 +295,11 @@ impl<'a> Matcher<'a> {
             }
             Token::Globstar => self.at(t + 1, i) || (here.is_some() && self.at(t, i + 1)),
             Token::Dirs => {
-                // Nothing, or through the end of a later `/`.
+                // Through the end of a later `/`, or (between directories) nothing. A context has
+                // no directories: there `**/` is gobwas's `**` then a literal `/`, as Gitea reads
+                // it, so `**/build` does not match `build`.
                 let text = self.text;
-                self.at(t + 1, i)
+                (self.sep == Separator::Slash && self.at(t + 1, i))
                     || (i..text.len()).filter(|j| text[*j] == '/').any(|j| self.at(t + 1, j + 1))
             }
         }
@@ -328,6 +334,29 @@ mod tests {
         assert!(path("**/mod.rs", "mod.rs"));
         assert!(path("docs/**", "docs/a/b.md"));
         assert!(!path("src/**/mod.rs", "lib/mod.rs"));
+    }
+
+    /// Gitea matches required-check contexts with gobwas, which has no directories: `**/build`
+    /// is `**` then `/build`, so a bare `build` does not satisfy it.
+    #[test]
+    fn a_leading_globstar_slash_in_a_context_needs_the_slash() {
+        assert!(!context("**/build", "build"));
+        assert!(context("**/build", "ci/build"));
+        assert!(context("**/build", "/build"));
+        assert!(!context("ci/**/x", "ci/x"));
+        assert!(context("ci/**/x", "ci/a/b/x"));
+        assert!(path("**/build", "build"), "a path's `**/` may be no directory at all");
+    }
+
+    /// An escaped `-` in a class is the character, not a range.
+    #[test]
+    fn an_escaped_hyphen_in_a_class_is_a_member() {
+        for hit in ["v0.txt", "v-.txt", "v9.txt"] {
+            assert!(path("v[0\\-9].txt", hit), "{hit}");
+        }
+        assert!(!path("v[0\\-9].txt", "v5.txt"));
+        assert!(path("v[0-9].txt", "v5.txt"), "an unescaped `-` is still a range");
+        assert!(path("v[a-].txt", "v-.txt"), "a trailing `-` is a member");
     }
 
     #[test]
