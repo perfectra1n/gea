@@ -47,12 +47,11 @@ use gitea_model::{CombinedStatus, CommitStatus, CommitStatusState};
 use super::common;
 use crate::args::PrSelector;
 use crate::cmd::run_ref::parse_run_url;
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
-use crate::output::color::autocolor;
 use crate::output::table::Table;
-use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
 
 /// `gh`'s exit code for "the checks have not finished yet".
@@ -327,8 +326,8 @@ pub(crate) fn render(status: &CombinedStatus, term: &Term) -> String {
     for check in &status.statuses {
         t.row([
             display_name(check),
-            autocolor(term, &state_word(check)),
-            check.updated_at.map(|ts| timeago(&ts.to_string())).unwrap_or_default(),
+            support::render::state_cell(term, state_word(check)),
+            support::render::ago(check.updated_at.as_ref(), Blank::Empty),
             check.target_url.clone(),
         ]);
     }
@@ -425,7 +424,7 @@ fn display_name(check: &CommitStatus) -> String {
     if check.context.trim().is_empty() { check.description.clone() } else { check.context.clone() }
 }
 
-/// The state as a word `autocolor` recognises.
+/// The state as a word `render::state_cell` colours.
 fn state_word(check: &CommitStatus) -> String {
     match tally(check) {
         // An empty status is Gitea's "queued but not started", and printing nothing there makes

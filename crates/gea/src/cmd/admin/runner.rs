@@ -16,6 +16,7 @@ use gitea_client::gitea_model::ActionRunner;
 use gitea_core::error::Result;
 
 use crate::args::{RunnerStatus, YesArg, open_enum};
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 
@@ -95,8 +96,8 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
                         r.id.to_string(),
                         r.name.clone(),
                         r.status.clone(),
-                        yes(r.busy),
-                        yes(r.disabled),
+                        support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
+                        support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
                         r.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(","),
                     ]);
                 }
@@ -120,10 +121,6 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             Ok(())
         }
     }
-}
-
-fn yes(b: bool) -> String {
-    if b { "yes".to_owned() } else { String::new() }
 }
 
 #[cfg(test)]

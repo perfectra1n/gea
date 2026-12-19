@@ -23,6 +23,7 @@ use gitea_model::{Issue, Repository, TopicResponse, User};
 use crate::args::{RepoSort, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -204,7 +205,7 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
                     visibility(r),
                     r.stars_count.to_string(),
                     r.description.clone(),
-                    support::ago(r.updated_at.as_ref()),
+                    support::render::ago(r.updated_at.as_ref(), Blank::Empty),
                 ]);
             }
         },
@@ -245,10 +246,10 @@ async fn issues(
             t.row([
                 i.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
                 i.number.to_string(),
-                crate::output::color::autocolor(rt.term(), i.state.as_str()),
+                support::render::state_cell(rt.term(), i.state.as_str()),
                 i.title.clone(),
                 i.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", "),
-                support::ago(i.updated_at.as_ref()),
+                support::render::ago(i.updated_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -292,7 +293,7 @@ async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryAr
             t.row([
                 topic.topic_name.clone(),
                 topic.repo_count.to_string(),
-                support::ago(topic.updated.as_ref()),
+                support::render::ago(topic.updated.as_ref(), Blank::Empty),
             ]);
         }
     })
