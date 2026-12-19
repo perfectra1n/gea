@@ -8,7 +8,7 @@ const ME: &str = r#"{"login":"me"}"#;
 const PENDING: &str = r#"[{"id":9,"state":"PENDING","comments_count":1,"user":{"login":"me"}}]"#;
 const REVIEW: &str = r#"{"id":9,"state":"PENDING","user":{"login":"me"}}"#;
 
-const MERGED_PR: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+const MERGED_PR: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"merge_commit_sha":"m","merge_base":"b","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def"}}"#;
 
 pub const CASES: &[Case] = &[
     Case {
@@ -54,4 +54,22 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/pulls/5", MERGED_PR)],
         git: checkout,
     },
+    // The first write is the backport branch, started from the fetched target.
+    Case {
+        argv: &["pr", "backport", "5", "-R", "o/r", "--to", "release", "--yes"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", MERGED_PR)],
+        git: backport_clone,
+    },
 ];
+
+/// [`checkout`], where the remote advertises the base, the pull request's head and the target,
+/// and the merge commit has two parents (so its merged commits are the picks).
+fn backport_clone() -> gitea_core::context::git::FakeGit {
+    use gitea_core::context::git::GitOutput;
+    checkout()
+        .with_advertised("refs/heads/main", "b")
+        .with_advertised("refs/pull/5/head", "h")
+        .with_advertised("refs/heads/release", "r")
+        .with_response(GitOutput::success().with_stdout("m p1 p2".to_owned()))
+        .with_response(GitOutput::success().with_stdout("c1".to_owned()))
+}

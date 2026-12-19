@@ -626,6 +626,8 @@ const READ_FORMS: &[ReadForm] = &[
             "--first-parent",
             "--max-count=",
             "--left-right",
+            "--parents",
+            "--format=",
         ],
         positionals: Positionals::Any,
     },
@@ -1136,6 +1138,9 @@ mod tests {
             &["status", "--porcelain"],
             &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
             &["merge-base", "--is-ancestor", "a", "b"],
+            // What `pr backport` reads to find the commits a pull request landed.
+            &["rev-list", "--parents", "--max-count=1", "m"],
+            &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],
             &["rev-parse", "--verify", "--quiet", "abc^{commit}"],
             &["config", "--get-regexp", "remote\\..*\\.url"],
             &["remote", "get-url", "origin"],
