@@ -387,26 +387,24 @@ async fn list(here: &Here<'_>, emit: &mut Emit) -> Result<()> {
 /// `--clobber` deleted first: Gitea accepts two with one name, and two `log.txt` on an issue is
 /// worse than a refused upload.
 async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) -> Result<()> {
-    for path in &a.files {
-        transfer::check_readable(path)?;
-    }
     let Here { api, slug, host, .. } = *here;
-    let existing = here.items().await?;
-    let mut uploaded = Vec::with_capacity(a.files.len());
-    for path in &a.files {
-        let name = transfer::upload_name(path, a.name.as_deref())?;
-        for old in existing.iter().filter(|old| old.name == name) {
-            if !a.clobber {
-                return Err(support::usage(format!(
-                    "{} already has an attachment called {name:?} (uploading {}); pass \
-                     --clobber to replace it",
-                    host.label(),
-                    path.display()
-                )));
-            }
+    // Everything is checked before the first write: every file readable, no two uploads with
+    // one name, and no name already taken unless `--clobber` says to replace it.
+    let names = upload_names(&a.files, a.name.as_deref())?;
+    let mut existing = here.items().await?;
+    if !a.clobber {
+        refuse_taken(host, &existing, &names)?;
+    }
+    let mut uploaded = Vec::with_capacity(names.len());
+    for (path, name) in a.files.iter().zip(&names) {
+        let new = upload_one(rt, api, slug, host, path, name).await?;
+        // Replaced only once the new one is there: a failed upload must not lose the old file.
+        for old in existing.iter().filter(|old| old.name == *name && old.id != new.id) {
             host.delete(api, slug, old.id).await?;
         }
-        uploaded.push(upload_one(rt, api, slug, host, path, &name).await?);
+        existing.retain(|old| old.name != *name);
+        existing.push(new.clone());
+        uploaded.push(new);
     }
     emit.one_text(&uploaded, |_| {
         uploaded
@@ -414,6 +412,36 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
             .map(|a| format!("Uploaded {} ({})\n", a.name, support::size::human(a.size)))
             .collect()
     })
+}
+
+/// The name each of `files` is uploaded as, every file checked readable first. Two files that
+/// would land under one name are refused: the second would silently replace, or sit beside, the
+/// first.
+fn upload_names(files: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> {
+    files.iter().try_for_each(|path| transfer::check_readable(path))?;
+    let names =
+        files.iter().map(|path| transfer::upload_name(path, rename)).collect::<Result<Vec<_>>>()?;
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            return Err(support::usage(format!(
+                "two of the files would both be attached as {name:?}; rename one first"
+            )));
+        }
+    }
+    Ok(names)
+}
+
+/// Refuse a name `host` already has an attachment under. Gitea would accept a second one, and two
+/// `log.txt` on an issue is worse than a refused upload.
+fn refuse_taken(host: Host, existing: &[Attachment], names: &[String]) -> Result<()> {
+    match names.iter().find(|name| existing.iter().any(|a| a.name == **name)) {
+        Some(name) => Err(support::usage(format!(
+            "{} already has an attachment called {name:?}; pass --clobber to `gea issue \
+             attachment upload` to replace it, or rename the file",
+            host.label()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// One file to `host`, streamed, with a progress bar on a terminal; the route's error untouched.
@@ -543,9 +571,15 @@ pub struct AttachArg {
 }
 
 impl AttachArg {
-    /// Refuse a missing or unreadable file before anything is written.
+    /// Every file readable, and no two under one name, before anything is written.
     pub fn check(&self) -> Result<()> {
-        self.files.iter().try_for_each(|path| transfer::check_readable(path))
+        upload_names(&self.files, None).map(drop)
+    }
+
+    /// Refuse a name `host` already has an attachment under, for a host that exists before the
+    /// command writes (an edited comment): checked before the edit, as `upload` checks.
+    pub fn refuse_taken(&self, host: Host, existing: &[Attachment]) -> Result<()> {
+        refuse_taken(host, existing, &upload_names(&self.files, None)?)
     }
 
     /// Upload every file to `host`. A failure names the command that finishes the job, then
@@ -562,11 +596,11 @@ impl AttachArg {
             let name = transfer::upload_name(path, None)?;
             if let Err(e) = upload_one(rt, api, slug, host, path, &name).await {
                 if !gitea_core::dry_run::withheld(&e) {
+                    let shown = path.display().to_string();
                     support::warn(&format!(
-                        "{} was written, but {} was not attached; finish with `{finish} {}`",
+                        "{} was written, but {shown} was not attached; finish with `{finish} {}`",
                         host.label(),
-                        path.display(),
-                        path.display()
+                        gitea_core::dry_run::shell_word(&shown)
                     ));
                 }
                 return Err(e);
@@ -602,6 +636,14 @@ mod tests {
     /// Issue 4 with `a.txt` (3) and two `dup.txt` (5, 6); comment 55 on issue 4 with `c.txt`
     /// (7); comment 99 on issue 9. `ext.bin` (8) points outside the instance.
     fn forge() -> Arc<FakeTransport> {
+        forge_with(Canned::json(
+            201,
+            r#"{"id":10,"name":"new.txt","size":3,"browser_download_url":"https://forge.test/attachments/n"}"#,
+        ))
+    }
+
+    /// [`forge`], with the issue's upload route answering `upload`.
+    fn forge_with(upload: Canned) -> Arc<FakeTransport> {
         let asset = |id: i64, name: &str, url: &str| {
             format!(r#"{{"id":{id},"name":"{name}","size":3,"browser_download_url":"{url}"}}"#)
         };
@@ -628,7 +670,7 @@ mod tests {
             "/api/v1/repos/o/r/issues/comments/55",
             Canned::json(
                 200,
-                r#"{"id":55,"body":"x","issue_url":"https://forge.test/o/r/issues/4"}"#,
+                r#"{"id":55,"body":"x","issue_url":"https://forge.test/o/r/issues/4","assets":[{"id":7,"name":"c.txt"}]}"#,
             ),
         );
         let fake = t::on(
@@ -641,7 +683,7 @@ mod tests {
             ),
         );
         let created = Canned::json(201, asset(10, "new.txt", "https://forge.test/attachments/n"));
-        let fake = t::on(fake, "POST", ISSUE, created.clone());
+        let fake = t::on(fake, "POST", ISSUE, upload);
         let fake = t::on(fake, "POST", COMMENT, created);
         let mut fake = fake;
         for id in [3, 5, 6] {
@@ -771,7 +813,71 @@ mod tests {
             t::checkout,
         );
         result.unwrap();
-        assert_eq!(writes(&fake), [format!("DELETE {ISSUE}/3"), format!("POST {ISSUE}")]);
+        assert_eq!(writes(&fake), [format!("POST {ISSUE}"), format!("DELETE {ISSUE}/3")]);
+    }
+
+    /// Bug this prevents: `--clobber` deleting the old file and then failing the upload, which
+    /// leaves the issue with neither. The old one is deleted only after the new one is there.
+    #[test]
+    fn a_failed_clobbering_upload_keeps_the_old_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.txt");
+        let fake = forge_with(Canned::json(413, r#"{"message":"quota exceeded"}"#));
+        let (result, _) = t::run_captured(
+            &["issue", "attachment", "upload", "4", &path, "--clobber", "-R", "o/r"],
+            fake.clone(),
+            t::checkout,
+        );
+        assert!(result.is_err());
+        assert_eq!(writes(&fake), [format!("POST {ISSUE}")], "nothing deleted");
+    }
+
+    /// Every name is checked before the first upload: a clash on the second file uploads
+    /// nothing, and two files under one name are refused outright.
+    #[test]
+    fn names_are_checked_for_every_file_before_any_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fresh, taken) = (file(&dir, "fresh.txt"), file(&dir, "a.txt"));
+        let other = tempfile::tempdir().unwrap();
+        let twin = file(&other, "fresh.txt");
+        let fake = forge();
+        for argv in [
+            &["issue", "attachment", "upload", "4", &fresh, &taken, "-R", "o/r"][..],
+            &["issue", "attachment", "upload", "4", &fresh, &twin, "--clobber", "-R", "o/r"][..],
+        ] {
+            let (result, _) = t::run_captured(argv, fake.clone(), t::checkout);
+            assert_eq!(result.unwrap_err().exit_code(), 2, "{argv:?}");
+            assert!(writes(&fake).is_empty(), "{argv:?}: {:?}", t::requests(&fake));
+        }
+    }
+
+    /// `comment --edit-last --attachment` with a name the comment already has is refused before
+    /// the comment is edited.
+    #[test]
+    fn an_edit_with_a_clashing_attachment_edits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "c.txt");
+        let fake = forge();
+        let (result, _) = t::run_captured(
+            &[
+                "issue",
+                "comment",
+                "4",
+                "--edit",
+                "55",
+                "-b",
+                "x",
+                "--attachment",
+                &path,
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            t::checkout,
+        );
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("c.txt"), "{e} {:?}", t::requests(&fake));
+        assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
     }
 
     /// A missing `--attachment` file stops `issue create` before the issue exists.

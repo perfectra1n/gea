@@ -150,8 +150,17 @@ pub async fn run(
                 .create_comment(&on.slug.owner, &on.slug.name, on.index.get(), &option)
                 .await?
         }
-        CommentAction::Edit(id) => edit(rt, api, on, on_thread(api, on, id).await?, body).await?,
-        CommentAction::EditLast => edit(rt, api, on, last_own(api, on).await?, body).await?,
+        CommentAction::Edit(id) => {
+            let comment = on_thread(api, on, id).await?;
+            attach.refuse_taken(Host::Comment { issue: on.index, comment: id }, &comment.assets)?;
+            edit(rt, api, on, comment, body).await?
+        }
+        CommentAction::EditLast => {
+            let comment = last_own(api, on).await?;
+            let host = Host::Comment { issue: on.index, comment: comment.id };
+            attach.refuse_taken(host, &comment.assets)?;
+            edit(rt, api, on, comment, body).await?
+        }
         CommentAction::Delete(id) => {
             return delete(api, on, on_thread(api, on, id).await?, mode.yes, emit).await;
         }
