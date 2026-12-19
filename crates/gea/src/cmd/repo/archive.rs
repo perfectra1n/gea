@@ -12,7 +12,7 @@ use gitea_core::Result;
 use gitea_core::types::RepoSlug;
 
 use super::edit::patch_repo;
-use crate::args::RepoArg;
+use crate::args::{RepoArg, YesArg};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -30,9 +30,8 @@ pub struct Args {
     #[arg(value_name = "REPOSITORY")]
     pub repo: Option<RepoArg>,
 
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -47,9 +46,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "REPOSITORY")]
     pub repo: Option<RepoArg>,
 
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, archived: bool) -> Result<()> {
@@ -61,7 +59,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, archived: bool
     } else {
         ("Un-archived", format!("Un-archive {slug}?"))
     };
-    support::confirm_question(support::can_prompt(rt), args.yes, &question)?;
+    support::confirm_question(support::can_prompt(rt), args.yes.given(), &question)?;
 
     // `archived` and nothing else: every other field of `EditRepoOption` stays `None` and is
     // skipped on serialisation, so the two dozen settings nobody mentioned are not rewritten.
@@ -77,7 +75,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, archived: bool
 pub async fn run_delete(rt: &Runtime, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
-    confirm_delete(rt, &slug, args.yes)?;
+    confirm_delete(rt, &slug, args.yes.given())?;
     api.repo().delete(&slug.owner, &slug.name).await?;
     support::note(rt.term(), &format!("Deleted {slug}"));
     Ok(())
