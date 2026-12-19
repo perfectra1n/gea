@@ -406,4 +406,30 @@ mod output_contract {
         result.expect("nothing to open");
         assert_eq!(printed, "https://forge.test/explore/code?q=fn%20main\n");
     }
+
+    /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.
+    #[test]
+    fn every_web_flag_prints_the_address_it_would_open() {
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/user",
+            gitea_core::http::transport::Canned::json(200, r#"{"login":"me"}"#),
+        ));
+        let runs: &[&[&str]] = &[
+            &["browse", "--settings"],
+            &["browse", "src/main.rs:12", "--branch", "feat/a b"],
+            &["browse", "src/a b#c.rs", "--commit", "abc123"],
+            &["issue", "create", "--web", "--title", "a title & more", "-b", "x#y"],
+            &["issue", "create", "--web"],
+            &["issue", "list", "--web", "-s", "closed"],
+            &["pr", "list", "--web", "-s", "merged"],
+            &["pr", "create", "--web", "-B", "main", "-H", "feat/x", "--title", "t", "-b", "b"],
+            &["repo", "view", "--web"],
+            &["repo", "list", "acme", "--web"],
+            &["repo", "list", "--web"],
+            &["search", "code", "c++ & go", "--web"],
+        ];
+        insta::assert_snapshot!(t::output_report(runs, &fake, t::checkout));
+    }
 }
