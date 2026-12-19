@@ -527,10 +527,7 @@ async fn files(
         return Ok(());
     }
     let total: i64 = files.iter().map(|f| f.size).sum();
-    emit.done(&format!(
-        "{} of quota usage. Check `gea{reach} quota status`.",
-        crate::cmd::support::size::human(total)
-    ));
+    emit.done(&format!("{} in total.", crate::cmd::support::size::human(total)));
     Ok(())
 }
 
@@ -1195,11 +1192,11 @@ async fn upload_failed(
                  write:package scope"
             ))
         }
-        Some(413) => e.with_hint(format!(
-            "the file is larger than the instance allows for the generic registry ([packages] \
-             LIMIT_SIZE_GENERIC in app.ini), or the owner's quota is used up; check `gea{reach} \
-             quota status`"
-        )),
+        Some(413) => e.with_hint(
+            "the request body was refused as too large, most likely by a reverse proxy in front \
+             of Gitea (nginx's client_max_body_size, for one); Gitea's own size and quota limits \
+             answer 403",
+        ),
         _ => explain(e, owner),
     }
 }
@@ -2519,7 +2516,7 @@ mod whole_package {
         let (result, _) = run(&upload_argv(&files), fake);
         let err = result.unwrap_err();
         let ErrorKind::PartlyDone { failed, .. } = err.kind() else { panic!("{err:?}") };
-        assert!(failed[0].1.hint.as_deref().is_some_and(|h| h.contains("LIMIT_SIZE_GENERIC")));
+        assert!(failed[0].1.hint.as_deref().is_some_and(|h| h.contains("reverse proxy")));
     }
 
     /// The registry answers a working token without `write:package` with 401; that is a scope
