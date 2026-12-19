@@ -333,7 +333,7 @@ async fn list(
     args: &ListArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::List).await?;
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
@@ -531,7 +531,14 @@ async fn versions(
     emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
-    let (kind, name) = package_type(api, owner.as_str(), &args.name, args.r#type.as_ref()).await?;
+    let (kind, name) = package_type(
+        api,
+        owner.as_str(),
+        &args.name,
+        args.r#type.as_ref(),
+        &format!("versions {}", shell_word(&args.name)),
+    )
+    .await?;
     let query = gitea_client::query::ListPackageVersionsQuery::default();
     let ops = api.package();
     let fetched = support::fetch(
@@ -562,7 +569,14 @@ pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
 async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let repo = link_target(&owner, &args.repo)?;
-    let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
+    let package = whole(
+        api,
+        &owner,
+        &args.name,
+        args.r#type.as_ref(),
+        &format!("link {} {}", shell_word(&args.name), shell_word(&args.repo)),
+    )
+    .await?;
     let shown = defang_line(&package.name);
     let wanted = format!("{owner}/{repo}");
     match package.linked_to() {
@@ -601,7 +615,14 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
 
 async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
-    let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
+    let package = whole(
+        api,
+        &owner,
+        &args.name,
+        args.r#type.as_ref(),
+        &format!("unlink {}", shell_word(&args.name)),
+    )
+    .await?;
     let Some(current) = package.linked_to() else {
         support::note(
             rt.term(),
@@ -685,7 +706,14 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
 /// `repo delete` is, because there is no undo, a `y` is typed by reflex, and the owner may not be
 /// the one the reader had in mind.
 async fn delete_all(rt: &Runtime, api: &Api, owner: &str, args: &DeleteArgs) -> Result<()> {
-    let package = whole(api, owner, &args.name, args.r#type.as_ref()).await?;
+    let package = whole(
+        api,
+        owner,
+        &args.name,
+        args.r#type.as_ref(),
+        &format!("delete {} --all", shell_word(&args.name)),
+    )
+    .await?;
     let count = package.versions.len();
     let expected = format!("{owner}/{}", package.name);
     let shown = defang_line(&expected);
@@ -756,7 +784,8 @@ impl std::str::FromStr for GenericName {
     }
 }
 
-/// A version the generic registry accepts: not empty, with no leading or trailing space.
+/// A version the generic registry accepts: not empty, `.` or `..`, with no `/` and no leading or
+/// trailing space (one path segment, as the registry's route takes it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericVersion(String);
 
@@ -770,10 +799,10 @@ impl std::str::FromStr for GenericVersion {
     type Err = crate::args::Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        if s.is_empty() || s.trim() != s {
+        if s.is_empty() || s.trim() != s || s == "." || s == ".." || s.contains('/') {
             return Err(crate::args::Refusal::new(format!(
-                "{s:?} is not a version the generic registry accepts: it must not be empty or \
-                 start or end with a space"
+                "{s:?} is not a version the generic registry accepts: it must not be empty, `.` \
+                 or `..`, hold a `/`, or start or end with a space"
             )));
         }
         Ok(Self(s.to_owned()))
@@ -1134,29 +1163,41 @@ fn immutable(owner: &str, name: &str, version: &str, file: &str) -> Error {
 
 // ------------------------------------------------------------------------------------ shared
 
-/// Whose packages to act on.
-///
-/// Explicit wins; then the repository's owner, because a checkout of `acme/thing` almost always
-/// means "what `acme` publishes"; then the authenticated user, so the command still works outside
-/// a checkout. Which one was used goes to stderr on a terminal — an inference nobody can see is
-/// indistinguishable from a bug.
 /// Whether a command reads an owner's packages or writes to them, which the note naming an
 /// inferred owner says: for a write it is the only sign of where the change lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Purpose {
+    /// `list`, which takes the owner as a positional argument.
+    List,
+    /// A read that takes `--owner`.
     Read,
+    /// A write, which takes `--owner`.
     Write,
 }
 
 impl Purpose {
     fn lead(self) -> &'static str {
         match self {
-            Self::Read => "Showing packages for",
+            Self::List | Self::Read => "Showing packages for",
             Self::Write => "Writing to the packages of",
+        }
+    }
+
+    /// How the reader names another owner.
+    fn select(self) -> &'static str {
+        match self {
+            Self::List => "Pass an OWNER to select another.",
+            Self::Read | Self::Write => "Pass --owner to select another.",
         }
     }
 }
 
+/// Whose packages to act on.
+///
+/// Explicit wins; then the repository's owner, because a checkout of `acme/thing` almost always
+/// means "what `acme` publishes"; then the authenticated user, so the command still works outside
+/// a checkout. Which one was used goes to stderr on a terminal — an inference nobody can see is
+/// indistinguishable from a bug.
 async fn owner_for(
     rt: &Runtime,
     api: &Api,
@@ -1167,17 +1208,14 @@ async fn owner_for(
     if let Some(o) = explicit {
         return o.resolve(api).await;
     }
-    let lead = purpose.lead();
+    let (lead, select) = (purpose.lead(), purpose.select());
     if let Ok(ctx) = rt.repo(globals) {
         let owner = ctx.slug.owner.clone();
-        support::note(
-            rt.term(),
-            &format!("{lead} {owner} (owner of {}). Pass --owner to select another.", ctx.slug),
-        );
+        support::note(rt.term(), &format!("{lead} {owner} (owner of {}). {select}", ctx.slug));
         return Ok(owner);
     }
     let me = api.user().get_current().await?.login;
-    support::note(rt.term(), &format!("{lead} {me}. Pass --owner to select another."));
+    support::note(rt.term(), &format!("{lead} {me}. {select}"));
     Ok(me)
 }
 
@@ -1267,8 +1305,14 @@ impl Whole {
 }
 
 /// Every version of package `name` of `owner`, its registry type inferred when it was not given.
-async fn whole(api: &Api, owner: &str, name: &str, given: Option<&PackageType>) -> Result<Whole> {
-    let (kind, name) = package_type(api, owner, name, given).await?;
+async fn whole(
+    api: &Api,
+    owner: &str,
+    name: &str,
+    given: Option<&PackageType>,
+    again: &str,
+) -> Result<Whole> {
+    let (kind, name) = package_type(api, owner, name, given, again).await?;
     let query = gitea_client::query::ListPackageVersionsQuery::default();
     let versions: Vec<Package> = api
         .package()
@@ -1286,12 +1330,14 @@ async fn whole(api: &Api, owner: &str, name: &str, given: Option<&PackageType>) 
 ///
 /// Given, it is taken as typed with no request. Otherwise the owner's packages of that name are
 /// listed, and exactly one registry must have one: a name in two registries is two packages, and
-/// acting on the wrong one is not undoable.
+/// acting on the wrong one is not undoable. `again` is the command to suggest once per registry,
+/// shell-quoted, without `gea package` and without `--type` and `--owner` (`delete tool --all`).
 async fn package_type(
     api: &Api,
     owner: &str,
     name: &str,
     given: Option<&PackageType>,
+    again: &str,
 ) -> Result<(String, String)> {
     if let Some(t) = given {
         return Ok((t.as_str().to_owned(), name.to_owned()));
@@ -1309,8 +1355,7 @@ async fn package_type(
                 .iter()
                 .map(|(kind, _)| {
                     format!(
-                        "\n  gea package versions {} --type {} --owner {}",
-                        shell_word(name),
+                        "\n  gea package {again} --type {} --owner {}",
                         shell_word(kind),
                         shell_word(owner)
                     )
@@ -1790,6 +1835,18 @@ mod whole_package {
         assert_eq!(err.exit_code(), 2, "{err}");
         let text = err.to_string();
         assert!(text.contains("--type generic") && text.contains("--type npm"), "{text}");
+    }
+
+    /// The suggested commands repeat the verb the user ran, not `versions`.
+    #[test]
+    fn an_ambiguous_type_suggests_the_command_that_was_run() {
+        let both = r#"[{"id":1,"name":"tool","version":"1.0","type":"generic"},
+                       {"id":2,"name":"tool","version":"1.0","type":"npm"}]"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(both));
+        let (result, _) =
+            run(&["package", "delete", "tool", "--all", "--owner", "acme", "--yes"], fake);
+        let text = result.unwrap_err().to_string();
+        assert!(text.contains("gea package delete tool --all --type npm --owner acme"), "{text}");
     }
 
     /// Each registry is its own namespace: a generic `tool` and an npm `Tool` are both what `tool`
@@ -2323,7 +2380,7 @@ mod generic_names {
             assert!(bad.parse::<GenericName>().is_err(), "{bad}");
         }
         assert!("1.0 beta".parse::<GenericVersion>().is_ok());
-        for bad in ["", " 1.0", "1.0 "] {
+        for bad in ["", " 1.0", "1.0 ", ".", "..", "1.0/x"] {
             assert!(bad.parse::<GenericVersion>().is_err(), "{bad:?}");
         }
         for ok in ["a.bin", "tool (linux) [x86_64]~{1}!@#$%^&.tar.gz", "a b"] {
