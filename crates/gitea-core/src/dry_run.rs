@@ -407,6 +407,12 @@ pub const NO_OPTIONAL_LOCKS: GatedOption = gated("--no-optional-locks", GitVersi
 /// Reads that write the index when allowed to, for which [`NO_OPTIONAL_LOCKS`] is essential.
 pub const OPTIONAL_LOCK_TAKERS: &[&str] = &["status"];
 
+/// Configuration every dry-run read runs with, on every git: no `gc --auto` and no
+/// `maintenance --auto`, either of which a fetch (or a commit-graph-writing read) may start, and
+/// which repack, prune and rewrite files in the repository. `-c` is git's own and older than any
+/// git gea runs on, and an unknown key is ignored, so there is nothing to gate.
+pub const DRY_RUN_CONFIG: &[&str] = &["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+
 /// Options a fetch runs with under a dry run, so that it adds objects and changes nothing a user
 /// can see: no tags, no pruning, no `FETCH_HEAD`, no submodules, and — `--refmap=` with the
 /// refspecs on the command line — no remote-tracking ref updated either. A command that needs
@@ -427,7 +433,8 @@ pub const DRY_RUN_FETCH: &[GatedOption] = &[
 ];
 
 /// The argv a read actually runs with during a dry run, decided here once for every read: with
-/// [`NO_OPTIONAL_LOCKS`], and a `fetch` with [`DRY_RUN_FETCH`], each as far as `version` has it.
+/// [`DRY_RUN_CONFIG`], with [`NO_OPTIONAL_LOCKS`], and a `fetch` with [`DRY_RUN_FETCH`], each
+/// gated option as far as `version` has it.
 /// `None` when an essential option is missing, so the read cannot be run safely. An unknown
 /// version is taken to be current.
 pub fn read_argv(argv: &[OsString], version: Option<GitVersion>) -> Option<Vec<OsString>> {
@@ -440,6 +447,7 @@ pub fn read_argv(argv: &[OsString], version: Option<GitVersion>) -> Option<Vec<O
     } else if words.get(sub_at).is_some_and(|s| OPTIONAL_LOCK_TAKERS.contains(&s.as_str())) {
         return None;
     }
+    out.extend(DRY_RUN_CONFIG.iter().map(OsString::from));
     out.extend(argv[..sub_at].iter().cloned());
     if let Some(sub) = argv.get(sub_at) {
         out.push(sub.clone());
@@ -477,8 +485,8 @@ enum Positionals {
     Any,
     /// At most this many (`symbolic-ref NAME` reads; `symbolic-ref NAME REF` writes).
     AtMost(usize),
-    /// A remote and at least one refspec, none naming a local destination (`src:dst` writes
-    /// `dst`). Without a refspec git fetches the configured ones, which update remote-tracking
+    /// A remote and at least one refspec, each a single ref name (`src:dst` writes `dst`, and
+    /// `tag NAME` writes the tag). Without a refspec git fetches the configured ones, which update remote-tracking
     /// refs, and `--refmap=` cannot stop that (git refuses it without command-line refspecs).
     RefspecsWithoutDestination,
 }
@@ -704,9 +712,11 @@ fn form_allows(form: &ReadForm, args: &[String]) -> bool {
     match form.positionals {
         Positionals::Any => true,
         Positionals::AtMost(n) => positionals.len() <= n,
+        // After the remote, each refspec must be one ref name: a `:` names a destination, and
+        // `tag <name>` is shorthand for `refs/tags/<name>:refs/tags/<name>`.
         Positionals::RefspecsWithoutDestination => {
             positionals.len() >= 2
-                && positionals.iter().skip(1).all(|p| !(p.contains(':') && !p.contains("://")))
+                && positionals.iter().skip(1).all(|p| p.as_str() != "tag" && !p.contains(':'))
         }
     }
 }
@@ -914,7 +924,15 @@ mod tests {
         };
         assert_eq!(
             words(read_argv(&os(&["status", "--porcelain"]), None).unwrap()),
-            ["--no-optional-locks", "status", "--porcelain"]
+            [
+                "--no-optional-locks",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "status",
+                "--porcelain"
+            ]
         );
         assert_eq!(
             words(
@@ -923,6 +941,10 @@ mod tests {
             ),
             [
                 "--no-optional-locks",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
                 "-c",
                 "http.x=y",
                 "fetch",
@@ -941,7 +963,12 @@ mod tests {
         let git = DryRunGit::new(FakeGit::repo(), DryRunLog::new(), None);
         git.fetch(&crate::context::git::FetchSpec::new("origin").with_refspec("main")).unwrap();
         let ran = git.inner.actions()[0].argv.join(" ");
-        assert!(ran.starts_with("--no-optional-locks fetch --no-tags"), "{ran}");
+        assert!(
+            ran.starts_with(
+                "--no-optional-locks -c gc.auto=0 -c maintenance.auto=false fetch --no-tags"
+            ),
+            "{ran}"
+        );
         assert!(ran.contains("--refmap= origin main"), "{ran}");
     }
 
@@ -985,7 +1012,10 @@ mod tests {
         assert!(withheld(&status), "{status:?}");
         ancient.exec(&os(&["rev-parse", "--git-dir"]), GitIo::Capture).unwrap();
         let ran = ancient.inner.actions()[0].argv.join(" ");
-        assert_eq!(ran, "rev-parse --git-dir", "no --no-optional-locks before 2.15");
+        assert_eq!(
+            ran, "-c gc.auto=0 -c maintenance.auto=false rev-parse --git-dir",
+            "no --no-optional-locks before 2.15, but no automatic gc on any git"
+        );
     }
 
     /// The rewrite against a real `git`: a fetch under a dry run brings the commit in, so a
@@ -1080,6 +1110,9 @@ mod tests {
             &["branch", "new-branch"],
             &["fetch", "origin", "pull/5/head:pr-5"],
             &["fetch", "--prune", "origin"],
+            // `tag NAME` fetches into refs/tags/NAME.
+            &["fetch", "origin", "tag", "v1.0"],
+            &["fetch", "origin", "main", "tag", "v1.0"],
             // No refspec: the configured ones would move remote-tracking refs.
             &["fetch", "--quiet", "origin"],
             &["symbolic-ref", "HEAD", "refs/heads/x"],

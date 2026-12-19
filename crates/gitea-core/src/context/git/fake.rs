@@ -218,10 +218,17 @@ impl GitCtx for FakeGit {
             return Ok(GitOutput::success().with_stdout(line));
         }
         self.actions.borrow_mut().push(GitAction { argv: args.clone(), io });
-        // A dry run prefixes every read with `--no-optional-locks`; the reads below are
-        // recognised the same with or without it.
-        let as_str: Vec<&str> =
-            args.iter().map(String::as_str).skip_while(|a| *a == "--no-optional-locks").collect();
+        // A dry run prefixes every read with `--no-optional-locks` and `-c key=value` pairs; the
+        // reads below are recognised the same with or without them.
+        let mut start = 0;
+        while let Some(word) = args.get(start) {
+            match word.as_str() {
+                "--no-optional-locks" => start += 1,
+                "-c" => start += 2,
+                _ => break,
+            }
+        }
+        let as_str: Vec<&str> = args.iter().skip(start).map(String::as_str).collect();
 
         // The derived reads, recognised by the exact argv their provided method builds.
         match as_str.as_slice() {

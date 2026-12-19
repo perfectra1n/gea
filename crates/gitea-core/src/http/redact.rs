@@ -53,9 +53,17 @@ pub const SENSITIVE_QUERY: &[&str] = &[
 ///
 /// A bare `key` is deliberately absent: an SSH or GPG *public* key is not a secret, and masking
 /// it would make the preview of `gea user ssh-key add` useless.
+///
+/// The list follows Gitea's own form and API field names: the account form's `old_password`,
+/// `password` and `retype`; the two-factor forms' `passcode` and scratch `token`; OAuth's
+/// `client_secret`, `code_verifier` and `refresh_token`; an authentication source's
+/// `bind_password` and `oauth2_secret`; a webhook's `authorization_header`.
 pub const SENSITIVE_BODY_WORDS: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
+    "passcode",
+    "retype",
     "secret",
     "token",
     "credential",
@@ -63,12 +71,21 @@ pub const SENSITIVE_BODY_WORDS: &[&str] = &[
     "api_key",
     "apikey",
     "authorization",
+    "code_verifier",
+    "recovery_code",
+    "scratch",
 ];
 
-/// Whether a request-body key holds a secret. See [`SENSITIVE_BODY_WORDS`].
+/// Words too short to match as substrings (`otp` is in `footprint`), so matched only as a whole
+/// segment of a key split on `_`, `-` and `.`: `otp`, `totp_code`, `X-Gitea-OTP`.
+pub const SENSITIVE_BODY_SEGMENTS: &[&str] = &["otp", "totp"];
+
+/// Whether a request-body key holds a secret. See [`SENSITIVE_BODY_WORDS`] and
+/// [`SENSITIVE_BODY_SEGMENTS`].
 pub fn is_sensitive_body_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     SENSITIVE_BODY_WORDS.iter().any(|w| key.contains(w))
+        || key.split(['_', '-', '.']).any(|segment| SENSITIVE_BODY_SEGMENTS.contains(&segment))
 }
 
 /// Where a request body is going: what [`body_value`] needs beyond a key and a value.
@@ -339,6 +356,37 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `gea web POST user/settings/account -f old_password=… -f password=… -f
+    /// retype=… --dry-run` printing all three, because only `password` was a known word and
+    /// `retype` names none. Every credential-ish field Gitea's forms and API use is masked; the
+    /// ordinary fields beside them, and a key merely containing `otp`, are not.
+    #[test]
+    fn gitea_credential_fields_are_masked_and_ordinary_ones_are_not() {
+        let cx = BodyContext::for_request("https://git.example.org/user/settings/account");
+        let form = body_pairs(
+            cx,
+            [
+                ("_csrf", "abc"),
+                ("old_password", "hunter1"),
+                ("password", "hunter2"),
+                ("retype", "hunter2"),
+                ("passcode", "123456"),
+                ("otp", "654321"),
+                ("client_secret", "s"),
+                ("access_token", "t"),
+                ("code_verifier", "v"),
+                ("bind_password", "b"),
+                ("email", "a@example.org"),
+                ("full_name", "Alice"),
+                ("footprint", "kept"),
+            ],
+        );
+        for (key, value) in &form {
+            let secret = !matches!(key.as_str(), "_csrf" | "email" | "full_name" | "footprint");
+            assert_eq!(value == MASK, secret, "{key}={value}");
+        }
+    }
 
     /// The bug: `gea --debug` printing the full `Authorization` header, which is then pasted
     /// verbatim into a public issue.

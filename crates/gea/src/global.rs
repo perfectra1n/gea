@@ -160,38 +160,17 @@ impl FromStr for WorkDir {
         if !path.is_dir() {
             return Err(format!("{s} is not a directory"));
         }
-        // Not `canonicalize`: on Windows it answers with a `\\?\` verbatim path, which `git`
-        // and most programs given it as a working directory mishandle, and it resolves symlinks
-        // the user may have chosen deliberately. Absolute and lexically tidy is all that is
-        // needed for a relative path to be joined onto it only once.
-        std::path::absolute(&path)
-            .map(|p| Self(lexically_normal(&p)))
-            .map_err(|e| format!("{s}: {e}"))
+        // `std::path::absolute`, and nothing more. Not `canonicalize`: on Windows it answers
+        // with a `\\?\` verbatim path, which `git` and most programs given it as a working
+        // directory mishandle, and it resolves symlinks the user may have chosen deliberately.
+        // Nor a lexical `..` fold: through a symlink, `link/..` is the link target's parent, not
+        // the directory holding the link, so folding it would name a different directory from
+        // the one `is_dir` just checked. On Unix `absolute` keeps `..` for the operating system
+        // to resolve, exactly as `is_dir` did; on Windows it normalises, as Windows itself does.
+        // Absolute is all a working directory needs, for a relative path to be joined onto it
+        // only once.
+        std::path::absolute(&path).map(Self).map_err(|e| format!("{s}: {e}"))
     }
-}
-
-/// `path` with `.` dropped and each `..` folded into the component before it, without touching
-/// the filesystem. A `..` with nothing left to fold (above a root) is dropped, as the operating
-/// system would.
-fn lexically_normal(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::ParentDir) | None => out.push(".."),
-                Some(Component::RootDir | Component::Prefix(_) | Component::CurDir) => {}
-            },
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                out.push(part.as_os_str());
-            }
-        }
-    }
-    out
 }
 
 impl GlobalOpts {
@@ -818,35 +797,48 @@ mod tests {
     }
 
     #[test]
-    fn a_working_directory_is_absolute_normal_and_never_verbatim() {
+    fn a_working_directory_is_absolute_and_never_verbatim() {
         let dotted = Path::new(".").join("..");
         let here = WorkDir::from_str(&dotted.to_string_lossy()).expect("the parent of . exists");
         let shown = here.path().to_string_lossy().into_owned();
         assert!(here.path().is_absolute(), "{shown}");
         assert!(!shown.starts_with(r"\\?\"), "a verbatim path leaks: {shown}");
-        assert!(
-            here.path().components().all(|c| !matches!(
-                c,
-                std::path::Component::CurDir | std::path::Component::ParentDir
-            )),
-            "{shown}"
-        );
         let parent = std::env::current_dir().unwrap();
-        assert_eq!(Some(here.path()), parent.parent().or(Some(parent.as_path())));
+        let expected = parent.parent().unwrap_or(&parent);
+        assert!(same_dir(here.path(), expected), "{shown} is not {}", expected.display());
     }
 
+    fn same_dir(a: &Path, b: &Path) -> bool {
+        std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap()
+    }
+
+    /// Bug this prevents: `--cwd link/..` folded lexically to the directory holding `link`, a
+    /// different directory from the one `is_dir` checked and the one the operating system would
+    /// enter — the link target's parent.
+    #[cfg(unix)]
     #[test]
-    fn lexical_normalisation_folds_dots_without_the_filesystem() {
-        let n = |p: &str| lexically_normal(Path::new(p));
-        assert_eq!(n("/a/./b/../c"), PathBuf::from("/a/c"));
-        assert_eq!(n("/../a"), PathBuf::from("/a"));
-        assert_eq!(n("a/../../b"), PathBuf::from("../b"));
+    fn dot_dot_through_a_symlink_is_left_to_the_operating_system() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real").join("inner");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(tmp.path().join("real").join("marker"), "").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&target, elsewhere.join("link")).unwrap();
+
+        let arg = elsewhere.join("link").join("..");
+        let dir = WorkDir::from_str(&arg.to_string_lossy()).expect("a directory");
+        assert!(
+            dir.path().join("marker").exists(),
+            "{}: the target's parent",
+            dir.path().display()
+        );
+        assert!(same_dir(dir.path(), &tmp.path().join("real")));
     }
 
     #[cfg(windows)]
     #[test]
     fn a_windows_working_directory_keeps_its_drive_and_drops_the_dots() {
-        assert_eq!(lexically_normal(Path::new(r"C:\a\.\b\..\c")), PathBuf::from(r"C:\a\c"));
         let here = WorkDir::from_str(".").unwrap();
         let shown = here.path().to_string_lossy().into_owned();
         assert!(!shown.starts_with(r"\\?\"), "{shown}");
