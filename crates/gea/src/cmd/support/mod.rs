@@ -214,6 +214,18 @@ pub fn warn(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
+/// The global flags that picked the instance and the identity a command ran as (`--host`,
+/// `--login`, `--sudo`), as typed and shell-quoted, each after a space, for the package hints
+/// that still paste them into a command's words; [`Reach`] builds a command with them in parts.
+pub fn reach_args(globals: &crate::global::GlobalOpts) -> String {
+    [("--host", &globals.host), ("--login", &globals.login), ("--sudo", &globals.sudo)]
+        .into_iter()
+        .filter_map(|(flag, value)| {
+            value.as_deref().map(|v| format!(" {flag} {}", gitea_core::dry_run::shell_word(v)))
+        })
+        .collect()
+}
+
 /// How a `gea` command printed in a hint or a retry reaches the instance and the identity this
 /// one ran as: a [`Command`] from the shared builder with `--host`, then `--login` and `--sudo`
 /// as typed, each added with [`Command::flag_value`] so a value is quoted (and joined with `=`

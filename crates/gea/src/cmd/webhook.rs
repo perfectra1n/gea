@@ -785,9 +785,10 @@ fn history_notes(
 
 /// A `--name` the server did not keep: a Gitea from before hook names drops the unknown key
 /// without a word, so the hook it answers with is checked rather than the request trusted.
+/// Gitea stores a name trimmed, so the trimmed name is what comes back.
 fn warn_if_name_dropped(sent: Option<&HookName>, hook: &Hook) {
     if let Some(name) = sent
-        && hook.name != name.as_str()
+        && hook.name != name.as_str().trim()
     {
         crate::cmd::support::warn(&format!(
             "warning: webhook {} came back without the name {}; this Gitea may not support hook \
