@@ -661,6 +661,12 @@ impl Client {
         })
     }
 
+    /// Whether requests carry a credential: `false` for a client built with [`Auth::None`]
+    /// (and for [`Client::anonymous`]).
+    pub fn is_authenticated(&self) -> bool {
+        !self.inner.creds.auth.is_none()
+    }
+
     /// The same instance, same transport, same retry policy — with no credential.
     ///
     /// Cheap: the transport is shared, and the base URLs are copied already-normalised rather
