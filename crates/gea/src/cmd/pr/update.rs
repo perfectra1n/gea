@@ -113,10 +113,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
     Ok(())
 }
 
-/// Whether the branch checked out here is the pull request's head: its namesake in this
-/// repository, or a branch tracking the head branch on a remote that names the head's
-/// repository (a fork's head checked out under another name). A local `patch-1` of your own is
-/// not a fork's `patch-1`, and a `main` tracking `origin/main` is not a fork's `main`.
+/// Whether the branch checked out here is the pull request's head, in a checkout with a remote
+/// for the head's repository: its namesake when the head is in the base repository, or a branch
+/// tracking the head branch on that remote (a fork's head checked out under another name). A
+/// local `patch-1` of your own is not a fork's `patch-1`, a `main` tracking `origin/main` is
+/// not a fork's `main`, and a clone of another repository is not this pull request's at all.
 fn checkout_is_the_head(
     git: &dyn gitea_core::context::git::GitCtx,
     host: RemoteTarget<'_>,
@@ -124,9 +125,6 @@ fn checkout_is_the_head(
 ) -> bool {
     let Some(head) = found.pr.head.as_ref() else { return false };
     let Some(current) = git.current_branch().ok().flatten() else { return false };
-    if common::head_in_repo(&found.slug, &found.pr) && current == head.r#ref {
-        return true;
-    }
     let Some(head_repo) = head.repo.as_ref().and_then(|r| r.full_name.parse::<RepoSlug>().ok())
     else {
         return false;
@@ -134,6 +132,9 @@ fn checkout_is_the_head(
     let Ok(Some(head_remote)) = crate::cmd::repo::remote_in(git, host, &head_repo) else {
         return false;
     };
+    if common::head_in_repo(&found.slug, &found.pr) && current == head.r#ref {
+        return true;
+    }
     git.local_branches().unwrap_or_default().iter().any(|b| {
         b.name == current
             && b.remote.as_deref() == Some(head_remote.as_str())
@@ -249,5 +250,10 @@ mod tests {
             .with_branch("review")
             .with_tracking_branch("review", "1", "origin", "patch-1");
         assert!(!is_head(&ours, "alice/r"), "the same branch name on another remote");
+        // A clone of another repository, on a branch of the same name, is not the head.
+        let elsewhere = FakeGit::repo()
+            .with_remote("origin", "https://git.example.com/my/app.git")
+            .with_branch("patch-1");
+        assert!(!is_head(&elsewhere, "o/r"));
     }
 }
