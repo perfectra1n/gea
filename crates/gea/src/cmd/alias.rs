@@ -135,16 +135,16 @@ pub struct ImportArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     match &args.command {
-        Cmd::Set(a) => set(globals, a),
+        Cmd::Set(a) => set(a),
         Cmd::List(a) => list(globals, a),
-        Cmd::Delete(a) => delete(globals, a),
-        Cmd::Import(a) => import(globals, a),
+        Cmd::Delete(a) => delete(a),
+        Cmd::Import(a) => import(a),
     }
 }
 
 // ------------------------------------------------------------------------------------ set
 
-fn set(_globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
+fn set(args: &SetArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let expansion = args.expansion.trim();
@@ -277,7 +277,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- delete
 
-fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
+fn delete(args: &DeleteArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let Some(expansion) = config.alias(name) else {
@@ -293,7 +293,7 @@ fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- import
 
-fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
+fn import(args: &ImportArgs) -> Result<()> {
     let text = if args.file == "-" {
         support::read_stdin("", &mut std::io::stdin())?
     } else {
