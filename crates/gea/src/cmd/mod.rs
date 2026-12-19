@@ -60,6 +60,7 @@ pub mod status;
 pub mod status_checks;
 pub mod stopwatch;
 pub mod support;
+pub mod tag;
 pub mod team;
 pub mod times;
 pub mod topic;
@@ -142,6 +143,9 @@ pub enum Porcelain {
     /// Organizations
     #[command(name = "org")]
     Org(org::Args),
+    /// Tags and their protection rules
+    #[command(name = "tag")]
+    Tag(tag::Args),
     /// Teams
     #[command(name = "team")]
     Team(team::Args),
@@ -234,6 +238,7 @@ impl Porcelain {
             Self::Secret(a) => secret::run(globals, a),
             Self::Variable(a) => variable::run(globals, a),
             Self::Org(a) => org::run(globals, a),
+            Self::Tag(a) => tag::run(globals, a),
             Self::Team(a) => team::run(globals, a),
             Self::User(a) => user::run(globals, a),
             Self::Notification(a) => notification::run(globals, a),
