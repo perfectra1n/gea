@@ -35,7 +35,7 @@ use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -93,17 +93,15 @@ pub struct Decide {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let fields = match Json::resolve(globals, OP_REPO)? {
-        Json::Listed => return Ok(()),
-        Json::Fields(f) => f,
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Op(OP_REPO))? else {
+        return Ok(());
     };
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = crate::output::stdout();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::Start(a) => {
@@ -283,10 +281,12 @@ mod tests {
         ));
         let api = testing::api(fake);
         let repo = api.repo().get("ada", "widget").await.unwrap();
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(100), |e| {
-                e.one(&repo, |t| detail(t, &repo, &slug()))
-            });
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::tty(100),
+            |e| e.one(&repo, |t| detail(t, &repo, &slug())),
+        );
         insta::assert_snapshot!(out);
     }
 
@@ -304,10 +304,12 @@ mod tests {
         let api = testing::api(fake);
         let repo = api.repo().get("ada", "widget").await.unwrap();
         assert!(repo.repo_transfer.is_none());
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.one(&repo, |t| detail(t, &repo, &slug()))
-            });
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            |e| e.one(&repo, |t| detail(t, &repo, &slug())),
+        );
         assert_eq!(out, "repository\tada/widget\ntransfer\tnone pending\n");
     }
 }
@@ -347,6 +349,12 @@ mod output_contract {
             &["transfer", "reject", "--yes"],
             &["transfer", "reject", "--yes", "--json", "full_name"],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["transfer", "status"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

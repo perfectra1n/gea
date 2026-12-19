@@ -31,7 +31,7 @@ use gitea_core::http::Paging;
 use gitea_core::types::ids::KeyId;
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -95,19 +95,12 @@ pub struct Delete {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List => OP_LIST,
-        Cmd::Add(_) | Cmd::View(_) => OP_ONE,
-        Cmd::Delete(_) => "",
+    let table = match &args.command {
+        Cmd::List => FieldTable::Op(OP_LIST),
+        Cmd::Add(_) | Cmd::View(_) => FieldTable::Op(OP_ONE),
+        Cmd::Delete(_) => FieldTable::Ignored,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // The key is read before the runtime exists: a missing file should be reported as a missing
     // file, not preceded by a complaint about configuration. Reading stdin here also keeps it out
@@ -121,8 +114,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = crate::output::stdout();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List => {
@@ -147,9 +139,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                         .await?;
                     (keys, info.total_count)
                 };
-                emit.many(&keys, total, "deploy keys", |table, keys| {
+                emit.list(&keys, Shown::counted("deploy keys").total(total), |table| {
                     table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
-                    for k in keys {
+                    for k in &keys {
                         table.row([
                             k.id.to_string(),
                             k.title.clone(),
@@ -351,14 +343,14 @@ mod tests {
                 {"id":2,"title":"release","read_only":false,"fingerprint":"SHA256:bb"}]"#,
         )
         .unwrap();
-        let out = testing::captured(
+        let out = testing::emitted(
             &GlobalOpts::default(),
-            None,
+            crate::cmd::support::FieldTable::Ignored,
             &crate::output::Term::piped(),
             |emit| {
-                emit.many(&keys, Some(2), "deploy keys", |table, keys| {
+                emit.list(&keys, Shown::counted("deploy keys").total(Some(2)), |table| {
                     table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
-                    for k in keys {
+                    for k in &keys {
                         table.row([
                             k.id.to_string(),
                             k.title.clone(),
@@ -413,7 +405,14 @@ mod output_contract {
             &["deploy-key", "delete", "3", "--yes", "--json", "id"],
             &["deploy-key", "delete", "3", "--json"],
         ];
-        let report = t::output_report(&runs, &Arc::new(fake), t::checkout);
+        let fake = Arc::new(fake);
+        let report = t::output_report(&runs, &fake, t::checkout);
         insta::assert_snapshot!(report.replace(&file, "ci.pub"));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) =
+            t::printed_and_saved(&["deploy-key", "view", "3"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

@@ -16,7 +16,7 @@ use gitea_client::Api;
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 
 pub const OP_CRON: &str = "adminCronList";
@@ -44,11 +44,11 @@ pub struct Run {
     pub yes: bool,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List => OP_CRON,
+        Cmd::List => FieldTable::Op(OP_CRON),
         // Triggering a task answers 204.
-        Cmd::Run(_) => "",
+        Cmd::Run(_) => FieldTable::Ignored,
     }
 }
 
@@ -70,9 +70,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                     api.admin().cron_list_page(&q, Paging { limit: cap, per_page: None }).await?;
                 (tasks, info.total_count)
             };
-            emit.many(&tasks, total, "scheduled tasks", |table, tasks| {
+            emit.list(&tasks, Shown::counted("scheduled tasks").total(total), |table| {
                 table.headers(["TASK", "SCHEDULE", "RUNS", "LAST", "NEXT"]);
-                for c in tasks {
+                for c in &tasks {
                     table.row([
                         c.name.clone(),
                         c.schedule.clone(),
@@ -161,13 +161,17 @@ mod tests {
     async fn list_shows_the_schedule_and_the_last_run() {
         let api = testing::api(instance());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(100), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::tty(100),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List).await.unwrap();
         }
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 
     /// The bug this exists to prevent: `POST /admin/cron/nosuchtask` answers `204`, so a mistyped
@@ -178,8 +182,13 @@ mod tests {
         let fake = instance();
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let cmd = Cmd::Run(Run { task: "update_mirror".into(), yes: true });
         let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
@@ -196,8 +205,13 @@ mod tests {
         let fake = instance();
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let cmd = Cmd::Run(Run { task: "update_mirrors".into(), yes: true });
         run(&api, &globals, &mut emit, &cmd).await.unwrap();
         assert!(

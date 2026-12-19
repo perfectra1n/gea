@@ -41,7 +41,7 @@ use gitea_core::http::{Paging, Request, encode};
 use serde_json::{Map, Value};
 
 use crate::args::{UserArg, UserSort, YesArg, open_enum};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -249,10 +249,10 @@ pub struct Delete {
     pub yes: YesArg,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) | Cmd::Create(_) | Cmd::Edit(_) => OP_USER,
-        Cmd::Delete(_) => "",
+        Cmd::List(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_USER),
+        Cmd::Delete(_) => FieldTable::Ignored,
     }
 }
 
@@ -295,9 +295,9 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
         (users, info.total_count)
     };
 
-    emit.many(&users, total, "accounts", |table, users| {
+    emit.list(&users, Shown::counted("accounts").total(total), |table| {
         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
-        for u in users {
+        for u in &users {
             table.row([
                 u.login.clone(),
                 u.email.clone(),
@@ -636,9 +636,14 @@ mod tests {
     #[tokio::test]
     async fn edit_with_nothing_to_change_is_a_usage_error() {
         let api = testing::api(Arc::new(FakeTransport::new()));
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         let globals = GlobalOpts::default();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let e = edit(&api, &mut emit, &blank_edit("ada")).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--admin"), "{e}");
@@ -676,10 +681,14 @@ mod tests {
             login_name: None,
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             create(&api, &mut emit, &args).await.unwrap();
         }
 
@@ -699,9 +708,14 @@ mod tests {
     /// Bug this prevents: prompting for a password in CI and hanging the job.
     #[test]
     fn a_missing_password_off_a_terminal_names_the_flag() {
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         let globals = GlobalOpts::default();
-        let emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let e = prompt_password(&emit).unwrap_err();
         assert!(e.to_string().contains("--password"), "{e}");
     }
@@ -711,9 +725,14 @@ mod tests {
     #[test]
     fn a_dry_run_needs_no_password() {
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         let globals = GlobalOpts::default();
-        let emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         assert!(prompt_password(&emit).is_ok());
         crate::session::begin(&GlobalOpts::default());
     }
@@ -727,11 +746,14 @@ mod tests {
                  "restricted":true}]"#,
         )
         .unwrap();
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(90), |e| {
-                e.many(&users, Some(3), "accounts", |table, users| {
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::tty(90),
+            |e| {
+                e.list(&users, Shown::counted("accounts").total(Some(3)), |table| {
                     table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
-                    for u in users {
+                    for u in &users {
                         table.row([
                             u.login.clone(),
                             u.email.clone(),
@@ -741,7 +763,8 @@ mod tests {
                         ]);
                     }
                 })
-            });
+            },
+        );
         insta::assert_snapshot!(out);
     }
 }

@@ -13,7 +13,7 @@ use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
 use crate::args::{UserArg, open_enum};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -69,9 +69,9 @@ pub struct Create {
     pub repo_admin_change_team_access: bool,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List | Cmd::Create(_) => OP_ORG,
+        Cmd::List | Cmd::Create(_) => FieldTable::Op(OP_ORG),
     }
 }
 
@@ -95,9 +95,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                     .await?;
                 (orgs, info.total_count)
             };
-            emit.many(&orgs, total, "organizations", |table, orgs| {
+            emit.list(&orgs, Shown::counted("organizations").total(total), |table| {
                 table.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
-                for o in orgs {
+                for o in &orgs {
                     table.row([
                         name_of(o),
                         o.full_name.clone(),
@@ -179,10 +179,14 @@ mod tests {
             repo_admin_change_team_access: false,
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::Create(args)).await.unwrap();
         }
         assert_eq!(fake.calls()[0].path, "/api/v1/admin/users/ada/orgs");
@@ -206,13 +210,17 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let out = {
-            let mut buf: Vec<u8> = Vec::new();
+            let buf = crate::output::capture::Buffer::default();
             {
-                let mut emit =
-                    Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+                let mut emit = testing::emit_into(
+                    &globals,
+                    crate::cmd::support::FieldTable::Ignored,
+                    &crate::output::Term::piped(),
+                    &buf,
+                );
                 run(&api, &globals, &mut emit, &Cmd::List).await.unwrap();
             }
-            String::from_utf8(buf).unwrap()
+            buf.text()
         };
         assert_eq!(fake.calls()[0].path, "/api/v1/admin/orgs");
         assert_eq!(out, "acme\tAcme\tpublic\t\nsecret\t\tprivate\t\n");

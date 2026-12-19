@@ -16,7 +16,7 @@ use gitea_client::gitea_model::ActionRunner;
 use gitea_core::error::Result;
 
 use crate::args::{RunnerStatus, YesArg, open_enum};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 
 /// The item, not `getAdminRunners`'s `{total_count, runners}` envelope: the items are what print.
@@ -55,10 +55,10 @@ pub struct Delete {
     pub yes: YesArg,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => OP_RUNNER,
-        Cmd::Delete(_) => "",
+        Cmd::List(_) => FieldTable::Op(OP_RUNNER),
+        Cmd::Delete(_) => FieldTable::Ignored,
     }
 }
 
@@ -88,9 +88,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 None => runners,
             };
             let total = if a.status.is_some() { None } else { total };
-            emit.many(&runners, total, "runners", |table, runners| {
+            emit.list(&runners, Shown::counted("runners").total(total), |table| {
                 table.headers(["ID", "NAME", "STATUS", "BUSY", "DISABLED", "LABELS"]);
-                for r in runners {
+                for r in &runners {
                     table.row([
                         r.id.to_string(),
                         r.name.clone(),
@@ -149,15 +149,19 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let args = List { disabled: false, status: None };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(100), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::tty(100),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
         // No filter unless one was asked for.
         assert_eq!(fake.calls()[0].query_param("disabled"), None);
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 
     /// Bug this prevents: `--disabled` parsing and then never reaching the wire, so the operator
@@ -173,10 +177,14 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let args = List { disabled: true, status: None };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
         assert_eq!(fake.calls()[0].query_param("disabled"), Some("true"));
@@ -193,13 +201,17 @@ mod tests {
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
         let args = List { disabled: false, status: Some("OFFLINE".into()) };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
-        let out = String::from_utf8(buf).unwrap();
+        let out = buf.text();
         assert!(out.contains("repo-local"), "{out}");
         assert!(!out.contains("builder"), "{out}");
     }
