@@ -211,6 +211,8 @@ pub enum RemoteHead {
     Agit,
     /// The head is the base or the default branch ([`protected_name`]): never deleted.
     Protected(String),
+    /// A branch protection rule covers the head branch, and Gitea refuses to delete it.
+    RuleProtected(String),
     /// The branch has moved past the pull request's head since it was merged or closed: these
     /// commits (`short subject`, oldest first) would be lost, so it was kept.
     Moved { branch: String, now: String, commits: Vec<String> },
@@ -226,14 +228,28 @@ pub enum RemoteHead {
 pub struct UsedBy {
     pub repo: Option<RepoSlug>,
     pub number: IssueIndex,
+    pub how: Use,
+}
+
+/// How an open pull request uses a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// It is based on the branch (stacked on it): retargeting it frees the branch.
+    Base,
+    /// The branch is its head: only merging or closing it frees the branch.
+    Head,
 }
 
 impl std::fmt::Display for UsedBy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.repo {
-            Some(repo) => write!(f, "{repo}#{}", self.number),
-            None => write!(f, "#{}", self.number),
+            Some(repo) => write!(f, "{repo}#{}", self.number)?,
+            None => write!(f, "#{}", self.number)?,
         }
+        f.write_str(match self.how {
+            Use::Base => " (based on it)",
+            Use::Head => " (its head)",
+        })
     }
 }
 
@@ -247,7 +263,9 @@ pub enum Inspected {
 }
 
 /// Delete the pull request's head branch on the server, when it is in the base repository:
-/// [`inspect_remote_head`], then [`delete_inspected`].
+/// [`inspect_remote_head`], then the delete straight after it. A caller that inspected earlier
+/// (to refuse before touching anything local) still calls this, so that what it deletes is
+/// what was read a moment ago, not before a fetch.
 pub async fn delete_remote_head(
     api: &Api,
     slug: &RepoSlug,
@@ -259,8 +277,8 @@ pub async fn delete_remote_head(
     }
 }
 
-/// Delete the branch [`inspect_remote_head`] found deletable.
-pub async fn delete_inspected(api: &Api, slug: &RepoSlug, branch: String) -> Result<RemoteHead> {
+/// Delete the branch [`inspect_remote_head`] has just found deletable.
+async fn delete_inspected(api: &Api, slug: &RepoSlug, branch: String) -> Result<RemoteHead> {
     match api.repo().delete_branch(&slug.owner, &slug.name, &branch).await {
         Ok(()) => Ok(RemoteHead::Deleted(branch)),
         Err(e) if support::resolve::is_missing(&e) => Ok(RemoteHead::AlreadyGone(branch)),
@@ -269,8 +287,8 @@ pub async fn delete_inspected(api: &Api, slug: &RepoSlug, branch: String) -> Res
 }
 
 /// Whether the pull request's head branch on the server may be deleted, reading only: it is in
-/// the base repository, is not the base or default branch, has not moved since, and no other
-/// open pull request uses it.
+/// the base repository, is not the base or default branch, no protection rule covers it, it has
+/// not moved since, and no other open pull request uses it.
 pub async fn inspect_remote_head(
     api: &Api,
     slug: &RepoSlug,
@@ -292,6 +310,7 @@ pub async fn inspect_remote_head(
     // does not, and deleting it would lose that work.
     let (owner, name) = (&slug.owner, &slug.name);
     let now = match api.repo().get_branch(owner, name, &branch).await {
+        Ok(found) if found.protected => return Ok(Stays(RemoteHead::RuleProtected(branch))),
         Ok(found) => found.commit.map(|c| c.id).unwrap_or_default(),
         Err(e) if support::resolve::is_missing(&e) => {
             return Ok(Stays(RemoteHead::AlreadyGone(branch)));
@@ -311,7 +330,9 @@ pub async fn inspect_remote_head(
 
 /// The other open pull requests that use `branch` of `slug`, which Gitea closes when the branch
 /// is deleted: in `slug`, those based on it and those whose head it is; in the repository `slug`
-/// is a fork of, those whose head it is. A parent the token cannot read is not looked into.
+/// is a fork of, those whose head it is. A parent the token cannot read is not looked into, and
+/// neither are forks of `slug` (a pull request in a fork whose head is `slug`'s branch is rare,
+/// and finding one would mean reading every fork).
 async fn in_use_by(
     api: &Api,
     slug: &RepoSlug,
@@ -321,12 +342,18 @@ async fn in_use_by(
     let ours = || async {
         let mut used = Vec::new();
         for other in open_pull_requests(api, slug).await? {
+            if other.number == pr.number {
+                continue;
+            }
             let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
             let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
                 && common::head_in_repo(slug, &other);
-            if other.number != pr.number && (based || headed) {
-                used.push(UsedBy { repo: None, number: other.number });
-            }
+            let how = match (based, headed) {
+                (true, _) => Use::Base,
+                (false, true) => Use::Head,
+                (false, false) => continue,
+            };
+            used.push(UsedBy { repo: None, number: other.number, how });
         }
         Ok::<_, gitea_core::Error>(used)
     };
@@ -348,12 +375,40 @@ async fn in_use_by(
                 other.head.as_ref().is_some_and(|h| h.r#ref == branch)
                     && common::head_in_repo(slug, other)
             })
-            .map(|other| UsedBy { repo: Some(parent.clone()), number: other.number })
+            .map(|other| UsedBy {
+                repo: Some(parent.clone()),
+                number: other.number,
+                how: Use::Head,
+            })
             .collect())
     };
     let (mut used, theirs) = futures::try_join!(ours(), parents())?;
     used.extend(theirs);
     Ok(used)
+}
+
+/// For a head in a fork: the other open pull requests of `slug` from the same fork branch,
+/// whose local branch (and fork remote) `pr clean` would otherwise take with this one's.
+pub async fn fork_head_in_use(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> Result<Vec<UsedBy>> {
+    let Some(head) = pr.head.as_ref() else { return Ok(Vec::new()) };
+    let Some(fork) = head.repo.as_ref().and_then(|r| r.full_name.parse::<RepoSlug>().ok()) else {
+        return Ok(Vec::new());
+    };
+    Ok(open_pull_requests(api, slug)
+        .await?
+        .into_iter()
+        .filter(|other| other.number != pr.number && !common::is_agit(other))
+        .filter(|other| {
+            other.head.as_ref().is_some_and(|h| {
+                h.r#ref == head.r#ref
+                    && h.repo
+                        .as_ref()
+                        .and_then(|r| r.full_name.parse::<RepoSlug>().ok())
+                        .is_some_and(|r| r.same_repo(&fork))
+            })
+        })
+        .map(|other| UsedBy { repo: None, number: other.number, how: Use::Head })
+        .collect())
 }
 
 /// Every open pull request of `slug`.
@@ -363,15 +418,29 @@ async fn open_pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullReques
     api.repo().list_pull_requests(&slug.owner, &slug.name, &query).try_collect().await
 }
 
-/// The sentence for a [`RemoteHead::InUse`] branch.
+/// The sentence for a [`RemoteHead::InUse`] branch, saying what frees it: retargeting the ones
+/// based on it, merging or closing the ones whose head it is (`-R` names another repository's).
 pub fn in_use(branch: &str, by: &[UsedBy]) -> String {
     let list: Vec<String> = by.iter().map(UsedBy::to_string).collect();
-    let (s, them, uses) = if by.len() == 1 { ("", "it", "uses") } else { ("s", "them", "use") };
+    let (s, them) = if by.len() == 1 { ("", "it") } else { ("s", "them") };
+    let mut steps = Vec::new();
+    if by.iter().any(|u| u.how == Use::Base) {
+        steps.push("retarget the ones based on it with `gea pr edit <number> --base <branch>`");
+    }
+    if by.iter().any(|u| u.how == Use::Head) {
+        steps.push("merge or close the ones whose head it is");
+    }
+    let elsewhere = if by.iter().any(|u| u.repo.is_some()) {
+        " (`-R owner/name` for one in another repository)"
+    } else {
+        ""
+    };
     crate::output::table::defang_line(&format!(
-        "kept branch {branch} on the server: open pull request{s} {} {uses} it as base or head, \
-         and deleting it would close {them}; retarget (`gea pr edit <number> --base <branch>`) \
-         or close {them} first",
+        "kept branch {branch} on the server: open pull request{s} {} use{} it, and deleting it \
+         would close {them}; {}{elsewhere} first",
         list.join(", "),
+        if by.len() == 1 { "s" } else { "" },
+        steps.join(", and "),
     ))
 }
 
@@ -394,6 +463,14 @@ async fn new_commits(api: &Api, slug: &RepoSlug, from: &str, to: &str) -> Vec<St
             crate::output::table::defang_line(&format!("{short} {subject}"))
         })
         .collect()
+}
+
+/// The sentence for a [`RemoteHead::RuleProtected`] branch.
+pub fn rule_protected(branch: &str) -> String {
+    crate::output::table::defang_line(&format!(
+        "kept branch {branch} on the server: a branch protection rule covers it, and Gitea will \
+         not delete it; `gea branch protection list` shows the rule"
+    ))
 }
 
 /// The sentence for a [`RemoteHead::Moved`] branch.
@@ -422,6 +499,7 @@ pub fn note_remote_head(term: &Term, done: &RemoteHead) {
         RemoteHead::Protected(branch) => {
             format!("kept branch {branch}: it is the base or the default branch")
         }
+        RemoteHead::RuleProtected(branch) => rule_protected(branch),
         RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
         RemoteHead::InUse { branch, by } => in_use(branch, by),
     };
