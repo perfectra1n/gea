@@ -92,20 +92,11 @@ impl FieldTable {
 
 /// What `--json` resolved to.
 #[derive(Debug)]
-pub enum Json {
+enum Json {
     /// `--json` was absent, or named fields that validated. Carry them into the pipeline.
     Fields(Option<Vec<String>>),
     /// Bare `--json`: the field list has been printed and the command is finished.
     Listed,
-}
-
-impl Json {
-    /// Validate `--json` against `op_id`'s generated field table, printing the list for a bare
-    /// `--json`. Call it before the runtime exists; [`Emit::prepare`] is the same check plus the
-    /// rest of the output flags.
-    pub fn resolve(globals: &GlobalOpts, op_id: &'static str) -> Result<Self> {
-        select(globals, FieldTable::Op(op_id))
-    }
 }
 
 /// Resolve `--json` against `table`: the validated field list, or the field listing printed.
@@ -128,7 +119,7 @@ fn select(globals: &GlobalOpts, table: FieldTable) -> Result<Json> {
 /// The result of answering the output flags before any request.
 pub enum Prepared {
     /// Carry on: this is the command's output channel.
-    Ready(Emit<'static>),
+    Ready(Emit),
     /// Bare `--json` printed the field list. The command is finished and must return `Ok(())`
     /// without making a request.
     Listed,
@@ -142,21 +133,35 @@ pub enum Sink {
     /// A buffer a test reads back.
     #[cfg(test)]
     Buffer(output::capture::Buffer),
+    /// A reader that has gone away (`gea … | head -1`): every write fails with `BrokenPipe`.
+    #[cfg(test)]
+    ClosedPipe,
 }
 
-/// The destination, including the borrowed writer of [`Emit::new`].
-enum Dest<'a> {
+/// The writer behind [`Sink::ClosedPipe`].
+#[cfg(test)]
+struct ClosedPipe;
+
+#[cfg(test)]
+impl Write for ClosedPipe {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The destination.
+enum Dest {
     /// `sink`, opened on the first write and held for the rest of the run: `--output`'s file is
     /// created (truncated) whenever it is opened, so reopening it per write would keep only the
     /// last write. Lazily, so a command that fails before printing leaves an existing file alone.
-    Lazy {
-        sink: Sink,
-        open: Option<Box<dyn Write>>,
-    },
-    Borrowed(&'a mut dyn Write),
+    Lazy { sink: Sink, open: Option<Box<dyn Write>> },
 }
 
-impl Dest<'_> {
+impl Dest {
     fn sink(sink: Sink) -> Self {
         Self::Lazy { sink, open: None }
     }
@@ -164,16 +169,16 @@ impl Dest<'_> {
 
 /// One command's output channel: the compiled `--json`/`--jq`/`--template` triad, the terminal
 /// description, and somewhere to write.
-pub struct Emit<'a> {
+pub struct Emit {
     term: Term,
     /// Boxed: a compiled filter and template are large, and an `Emit` is moved around by value.
     triad: Box<Triad>,
     /// The flag that asked for machine output, as typed, for a refusal to name.
     machine_flag: &'static str,
-    dest: Dest<'a>,
+    dest: Dest,
 }
 
-impl Emit<'static> {
+impl Emit {
     /// Answer the output flags for a command whose `--json` selects from `table`.
     ///
     /// Call this **first**, before the runtime exists. A bare `--json` prints the field list and
@@ -234,25 +239,7 @@ impl Emit<'static> {
     }
 }
 
-impl<'a> Emit<'a> {
-    /// An `Emit` over a borrowed writer, with `--json` already resolved by [`Json::resolve`].
-    ///
-    /// Compiles `--jq` and `--template`, so a typo in a filter fails before the command sends
-    /// anything. [`Emit::prepare`] is the entry point that also honours `--output`.
-    pub fn new(
-        globals: &GlobalOpts,
-        fields: Option<Vec<String>>,
-        term: &Term,
-        out: &'a mut dyn Write,
-    ) -> Result<Self> {
-        Ok(Self {
-            term: *term,
-            triad: Box::new(Triad::compile(globals, fields)?),
-            machine_flag: globals.machine_flag(),
-            dest: Dest::Borrowed(out),
-        })
-    }
-
+impl Emit {
     /// The terminal the human view is drawn for.
     pub fn term(&self) -> &Term {
         &self.term
@@ -339,17 +326,6 @@ impl<'a> Emit<'a> {
             return self.render_machine(value);
         }
         self.human_list(count, shown, human)
-    }
-
-    /// [`Emit::list`] with the counted banner and a `no {noun}` note when empty.
-    pub fn many<T: Serialize>(
-        &mut self,
-        items: &[T],
-        total: Option<u64>,
-        noun: &str,
-        human: impl FnOnce(&mut Table, &[T]),
-    ) -> Result<()> {
-        self.list(items, Shown::counted(noun).total(total), |t| human(t, items))
     }
 
     fn human_list(
@@ -474,15 +450,16 @@ impl<'a> Emit<'a> {
 /// The writer for `dest`, opened on the first call and reused after: `--output`'s file is
 /// created or truncated whenever it is opened (see [`output::open_dest`]), so it is opened once
 /// per run and several writes keep all.
-fn open<'d>(dest: &'d mut Dest<'_>) -> Result<&'d mut dyn Write> {
+fn open(dest: &mut Dest) -> Result<&mut dyn Write> {
     match dest {
-        Dest::Borrowed(out) => Ok(&mut **out),
         Dest::Lazy { open: Some(out), .. } => Ok(out.as_mut()),
         Dest::Lazy { sink, open: open @ None } => {
             let writer: Box<dyn Write> = match sink {
                 Sink::Output(path) => output::open_dest(&output::dest_for(path.as_deref()))?,
                 #[cfg(test)]
                 Sink::Buffer(buf) => Box::new(buf.clone()),
+                #[cfg(test)]
+                Sink::ClosedPipe => Box::new(ClosedPipe),
             };
             Ok(open.insert(writer).as_mut())
         }
@@ -580,11 +557,7 @@ mod tests {
     }
 
     /// An `Emit` for `table` over a fresh buffer, as a command would have it after `bind`.
-    fn ready(
-        g: &GlobalOpts,
-        table: FieldTable,
-        term: &Term,
-    ) -> (Emit<'static>, output::capture::Buffer) {
+    fn ready(g: &GlobalOpts, table: FieldTable, term: &Term) -> (Emit, output::capture::Buffer) {
         let Prepared::Ready(emit) = Emit::prepare(g, table).expect("output flags resolve") else {
             panic!("bare --json is not under test here")
         };
@@ -614,7 +587,7 @@ mod tests {
         assert!(captured.text().lines().any(|l| l == "events"), "{}", captured.text());
 
         let named = globals(Some("id,active"));
-        let Ok(Json::Fields(Some(f))) = Json::resolve(&named, "repoListHooks") else {
+        let Ok(Json::Fields(Some(f))) = select(&named, FieldTable::Op("repoListHooks")) else {
             panic!("named fields should resolve")
         };
         assert_eq!(f, vec!["id".to_owned(), "active".to_owned()]);

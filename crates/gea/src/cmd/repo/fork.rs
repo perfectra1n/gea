@@ -77,12 +77,7 @@ pub struct Args {
     pub ssh: bool,
 }
 
-pub async fn run(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let source_slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
     let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;

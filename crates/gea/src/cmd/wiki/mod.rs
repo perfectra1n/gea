@@ -220,7 +220,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // -------------------------------------------------------------------------------------- list
 
-async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit<'_>) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let query = gitea_client::query::RepoGetWikiPagesQuery::default();
     let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
     let mut stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query).take(take);
@@ -265,7 +265,7 @@ async fn view(
     globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &ViewArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let page = fetch(api, slug, &args.page).await?;
 
@@ -368,7 +368,7 @@ async fn create(
     api: &Api,
     slug: &RepoSlug,
     args: &CreateArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     // `-e` with no title: the first line is the title and the rest is the body, which is the
     // fixed meaning of `-e` in `docs/porcelain-conventions.md`. With a title argument the whole
@@ -414,7 +414,7 @@ async fn edit(
     api: &Api,
     slug: &RepoSlug,
     args: &EditArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     if !args.body.given() && args.title.is_none() {
         return Err(porcelain::usage(
@@ -472,7 +472,7 @@ async fn revisions(
     globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &RevisionsArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let query =
         gitea_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(args.page_number);
@@ -541,7 +541,7 @@ fn split_title(buffer: &str) -> Result<(String, String)> {
     Ok((title, body))
 }
 
-fn report(emit: &mut Emit<'_>, page: &WikiPage, what: &str) -> Result<()> {
+fn report(emit: &mut Emit, page: &WikiPage, what: &str) -> Result<()> {
     if emit.machine() {
         return emit.json(page);
     }

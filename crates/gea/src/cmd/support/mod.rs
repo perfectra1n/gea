@@ -66,7 +66,7 @@ pub mod testing;
 pub use editor::{
     BodyOpts, TitleBody, edit, editor_seed, read_flagged, read_source, split_editor_text,
 };
-pub use emit::{Emit, FieldTable, Json, Prepared, Shown, Sink};
+pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
 pub use interact::{
     can_prompt, confirm_action, confirm_question, confirm_runtime, confirm_term, may_prompt,
 };
@@ -132,8 +132,8 @@ pub fn writer(globals: &crate::global::GlobalOpts) -> gitea_core::error::Result<
 /// without a credential lookup. What a check produced travels into `verb` by capture.
 pub fn in_runtime(
     globals: &crate::global::GlobalOpts,
-    emit: Emit<'static>,
-    verb: impl AsyncFnOnce(&crate::runtime::Runtime, &mut Emit<'static>) -> gitea_core::Result<()>,
+    emit: Emit,
+    verb: impl AsyncFnOnce(&crate::runtime::Runtime, &mut Emit) -> gitea_core::Result<()>,
 ) -> gitea_core::Result<()> {
     crate::runtime::block_on(async move {
         let rt = crate::runtime::Runtime::new(globals)?;

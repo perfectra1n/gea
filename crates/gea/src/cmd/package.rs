@@ -202,7 +202,7 @@ async fn list(
     api: &Api,
     globals: &GlobalOpts,
     args: &ListArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     if let Some(t) = &args.r#type {
@@ -273,7 +273,7 @@ async fn view(
     api: &Api,
     globals: &GlobalOpts,
     args: &SelectArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
@@ -335,7 +335,7 @@ async fn files(
     api: &Api,
     globals: &GlobalOpts,
     args: &SelectArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(

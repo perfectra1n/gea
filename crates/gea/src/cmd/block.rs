@@ -122,12 +122,7 @@ async fn block(api: &Api, user: &str, scope: &Scope, note: Option<&str>) -> Resu
     }
 }
 
-async fn list(
-    api: &Api,
-    org: Option<&str>,
-    globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+async fn list(api: &Api, org: Option<&str>, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
     let cap = support::item_cap(globals);
     let paging = Paging { limit: cap, per_page: None };
     let (blocked, total): (Vec<User>, Option<u64>) = match (org, globals.paginate) {

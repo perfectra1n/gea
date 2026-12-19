@@ -276,7 +276,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 
 // ------------------------------------------------------------------------------ view / list
 
-async fn view(emit: &mut Emit<'_>, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
     let user = match args.user.as_ref().and_then(UserArg::login) {
         Some(u) => api.user().get(u).await?,
         _ => api.user().get_current().await?,
@@ -303,7 +303,7 @@ async fn view(emit: &mut Emit<'_>, api: &Api, args: &ViewArgs) -> Result<()> {
     )
 }
 
-async fn list(emit: &mut Emit<'_>, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let limit = support::limit(None, globals);
     let q = query::UserSearchQuery {
         q: args.query.clone(),
@@ -329,7 +329,7 @@ async fn list(emit: &mut Emit<'_>, globals: &GlobalOpts, api: &Api, args: &ListA
 // -------------------------------------------------------------------------------- ssh keys
 
 async fn ssh_list(
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &KeyListArgs,
@@ -362,7 +362,7 @@ async fn ssh_list(
     })
 }
 
-async fn ssh_add(rt: &Runtime, emit: &mut Emit<'_>, api: &Api, args: &KeyAddArgs) -> Result<()> {
+async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) -> Result<()> {
     let material = read_key(&args.file)?;
     let key = ssh_key_body(&material, args.title.as_deref())?;
     let created = api.user().current_post_key(&key).await?;
@@ -437,7 +437,7 @@ async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()>
 // -------------------------------------------------------------------------------- gpg keys
 
 async fn gpg_list(
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &KeyListArgs,
@@ -469,7 +469,7 @@ async fn gpg_list(
     })
 }
 
-async fn gpg_add(rt: &Runtime, emit: &mut Emit<'_>, api: &Api, args: &GpgAddArgs) -> Result<()> {
+async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) -> Result<()> {
     let armored = read_key(&args.file)?;
     if !armored.contains("BEGIN PGP PUBLIC KEY BLOCK") {
         return Err(support::usage(
@@ -511,7 +511,7 @@ async fn gpg_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()>
 
 async fn token_list(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &TokenListArgs,
@@ -555,7 +555,7 @@ async fn token_list(
 
 async fn token_create(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &TokenCreateArgs,
@@ -724,12 +724,7 @@ async fn star(
     Ok(())
 }
 
-async fn stars(
-    emit: &mut Emit<'_>,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &StarsArgs,
-) -> Result<()> {
+async fn stars(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
     let limit = support::limit(None, globals);
     let repos: Vec<Repository> = match args.user.as_ref().and_then(UserArg::login) {
         Some(u) => {

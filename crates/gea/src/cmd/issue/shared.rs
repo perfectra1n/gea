@@ -77,7 +77,7 @@ pub struct Cx {
     pub api: Api,
     pub term: Term,
     /// The command's output channel, bound to [`Cx::term`].
-    pub emit: Emit<'static>,
+    pub emit: Emit,
     /// The instance's web root, for `-w/--web` and for `html_url` fallbacks.
     pub web: String,
     repo: Option<RepoSlug>,
@@ -92,13 +92,13 @@ pub struct Cx {
 
 impl Cx {
     /// For a command that needs a repository. Resolution happens here, once.
-    pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit<'static>) -> Result<Self> {
+    pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Result<Self> {
         let slug = rt.repo(globals)?.slug.clone();
         Ok(Self { repo: Some(slug), ..Self::global(rt, globals, emit) })
     }
 
     /// For a command that works without one — `gea label list --org acme`.
-    pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit<'static>) -> Self {
+    pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit) -> Self {
         let env = &crate::env::PROCESS;
         let host = Some(rt.host().as_str());
         Self {

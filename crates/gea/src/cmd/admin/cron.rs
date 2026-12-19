@@ -56,7 +56,7 @@ pub fn writes(cmd: &Cmd) -> bool {
     matches!(cmd, Cmd::Run(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List => {
             let q = gitea_client::query::AdminCronListQuery::default();

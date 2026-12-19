@@ -216,7 +216,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 
 async fn list(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ListArgs,
@@ -252,12 +252,12 @@ async fn list(
     })
 }
 
-async fn view(emit: &mut Emit<'_>, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
     let org = api.org().get(&args.org).await?;
     detail(emit, &org)
 }
 
-fn detail(emit: &mut Emit<'_>, org: &Organization) -> Result<()> {
+fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
     emit.detail(
         support::to_value(&org)?,
         vec![
@@ -275,7 +275,7 @@ fn detail(emit: &mut Emit<'_>, org: &Organization) -> Result<()> {
 
 // ------------------------------------------------------------------------------ create / edit
 
-async fn create(rt: &Runtime, emit: &mut Emit<'_>, api: &Api, args: &CreateArgs) -> Result<()> {
+async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> Result<()> {
     let body = CreateOrgOption {
         username: args.name.clone(),
         full_name: args.full_name.clone(),
@@ -299,7 +299,7 @@ async fn create(rt: &Runtime, emit: &mut Emit<'_>, api: &Api, args: &CreateArgs)
 /// would serialise as `""` and *clear* the value. The current organization is therefore fetched
 /// first and every unnamed field is sent back unchanged — the same reason
 /// `docs/porcelain-conventions.md` insists edits never replace a whole set.
-async fn edit(emit: &mut Emit<'_>, api: &Api, args: &EditArgs) -> Result<()> {
+async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
     let current = api.org().get(&args.org).await?;
     let org = api.org().edit(&args.org, &merge_edit(args, &current)).await?;
     detail(emit, &org)
@@ -337,7 +337,7 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 
 async fn member_list(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &MemberListArgs,

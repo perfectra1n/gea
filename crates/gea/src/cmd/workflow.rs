@@ -192,7 +192,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 
 async fn list(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ListArgs,
@@ -249,7 +249,7 @@ async fn list(
 
 async fn view(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ViewArgs,
@@ -307,7 +307,7 @@ async fn view(
 
 async fn dispatch(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &RunArgs,

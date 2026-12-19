@@ -226,7 +226,7 @@ async fn add(
     api: &Api,
     globals: &GlobalOpts,
     args: &AddArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let seconds = args.duration.seconds();
     let slug = rt.repo(globals)?.slug.clone();
@@ -264,7 +264,7 @@ async fn list(
     api: &Api,
     globals: &GlobalOpts,
     args: &ListArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let since = args.from.map(|TimeBound(at)| at);
     let before = args.until.map(|EndBound(at)| at);
@@ -426,7 +426,7 @@ pub(crate) fn total_value(times: &[TrackedTime]) -> Value {
     })
 }
 
-fn write_total(emit: &mut Emit<'_>, times: &[TrackedTime]) -> Result<()> {
+fn write_total(emit: &mut Emit, times: &[TrackedTime]) -> Result<()> {
     if emit.machine() {
         return emit.json(&total_value(times));
     }
