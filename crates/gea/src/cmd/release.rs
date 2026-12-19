@@ -666,36 +666,47 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len()
         )
     })?;
-    let suffix = if a.cleanup_tag { " and its git tag" } else { "" };
+    // Tags `--cleanup-tag` could not delete. Their releases are gone, so those targets are
+    // done; each tag left behind is a warning with the command that finishes the job.
+    let left = std::cell::RefCell::new(Vec::new());
     let api = &cx.api;
     plan.run_emitting(
         &mut cx.emit,
         async |release| {
             api.repo().delete_release(&repo.owner, &repo.name, release.id.get()).await?;
-            if a.cleanup_tag {
-                api.repo()
-                    .delete_tag(&repo.owner, &repo.name, &release.tag_name)
-                    .await
-                    .map_err(|e| tag_left_behind(e, &repo, &release.tag_name))?;
+            if a.cleanup_tag
+                && let Err(e) =
+                    api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
+            {
+                // A dry run withheld it: what the preview asked for.
+                if gitea_core::dry_run::withheld(&e) {
+                    return Err(e);
+                }
+                support::warn(&tag_left_behind(&e, &repo, &release.tag_name));
+                left.borrow_mut().push(release.tag_name.clone());
             }
             Ok(release)
         },
-        |release| format!("Deleted release {}{suffix}\n", release.tag_name),
+        |release| {
+            let tag = match (a.cleanup_tag, left.borrow().contains(&release.tag_name)) {
+                (true, false) => " and its git tag",
+                (true, true) => ", but not its git tag",
+                (false, _) => "",
+            };
+            format!("Deleted release {}{tag}\n", release.tag_name)
+        },
     )
     .await
 }
 
-/// `--cleanup-tag` failed after its release was deleted: that target failed, and the tag is
-/// still there to delete by hand.
-fn tag_left_behind(e: Error, repo: &RepoSlug, tag: &str) -> Error {
-    if gitea_core::dry_run::withheld(&e) {
-        return e;
-    }
-    e.with_hint(format!(
-        "release {tag} was deleted but its git tag was not; delete the tag with \
+/// The warning for a `--cleanup-tag` that failed after its release was deleted: the release is
+/// gone, the tag is not, and this is the command that deletes it.
+fn tag_left_behind(e: &Error, repo: &RepoSlug, tag: &str) -> String {
+    format!(
+        "warning: release {tag} was deleted but its git tag was not ({e}); delete the tag with \
          `gea raw repo delete-tag {} {} {tag}`",
         repo.owner, repo.name
-    ))
+    )
 }
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
@@ -1310,10 +1321,17 @@ mod tests {
 
     /// A failed `--cleanup-tag` is that release's failure, and says how to finish the job.
     #[tokio::test]
-    async fn a_tag_left_behind_says_how_to_delete_it() {
+    async fn a_tag_left_behind_keeps_the_release_done_and_warns() {
         let fake = Arc::new(
             by_tag()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
+                    Canned::json(200, V2),
+                )
                 .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/4", Canned::new(204))
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/tags/v2.0.0", Canned::new(204))
                 .on(
                     method!("DELETE"),
                     "/api/v1/repos/perf3ct/gea/tags/v1.0.0",
@@ -1321,16 +1339,21 @@ mod tests {
                 ),
         );
         let buf = Buffer::default();
-        let globals = GlobalOpts::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
         let mut cx = cx(fake, &buf, &globals, Term::piped());
         let args = DeleteArgs {
-            tags: Vec::from(["v1.0.0".to_owned()]),
+            tags: Vec::from(["v1.0.0".to_owned(), "v2.0.0".to_owned()]),
             cleanup_tag: true,
             yes: YesArg { yes: true },
         };
-        let e = delete(&mut cx, &args).await.unwrap_err();
-        let hint = e.ctx.hint.clone().unwrap_or_default();
-        assert!(hint.contains("gea raw repo delete-tag perf3ct gea v1.0.0"), "{hint}");
+        delete(&mut cx, &args).await.unwrap();
+        assert_eq!(text(&buf), "[{\"tag_name\":\"v1.0.0\"},{\"tag_name\":\"v2.0.0\"}]\n");
+        let warning = tag_left_behind(
+            &Error::new(ErrorKind::Forbidden { server_message: "protected tag".into() }),
+            &RepoSlug::new("perf3ct", "gea"),
+            "v1.0.0",
+        );
+        assert!(warning.contains("gea raw repo delete-tag perf3ct gea v1.0.0"), "{warning}");
     }
 
     #[tokio::test]
