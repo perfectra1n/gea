@@ -170,6 +170,9 @@ fn narrowed(required: Option<&Required>, status: CombinedStatus) -> CombinedStat
     }
 }
 
+/// `-i`'s default, as `default_value = "5"` spells it.
+const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `--watch` reached `--timeout`: exit 8, with the command that waits again.
 fn timed_out(
     args: &Args,
@@ -179,9 +182,15 @@ fn timed_out(
 ) -> Error {
     let n = found.pr.number;
     let required = if args.required { " --required" } else { "" };
+    // `-i` only when it is not the default, so the resumed watch polls as this one did.
+    let interval = if args.interval.get() == DEFAULT_INTERVAL {
+        String::new()
+    } else {
+        format!(" -i {}", args.interval)
+    };
     // `--host`, as saved, with `-R`, as the checks view's own `next:` hint carries them.
     let resume = gitea_core::error::render::command_with(
-        &format!("pr checks {n} --watch{required} --timeout {}", args.timeout),
+        &format!("pr checks {n} --watch{required}{interval} --timeout {}", args.timeout),
         &[],
         Some(&host.to_string()),
         Some(&found.slug),
@@ -416,6 +425,14 @@ mod tests {
         assert_eq!(
             resume.to_string(),
             "gea pr checks 7 --watch --timeout 1h --host gitea.example.org -R o/r"
+        );
+        // A non-default interval is carried over too.
+        let args = parse(&["x", "--watch", "-i", "30"]);
+        let err = timed_out(&args, &found, &host, std::time::Duration::from_secs(3600));
+        let ErrorKind::StillPending { resume, .. } = err.kind() else { panic!() };
+        assert_eq!(
+            resume.to_string(),
+            "gea pr checks 7 --watch -i 30s --timeout 1h --host gitea.example.org -R o/r"
         );
     }
 
