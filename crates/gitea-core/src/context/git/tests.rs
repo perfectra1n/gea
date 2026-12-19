@@ -440,22 +440,6 @@ fn tracked_clean_ignores_untracked_files() {
     assert!(FakeGit::repo().with_status("?? notes.txt\n").tracked_clean().unwrap());
     assert!(!FakeGit::repo().with_status(" M f.rs\n?? notes.txt\n").tracked_clean().unwrap());
 }
-/// git's refusal to overwrite untracked or ignored files is read back as the paths it names;
-/// any other failure, a divergence included, is not.
-#[test]
-fn files_in_the_way_reads_gits_refusal() {
-    let said = "error: The following untracked working tree files would be overwritten by \
-                checkout:\n\tconfig/local.toml\n\tdir\nPlease move or remove them before you \
-                switch branches.\nAborting\n";
-    assert_eq!(files_in_the_way(said).unwrap(), ["config/local.toml", "dir"]);
-    assert!(files_in_the_way("fatal: Not possible to fast-forward, aborting.").is_none());
-
-    let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
-    let e = git.merge_ff_only("origin/main").expect_err("not a divergence");
-    assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
-    let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
-    assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
-}
 
 /// `pr clean` and `pr list --local` read every local branch with its tip and upstream remote.
 #[test]
@@ -474,26 +458,74 @@ fn local_branches_lists_name_tip_and_remote() {
     assert!(git.actions()[0].line().starts_with("for-each-ref --format="));
 }
 
-/// The upstream branch is read whole, whatever the remote's name: one with a `/` in it, and `.`
-/// for a branch tracking a local one.
+/// The upstream comes from `branch.<name>.remote` and `branch.<name>.merge`, not from a
+/// remote-tracking ref: a single-branch clone (or any narrowed fetch refspec) has no
+/// `refs/remotes/origin/feature` for `review`, and the branch still tracks `feature`. Whatever
+/// the remote is called (`team/origin`), and for a branch tracking a local one (remote `.`).
 #[test]
-fn local_branches_read_the_upstream_whatever_the_remote() {
-    let out = "main\0aaa\0origin\0refs/remotes/origin/main\n\
-               stable\0bbb\0.\0refs/heads/main\n\
-               team\0ccc\0team/origin\0refs/remotes/team/origin/release/1\n\
-               solo\0ddd\0\0\n";
-    let got: Vec<(String, Option<String>, Option<String>)> = super::parse_local_branches(out)
-        .into_iter()
-        .map(|b| (b.name, b.remote, b.upstream))
-        .collect();
+fn local_branches_read_the_upstream_from_branch_config() {
+    let refs = "main\0aaa\nreview\0bbb\nstable\0ccc\nteam\0ddd\nrelease.1.x\0eee\nsolo\0fff\n";
+    let config: Vec<(String, String)> = [
+        ("branch.main.remote", "origin"),
+        ("branch.main.merge", "refs/heads/main"),
+        ("branch.review.remote", "origin"),
+        ("branch.review.merge", "refs/heads/feature"),
+        ("branch.stable.remote", "."),
+        ("branch.stable.merge", "refs/heads/main"),
+        ("branch.team.remote", "team/origin"),
+        ("branch.team.merge", "refs/heads/release/1"),
+        ("branch.release.1.x.remote", "origin"),
+        ("branch.release.1.x.merge", "refs/heads/release.1.x"),
+        ("branch.solo.description", "no upstream"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+    .collect();
+    let got: Vec<(String, Option<String>, Option<String>)> =
+        super::parse_local_branches(refs, &config)
+            .into_iter()
+            .map(|b| (b.name, b.remote, b.upstream))
+            .collect();
     let some = |s: &str| Some(s.to_owned());
     assert_eq!(
         got,
         [
             ("main".to_owned(), some("origin"), some("main")),
+            ("review".to_owned(), some("origin"), some("feature")),
             ("stable".to_owned(), some("."), some("main")),
             ("team".to_owned(), some("team/origin"), some("release/1")),
+            ("release.1.x".to_owned(), some("origin"), some("release.1.x")),
             ("solo".to_owned(), None, None),
         ]
     );
+}
+
+/// `local_branches` reads the refs and the branch configuration, and needs no network.
+#[test]
+fn local_branches_read_refs_and_branch_config_only() {
+    let git = FakeGit::repo().with_tracking_branch("review", "bbb", "origin", "feature");
+    let branches = git.local_branches().unwrap();
+    assert_eq!(branches[0].upstream.as_deref(), Some("feature"));
+    let lines = git.command_lines();
+    assert!(
+        lines.iter().all(|l| !l.starts_with("fetch") && !l.starts_with("ls-remote")),
+        "{lines:?}"
+    );
+}
+
+/// git's refusal to overwrite untracked or ignored files is read back as the paths it names;
+/// any other failure, a divergence included, is not.
+#[test]
+fn files_in_the_way_reads_gits_refusal() {
+    let said = "error: The following untracked working tree files would be overwritten by \
+                checkout:\n\tconfig/local.toml\n\tdir\nPlease move or remove them before you \
+                switch branches.\nAborting\n";
+    assert_eq!(files_in_the_way(said).unwrap(), ["config/local.toml", "dir"]);
+    assert!(files_in_the_way("fatal: Not possible to fast-forward, aborting.").is_none());
+
+    let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
+    let e = git.merge_ff_only("origin/main").expect_err("not a divergence");
+    assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
+    let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
+    assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
 }

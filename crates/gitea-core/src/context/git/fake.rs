@@ -63,9 +63,9 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    branches: RefCell<Vec<LocalBranch>>,
     /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
     in_the_way: Vec<String>,
-    branches: RefCell<Vec<LocalBranch>>,
 
     // ---- what an unrecognised invocation returns
     responses: RefCell<VecDeque<GitOutput>>,
@@ -196,6 +196,38 @@ impl FakeGit {
         self
     }
 
+    /// A local branch at `tip`, tracking `remote` if given, for `git for-each-ref refs/heads`.
+    /// `git branch -D` removes it again.
+    #[must_use]
+    pub fn with_local_branch(self, name: &str, tip: &str, remote: Option<&str>) -> Self {
+        match remote {
+            Some(remote) => self.with_tracking_branch(name, tip, remote, name),
+            None => {
+                self.branches.borrow_mut().push(LocalBranch {
+                    name: name.to_owned(),
+                    tip: tip.to_owned(),
+                    remote: None,
+                    upstream: None,
+                });
+                self
+            }
+        }
+    }
+
+    /// A local branch at `tip` that tracks `remote`'s branch `upstream`, under another name.
+    #[must_use]
+    pub fn with_tracking_branch(self, name: &str, tip: &str, remote: &str, upstream: &str) -> Self {
+        self.branches.borrow_mut().push(LocalBranch {
+            name: name.to_owned(),
+            tip: tip.to_owned(),
+            remote: Some(remote.to_owned()),
+            upstream: Some(upstream.to_owned()),
+        });
+        // Where `local_branches` reads the tracking from, as `git branch -u` writes it.
+        self.with_config(&format!("branch.{name}.remote"), remote)
+            .with_config(&format!("branch.{name}.merge"), &format!("refs/heads/{upstream}"))
+    }
+
     /// Files in the way of the next `checkout` or `merge --ff-only`, which git refuses to
     /// overwrite (with `--no-overwrite-ignore`, ignored ones too), naming them.
     #[must_use]
@@ -214,31 +246,6 @@ impl FakeGit {
                  {what}:\n{paths}Please move or remove them before you switch branches.\nAborting"
             ),
         )
-    }
-
-    /// A local branch at `tip`, tracking `remote` if given, for `git for-each-ref refs/heads`.
-    /// `git branch -D` removes it again.
-    #[must_use]
-    pub fn with_local_branch(self, name: &str, tip: &str, remote: Option<&str>) -> Self {
-        self.branches.borrow_mut().push(LocalBranch {
-            name: name.to_owned(),
-            tip: tip.to_owned(),
-            remote: remote.map(str::to_owned),
-            upstream: remote.map(|_| name.to_owned()),
-        });
-        self
-    }
-
-    /// A local branch at `tip` that tracks `remote`'s branch `upstream`, under another name.
-    #[must_use]
-    pub fn with_tracking_branch(self, name: &str, tip: &str, remote: &str, upstream: &str) -> Self {
-        self.branches.borrow_mut().push(LocalBranch {
-            name: name.to_owned(),
-            tip: tip.to_owned(),
-            remote: Some(remote.to_owned()),
-            upstream: Some(upstream.to_owned()),
-        });
-        self
     }
 
     /// Make `git merge --ff-only` refuse, as it does on a diverged branch.
@@ -337,26 +344,12 @@ impl GitCtx for FakeGit {
             ["checkout", "--no-overwrite-ignore", ..] if !self.in_the_way.is_empty() => {
                 return Ok(self.refused("checkout"));
             }
-
             ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {
                 let lines: Vec<String> = self
                     .branches
                     .borrow()
                     .iter()
-                    .map(|b| {
-                        // `%(upstream)` is the whole ref, as git prints it.
-                        let full = match (b.remote.as_deref(), b.upstream.as_deref()) {
-                            (Some("."), Some(up)) => format!("refs/heads/{up}"),
-                            (Some(remote), Some(up)) => format!("refs/remotes/{remote}/{up}"),
-                            (None, _) | (_, None) => String::new(),
-                        };
-                        format!(
-                            "{}\0{}\0{}\0{full}",
-                            b.name,
-                            b.tip,
-                            b.remote.clone().unwrap_or_default(),
-                        )
-                    })
+                    .map(|b| format!("{}\0{}", b.name, b.tip))
                     .collect();
                 return Ok(GitOutput::success().with_stdout(lines.join("\n")));
             }

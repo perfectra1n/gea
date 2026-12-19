@@ -99,34 +99,40 @@ pub struct LocalBranch {
     pub upstream: Option<String>,
 }
 
-/// [`GitCtx::local_branches`]'s `for-each-ref` lines: name, tip, upstream remote and upstream
-/// ref, NUL-separated.
+/// [`GitCtx::local_branches`]: the `for-each-ref` lines (name and tip, NUL-separated), with
+/// each branch's upstream from its configuration (`config --get-regexp ^branch\.`).
 ///
-/// The upstream ref is read whole and stripped by its remote, because `lstrip` cannot know how
-/// many components the remote's name has (`team/origin`), and a branch tracking a local one
-/// (remote `.`) has `refs/heads/<name>` there, not `refs/remotes/...`.
-pub(crate) fn parse_local_branches(out: &str) -> Vec<LocalBranch> {
-    out.lines()
+/// The upstream is `branch.<name>.merge` on `branch.<name>.remote`, read as configured rather
+/// than through `%(upstream)`, which maps the merge ref through the remote's fetch refspec and
+/// is empty when the refspec does not cover it (a single-branch clone tracking another branch).
+/// The name is what lies between `branch.` and the last `.`, so `release.1.x` is one name.
+pub(crate) fn parse_local_branches(refs: &str, config: &[(String, String)]) -> Vec<LocalBranch> {
+    let setting = |name: &str, key: &str| {
+        config
+            .iter()
+            .find(|(k, _)| {
+                k.strip_prefix("branch.")
+                    .and_then(|rest| rest.rsplit_once('.'))
+                    .is_some_and(|(n, var)| n == name && var.eq_ignore_ascii_case(key))
+            })
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+    };
+    refs.lines()
         .filter_map(|line| {
             let mut parts = line.split('\0');
             let name = parts.next().filter(|n| !n.is_empty())?.to_owned();
             let tip = parts.next().unwrap_or_default().to_owned();
-            let remote = parts.next().filter(|r| !r.is_empty()).map(str::to_owned);
-            let full = parts.next().unwrap_or_default();
-            let upstream = remote.as_deref().and_then(|r| upstream_branch(r, full));
+            let remote = setting(&name, "remote").map(str::to_owned);
+            let upstream = remote
+                .as_ref()
+                .and_then(|_| setting(&name, "merge"))
+                .and_then(|merge| merge.strip_prefix("refs/heads/"))
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned);
             Some(LocalBranch { name, tip, remote, upstream })
         })
         .collect()
-}
-
-/// The branch name in the upstream ref `full` of a branch tracking `remote`.
-fn upstream_branch(remote: &str, full: &str) -> Option<String> {
-    let name = if remote == "." {
-        full.strip_prefix("refs/heads/")
-    } else {
-        full.strip_prefix("refs/remotes/")?.strip_prefix(remote)?.strip_prefix('/')
-    };
-    name.filter(|n| !n.is_empty()).map(str::to_owned)
 }
 
 impl Remote {
@@ -249,15 +255,16 @@ pub trait GitCtx {
         Ok(out.stdout.trim().to_owned())
     }
 
-    /// Every local branch, by name, with its tip and the remote it tracks
-    /// (`git for-each-ref refs/heads`).
+    /// Every local branch, by name, with its tip and the remote and branch it tracks
+    /// (`git for-each-ref refs/heads`, and the branch configuration: no network).
     fn local_branches(&self) -> Result<Vec<LocalBranch>> {
-        let out = self.stdout_of(&[
+        let refs = self.stdout_of(&[
             "for-each-ref",
-            "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:remotename)%00%(upstream)",
+            "--format=%(refname:lstrip=2)%00%(objectname)",
             "refs/heads",
         ])?;
-        Ok(parse_local_branches(&out))
+        let config = self.config_get_regexp("^branch\\.")?;
+        Ok(parse_local_branches(&refs, &config))
     }
 
     /// Whether the work tree has no uncommitted changes.
