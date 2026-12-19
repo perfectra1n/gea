@@ -657,11 +657,6 @@ impl Interact {
         open_url(&self.term, self.browser.as_deref(), url.as_str())
     }
 
-    /// Whether a question may be asked now. See [`prompting`].
-    pub fn can_prompt(&self) -> bool {
-        prompting(None).allowed()
-    }
-
     /// Open the editor on `seed`, as an `ext` file, and return what came back.
     pub fn edit(&self, seed: &str, ext: Ext) -> Result<String> {
         edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)
