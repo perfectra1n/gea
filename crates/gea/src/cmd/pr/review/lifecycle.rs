@@ -44,7 +44,7 @@ pub struct SubmitArgs {
     pub pr: Option<PrSelector>,
 
     /// The pending review to submit (default: yours)
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: Option<ReviewId>,
 
     #[command(flatten)]
@@ -67,7 +67,13 @@ pub struct DeleteArgs {
     pub pr: Option<PrSelector>,
 
     /// A review to delete, from `gea pr review list`. Repeatable
-    #[arg(long, value_name = "ID", required = true, num_args = 1..)]
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = crate::args::refusing::<ReviewId>,
+        required = true,
+        num_args = 1..
+    )]
     pub review: Vec<ReviewId>,
 
     #[command(flatten)]
@@ -87,7 +93,7 @@ pub struct DismissArgs {
     pub pr: Option<PrSelector>,
 
     /// The review to dismiss, from `gea pr review list`
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: ReviewId,
 
     #[command(flatten)]
@@ -105,7 +111,7 @@ pub struct UndismissArgs {
     pub pr: Option<PrSelector>,
 
     /// The dismissed review, from `gea pr review list`
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: ReviewId,
 }
 
@@ -216,8 +222,12 @@ pub(crate) async fn my_pending(api: &Api, found: &common::Found) -> Result<PullR
 pub async fn run_delete(rt: &Runtime, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let plan =
-        Plan::resolve(&args.review, async |id: &ReviewId| get(&api, &found, *id).await).await?;
+    let plan = Plan::resolve(
+        &args.review,
+        async |id: &ReviewId| get(&api, &found, *id).await,
+        |review| review.id,
+    )
+    .await?;
     plan.confirm(args.yes, |r| format!("delete review {} on #{}", r.id, found.pr.number))?;
     plan.run(async |review| {
         api.repo()

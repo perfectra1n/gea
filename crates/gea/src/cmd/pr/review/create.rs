@@ -82,7 +82,7 @@ pub struct Args {
     pub in_editor: bool,
 
     /// Review this commit instead of the head
-    #[arg(long, value_name = "SHA")]
+    #[arg(long, value_name = "SHA", value_parser = crate::args::refusing::<AbbrevSha>)]
     pub commit: Option<AbbrevSha>,
 
     #[command(flatten)]
