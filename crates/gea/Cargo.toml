@@ -43,7 +43,6 @@ sha2.workspace = true
 jaq-core.workspace = true
 jaq-json.workspace = true
 jaq-std.workspace = true
-globset.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
