@@ -1,0 +1,371 @@
+//! `pr review --in-editor`: write inline comments on the diff itself.
+//!
+//! The editor opens the pull request's diff under a short help header. A comment is written on
+//! the lines below the diff line it is about, each starting with `# ` (a `#` alone is a blank
+//! line inside the comment). Comments already on the pull request are shown the same way with
+//! `###`, and are never sent again. This is gt's diff review, and the shape `git add -p`'s
+//! hunk editor taught everyone.
+//!
+//! Everything here is pure: [`annotate`] builds the buffer, [`parse`] reads it back. The anchor
+//! of a comment is the diff line above it:
+//!
+//! * a `+` line: `new_position`, the line's number in the new version;
+//! * a `-` line: `old_position`, its number in the old version;
+//! * a context line: `new_position`.
+//!
+//! Numbers come from the hunk headers (`@@ -12,7 +12,8 @@`). The path is the file's new name, or
+//! its old one for a deleted file.
+//!
+//! **The diff must come back unchanged**, because a changed line moves every anchor below it:
+//! an edited, added or removed diff line is refused ([`Mangled`]) and nothing is sent. Trailing
+//! whitespace and CRLF line endings are not changes (editors add and strip both).
+
+use std::fmt;
+
+use gitea_core::types::RepoSlug;
+use gitea_model::PullReviewComment;
+
+use super::create::{LineComment, Side};
+
+/// The header above the diff. Every line starts with `#`; [`parse`] skips the lines above the
+/// diff.
+pub const HELP: &str = "\
+# Write a comment on the lines below the diff line it is about, each starting with \"# \".
+# A \"#\" alone is a blank line in the comment. Lines starting \"###\" are comments already on
+# the pull request; they are not sent again.
+# Do not change, add or remove the diff's own lines: the comments would land on the wrong
+# lines, so an edited diff is refused (what you wrote is kept). Lines above the diff, like
+# these, are ignored.
+";
+
+/// Why an edited buffer was refused. Lines are counted in the edited buffer, from 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mangled {
+    /// This line is not the diff line that belongs there.
+    Changed { line: usize },
+    /// The buffer ended before the diff did.
+    Missing { line: usize },
+    /// A comment above every line it could be about (a file header, a hunk header).
+    Unanchored { line: usize },
+}
+
+impl fmt::Display for Mangled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Changed { line } => write!(
+                f,
+                "line {line} of the diff was changed; comments go on their own lines, starting \
+                 with \"# \""
+            ),
+            Self::Missing { line } => {
+                write!(f, "the diff was cut short at line {line}; lines of it were removed")
+            }
+            Self::Unanchored { line } => write!(
+                f,
+                "the comment on line {line} is not under a line of a file's changes (a +, - or \
+                 context line)"
+            ),
+        }
+    }
+}
+
+/// Where a comment below a diff line lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Anchor {
+    path: String,
+    line: i64,
+    side: Side,
+}
+
+/// One line of the diff, and the anchor a comment under it would have.
+#[derive(Debug)]
+struct DiffLine<'a> {
+    text: &'a str,
+    anchor: Option<Anchor>,
+}
+
+/// The diff's lines, each with its anchor.
+fn lines_of(diff: &str) -> Vec<DiffLine<'_>> {
+    let mut out = Vec::new();
+    let (mut old_path, mut new_path) = (None::<String>, None::<String>);
+    let (mut old, mut new) = (0_i64, 0_i64);
+    let mut in_hunk = false;
+    for text in diff.lines().map(|l| l.trim_end_matches('\r')) {
+        let path = || new_path.clone().or_else(|| old_path.clone()).unwrap_or_default();
+        let mut anchor = None;
+        if text.starts_with("diff --git ") {
+            (old_path, new_path, in_hunk) = (None, None, false);
+        } else if let Some((o, n)) = hunk_start(text) {
+            (old, new, in_hunk) = (o, n, true);
+        } else if !in_hunk && let Some(name) = text.strip_prefix("--- ") {
+            old_path = file_name(name);
+        } else if !in_hunk && let Some(name) = text.strip_prefix("+++ ") {
+            new_path = file_name(name);
+        } else if in_hunk {
+            match text.chars().next() {
+                Some('+') => {
+                    anchor = Some(Anchor { path: path(), line: new, side: Side::New });
+                    new += 1;
+                }
+                Some('-') => {
+                    anchor = Some(Anchor { path: path(), line: old, side: Side::Old });
+                    old += 1;
+                }
+                Some(' ') | None => {
+                    anchor = Some(Anchor { path: path(), line: new, side: Side::New });
+                    (old, new) = (old + 1, new + 1);
+                }
+                // `\ No newline at end of file`, and anything unforeseen: no anchor.
+                Some(_) => {}
+            }
+        }
+        out.push(DiffLine { text, anchor });
+    }
+    out
+}
+
+/// `@@ -12,7 +14,8 @@ …` → (12, 14).
+fn hunk_start(text: &str) -> Option<(i64, i64)> {
+    let rest = text.strip_prefix("@@ -")?;
+    let (old, rest) = rest.split_once(" +")?;
+    let (new, _) = rest.split_once(' ')?;
+    let first = |range: &str| range.split(',').next().and_then(|n| n.parse().ok());
+    Some((first(old)?, first(new)?))
+}
+
+/// The path of a `---`/`+++` line: `a/src/x.rs` → `src/x.rs`, `/dev/null` → none. git ends a
+/// name containing a space with a tab, and quotes an unusual one.
+fn file_name(raw: &str) -> Option<String> {
+    let raw = raw.trim_end_matches('\t');
+    let raw = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(raw);
+    if raw == "/dev/null" {
+        return None;
+    }
+    let name = raw.strip_prefix("a/").or_else(|| raw.strip_prefix("b/")).unwrap_or(raw);
+    Some(name.to_owned())
+}
+
+/// The editor's starting text: a title, [`HELP`], then the diff with the comments already on
+/// the pull request (`existing`) as `###` lines below the line each is about.
+pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewComment]) -> String {
+    let mut out = format!("# Reviewing {slug}#{index}\n{HELP}");
+    for line in lines_of(diff) {
+        out.push_str(line.text);
+        out.push('\n');
+        let Some(anchor) = &line.anchor else { continue };
+        for c in existing.iter().filter(|c| is_on(c, anchor)) {
+            let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
+            for (n, text) in c.body.lines().enumerate() {
+                if n == 0 {
+                    out.push_str(&format!("### {who}: {text}\n"));
+                } else {
+                    out.push_str(&format!("### {text}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether an existing comment is about this diff line: `position` is a new-side line,
+/// `original_position` (with no `position`) an old-side one.
+fn is_on(comment: &PullReviewComment, anchor: &Anchor) -> bool {
+    if comment.path != anchor.path {
+        return false;
+    }
+    let at = |n: u64| i64::try_from(n).is_ok_and(|n| n == anchor.line);
+    match (comment.position, anchor.side) {
+        (0, Side::Old) => at(comment.original_position),
+        (0, Side::New) => false,
+        (new, Side::New) => at(new),
+        (_, Side::Old) => false,
+    }
+}
+
+/// The comments added in `edited`, which [`annotate`] built from `diff`.
+pub fn parse(diff: &str, edited: &str) -> Result<Vec<LineComment>, Mangled> {
+    let want = lines_of(diff);
+    let mut next = 0;
+    let mut out = Vec::new();
+    // The comment being written: its anchor and its lines so far.
+    let mut open: Option<(Anchor, Vec<String>)> = None;
+    let mut last = 0;
+    for (i, line) in edited.lines().enumerate() {
+        let n = i + 1;
+        last = n;
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("###") {
+            continue;
+        }
+        if let Some(text) = line.strip_prefix('#') {
+            if next == 0 {
+                // The help header, or anything else written above the diff.
+                continue;
+            }
+            let Some(anchor) = &want[next - 1].anchor else {
+                return Err(Mangled::Unanchored { line: n });
+            };
+            let text = text.strip_prefix(' ').unwrap_or(text).to_owned();
+            match &mut open {
+                Some((_, lines)) => lines.push(text),
+                None => open = Some((anchor.clone(), vec![text])),
+            }
+            continue;
+        }
+        close(&mut open, &mut out);
+        match want.get(next) {
+            Some(expected) if expected.text.trim_end() == line.trim_end() => next += 1,
+            // Blank lines an editor leaves after the end are not a change.
+            None if line.trim().is_empty() => {}
+            _ => return Err(Mangled::Changed { line: n }),
+        }
+    }
+    close(&mut open, &mut out);
+    if next < want.len() {
+        return Err(Mangled::Missing { line: last + 1 });
+    }
+    Ok(out)
+}
+
+/// End the comment being written: kept when it has any words, without its edge blank lines.
+fn close(open: &mut Option<(Anchor, Vec<String>)>, out: &mut Vec<LineComment>) {
+    let Some((anchor, lines)) = open.take() else { return };
+    let body = lines.join("\n");
+    let body = body.trim_matches('\n').trim_end();
+    if body.trim().is_empty() {
+        return;
+    }
+    out.push(LineComment {
+        path: anchor.path,
+        line: anchor.line,
+        body: body.to_owned(),
+        side: anchor.side,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIFF: &str = "\
+diff --git a/src/a.rs b/src/a.rs
+index 1111111..2222222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -10,4 +10,4 @@ fn main() {
+ keep one
+-old line
++new line
+ keep two
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+";
+
+    fn seed() -> String {
+        annotate(42, &RepoSlug::new("o", "r"), DIFF, &[])
+    }
+
+    /// Insert `extra` lines after the line of the seed that equals `after`.
+    fn with_after(after: &str, extra: &[&str]) -> String {
+        let mut out = String::new();
+        for line in seed().lines() {
+            out.push_str(line);
+            out.push('\n');
+            if line == after {
+                for e in extra {
+                    out.push_str(e);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    fn c(path: &str, line: i64, side: Side, body: &str) -> LineComment {
+        LineComment { path: path.to_owned(), line, body: body.to_owned(), side }
+    }
+
+    #[test]
+    fn added_removed_and_context_lines_anchor_to_the_right_side() {
+        let mut edited = with_after("+new line", &["# on the new line"]);
+        edited = edited.replace("-old line\n", "-old line\n# on the old line\n");
+        edited = edited.replace(" keep two\n", " keep two\n# on context\n");
+        edited = edited.replace("-bye\n", "-bye\n# why delete?\n");
+        assert_eq!(
+            parse(DIFF, &edited).unwrap(),
+            [
+                c("src/a.rs", 11, Side::Old, "on the old line"),
+                c("src/a.rs", 11, Side::New, "on the new line"),
+                c("src/a.rs", 12, Side::New, "on context"),
+                c("gone.txt", 1, Side::Old, "why delete?"),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_line_comments_join_and_hash_alone_is_blank() {
+        let edited = with_after(" keep one", &["# first", "#", "# third", "#second-style"]);
+        assert_eq!(
+            parse(DIFF, &edited).unwrap(),
+            [c("src/a.rs", 10, Side::New, "first\n\nthird\nsecond-style")]
+        );
+    }
+
+    #[test]
+    fn existing_comments_are_shown_and_ignored_on_parse() {
+        let existing = gitea_model::PullReviewComment {
+            path: "src/a.rs".into(),
+            position: 11,
+            body: "already said\ntwice".into(),
+            user: Some(gitea_model::User { login: "bob".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, &[existing]);
+        assert!(seed.contains("+new line\n### bob: already said\n### twice\n"), "{seed}");
+        assert!(seed.starts_with("# Reviewing o/r#42\n"), "{seed}");
+        assert_eq!(parse(DIFF, &seed).unwrap(), []);
+    }
+
+    #[test]
+    fn an_edited_diff_line_is_mangled_with_its_number() {
+        let seed = seed();
+        let help = seed.lines().take_while(|l| l.starts_with('#')).count();
+        let edited = seed.replace("+new line", "+newer line");
+        // `+new line` is the 8th line of the diff.
+        assert_eq!(parse(DIFF, &edited), Err(Mangled::Changed { line: help + 8 }));
+        let removed = seed.replace(" keep two\n", "");
+        assert!(matches!(parse(DIFF, &removed), Err(Mangled::Changed { .. })));
+        let cut = seed.replace("-bye\n", "");
+        assert!(matches!(parse(DIFF, &cut), Err(Mangled::Missing { .. })));
+        let header = with_after("@@ -10,4 +10,4 @@ fn main() {", &["# on a header"]);
+        assert!(matches!(parse(DIFF, &header), Err(Mangled::Unanchored { .. })));
+    }
+
+    #[test]
+    fn crlf_editors_parse_the_same() {
+        let lf = with_after("+new line", &["# nit", "# more"]);
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(parse(DIFF, &crlf).unwrap(), parse(DIFF, &lf).unwrap());
+        assert_eq!(parse(DIFF, &crlf).unwrap(), [c("src/a.rs", 11, Side::New, "nit\nmore")]);
+    }
+
+    #[test]
+    fn no_comments_parses_to_empty() {
+        assert_eq!(parse(DIFF, &seed()).unwrap(), []);
+        // An editor that strips trailing whitespace and adds a final blank line changes nothing.
+        let tidied: String = seed().lines().map(|l| format!("{}\n", l.trim_end())).collect();
+        assert_eq!(parse(DIFF, &format!("{tidied}\n")).unwrap(), []);
+    }
+
+    #[test]
+    fn hunk_headers_and_file_names_are_read() {
+        assert_eq!(hunk_start("@@ -1 +0,0 @@"), Some((1, 0)));
+        assert_eq!(hunk_start("@@ -12,7 +14,8 @@ fn x"), Some((12, 14)));
+        assert_eq!(file_name("b/with space.txt\t").as_deref(), Some("with space.txt"));
+        assert_eq!(file_name("/dev/null"), None);
+    }
+}

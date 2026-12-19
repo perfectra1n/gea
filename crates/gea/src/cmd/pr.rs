@@ -73,8 +73,11 @@ pub enum Cmd {
     Reopen(state::ReopenArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),
-    /// Approve, comment on, or request changes to a pull request
-    Review(review::Args),
+    /// Review a pull request, or list, view, submit, delete or dismiss its reviews
+    #[command(long_about = review::LONG_ABOUT)]
+    // Boxed: writing a review takes the most flags of any `pr` verb, and clippy's
+    // `large_enum_variant` measures the whole command tree by its largest leaf.
+    Review(Box<review::Args>),
     /// Comment on a pull request
     Comment(state::CommentArgs),
     /// Change a pull request's title, body, base or metadata
@@ -106,7 +109,7 @@ impl Cmd {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
-            Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
+            Self::Review(a) => a.fields(),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
             Self::Threads(_) | Self::Reply(_) => {
@@ -160,9 +163,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Ready(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_ready(rt, globals, a).await)
         }
-        Cmd::Review(a) => {
-            in_runtime(globals, emit, async |rt, out| review::run(rt, globals, a, out).await)
-        }
+        Cmd::Review(a) => review::run(globals, a, emit),
         Cmd::Comment(a) => {
             in_runtime(globals, emit, async |rt, out| state::run_comment(rt, globals, a, out).await)
         }

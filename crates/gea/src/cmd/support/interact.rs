@@ -499,6 +499,8 @@ pub enum Ext {
     Markdown,
     /// A git hook's script: `.sh`.
     Shell,
+    /// A diff to comment on (`pr review --in-editor`): `.diff`.
+    Diff,
 }
 
 impl Ext {
@@ -506,6 +508,7 @@ impl Ext {
         match self {
             Self::Markdown => "md",
             Self::Shell => "sh",
+            Self::Diff => "diff",
         }
     }
 }

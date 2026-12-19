@@ -36,7 +36,7 @@ fn tree() -> clap::Command {
 /// Every leaf command, as the space-joined path a user types after `gea`.
 ///
 /// A leaf is a subcommand with no subcommands of its own — `pr list`, `admin user create` — or a
-/// group that also runs when given no verb (`gea ci`); see
+/// group that also runs when given no verb (`gea ci`, `gea pr review 42 -a`); see
 /// [`gea::cli::leaf_paths`]. Plain groups are not leaves: `gea pr` alone prints help and does
 /// nothing, so it has no behaviour to cover.
 fn leaves() -> Vec<String> {
@@ -46,15 +46,15 @@ fn leaves() -> Vec<String> {
     out
 }
 
-/// Bug this prevents: a group that runs on its own (`gea ci`) missing
+/// Bug this prevents: a group that runs on its own (`gea ci`, `gea pr review 42 -a`) missing
 /// from the inventory, so its bare form needs no live test, no dry-run class and no coverage.
 #[test]
 fn a_group_with_its_own_arguments_is_also_a_leaf() {
     let leaves = leaves();
-    for hybrid in ["ci"] {
+    for hybrid in ["ci", "pr review"] {
         assert!(leaves.iter().any(|l| l == hybrid), "{hybrid} is not a leaf: {leaves:?}");
     }
-    for verb in ["ci status", "ci logs"] {
+    for verb in ["ci status", "pr review list", "pr review submit"] {
         assert!(leaves.iter().any(|l| l == verb), "{verb} is not a leaf");
     }
     assert!(!leaves.iter().any(|l| l == "pr"), "a plain group is not a leaf");

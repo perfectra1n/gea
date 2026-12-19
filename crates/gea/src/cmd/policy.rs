@@ -99,6 +99,7 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
         elsewhere: &["auth export", "auth import", "auth login"],
     },
     EDITOR,
+    IN_EDITOR,
 ];
 
 /// `-e/--editor`, refused by a dry run and by `--no-input` alike.
@@ -108,6 +109,21 @@ const EDITOR: Flag = Flag {
     why: "a dry run previews the command as typed",
     elsewhere: &[],
 };
+
+/// `pr review --in-editor`, which writes inline comments on the diff in an editor: refused by a
+/// dry run and by `--no-input`, like [`EDITOR`].
+const IN_EDITOR: Flag = Flag {
+    id: "in_editor",
+    spelled: "--in-editor",
+    why: "a dry run previews the command as typed",
+    elsewhere: &[],
+};
+
+/// The flags that open an editor, which `--no-input` refuses, each with what to pass instead.
+const EDITORS: &[(Flag, &str)] = &[
+    (EDITOR, "pass the text with --body or --body-file instead"),
+    (IN_EDITOR, "pass inline comments with --line or --comments-file instead"),
+];
 
 /// A leaf that only reads, unless one of `writes_with` (clap argument ids) is given.
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +206,8 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("pr diff"),
     Reads::only("pr files"),
     Reads::only("pr list"),
+    Reads::only("pr review list"),
+    Reads::only("pr review view"),
     Reads::only("pr status"),
     Reads::only("pr threads"),
     Reads::only("pr view"),
@@ -308,6 +326,7 @@ pub const PAGED: &[&str] = &[
     "org list",
     "org member list",
     "pr list",
+    "pr review list",
     "release list",
     "reaction list",
     "repo list",
@@ -332,11 +351,13 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
             )));
         }
     }
-    if globals.no_input && EDITOR.applies_to(leaf, matches) {
-        return Err(usage(
-            "--no-input cannot be combined with --editor; pass the text with --body or \
-             --body-file instead",
-        ));
+    if globals.no_input
+        && let Some((flag, instead)) = EDITORS.iter().find(|(f, _)| f.applies_to(leaf, matches))
+    {
+        return Err(usage(format!(
+            "--no-input cannot be combined with {}; {instead}",
+            flag.spelled
+        )));
     }
     if globals.page.is_some() && !PAGED.contains(&leaf) {
         return Err(usage(format!(
@@ -438,6 +459,24 @@ mod tests {
         check_argv(&["gea", "pr", "view", "1", "--dry-run"]).expect("so is a read");
     }
 
+    /// `pr review --in-editor` opens an editor: a dry run cannot preview it and `--no-input`
+    /// cannot allow it, the same as `-e`.
+    #[test]
+    fn in_editor_is_refused_under_dry_run_and_no_input() {
+        let base = ["gea", "pr", "review", "1", "--in-editor", "-c"];
+        let with = |extra: &str| {
+            let mut argv = base.to_vec();
+            argv.push(extra);
+            check_argv(&argv)
+        };
+        let e = with("--dry-run").unwrap_err();
+        assert!(e.to_string().contains("--in-editor"), "{e}");
+        let e = with("--no-input").unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--in-editor") && e.to_string().contains("--line"), "{e}");
+        check_argv(&base).expect("allowed otherwise");
+    }
+
     /// Bug this prevents: `gea auth export --web --dry-run` being refused for opening a browser
     /// it never opens. A refused flag is keyed by meaning, and every leaf carrying its id either
     /// has that meaning (its help says so) or is listed as meaning something else.
@@ -446,7 +485,8 @@ mod tests {
         let mut leaves = Vec::new();
         collect_commands(&crate::cli::command(), String::new(), &mut leaves);
         // A word a leaf's help for each flag contains when it has the meaning refused.
-        const MEANINGS: &[(&str, &str)] = &[("web", "browser"), ("editor", "the editor")];
+        const MEANINGS: &[(&str, &str)] =
+            &[("web", "browser"), ("editor", "the editor"), ("in_editor", "your editor")];
         for flag in DRY_RUN_REFUSED_FLAGS {
             let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);
             let meaning = meaning.unwrap_or_else(|| panic!("no meaning recorded for {}", flag.id));
