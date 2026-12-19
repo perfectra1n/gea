@@ -927,8 +927,8 @@ pub enum ErrorKind {
         slug: Option<RepoSlug>,
         /// The run id as the user would pass it back to `gea run view`.
         run: String,
-        /// The commit the run is of.
-        run_sha: CommitSha,
+        /// The commit the run is of, as the server reported it; `unknown` when it reported none.
+        run_sha: String,
         /// The commit the caller expected.
         expected: CommitSha,
     },

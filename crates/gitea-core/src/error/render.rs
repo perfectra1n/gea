@@ -350,7 +350,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         },
         RunHeadMismatch { run, run_sha, expected, .. } => format!(
             "workflow run {run} is of commit {}, not the expected {}",
-            run_sha.short(),
+            crate::types::sha::abbreviate(run_sha, crate::types::CommitSha::SHORT),
             expected.short()
         ),
         CiFailed { sha, failed, .. } => match failed.len() {
@@ -2560,7 +2560,7 @@ mod tests {
             RunHeadMismatch {
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
                 run: "918".into(),
-                run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
+                run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
                 expected: "0000000c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
             },
             CiFailed {

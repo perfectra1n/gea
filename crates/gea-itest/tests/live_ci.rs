@@ -1003,19 +1003,32 @@ fn is_stamped(line: &str) -> bool {
         && b[10] == b'T'
 }
 
-/// The step that uploads an artifact named `dist` holding `hello.txt`, through the v3 artifact
-/// protocol act_runner serves to every step (`ACTIONS_RUNTIME_URL`, `ACTIONS_RUNTIME_TOKEN`).
-/// The host-mode runner has no `node`, so `actions/upload-artifact` cannot run; `curl` can speak
-/// the same three requests. A runner without `curl` (or without the runtime variables) leaves the
-/// run with no artifact, and the test then says so instead of failing.
-const UPLOAD_DIST: &str = r#"set -e
-echo hi > hello.txt
-command -v curl
-base="${ACTIONS_RUNTIME_URL%/}/_apis/pipelines/workflows/${GITHUB_RUN_ID}/artifacts?api-version=6.0-preview"
-auth="Authorization: Bearer ${ACTIONS_RUNTIME_TOKEN}"
-url=$(curl -sf -X POST -H "$auth" -H 'Content-Type: application/json' -d '{"type":"actions_storage","name":"dist"}' "$base" | sed -n 's/.*"fileContainerResourceUrl":"\([^"]*\)".*/\1/p')
-curl -sf -X PUT -H "$auth" -H 'Content-Type: application/octet-stream' -H 'Content-Range: bytes 0-2/3' -H 'x-tfs-filelength: 3' --data-binary @hello.txt "${url}?itemPath=dist/hello.txt"
-curl -sf -X PATCH -H "$auth" -H 'Content-Type: application/json' -d '{"size":3}' "${base}&artifactName=dist""#;
+/// A step that uploads an artifact named `dist` holding `hello.txt` (`hi`), through the v4
+/// artifact protocol Gitea serves at `/twirp/github.actions.results.api.v1.ArtifactService`
+/// (`routers/api/actions/artifactsv4.go`): `CreateArtifact` answers a signed upload URL, the ZIP
+/// is `PUT` there (`comp=block`), and `FinalizeArtifact` confirms it with its size. Only a
+/// confirmed v4 artifact is listed by the REST API; v3 uploads are not.
+///
+/// The host-mode runner has no `node` (so no `actions/upload-artifact`) and no `curl`; busybox
+/// `wget` makes the two POSTs, and the PUT goes over bash's `/dev/tcp`. act_runner gives every
+/// step `ACTIONS_RESULTS_URL` (Gitea's own address on the Docker network) and
+/// `ACTIONS_RUNTIME_TOKEN`, and Gitea's `run_id` is the run's database id, which is the backend
+/// id these routes check. Any failure fails the step, and so the test.
+const UPLOAD_DIST: &str = r#"set -eu
+printf '%s' 'UEsDBBQAAAAAAAAAIVx6em/tAwAAAAMAAAAJAAAAaGVsbG8udHh0aGkKUEsBAhQDFAAAAAAAAAAhXHp6b+0DAAAAAwAAAAkAAAAAAAAAAAAAAIABAAAAAGhlbGxvLnR4dFBLBQYAAAAAAQABADcAAAAqAAAAAAA=' | base64 -d > dist.zip
+size=$(wc -c < dist.zip | tr -d ' ')
+svc="${ACTIONS_RESULTS_URL%/}/twirp/github.actions.results.api.v1.ArtifactService"
+ids="\"workflowRunBackendId\":\"${GITHUB_RUN_ID}\",\"workflowJobRunBackendId\":\"1\",\"name\":\"dist\""
+created=$(wget -qO- --header "Authorization: Bearer ${ACTIONS_RUNTIME_TOKEN}" --header 'Content-Type: application/json' --post-data "{${ids},\"version\":4}" "$svc/CreateArtifact")
+url=$(printf '%s' "$created" | sed -n 's/.*"signedUploadUrl":"\([^"]*\)".*/\1/p' | sed 's/\\u0026/\&/g')
+test -n "$url" || { echo "CreateArtifact answered: $created"; exit 1; }
+bash -c 'rest=${1#http://}; hostport=${rest%%/*}; path=/${rest#*/}
+exec 3<>"/dev/tcp/${hostport%:*}/${hostport##*:}"
+printf "PUT %s&comp=block HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %s\r\nConnection: close\r\n\r\n" "$path" "$hostport" "$2" >&3
+cat "$3" >&3
+read -r status <&3
+case "$status" in *" 200 "*|*" 201 "*) ;; *) echo "UploadArtifact answered: $status"; exit 1;; esac' upload "$url" "$size" dist.zip
+wget -qO- --header "Authorization: Bearer ${ACTIONS_RUNTIME_TOKEN}" --header 'Content-Type: application/json' --post-data "{${ids},\"size\":\"${size}\"}" "$svc/FinalizeArtifact""#;
 
 /// Bug this prevents: `run download` writing the wrong bytes, or nothing, for the run's log
 /// archive and its artifacts; and a name that matches nothing passing silently.
@@ -1023,11 +1036,18 @@ curl -sf -X PATCH -H "$auth" -H 'Content-Type: application/json' -d '{"size":3}'
 fn run_download_writes_the_log_archive_and_extracts_artifacts() {
     let inst = instance_or_skip!();
     let runner = runner_or_skip!(inst);
-    cover!(porcelain: ["run download"], hits: ["getArtifactsOfRun", "getWorkflowRunLogs"]);
-    let script = format!("({UPLOAD_DIST}) || echo 'no artifact upload on this runner'");
-    let p = Pushed::new(inst, "run-download", "main", "[push]", &[("build", &script)]);
+    cover!(
+        porcelain: ["run download"],
+        hits: ["getArtifactsOfRun", "getWorkflowRunLogs", "downloadArtifact"],
+    );
+    let p = Pushed::new(inst, "run-download", "main", "[push]", &[("build", UPLOAD_DIST)]);
     let slug = p.slug();
-    let id = id_of(&p.wait(1, runner)[0]).to_string();
+    let run = p.wait(1, runner).remove(0);
+    let id = id_of(&run).to_string();
+    if run["conclusion"] != "success" {
+        let log = inst.gea(["run", "logs", &id, "-R", &slug]);
+        panic!("the upload step failed ({}):\n{}{}", run["conclusion"], log.stdout, log.stderr);
+    }
     let out = tempfile::tempdir().expect("a scratch directory");
     let dir = out.path().display().to_string();
 
@@ -1045,17 +1065,22 @@ fn run_download_writes_the_log_archive_and_extracts_artifacts() {
     let (code, body) = p.repo.api("GET", &format!("actions/runs/{id}/artifacts"), None);
     assert_eq!(code, 200, "{body}");
     let listed: Value = serde_json::from_str(&body).expect("artifacts");
-    if listed["artifacts"].as_array().is_none_or(Vec::is_empty) {
-        eprintln!(
-            "this runner produced no artifact; the extract path is covered by unit tests only"
-        );
-        inst.gea(["run", "download", &id, "-D", &dir, "-R", &slug])
-            .assert_ok("gea run download on a run with no artifacts");
-        return;
-    }
+    let names: Vec<&str> = listed["artifacts"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(names, ["dist"], "the run's artifacts: {body}");
+
+    // Every artifact, each into a directory of its name.
     inst.gea(["run", "download", &id, "-D", &dir, "-R", &slug]).assert_ok("gea run download");
     let hello = std::fs::read_to_string(out.path().join("dist/hello.txt")).expect("extracted");
-    assert_eq!(hello.trim(), "hi");
+    assert_eq!(hello, "hi\n");
+    // One named artifact, straight into the directory.
+    let one = out.path().join("one");
+    let one_dir = one.display().to_string();
+    inst.gea(["run", "download", &id, "-n", "dist", "-D", &one_dir, "-R", &slug])
+        .assert_ok("gea run download -n dist");
+    assert_eq!(std::fs::read_to_string(one.join("hello.txt")).expect("extracted"), "hi\n");
     inst.gea(["run", "download", &id, "-n", "dist", "--zip", "-D", &dir, "-R", &slug])
         .assert_ok("gea run download --zip");
     let zipped = std::fs::read(out.path().join("dist.zip")).expect("the archive");

@@ -146,7 +146,8 @@ pub(crate) async fn diagnose_waiting(
             unseen.join(" or ")
         ));
     }
-    lines
+    // Job names, labels and runner names are all text somebody else chose.
+    lines.iter().map(|l| defang_line(l)).collect()
 }
 
 pub(super) fn explain_job(job: &ActionWorkflowJob, runners: &[ActionRunner]) -> String {

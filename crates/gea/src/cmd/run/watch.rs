@@ -14,6 +14,7 @@ use crate::cmd::commit::target;
 use crate::cmd::support::{self, Tick, Ticker, resolve};
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// Poll a run until it finishes.
@@ -55,7 +56,7 @@ pub(super) async fn watch(
     match run {
         Watched::Finished(run) => exit_status(args.exit_status, slug, &run, &[]),
         Watched::TimedOut(run) => Err(Error::new(ErrorKind::StillPending {
-            what: format!("run {} ({})", run.id, run.status),
+            what: format!("run {} ({})", run.id, defang_line(&run.status)),
             waited: ticker.waited(),
             resume: format!("gea run watch {} -R {slug} --timeout {timeout}", run.id),
         })),
@@ -75,14 +76,15 @@ pub(super) fn expect_head(
     run: &ActionWorkflowRun,
     expected: gitea_core::types::CommitSha,
 ) -> Result<()> {
-    let head = run.head_sha.parse::<gitea_core::types::CommitSha>().ok();
-    if head.as_ref() == Some(&expected) {
+    if run.head_sha.parse::<gitea_core::types::CommitSha>().ok().as_ref() == Some(&expected) {
         return Ok(());
     }
+    let reported = run.head_sha.trim();
     Err(Error::new(ErrorKind::RunHeadMismatch {
         slug: Some(slug.clone()),
         run: run.id.to_string(),
-        run_sha: head.unwrap_or_else(|| expected.clone()),
+        // As the server said it, never the expected commit: a run with no head is not a match.
+        run_sha: if reported.is_empty() { "unknown".to_owned() } else { defang_line(reported) },
         expected,
     }))
 }
@@ -105,8 +107,8 @@ pub(super) async fn poll(
                 &format!(
                     "run {} ({}) finished: {}",
                     run.id,
-                    workflow_file(&run.path),
-                    outcome(&run.status, &run.conclusion)
+                    defang_line(workflow_file(&run.path)),
+                    defang_line(outcome(&run.status, &run.conclusion))
                 ),
             );
             // The jobs are not fetched here: a finished watch should cost one request.
@@ -122,7 +124,7 @@ pub(super) async fn poll(
             }
             announced_wait = true;
         }
-        support::note(term, &format!("run {} is {} …", run.id, run.status));
+        support::note(term, &format!("run {} is {} …", run.id, defang_line(&run.status)));
         if ticker.next().await == Tick::TimedOut {
             return Ok(Watched::TimedOut(run));
         }
@@ -193,5 +195,13 @@ mod tests {
         assert_eq!(err.exit_code(), 1, "{err}");
         assert!(matches!(err.kind(), ErrorKind::RunHeadMismatch { .. }), "{err:?}");
         expect_head(&slug, &running(), SHA.parse().unwrap()).unwrap();
+
+        // A run the server reports no head for is not of the expected commit, and says so.
+        let headless = ActionWorkflowRun { head_sha: String::new(), ..running() };
+        let err = expect_head(&slug, &headless, SHA.parse().unwrap()).unwrap_err();
+        match err.kind() {
+            ErrorKind::RunHeadMismatch { run_sha, .. } => assert_eq!(run_sha, "unknown"),
+            other => panic!("{other:?}"),
+        }
     }
 }

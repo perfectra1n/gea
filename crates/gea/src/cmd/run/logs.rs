@@ -19,6 +19,7 @@ use crate::args::ActionsOutcome;
 use crate::cmd::support;
 use crate::cmd::support::{Emit, Ticker, Timeout};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 pub(super) async fn logs(
@@ -132,7 +133,7 @@ pub(crate) async fn print_logs(
                 if !names.is_empty() {
                     support::note(
                         &term,
-                        &format!("{}: failed steps: {}", job.name, names.join(", ")),
+                        &defang_line(&format!("{}: failed steps: {}", job.name, names.join(", "))),
                     );
                 }
                 windows
