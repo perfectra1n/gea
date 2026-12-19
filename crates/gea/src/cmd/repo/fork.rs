@@ -17,7 +17,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::context::git::{CloneSpec, FetchSpec, GitCtx};
+use gitea_core::context::git::{CloneSpec, FetchSpec};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};

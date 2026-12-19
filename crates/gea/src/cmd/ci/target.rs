@@ -789,7 +789,7 @@ mod tests {
         assert_eq!(r.sha, SHA);
         assert!(git.command_lines().is_empty());
         assert!(!from_checkout(&RepoSource::Flag));
-        assert!(!from_checkout(&RepoSource::Env { var: "GEA_REPO" }));
+        assert!(!from_checkout(&RepoSource::Env { var: "GEA_REPO".to_owned() }));
         assert!(from_checkout(&RepoSource::Remote { remote: "origin".into(), score: 3 }));
     }
 

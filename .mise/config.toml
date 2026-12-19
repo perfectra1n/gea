@@ -188,7 +188,7 @@ set -eu
 # directories, `#[cfg(test)]` items, `#[cfg(test)] mod x;` file-modules, and the
 # `gea-itest` crate — a `publish = false` container harness whose unwraps fail a
 # test loudly, which is what you want there. See docs/ratchets.md.
-BUDGET=43
+BUDGET=42
 COUNT=$(python3 .mise/scan.py panic)
 echo "==> panicking constructs in shipping code: $COUNT (budget: $BUDGET)"
 if [ "$COUNT" -gt "$BUDGET" ]; then

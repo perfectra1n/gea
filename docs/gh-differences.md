@@ -17,6 +17,9 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | tables | padded columns | padded columns | Same, and deliberately no box drawing |
 | exit codes | 0–4 | 0, 1, 2, 4 identical, plus 3 and 5–8 | More failure modes deserve distinct codes |
 | self-update | none (use the package manager) | `gea upgrade` | `gea` is installed by a script, so there is no package manager to ask |
+| dry run | per command (`--dry-run` on a few) | global `--dry-run` | Withheld at the transport, so every write command has it |
+| `--page`, `--csv`, `--no-input`, `--cwd` | not in `gh` | global flags | From the official Gitea CLI (`gt`); see 9 below |
+| editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `GEA_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after gea's settings; see 10 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -156,6 +159,21 @@ An empty list is success, exactly as in `gh`: `gea pr list --json number` on a r
 - **`gea pr threads`, `reply`, `resolve`, `unresolve`**, and `pr review --line PATH:LINE=TEXT` — the inline half of a review. `gh` has none of these: replying to a review comment is a raw `gh api …/comments/{id}/replies`, and resolving a thread is a GraphQL `resolveReviewThread` mutation. Gitea has REST routes for both, but resolving a *reply* through them leaves the conversation open, because only the thread's first comment carries its state. `gea` maps any comment id or comment URL to its thread first. They keep `gh`'s shape: the positional is the pull request (`[<number> | <url> | <branch>]`, inferred when left out), and the comment is a flag, `--to` on `reply` and a repeatable `--comment` on `resolve` and `unresolve`. A comment URL pasted from the web UI names both, so `gea pr resolve https://…/pulls/42#issuecomment-7` works on its own.
 
 - **`gea upgrade`** — replaces the running binary with a release from GitHub: the newest, or a version you name, including an older one. `gh` is installed by a package manager and leaves updating to it; `gea` is installed by `install.sh` into `~/.local/bin`, where nothing else would ever update it. It runs only when asked — no background check, no notice under other commands — sends no token, and refuses where something else does own the binary (`cargo install`, the container image, a directory you cannot write). `gea upgrade --check` exits 3 when a newer release exists.
+
+## 9. Global flags `gh` does not have
+
+These come from the official Gitea CLI (`gt`), so a script written for it carries over.
+
+- **`--dry-run` is global and stops at the first write.** `gh` has `--dry-run` on a handful of commands, each implemented separately. In `gea` the API client and the `git` runner withhold every write, so any command can be previewed; the command stops at its first write, because the steps after it usually depend on the server's answer (the number of the pull request it would have created). The report is printed and the exit code is 0. Commands whose effect is local — `config set`, `auth login`, `upgrade`, `release download`, `browse` — refuse `--dry-run` rather than pretending. For a single `gea raw` operation, `--dry-run` describes the request and sends nothing at all, reads included.
+- **`--page N`** shows the Nth slice of `--limit` items, counted by items rather than by the server's pages (Gitea clamps page sizes, so its page 3 is not the same items on every instance). Lists that do not support it refuse it.
+- **`--csv FIELDS`** writes the `--json` fields as CSV.
+- **`--no-input`** never prompts and never opens an editor; a missing value is a usage error naming its flag. `GEA_PROMPT_DISABLED` does the same from the environment.
+- **`--cwd DIR`** runs git in DIR: the checkout is found there, and a path that names a checkout (the directory `repo clone` or `repo fork --clone` clones into, `pr checkout --worktree`, `repo create --source`) is relative to it. Files a command reads or writes (`-F file`, `--output`) stay relative to the shell's directory.
+- **`GEA_ERROR_FORMAT=json`** reports a failure as one line of JSON on stderr, and the variables whose meaning `gt` shares (`GEA_HOST`, `GEA_REPO`, `GEA_USER`, `GEA_EDITOR`, `GEA_PAGER`, `GEA_ERROR_FORMAT`) may also be spelled with `gt`'s `GITEA_CLI_` prefix. `GITEA_INSTANCE_URL`, and inside Gitea Actions `GITEA_SERVER_URL`, name the instance as a last resort, when nothing else does: `GEA_HOST`/`GITEA_HOST`, the checkout's remote and `hosts.toml` all win over them. See `gea help environment`.
+
+## 10. The editor follows git's order, `core.editor` included
+
+`gea` opens the first of `GEA_EDITOR` → `editor` in `config.toml` → `GIT_EDITOR` → `git config core.editor` → `VISUAL` → `EDITOR` → `vi` (`notepad` on Windows). `gh` reads `GH_EDITOR`, its config, then `GIT_EDITOR`, `VISUAL` and `EDITOR`, and falls back to `nano`; it never reads `core.editor`. `gea` works on git checkouts and opens the editor for text that often ends up in a commit or a pull request, so after its own two settings it follows git's documented order exactly (`git help var`), and an editor configured once for git is the one `gea` opens. The last resort is git's too: `vi`.
 
 And several groups have no GitHub counterpart to copy from, so their shape is `gea`'s own following the same verbs: `times`, `stopwatch`, `wiki`, `mirror`, `package`, `transfer`, `nodeinfo`, `block`.
 

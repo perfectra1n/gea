@@ -195,7 +195,7 @@ Layer 3 has since caught up, and the shape of what it added is the argument for 
 ```bash
 gea git-hook list                            # which hooks are active, in the current repo
 gea git-hook view pre-receive > hook.sh      # the script, verbatim — a table would flatten it
-gea git-hook edit pre-receive -F hook.sh     # or -F - for stdin, or -e for $EDITOR
+gea git-hook edit pre-receive -F hook.sh     # or -F - for stdin, or -e for the editor
 gea git-hook disable pre-receive
 ```
 

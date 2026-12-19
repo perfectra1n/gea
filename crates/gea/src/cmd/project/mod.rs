@@ -305,6 +305,10 @@ pub struct CardMoveArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // The output flags are checked before anything is sent: several of these commands write and
+    // then print what they wrote, and a bare `--csv` refused after the write would be a change
+    // made by a command that then exits 2.
+    crate::cmd::support::machine::Triad::untabled(globals)?;
     let rt = Runtime::new(globals)?;
     let api = Api::new(rt.client().clone());
     crate::runtime::block_on(dispatch(&rt, globals, &api, args))
@@ -402,7 +406,11 @@ async fn cmd_delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &DeleteArg
     let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
-    confirm(a.yes, &format!("delete board {:?} and its columns?", found.title))?;
+    crate::cmd::support::confirm_runtime(
+        rt,
+        a.yes,
+        &format!("delete board {:?} and its columns", found.title),
+    )?;
     ops::delete(api, &scope, found.id).await?;
     println!("✓ deleted board {:?}", found.title);
     Ok(())
@@ -472,7 +480,11 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
                 .iter()
                 .find(|c| c.id == column_id)
                 .ok_or_else(|| usage("that column vanished from the board"))?;
-            confirm(a.yes, &format!("delete column {:?} from {:?}?", a.column, board.title))?;
+            crate::cmd::support::confirm_runtime(
+                rt,
+                a.yes,
+                &format!("delete column {:?} from {:?}", a.column, board.title),
+            )?;
             ops::delete_column(api, &scope, board.id, column).await?;
             println!("✓ deleted column {:?}", a.column);
             Ok(())
@@ -548,41 +560,11 @@ async fn issue_id(rt: &Runtime, globals: &GlobalOpts, api: &Api, number: i64) ->
 fn emit<T: serde::Serialize>(rt: &Runtime, globals: &GlobalOpts, value: &T) -> Result<()> {
     let json = serde_json::to_value(value)
         .map_err(|e| usage(format!("could not render that as JSON: {e}")))?;
-    // A bare `--json` has an empty field list, which must mean "the whole document" and not
-    // "project nothing" -- the latter renders `{}`, which looks like an empty board.
-    let fields = globals
-        .json
-        .as_deref()
-        .map(|l| {
-            l.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|f: &Vec<String>| !f.is_empty());
-    let filter = globals.jq.as_deref().map(crate::output::Filter::compile).transpose()?;
-    let template = globals.template.as_deref().map(crate::output::Template::parse).transpose()?;
-    let pipeline = crate::output::Pipeline::new()
-        .fields(fields.as_deref())
-        .jq(filter.as_ref())
-        .template(template.as_ref());
+    // A bare `--json` must mean "the whole document" and not "project nothing" -- the latter
+    // renders `{}`, which looks like an empty board. `Triad::untabled` is that rule.
+    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
     let mut out = std::io::stdout();
-    pipeline.render(json, rt.term(), &mut out)
-}
-
-fn confirm(yes: bool, question: &str) -> Result<()> {
-    if yes {
-        return Ok(());
-    }
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        return Err(usage(format!("{question} pass --yes to confirm")));
-    }
-    let ok = inquire::Confirm::new(question)
-        .with_default(false)
-        .prompt()
-        .map_err(|e| usage(format!("could not read the answer: {e}")))?;
-    if ok { Ok(()) } else { Err(usage("cancelled")) }
+    triad.render(json, rt.term(), &mut out)
 }
 
 fn usage(msg: impl Into<String>) -> Error {

@@ -165,8 +165,9 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
 pub enum RepoSource {
     /// `-R/--repo`.
     Flag,
-    /// `$GEA_REPO` or `$GITEA_REPO`.
-    Env { var: &'static str },
+    /// `$GEA_REPO` or `$GITEA_REPO`, named as the variable that actually answered — which may
+    /// be an alias the environment accepts for either (`GITEA_CLI_REPO`).
+    Env { var: String },
     /// git config `remote.<remote>.gea-resolved = <value>`.
     GitConfig { remote: String, value: String },
     /// Remote-name scoring picked this remote.
@@ -228,11 +229,13 @@ pub fn resolve_repo(
 
     // The host the user asked for, and where they asked for it — the label is needed so a
     // conflict can name both sides.
-    let host_pref: Option<(String, &'static str)> = opts
+    // Labelled with the name the value was found under, which is not always the one asked for.
+    let from_env = |key: &str| env.lookup(key).map(|v| (v.value, format!("${}", v.name)));
+    let host_pref: Option<(String, String)> = opts
         .host
-        .map(|h| (h.to_owned(), "--host"))
-        .or_else(|| env.get("GEA_HOST").map(|v| (v, "$GEA_HOST")))
-        .or_else(|| env.get("GITEA_HOST").map(|v| (v, "$GITEA_HOST")));
+        .map(|h| (h.to_owned(), "--host".to_owned()))
+        .or_else(|| from_env("GEA_HOST"))
+        .or_else(|| from_env("GITEA_HOST"));
 
     let login_pref: Option<String> = opts
         .login
@@ -267,19 +270,24 @@ pub fn resolve_repo(
 
     // ------------------------------------------------------- 2. $GEA_REPO, $GITEA_REPO
     for (var, label) in [("GEA_REPO", "$GEA_REPO"), ("GITEA_REPO", "$GITEA_REPO")] {
-        let Some(value) = env.get(var) else {
+        let Some(found) = env.lookup(var) else {
             tried.push(Attempt::new(label, "not set"));
             continue;
         };
-        let r: RepoRef = value.parse().map_err(|e| {
-            Error::new(ErrorKind::Usage(format!("${var} is not a repository: {e}")))
+        let r: RepoRef = found.value.parse().map_err(|e| {
+            Error::new(ErrorKind::Usage(format!("${} is not a repository: {e}", found.name)))
         })?;
         let host = match &r.host {
             Some(h) => HostKey::parse(h)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
-        let var: &'static str = if var == "GEA_REPO" { "GEA_REPO" } else { "GITEA_REPO" };
-        return finish(hosts, host, login_pref.as_deref(), r.slug, RepoSource::Env { var });
+        return finish(
+            hosts,
+            host,
+            login_pref.as_deref(),
+            r.slug,
+            RepoSource::Env { var: found.name },
+        );
     }
 
     // -------------------------------------------------------------- 3. a git work tree?
@@ -465,7 +473,7 @@ pub fn resolve_repo(
 /// exists to prevent, and a field that is right only sometimes is worse than no field at all.
 fn explicit_or(
     hosts: &Hosts,
-    pref: &Option<(String, &'static str)>,
+    pref: &Option<(String, String)>,
     matched: &HostKey,
 ) -> Result<HostKey> {
     match pref {
@@ -490,7 +498,7 @@ fn explicit_or(
 /// whichever host `gea auth switch` last made active.
 fn host_from_pref(
     hosts: &Hosts,
-    pref: &Option<(String, &'static str)>,
+    pref: &Option<(String, String)>,
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<HostKey> {
@@ -777,6 +785,30 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a repository set through an alias (`GITEA_CLI_REPO`) reported by
+    /// `--debug` and `repo set-default --view` as coming from `$GEA_REPO`, a variable the user
+    /// never set. The source names the variable that answered.
+    #[test]
+    fn the_env_source_names_the_variable_that_answered() {
+        struct Aliased(MapEnv);
+        impl Env for Aliased {
+            fn presence(&self, key: &str) -> crate::config::Presence {
+                self.0.presence(key)
+            }
+            fn lookup(&self, key: &str) -> Option<crate::config::EnvValue> {
+                self.0.lookup(key).or_else(|| {
+                    (key == "GEA_REPO").then(|| self.0.lookup("GITEA_CLI_REPO")).flatten()
+                })
+            }
+        }
+        let hosts = hosts_with(&["git.example.org"]);
+        let git = FakeGit::repo().with_remote("origin", "https://git.example.org/me/proj.git");
+        let env = Aliased(MapEnv::new().with("GITEA_CLI_REPO", "a/one"));
+        let ctx = resolve_repo(&ResolveOptions::default(), &hosts, &git, &env).unwrap();
+        assert_eq!(ctx.source, RepoSource::Env { var: "GITEA_CLI_REPO".to_owned() });
+        assert_eq!(ctx.source.to_string(), "$GITEA_CLI_REPO");
+    }
+
     #[test]
     fn env_repo_precedence_and_shape() {
         let hosts = hosts_with(&["git.example.org", "codeberg.org"]);
@@ -786,7 +818,7 @@ mod tests {
         let env = MapEnv::new().with("GEA_REPO", "a/one").with("GITEA_REPO", "b/two");
         let ctx = resolve(&git, &hosts, &env, ResolveOptions::default()).unwrap();
         assert_eq!(ctx.slug.to_string(), "a/one");
-        assert_eq!(ctx.source, RepoSource::Env { var: "GEA_REPO" });
+        assert_eq!(ctx.source, RepoSource::Env { var: "GEA_REPO".to_owned() });
 
         // ...and both beat the git remote.
         let env = MapEnv::new().with("GITEA_REPO", "codeberg.org/b/two");

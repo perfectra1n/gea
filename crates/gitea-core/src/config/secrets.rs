@@ -603,10 +603,13 @@ impl CredStore for EnvStore<'_> {
             Slot::Web => WEB_SESSION_VARS,
         };
         for var in vars {
-            if let Some(mut plain) = self.env.get(var) {
+            if let Some(found) = self.env.lookup(var) {
+                // Named by the variable actually set, which an aliasing environment may answer
+                // from another name: the 401 has to point at the variable the user exported.
+                let super::EnvValue { name, value: mut plain } = found;
                 let secret = SecretString::from(plain.as_str());
                 plain.zeroize();
-                return Ok(Some(Token::new(secret, TokenSource::Env { var: (*var).to_owned() })));
+                return Ok(Some(Token::new(secret, TokenSource::Env { var: name })));
             }
         }
         Ok(None)
