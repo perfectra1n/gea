@@ -14,7 +14,7 @@ use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::diff_view::{render, sanitize};
+use crate::cmd::diff_view::{keeps_escapes, render, sanitize};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -25,6 +25,7 @@ Show a pull request diff.
 
 Terminal escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
+A --patch that is piped or redirected is written byte for byte, so it applies with git am.
 Color is controlled by the global --color option.
 
   gea pr diff
@@ -90,7 +91,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         )
         .await?;
 
-    emit.text(&render(&text, rt.term(), args.allow_escape_sequences))
+    let keep = keeps_escapes(args.allow_escape_sequences, args.patch, rt.term());
+    emit.text(&render(&text, rt.term(), keep))
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ Show a commit's diff against its first parent, or its patch.
 
 Terminal escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
+A --patch that is piped or redirected is written byte for byte, so it applies with git am.
 Color is controlled by the global --color option.
 
   gea commit diff
@@ -52,5 +53,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         .repo()
         .download_commit_diff_or_patch(&rev.slug.owner, &rev.slug.name, rev.sha.as_str(), kind)
         .await?;
-    emit.text(&diff_view::render(&text, rt.term(), a.allow_escape_sequences))
+    let keep = diff_view::keeps_escapes(a.allow_escape_sequences, a.patch, rt.term());
+    emit.text(&diff_view::render(&text, rt.term(), keep))
 }
