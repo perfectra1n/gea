@@ -70,7 +70,8 @@ impl TimeBound {
             // subtraction panics there rather than refusing the value.
             let ago = now.checked_sub(jiff::SignedDuration::from_secs(seconds)).map_err(|_| {
                 Refusal::new(format!(
-                    "{input:?} is further back than a point in time can be; write a date                      (2026-09-01) instead"
+                    "{input:?} is further back than a point in time can be; write a date \
+                     (2026-09-01) instead"
                 ))
             })?;
             return Ok(Self(Timestamp::from_jiff(ago)));
