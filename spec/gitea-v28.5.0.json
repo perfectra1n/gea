@@ -9275,7 +9275,7 @@
       "url": "http://opensource.org/licenses/MIT"
     },
     "title": "Gitea API",
-    "version": "28.4.0"
+    "version": "28.5.0"
   },
   "paths": {
     "/admin/actions/jobs": {
