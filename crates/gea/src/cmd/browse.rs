@@ -92,7 +92,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
             return emit.line(&url);
         }
-        open(rt, &url)
+        support::open_web(rt, &url)
     })
 }
 
@@ -227,25 +227,6 @@ fn looks_like_path(target: Option<&str>) -> bool {
         // including the empty string, is treated as a path.
         Some(t) => t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()),
     }
-}
-
-/// Open a URL in the browser.
-///
-/// Shared with `gea run view --web` (and anything else that grows a `-w/--web`) so that the
-/// browser preference — `browser` in the config file, then `$BROWSER`, then the platform's
-/// default handler — is consulted in exactly one place.
-pub(crate) fn open(rt: &Runtime, url: &str) -> Result<()> {
-    support::note(rt.term(), &format!("opening {url}"));
-    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
-    let result = match &browser {
-        Some(b) => open::with(url, b),
-        None => open::that(url),
-    };
-    result.map_err(|e| {
-        support::usage(format!(
-            "could not open a browser ({e}); pass -n to print the URL instead:\n  {url}"
-        ))
-    })
 }
 
 #[cfg(test)]
@@ -407,5 +388,22 @@ mod output_contract {
             t::printed_and_saved(&["browse", "-n", "42"], &Arc::new(t::transport()), t::checkout);
         assert_eq!(printed, "https://forge.test/o/r/issues/42\n");
         assert_eq!(saved, printed);
+    }
+
+    /// Bug this prevents: `gea browse` in a pipe (or a script) launching a browser nobody sees
+    /// and blocking until it exits, where every other `--web` prints the address instead.
+    #[test]
+    fn without_a_terminal_the_address_is_printed_rather_than_opened() {
+        let (result, printed) =
+            t::run_captured(&["browse", "42"], Arc::new(t::transport()), t::checkout);
+        result.expect("nothing to open");
+        assert_eq!(printed, "https://forge.test/o/r/issues/42\n");
+        let (result, printed) = t::run_captured(
+            &["search", "code", "fn main", "--web"],
+            Arc::new(t::transport()),
+            t::checkout,
+        );
+        result.expect("nothing to open");
+        assert_eq!(printed, "https://forge.test/explore/code?q=fn%20main\n");
     }
 }
