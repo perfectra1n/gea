@@ -2,6 +2,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::{Resource, Result};
+use gitea_core::http::encode;
 use gitea_core::types::CommitSha;
 use gitea_core::types::sha::abbreviate;
 use gitea_model::{Tag, TagProtection};
@@ -96,7 +97,7 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
                 .repo(&slug)
                 .segment("releases")
                 .segment("tag")
-                .segment(a.tag.as_str()),
+                .path(&encode::path_like(a.tag.as_str())),
         );
     }
     let tag = support::api(rt)
