@@ -143,9 +143,9 @@ impl TryFrom<TagProtectionId> for i32 {
     /// naming the id, rather than a truncated id addressing some other rule.
     fn try_from(id: TagProtectionId) -> Result<Self, Self::Error> {
         i32::try_from(id.get()).map_err(|_| {
-            crate::Error::new(crate::ErrorKind::Usage(format!(
+            crate::error::usage(format!(
                 "tag protection rule id {id} is out of range for this server's API"
-            )))
+            ))
         })
     }
 }
