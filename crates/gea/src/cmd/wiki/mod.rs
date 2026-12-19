@@ -221,7 +221,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+        let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
         let emit = &mut emit;
