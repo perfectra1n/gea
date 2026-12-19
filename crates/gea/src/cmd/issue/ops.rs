@@ -36,6 +36,7 @@ use super::{
 };
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::interact::Needed;
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::{self, Compare, SetEdit, usage};
 
@@ -166,13 +167,13 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     }
 
     if draft.title.trim().is_empty() {
-        if !cx.can_prompt() {
+        if !support::may_prompt() {
             return Err(support::usage(
                 "an issue needs a title; pass --title, or -e/--editor to write one (the first \
                  line is the title)",
             ));
         }
-        draft.title = cx.ask("--title", "Title")?;
+        draft.title = support::interact::ask(Needed::Flag("--title"), "Title", None)?;
         if draft.title.trim().is_empty() {
             return Err(support::usage("an issue needs a title"));
         }
@@ -520,12 +521,12 @@ async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
         body = cx.interact.edit(&seed, support::Ext::Markdown)?;
     }
     if body.trim().is_empty() {
-        if !cx.can_prompt() {
+        if !support::may_prompt() {
             return Err(support::usage(
                 "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
             ));
         }
-        body = cx.ask("--body", "Comment")?;
+        body = support::interact::ask(Needed::Flag("--body"), "Comment", None)?;
         if body.trim().is_empty() {
             return Err(support::usage("a comment needs a body"));
         }
