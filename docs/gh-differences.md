@@ -23,6 +23,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
 | `issue close`, `reopen`, `delete` | one issue | one or more | Checked together before any is changed; see 12 below |
+| `issue list --kind`, `--no-assignee`; `issue timeline` | not in `gh` | added | Gitea lists pull requests through the issue route; see 13 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -195,3 +196,9 @@ And several groups have no GitHub counterpart to copy from, so their shape is `g
 `gh issue close` takes one issue. `gea issue close 4 5 6` (and `reopen`, and `delete`) takes several, the way the official Gitea CLI does, with one rule `gt` does not have: **every number is checked before any issue is changed.** A typo in the third number is reported, with exit 1, and the first two are left as they were, rather than closed with the user left to work out which. When every check passes, each issue is changed in turn; one that then fails is reported on stderr, the rest still run, and the command exits 1. `delete` asks once, naming every issue.
 
 With one number nothing differs from `gh`: the same output, and the same exit code (a missing issue is 5). With several, `--json` prints one array of the issues that changed rather than one document per issue. An issue already in the state asked for is left alone with a note on stderr and counts as done, and a number that is a pull request is refused before anything is written, naming `gea pr close N`: Gitea's issue routes accept pull requests, so without the check `gea issue close 7` would close pull request 7.
+
+## 13. `issue list --kind` and `--no-assignee`, and `issue timeline`
+
+Gitea's issue route lists pull requests too. `gea issue list` asks for issues only, as `gh issue list` shows, and `--kind pulls` or `--kind all` asks for the others; with `all` a `KIND` column says which row is which, and a note on stderr reminds you that `gea issue close` refuses a pull request (`gea pr close` is the verb for those). `--no-assignee` has no server filter behind it, so `gea` filters while it reads: `-L 5 --no-assignee` is five unassigned issues. `gh` spells both as search qualifiers (`is:pr`, `no:assignee`), which Gitea's search does not have. `--since` and `--until` filter on the time an issue was last updated, because that is the only time Gitea's filter reads.
+
+`gea issue timeline N` lists everything that happened on an issue (comments, labels, state changes, references, locks, due dates), one row per event, oldest first; `--json` gives Gitea's own event documents. `gh` shows a summary of the same under `gh issue view`, and has no list of its own.

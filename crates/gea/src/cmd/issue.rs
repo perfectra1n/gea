@@ -39,7 +39,7 @@ use gitea_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use crate::args::{StateFilter, UserArg, YesArg};
+use crate::args::{IssueKind, StateFilter, TimeBound, UserArg, YesArg};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -167,21 +167,41 @@ pub struct ListArgs {
     #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
     pub state: StateFilter,
 
+    /// Issues, pull requests, or both. Pull requests are listed by the same route
+    #[arg(long, value_enum, default_value_t = IssueKind::Issues)]
+    pub kind: IssueKind,
+
     /// Only issues assigned to this user; '@me' is you
     #[arg(short = 'a', long, value_name = "USER")]
     pub assignee: Option<UserArg>,
+
+    /// Only issues nobody is assigned to
+    #[arg(long, conflicts_with = "assignee")]
+    pub no_assignee: bool,
 
     /// Only issues opened by this user; '@me' is you
     #[arg(short = 'A', long, value_name = "USER")]
     pub author: Option<UserArg>,
 
+    /// Only issues that mention this user; '@me' is you
+    #[arg(long, value_name = "USER")]
+    pub mention: Option<UserArg>,
+
     /// Only issues with this label. Repeatable
     #[arg(short = 'l', long, value_name = "NAME")]
     pub label: Vec<String>,
 
-    /// Only issues in this milestone, by title
+    /// Only issues in this milestone, by title. Repeatable: in any of them
     #[arg(short = 'm', long, value_name = "TITLE")]
-    pub milestone: Option<String>,
+    pub milestone: Vec<String>,
+
+    /// Only issues updated since: a date, an RFC 3339 instant, or a duration ago (7d)
+    #[arg(long, value_name = "WHEN")]
+    pub since: Option<TimeBound>,
+
+    /// Only issues last updated before: a date, an RFC 3339 instant, or a duration ago (7d)
+    #[arg(long, value_name = "WHEN")]
+    pub until: Option<TimeBound>,
 
     /// Maximum number of issues (also settable as --limit)
     #[arg(short = 'L', value_name = "N")]
@@ -191,7 +211,7 @@ pub struct ListArgs {
     #[arg(short = 'S', long, value_name = "QUERY")]
     pub search: Option<String>,
 
-    /// Open the issue list in a browser
+    /// Open the issue list in a browser; takes -s, --kind issues|pulls and -S only
     #[arg(short = 'w', long)]
     pub web: bool,
 }
