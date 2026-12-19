@@ -375,14 +375,11 @@ fn org_membership_is_reported_by_every_route_that_answers_for_it() {
 #[test]
 fn a_member_can_publicise_and_conceal_their_own_membership() {
     let inst = instance_or_skip!();
-    cover!(raw: [
-        "orgCreateTeam",
-        "orgAddTeamMember",
-        "orgPublicizeMember",
-        "orgIsPublicMember",
-        "orgListPublicMembers",
-        "orgConcealMember",
-    ]);
+    cover!(raw: ["orgCreateTeam", "orgAddTeamMember", "orgIsPublicMember", "orgListPublicMembers"]);
+    cover!(
+        porcelain: ["org member publicize", "org member conceal"],
+        hits: ["orgPublicizeMember", "orgConcealMember", "userGetCurrent"],
+    );
 
     let org = TestOrg::create(inst, "orgpublic");
     let member = inst.scoped_user("orgpub", MEMBER_SCOPES).expect("a second account");
@@ -395,21 +392,17 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
 
     // Somebody who is neither the member, an owner of the organization nor a site admin is
     // refused (Gitea's `checkCanChangeOrgUserStatus`; the harness admin is a site admin, so it
-    // would be let through). Asserted on the exit code and a stable substring, never on the
-    // server's whole sentence.
+    // would be let through), and told who can do it. Asserted on the exit code and stable
+    // substrings, never on the server's whole sentence.
     let outsider = inst.scoped_user("orgpubout", MEMBER_SCOPES).expect("a third account");
-    inst.gea_as(
-        &outsider.token,
-        ["raw", "org", "publicize-member", org.name(), member.name.as_str()],
-    )
-    .assert_code(1, "publicize-member as somebody other than the member")
-    .assert_says("403");
+    inst.gea_as(&outsider.token, ["org", "member", "publicize", org.name(), member.name.as_str()])
+        .assert_code(1, "org member publicize as somebody other than the member")
+        .assert_says("403")
+        .assert_says(&format!("only {}", member.name));
 
-    inst.gea_as(
-        &member.token,
-        ["raw", "org", "publicize-member", org.name(), member.name.as_str()],
-    )
-    .assert_ok("gea raw org publicize-member, as the member");
+    // No user: the member's own membership.
+    inst.gea_as(&member.token, ["org", "member", "publicize", org.name()])
+        .assert_ok("gea org member publicize, as the member");
     inst.gea(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_ok("gea raw org is-public-member, after publicising");
 
@@ -423,10 +416,35 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
         run.stdout
     );
 
-    inst.gea_as(&member.token, ["raw", "org", "conceal-member", org.name(), member.name.as_str()])
-        .assert_ok("gea raw org conceal-member, as the member");
+    inst.gea_as(&member.token, ["org", "member", "conceal", org.name(), "@me"])
+        .assert_ok("gea org member conceal @me, as the member");
     inst.gea(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_code(5, "is-public-member after concealing");
+}
+
+/// The team-access setting is a plain boolean in Gitea's option structs, so an edit that did
+/// not mention it would reset it unless the current value is sent back; and the create must send
+/// what the flag says rather than Gitea's default.
+#[test]
+fn the_repo_admin_team_access_setting_is_set_on_create_and_toggled_on_edit() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["org create", "org edit"], hits: ["orgCreate", "orgEdit", "orgGet"]);
+
+    let org = TestOrg::reserve(inst, "orgaccess");
+    inst.gea(["org", "create", org.name(), "--repo-admins-change-team-access"])
+        .assert_ok("gea org create --repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], true, "{}", org.get());
+
+    inst.gea(["org", "edit", org.name(), "-d", "unrelated"]).assert_ok("gea org edit -d");
+    assert_eq!(
+        org.get()["repo_admin_change_team_access"],
+        true,
+        "an edit that did not name the setting reset it"
+    );
+
+    inst.gea(["org", "edit", org.name(), "--no-repo-admins-change-team-access"])
+        .assert_ok("gea org edit --no-repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], false, "{}", org.get());
 }
 
 /// `org member add` takes `--team` because there is no other way in, and the name has to be
