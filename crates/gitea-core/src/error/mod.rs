@@ -169,6 +169,7 @@ impl std::error::Error for Error {
             | ChecksPending { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
+            | RunHeadMismatch { .. }
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
@@ -920,6 +921,17 @@ pub enum ErrorKind {
         /// The web URL of the run, when the API gave one.
         url: Option<String>,
     },
+    /// A run is not of the commit the caller expected (`gea run watch --expect-head`): watching
+    /// it would report on some other commit's CI, so the command refuses before it waits.
+    RunHeadMismatch {
+        slug: Option<RepoSlug>,
+        /// The run id as the user would pass it back to `gea run view`.
+        run: String,
+        /// The commit the run is of.
+        run_sha: CommitSha,
+        /// The commit the caller expected.
+        expected: CommitSha,
+    },
     /// Gitea Actions, for one commit, finished and at least one workflow run failed.
     ///
     /// What `gea ci` reports, and deliberately not [`ErrorKind::RunFailed`] repeated once per
@@ -1249,6 +1261,7 @@ impl ErrorKind {
             | UnexpectedStatus { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
+            | RunHeadMismatch { .. }
             | CiFailed { .. }
             | GitFailed { .. }
             | AgitRefused { .. } => 1,

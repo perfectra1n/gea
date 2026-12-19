@@ -273,6 +273,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | ChecksPending { .. }
         | ChecksFailed { .. }
         | RunFailed { .. }
+        | RunHeadMismatch { .. }
         | CiFailed { .. }
         | CiPending { .. }
         | CiNoRuns { .. }
