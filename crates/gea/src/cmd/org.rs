@@ -589,3 +589,59 @@ mod tests {
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const ACME: &str = r#"{"id":7,"username":"acme","full_name":"Acme Inc","description":"Anvils","visibility":"public","website":"https://acme.test","location":"Desert","email":"ops@acme.test","repo_admin_change_team_access":false}"#;
+    const MEMBERS: &str =
+        r#"[{"id":1,"login":"ada","full_name":"Ada L","email":"ada@acme.test","is_admin":true}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/user/orgs", t::one_page(&format!("[{ACME}]")));
+        let fake = t::on(fake, "GET", "/api/v1/users/nobody/orgs", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme", Canned::json(200, ACME));
+        let fake = t::on(fake, "POST", "/api/v1/orgs", Canned::json(201, ACME));
+        let fake = t::on(fake, "PATCH", "/api/v1/orgs/acme", Canned::json(200, ACME));
+        let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members", t::one_page(MEMBERS));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/public_members", t::one_page("[]"));
+        let fake = t::on(fake, "DELETE", "/api/v1/orgs/acme/members/ada", t::empty());
+
+        let runs: [&[&str]; 18] = [
+            &["org", "list"],
+            &["org", "list", "--json", "username,visibility"],
+            &["org", "list", "--jq", ".[].username"],
+            &["org", "list", "--json"],
+            &["org", "list", "--user", "nobody"],
+            &["org", "list", "--user", "nobody", "--json", "id"],
+            &["org", "view", "acme"],
+            &["org", "view", "acme", "--json", "username,email"],
+            &["org", "view", "acme", "--jq", ".website"],
+            &["org", "create", "acme"],
+            &["org", "create", "acme", "--json", "id"],
+            &["org", "edit", "acme", "-d", "Anvils"],
+            &["org", "delete", "acme", "--yes"],
+            &["org", "delete", "acme", "--yes", "--json", "id"],
+            &["org", "member", "list", "acme"],
+            &["org", "member", "list", "acme", "--json", "login"],
+            &["org", "member", "list", "acme", "--public"],
+            &["org", "member", "remove", "acme", "ada", "--yes", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
