@@ -170,9 +170,14 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
                 drop(host, "insecure", InstanceKey::Insecure, "it is neither true nor false")
             }
         }
+        // `config set` stores a path absolute; a relative one, hand-written, would be read
+        // against wherever gea runs, and by git against the checkout: two different files.
         for k in [InstanceKey::CaFile, InstanceKey::ClientCert, InstanceKey::ClientKey] {
-            if host.get(k.as_str()).is_some_and(|v| !v.is_str()) {
-                drop(host, k.as_str(), k, "it is not a file path");
+            match host.get(k.as_str()).map(toml::Value::as_str) {
+                None => {}
+                Some(Some(p)) if Path::new(p).is_absolute() => {}
+                Some(Some(_)) => drop(host, k.as_str(), k, "it is not an absolute path"),
+                Some(None) => drop(host, k.as_str(), k, "it is not a file path"),
             }
         }
         let ssh_host = InstanceKey::SshHost;
@@ -253,7 +258,7 @@ impl SshHost {
     }
 
     /// Splits `host[:port]`, keeping an IPv6 literal's brackets. `None` when the port is not a
-    /// number.
+    /// number from 1 to 65535.
     fn split(s: &str) -> Option<(&str, Option<u16>)> {
         let (host, port) = match s.strip_prefix('[') {
             Some(rest) => {
@@ -272,7 +277,8 @@ impl SshHost {
             },
         };
         let port = match port {
-            Some(p) => Some(p.parse().ok()?),
+            // 0 is no port anything listens on: refused with the rest.
+            Some(p) => Some(p.parse().ok().filter(|&p: &u16| p != 0)?),
             None => None,
         };
         Some((host, port))
@@ -673,7 +679,9 @@ mod tests {
         assert_eq!(h.to_string(), "ssh.example.org:2222");
         let h: SshHost = "[::1]:22".parse().unwrap();
         assert_eq!((h.host(), h.port()), ("[::1]", Some(22)));
-        for bad in ["", "git@forge", "ssh://forge", "forge/o", "forge:x", "forge:70000", ":22"] {
+        for bad in
+            ["", "git@forge", "ssh://forge", "forge/o", "forge:x", "forge:70000", ":22", "forge:0"]
+        {
             let e = bad.parse::<SshHost>().unwrap_err();
             assert_eq!(e.exit_code(), 2, "{bad:?}");
             assert!(e.to_string().contains("ssh_host"), "{bad:?}: {e}");

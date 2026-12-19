@@ -2040,9 +2040,24 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Some(p) => a.fact("file", p.display().to_string()),
                 None => a,
             };
-            a.fact("reason", reason)
-                .todo(Line::text("fix the file, or remove the setting:"))
-                .todo(Line::step(1, command(&format!("config unset {key}"), Some(host), None)))
+            let a = a.fact("reason", reason);
+            match key {
+                // `unset headers` would take every header with it, the working ones too.
+                crate::config::InstanceKey::Headers => a
+                    .todo(Line::text("remove the header at fault, leaving the others:"))
+                    .todo(Line::step(1, command("config get headers", Some(host), None)))
+                    .todo(
+                        Line::step(2, command("config set headers 'NAME:'", Some(host), None))
+                            .and_text("   (NAME from step 1)"),
+                    ),
+                crate::config::InstanceKey::CaFile
+                | crate::config::InstanceKey::ClientCert
+                | crate::config::InstanceKey::ClientKey
+                | crate::config::InstanceKey::Insecure
+                | crate::config::InstanceKey::SshHost => a
+                    .todo(Line::text("fix the file, or remove the setting:"))
+                    .todo(Line::step(1, command(&format!("config unset {key}"), Some(host), None))),
+            }
         }
 
         TlsVerificationDisabled { source: InsecureSource::Flag } => a
@@ -3993,6 +4008,22 @@ mod tests {
             table.push_str(&format!("{name:<28} {}\n", kind.exit_code()));
         }
         insta::assert_snapshot!(table);
+    }
+
+    /// Bug this prevents: one broken header answered with `config unset headers`, which takes
+    /// the working ones (an access proxy's id and secret) with it.
+    #[test]
+    fn a_broken_header_is_removed_alone() {
+        let kind = ErrorKind::ConnectionSetting {
+            host: "git.example.org".into(),
+            key: crate::config::InstanceKey::Headers,
+            path: None,
+            reason: "x-bad is not a valid header value".into(),
+        };
+        let err = Error { kind: Box::new(kind), ctx: Box::new(ctx()) };
+        let text = render(&err, Color::Never);
+        assert!(!text.contains("config unset headers"), "{text}");
+        assert!(text.contains("gea config set headers 'NAME:' --host git.example.org"), "{text}");
     }
 
     /// **The test that stops a variant shipping without a remedy.**

@@ -556,18 +556,21 @@ impl Hosts {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
-                match toml::from_str::<HostsFile>(&text) {
+                // One bad instance setting must not lock the user out of every command: drop it
+                // with a warning and read the rest. A file that still does not read is reported
+                // as its text reads, which locates and masks what the error quotes.
+                let mut table: toml::Table =
+                    toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e))?;
+                super::instance::repair(&mut table, &mut warnings);
+                match table.try_into::<HostsFile>() {
                     Ok(file) => file,
-                    // One bad instance setting must not lock the user out of every command:
-                    // drop it with a warning and read the rest. A file that still does not read
-                    // is reported by the first error, which locates and masks what it quotes.
-                    Err(first) => {
-                        let mut table: toml::Table =
-                            toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e))?;
-                        super::instance::repair(&mut table, &mut warnings);
-                        table
-                            .try_into::<HostsFile>()
-                            .map_err(|_| invalid_toml(path, &text, &first))?
+                    Err(_) => {
+                        return Err(match toml::from_str::<HostsFile>(&text) {
+                            Err(e) => invalid_toml(path, &text, &e),
+                            // Only dropping settings, the repair cannot be what broke it; said
+                            // without quoting anything all the same.
+                            Ok(_) => usage(format!("{} could not be read", path.display())),
+                        });
                     }
                 }
             }
@@ -2419,6 +2422,13 @@ kind = "pat"
             ]
         );
         assert!(entry.settings.ssh_host.is_none());
+        // A relative path, which `config set` never stores, is dropped the same way.
+        let relative = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\nca_file = \"ca.pem\"\n",
+        );
+        let h = load_text(&dir, &relative);
+        assert!(h.get(&key).unwrap().settings.ca_file.is_none());
         // Text that is not a host[:port] is dropped the same way.
         let unparsed = V026.replace(
             "credential_store = \"file\"\n",
