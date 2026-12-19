@@ -58,6 +58,7 @@ use std::path::PathBuf;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
@@ -68,7 +69,7 @@ use super::common;
 use crate::args::{StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::resolve::IdFallback;
-use crate::cmd::support::{self, BodyOpts, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -161,12 +162,14 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
         // The base branch falls back to the repository's own default, which is one request and
@@ -241,7 +244,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
 
         request_reviews(&api, args, &slug, &pr).await?;
-        common::emit_or(&rt, globals, &wanted, &pr, || {
+        common::emit_or(&mut emit, &pr, || {
             writeln!(crate::output::stdout(), "{}", pr.html_url)?;
             Ok(())
         })

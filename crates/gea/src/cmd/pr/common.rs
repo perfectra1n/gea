@@ -31,8 +31,8 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::PullRequest;
 
 use crate::args::{PrRef, PrSelector, PrState, StateFilter, refuse_other_host};
-use crate::cmd::support;
 use crate::cmd::support::resolve::{self, PrForBranch};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{autocolor, paint, style_by_name};
@@ -281,18 +281,11 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
 
 /// Do not print the human view when `--json`/`--jq`/`--template` asked for machine output.
 pub fn emit_or(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    wanted: &support::machine::Wanted,
+    emit: &mut Emit<'_>,
     pr: &PullRequest,
     human: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    match wanted {
-        support::machine::Wanted::Machine(m) => {
-            support::machine::emit(rt, globals, m, support::to_value(pr)?)
-        }
-        _ => human(),
-    }
+    if emit.machine() { emit.json(pr) } else { human() }
 }
 
 #[cfg(test)]
