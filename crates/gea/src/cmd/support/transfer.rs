@@ -257,10 +257,18 @@ impl SaveArgs {
         // Not created here: a destination is worked out while the command is still checking, and
         // a check that then refuses must leave nothing behind. [`write_stream`] makes it.
         let dir = self.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-        // A `-D` that exists as something else can never be written into: refused now, before
-        // any request, rather than when the first file arrives.
-        if std::fs::metadata(&dir).is_ok_and(|m| !m.is_dir()) {
-            return Err(support::usage(format!("-D/--dir {} is not a directory", dir.display())));
+        // A `-D` that exists as something else, or that runs through a file, can never be
+        // written into: refused while the destination is worked out, before any file is
+        // downloaded, rather than when the first one arrives. Missing is fine: it is made then.
+        match std::fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => {
+                return Err(support::usage(format!(
+                    "-D/--dir {} is not a directory",
+                    dir.display()
+                )));
+            }
         }
         let base = Path::new(name).file_name().ok_or_else(|| {
             support::usage(format!("the attachment name {name:?} is not a usable file name"))
@@ -656,6 +664,10 @@ mod tests {
         let save = SaveArgs { dir: Some(file), ..SaveArgs::default() };
         let e = save.destination("x.tgz").unwrap_err();
         assert!(e.to_string().contains("not a directory"), "{e}");
+        // A path through a file is refused too, not left for the first write to fail on.
+        let through =
+            SaveArgs { dir: Some(dir.path().join("out").join("sub")), ..SaveArgs::default() };
+        assert!(through.destination("x.tgz").is_err());
     }
 
     #[test]
