@@ -818,3 +818,75 @@ mod tests {
         assert!(msg.contains("ALLOW_PUSH_MIRRORS"), "{msg}");
     }
 }
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const MIRRORS: &str = r#"[
+      {"remote_name":"remote_mirror_abc123",
+       "remote_address":"https://github.com/me/proj.git",
+       "interval":"8h0m0s","sync_on_commit":true,
+       "last_error":"","last_update":null,"repo_name":"proj"},
+      {"remote_name":"remote_mirror_def456",
+       "remote_address":"https://codeberg.org/me/proj.git",
+       "interval":"10m0s","sync_on_commit":false,
+       "last_error":"authentication required\nsee the log","last_update":null,
+       "repo_name":"proj"}
+    ]"#;
+    const REPO: &str = r#"{"id":1,"name":"proj","full_name":"them/proj","mirror":false,
+       "owner":{"login":"them"}}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        use gitea_core::http::transport::Canned;
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/them/proj", Canned::json(200, REPO));
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/proj/push_mirrors", t::one_page(MIRRORS));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/them/empty",
+            Canned::json(200, REPO.replace("them/proj", "them/empty")),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/empty/push_mirrors", t::one_page("[]"));
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/them/proj/push_mirrors",
+            Canned::json(
+                200,
+                r#"{"remote_name":"remote_mirror_new","remote_address":"https://elsewhere.test/r.git",
+                   "interval":"8h0m0s","sync_on_commit":false,"last_error":"","last_update":null}"#,
+            ),
+        );
+        let r = ["-R", "them/proj"];
+        let line = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter().copied().chain(r.iter().copied()).collect()
+        };
+        let runs = [
+            line(&["mirror", "list"]),
+            line(&["mirror", "list", "--json", "remote_name,interval"]),
+            line(&["mirror", "list", "--jq", ".[].remote_address"]),
+            line(&["mirror", "list", "--json"]),
+            vec!["mirror", "list", "-R", "them/empty"],
+            vec!["mirror", "list", "-R", "them/empty", "--json", "remote_name"],
+            line(&["mirror", "status"]),
+            line(&["mirror", "status", "--json", "remote_name"]),
+            line(&["mirror", "status", "--jq", "length"]),
+            line(&["mirror", "status", "--json"]),
+            line(&["mirror", "add", "https://elsewhere.test/r.git"]),
+            line(&["mirror", "add", "https://elsewhere.test/r.git", "--json", "remote_name"]),
+            line(&["mirror", "add", "https://elsewhere.test/r.git", "--jq", ".interval"]),
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        insta::assert_snapshot!(t::output_report(
+            &runs,
+            &Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo
+        ));
+    }
+}
