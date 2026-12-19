@@ -1,5 +1,6 @@
 ---
 source: crates/gea/tests/cli.rs
+assertion_line: 802
 expression: help
 ---
 Clone a repository locally, wiring up `upstream` for a fork
@@ -21,6 +22,9 @@ Options:
           Name for the remote added for a fork's parent
           
           [default: upstream]
+
+      --no-upstream
+          Leave a fork's parent out: no remote for it, and the fork stays the base for gea commands
 
       --ssh
           Clone over SSH instead of HTTPS
