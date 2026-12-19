@@ -106,7 +106,7 @@ impl Filter {
             return Scan::Stop;
         }
         if let (Some(until), Some(created)) = (self.until, created)
-            && created > until.as_jiff()
+            && created >= until.as_jiff()
         {
             return Scan::Skip;
         }
@@ -427,7 +427,8 @@ mod tests {
         assert_eq!(ids(&found), [500, 499, 498, 497]);
         assert_eq!(testing::page_requests(&fake, RUNS), ["page=1 limit=50"]);
 
-        // `--until` skips the newest instead.
+        // `--until` skips the newest instead, and is exclusive: run 498, created at 10:00 on
+        // the dot, is not before 10:00. So `--until <date>` ends with the day before it.
         let until = "2026-09-10T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let filter = Filter {
             since: Some(Timestamp::from_jiff(since)),
@@ -438,7 +439,7 @@ mod tests {
             fetch_runs(&testing::api(runs_route(500)), &slug(), &filter, window(None, None, false))
                 .await
                 .unwrap();
-        assert_eq!(ids(&found), [498, 497]);
+        assert_eq!(ids(&found), [497]);
     }
 
     /// Bug this prevents: a run with no creation time slipping past `--since` and `--until`.

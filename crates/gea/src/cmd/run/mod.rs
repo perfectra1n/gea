@@ -197,7 +197,8 @@ pub struct ListArgs {
     /// Only runs created at or after this: a date, an RFC 3339 instant, or a duration ago (`24h`)
     #[arg(long, value_name = "WHEN")]
     pub since: Option<TimeBound>,
-    /// Only runs created at or before this: a date, an RFC 3339 instant, or a duration ago
+    /// Only runs created before this point, same formats as --since; a date means its start, so
+    /// `--until 2026-09-10` ends with the 9th
     #[arg(long, value_name = "WHEN")]
     pub until: Option<TimeBound>,
 }
