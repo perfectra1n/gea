@@ -200,12 +200,14 @@ fn section(text: &str) -> FileDiff<'_> {
         } else if let Some(p) = line.strip_prefix("copy to ") {
             new_path = unquoted(p);
         } else if let Some(p) = line.strip_prefix("--- ") {
+            let p = marker(p);
             if p != "/dev/null" {
-                old_path = strip_side(unquoted(p), "a/");
+                old_path = strip_side(p, "a/");
             }
         } else if let Some(p) = line.strip_prefix("+++ ") {
+            let p = marker(p);
             if p != "/dev/null" {
-                new_path = strip_side(unquoted(p), "b/");
+                new_path = strip_side(p, "b/");
             }
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
             file.binary = true;
@@ -265,6 +267,15 @@ fn quoted_token(text: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+/// A `---`/`+++` path through [`marker_path`], borrowed when it needs nothing done.
+fn marker(p: &str) -> Cow<'_, str> {
+    if p.ends_with('\t') || p.starts_with('"') {
+        Cow::Owned(marker_path(p))
+    } else {
+        Cow::Borrowed(p)
+    }
 }
 
 /// A path as git wrote it, unquoted with [`unquote_path`] when quoted, borrowed otherwise.
@@ -756,8 +767,8 @@ diff --git a/logo.png b/logo.png
 index 1..2 100644
 Binary files a/logo.png and b/logo.png differ
 diff --git a/with space.txt b/with space.txt
---- a/with space.txt
-+++ b/with space.txt
+--- a/with space.txt\t
++++ b/with space.txt\t
 @@ -1 +1 @@
 --- a line that looks like a header
 +++ and one more
@@ -875,5 +886,16 @@ diff --git a/with space.txt b/with space.txt
         assert_eq!((old.as_ref(), new.as_ref()), ("plain", "café"));
         let (old, new) = header_paths("a/src/x.rs b/src/x.rs");
         assert_eq!((old.as_ref(), new.as_ref()), ("src/x.rs", "src/x.rs"));
+    }
+
+    /// A quoted path with a space, as git writes it: quoted, then the tab.
+    #[test]
+    fn a_quoted_marker_path_with_a_space_is_read_whole() {
+        let diff = "diff --git \"a/caf\\303\\251 x.txt\" \"b/caf\\303\\251 x.txt\"\n\
+                    --- \"a/caf\\303\\251 x.txt\"\t\n\
+                    +++ \"b/caf\\303\\251 x.txt\"\t\n\
+                    @@ -1 +1 @@\n-a\n+b\n";
+        let f = &files(diff)[0];
+        assert_eq!((f.old_path.as_ref(), f.new_path.as_ref()), ("café x.txt", "café x.txt"));
     }
 }
