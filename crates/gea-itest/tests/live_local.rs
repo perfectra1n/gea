@@ -895,6 +895,34 @@ fn a_stored_configuration_value_survives_the_file_and_reaches_a_live_command() {
     );
 }
 
+/// `config path` names the files the other `config` leaves really read and write, and
+/// `config get --show-source` says which one a value came from.
+#[test]
+fn config_path_names_the_files_in_use() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["config path", "config get"]);
+
+    let cfg = Config::new("config-path");
+    let env = cfg.env();
+    let run = inst.gea_env(Path::new("."), &env, ["config", "path", "--json", "config,hosts"]);
+    run.assert_ok("gea config path --json");
+    let doc = run.json();
+    let config_file = cfg.dir.join("config.toml");
+    assert_eq!(doc["config"].as_str(), config_file.to_str(), "{}", run.stdout);
+    assert_eq!(doc["hosts"].as_str(), cfg.dir.join("hosts.toml").to_str(), "{}", run.stdout);
+    assert!(!cfg.exists("config.toml"), "config path must not create the file it names");
+
+    inst.gea_env(Path::new("."), &env, ["config", "set", "editor", "hx"])
+        .assert_ok("gea config set editor");
+    assert!(config_file.exists(), "config set wrote somewhere other than config path said");
+    let shown = inst.gea_env(Path::new("."), &env, ["config", "get", "editor", "--show-source"]);
+    shown.assert_ok("gea config get editor --show-source");
+    assert_eq!(shown.stdout, "hx\tconfig\n");
+    let unset = inst.gea_env(Path::new("."), &env, ["config", "get", "prompt", "--show-source"]);
+    unset.assert_ok("gea config get prompt --show-source");
+    assert_eq!(unset.stdout, "enabled\tdefault\n");
+}
+
 // ------------------------------------------------------------------------------------- alias
 
 /// The claim the whole alias feature makes: `gea alias set X '<command>'` then `gea X` runs that

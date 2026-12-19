@@ -147,6 +147,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("completion"),
     Reads::only("config get"),
     Reads::only("config list"),
+    Reads::only("config path"),
     Reads::only("deploy-key list"),
     Reads::only("deploy-key view"),
     // A hidden spelling that only explains why there is no delete, then fails.

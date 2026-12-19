@@ -520,12 +520,14 @@ impl Config {
     /// otherwise the documented default. This is what `gea config list` prints, and the
     /// reason it shows defaults is that "what is my editor?" is the actual question.
     pub fn list(&self, host: Option<&str>) -> Vec<(&'static str, String)> {
-        KEYS.iter()
-            .map(|&k| {
-                let v = self.lookup(host, k).map(render_scalar).unwrap_or_else(|| default_for(k));
-                (k, v)
-            })
-            .collect()
+        PrefKey::ALL.iter().map(|&k| (k.as_str(), self.effective(host, k))).collect()
+    }
+
+    /// `key`'s **effective** value: the stored value (a per-host override first), otherwise the
+    /// documented default. One row of [`Config::list`].
+    pub fn effective(&self, host: Option<&str>, key: PrefKey) -> String {
+        let k = key.as_str();
+        self.lookup(host, k).map(render_scalar).unwrap_or_else(|| default_for(k))
     }
 
     /// Keys present in the file that this build does not recognise. The caller warns; we do

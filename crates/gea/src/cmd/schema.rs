@@ -59,6 +59,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("ci status", FieldTable::Model(f::FIELDS_ACTION_WORKFLOW_RUN)),
     ("config get", FieldTable::Local(super::config::FIELDS)),
     ("config list", FieldTable::Local(super::config::FIELDS)),
+    ("config path", FieldTable::Local(super::config::PATH_FIELDS)),
     ("deploy-key add", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
     ("deploy-key list", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
     ("deploy-key view", FieldTable::Model(f::FIELDS_DEPLOY_KEY)),
