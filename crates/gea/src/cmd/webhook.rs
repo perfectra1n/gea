@@ -57,6 +57,33 @@
 //! strings (see `gitea_core::capabilities`). Requiring the choice is correct on both: an
 //! explicit value or an explicit clear means the same thing to old and new servers, and only
 //! "leave it out" differs.
+//!
+//! # `edit` cannot change the signing secret
+//!
+//! Gitea reads a hook's secret only when the hook is created: `addHook` stores
+//! `Secret: form.Config["secret"]` (`routers/api/v1/utils/hook.go` at v28.4.0, line 225), and
+//! `editHook` (same file, lines 346–411) reads `url`, `content_type` and Slack's `channel` from
+//! the config and nothing else, so a `secret` in an edit's config is dropped without a word.
+//! `edit` therefore refuses `--secret-file` and `-f secret=…` before any request rather than
+//! report a change that did not happen; the way to a new secret is to delete the hook and create
+//! it again.
+//!
+//! # Names
+//!
+//! `--name` sets the hook's name. On edit Gitea applies it only when the field is present
+//! (`if form.Name != nil { w.Name = strings.TrimSpace(*form.Name) }`, hook.go lines 402–404;
+//! `EditHookOption.Name` is a `*string`, `modules/structs/hook.go` line 88), so an edit without
+//! `--name` leaves the name alone by omitting the field, and `--name ""` clears it. Both create
+//! and edit cap it at 255 characters (`binding:"MaxSize(255)"`).
+//!
+//! # Delivery URLs are credentials
+//!
+//! A receiver's URL often is its credential: Slack's `/services/T…/B…/<token>`, Discord's
+//! `/api/webhooks/<id>/<token>`, a `?token=` query, a `user:password@` prefix. The human views
+//! (`list`, `view`, and what `create` and `edit` print) show it with the userinfo dropped, any
+//! query as `?…`, and for the adapters whose path carries a token (slack, discord, telegram,
+//! msteams, feishu) the path as `/…`. `view --reveal-url` shows it whole. `--json` is the API's
+//! document and keeps the URL as the server sent it.
 
 use std::collections::BTreeMap;
 
@@ -67,9 +94,13 @@ use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
-use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
+use gitea_core::http::redact;
+
+use crate::args::{HookContentType, OwnerScope, Refusal, YesArg, open_enum};
+use crate::cmd::support::interact::{self, Ask, InDryRun, Needed, SecretAsk, SecretSource};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit};
+use crate::cmd::support::value_file;
+use crate::cmd::support::{self, Compare, Emit, FieldTable, FileArg, Prepared, SetEdit, Shape};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -130,6 +161,9 @@ pub struct OneArgs {
     /// The webhook's numeric id, as shown by `gea webhook list`
     #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
+    /// Show the delivery URL whole instead of redacted
+    #[arg(long = "reveal-url")]
+    pub reveal_url: bool,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -181,6 +215,22 @@ pub struct CreateArgs {
     #[arg(long, value_name = "HEADER")]
     pub authorization_header: Option<String>,
 
+    /// Read the Authorization header value from a file; '-' reads stdin
+    #[arg(
+        long = "authorization-header-file",
+        value_name = "FILE",
+        conflicts_with = "authorization_header"
+    )]
+    pub authorization_header_file: Option<FileArg>,
+
+    /// Read the signing secret from a file; '-' reads stdin
+    #[arg(long = "secret-file", value_name = "FILE")]
+    pub secret_file: Option<FileArg>,
+
+    /// A name for the hook, shown in the web UI (at most 255 characters)
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<HookName>,
+
     /// Any other configuration key: -f secret=hunter2. Repeatable, and passed through
     /// unvalidated because the API models the config as an untyped object.
     #[arg(short = 'f', long = "field", value_name = "KEY=VALUE")]
@@ -229,6 +279,22 @@ pub struct EditArgs {
     #[arg(long, conflicts_with = "authorization_header")]
     pub clear_authorization: bool,
 
+    /// Read the Authorization header value from a file; '-' reads stdin
+    #[arg(
+        long = "authorization-header-file",
+        value_name = "FILE",
+        conflicts_with_all = ["authorization_header", "clear_authorization"]
+    )]
+    pub authorization_header_file: Option<FileArg>,
+
+    /// Refused: Gitea cannot change a hook's signing secret. Accepted only to say so
+    #[arg(long = "secret-file", value_name = "FILE", hide = true)]
+    pub secret_file: Option<FileArg>,
+
+    /// Rename the hook; "" removes its name. Left alone when omitted
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<HookName>,
+
     /// Set a configuration key; repeatable
     #[arg(short = 'f', long = "field", value_name = "KEY=VALUE")]
     pub field: Vec<String>,
@@ -265,14 +331,23 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // Parsed before the runtime exists, so `-f nonsense` or a contradictory `--add-event` /
-    // `--remove-event` pair is a usage error rather than "no Gitea host is set up yet".
-    let config = match &args.command {
-        Cmd::Create(a) => config_from(&a.field)?,
+    // `--remove-event` pair is a usage error rather than "no Gitea host is set up yet". The
+    // secret and header files are read here too, so a missing file or a second `-` stops the
+    // command before any credential is looked up; a dry run reads neither (see `secret_file`).
+    let (config, header_file) = match &args.command {
+        Cmd::Create(a) => create_config(a)?,
         Cmd::Edit(a) => {
             SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
-            config_from(&a.field)?
+            let config = config_from(&a.field)?;
+            refuse_secret_on_edit(&config, a.secret_file.as_ref())?;
+            let header = a
+                .authorization_header_file
+                .as_ref()
+                .map(|f| secret_file("--authorization-header-file", f))
+                .transpose()?;
+            (config, header)
         }
-        Cmd::List(_) | Cmd::View(_) | Cmd::Delete(_) | Cmd::Test(_) => BTreeMap::new(),
+        Cmd::List(_) | Cmd::View(_) | Cmd::Delete(_) | Cmd::Test(_) => (BTreeMap::new(), None),
     };
 
     crate::runtime::block_on(async move {
@@ -288,15 +363,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::View(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
                 let hook = get(&api, &target, a.id).await?;
-                emit.one(&hook, |t| detail(t, &hook))
+                let url = if a.reveal_url { Url::Whole } else { Url::Redacted };
+                emit.one(&hook, |t| detail(t, &hook, url))
             }
             Cmd::Create(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
-                create(&api, &target, a, config, &mut emit).await
+                history_notes(rt.term(), a.authorization_header.is_some(), &config, &a.field);
+                create(&api, &target, a, config, header_file, &mut emit).await
             }
             Cmd::Edit(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
-                let auth = authorization_for_edit(a, support::can_prompt(&rt))?;
+                history_notes(rt.term(), a.authorization_header.is_some(), &config, &a.field);
+                let auth = authorization_for_edit(a, header_file, support::can_prompt(&rt))?;
                 let ask = || {
                     use support::interact::Needed;
                     prompt_authorization(
@@ -382,7 +460,7 @@ async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut E
             table.row([
                 h.id.to_string(),
                 h.r#type.clone(),
-                hook_url(h),
+                redacted_url(&hook_url(h), &h.r#type),
                 h.events.join(","),
                 if h.active { "active" } else { "inactive" }.to_owned(),
             ]);
@@ -417,6 +495,7 @@ async fn create(
     target: &OwnerScope,
     args: &CreateArgs,
     mut config: BTreeMap<String, String>,
+    header_file: Option<String>,
     emit: &mut Emit,
 ) -> Result<()> {
     // `-f url=…` loses to `--url`, and both are recorded in the same map, because the server
@@ -428,11 +507,11 @@ async fn create(
 
     let body = CreateHookOption {
         active: Some(!args.inactive),
-        authorization_header: args.authorization_header.clone(),
+        authorization_header: header_file.or_else(|| args.authorization_header.clone()),
         branch_filter: args.branch_filter.clone(),
         config,
         events: Some(events),
-        name: None,
+        name: args.name.as_ref().map(|n| n.as_str().to_owned()),
         r#type: args.kind.clone(),
     };
 
@@ -445,7 +524,7 @@ async fn create(
         OwnerScope::Global => api.admin().create_hook(&body).await?,
     };
     emit.done(&format!("created webhook {} on {}", hook.id, target));
-    emit.one(&hook, |t| detail(t, &hook))
+    emit.one(&hook, |t| detail(t, &hook, Url::Redacted))
 }
 
 /// Read, modify, write — and that is not an optimization, it is the only correct shape.
@@ -501,7 +580,9 @@ async fn edit(
         branch_filter: Some(args.branch_filter.clone().unwrap_or(current.branch_filter)),
         config: Some(merged),
         events: Some(events),
-        name: None,
+        // Absent means "leave the name alone" to Gitea (see the module docs), so it is sent only
+        // when `--name` was given.
+        name: args.name.as_ref().map(|n| n.as_str().to_owned()),
     };
 
     let hook = match target {
@@ -513,7 +594,7 @@ async fn edit(
         OwnerScope::Global => api.admin().edit_hook(args.id.get(), &body).await?,
     };
     emit.done(&format!("updated webhook {}", hook.id));
-    emit.one(&hook, |t| detail(t, &hook))
+    emit.one(&hook, |t| detail(t, &hook, Url::Redacted))
 }
 
 // ------------------------------------------------------------------------------------ helpers
@@ -552,19 +633,25 @@ enum AuthChoice {
     Ask,
 }
 
-/// Decide the header before any request: from the flags, else at a prompt (after the hook has
-/// been fetched), else refuse.
+/// Decide the header before any request: from the flags (`from_file` is
+/// `--authorization-header-file`'s content, read before the runtime), else at a prompt (after
+/// the hook has been fetched), else refuse.
 ///
 /// Refusing is what keeps a script that only meant to change the URL from silently removing the
-/// credential a receiver checks. Exit 2, naming both flags.
-fn authorization_for_edit(args: &EditArgs, may_prompt: bool) -> Result<AuthChoice> {
-    match (&args.authorization_header, args.clear_authorization) {
-        (Some(value), _) => Ok(AuthChoice::Decided(EditAuthorization::Send(value.clone()))),
+/// credential a receiver checks. Exit 2, naming the flags.
+fn authorization_for_edit(
+    args: &EditArgs,
+    from_file: Option<String>,
+    may_prompt: bool,
+) -> Result<AuthChoice> {
+    match (from_file.or_else(|| args.authorization_header.clone()), args.clear_authorization) {
+        (Some(value), _) => Ok(AuthChoice::Decided(EditAuthorization::Send(value))),
         (None, true) => Ok(AuthChoice::Decided(EditAuthorization::Clear)),
         (None, false) if may_prompt => Ok(AuthChoice::Ask),
         (None, false) => Err(support::usage(
             "editing a webhook clears its Authorization header unless you re-send it; pass \
-             --authorization-header to keep one, or --clear-authorization if the hook has none",
+             --authorization-header or --authorization-header-file to keep one, or \
+             --clear-authorization if the hook has none",
         )),
     }
 }
@@ -610,15 +697,167 @@ fn config_from(pairs: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
+/// `create`'s config map and the header file's value: `-f` pairs, plus `--secret-file` as the
+/// `secret` key. Both spelling a secret is a contradiction, refused rather than one winning.
+fn create_config(args: &CreateArgs) -> Result<(BTreeMap<String, String>, Option<String>)> {
+    value_file::one_stdin(&[
+        ("--secret-file", args.secret_file.as_ref()),
+        ("--authorization-header-file", args.authorization_header_file.as_ref()),
+    ])?;
+    let mut config = config_from(&args.field)?;
+    if let Some(file) = &args.secret_file {
+        if config.contains_key(SECRET) {
+            return Err(support::usage(
+                "--secret-file and -f secret=… both set the signing secret; pass one of them",
+            ));
+        }
+        config.insert(SECRET.to_owned(), secret_file("--secret-file", file)?);
+    }
+    let header = args
+        .authorization_header_file
+        .as_ref()
+        .map(|f| secret_file("--authorization-header-file", f))
+        .transpose()?;
+    Ok((config, header))
+}
+
+/// The config key Gitea reads the signing secret from, on create only.
+const SECRET: &str = "secret";
+
+/// D7: Gitea's `editHook` never reads `config.secret` (see the module docs), so an edit that
+/// carries one would report success and change nothing. Refused before any request.
+fn refuse_secret_on_edit(config: &BTreeMap<String, String>, file: Option<&FileArg>) -> Result<()> {
+    if file.is_none() && !config.contains_key(SECRET) {
+        return Ok(());
+    }
+    Err(support::usage(
+        "Gitea cannot change a hook's signing secret; delete and recreate the hook \
+         (`gea webhook delete ID` then `gea webhook create … --secret-file FILE`)",
+    ))
+}
+
+/// A secret named by a file flag, shaped as a token is (one trailing newline dropped). Under a
+/// dry run nothing is read and the redaction mask stands in: the request it would travel in is
+/// withheld anyway.
+fn secret_file(flag: &'static str, file: &FileArg) -> Result<String> {
+    interact::read_secret(
+        Some(SecretSource::File { flag, file, shape: Shape::TrimNewline }),
+        &SecretAsk {
+            may_prompt: false,
+            needed: Needed::Flag(flag),
+            prompt: flag,
+            missing: flag,
+            piped: Shape::TrimNewline,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Mask,
+        },
+    )
+}
+
+/// The shell-history note for a secret typed on the command line, as `secret set -b` gives.
+fn history_notes(
+    term: &crate::output::Term,
+    inline_header: bool,
+    config: &BTreeMap<String, String>,
+    fields: &[String],
+) {
+    if inline_header {
+        support::note(
+            term,
+            "note: --authorization-header puts the credential in your shell history; prefer \
+             --authorization-header-file",
+        );
+    }
+    let typed_secret =
+        fields.iter().any(|f| f.split_once('=').is_some_and(|(k, _)| k.trim() == SECRET));
+    if typed_secret && config.contains_key(SECRET) {
+        support::note(
+            term,
+            "note: -f secret=… puts the secret in your shell history; prefer --secret-file",
+        );
+    }
+}
+
+/// A hook's name: at most 255 characters, as Gitea's `MaxSize(255)` binding counts them. An
+/// empty name is allowed: on `edit` it removes the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookName(String);
+
+impl HookName {
+    /// The name as typed.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for HookName {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        let chars = s.chars().count();
+        if chars > 255 {
+            return Err(Refusal::new(format!(
+                "a webhook name is at most 255 characters; this one has {chars}"
+            )));
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
 /// The delivery URL, which lives in the untyped config map rather than in a typed field.
 fn hook_url(h: &Hook) -> String {
     h.config.get("url").cloned().unwrap_or_default()
 }
 
-fn detail(table: &mut crate::output::Table, h: &Hook) {
+/// Whether a human view shows the delivery URL whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Url {
+    Redacted,
+    Whole,
+}
+
+/// The adapters whose delivery URL path carries an access token.
+const TOKEN_PATHS: &[&str] = &["slack", "discord", "telegram", "msteams", "feishu"];
+
+/// The delivery URL as humans see it (see the module docs): no userinfo, a query as `?…`, and a
+/// token-bearing adapter's path as `/…`. Parsed by hand, as `redact::url` is, so a URL that does
+/// not parse is hidden rather than shown with whatever it carries.
+pub(crate) fn redacted_url(raw: &str, kind: &str) -> String {
+    const HIDDEN: &str = "(unparseable URL hidden)";
+    if !redact::is_single_url(raw) {
+        return if raw.is_empty() { String::new() } else { HIDDEN.to_owned() };
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else { return HIDDEN.to_owned() };
+    let (rest, _fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let (rest, query) = match rest.split_once('?') {
+        Some((before, query)) => (before, Some(query)),
+        None => (rest, None),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if host.is_empty() {
+        return HIDDEN.to_owned();
+    }
+    let path =
+        if TOKEN_PATHS.contains(&kind) && !path.is_empty() && path != "/" { "/…" } else { path };
+    let query = if query.is_some_and(|q| !q.is_empty()) { "?…" } else { "" };
+    format!("{scheme}://{host}{path}{query}")
+}
+
+fn detail(table: &mut crate::output::Table, h: &Hook, url: Url) {
+    let shown = match url {
+        Url::Redacted => redacted_url(&hook_url(h), &h.r#type),
+        Url::Whole => hook_url(h),
+    };
     table.row(["id".to_owned(), h.id.to_string()]);
+    if !h.name.is_empty() {
+        table.row(["name".to_owned(), h.name.clone()]);
+    }
     table.row(["type".to_owned(), h.r#type.clone()]);
-    table.row(["url".to_owned(), hook_url(h)]);
+    table.row(["url".to_owned(), shown]);
     table.row(["active".to_owned(), h.active.to_string()]);
     table.row(["events".to_owned(), h.events.join(",")]);
     if !h.branch_filter.is_empty() {
@@ -705,6 +944,9 @@ mod tests {
             content_type: "json".into(),
             branch_filter: None,
             authorization_header: None,
+            authorization_header_file: None,
+            secret_file: None,
+            name: None,
             field: Vec::new(),
             inactive: false,
             scope: scope(None, false, false),
@@ -717,7 +959,7 @@ mod tests {
             &crate::output::Term::piped(),
             &buf,
         );
-        create(&api, &repo_target(), &args, BTreeMap::new(), &mut emit).await.unwrap();
+        create(&api, &repo_target(), &args, BTreeMap::new(), None, &mut emit).await.unwrap();
 
         let body: serde_json::Value =
             serde_json::from_str(&fake.calls()[0].body_str()).expect("a JSON body");
@@ -746,6 +988,9 @@ mod tests {
             content_type: "json".into(),
             branch_filter: None,
             authorization_header: None,
+            authorization_header_file: None,
+            secret_file: None,
+            name: None,
             field: vec!["url=https://ignored.example".into(), "secret=hunter2".into()],
             inactive: true,
             scope: scope(None, true, false),
@@ -759,7 +1004,7 @@ mod tests {
             &buf,
         );
         let config = config_from(&args.field).unwrap();
-        create(&api, &OwnerScope::Me, &args, config, &mut emit).await.unwrap();
+        create(&api, &OwnerScope::Me, &args, config, None, &mut emit).await.unwrap();
 
         let body: serde_json::Value = serde_json::from_str(&fake.calls()[0].body_str()).unwrap();
         assert_eq!(body["config"]["url"], serde_json::json!("https://real.example/hook"));
@@ -802,6 +1047,9 @@ mod tests {
             branch_filter: None,
             authorization_header: None,
             clear_authorization: false,
+            authorization_header_file: None,
+            secret_file: None,
+            name: None,
             field: Vec::new(),
             active: false,
             inactive: false,
@@ -863,6 +1111,9 @@ mod tests {
             branch_filter: None,
             authorization_header: authorization_header.map(str::to_owned),
             clear_authorization,
+            authorization_header_file: None,
+            secret_file: None,
+            name: None,
             field: Vec::new(),
             active: false,
             inactive: false,
@@ -885,7 +1136,7 @@ mod tests {
             Canned::json(200, r#"{"id":4,"active":true}"#),
         ));
         let api = testing::api(fake.clone());
-        let auth = authorization_for_edit(args, false).expect("an auth choice was given");
+        let auth = authorization_for_edit(args, None, false).expect("an auth choice was given");
         let globals = GlobalOpts::default();
         let buf = crate::output::capture::Buffer::default();
         let mut emit = testing::emit_into(
@@ -905,7 +1156,7 @@ mod tests {
     /// returns the header. With no flag and nobody to ask, refuse — before any request.
     #[test]
     fn edit_without_auth_choice_refuses_before_any_request() {
-        let err = authorization_for_edit(&url_only_edit(None, false), false)
+        let err = authorization_for_edit(&url_only_edit(None, false), None, false)
             .expect_err("no flag and no prompt");
         assert!(matches!(err.kind(), ErrorKind::Usage(_)), "{err:?}");
         assert_eq!(err.exit_code(), 2);
@@ -1029,6 +1280,274 @@ mod tests {
             "{err}"
         );
         assert_eq!(fake.call_count(), 0, "sent {:?}", fake.calls());
+    }
+}
+
+/// Names, secret and header files, the secret-on-edit refusal, and URL redaction.
+#[cfg(test)]
+mod files_names_and_urls {
+    use std::sync::Arc;
+
+    use gitea_core::http::FakeTransport;
+    use gitea_core::http::transport::Canned;
+
+    use super::*;
+    use crate::cmd::support::testing as t;
+
+    const HOOK: &str = r#"{"id":4,"type":"gitea","name":"ci","active":true,"events":["push"],
+        "config":{"url":"https://user:pw@ci.test/hook?token=abc","content_type":"json"}}"#;
+
+    fn forge() -> Arc<FakeTransport> {
+        let fake =
+            t::on(t::transport(), "POST", "/api/v1/repos/o/r/hooks", Canned::json(201, HOOK));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/hooks", t::one_page(&format!("[{HOOK}]")));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK));
+        Arc::new(t::on(fake, "PATCH", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK)))
+    }
+
+    fn file(dir: &tempfile::TempDir, name: &str, contents: &str) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.display().to_string()
+    }
+
+    fn sent(fake: &FakeTransport, method: &str) -> Vec<serde_json::Value> {
+        fake.calls()
+            .into_iter()
+            .filter(|c| c.method.as_str() == method)
+            .map(|c| serde_json::from_str(&c.body_str()).expect("a JSON body"))
+            .collect()
+    }
+
+    #[test]
+    fn redacted_url_drops_what_can_be_a_credential() {
+        let cases = [
+            ("https://user:pw@example.com/hook?token=abc", "gitea", "https://example.com/hook?…"),
+            ("https://TOKEN@example.com/hook", "gitea", "https://example.com/hook"),
+            ("https://hooks.slack.com/services/T0/B0/secret", "slack", "https://hooks.slack.com/…"),
+            ("https://discord.com/api/webhooks/1/tok", "discord", "https://discord.com/…"),
+            ("https://ci.example/a/b", "gitea", "https://ci.example/a/b"),
+            ("https://hooks.slack.com/", "slack", "https://hooks.slack.com/"),
+            ("https://ci.example/hook?", "gitea", "https://ci.example/hook"),
+            ("https://ci.example/hook#frag", "gitea", "https://ci.example/hook"),
+            ("not a url", "gitea", "(unparseable URL hidden)"),
+            ("https://@/x", "gitea", "(unparseable URL hidden)"),
+            ("", "gitea", ""),
+        ];
+        for (raw, kind, want) in cases {
+            assert_eq!(redacted_url(raw, kind), want, "{raw} ({kind})");
+        }
+    }
+
+    /// Human output never shows the URL's credentials; `--reveal-url` and `--json` do.
+    #[test]
+    fn human_views_redact_and_reveal_url_and_json_do_not() {
+        let fake = forge();
+        let (r, out) = t::run_captured(&["webhook", "list"], fake.clone(), t::checkout);
+        r.unwrap();
+        assert!(out.contains("https://ci.test/hook?…"), "{out}");
+        assert!(!out.contains("pw") && !out.contains("abc"), "{out}");
+
+        let (r, out) = t::run_captured(&["webhook", "view", "4"], fake.clone(), t::checkout);
+        r.unwrap();
+        assert!(!out.contains("pw") && !out.contains("abc"), "{out}");
+        assert!(out.contains("ci"), "the name is shown: {out}");
+
+        let (r, out) =
+            t::run_captured(&["webhook", "view", "4", "--reveal-url"], fake.clone(), t::checkout);
+        r.unwrap();
+        assert!(out.contains("https://user:pw@ci.test/hook?token=abc"), "{out}");
+
+        let (r, out) =
+            t::run_captured(&["webhook", "view", "4", "--json", "config"], fake, t::checkout);
+        r.unwrap();
+        assert!(out.contains("https://user:pw@ci.test/hook?token=abc"), "{out}");
+    }
+
+    #[test]
+    fn secret_file_goes_into_config_secret_and_never_into_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = file(&dir, "secret", "s3cr3t-value\n");
+        let header = file(&dir, "header", "Bearer h3ad3r-value\n");
+        let fake = forge();
+        let (r, out) = t::run_captured(
+            &[
+                "webhook",
+                "create",
+                "--url",
+                "https://ci.test/hook",
+                "--secret-file",
+                &secret,
+                "--authorization-header-file",
+                &header,
+                "--name",
+                "ci",
+                "--debug",
+            ],
+            fake.clone(),
+            t::checkout,
+        );
+        r.unwrap();
+        let [body] = sent(&fake, "POST").try_into().expect("one POST");
+        assert_eq!(body["config"]["secret"], "s3cr3t-value", "one trailing newline dropped");
+        assert_eq!(body["authorization_header"], "Bearer h3ad3r-value");
+        assert_eq!(body["name"], "ci");
+        assert!(!out.contains("s3cr3t") && !out.contains("h3ad3r"), "{out}");
+    }
+
+    /// A dry run reads neither file and masks both fields in its report.
+    #[test]
+    fn a_dry_run_reads_no_secret_file() {
+        let fake = forge();
+        let err = t::run_argv(
+            &[
+                "webhook",
+                "create",
+                "--url",
+                "https://ci.test/hook",
+                "--secret-file",
+                "/nonexistent/gea/secret",
+                "--dry-run",
+            ],
+            fake.clone(),
+            t::checkout,
+        )
+        .expect_err("the in-process run ends at the withheld write");
+        // Reaching the write at all proves the missing file was never opened.
+        assert!(gitea_core::dry_run::withheld(&err), "{err:?}");
+        assert!(sent(&fake, "POST").is_empty());
+    }
+
+    #[test]
+    fn two_dashes_are_refused_before_any_request() {
+        let fake = forge();
+        let err = t::run_argv(
+            &[
+                "webhook",
+                "create",
+                "--url",
+                "https://ci.test/hook",
+                "--secret-file",
+                "-",
+                "--authorization-header-file",
+                "-",
+            ],
+            fake.clone(),
+            t::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("both read stdin"), "{err}");
+        assert!(t::requests(&fake).is_empty(), "{:?}", t::requests(&fake));
+    }
+
+    #[test]
+    fn a_secret_file_and_a_secret_field_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = file(&dir, "secret", "x");
+        let fake = forge();
+        let err = t::run_argv(
+            &[
+                "webhook",
+                "create",
+                "--url",
+                "https://ci.test/hook",
+                "--secret-file",
+                &secret,
+                "-f",
+                "secret=y",
+            ],
+            fake.clone(),
+            t::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(t::requests(&fake).is_empty());
+    }
+
+    /// D7: Gitea's `editHook` ignores `config.secret`, so an edit carrying one is refused rather
+    /// than reported as done. Nothing is sent, not even the GET.
+    #[test]
+    fn edit_with_secret_is_refused_naming_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = file(&dir, "secret", "x");
+        for extra in [["--secret-file", secret.as_str()], ["-f", "secret=x"]] {
+            let fake = forge();
+            let mut argv = vec!["webhook", "edit", "4", "--clear-authorization"];
+            argv.extend(extra);
+            let err = t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{argv:?}");
+            assert!(err.to_string().contains("recreate"), "{err}");
+            assert!(t::requests(&fake).is_empty(), "{argv:?}: {:?}", t::requests(&fake));
+        }
+    }
+
+    #[test]
+    fn authorization_header_file_satisfies_the_edit_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = file(&dir, "header", "Bearer from-file\n");
+        let fake = forge();
+        t::run_argv(
+            &["webhook", "edit", "4", "--authorization-header-file", &header, "--active"],
+            fake.clone(),
+            t::checkout,
+        )
+        .unwrap();
+        let [patch] = sent(&fake, "PATCH").try_into().expect("one PATCH");
+        assert_eq!(patch["authorization_header"], "Bearer from-file");
+    }
+
+    #[test]
+    fn the_header_file_conflicts_with_the_other_two_decisions() {
+        use clap::Parser as _;
+        #[derive(Debug, clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: EditArgs,
+        }
+        for other in [["--authorization-header", "x"], ["--clear-authorization", "--active"]] {
+            let mut argv = vec!["gea", "4", "--authorization-header-file", "f"];
+            argv.extend(other);
+            let err = Harness::try_parse_from(argv).expect_err("contradictory");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    /// Gitea applies an edit's name only when the field is present, so an edit without `--name`
+    /// must omit it (keeping the name), and `--name ""` must send it empty (clearing it).
+    #[test]
+    fn name_is_sent_on_create_and_kept_on_edit() {
+        let fake = forge();
+        t::run_argv(
+            &["webhook", "create", "--url", "https://ci.test/hook", "--name", "ci"],
+            fake.clone(),
+            t::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake, "POST")[0]["name"], "ci");
+
+        let fake = forge();
+        t::run_argv(&["webhook", "edit", "4", "--clear-authorization"], fake.clone(), t::checkout)
+            .unwrap();
+        let [patch] = sent(&fake, "PATCH").try_into().expect("one PATCH");
+        assert!(patch.get("name").is_none(), "an omitted --name must not be sent: {patch}");
+
+        let fake = forge();
+        t::run_argv(
+            &["webhook", "edit", "4", "--clear-authorization", "--name", ""],
+            fake.clone(),
+            t::checkout,
+        )
+        .unwrap();
+        let [patch] = sent(&fake, "PATCH").try_into().expect("one PATCH");
+        assert_eq!(patch["name"], "");
+    }
+
+    #[test]
+    fn a_name_over_255_characters_is_refused() {
+        assert!("é".repeat(255).parse::<HookName>().is_ok(), "counted in characters");
+        let err = "x".repeat(256).parse::<HookName>().unwrap_err();
+        assert!(err.to_string().contains("255"), "{err}");
     }
 }
 

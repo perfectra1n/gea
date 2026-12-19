@@ -1614,7 +1614,7 @@ mod whole_package {
             .collect()
     }
 
-    fn upload_argv<'a>(files: &'a [String]) -> Vec<&'a str> {
+    fn upload_argv(files: &[String]) -> Vec<&str> {
         let mut argv = vec!["package", "upload", "tool", "1.0"];
         argv.extend(files.iter().map(String::as_str));
         argv.extend(["--owner", "acme"]);

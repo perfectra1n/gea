@@ -1517,6 +1517,97 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
     assert_eq!(code, 404, "the hook survived its own deletion");
 }
 
+/// A hook named and given its secret and Authorization header from files, then shown with its
+/// URL's credentials redacted for humans and whole for `--reveal-url` and `--json`; and an edit
+/// that carries a secret refused, because Gitea's `editHook` ignores it.
+#[test]
+fn a_webhook_takes_its_name_and_secrets_from_files_and_hides_its_url_from_humans() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["webhook create", "webhook edit", "webhook view", "webhook list"]);
+    let repo = TestRepo::create_initialized(inst, "hookfiles");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let secret = dir.path().join("secret");
+    let header = dir.path().join("header");
+    std::fs::write(&secret, "itest-signing-secret\n").expect("write the secret");
+    std::fs::write(&header, "Bearer itest-header\n").expect("write the header");
+    let (secret, header) = (secret.display().to_string(), header.display().to_string());
+    let url = "https://user:pw@example.invalid/hook?token=abc";
+
+    let made = inst.gea([
+        "webhook",
+        "create",
+        "--url",
+        url,
+        "--name",
+        "ci",
+        "--secret-file",
+        &secret,
+        "--authorization-header-file",
+        &header,
+        "-R",
+        &repo.slug(),
+        "--json",
+        "id",
+    ]);
+    made.assert_ok("gea webhook create with --name and the two files");
+    let id = made.json()["id"].as_u64().expect("a hook has an id").to_string();
+
+    let listed = inst.gea(["webhook", "list", "-R", &repo.slug()]);
+    listed.assert_ok("gea webhook list");
+    assert!(listed.stdout.contains("https://example.invalid/hook?…"), "{}", listed.stdout);
+    assert!(
+        !listed.stdout.contains("pw") && !listed.stdout.contains("abc"),
+        "the list shows the URL's credentials: {}",
+        listed.stdout
+    );
+
+    let viewed = inst.gea(["webhook", "view", &id, "-R", &repo.slug()]);
+    viewed.assert_ok("gea webhook view");
+    assert!(!viewed.stdout.contains("abc"), "{}", viewed.stdout);
+    inst.gea(["webhook", "view", &id, "-R", &repo.slug(), "--reveal-url"])
+        .assert_ok("gea webhook view --reveal-url")
+        .assert_says(url);
+    let raw = inst.gea(["webhook", "view", &id, "-R", &repo.slug(), "--json", "config"]);
+    raw.assert_ok("gea webhook view --json config");
+    assert_eq!(raw.json()["config"]["url"], url, "--json keeps the API's value");
+
+    let (code, body) = repo.api("GET", &format!("hooks/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");
+    assert_eq!(hook["name"], "ci", "--name was not stored: {hook}");
+
+    inst.gea([
+        "webhook",
+        "edit",
+        &id,
+        "-R",
+        &repo.slug(),
+        "--authorization-header-file",
+        &header,
+        "--active",
+    ])
+    .assert_ok("gea webhook edit --authorization-header-file");
+    let (_, body) = repo.api("GET", &format!("hooks/{id}"), None);
+    let hook: serde_json::Value = serde_json::from_str(&body).expect("a hook");
+    assert_eq!(hook["name"], "ci", "an edit without --name changed the name: {hook}");
+
+    inst.gea([
+        "webhook",
+        "edit",
+        &id,
+        "-R",
+        &repo.slug(),
+        "--secret-file",
+        &secret,
+        "--clear-authorization",
+    ])
+    .assert_code(2, "gea webhook edit with a secret")
+    .assert_says("recreate");
+
+    inst.gea(["webhook", "delete", &id, "-R", &repo.slug(), "--yes"])
+        .assert_ok("gea webhook delete");
+}
+
 // ---------------------------------------------------------------------------- deploy keys
 
 /// `gea deploy-key` end to end, including the part the flag names invert.
