@@ -20,6 +20,7 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, FileArg, Shape, Shown};
 use crate::cmd::user::{ssh_key_body, ssh_key_table};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -103,8 +104,8 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
         support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
-            ("title".to_owned(), created.title.clone()),
-            ("fingerprint".to_owned(), created.fingerprint.clone()),
+            ("title".to_owned(), defang_line(&created.title)),
+            ("fingerprint".to_owned(), defang_line(&created.fingerprint)),
         ],
     )
 }
@@ -117,14 +118,18 @@ async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
     };
     support::confirm(
         args.yes,
-        support::Action::Fragment(&format!(
-            "delete SSH key {} (id {}) of {}",
-            key.title, key.id, args.username
-        )),
+        support::Action::Fragment(&format!("delete {}", describe(key, &args.username))),
     )?;
     api.admin().delete_user_public_key(&args.username, args.id.get()).await?;
-    emit.done(&format!("deleted SSH key {} (id {}) of {}", key.title, key.id, args.username));
+    emit.done(&format!("deleted {}", describe(key, &args.username)));
     Ok(())
+}
+
+/// "SSH key laptop (id 4) of ada", for the confirmation and the note. The title is the server's
+/// text, chosen by the key's owner, so it is defanged: an escape sequence in it must not reach
+/// the terminal that asks an administrator to confirm.
+fn describe(key: &PublicKey, username: &str) -> String {
+    format!("SSH key {} (id {}) of {username}", defang_line(&key.title), key.id)
 }
 
 /// An id that is not among the account's keys: refused before anything is deleted.
@@ -179,6 +184,20 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/keys/4").len(), 1);
+    }
+
+    /// **Security.** A key's title is chosen by its owner; an escape sequence in it must not
+    /// reach the administrator's terminal through the delete confirmation.
+    #[test]
+    fn a_key_title_with_escape_sequences_is_defanged_in_the_confirmation() {
+        let key = super::PublicKey {
+            id: gitea_core::types::ids::KeyId::new(4),
+            title: "lap\u{1b}]0;pwned\u{7}top\nforged".to_owned(),
+            ..Default::default()
+        };
+        let shown = super::describe(&key, "ada");
+        assert_eq!(shown, "SSH key lap^[]0;pwned^Gtop^Jforged (id 4) of ada");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
     }
 
     /// The key is read through the shared value-file reader, so `-` and a path behave as they do

@@ -76,7 +76,7 @@ async fn list(api: &Api, emit: &mut Emit, args: &ListArgs) -> Result<()> {
     emit.list(&badges, Shown::counted("badges"), |t| {
         t.headers(["SLUG", "DESCRIPTION", "IMAGE"]);
         for b in &badges {
-            t.row([b.slug.clone(), b.description.clone(), b.image_url.clone()]);
+            t.text_row([&b.slug, &b.description, &b.image_url]);
         }
     })
 }
@@ -108,21 +108,27 @@ async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs) -> Result<()> {
 
 /// A refused attach, explained: Gitea answers a slug it does not define with a 500 ("badge does
 /// not exist"), which reads like an outage. The kind and the server's words are kept; the hint
-/// says where badges are made. A withheld dry-run write passes through untouched.
+/// says where badges are made. Only that answer gets the hint: a missing account (404) or any
+/// other failure passes through unchanged, as does a withheld dry-run write.
 fn where_badges_come_from(e: Error, username: &str) -> Error {
-    if gitea_core::dry_run::withheld(&e) {
+    if gitea_core::dry_run::withheld(&e) || !names_a_missing_badge(e.kind()) {
         return e;
     }
-    match e.kind() {
-        ErrorKind::ServerError { .. }
-        | ErrorKind::Validation { .. }
-        | ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
-            "a badge must exist before it can be attached, and badges are created in the site \
-             administration UI; see this account's with `gea admin user badge list {}`",
-            shell_word(username)
-        )),
-        _ => e,
-    }
+    e.with_hint(format!(
+        "a badge must exist before it can be attached, and badges are created in the site \
+         administration UI; see this account's with `gea admin user badge list {}`",
+        shell_word(username)
+    ))
+}
+
+/// Whether the server's answer says a badge is missing, in the words Gitea uses for it.
+fn names_a_missing_badge(kind: &ErrorKind) -> bool {
+    let said = match kind {
+        ErrorKind::ServerError { server_message, .. } => Some(server_message.as_str()),
+        ErrorKind::Validation { server_message, .. } => server_message.as_deref(),
+        _ => None,
+    };
+    said.is_some_and(|m| m.to_lowercase().contains("badge does not exist"))
 }
 
 #[cfg(test)]
@@ -167,5 +173,21 @@ mod tests {
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(hint.contains("site administration"), "{hint}");
         assert!(hint.contains("`gea admin user badge list ada`"), "{hint}");
+    }
+
+    /// A missing account is not a missing badge: the 404 is left as it is.
+    #[test]
+    fn a_missing_account_gets_no_badge_hint() {
+        let gone = Canned::json(404, r#"{"message":"user does not exist [uid: 0, name: nobody]"}"#);
+        let fake =
+            Arc::new(t::on(t::transport(), "POST", "/api/v1/admin/users/nobody/badges", gone));
+        let (result, _) = t::run_captured(
+            &["admin", "user", "badge", "add", "nobody", "early"],
+            fake,
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(e.ctx.hint.is_none(), "{:?}", e.ctx.hint);
     }
 }

@@ -36,6 +36,7 @@ use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -267,7 +268,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&orgs)?, orgs.len(), Shown::truncated("organizations"), |t| {
         t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
         for o in &orgs {
-            t.row([
+            t.text_row([
                 o.username.clone(),
                 o.full_name.clone(),
                 o.visibility.to_string(),
@@ -286,13 +287,13 @@ fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
     emit.detail(
         support::to_value(&org)?,
         vec![
-            ("name".to_owned(), org.username.clone()),
-            ("full name".to_owned(), org.full_name.clone()),
-            ("description".to_owned(), org.description.clone()),
+            ("name".to_owned(), defang_line(&org.username)),
+            ("full name".to_owned(), defang_line(&org.full_name)),
+            ("description".to_owned(), defang_line(&org.description)),
             ("visibility".to_owned(), org.visibility.to_string()),
-            ("website".to_owned(), org.website.clone()),
-            ("location".to_owned(), org.location.clone()),
-            ("email".to_owned(), org.email.clone()),
+            ("website".to_owned(), defang_line(&org.website)),
+            ("location".to_owned(), defang_line(&org.location)),
+            ("email".to_owned(), defang_line(&org.email)),
             ("id".to_owned(), org.id.to_string()),
         ],
     )
@@ -390,7 +391,7 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN"]);
         for u in &members {
-            t.row([
+            t.text_row([
                 u.login.clone(),
                 u.full_name.clone(),
                 u.email.clone(),
@@ -456,7 +457,10 @@ async fn member_visibility(
     let verb = if public { "publicize" } else { "conceal" };
     sent.map_err(|e| only_their_own(e, &args.org, &user, verb))?;
     let done = if public { "publicized" } else { "concealed" };
-    support::note(rt.term(), &format!("{done} {user}'s membership of {}", args.org));
+    support::note(
+        rt.term(),
+        &format!("{done} {}'s membership of {}", defang_line(&user), args.org),
+    );
     Ok(())
 }
 
@@ -712,7 +716,7 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
                             for o in &orgs {
-                                t.row([
+                                t.text_row([
                                     o.username.clone(),
                                     o.full_name.clone(),
                                     o.visibility.to_string(),
