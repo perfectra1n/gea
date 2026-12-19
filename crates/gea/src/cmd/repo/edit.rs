@@ -26,14 +26,13 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{EditRepoOption, Repository};
 
 use crate::args::RepoArg;
 use crate::cmd::support::usage;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -181,28 +180,27 @@ pub struct RenameArgs {
     pub second: Option<String>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
-    else {
-        return Ok(());
-    };
-    let body = build(args)?;
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
-        let repo = patch_repo(&rt, &api, &slug, &body).await?;
-        if emit.machine() {
-            return emit.json(&repo);
-        }
-        support::note(rt.term(), &format!("Updated {}", repo.full_name));
-        Ok(())
-    })
+/// Send `body`, which [`build`] made from the flags before the runtime existed.
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    body: &EditRepoOption,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
+    let repo = patch_repo(rt, &api, &slug, body).await?;
+    if emit.machine() {
+        return emit.json(&repo);
+    }
+    support::note(rt.term(), &format!("Updated {}", repo.full_name));
+    Ok(())
 }
 
-pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
+/// The repository to rename and its new name, read from the positionals before the runtime
+/// exists, so a bad name costs no credential lookup.
+pub fn rename_target(args: &RenameArgs) -> Result<(Option<RepoArg>, String)> {
     let (repo, name) = match &args.second {
         Some(new_name) => (Some(args.first.clone()), new_name.clone()),
         None => (None, args.first.clone()),
@@ -215,23 +213,29 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
     // Parsed here rather than by clap: which positional names the repository depends on how many
     // were given.
     let repo = repo.map(|r| r.parse::<RepoArg>()).transpose()?;
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, repo.as_ref()).await?;
-        let body = EditRepoOption { name: Some(name.clone()), ..EditRepoOption::default() };
-        let updated = patch_repo(&rt, &api, &slug, &body).await?;
-        support::note(
-            rt.term(),
-            &format!(
-                "Renamed {slug} to {}; Gitea redirects the old path, so existing clones keep \
-                 working",
-                updated.full_name
-            ),
-        );
-        writeln!(crate::output::stdout(), "{}", updated.html_url)?;
-        Ok(())
-    })
+    Ok((repo, name))
+}
+
+/// Rename the repository [`rename_target`] read from the flags before the runtime existed.
+pub async fn run_rename(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    (repo, name): (Option<RepoArg>, String),
+) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, repo.as_ref()).await?;
+    let body = EditRepoOption { name: Some(name.clone()), ..EditRepoOption::default() };
+    let updated = patch_repo(rt, &api, &slug, &body).await?;
+    support::note(
+        rt.term(),
+        &format!(
+            "Renamed {slug} to {}; Gitea redirects the old path, so existing clones keep \
+             working",
+            updated.full_name
+        ),
+    );
+    writeln!(crate::output::stdout(), "{}", updated.html_url)?;
+    Ok(())
 }
 
 /// The PATCH body: exactly the settings the user asked about, and nothing else.
@@ -438,7 +442,7 @@ mod tests {
     #[test]
     fn a_new_name_with_a_slash_is_refused_with_the_right_advice() {
         let args = RenameArgs { first: "other/thing".to_owned(), second: None };
-        let e = run_rename(&GlobalOpts::default(), &args).unwrap_err();
+        let e = rename_target(&args).unwrap_err();
         assert!(e.to_string().contains("gea transfer"), "{e}");
         assert_eq!(e.exit_code(), 2);
     }

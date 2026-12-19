@@ -16,12 +16,11 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::{ErrorKind, Result};
 use gitea_model::Repository;
 
 use crate::args::UserArg;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::autocolor;
@@ -82,40 +81,36 @@ pub struct Args {
     pub web: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
 
-        if args.web {
-            let who = match &owner {
-                Some(o) => o.clone(),
-                None => crate::args::user::me(&api).await?,
-            };
-            let url =
-                format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
-            return support::open_web(&rt, &url);
-        }
+    if args.web {
+        let who = match &owner {
+            Some(o) => o.clone(),
+            None => crate::args::user::me(&api).await?,
+        };
+        let url =
+            format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
+        return support::open_web(rt, &url);
+    }
 
-        let limit = support::limit(args.limit, globals);
-        let repos = fetch(&api, owner.as_deref(), args, limit).await?;
+    let limit = support::limit(args.limit, globals);
+    let repos = fetch(&api, owner.as_deref(), args, limit).await?;
 
-        if emit.machine() {
-            return emit.json(&repos);
-        }
-        if repos.is_empty() {
-            support::empty_note(rt.term(), "repositories");
-        }
-        crate::output::stdout().write_all(table(&repos, rt.term()).as_bytes())?;
-        Ok(())
-    })
+    if emit.machine() {
+        return emit.json(&repos);
+    }
+    if repos.is_empty() {
+        support::empty_note(rt.term(), "repositories");
+    }
+    crate::output::stdout().write_all(table(&repos, rt.term()).as_bytes())?;
+    Ok(())
 }
 
 /// Walk the right collection, filtering as we go, until `limit` rows are in hand.

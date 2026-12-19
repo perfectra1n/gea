@@ -19,7 +19,6 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::context::git::{CloneSpec, FetchSpec};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::types::RepoSlug;
@@ -29,7 +28,7 @@ use gitea_model::{CreateForkOption, Repository};
 use super::clone::clone_url;
 use crate::args::RepoArg;
 use crate::cmd::support::usage;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -80,36 +79,32 @@ pub struct Args {
     pub ssh: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let source_slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
-        let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
-        if adopted {
-            support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
-        }
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let source_slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
+    let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
+    if adopted {
+        support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
+    }
 
-        // `source` is `Some` exactly when `--clone` was given, which is the only thing that reads
-        // it — so this is the same branch as before, expressed through the value it needs.
-        if let Some(source) = &source {
-            clone_the_fork(&rt, args, &fork, source)?;
-        } else if args.remote {
-            rewire_here(&rt, args, &fork, &source_slug)?;
-        }
+    // `source` is `Some` exactly when `--clone` was given, which is the only thing that reads
+    // it — so this is the same branch as before, expressed through the value it needs.
+    if let Some(source) = &source {
+        clone_the_fork(rt, args, &fork, source)?;
+    } else if args.remote {
+        rewire_here(rt, args, &fork, &source_slug)?;
+    }
 
-        if emit.machine() {
-            return emit.json(&fork);
-        }
-        writeln!(crate::output::stdout(), "{}", fork.html_url)?;
-        Ok(())
-    })
+    if emit.machine() {
+        return emit.json(&fork);
+    }
+    writeln!(crate::output::stdout(), "{}", fork.html_url)?;
+    Ok(())
 }
 
 /// What the network half of the command produced.
