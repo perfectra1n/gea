@@ -355,6 +355,11 @@ pub mod capture {
         pub fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.borrow()).into_owned()
         }
+
+        /// What was written, byte for byte: for output that is not text (a patch in Latin-1).
+        pub fn bytes(&self) -> Vec<u8> {
+            self.0.borrow().clone()
+        }
     }
 
     impl Write for Buffer {

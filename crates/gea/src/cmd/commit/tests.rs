@@ -69,7 +69,12 @@ fn server(status: &str) -> FakeTransport {
         fake,
         "GET",
         &format!("/api/v1/repos/o/r/git/commits/{SHA}.patch"),
-        Canned::text(200, "From f36d1a7 Mon Sep 17 00:00:00 2001\n+\x0cpage\n"),
+        // A form feed, and `\xe9` (Latin-1 `é`), which is not UTF-8 on its own.
+        Canned::bytes(
+            200,
+            "text/plain",
+            &b"From f36d1a7 Mon Sep 17 00:00:00 2001\n+\x0cpage\n+caf\xe9\n"[..],
+        ),
     );
     let fake = t::on(
         fake,
@@ -220,12 +225,13 @@ fn view_of_an_unknown_ref_is_not_found_naming_it() {
 #[test]
 fn diff_patch_requests_the_patch_route() {
     let fake = fake(&green());
-    let (result, out) =
-        t::run_captured(&["commit", "diff", SHA, "--patch"], fake.clone(), t::checkout);
+    let buf = crate::output::capture::install();
+    let result = t::run_argv(&["commit", "diff", SHA, "--patch"], fake.clone(), t::checkout);
+    crate::output::capture::release();
     result.unwrap();
-    assert!(out.starts_with("From f36d1a7"), "{out}");
-    // Piped, a patch keeps its form feed: caret notation would make `git am` reject it.
-    assert!(out.contains("+\x0cpage\n") && !out.contains("^L"), "{out:?}");
+    // Piped, a patch is the server's bytes: no caret notation for the form feed, and no U+FFFD
+    // for the Latin-1 byte, either of which makes `git am` reject it.
+    assert_eq!(buf.bytes(), b"From f36d1a7 Mon Sep 17 00:00:00 2001\n+\x0cpage\n+caf\xe9\n");
     assert_eq!(
         t::calls(&fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{SHA}.patch")).len(),
         1

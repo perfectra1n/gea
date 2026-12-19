@@ -50,20 +50,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         return support::Interact::of(rt).open(&target::web_page(rt, &rev)?);
     }
     let kind = DiffKind::from_patch_flag(a.patch);
-    let text = api
-        .repo()
-        .download_commit_diff_or_patch(
-            &rev.slug.owner,
-            &rev.slug.name,
-            rev.sha.as_str(),
-            kind.route(),
-        )
+    // As bytes: a patch is written as the server sent it (see `diff_view::for_output`).
+    let body = api
+        .commit_diff_bytes(&rev.slug.owner, &rev.slug.name, rev.sha.as_str(), kind.route())
         .await?;
-    emit.text(&diff_view::for_output(
-        &text,
-        rt.term(),
-        kind,
-        Dest::of(globals),
-        a.allow_escape_sequences,
-    ))
+    let out =
+        diff_view::for_output(&body, rt.term(), kind, Dest::of(globals), a.allow_escape_sequences);
+    emit.render_text(|w| w.write_all(&out))
 }

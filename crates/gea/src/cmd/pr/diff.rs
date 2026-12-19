@@ -84,18 +84,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         query = query.with_binary(true);
     }
     let kind = DiffKind::from_patch_flag(args.patch);
-    let text = api
-        .repo()
-        .download_pull_diff_or_patch(
-            &found.slug.owner,
-            &found.slug.name,
-            found.index(),
-            kind.route(),
-            &query,
-        )
+    // As bytes: a patch is written as the server sent it (see `diff_view::for_output`).
+    let body = api
+        .pull_diff_bytes(&found.slug.owner, &found.slug.name, found.index(), kind.route(), &query)
         .await?;
-
-    emit.text(&for_output(&text, rt.term(), kind, Dest::of(globals), args.allow_escape_sequences))
+    let out = for_output(&body, rt.term(), kind, Dest::of(globals), args.allow_escape_sequences);
+    emit.render_text(|w| w.write_all(&out))
 }
 
 #[cfg(test)]
