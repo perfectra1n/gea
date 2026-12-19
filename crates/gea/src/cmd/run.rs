@@ -62,6 +62,8 @@
 //! Gitea 1.27's API has no route that cancels a run; only the web UI can. The command is absent
 //! rather than present-and-failing, and `gea run view --web` opens the page that has the button.
 
+use std::ops::ControlFlow;
+
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
@@ -781,19 +783,23 @@ pub(crate) async fn fetch_jobs(
     const PAGE: i32 = 50;
     let run = int(run.get())?;
     let mut jobs = Vec::new();
-    for page in 1.. {
-        let q = query::ListWorkflowRunJobsQuery {
-            page: Some(page),
-            limit: Some(PAGE),
-            ..Default::default()
-        };
-        let resp = api.run().jobs(&slug.owner, &slug.name, run, &q).await?;
-        let got = resp.jobs.len();
-        jobs.extend(resp.jobs);
-        if got == 0 || jobs.len() as i64 >= resp.total_count {
-            break;
-        }
-    }
+    support::envelope(
+        None,
+        async |page| {
+            let q = query::ListWorkflowRunJobsQuery {
+                page: Some(page),
+                limit: Some(PAGE),
+                ..Default::default()
+            };
+            let resp = api.run().jobs(&slug.owner, &slug.name, run, &q).await?;
+            Ok((resp.jobs, resp.total_count))
+        },
+        |page| {
+            jobs.extend(page);
+            ControlFlow::Continue(())
+        },
+    )
+    .await?;
     Ok(jobs)
 }
 
