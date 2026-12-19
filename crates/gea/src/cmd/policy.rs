@@ -272,6 +272,13 @@ impl Effect {
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
 pub const PAGED: &[&str] = &[
+    "admin adopt list",
+    "admin cron list",
+    "admin email search",
+    "admin org list",
+    "admin user list",
+    "block list",
+    "deploy-key list",
     "issue list",
     "label list",
     "milestone issues",
@@ -279,6 +286,8 @@ pub const PAGED: &[&str] = &[
     "org list",
     "org member list",
     "release list",
+    "reaction list",
+    "webhook list",
 ];
 
 /// Refuse what `globals` asks of `leaf` that it cannot do. Called once, before the command runs.
@@ -340,6 +349,52 @@ mod tests {
         }
         for leaf in PAGED {
             assert!(leaves.iter().any(|l| l == leaf), "{leaf} is not a command");
+        }
+    }
+
+    /// Bug this prevents: a list in [`PAGED`] that accepts `--page` and prints page 1 anyway.
+    /// Each serves two items; `--limit 1 --page 2` must show the second and only the second.
+    #[test]
+    fn every_newly_paged_list_shows_the_page_it_was_asked_for() {
+        use crate::cmd::support::testing as t;
+        let two = |a: &str, b: &str| t::one_page(&format!("[{a},{b}]"));
+        let named =
+            |key: &str| two(&format!(r#"{{"{key}":"one"}}"#), &format!(r#"{{"{key}":"two"}}"#));
+        let routes = [
+            ("/api/v1/repos/o/r/hooks", two(r#"{"id":1,"type":"one"}"#, r#"{"id":2,"type":"two"}"#)),
+            (
+                "/api/v1/repos/o/r/keys",
+                two(r#"{"id":1,"title":"one"}"#, r#"{"id":2,"title":"two"}"#),
+            ),
+            ("/api/v1/user/blocks", named("login")),
+            ("/api/v1/repos/o/r/issues/7/reactions", named("content")),
+            ("/api/v1/admin/emails", named("email")),
+            ("/api/v1/admin/unadopted", t::one_page(r#"["one","two"]"#)),
+            ("/api/v1/admin/cron", named("name")),
+            ("/api/v1/admin/users", named("login")),
+            ("/api/v1/admin/orgs", named("username")),
+        ];
+        let fake = routes
+            .into_iter()
+            .fold(t::transport(), |f, (path, reply)| t::on(f, "GET", path, reply));
+        let fake = std::sync::Arc::new(fake);
+        for leaf in [
+            &["webhook", "list"][..],
+            &["deploy-key", "list"],
+            &["block", "list"],
+            &["reaction", "list", "--issue", "7"],
+            &["admin", "email", "search"],
+            &["admin", "adopt", "list"],
+            &["admin", "cron", "list"],
+            &["admin", "user", "list"],
+            &["admin", "org", "list"],
+        ] {
+            let mut argv = leaf.to_vec();
+            argv.extend(["--limit", "1", "--page", "2", "--jq", ".[] | tostring"]);
+            let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(out.contains("two") && !out.contains("one"), "{argv:?} printed {out:?}");
+            assert_eq!(out.lines().count(), 1, "{argv:?} printed {out:?}");
         }
     }
 
