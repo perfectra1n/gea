@@ -162,7 +162,8 @@ pub struct RunArgs {
     /// Read all inputs as one JSON object from a file; `-` means stdin
     #[arg(long, value_name = "FILE")]
     pub input: Option<String>,
-    /// Follow the run's logs after starting it, and exit non-zero if it fails
+    /// Follow the run's logs after starting it, and exit non-zero if it fails; the run's id
+    /// and URL go to stderr
     #[arg(long = "follow")]
     pub follow: bool,
     /// How long to wait between polls while following (`5`, `5s`, `1m`)
@@ -508,12 +509,26 @@ async fn follow(
     if followed == Followed::TimedOut {
         return Err(pending(&ticker));
     }
-    let run = api.run().view(&slug.owner, &slug.name, run::int(id.get())?).await?;
+    // The logs ended; a blip now must not turn a finished run into a failed command.
+    let mut outage = support::Outage::default();
+    let run = loop {
+        let read = api.run().view(&slug.owner, &slug.name, run::int(id.get())?).await;
+        if let Some(run) = outage.record(read)? {
+            break run;
+        }
+        if ticker.next().await == Tick::TimedOut {
+            return Err(pending(&ticker));
+        }
+    };
     match run::watch::poll(&term, api, slug, run, &mut ticker).await? {
         // The jobs as they ended, not as they were when the follow began, so a failure names
-        // the jobs that failed.
+        // the jobs that failed; if they cannot be read now, the verdict names the run alone.
         run::watch::Watched::Finished(run) => {
-            let ended = run::fetch_jobs(api, slug, id).await?;
+            let ended = match run::fetch_jobs(api, slug, id).await {
+                Ok(jobs) => jobs,
+                Err(e) if e.kind().is_transient() => Vec::new(),
+                Err(e) => return Err(e),
+            };
             run::exit_status(true, here, &run, &ended)
         }
         run::watch::Watched::TimedOut(_) => Err(pending(&ticker)),
@@ -564,11 +579,19 @@ const INPUT_FLAG: support::interact::Needed<'static> =
 /// pre-filled, since Enter would then send something other than the file's default.
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
-        let default =
-            Some(input.default.as_str()).filter(|d| !d.is_empty() && defang_line(d) == *d);
-        let help = Some(defang_line(&input.description)).filter(|d| !d.is_empty());
+        let shown = Some(input.default.as_str()).filter(|d| !d.is_empty() && defang_line(d) == *d);
+        // A default too unruly to pre-fill (a block scalar's newline) is still the answer to
+        // Enter: said in the help, and sent when nothing is typed.
+        let hidden = shown.is_none() && !input.default.is_empty();
+        let mut help = defang_line(&input.description);
+        if hidden {
+            let sep = if help.is_empty() { "" } else { " " };
+            help.push_str(&format!("{sep}(Enter keeps the workflow's default)"));
+        }
+        let help = Some(help).filter(|h| !h.is_empty());
         let name = defang_line(&input.name);
-        support::interact::ask_with_help(INPUT_FLAG, &name, default, help.as_deref())
+        let answer = support::interact::ask_with_help(INPUT_FLAG, &name, shown, help.as_deref())?;
+        Ok(if hidden && answer.is_empty() { input.default.clone() } else { answer })
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
