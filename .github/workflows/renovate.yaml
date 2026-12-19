@@ -15,9 +15,16 @@ name: Renovate
 #     .github/workflows needs the `workflows` permission GITHUB_TOKEN lacks.
 # A fine-grained personal access token scoped to this repository needs:
 #   read and write: Contents, Pull requests, Issues, Workflows, Commit statuses
-#   read:           Dependabot alerts (for vulnerability-driven updates)
+#   read:           Metadata (always required), Checks (to see whether CI passed
+#                   before automerging), Dependabot alerts (vulnerability updates)
 # Without Commit statuses, setting the renovate/* status checks fails with 403
-# and Renovate aborts the whole run.
+# and Renovate aborts the whole run. Without Checks, a private repo's CI results
+# are invisible to Renovate and nothing ever automerges.
+#
+# Renovate acts only when this workflow runs. Ticking a box on the Dependency
+# Dashboard or a Renovate PR (rebase, retry, approve) takes effect on the next
+# scheduled run; dispatch the workflow by hand to act on it at once. (Triggering
+# on those edits would loop: Renovate's own dashboard update is an edit too.)
 
 on:
   schedule:

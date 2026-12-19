@@ -2,20 +2,23 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   // The shared home-operations preset supplies the base: config:recommended, GitHub
   // Action digest pinning, branch automerge, and the dependency dashboard. Commit
-  // types, lock file maintenance and every automerge rule are set below. It is
-  // referenced as `github>` rather than
-  // `local>` because this repo lives outside the home-operations org — `local>` means
-  // "the platform this repo is on", so it would resolve here too, but naming the
-  // platform states the cross-org dependency instead of leaving it to be inferred.
-  // Renovate runs from .github/workflows/renovate.yaml on a schedule, with a token in
-  // the RENOVATE_TOKEN secret; see that file for why it is not the hosted Mend app.
+  // types, lock file maintenance and every automerge rule are set below.
+  //
+  // It is referenced as `github>` rather than `local>` because this repo lives
+  // outside the home-operations org. `local>` means "the platform this repo is on",
+  // so it would resolve here too, but naming the platform states the cross-org
+  // dependency instead of leaving it to be inferred. (This line used to name
+  // `home-operations/renovate-config`, which does not exist; the preset repo is
+  // `renovate-presets`.)
+  //
   // Pinned to a release tag, so new preset releases reach this repo as a reviewed
   // Renovate PR. A tag can still be moved upstream, and a moved tag applies on the
   // next run unreviewed; this trusts the preset's maintainers not to do that (a
   // commit SHA would close the gap, but Renovate cannot propose updates to one).
-  // (This line used to name
-  // `home-operations/renovate-config`, which does not exist; the preset repo is
-  // `renovate-presets`.)
+  // The rules that keep automerge behind CI are restated last for that reason.
+  //
+  // Renovate runs from .github/workflows/renovate.yaml on a schedule, with a token in
+  // the RENOVATE_TOKEN secret; see that file for why it is not the hosted Mend app.
   extends: ["github>home-operations/renovate-presets#12.0.0"],
 
   // The release-please rules below rely on every Renovate commit carrying a type.
@@ -47,6 +50,7 @@
     // It is therefore reviewed by hand (it is left out of the automerge rule below),
     // and the Cargo release-age rule skips it (see there).
     schedule: ["on the first day of the month"],
+    automerge: false,
     semanticCommitType: "fix",
     semanticCommitScope: "deps",
   },
@@ -259,6 +263,15 @@
       // moved preset tag cannot make automerge skip CI.
       description: "Automerge always waits for CI",
       matchPackageNames: ["*"],
+      ignoreTests: false,
+      platformAutomerge: false,
+    },
+    {
+      // Lock file maintenance has no package name, so the rule above never matches it.
+      // It also has no release-age gate, so it is never automerged at all.
+      description: "Lock file maintenance is never automerged",
+      matchUpdateTypes: ["lockFileMaintenance"],
+      automerge: false,
       ignoreTests: false,
       platformAutomerge: false,
     },
