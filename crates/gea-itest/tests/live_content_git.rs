@@ -1450,8 +1450,17 @@ fn the_webhook_porcelain_creates_reads_edits_tests_and_deletes_a_hook() {
     inst.gea(["webhook", "delete", &second, "-R", &repo.slug(), "--yes"])
         .assert_ok("gea webhook delete, the second hook");
 
+    // A URL on another host than the instance is shown with its path masked, since the path
+    // may be the receiver's credential; `--reveal-url` shows it whole.
     let viewed = inst.gea(["webhook", "view", &id, "-R", &repo.slug()]);
     viewed.assert_ok("gea webhook view");
+    assert!(
+        viewed.stdout.contains("http://example.invalid/<redacted>"),
+        "the view does not show the hook's destination: {}",
+        viewed.stdout
+    );
+    let viewed = inst.gea(["webhook", "view", &id, "-R", &repo.slug(), "--reveal-url"]);
+    viewed.assert_ok("gea webhook view --reveal-url");
     assert!(
         viewed.stdout.contains("http://example.invalid/hook"),
         "the view does not show the hook's URL, which is the thing it exists to show: {}",
