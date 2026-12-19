@@ -1,6 +1,6 @@
 ---
-source: crates/gea/src/cmd/label.rs
-expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+source: crates/gea/src/cmd/label/mod.rs
+expression: "report.replace(&file, \"[labels.txt]\")"
 ---
 $ gea label list
 bug	#e11d21	Something is broken
@@ -51,15 +51,15 @@ $ gea label list --org acme --jq .[].name
 triage
 -> ok
 
-$ gea label create bug -c e11d21
+$ gea label create triage -c e11d21
 Created label "bug" (#e11d21) in o/r
 -> ok
 
-$ gea label create bug --json id,name
+$ gea label create triage --json id,name
 {"id":4,"name":"bug"}
 -> ok
 
-$ gea label create bug --jq .color
+$ gea label create triage --jq .color
 e11d21
 -> ok
 
@@ -103,7 +103,7 @@ url
 
 $ gea label clone other/src
 Copied 1 label from other/src to o/r
-Left bug, docs alone because they already exist (pass --overwrite to replace them)
+Left bug, docs alone because they already exist (pass --update-existing to update them)
 -> ok
 
 $ gea label clone other/src --json name
@@ -141,4 +141,42 @@ $ gea label clone other/src --overwrite --json name
 
 $ gea label list -L 1
 bug	#e11d21	Something is broken
+-> ok
+
+$ gea label list -S BROKEN
+bug	#e11d21	Something is broken
+-> ok
+
+$ gea label list --sort name --order desc --json name
+[{"name":"docs"},{"name":"bug"}]
+-> ok
+
+$ gea label list -S nothing-matches
+-> ok
+
+$ gea label export
+#e11d21 bug ;Something is broken
+#0075ca docs
+-> ok
+
+$ gea label export --json name,color
+[{"name":"bug","color":"e11d21"},{"name":"docs","color":"#0075ca"}]
+-> ok
+
+$ gea label import [labels.txt]
+Imported 1 label into o/r
+Left bug alone because it already exists (pass --update-existing to update it)
+-> ok
+
+$ gea label import [labels.txt] --update-existing --json name
+[{"name":"bug"},{"name":"bug"}]
+-> ok
+
+$ gea label delete bug docs --yes
+Deleted label "bug" from o/r
+Deleted label "docs" from o/r
+-> ok
+
+$ gea label delete bug docs --yes --json name
+[{"name":"bug"},{"name":"docs"}]
 -> ok
