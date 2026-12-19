@@ -46,8 +46,10 @@ hosts are unchanged. By default gea's helper replaces any other for the host;
 the others answer first. --all configures every host gea has a login for.
 
 A host's ca_file and client certificate are written for git too (http.<url>.
-sslCAInfo, sslCert, sslKey). Its insecure setting is not: turning certificate
-checks off in git's own configuration would affect every program that uses it.
+sslCAInfo, sslCert, sslKey), and cleared there once the host has them no more.
+git trusts that ca_file alone for the instance, where gea adds it to the
+system's CAs. Its insecure setting is not written: turning certificate checks
+off in git's own configuration would affect every program that uses it.
 
 Avoid tokens in remote URLs: they can appear in .git/config and git remote -v
 output.
@@ -84,6 +86,8 @@ enum Step {
     Set { key: String, value: String },
     /// `--unset-all KEY REGEX`; git's exit 5 (nothing matched) is not a failure.
     UnsetMatching { key: String, value_regex: String },
+    /// `--unset-all KEY`, every value; git's exit 5 (none set) is not a failure.
+    UnsetAll { key: String },
 }
 
 /// An extended regular expression (what `git config --unset-all` takes) matching exactly
@@ -116,8 +120,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     let keys: Vec<HostKey> = if args.all {
         let mut keys = Vec::new();
+        let mut skipped = 0usize;
         for h in setup.hosts.hosts().iter().filter(|h| !h.logins.is_empty()) {
             if active_login_signs(h) {
+                skipped += 1;
                 support::warn(&format!(
                     "note: skipping {}: its active login signs requests with an SSH key, and git \
                      over HTTPS needs a token",
@@ -127,8 +133,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 keys.push(h.name.clone());
             }
         }
-        if keys.is_empty() {
-            return Err(Error::new(ErrorKind::NoHostConfigured));
+        match (keys.is_empty(), skipped) {
+            (true, 0) => return Err(Error::new(ErrorKind::NoHostConfigured)),
+            // Hosts there are, every one skipped: say so, with the ways out, rather than
+            // send the user to log in to hosts they are logged in to.
+            (true, _) => {
+                return Err(support::usage(format!(
+                    "every host's active login signs requests with an SSH key, and git over \
+                     HTTPS needs a token: use SSH remotes (gea config set git_protocol ssh), or \
+                     {}",
+                    common::token_instead(None)
+                )));
+            }
+            (false, _) => {}
         }
         keys
     } else {
@@ -139,7 +156,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return Err(support::usage(format!(
                 "the active login on {key} signs requests with an SSH key, and git over HTTPS \
                  needs a token: use SSH remotes (gea config set git_protocol ssh --host {host}), \
-                 or log in with a token too (gea auth login --host {host} --with-token)"
+                 or {}",
+                common::token_instead(Some(key.as_str()))
             )));
         }
         vec![key]
@@ -254,12 +272,18 @@ fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
     }
 
     // The CA and client certificate git needs to reach the instance at all. Certificate checks
-    // stay on: `insecure` is never written into git's configuration (see `insecure_note`).
+    // stay on: `insecure` is never written into git's configuration (see `insecure_note`). One
+    // the host no longer has is cleared, so a CA or certificate since removed from the host is
+    // not left for git to keep using.
     let tls = GitTls::for_settings(&entry.settings, Insecure::Verify);
     if let Some(root) = InstanceRoot::from_instance_url(url) {
+        let set = tls.settings_for(&root, true);
         steps.extend(
-            tls.settings_for(&root, true).into_iter().map(|(key, value)| Step::Set { key, value }),
+            GitTls::home_keys(&root)
+                .filter(|key| !set.iter().any(|(k, _)| k == key))
+                .map(|key| Step::UnsetAll { key }),
         );
+        steps.extend(set.into_iter().map(|(key, value)| Step::Set { key, value }));
     }
     steps
 }
@@ -297,6 +321,7 @@ fn argv(step: &Step, scope: &ConfigScope) -> Vec<String> {
         Step::UnsetMatching { key, value_regex } => {
             out.extend(["--unset-all".to_owned(), key.clone(), value_regex.clone()]);
         }
+        Step::UnsetAll { key } => out.extend(["--unset-all".to_owned(), key.clone()]),
     }
     out
 }
@@ -344,9 +369,9 @@ fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
     let out = cmd.args(&args).output().map_err(|e| {
         support::usage(format!("could not run git ({e}); it has to be installed for this to work"))
     })?;
-    // `--unset-all` exits 5 when nothing matched: there was no earlier gea helper to remove.
-    let nothing_to_unset =
-        matches!(step, Step::UnsetMatching { .. }) && out.status.code() == Some(5);
+    // `--unset-all` exits 5 when nothing matched: there was nothing earlier to remove.
+    let nothing_to_unset = matches!(step, Step::UnsetMatching { .. } | Step::UnsetAll { .. })
+        && out.status.code() == Some(5);
     if !out.status.success() && !nothing_to_unset {
         return Err(support::usage(format!(
             "`git {}` failed: {}",
@@ -429,12 +454,13 @@ mod tests {
     fn sole_mode_resets_then_adds() {
         let steps = plan(&entry("https://git.example.org"), H, HelperMode::Sole);
         assert_eq!(
-            argvs(&steps, &ConfigScope::Global),
+            argvs(&steps, &ConfigScope::Global)[..2],
             [
                 "config --global --replace-all credential.https://git.example.org.helper ",
                 "config --global --add credential.https://git.example.org.helper !/bin/gea auth git-credential",
             ]
         );
+        assert!(steps[2..].iter().all(|s| matches!(s, Step::UnsetAll { .. })), "{steps:?}");
     }
 
     /// Bug this prevents: `--keep-helpers` still wiping a password manager's helper, or leaving a
@@ -443,7 +469,7 @@ mod tests {
     fn keep_helpers_removes_only_gea_then_adds() {
         let steps = plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers);
         assert_eq!(
-            steps,
+            steps[..3],
             [
                 Step::UnsetMatching {
                     key: "credential.https://git.example.org.helper".into(),
@@ -537,6 +563,28 @@ mod tests {
                 "{key}: {steps:?}"
             );
         }
+        assert!(!steps.iter().any(|s| matches!(s, Step::UnsetAll { .. })), "all set: {steps:?}");
+    }
+
+    /// Bug this prevents: a CA or client certificate removed from the host lingering in git's
+    /// configuration, so git keeps using a file that may be gone.
+    #[test]
+    fn tls_settings_the_host_no_longer_has_are_cleared() {
+        let steps = plan(&entry("https://example.org/gitea"), H, HelperMode::Sole);
+        let cleared: Vec<String> = ["sslCAInfo", "sslCert", "sslKey"]
+            .map(|k| format!("http.https://example.org/gitea/.{k}"))
+            .into();
+        for key in &cleared {
+            assert!(steps.contains(&Step::UnsetAll { key: key.clone() }), "{key}: {steps:?}");
+        }
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Set { key, .. } if key.contains(".ssl"))),
+            "nothing set for a host with no TLS settings: {steps:?}"
+        );
+        assert_eq!(
+            argv(&Step::UnsetAll { key: cleared[0].clone() }, &ConfigScope::Global),
+            ["config", "--global", "--unset-all", cleared[0].as_str()]
+        );
     }
 
     /// Bug this prevents: `insecure` on one host turning certificate checks off in
@@ -574,7 +622,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(commands.len(), 3, "{commands:?}");
+        // The helper's three, then clearing TLS settings the host does not have.
+        assert_eq!(commands.len(), 6, "{commands:?}");
         assert!(commands.iter().all(|(dir, _)| dir.is_some()), "{commands:?}");
         assert!(
             commands[0]

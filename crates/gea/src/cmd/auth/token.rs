@@ -52,9 +52,9 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let credential = common::Credential::new(token);
     let Some(secret) = credential.secret() else {
         return Err(support::usage(format!(
-            "the login on {key} signs requests with an SSH key; it has no token to print. Log \
-             in with a token too (gea auth login --host {key} --with-token) for a tool that \
-             needs one"
+            "the login on {key} signs requests with an SSH key; it has no token to print. For a \
+             tool that needs one, {}",
+            common::token_instead(Some(key.as_str()))
         )));
     };
 

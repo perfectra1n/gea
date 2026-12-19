@@ -124,7 +124,7 @@ impl GitTls {
         let key = self.client_key.as_ref().or(self.client_cert.as_ref());
         let mut out = Vec::new();
         let mut set = |name: &str, value: String| {
-            out.push((format!("http.{}.{name}", root.as_str()), value));
+            out.push((http_key(root, name), value));
         };
         if !self.insecure.is_verify() {
             set("sslVerify", "false".to_owned());
@@ -132,16 +132,24 @@ impl GitTls {
         if !home {
             return out;
         }
+        let [ca_info, cert_key, key_key] = HOME_SETTINGS;
         if let Some(ca) = &self.ca_file {
-            set("sslCAInfo", ca.display().to_string());
+            set(ca_info, ca.display().to_string());
         }
         if let Some(cert) = &self.client_cert {
-            set("sslCert", cert.display().to_string());
+            set(cert_key, cert.display().to_string());
             if let Some(key) = key {
-                set("sslKey", key.display().to_string());
+                set(key_key, key.display().to_string());
             }
         }
         out
+    }
+
+    /// Every key [`GitTls::settings_for`] may write for `root` on the instance's own host, set
+    /// or not: what a writer of git's configuration clears first, so a setting since removed
+    /// from the host does not linger there.
+    pub fn home_keys(root: &InstanceRoot) -> impl Iterator<Item = String> + '_ {
+        HOME_SETTINGS.into_iter().map(move |name| http_key(root, name))
     }
 
     /// The `-c` arguments for one root.
@@ -151,6 +159,19 @@ impl GitTls {
             .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")])
             .collect()
     }
+}
+
+/// The `http.<root>.*` settings that carry the instance's own CA and client certificate:
+/// `sslCAInfo`, `sslCert`, `sslKey`, in that order.
+///
+/// `sslCAInfo` is the whole CA bundle git trusts for the root, not an addition to the system's:
+/// so a `ca_file` git is given must hold every CA the root's certificates chain to, where the
+/// API client trusts it on top of the system's roots.
+const HOME_SETTINGS: [&str; 3] = ["sslCAInfo", "sslCert", "sslKey"];
+
+/// `http.<root>.<name>`.
+fn http_key(root: &InstanceRoot, name: &str) -> String {
+    format!("http.{}.{name}", root.as_str())
 }
 
 /// The roots one gea invocation applies its [`GitTls`] to. Cheap to clone and shared: every

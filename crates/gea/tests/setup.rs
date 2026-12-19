@@ -1159,7 +1159,14 @@ fn git_credential_is_silent_for_a_signed_login() {
         .args(["auth", "setup-git", "--host", "localhost:1"])
         .assert()
         .code(2)
-        .stderr(contains("git_protocol ssh"));
+        .stderr(contains("git_protocol ssh"))
+        .stderr(contains("replaces the SSH-key login"));
+    // With every host skipped, `--all` says why, not that no host is configured.
+    cmd(dir.path())
+        .args(["auth", "setup-git", "--all"])
+        .assert()
+        .code(2)
+        .stderr(contains("every host's active login signs"));
 }
 
 /// The signer is built before anything is sent: no agent, or a key that is not there, is

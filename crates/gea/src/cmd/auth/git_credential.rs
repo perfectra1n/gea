@@ -62,7 +62,8 @@ fn run_with(
     let Some(secret) = token.secret() else {
         crate::cmd::support::warn(&format!(
             "gea: {login} signs API requests with an SSH key and has no token for git over \
-             HTTPS; use SSH remotes (gea config set git_protocol ssh), or log in with a token too"
+             HTTPS; use SSH remotes (gea config set git_protocol ssh), or {}",
+            common::token_instead(None)
         ));
         return Ok(());
     };

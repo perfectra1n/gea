@@ -183,6 +183,14 @@ impl Credential {
 /// `Login.kind` (advisory) and `auth status`'s `kind` for a login that signs its requests.
 pub const SIGNED_KIND: &str = "ssh-signature";
 
+/// The way out for a signing login on `host` when something needs a token, `host` named as the
+/// user would type it. A login holds one credential per account, so the token replaces the
+/// signing login: said, so following the advice does not undo the signing unannounced.
+pub fn token_instead(host: Option<&str>) -> String {
+    let login = gitea_core::error::render::command("auth login --with-token", host, None);
+    format!("log in with a token instead ({login}), which replaces the SSH-key login")
+}
+
 /// The passphrase for an encrypted SSH key, asked on a terminal; `None` when nobody can be.
 pub fn key_passphrase(may_prompt: bool) -> Result<Option<secrecy::SecretString>> {
     if !may_prompt {
