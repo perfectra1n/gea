@@ -97,7 +97,7 @@ pub fn run(globals: &GlobalOpts, args: &ApiArgs, matches: &ArgMatches) -> Result
     // problem for a typo sends the user to fix the wrong thing.
     let mut stdin = std::io::stdin();
     let parsed = fields::parse(&ordered_fields(args, matches), &mut stdin)?;
-    let method = method_for(args, !parsed.is_empty() && !globals.paginate)?;
+    let method = method(args, globals)?;
     let parts = compile_output(globals)?;
 
     crate::runtime::block_on(async move {
@@ -349,6 +349,13 @@ async fn paginated(
 }
 
 // ------------------------------------------------------------------------ request assembly
+
+/// The method this invocation sends: what the request is built with, and what decides whether a
+/// dry run treats it as a read ([`crate::cmd::policy::Effect::of`]).
+pub fn method(args: &ApiArgs, globals: &GlobalOpts) -> Result<String> {
+    let any_field = !args.raw_field.is_empty() || !args.field.is_empty();
+    method_for(args, any_field && !globals.paginate)
+}
 
 /// GET, or POST once any field was supplied; `-X` wins over both.
 ///

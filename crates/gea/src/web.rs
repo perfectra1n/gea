@@ -167,8 +167,8 @@ async fn execute(
     args: &WebArgs,
     parsed: Vec<fields::Field>,
 ) -> Result<()> {
-    let (positional, raw_path) = args.split()?;
-    let method = method_for(args, positional, !parsed.is_empty())?;
+    let (_, raw_path) = args.split()?;
+    let method = method(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
 
@@ -279,6 +279,13 @@ fn warn_if_expiring(cred: &WebCredential) {
             cred.remember_expires_at.strftime("%Y-%m-%d")
         );
     }
+}
+
+/// The method this invocation sends: what the request is built with, and what decides whether a
+/// dry run treats it as a read ([`crate::cmd::policy::Effect::of`]).
+pub fn method(args: &WebArgs) -> Result<String> {
+    let (positional, _) = args.split()?;
+    method_for(args, positional, !args.raw_field.is_empty() || !args.field.is_empty())
 }
 
 fn method_for(args: &WebArgs, positional: Option<String>, any_field: bool) -> Result<String> {

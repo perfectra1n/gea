@@ -11,7 +11,7 @@ use gitea_core::dry_run::{Withheld, WithheldBody};
 use gitea_core::error::Result;
 use serde_json::{Value, json};
 
-use crate::output::{Dest, Filter, Term, jq, open_dest, write_json};
+use crate::output::{Dest, Filter, Term, jq, open_report_file, write_json};
 use crate::session::{DryRun, Report};
 
 /// Write the report for `dry_run` where the invocation's output goes: `--output`'s file when one
@@ -23,7 +23,7 @@ pub fn write_report_to_dest(dry_run: &DryRun) -> Result<()> {
     }
     match dry_run.dest() {
         Dest::Stdout => write_report(dry_run, &Term::detect(), &mut std::io::stdout().lock()),
-        dest @ Dest::File(_) => write_report(dry_run, &Term::piped(), &mut open_dest(dest)?),
+        Dest::File(path) => write_report(dry_run, &Term::piped(), &mut open_report_file(path)?),
     }
 }
 

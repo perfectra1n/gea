@@ -1289,6 +1289,37 @@ mod tests {
         assert!(e.to_string().contains("checksums.txt"), "{e}");
     }
 
+    /// Bug this prevents: every file opened after the first in one invocation being appended to
+    /// instead of replaced, so `-D dir --clobber` left the second asset as the old bytes with
+    /// the new ones tacked on.
+    #[tokio::test]
+    async fn clobbering_two_assets_replaces_both() {
+        let fake =
+            Arc::new(by_tag().fallback(Canned::bytes(200, "application/octet-stream", "NEW")));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        crate::session::begin(&globals);
+        let cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["gea-x86_64.tar.gz", "checksums.txt"] {
+            std::fs::write(dir.path().join(name), "OLD CONTENTS").unwrap();
+        }
+        let args = DownloadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            pattern: Vec::new(),
+            archive: None,
+            dir: Some(dir.path().to_path_buf()),
+            output: None,
+            clobber: true,
+            skip_existing: false,
+        };
+        download(&cx, &globals, &args).await.unwrap();
+        for name in ["gea-x86_64.tar.gz", "checksums.txt"] {
+            let got = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(got, "NEW", "{name}");
+        }
+    }
+
     /// Bug this prevents: a server-chosen asset name escaping `-D/--dir`. `browser_download_url`
     /// and the name beside it are both server data.
     #[test]

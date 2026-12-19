@@ -42,8 +42,14 @@ prefix): `GITEA_CLI_HOST`, `GITEA_CLI_ERROR_FORMAT`, and so on. The `GEA_` name 
 when both are set, and messages name the variable that was actually used.
 
 An empty variable counts as unset, so an empty `GEA_X` falls through to `GITEA_CLI_X`.
-The three switches are the exception: `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTES` and
-`GEA_CONTAINER` are on when set to anything but `0`, the empty string included.
+Two kinds of variable are the exception, because for them empty is an answer:
+
+- The three switches, `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTES` and `GEA_CONTAINER`,
+  are on when set to anything but `0`, the empty string included.
+- The pager variables. An empty `GEA_PAGER` or `PAGER` means "no pager", deliberately,
+  the same rule git uses: paging is off, and neither the next variable nor config.toml
+  is consulted. An empty `LESS` (or `LV`) is a choice of no options, and is kept rather
+  than replaced with gea's `FRX`.
 
     GEA_HOST, GITEA_HOST     the instance, overriding the checkout and hosts.toml
     GITEA_INSTANCE_URL       a last resort: the instance when no flag, GEA_HOST/GITEA_HOST,
@@ -57,7 +63,7 @@ The three switches are the exception: `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTE
     GEA_CREDENTIAL_STORE     where tokens are kept: keyring, file or env
     GEA_WEB_SESSION          a web session exported with `gea auth export --web`, for CI
     GEA_EDITOR               the editor, overriding everything below
-    GEA_PAGER                the pager, overriding config.toml
+    GEA_PAGER                the pager, overriding PAGER and config.toml; empty: no pager
     GEA_PROMPT_DISABLED      switch: never prompt, like --no-input
     GEA_FORCE_TTY            format for a terminal even when piped; a number sets the width
     GEA_ERROR_FORMAT         how failures are reported on stderr: text or json
@@ -70,7 +76,7 @@ The three switches are the exception: `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTE
     COLUMNS                  the terminal width, when it cannot be measured
     GIT_EDITOR, VISUAL, EDITOR
                              the editor, in git's order; see "The editor" below
-    PAGER                    the pager, likewise
+    PAGER                    the pager, when GEA_PAGER is unset; empty: no pager
     BROWSER                  the browser for --web, when config.toml names none
 
 ## The editor

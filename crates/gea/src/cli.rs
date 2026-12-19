@@ -146,7 +146,7 @@ pub fn leaf_path(matches: &ArgMatches) -> String {
 /// Everything that has to hold before a command runs, in one place: the global flags' own
 /// combinations, the leaf's policy for them, and the session they set up.
 pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) -> Result<()> {
-    globals.validate(crate::cmd::policy::Effect::of(leaf))?;
+    globals.validate(crate::cmd::policy::Effect::of(leaf, leaf_matches, globals))?;
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
     crate::session::begin(globals);
     Ok(())

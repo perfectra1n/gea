@@ -194,15 +194,33 @@ pub const READ_ONLY: &[&str] = &[
 /// What a leaf does, as far as a dry run is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
-    /// Listed in [`READ_ONLY`].
+    /// Listed in [`READ_ONLY`], or `gea api`/`gea web` with a reading method.
     ReadOnly,
-    /// Anything else: a porcelain write, `gea api`, a raw operation.
+    /// Anything else: a porcelain write, a write through `api` or `web`, a raw operation.
     MayWrite,
 }
 
 impl Effect {
-    pub fn of(leaf: &str) -> Self {
-        if READ_ONLY.contains(&leaf) { Self::ReadOnly } else { Self::MayWrite }
+    /// The one classification, from the leaf's path and, for `api` and `web`, its own
+    /// arguments: those two are reads or writes by their method, which is decided by the very
+    /// function each uses to send the request (`-X`, a positional method, or `-f`/`-F`/`--input`
+    /// implying POST). A method that does not parse counts as a write; the command refuses it.
+    pub fn of(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Self {
+        use clap::FromArgMatches;
+        let method = match leaf {
+            "api" => crate::api::ApiArgs::from_arg_matches(matches)
+                .ok()
+                .and_then(|a| crate::api::method(&a, globals).ok()),
+            "web" => crate::web::WebArgs::from_arg_matches(matches)
+                .ok()
+                .and_then(|a| crate::web::method(&a).ok()),
+            _ if READ_ONLY.contains(&leaf) => return Self::ReadOnly,
+            _ => return Self::MayWrite,
+        };
+        let reads = method
+            .and_then(|m| m.parse::<gitea_core::http::Method>().ok())
+            .is_some_and(|m| gitea_core::dry_run::is_read(&m));
+        if reads { Self::ReadOnly } else { Self::MayWrite }
     }
 }
 
@@ -262,7 +280,7 @@ mod tests {
         let argv: Vec<std::ffi::OsString> = words.iter().map(Into::into).collect();
         let parsed = Parsed::from_argv(&argv).unwrap_or_else(|_| panic!("{words:?} parses"));
         let mut globals = parsed.globals();
-        globals.validate(Effect::of(&parsed.leaf_path()))?;
+        globals.validate(Effect::of(&parsed.leaf_path(), parsed.leaf(), &globals))?;
         check(&parsed.leaf_path(), parsed.leaf(), &globals)
     }
 
@@ -346,6 +364,60 @@ mod tests {
             out.push((next.clone(), sub.clone()));
             collect_commands(sub, next, out);
         }
+    }
+
+    fn validated(words: &[&str]) -> Result<GlobalOpts> {
+        let argv: Vec<std::ffi::OsString> = words.iter().map(Into::into).collect();
+        let parsed = Parsed::from_argv(&argv).unwrap_or_else(|_| panic!("{words:?} parses"));
+        let mut globals = parsed.globals();
+        globals.validate(Effect::of(&parsed.leaf_path(), parsed.leaf(), &globals))?;
+        Ok(globals)
+    }
+
+    /// Bug this prevents: `gea api user --dry-run --jq .login` losing its `--jq` to a report
+    /// that a GET never produces, and `--csv`/`-t` being refused, because `api` and `web` were
+    /// classified as writes whatever their method.
+    #[test]
+    fn api_and_web_are_reads_or_writes_by_their_method() {
+        use crate::session::Report;
+        let g = validated(&["gea", "api", "user", "--dry-run", "--jq", ".login"]).unwrap();
+        assert_eq!((g.report, g.jq.as_deref()), (Report::Text, Some(".login")));
+        validated(&["gea", "api", "user", "--dry-run", "--csv", "login"]).expect("--csv");
+        validated(&["gea", "api", "user", "--dry-run", "-t", "{{.login}}"]).expect("-t");
+        validated(&["gea", "api", "-X", "HEAD", "user", "--dry-run", "--jq", "."]).expect("HEAD");
+        let g =
+            validated(&["gea", "web", "GET", "o/r/projects", "--dry-run", "--jq", "."]).unwrap();
+        assert_eq!(g.jq.as_deref(), Some("."), "web GET is a read");
+
+        // A write, explicit or implied by a field, keeps the report's claim on --jq.
+        for words in [
+            &["gea", "api", "-X", "POST", "repos/o/r/labels", "--dry-run", "--jq", "."][..],
+            &["gea", "api", "repos/o/r/labels", "-f", "name=bug", "--dry-run", "--jq", "."],
+            &["gea", "web", "POST", "o/r/projects/3/12/move", "--dry-run", "--jq", "."],
+        ] {
+            let g = validated(words).unwrap();
+            assert_eq!(
+                (g.report, g.jq),
+                (Report::Json { jq: Some(".".into()) }, None),
+                "{words:?}"
+            );
+        }
+        let e = validated(&["gea", "api", "-X", "DELETE", "repos/o/r", "--dry-run", "--csv", "a"])
+            .expect_err("a write's report cannot be CSV");
+        assert_eq!(e.exit_code(), 2);
+        // `-f` with `--paginate` stays a GET (see `api::method_for`), so it is a read.
+        validated(&[
+            "gea",
+            "api",
+            "repos/o/r/issues",
+            "-f",
+            "state=open",
+            "--paginate",
+            "--dry-run",
+            "-t",
+            "x",
+        ])
+        .expect("a paginated GET with query fields is a read");
     }
 
     #[test]

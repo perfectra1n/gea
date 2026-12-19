@@ -276,7 +276,7 @@ impl GlobalOpts {
 
     /// Refuse the combinations that cannot mean anything, and settle `--csv` into the shared
     /// field selection. Called once, before any command runs, with what the leaf about to run
-    /// does ([`Effect::of`] its path).
+    /// does ([`Effect::of`]).
     ///
     /// Idempotent: `--csv` is consumed, so a second call finds nothing left to move.
     pub fn validate(&mut self, effect: Effect) -> Result<()> {

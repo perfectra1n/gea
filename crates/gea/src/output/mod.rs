@@ -255,7 +255,7 @@ pub fn write_bytes(
     guard_binary(mime, term, dest, force)?;
     match dest {
         Dest::File(path) => {
-            let mut file = open_output_file(path)?;
+            let mut file = create_file(path)?;
             let n = io::copy(body, &mut file)?;
             file.flush()?;
             Ok(n)
@@ -274,14 +274,23 @@ pub fn write_bytes(
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
         Dest::Stdout => Ok(Box::new(io::stdout())),
-        Dest::File(path) => Ok(Box::new(open_output_file(path)?)),
+        Dest::File(path) => Ok(Box::new(create_file(path)?)),
     }
 }
 
-/// `--output`'s file: created (truncating) the first time this invocation opens it, appended to
-/// after that, so a dry run's report written after a command's own output keeps both.
-fn open_output_file(path: &Path) -> io::Result<std::fs::File> {
-    if crate::session::claim_output() {
+/// A destination file, created or truncated — every time, whatever was opened before. The
+/// opening is noted for the session, which remembers it only if it is `--output`'s file (see
+/// [`crate::session::note_opened`]).
+fn create_file(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::File::create(path)?;
+    crate::session::note_opened(path);
+    Ok(file)
+}
+
+/// `--output`'s file for the dry-run report, which comes after the command: appended to when the
+/// command already wrote there, so neither overwrites the other, and created otherwise.
+pub fn open_report_file(path: &Path) -> io::Result<std::fs::File> {
+    if crate::session::output_written() {
         std::fs::OpenOptions::new().create(true).append(true).open(path)
     } else {
         std::fs::File::create(path)

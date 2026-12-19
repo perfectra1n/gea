@@ -32,8 +32,10 @@ struct Session {
     no_input: bool,
     /// `--cwd`: the directory git runs in, and the base a checkout path is relative to.
     work_dir: Option<PathBuf>,
-    /// Whether `--output`'s file has been opened yet in this invocation. See [`claim_output`].
-    output_opened: bool,
+    /// `--output`'s file, as given.
+    output: Option<PathBuf>,
+    /// Whether the command itself has written to `--output`'s file. See [`note_opened`].
+    output_written: bool,
 }
 
 /// An active dry run: where its withheld writes go, and how they are reported.
@@ -81,16 +83,31 @@ pub fn begin(globals: &GlobalOpts) {
     });
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
     CURRENT.with(|s| {
-        *s.borrow_mut() =
-            Session { dry_run, no_input: globals.no_input, work_dir, output_opened: false }
+        *s.borrow_mut() = Session {
+            dry_run,
+            no_input: globals.no_input,
+            work_dir,
+            output: globals.output.clone(),
+            output_written: false,
+        }
     });
 }
 
-/// Record that `--output`'s file is being opened, answering whether it was opened before in
-/// this invocation. The first opening truncates the file; a later one — a dry run's report
-/// after the command's own output — appends, so neither overwrites the other.
-pub fn claim_output() -> bool {
-    CURRENT.with(|s| std::mem::replace(&mut s.borrow_mut().output_opened, true))
+/// Record that the command opened `path` for writing. Only `--output`'s own file is
+/// remembered, so the dry-run report knows to append to what the command wrote there rather than
+/// replace it; every other file (a downloaded asset, say) is nobody's concern here.
+pub fn note_opened(path: &Path) {
+    CURRENT.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.output.as_deref() == Some(path) {
+            s.output_written = true;
+        }
+    });
+}
+
+/// Whether the command has written to `--output`'s file in this invocation.
+pub fn output_written() -> bool {
+    CURRENT.with(|s| s.borrow().output_written)
 }
 
 /// The active dry run, if this invocation is one.
@@ -140,13 +157,18 @@ pub fn no_input() -> bool {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: every file opened after the first being appended to — so `release
+    /// download --clobber` corrupted every asset after the first. Only `--output` is tracked.
     #[test]
-    fn output_is_truncated_once_then_appended_to() {
-        begin(&GlobalOpts::default());
-        assert!(!claim_output(), "the first opening truncates");
-        assert!(claim_output(), "later ones append");
-        begin(&GlobalOpts::default());
-        assert!(!claim_output(), "a new invocation starts over");
+    fn only_the_output_file_is_remembered() {
+        let out = PathBuf::from("/tmp/report.txt");
+        begin(&GlobalOpts { output: Some(out.clone()), ..GlobalOpts::default() });
+        note_opened(Path::new("/tmp/asset-1.tar.gz"));
+        assert!(!output_written(), "another file is not --output");
+        note_opened(&out);
+        assert!(output_written());
+        begin(&GlobalOpts { output: Some(out), ..GlobalOpts::default() });
+        assert!(!output_written(), "a new invocation starts over");
     }
 
     #[test]
