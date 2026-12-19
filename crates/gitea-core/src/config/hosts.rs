@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
-use crate::error::{Error, ErrorKind, Result, local_failure};
+use crate::error::{Error, ErrorKind, Result, local_failure, usage};
 use crate::types::Scope;
 
 // ------------------------------------------------------------------------------ HostKey
@@ -59,9 +59,7 @@ impl HostKey {
     /// full URL.
     pub fn parse(input: &str) -> Result<Self> {
         let t = input.trim();
-        let bad = |why: &str| {
-            Error::new(ErrorKind::Usage(format!("{input:?} is not a usable host: {why}")))
-        };
+        let bad = |why: &str| usage(format!("{input:?} is not a usable host: {why}"));
 
         let rest = t.split_once("://").map_or(t, |(_scheme, r)| r);
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -390,12 +388,8 @@ impl Hosts {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
-                toml::from_str::<HostsFile>(&text).map_err(|e| {
-                    Error::new(ErrorKind::Usage(format!(
-                        "{} is not valid TOML: {e}",
-                        path.display()
-                    )))
-                })?
+                toml::from_str::<HostsFile>(&text)
+                    .map_err(|e| usage(format!("{} is not valid TOML: {e}", path.display())))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
@@ -653,10 +647,10 @@ impl Hosts {
         };
         if host.login(user).is_none() {
             let have: Vec<&str> = host.logins.iter().map(|l| l.user.as_str()).collect();
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "no login {user:?} on {key}; configured logins: {}",
                 if have.is_empty() { "(none)".to_owned() } else { have.join(", ") }
-            ))));
+            )));
         }
         host.active_login = Some(user.to_owned());
         self.dirty = true;
@@ -670,9 +664,9 @@ impl Hosts {
         if let Some(u) = requested {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
-                None => Err(Error::new(ErrorKind::Usage(format!(
+                None => Err(usage(format!(
                     "no login {u:?} on {key}; run `gea auth login --host {key}`"
-                )))),
+                ))),
             };
         }
         if let Some(active) = &host.active_login
