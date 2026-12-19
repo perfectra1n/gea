@@ -99,7 +99,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return emit.json(&repos);
     }
     if repos.is_empty() {
-        support::empty_note(rt.term(), "repositories");
+        support::note(rt.term(), &window.empty_note(None, "no repositories matched".to_owned()));
     }
     emit.text(&table(&repos, rt.term()))
 }
@@ -226,6 +226,34 @@ mod tests {
             topics: vec!["cli".to_owned()],
             ..Repository::default()
         }
+    }
+
+    /// `--page` counts the repositories that pass the filters: page 2 of `--fork -L 2` is the
+    /// third and fourth fork, wherever they sit in the listing.
+    #[tokio::test]
+    async fn a_page_is_a_slice_of_the_matching_repositories() {
+        use crate::cmd::support::testing;
+        // r1..r10; the even ones are forks.
+        let body: Vec<String> = (1..=10)
+            .map(|n| format!(r#"{{"full_name":"me/r{n}","fork":{}}}"#, n % 2 == 0))
+            .collect();
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/user/repos",
+            testing::one_page(&format!("[{}]", body.join(","))),
+        );
+        let api = testing::api(std::sync::Arc::new(fake));
+        let names = async |words: &[&str], page: &str| {
+            let args = args(words);
+            let g = GlobalOpts { page: page.parse().ok(), ..GlobalOpts::default() };
+            let window = support::Window::new(args.limit, &g);
+            let repos = fetch(&api, None, &args, window).await.unwrap();
+            repos.into_iter().map(|r| r.full_name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&["x", "--fork", "-L", "2"], "2").await, ["me/r6", "me/r8"]);
+        assert_eq!(names(&["x", "-L", "2"], "2").await, ["me/r3", "me/r4"]);
+        assert!(names(&["x", "--fork", "-L", "2"], "4").await.is_empty());
     }
 
     #[test]
