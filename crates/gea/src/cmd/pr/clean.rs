@@ -70,8 +70,11 @@ struct Here<'a> {
 
 /// The local branch, then the head branch on the server, then a fork's remote.
 ///
-/// The server branch is inspected before anything is deleted: when it has to stay (it moved,
-/// or another open pull request uses it, whose local branch this may well be), nothing is.
+/// The server branch is inspected before anything is deleted: when it has to stay (it moved, a
+/// protection rule covers it, or another open pull request uses it, whose local branch this may
+/// well be), nothing is. A fork's head is not ours to delete, but another open pull request
+/// from the same fork branch still keeps the local branch. The delete itself inspects again,
+/// since the local steps fetch, and the branch can move meanwhile.
 async fn tidy(
     here: &Here<'_>,
     found: &common::Found,
@@ -83,11 +86,19 @@ async fn tidy(
     if PrState::from(&found.pr).is_open() {
         return Err(usage(format!("#{n} is still open; merge or close it first")));
     }
-    let inspected = cleanup::inspect_remote_head(api, &found.slug, &found.pr).await?;
-    if let Inspected::Stays(stays) = &inspected
-        && let Some(refused) = refusal(stays)
-    {
-        return Err(refused);
+    match cleanup::inspect_remote_head(api, &found.slug, &found.pr).await? {
+        Inspected::Stays(RemoteHead::NotOurs) => {
+            let by = cleanup::fork_head_in_use(api, &found.slug, &found.pr).await?;
+            if !by.is_empty() {
+                return Err(local_in_use(found, &by));
+            }
+        }
+        Inspected::Stays(stays) => {
+            if let Some(refused) = refusal(&stays) {
+                return Err(refused);
+            }
+        }
+        Inspected::Deletable(_) => {}
     }
     match cleanup::prune(git, found, remote, by) {
         Pruned::Kept { branch, why } => return Err(kept(&branch, why, n.get())),
@@ -106,10 +117,10 @@ async fn tidy(
         }
     }
 
-    let done = match inspected {
-        Inspected::Deletable(branch) => cleanup::delete_inspected(api, &found.slug, branch).await?,
-        Inspected::Stays(stays) => stays,
-    };
+    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
+    if let Some(refused) = refusal(&done) {
+        return Err(refused);
+    }
     cleanup::note_remote_head(term, &done);
 
     if let Some(fork) = fork_slug(found)
@@ -140,6 +151,7 @@ fn refusal(stays: &RemoteHead) -> Option<Error> {
         RemoteHead::InUse { branch, by } => {
             (branch, "in use by open pull requests", cleanup::in_use(branch, by))
         }
+        RemoteHead::RuleProtected(branch) => (branch, "protected", cleanup::rule_protected(branch)),
         RemoteHead::Deleted(_)
         | RemoteHead::AlreadyGone(_)
         | RemoteHead::NotOurs
@@ -151,6 +163,24 @@ fn refusal(stays: &RemoteHead) -> Option<Error> {
         state: Some(state.to_owned()),
         server_message: message,
     }))
+}
+
+/// The refusal for a fork's head that other open pull requests here still come from.
+fn local_in_use(found: &common::Found, by: &[cleanup::UsedBy]) -> Error {
+    let head = found.pr.head.as_ref().map(|h| h.r#ref.as_str()).unwrap_or_default();
+    let list: Vec<String> = by.iter().map(|u| format!("#{}", u.number)).collect();
+    Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("branch {}", defang_line(head))),
+        state: Some("in use by open pull requests".to_owned()),
+        server_message: defang_line(&format!(
+            "kept everything: open pull request{} {} come{} from the same fork branch {head}, \
+             so its local branch and remote are still in use; merge or close {} first",
+            if by.len() == 1 { "" } else { "s" },
+            list.join(", "),
+            if by.len() == 1 { "s" } else { "" },
+            if by.len() == 1 { "it" } else { "them" },
+        )),
+    })
 }
 
 /// The fork the head lives in, when it is not the base repository.
@@ -414,7 +444,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.exit_code(), 1);
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-        assert!(said.contains("#8, #10 use it"), "{said}");
+        assert!(said.contains("#8 (based on it), #10 (its head) use it"), "{said}");
+        assert!(said.contains("retarget the ones based on it"), "{said}");
+        assert!(said.contains("merge or close the ones whose head it is"), "{said}");
         for other in ["#9", "#11", "#7"] {
             assert!(!said.contains(other), "{other} does not use it: {said}");
         }
@@ -466,9 +498,48 @@ mod tests {
             .await
             .unwrap_err();
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-        assert!(said.contains("up/r#30 uses it"), "{said}");
+        assert!(said.contains("up/r#30 (its head) uses it"), "{said}");
+        assert!(said.contains("-R owner/name"), "{said}");
+        assert!(!said.contains("retarget"), "a head use is not retargeted: {said}");
         assert!(!said.contains("#31"), "up/r's own topic is another branch: {said}");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// A protection rule covers the head: Gitea refuses the delete, so nothing at all is done.
+    #[tokio::test]
+    async fn a_rule_protected_head_keeps_everything() {
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        let branch = format!(r#"{{"name":"topic","protected":true,"commit":{{"id":"{HEAD}"}}}}"#);
+        let fake = Arc::new(testing::on(
+            testing::on(testing::transport(), "GET", BRANCH, Canned::json(200, branch)),
+            "DELETE",
+            BRANCH,
+            testing::empty(),
+        ));
+        let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("protection rule"), "{said}");
+        assert!(!deleted(&git, "topic"));
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// Two pull requests from one fork branch: cleaning the closed one leaves the local branch
+    /// and the fork remote, which the open one still needs.
+    #[tokio::test]
+    async fn a_fork_branch_another_open_pull_request_comes_from_is_kept_locally() {
+        let open = r#"[{"number":10,"head":{"ref":"topic","repo":{"full_name":"alice/r"}},"base":{"ref":"rel"}}]"#;
+        let git = merged_checkout()
+            .with_local_branch("pr/7", HEAD, None)
+            .with_ancestor("refs/heads/pr/7", HEAD);
+        let fake = stacked_on(HEAD, open);
+        let err =
+            clean(&git, &fake, &found("alice/r", "closed"), Match::HeadSha).await.unwrap_err();
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("#10 comes from the same fork branch"), "{said}");
+        assert!(!deleted(&git, "pr/7"));
     }
 
     /// A branch name is the author's text: an escape sequence in it reaches the error defanged.
