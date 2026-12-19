@@ -274,12 +274,22 @@ fn long_help(op: &'static OpMeta) -> String {
     s
 }
 
+/// The long names of the global flags that take no value (`--dry-run`, `--debug`, …).
+///
+/// Reserved in every leaf, so a generated parameter that happens to share one is renamed
+/// (`--param-…`, `--query-…`) rather than taking the name. A global whose long name a leaf owns
+/// loses it everywhere, and these have no short form to fall back on — a parameter called
+/// `dry-run` would silently remove `--dry-run` from the whole tree. `gea` holds this list to its
+/// real globals with a test, as it does [`GLOBAL_VALUE_FLAGS`].
+pub const GLOBAL_SWITCH_LONGS: &[&str] =
+    &["debug", "dry-run", "force", "insecure-skip-tls-verify", "no-input", "no-retry", "paginate"];
+
 /// One operation as a full `Command`, with every argument it accepts.
 pub fn leaf_command(op: &'static OpMeta) -> Command {
     let mut cmd = Command::new(op.command).about(about_line(op)).long_about(long_help(op));
 
     let paged = op.pagination == Pagination::Paged;
-    let mut longs: BTreeSet<String> = BTreeSet::new();
+    let mut longs: BTreeSet<String> = GLOBAL_SWITCH_LONGS.iter().map(|l| (*l).to_owned()).collect();
     longs.insert("body-file".to_owned());
     if paged {
         longs.insert("paginate".to_owned());

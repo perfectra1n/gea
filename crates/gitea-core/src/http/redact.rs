@@ -194,9 +194,9 @@ pub fn urls_in_text(s: &str) -> Cow<'_, str> {
 
     while let Some(rel) = s[cursor..].find("://") {
         let sep = cursor + rel;
-        // `.max(cursor)` because two URLs can abut with no delimiter between them; without it
-        // the second token's start would rewind into text already emitted.
-        let start = token_start(s, sep).max(cursor);
+        // Bounded by `cursor`: two URLs can abut with no delimiter between them, and the second
+        // token's start must not rewind into text already emitted.
+        let start = token_start(s, cursor, sep);
         let end = token_end(s, sep);
         out.push_str(&s[cursor..start]);
         let token = &s[start..end];
@@ -214,15 +214,19 @@ pub fn urls_in_text(s: &str) -> Cow<'_, str> {
     if rewrote { Cow::Owned(out) } else { Cow::Borrowed(s) }
 }
 
-/// Where the token containing a `://` at `at` starts.
-fn token_start(s: &str, at: usize) -> usize {
-    let mut start = 0;
-    for (i, c) in s[..at].char_indices() {
-        if is_left_delim(c) {
-            start = i + c.len_utf8();
-        }
-    }
-    start
+/// Where the token containing a `://` at `at` starts: the character after the nearest left
+/// delimiter before `at`, or `floor` (where the text not yet emitted begins).
+///
+/// Scans backward from `at` and stops at the first delimiter, never past `floor`. Each call
+/// covers only text after the previous token, so [`urls_in_text`] visits every character a
+/// bounded number of times: linear in the body, however many links it holds. (Scanning forward
+/// from the start, as this once did, was quadratic in a comment full of links.)
+fn token_start(s: &str, floor: usize, at: usize) -> usize {
+    s[floor..at]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| is_left_delim(*c))
+        .map_or(floor, |(i, c)| floor + i + c.len_utf8())
 }
 
 /// Where that token ends.
@@ -459,6 +463,25 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
+    /// because each URL's start was found by scanning from the beginning of the text. A body of
+    /// twenty thousand links is scrubbed well inside a generous bound, and correctly.
+    #[test]
+    fn scrubbing_a_body_full_of_links_is_linear() {
+        let link = "see https://bob:tok@h/o/r.git and ";
+        let body = link.repeat(20_000);
+        let started = std::time::Instant::now();
+        let out = urls_in_text(&body);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(!out.contains("tok@"));
+        assert_eq!(out.matches("https://<redacted>@h/o/r.git").count(), 20_000);
+        // Separated by any delimiter, adjacent URLs are separate tokens.
+        assert_eq!(
+            urls_in_text("(https://a:x@h/1)(https://b:y@h/2)"),
+            "(https://<redacted>@h/1)(https://<redacted>@h/2)"
+        );
+    }
 
     /// Bug this prevents: an issue comment's prose handed to the URL redactor whole, which took
     /// everything from `https://` to the next `@` for a URL's userinfo and masked a sentence.

@@ -896,6 +896,46 @@ mod tests {
         assert_eq!(listed, derived, "update gea_raw::GLOBAL_VALUE_FLAGS");
     }
 
+    /// The no-value globals' long names, which every raw leaf reserves (see
+    /// `gea_raw::GLOBAL_SWITCH_LONGS`), held to the real globals.
+    #[test]
+    fn the_reserved_switch_list_is_exactly_the_no_value_globals() {
+        let mut cmd = crate::cli::command();
+        cmd.build();
+        let derived: BTreeSet<String> = cmd
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .filter(|a| !a.get_action().takes_values())
+            .filter_map(|a| a.get_long().map(str::to_owned))
+            .collect();
+        let listed: BTreeSet<String> =
+            gea_raw::GLOBAL_SWITCH_LONGS.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(listed, derived, "update gea_raw::GLOBAL_SWITCH_LONGS");
+    }
+
+    /// Bug this prevents: a generated parameter named like a global switch taking its long name,
+    /// which removes the global from the whole raw tree. Every raw leaf has `--dry-run`.
+    #[test]
+    fn every_raw_leaf_exposes_dry_run() {
+        let mut missing = Vec::new();
+        for op in gitea_client::meta::OPS {
+            let mut root = crate::raw::root(Some(op.group), Some(op.command));
+            root.build();
+            let leaf = root
+                .find_subcommand("raw")
+                .and_then(|r| r.find_subcommand(op.group))
+                .and_then(|g| g.find_subcommand(op.command));
+            // The global's own argument, not a parameter that took its name.
+            let has = leaf.is_some_and(|l| {
+                l.get_arguments().any(|a| a.get_id() == DRY_RUN && a.get_long() == Some("dry-run"))
+            });
+            if !has {
+                missing.push(format!("raw {} {}", op.group, op.command));
+            }
+        }
+        assert!(missing.is_empty(), "no --dry-run on: {missing:?}");
+    }
+
     #[test]
     fn hostname_is_accepted_as_a_hidden_alias_of_host() {
         assert_eq!(parse(&["gea", "--hostname", "x.example"]).host.as_deref(), Some("x.example"));

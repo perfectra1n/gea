@@ -805,7 +805,10 @@ mod tests {
         let remote = ctx(RepoSource::Remote { remote: "origin".to_owned(), score: 3 });
         assert!(!needs_repo_flag(Some(&remote), &here));
         assert!(!needs_repo_flag(Some(&remote), &RepoSlug::new("Them", "Proj")));
-        assert!(!needs_repo_flag(Some(&ctx(RepoSource::Env { var: "GEA_REPO" })), &here));
+        assert!(!needs_repo_flag(
+            Some(&ctx(RepoSource::Env { var: "GEA_REPO".to_owned() })),
+            &here
+        ));
         assert!(needs_repo_flag(Some(&ctx(RepoSource::Flag)), &here));
         assert!(needs_repo_flag(Some(&remote), &RepoSlug::new("someone", "else")));
         assert!(needs_repo_flag(None, &here));

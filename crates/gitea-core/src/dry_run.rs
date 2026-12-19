@@ -296,21 +296,11 @@ pub struct DryRunGit<G> {
     log: Arc<DryRunLog>,
     /// Shown as `git -C <dir>` in the report.
     dir: Option<PathBuf>,
-    /// The git underneath, asked once and only when a read needs an option that depends on it.
-    /// `None` inside: the answer did not parse, and git is taken to be current.
-    version: std::sync::OnceLock<Option<GitVersion>>,
 }
 
 impl<G: GitCtx> DryRunGit<G> {
     pub fn new(inner: G, log: Arc<DryRunLog>, dir: Option<PathBuf>) -> Self {
-        Self { inner, log, dir, version: std::sync::OnceLock::new() }
-    }
-
-    fn version(&self) -> Option<GitVersion> {
-        *self.version.get_or_init(|| {
-            let out = self.inner.exec(&os(&["version"]), GitIo::Capture).ok()?;
-            GitVersion::parse(&out.stdout)
-        })
+        Self { inner, log, dir }
     }
 
     fn withhold(&self, args: &[OsString]) -> Error {
@@ -327,7 +317,7 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
         if !git_reads_only(argv) {
             return Err(self.withhold(argv));
         }
-        match read_argv(argv, self.version()) {
+        match read_argv(argv, || self.inner.git_version()) {
             Some(read) => self.inner.exec(&read, io),
             // This git cannot run it as a read (a fetch without `--refmap`): it is withheld.
             None => Err(self.withhold(argv)),
@@ -367,21 +357,7 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
     }
 }
 
-/// A git release, major and minor: as much as the dry run's option gates need.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GitVersion(pub u32, pub u32);
-
-impl GitVersion {
-    /// From `git version`'s line: `git version 2.39.2`, `git version 2.39.2.windows.1`,
-    /// `git version 2.39.3 (Apple Git-146)`.
-    pub fn parse(line: &str) -> Option<Self> {
-        let number = line.trim().strip_prefix("git version ")?.split_whitespace().next()?;
-        let mut parts = number.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        Some(Self(major, minor))
-    }
-}
+pub use crate::context::git::GitVersion;
 
 /// An option a dry-run read is run with, and the git release that first has it.
 #[derive(Debug, Clone, Copy)]
@@ -397,14 +373,14 @@ const fn gated(option: &'static str, since: GitVersion, essential: bool) -> Gate
     GatedOption { option, since, essential }
 }
 
-/// `--no-optional-locks` (git's spelling of `GIT_OPTIONAL_LOCKS=0`), so a read does not refresh
-/// the index behind an editor's back. `status` is the read that does that: it takes the index
-/// lock and writes refreshed stat data back opportunistically, and before 2.15 nothing turns
-/// that off. So on an older git a `status` is withheld ([`OPTIONAL_LOCK_TAKERS`]); every other
-/// read gea runs leaves the index alone either way and runs without the option.
-pub const NO_OPTIONAL_LOCKS: GatedOption = gated("--no-optional-locks", GitVersion(2, 15), false);
+/// Since when git honours `GIT_OPTIONAL_LOCKS=0`, which `GitCli` sets on every invocation, dry
+/// run or not, so a read does not refresh the index behind an editor's back. `status` is the
+/// read that would: it takes the index lock and writes refreshed stat data back. Before 2.15
+/// nothing turns that off, so there a dry-run `status` is withheld ([`OPTIONAL_LOCK_TAKERS`]);
+/// every other read gea runs leaves the index alone either way.
+pub const OPTIONAL_LOCKS_HONOURED_SINCE: GitVersion = GitVersion(2, 15);
 
-/// Reads that write the index when allowed to, for which [`NO_OPTIONAL_LOCKS`] is essential.
+/// Reads that write the index when allowed to.
 pub const OPTIONAL_LOCK_TAKERS: &[&str] = &["status"];
 
 /// Configuration every dry-run read runs with, on every git: no `gc --auto` and no
@@ -433,27 +409,33 @@ pub const DRY_RUN_FETCH: &[GatedOption] = &[
 ];
 
 /// The argv a read actually runs with during a dry run, decided here once for every read: with
-/// [`DRY_RUN_CONFIG`], with [`NO_OPTIONAL_LOCKS`], and a `fetch` with [`DRY_RUN_FETCH`], each
-/// gated option as far as `version` has it.
-/// `None` when an essential option is missing, so the read cannot be run safely. An unknown
+/// [`DRY_RUN_CONFIG`], and a `fetch` with [`DRY_RUN_FETCH`] as far as the git underneath has
+/// each option. `None` when the read cannot be run safely on that git (an essential fetch option
+/// missing, or a `status` before [`OPTIONAL_LOCKS_HONOURED_SINCE`]), so it is withheld.
+///
+/// `version` is asked only for a `fetch` or a `status`, the reads that depend on it; an unknown
 /// version is taken to be current.
-pub fn read_argv(argv: &[OsString], version: Option<GitVersion>) -> Option<Vec<OsString>> {
-    let has = |o: &GatedOption| version.is_none_or(|v| v >= o.since);
+pub fn read_argv(
+    argv: &[OsString],
+    version: impl FnOnce() -> Option<GitVersion>,
+) -> Option<Vec<OsString>> {
     let words: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let sub_at = words.len() - skip_global_options(&words).len();
-    let mut out: Vec<OsString> = Vec::with_capacity(argv.len() + 1 + DRY_RUN_FETCH.len());
-    if has(&NO_OPTIONAL_LOCKS) {
-        out.push(NO_OPTIONAL_LOCKS.option.into());
-    } else if words.get(sub_at).is_some_and(|s| OPTIONAL_LOCK_TAKERS.contains(&s.as_str())) {
+    let sub = words.get(sub_at).map(String::as_str);
+    let is_status = sub.is_some_and(|s| OPTIONAL_LOCK_TAKERS.contains(&s));
+    let version = if sub == Some("fetch") || is_status { version() } else { None };
+    let has = |since: GitVersion| version.is_none_or(|v| v >= since);
+    if is_status && !has(OPTIONAL_LOCKS_HONOURED_SINCE) {
         return None;
     }
+    let mut out: Vec<OsString> = Vec::with_capacity(argv.len() + 4 + DRY_RUN_FETCH.len());
     out.extend(DRY_RUN_CONFIG.iter().map(OsString::from));
     out.extend(argv[..sub_at].iter().cloned());
     if let Some(sub) = argv.get(sub_at) {
         out.push(sub.clone());
         if sub == "fetch" {
             for option in DRY_RUN_FETCH {
-                match (has(option), option.essential) {
+                match (has(option.since), option.essential) {
                     (true, _) => out.push(option.option.into()),
                     (false, true) => return None,
                     (false, false) => {}
@@ -919,29 +901,20 @@ mod tests {
 
     /// The argv rewrite every dry-run read goes through: one place, so no read can forget it.
     #[test]
-    fn a_dry_run_read_takes_no_optional_locks_and_a_fetch_moves_no_ref() {
+    fn a_dry_run_read_starts_no_gc_and_a_fetch_moves_no_ref() {
         let words = |v: Vec<OsString>| -> Vec<String> {
             v.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         assert_eq!(
-            words(read_argv(&os(&["status", "--porcelain"]), None).unwrap()),
-            [
-                "--no-optional-locks",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "maintenance.auto=false",
-                "status",
-                "--porcelain"
-            ]
+            words(read_argv(&os(&["status", "--porcelain"]), || None).unwrap()),
+            ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "status", "--porcelain"]
         );
         assert_eq!(
             words(
-                read_argv(&os(&["-c", "http.x=y", "fetch", "--quiet", "origin", "main"]), None)
+                read_argv(&os(&["-c", "http.x=y", "fetch", "--quiet", "origin", "main"]), || None)
                     .unwrap()
             ),
             [
-                "--no-optional-locks",
                 "-c",
                 "gc.auto=0",
                 "-c",
@@ -964,12 +937,7 @@ mod tests {
         let git = DryRunGit::new(FakeGit::repo(), DryRunLog::new(), None);
         git.fetch(&crate::context::git::FetchSpec::new("origin").with_refspec("main")).unwrap();
         let ran = git.inner.actions()[0].argv.join(" ");
-        assert!(
-            ran.starts_with(
-                "--no-optional-locks -c gc.auto=0 -c maintenance.auto=false fetch --no-tags"
-            ),
-            "{ran}"
-        );
+        assert!(ran.starts_with("-c gc.auto=0 -c maintenance.auto=false fetch --no-tags"), "{ran}");
         assert!(ran.contains("--refmap= origin main"), "{ran}");
     }
 
@@ -1008,15 +976,30 @@ mod tests {
         assert!(withheld(&e), "no --refmap: withheld, not run: {e:?}");
         assert!(ancient.inner.actions().is_empty());
         // Before 2.15 a `status` would write the index, so it is withheld; a read that leaves
-        // the index alone runs, without the option git does not know.
+        // the index alone runs, with no automatic gc on any git.
         let status = ancient.exec(&os(&["status", "--porcelain"]), GitIo::Capture).unwrap_err();
         assert!(withheld(&status), "{status:?}");
         ancient.exec(&os(&["rev-parse", "--git-dir"]), GitIo::Capture).unwrap();
         let ran = ancient.inner.actions()[0].argv.join(" ");
-        assert_eq!(
-            ran, "-c gc.auto=0 -c maintenance.auto=false rev-parse --git-dir",
-            "no --no-optional-locks before 2.15, but no automatic gc on any git"
-        );
+        assert_eq!(ran, "-c gc.auto=0 -c maintenance.auto=false rev-parse --git-dir");
+    }
+
+    /// Bug this prevents: a `git version` subprocess before every dry-run read. It is asked only
+    /// for the reads that depend on it, a `fetch` or a `status`.
+    #[test]
+    fn the_version_is_asked_only_for_a_read_that_depends_on_it() {
+        let asked = std::cell::Cell::new(0);
+        let version = || {
+            asked.set(asked.get() + 1);
+            Some(GitVersion(2, 40))
+        };
+        for argv in [&["rev-parse", "--git-dir"][..], &["log", "--reverse"], &["remote", "-v"]] {
+            read_argv(&os(argv), version).unwrap();
+        }
+        assert_eq!(asked.get(), 0, "no other read asks");
+        read_argv(&os(&["status", "--porcelain"]), version).unwrap();
+        read_argv(&os(&["fetch", "origin", "main"]), version).unwrap();
+        assert_eq!(asked.get(), 2);
     }
 
     /// The rewrite against a real `git`: a fetch under a dry run brings the commit in, so a

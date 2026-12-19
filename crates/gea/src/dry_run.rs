@@ -27,38 +27,59 @@ pub enum Outcome {
 /// was given (plain, as for any other output written to a file), else stdout.
 ///
 /// The text report is printed whenever something was withheld; a command that wrote nothing has
-/// said everything in its own output, and `--output` is not truncated. The JSON report is the
-/// whole of stdout in its mode, so for a command that completed it is **always** printed,
-/// `{"dry_run":true,"requests":[]}` included, and its `--jq` always runs. For one that failed it
-/// is not printed at all: stdout stays empty and the error, on stderr, decides the exit code —
-/// an empty report there would read as "nothing to do".
+/// said everything in its own output, and `--output` is not truncated.
+///
+/// The JSON report is the whole of stdout in its mode. For a command that completed it is
+/// **always** printed, `{"dry_run":true,"requests":[]}` included, and its `--jq` always runs.
+/// For one that failed it is printed when something was withheld before the failure, marked
+/// `"partial": true` — those writes are real information — and not at all when nothing was: an
+/// empty report there would read as "nothing to do". The error, on stderr, decides the exit code
+/// either way.
 pub fn write_report_to_dest(dry_run: &DryRun, outcome: Outcome) -> Result<()> {
+    let withheld_any = !dry_run.log().entries().is_empty();
     let print = match dry_run.report() {
-        Report::Text => !dry_run.log().entries().is_empty(),
-        Report::Json { .. } => outcome == Outcome::Completed,
+        Report::Text => withheld_any,
+        Report::Json { .. } => outcome == Outcome::Completed || withheld_any,
     };
     if !print {
         return Ok(());
     }
     match dry_run.dest() {
-        Dest::Stdout => write_report(dry_run, &Term::detect(), &mut std::io::stdout().lock()),
-        Dest::File(path) => write_report(dry_run, &Term::piped(), &mut open_report_file(path)?),
+        Dest::Stdout => {
+            write_report(dry_run, outcome, &Term::detect(), &mut std::io::stdout().lock())
+        }
+        Dest::File(path) => {
+            write_report(dry_run, outcome, &Term::piped(), &mut open_report_file(path)?)
+        }
     }
 }
 
 /// Write the report for `dry_run` to `out`: as text, one block per withheld write, or as JSON,
-/// which is written even when nothing was withheld (see [`write_report_to_dest`]).
-pub fn write_report(dry_run: &DryRun, term: &Term, out: &mut impl Write) -> Result<()> {
+/// which is written even when nothing was withheld and carries `"partial": true` when the
+/// command failed (see [`write_report_to_dest`]).
+pub fn write_report(
+    dry_run: &DryRun,
+    outcome: Outcome,
+    term: &Term,
+    out: &mut impl Write,
+) -> Result<()> {
     let entries = dry_run.log().entries();
+    let document = || {
+        let mut v = to_json(&entries);
+        if outcome == Outcome::Failed {
+            v["partial"] = Value::Bool(true);
+        }
+        v
+    };
     match dry_run.report() {
         Report::Text => {
             for entry in &entries {
                 write_text(entry, out)?;
             }
         }
-        Report::Json { jq: None } => write_json(&to_json(&entries), term, out)?,
+        Report::Json { jq: None } => write_json(&document(), term, out)?,
         Report::Json { jq: Some(expr) } => {
-            let results = Filter::compile(expr)?.run(&to_json(&entries))?;
+            let results = Filter::compile(expr)?.run(&document())?;
             jq::write_results(&results, out)?;
         }
     }
@@ -154,7 +175,7 @@ mod tests {
         globals.validate(crate::global::Effect::MayWrite).unwrap();
         let dr = sample(&globals);
         let mut buf = Vec::new();
-        write_report(&dr, &Term::piped(), &mut buf).unwrap();
+        write_report(&dr, Outcome::Completed, &Term::piped(), &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -207,7 +228,7 @@ mod tests {
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
         let dr = crate::session::dry_run().unwrap();
         let mut buf = Vec::new();
-        write_report(&dr, &Term::piped(), &mut buf).unwrap();
+        write_report(&dr, Outcome::Completed, &Term::piped(), &mut buf).unwrap();
         assert!(buf.is_empty());
     }
 
@@ -226,12 +247,40 @@ mod tests {
             crate::session::dry_run().unwrap()
         };
         let mut buf = Vec::new();
-        write_report(&begin(None), &Term::piped(), &mut buf).unwrap();
+        write_report(&begin(None), Outcome::Completed, &Term::piped(), &mut buf).unwrap();
         let v: Value = serde_json::from_slice(&buf).expect("JSON");
         assert_eq!(v, json!({"dry_run": true, "requests": []}));
 
-        let e = write_report(&begin(Some(".bad[")), &Term::piped(), &mut Vec::new());
+        let e = write_report(
+            &begin(Some(".bad[")),
+            Outcome::Completed,
+            &Term::piped(),
+            &mut Vec::new(),
+        );
         assert!(e.is_err(), "a broken --jq fails even with nothing withheld");
+        crate::session::begin(&GlobalOpts::default());
+    }
+
+    /// Bug this prevents: a command that withheld writes and then failed printing nothing,
+    /// losing the writes it would have made. They are reported, marked partial; with nothing
+    /// withheld a failure still prints no report.
+    #[test]
+    fn a_failed_run_reports_what_it_withheld_as_partial() {
+        let globals = GlobalOpts {
+            dry_run: true,
+            report: Report::Json { jq: None },
+            ..GlobalOpts::default()
+        };
+        let dr = sample(&globals);
+        let mut buf = Vec::new();
+        write_report(&dr, Outcome::Failed, &Term::piped(), &mut buf).unwrap();
+        let v: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(v["partial"], true);
+        assert_eq!(v["requests"].as_array().map(Vec::len), Some(2));
+        let mut buf = Vec::new();
+        write_report(&dr, Outcome::Completed, &Term::piped(), &mut buf).unwrap();
+        let v: Value = serde_json::from_slice(&buf).unwrap();
+        assert!(v.get("partial").is_none(), "a completed run is not partial");
         crate::session::begin(&GlobalOpts::default());
     }
 }

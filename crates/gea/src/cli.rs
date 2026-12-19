@@ -143,6 +143,26 @@ pub fn leaf_path(matches: &ArgMatches) -> String {
     words.join(" ")
 }
 
+/// Check a `--json FIELDS` list before a dry run takes it from the command (which it does when
+/// the report is JSON): against the command's field table where [`crate::cmd::schema::SCHEMA`]
+/// has one, otherwise for its shape. A typo fails the same with and without `--dry-run`.
+fn check_fields_before_a_dry_run(globals: &GlobalOpts, leaf: &str) -> Result<()> {
+    let Some(raw) = globals.json.as_deref().filter(|f| globals.dry_run && !f.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let table = crate::cmd::schema::SCHEMA.iter().find(|(l, _)| *l == leaf).map(|(_, f)| f.specs());
+    match table {
+        Some(specs) => crate::output::project::resolve(raw, &specs).map(drop),
+        None if raw.split(',').any(|name| name.trim().is_empty()) => {
+            Err(gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+                "the field list {raw:?} has an empty name in it; separate names with a single comma"
+            ))))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Compile `--jq` and `--template` (and a dry-run report's `--jq`) once, before any command
 /// runs, so a typo in either is a usage error before anything is sent — never after a write that
 /// already happened. Each command compiles them again where it renders; this is only the check.
@@ -157,6 +177,7 @@ fn check_output_syntax(globals: &GlobalOpts) -> Result<()> {
 /// Everything that has to hold before a command runs, in one place: the global flags' own
 /// combinations, the leaf's policy for them, and the session they set up.
 pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) -> Result<()> {
+    check_fields_before_a_dry_run(globals, leaf)?;
     globals.validate(crate::cmd::policy::Effect::of(leaf, leaf_matches, globals))?;
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
     check_output_syntax(globals)?;

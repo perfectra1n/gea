@@ -532,3 +532,28 @@ fn a_bare_csv_on_a_project_write_sends_nothing() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
 }
+
+/// Bug this prevents: `gea issue close 4 --dry-run --json nubmer` succeeding, because the dry
+/// run takes the field list for its report before the command could reject the typo — while the
+/// same line without `--dry-run` failed. The list is checked first, in both modes.
+#[test]
+fn a_mistyped_field_fails_with_and_without_a_dry_run() {
+    let dir = tmp();
+    for dry in [true, false] {
+        let mut c = cmd(dir.path());
+        c.env("GEA_HOST", NOWHERE)
+            .env("GEA_TOKEN", "t")
+            .args(["issue", "close", "4", "-R", "o/r", "--json", "nubmer"]);
+        if dry {
+            c.arg("--dry-run");
+        }
+        c.assert().code(2).stderr(contains("nubmer"));
+    }
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run", "--json", "a,,b"])
+        .assert()
+        .code(2)
+        .stderr(contains("empty name"));
+}
