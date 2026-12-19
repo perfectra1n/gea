@@ -50,6 +50,7 @@ use gitea_client::gitea_model::RepoTopicOptions;
 use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 
+use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -93,9 +94,8 @@ pub struct Set {
     #[arg(value_name = "TOPIC")]
     pub topics: Vec<String>,
 
-    /// Skip the confirmation for clearing the list
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -150,7 +150,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 if names.is_empty() {
                     support::confirm_term(
                         emit.term(),
-                        a.yes,
+                        a.yes.given(),
                         &format!("remove every topic from {slug}"),
                     )?;
                 }
