@@ -548,22 +548,15 @@ pub fn locate(
 /// A dry run writes nothing, so there the renames stay in memory only: the hosts answer to their
 /// new names and their credentials are read under the old ones, and the note says a run without
 /// `--dry-run` renames them.
-///
-/// A run whose `GEA_CREDENTIAL_STORE` is `env` or `file` reads no keyring, so it moves nothing
-/// out of one: the renames stay in memory as in a dry run, and nothing is said, since nothing
-/// this run does is affected.
 pub fn settle_rekeys(hosts: &mut Hosts, env: &dyn Env, warnings: &mut Vec<ErrorKind>) {
     if hosts.pending_rekeys().is_empty() {
-        return;
-    }
-    let mut creds = gitea_core::config::Credentials::new(env);
-    if creds.keyring_ruled_out() {
         return;
     }
     let dry_run = crate::session::dry_run().is_some();
     let renamed = if dry_run {
         Vec::new()
     } else {
+        let mut creds = gitea_core::config::Credentials::new(env);
         let renamed = creds.adopt_rekeys(hosts);
         // Only what moving the credentials reported: anything else `Credentials::new` has to
         // say (a bad `GEA_CREDENTIAL_STORE`) is said by the one the command reads with.
@@ -896,25 +889,6 @@ mod tests {
         assert_eq!(hosts.pending_rekeys().len(), 1);
         assert!(hosts.contains(&HostKey::parse("xn--bcher-kva.example").unwrap()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-    }
-
-    /// Bug this prevents: a run with `GEA_CREDENTIAL_STORE=env` or `file`, which reads no
-    /// keyring, reaching for one to move a renamed host's credentials and warning that it could
-    /// not. The rename waits, silently, for a run that may use the keyring.
-    #[test]
-    fn a_forced_store_other_than_the_keyring_leaves_the_rename_pending_silently() {
-        for store in ["env", "file"] {
-            let (_d, path) = saved_as("bücher.example", "keyring");
-            let before = std::fs::read_to_string(&path).unwrap();
-            let mut hosts = Hosts::load_at(&path).unwrap();
-            let mut warnings = Vec::new();
-            let env = gitea_core::config::MapEnv::new().with("GEA_CREDENTIAL_STORE", store);
-            settle_rekeys(&mut hosts, &env, &mut warnings);
-
-            assert!(warnings.is_empty(), "{store}: {warnings:?}");
-            assert_eq!(hosts.pending_rekeys().len(), 1, "{store}");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{store}");
-        }
     }
 
     #[test]

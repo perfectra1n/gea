@@ -716,12 +716,6 @@ impl<'a> Credentials<'a> {
         std::mem::take(&mut self.warnings)
     }
 
-    /// Whether `GEA_CREDENTIAL_STORE` names a store other than the keyring, so this run reads
-    /// no keyring at all.
-    pub fn keyring_ruled_out(&self) -> bool {
-        matches!(self.forced, Some(CredentialStore::File | CredentialStore::Env))
-    }
-
     /// The store this host will read from first, for `gea auth status`.
     pub fn effective_store(&self, hosts: &Hosts, host: &HostKey) -> CredentialStore {
         *self.read_order(hosts, host).first().unwrap_or(&CredentialStore::Env)
@@ -996,9 +990,7 @@ impl<'a> Credentials<'a> {
     /// credential in `hosts.toml` moves with the host, and one in the environment is not filed
     /// by host. A host with no saved store uses the default, the keyring, so it is looked up
     /// there. A keyring that cannot be reached leaves the rename pending, with a warning: its
-    /// credentials are then read under the old name, and the next run tries again. So does a run
-    /// whose `GEA_CREDENTIAL_STORE` rules the keyring out ([`Credentials::keyring_ruled_out`]),
-    /// without one: it reads no keyring, so it does not look in one.
+    /// credentials are then read under the old name, and the next run tries again.
     pub fn adopt_rekeys(&mut self, hosts: &mut Hosts) -> Vec<Rekey> {
         let mut settled = Vec::new();
         for rekey in hosts.pending_rekeys().to_vec() {
@@ -1006,9 +998,6 @@ impl<'a> Credentials<'a> {
                 hosts.cached_store(&rekey.new),
                 Some(CredentialStore::File | CredentialStore::Env)
             );
-            if !elsewhere && self.keyring_ruled_out() {
-                continue;
-            }
             if !elsewhere {
                 let logins: Vec<String> = hosts
                     .get(&rekey.new)
@@ -1175,27 +1164,6 @@ mod tests {
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
         assert!(creds.adopt_rekeys(&mut hosts).is_empty());
         assert_eq!(hosts.pending_rekeys().len(), 1);
-    }
-
-    /// A run forced to a store other than the keyring reads none, so it looks in none: a rename
-    /// that might have keyring credentials waits, without a warning, and one known not to settles.
-    #[test]
-    fn a_forced_store_other_than_the_keyring_moves_nothing_out_of_it() {
-        for store in ["env", "file"] {
-            let env = MapEnv::new().with(STORE_VAR, store);
-            let (_d, mut hosts, _ring) = saved_with("0x7f.1", "");
-            let mut creds = Credentials::new(&env)
-                .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-            assert!(creds.keyring_ruled_out());
-            assert!(creds.adopt_rekeys(&mut hosts).is_empty(), "{store}");
-            assert_eq!(hosts.pending_rekeys().len(), 1, "{store}");
-            assert!(creds.warnings().is_empty(), "{store}: {:?}", creds.warnings());
-
-            let (_d, mut hosts, _ring) = saved_with("0x7f.1", "credential_store = \"file\"\n");
-            assert_eq!(creds.adopt_rekeys(&mut hosts).len(), 1, "{store}");
-        }
-        let env = MapEnv::new().with(STORE_VAR, "keyring");
-        assert!(!Credentials::new(&env).keyring_ruled_out());
     }
 
     /// A host whose saved store is the environment has nothing in the keyring to move.
