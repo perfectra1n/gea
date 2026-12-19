@@ -257,6 +257,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | InsufficientScope { .. }
         | TwoFactorRequired { .. }
         | BasicAuthRefused { .. }
+        | SshSigning { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
         | OauthNotSupported { .. }

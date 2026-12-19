@@ -1,0 +1,284 @@
+//! A signer that asks ssh-agent: the way an RSA key, or any key whose private half should never
+//! be read by gea, signs requests.
+//!
+//! Only the two messages it needs from the agent protocol (draft-miller-ssh-agent):
+//! `REQUEST_IDENTITIES` (11) answered by `IDENTITIES_ANSWER` (12), and `SIGN_REQUEST` (13)
+//! answered by `SIGN_RESPONSE` (14), with the `SSH_AGENT_RSA_SHA2_512` flag (4) for an RSA key so
+//! the agent signs with SHA-512 rather than SHA-1. Each frame is a big-endian `u32` length, a
+//! type byte, then the payload; strings inside are `u32` length then bytes. Unix only: the agent
+//! is reached over `SSH_AUTH_SOCK`.
+
+use std::path::PathBuf;
+
+use ssh_key::{Algorithm, PublicKey};
+
+use super::{KeyId, SigAlgorithm, SshSigner};
+use crate::config::Env;
+use crate::error::{Error, ErrorKind, Result, SignFailure};
+
+const REQUEST_IDENTITIES: u8 = 11;
+const IDENTITIES_ANSWER: u8 = 12;
+const SIGN_REQUEST: u8 = 13;
+const SIGN_RESPONSE: u8 = 14;
+const RSA_SHA2_512: u32 = 4;
+
+/// A key held by ssh-agent.
+#[derive(Debug)]
+pub struct AgentSigner {
+    socket: PathBuf,
+    blob: Vec<u8>,
+    id: KeyId,
+    algorithm: SigAlgorithm,
+}
+
+impl AgentSigner {
+    /// Connect to the agent at `$SSH_AUTH_SOCK` and pick the key `fingerprint` names, or the
+    /// only usable one (ed25519 or RSA) when it names none.
+    pub fn connect(
+        env: &dyn Env,
+        fingerprint: Option<&KeyId>,
+    ) -> std::result::Result<Self, SignFailure> {
+        let socket =
+            env.get_os("SSH_AUTH_SOCK").map(PathBuf::from).ok_or(SignFailure::AgentUnavailable)?;
+        let keys = identities(&socket)?;
+        let usable: Vec<(Vec<u8>, KeyId, SigAlgorithm)> = keys
+            .into_iter()
+            .filter_map(|blob| {
+                let public = PublicKey::from_bytes(&blob).ok()?;
+                let algorithm = match public.algorithm() {
+                    Algorithm::Ed25519 => SigAlgorithm::Ed25519,
+                    Algorithm::Rsa { .. } => SigAlgorithm::RsaSha512,
+                    _ => return None,
+                };
+                Some((blob, KeyId::of(&public), algorithm))
+            })
+            .collect();
+        let chosen = match fingerprint {
+            Some(want) => usable.into_iter().find(|(_, id, _)| id == want),
+            None => match usable.len() {
+                1 => usable.into_iter().next(),
+                0 => None,
+                _ => {
+                    let ids = usable.iter().map(|(_, id, _)| id.to_string()).collect();
+                    return Err(SignFailure::AgentKeyAmbiguous(ids));
+                }
+            },
+        };
+        let (blob, id, algorithm) = chosen.ok_or(SignFailure::KeyNotInAgent)?;
+        Ok(Self { socket, blob, id, algorithm })
+    }
+}
+
+impl SshSigner for AgentSigner {
+    fn key_id(&self) -> &KeyId {
+        &self.id
+    }
+
+    fn algorithm(&self) -> SigAlgorithm {
+        self.algorithm
+    }
+
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let flags = match self.algorithm {
+            SigAlgorithm::RsaSha512 => RSA_SHA2_512,
+            SigAlgorithm::Ed25519 => 0,
+        };
+        let mut payload = Vec::new();
+        put_string(&mut payload, &self.blob);
+        put_string(&mut payload, data);
+        payload.extend_from_slice(&flags.to_be_bytes());
+        let failed = |failure: SignFailure| {
+            Error::new(ErrorKind::SshSigning {
+                host: String::new(),
+                key: self.id.to_string(),
+                failure,
+            })
+        };
+        let reply = exchange(&self.socket, SIGN_REQUEST, &payload).map_err(failed)?;
+        let (kind, body) = reply.split_first().ok_or_else(|| failed(SignFailure::AgentRefused))?;
+        if *kind != SIGN_RESPONSE {
+            return Err(failed(SignFailure::AgentRefused));
+        }
+        // string signature = string format, string blob.
+        let mut rest = body;
+        let wrapped = take_string(&mut rest).ok_or_else(|| failed(SignFailure::AgentRefused))?;
+        let mut inner = wrapped;
+        let _format = take_string(&mut inner).ok_or_else(|| failed(SignFailure::AgentRefused))?;
+        let raw = take_string(&mut inner).ok_or_else(|| failed(SignFailure::AgentRefused))?;
+        Ok(raw.to_vec())
+    }
+}
+
+/// The key blobs the agent holds.
+fn identities(socket: &std::path::Path) -> std::result::Result<Vec<Vec<u8>>, SignFailure> {
+    let reply = exchange(socket, REQUEST_IDENTITIES, &[])?;
+    let (kind, mut rest) = reply.split_first().ok_or(SignFailure::AgentRefused)?;
+    if *kind != IDENTITIES_ANSWER {
+        return Err(SignFailure::AgentRefused);
+    }
+    let count = take_u32(&mut rest).ok_or(SignFailure::AgentRefused)?;
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        let blob = take_string(&mut rest).ok_or(SignFailure::AgentRefused)?;
+        let _comment = take_string(&mut rest).ok_or(SignFailure::AgentRefused)?;
+        keys.push(blob.to_vec());
+    }
+    Ok(keys)
+}
+
+/// Send one message and read the reply's type byte and payload.
+#[cfg(unix)]
+fn exchange(
+    socket: &std::path::Path,
+    kind: u8,
+    payload: &[u8],
+) -> std::result::Result<Vec<u8>, SignFailure> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|_| SignFailure::AgentUnavailable)?;
+    let len = u32::try_from(payload.len() + 1).map_err(|_| SignFailure::AgentRefused)?;
+    let mut frame = Vec::with_capacity(payload.len() + 5);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.push(kind);
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).map_err(|_| SignFailure::AgentUnavailable)?;
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).map_err(|_| SignFailure::AgentRefused)?;
+    let len = usize::try_from(u32::from_be_bytes(len)).map_err(|_| SignFailure::AgentRefused)?;
+    if len > 256 * 1024 {
+        return Err(SignFailure::AgentRefused);
+    }
+    let mut reply = vec![0u8; len];
+    stream.read_exact(&mut reply).map_err(|_| SignFailure::AgentRefused)?;
+    Ok(reply)
+}
+
+#[cfg(not(unix))]
+fn exchange(
+    _socket: &std::path::Path,
+    _kind: u8,
+    _payload: &[u8],
+) -> std::result::Result<Vec<u8>, SignFailure> {
+    Err(SignFailure::AgentUnsupported)
+}
+
+fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    // A frame this module builds is a key blob or a signing string: far below 4 GiB.
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn take_u32(rest: &mut &[u8]) -> Option<u32> {
+    let (head, tail) = rest.split_first_chunk::<4>()?;
+    *rest = tail;
+    Some(u32::from_be_bytes(*head))
+}
+
+fn take_string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = usize::try_from(take_u32(rest)?).ok()?;
+    if rest.len() < len {
+        return None;
+    }
+    let (s, tail) = rest.split_at(len);
+    *rest = tail;
+    Some(s)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use ssh_key::private::Ed25519Keypair;
+
+    use super::*;
+    use crate::config::MapEnv;
+    use crate::http::sign::FileSigner;
+
+    /// A one-key-per-seed fake agent on a Unix socket in a temporary directory, answering
+    /// `REQUEST_IDENTITIES` with `keys` and signing with the first of them.
+    fn fake_agent(seeds: &'static [u8]) -> (tempfile::TempDir, MapEnv) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let signers: Vec<FileSigner> = seeds
+                .iter()
+                .map(|s| FileSigner::from_keypair(Ed25519Keypair::from_seed(&[*s; 32])))
+                .collect();
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut len = [0u8; 4];
+                if stream.read_exact(&mut len).is_err() {
+                    continue;
+                }
+                let mut msg = vec![0u8; u32::from_be_bytes(len) as usize];
+                stream.read_exact(&mut msg).unwrap();
+                let mut body = Vec::new();
+                match msg[0] {
+                    REQUEST_IDENTITIES => {
+                        body.push(IDENTITIES_ANSWER);
+                        body.extend_from_slice(&(signers.len() as u32).to_be_bytes());
+                        for s in &signers {
+                            put_string(&mut body, &s.public().to_bytes().unwrap());
+                            put_string(&mut body, b"comment");
+                        }
+                    }
+                    SIGN_REQUEST => {
+                        let mut rest = &msg[1..];
+                        let _blob = take_string(&mut rest).unwrap();
+                        let data = take_string(&mut rest).unwrap();
+                        let raw = signers[0].sign(data).unwrap();
+                        let mut sig = Vec::new();
+                        put_string(&mut sig, b"ssh-ed25519");
+                        put_string(&mut sig, &raw);
+                        body.push(SIGN_RESPONSE);
+                        put_string(&mut body, &sig);
+                    }
+                    _ => body.push(5),
+                }
+                let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+                frame.extend_from_slice(&body);
+                let _ = stream.write_all(&frame);
+            }
+        });
+        let env = MapEnv::new().with_os("SSH_AUTH_SOCK", path.into_os_string());
+        (dir, env)
+    }
+
+    #[test]
+    fn agent_protocol_round_trip() {
+        let (_dir, env) = fake_agent(&[9]);
+        let agent = AgentSigner::connect(&env, None).unwrap();
+        let file = FileSigner::from_keypair(Ed25519Keypair::from_seed(&[9; 32]));
+        assert_eq!(agent.key_id(), file.key_id());
+        assert_eq!(agent.algorithm(), SigAlgorithm::Ed25519);
+        assert_eq!(agent.sign(b"data").unwrap(), file.sign(b"data").unwrap());
+    }
+
+    #[test]
+    fn agent_choice_with_two_keys_and_no_fingerprint_lists_them() {
+        let (_dir, env) = fake_agent(&[1, 2]);
+        match AgentSigner::connect(&env, None) {
+            Err(SignFailure::AgentKeyAmbiguous(ids)) => assert_eq!(ids.len(), 2),
+            other => panic!("{other:?}"),
+        }
+        let second = FileSigner::from_keypair(Ed25519Keypair::from_seed(&[2; 32]));
+        let chosen = AgentSigner::connect(&env, Some(second.key_id())).unwrap();
+        assert_eq!(chosen.key_id(), second.key_id());
+        let absent = KeyId::parse("SHA256:nothere").unwrap();
+        assert!(matches!(
+            AgentSigner::connect(&env, Some(&absent)),
+            Err(SignFailure::KeyNotInAgent)
+        ));
+    }
+
+    #[test]
+    fn no_agent_is_said_plainly() {
+        assert!(matches!(
+            AgentSigner::connect(&MapEnv::new(), None),
+            Err(SignFailure::AgentUnavailable)
+        ));
+    }
+}

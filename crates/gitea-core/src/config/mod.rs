@@ -14,6 +14,7 @@
 pub mod hosts;
 pub mod instance;
 pub mod secrets;
+pub mod signed;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ pub use instance::{
     PemPath, SshHost,
 };
 pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Token};
+pub use signed::{SignerKey, StoredSigner};
 
 /// The preferences file, relative to the config directory.
 pub const CONFIG_FILE: &str = "config.toml";

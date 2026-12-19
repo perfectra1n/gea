@@ -30,6 +30,7 @@ pub mod multipart;
 pub mod paginate;
 pub mod redact;
 pub mod retry;
+pub mod sign;
 pub mod transport;
 
 use std::borrow::Cow;
@@ -942,6 +943,19 @@ impl Client {
             }
         };
 
+        // Signing comes last: it covers the final URL and, when buffered, the body.
+        let digestible = match &body {
+            OutBody::Empty => sign::BodyForDigest::None,
+            OutBody::Bytes { data, .. } => sign::BodyForDigest::Buffered(data),
+            OutBody::Stream { .. } | OutBody::Multipart { .. } => sign::BodyForDigest::Streamed,
+        };
+        let target = sign::SignTarget {
+            method: &req.method,
+            path_and_query: sign::path_and_query(&url),
+            body: digestible,
+        };
+        self.inner.creds.sign(&mut headers, &target)?;
+
         Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout: req.timeout })
     }
 
@@ -983,6 +997,7 @@ impl Client {
             credential_kind: match self.inner.creds.auth {
                 Auth::Token(_) => Some(CredentialKind::Pat),
                 Auth::Bearer(_) => Some(CredentialKind::Oauth2),
+                Auth::Signed(_) => Some(CredentialKind::SshSignature),
                 // Basic auth and no-credential are neither, and saying "personal access token"
                 // about them would put a wrong remedy in a 401.
                 Auth::None | Auth::Basic { .. } => None,
@@ -1780,6 +1795,74 @@ mod tests {
             .unwrap();
         c.value(Request::get("/user")).await.unwrap();
         assert_eq!(t.call_count(), 2);
+    }
+
+    fn signed() -> Auth {
+        Auth::Signed(Arc::new(sign::tests::test_signer()))
+    }
+
+    fn created_of(call: &transport::RecordedCall) -> String {
+        let sig = call.header("signature").unwrap_or_default().to_owned();
+        sig.split(',').find(|p| p.starts_with("created=")).unwrap_or_default().to_owned()
+    }
+
+    /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired
+    /// or carries a stale `(created)` by then. The wait is just over a second, because
+    /// `(created)` counts whole seconds.
+    #[tokio::test]
+    async fn retries_resign_with_a_fresh_created() {
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::GET,
+            "/api/v1/user",
+            vec![Canned::new(503), Canned::json(200, r#"{"login":"x"}"#)],
+        ));
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(t.clone())
+            .retry(RetryPolicy {
+                max: 2,
+                base: Duration::from_millis(1100),
+                jitter: 0.0,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .unwrap();
+        c.value(Request::get("/user")).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.header("authorization").is_none()), "no token is sent");
+        assert_ne!(created_of(&calls[0]), created_of(&calls[1]));
+        assert!(!created_of(&calls[0]).is_empty());
+    }
+
+    /// Bug this prevents: a signature (a credential for its few seconds) in `--debug` output, a
+    /// dry-run report, or a `Debug` of the client.
+    #[tokio::test]
+    async fn signed_auth_debug_and_dry_run_never_show_the_signature() {
+        let log = crate::dry_run::DryRunLog::new();
+        let t = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(t.clone())
+            .dry_run(log.clone())
+            .build()
+            .unwrap();
+        assert!(format!("{c:?}").contains("Signed(SHA256:"), "{c:?}");
+        let _ = c
+            .value(
+                Request::post("/user/repos").json_body(&serde_json::json!({"name": "x"})).unwrap(),
+            )
+            .await;
+        let report: Vec<String> = log.entries().iter().map(ToString::to_string).collect();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(!report[0].to_ascii_lowercase().contains("signature"), "{report:?}");
+        // A read is sent, signed, and its trace hides the signature.
+        c.value(Request::get("/user")).await.unwrap();
+        let call = &t.calls()[0];
+        let sent = format!(
+            "{:?}",
+            redact::headers(call.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+        );
+        assert!(call.header("signature").is_some());
+        assert!(!sent.contains("keyId="), "{sent}");
     }
 
     /// The rule, end to end: one attempt, no more, whatever the server says.
