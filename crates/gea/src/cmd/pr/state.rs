@@ -23,6 +23,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result, http::Request, http::encode};
@@ -32,7 +33,7 @@ use serde_json::{Map, Value};
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::support::resolve::IdFallback;
-use crate::cmd::support::{self, BodyOpts, Compare, SetEdit, usage};
+use crate::cmd::support::{self, BodyOpts, Compare, Emit, FieldTable, Prepared, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -215,12 +216,13 @@ pub struct CommentArgs {
 }
 
 pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_COMMENT)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(fields::FIELDS_COMMENT))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
@@ -242,15 +244,11 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
             .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
             .await?;
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&comment)?)
-            }
-            _ => {
-                writeln!(crate::output::stdout(), "{}", comment.html_url)?;
-                Ok(())
-            }
+        if emit.machine() {
+            return emit.json(&comment);
         }
+        writeln!(crate::output::stdout(), "{}", comment.html_url)?;
+        Ok(())
     })
 }
 
@@ -303,30 +301,28 @@ pub struct EditArgs {
 }
 
 pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
+    else {
         return Ok(());
-    }
+    };
     let labels = SetEdit::new(&args.add_label, &args.remove_label);
     let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
     assignees.validate("assignee", Compare::IgnoreCase)?;
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let (updated, notes) = edit(&rt, globals, args, labels, assignees).await?;
         for line in &notes {
             support::note(rt.term(), line);
         }
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&updated)?)
-            }
-            _ => {
-                support::note(rt.term(), &format!("Updated #{}", updated.number));
-                writeln!(crate::output::stdout(), "{}", updated.html_url)?;
-                Ok(())
-            }
+        if emit.machine() {
+            return emit.json(&updated);
         }
+        support::note(rt.term(), &format!("Updated #{}", updated.number));
+        writeln!(crate::output::stdout(), "{}", updated.html_url)?;
+        Ok(())
     })
 }
 
