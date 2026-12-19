@@ -32,7 +32,7 @@ Options:
           Maximum number of threads (default 30). The long form is the global `--limit`
 
       --mark-read
-          Mark everything that was listed as read, once it has been printed
+          Mark the unread threads that were listed as read, once printed; pinned ones stay pinned
 
   -h, --help
           Print help (see a summary with '-h')
