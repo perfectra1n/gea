@@ -38,7 +38,7 @@ use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Duration;
 
-use gitea_core::config::secrets::{CredStore, EnvStore, Slot};
+use gitea_core::config::secrets::{CredStore, EnvStore, Grant, Slot};
 use gitea_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use gitea_core::context::git::TrustedRoots;
 use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
@@ -397,7 +397,7 @@ impl Runtime {
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
         // write, not a wrong one, but the convention (see `Credentials::secret` above) is that
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
-        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Vec::new(), None)?;
+        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Grant::default())?;
         for kind in creds.take_warnings() {
             exit::warn(&kind, exit::color());
         }
