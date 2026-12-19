@@ -157,12 +157,12 @@ pub async fn run(
         CommentAction::Edit(id) => {
             let comment = on_thread(api, on, id).await?;
             refuse_taken(api, on, attach, comment.id).await?;
-            edit(rt, api, on, comment, body).await?
+            edit(rt, api, on, comment, body, attach).await?
         }
         CommentAction::EditLast => {
             let comment = last_own(api, on).await?;
             refuse_taken(api, on, attach, comment.id).await?;
-            edit(rt, api, on, comment, body).await?
+            edit(rt, api, on, comment, body, attach).await?
         }
         CommentAction::Delete(id) => {
             return delete(api, on, on_thread(api, on, id).await?, mode.yes, emit).await;
@@ -221,7 +221,13 @@ async fn edit(
     on: On<'_>,
     comment: Comment,
     body: &BodyOpts,
+    attach: &AttachArg,
 ) -> Result<Comment> {
+    // Files and no text: the files go onto the comment as it is, with no editor opened and no
+    // body demanded for an edit that was not asked for.
+    if !body.given() && !attach.files.is_empty() {
+        return Ok(comment);
+    }
     let text = match body.read(rt, &comment.body, Ext::Markdown)? {
         Some(text) => text,
         None if support::can_prompt(rt) => {

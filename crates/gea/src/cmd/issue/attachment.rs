@@ -1117,6 +1117,34 @@ mod tests {
         assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
     }
 
+    /// Bug this prevents: `comment --edit 55 --attachment f --no-input` refused for a missing
+    /// body (or, at a terminal, opening the editor), when only a file was to be added. The file
+    /// goes onto the comment as it is; the comment is not edited.
+    #[test]
+    fn an_edit_with_only_files_attaches_them_without_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "new.txt");
+        let fake = forge();
+        let (result, _) = t::run_captured(
+            &[
+                "issue",
+                "comment",
+                "4",
+                "--edit",
+                "55",
+                "--attachment",
+                &path,
+                "--no-input",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), [format!("POST {COMMENT}")], "{:?}", t::requests(&fake));
+    }
+
     /// A missing `--attachment` file stops `issue create` before the issue exists.
     #[test]
     fn create_with_an_unreadable_attachment_creates_nothing() {
