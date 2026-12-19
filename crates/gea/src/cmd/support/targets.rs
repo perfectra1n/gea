@@ -8,7 +8,8 @@
 //! 2. **Confirm once** ([`Plan::confirm`]), naming each target, rather than asking three times.
 //! 3. **Act on each in order** ([`Plan::run`]). A failure is reported on stderr as it happens and
 //!    the rest still run, because they were all checked and each is independent. A write that a
-//!    dry run withheld counts as done: it is what the preview asked for.
+//!    dry run withheld counts as done: it is what the preview asked for. A verb that answers
+//!    with a document uses [`Plan::run_emitting`], which prints one array for several targets.
 //! 4. **Fail if any failed**: [`ErrorKind::TargetsFailed`], exit 1, listing each failure.
 //!
 //! With exactly one target every step is what the command did before it took several: the
@@ -18,7 +19,9 @@
 use std::fmt::Display;
 
 use gitea_core::error::{Error, ErrorKind, Result};
+use serde::Serialize;
 
+use super::emit::Emit;
 use super::interact::{self, Action};
 use crate::args::YesArg;
 
@@ -109,6 +112,50 @@ impl<T> Plan<T> {
     /// (its client to act, its output to report) and two closures cannot hold it at once.
     pub async fn run(self, act: impl AsyncFnMut(T) -> Result<()>) -> Result<()> {
         self.run_reporting(&mut |line| super::warn(line), act).await
+    }
+
+    /// [`Plan::run`] for a verb whose result is a document: `act` makes the change and returns
+    /// what it produced, and this prints it.
+    ///
+    /// For a person, `human`'s text for each target as that target finishes. Under machine
+    /// output, one target's result is the bare document it always was, and several targets'
+    /// results are **one array** of the ones that succeeded, written after the loop and before
+    /// any [`ErrorKind::TargetsFailed`] is returned: three documents in a row is not JSON a
+    /// filter can read, and a failure halfway must not lose the successes before it.
+    pub async fn run_emitting<R: Serialize>(
+        self,
+        emit: &mut Emit,
+        act: impl AsyncFnMut(T) -> Result<R>,
+        human: impl Fn(&R) -> String,
+    ) -> Result<()> {
+        self.emitting(&mut |line| super::warn(line), emit, act, human).await
+    }
+
+    /// [`Plan::run_emitting`], with the failure lines sent to `report`.
+    async fn emitting<R: Serialize>(
+        self,
+        report: &mut dyn FnMut(&str),
+        emit: &mut Emit,
+        mut act: impl AsyncFnMut(T) -> Result<R>,
+        human: impl Fn(&R) -> String,
+    ) -> Result<()> {
+        let gathered = emit.machine() && self.targets.len() > 1;
+        let mut done = Vec::new();
+        let result = self
+            .run_reporting(report, async |target| {
+                let r = act(target).await?;
+                if gathered {
+                    done.push(r);
+                    Ok(())
+                } else {
+                    emit.one_text(&r, |_| human(&r))
+                }
+            })
+            .await;
+        if gathered {
+            emit.json(&done)?;
+        }
+        result
     }
 
     /// [`Plan::run`], with the per-target failure lines sent to `report` rather than stderr.
@@ -340,6 +387,91 @@ mod tests {
         .unwrap();
         assert_eq!(acted, [1, 2], "first-seen order, each once");
         assert_eq!(notes, ["`1` and `#1` name the same target; acting on it once"]);
+    }
+
+    /// What a state change does through [`Plan::run_emitting`]: delete each issue, answering with
+    /// it.
+    async fn delete_emitting(
+        api: &Api,
+        raw: &[IssueIndex],
+        emit: &mut Emit,
+    ) -> (Result<()>, Vec<String>) {
+        let plan = match Plan::resolve(
+            raw,
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |issue| issue.number,
+        )
+        .await
+        {
+            Ok(plan) => plan,
+            Err(e) => return (Err(e), Vec::new()),
+        };
+        let mut lines = Vec::new();
+        let result = plan
+            .emitting(
+                &mut |l| lines.push(l.to_owned()),
+                emit,
+                async |issue| {
+                    api.issue().delete("o", "r", issue.number.get()).await?;
+                    Ok(issue)
+                },
+                |issue| format!("Deleted issue #{}\n", issue.number),
+            )
+            .await;
+        (result, lines)
+    }
+
+    const ISSUES: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_ISSUE);
+
+    fn json(select: &str) -> GlobalOpts {
+        GlobalOpts { json: Some(select.to_owned()), ..GlobalOpts::default() }
+    }
+
+    /// One target under `--json` is the bare document it always was, not a one-item array.
+    #[tokio::test]
+    async fn one_target_prints_the_bare_document() {
+        let api = testing::api(forge(None, None));
+        let (mut emit, buf) =
+            testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let (result, _) = delete_emitting(&api, &numbers(&[1]), &mut emit).await;
+        result.unwrap();
+        assert_eq!(buf.text(), "{\"number\":1}\n");
+    }
+
+    /// Bug this prevents: three documents written one after another, which no JSON reader
+    /// accepts. Several targets are one array.
+    #[tokio::test]
+    async fn several_targets_print_one_array() {
+        let api = testing::api(forge(None, None));
+        let (mut emit, buf) =
+            testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let (result, _) = delete_emitting(&api, &numbers(&[1, 2, 3]), &mut emit).await;
+        result.unwrap();
+        assert_eq!(buf.text(), "[{\"number\":1},{\"number\":2},{\"number\":3}]\n");
+    }
+
+    /// Bug this prevents: a failure halfway losing the documents of the targets that did
+    /// change. The successes are written, then the command fails.
+    #[tokio::test]
+    async fn a_failure_still_writes_the_successes_first() {
+        let api = testing::api(forge(None, Some(2)));
+        let (mut emit, buf) =
+            testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let (result, lines) = delete_emitting(&api, &numbers(&[1, 2, 3]), &mut emit).await;
+        assert_eq!(result.unwrap_err().exit_code(), 1);
+        assert_eq!(buf.text(), "[{\"number\":1},{\"number\":3}]\n");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
+    /// For a person, each target's line as it finishes.
+    #[tokio::test]
+    async fn a_person_reads_one_line_per_target() {
+        let api = testing::api(forge(None, None));
+        let (mut emit, buf) =
+            testing::buffered(&GlobalOpts::default(), FieldTable::Ignored, &testing::term());
+        let (result, _) = delete_emitting(&api, &numbers(&[1, 3]), &mut emit).await;
+        result.unwrap();
+        assert_eq!(buf.text(), "Deleted issue #1\nDeleted issue #3\n");
     }
 
     /// Several targets are confirmed in one question naming each; a single target keeps the
