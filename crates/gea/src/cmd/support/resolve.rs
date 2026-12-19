@@ -10,8 +10,7 @@
 
 use std::fmt;
 
-use futures::StreamExt;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::context::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
@@ -496,7 +495,7 @@ mod tests {
     }
 
     fn picked<'a>(items: &'a [&'a str], name: &str, rule: Matching) -> Result<&'a str, String> {
-        pick(items, name, |s| s, rule).map(|s| *s).map_err(|miss| match miss {
+        pick(items, name, |s| s, rule).copied().map_err(|miss| match miss {
             Miss::None { known } => format!("none of {known:?}"),
             Miss::Ambiguous { hits } => format!("ambiguous: {hits:?}"),
         })
