@@ -171,3 +171,166 @@ fn commit_pr_finds_the_pull_request_that_merged_a_commit() {
     assert_eq!(found.assert_ok("commit pr").json()["number"], number);
     gea_r(inst, &repo, dir.path(), &["commit", "pr", &merge_sha[..7]]).assert_ok("human view");
 }
+
+#[test]
+fn a_branch_is_created_listed_viewed_renamed_and_deleted() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "branch create", "branch list", "branch view", "branch rename", "branch delete"
+    ]);
+    let repo = TestRepo::create_initialized(inst, "branch-crud");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| gea_r(inst, &repo, here, args);
+
+    g(&["branch", "create", "b1"]).assert_ok("create from the default branch");
+    let b2 = g(&["branch", "create", "b2", "--source", "b1", "--json", "name"]);
+    assert_eq!(b2.assert_ok("create from b1").json()["name"], "b2");
+
+    let listed = g(&["branch", "list", "--json", "name"]);
+    let names: Vec<String> = listed
+        .assert_ok("list")
+        .json()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|b| b["name"].as_str().map(str::to_owned))
+        .collect();
+    for want in ["main", "b1", "b2"] {
+        assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
+    }
+    g(&["branch", "list"]).assert_ok("human list").assert_says("default");
+
+    let viewed = g(&["branch", "view", "b1", "--json", "name,protected"]);
+    assert_eq!(
+        viewed.assert_ok("view").json(),
+        serde_json::json!({"name": "b1", "protected": false})
+    );
+
+    g(&["branch", "rename", "b2", "b3"]).assert_ok("rename");
+    g(&["branch", "view", "b3"]).assert_ok("the new name");
+    g(&["branch", "view", "b2"]).assert_code(5, "the old name is gone");
+
+    g(&["branch", "delete", "b1", "nope", "--yes"]).assert_code(1, "one missing of two");
+    g(&["branch", "view", "b1"]).assert_ok("b1 was not deleted");
+    g(&["branch", "delete", "b1", "b3", "--yes"]).assert_ok("delete both");
+    g(&["branch", "view", "b1"]).assert_code(5, "b1 is gone");
+    g(&["branch", "delete", "main", "--yes"]).assert_code(2, "the default branch is refused");
+
+    publish(inst, &repo);
+    assert_page(inst, &repo, here, &["branch", "list", "-w"]);
+    assert_page(inst, &repo, here, &["branch", "view", "main", "-w"]);
+}
+
+#[test]
+fn branch_protection_is_created_then_patched_without_losing_settings() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "branch protect", "branch unprotect", "branch protection list", "branch protection view"
+    ]);
+    let repo = TestRepo::create_initialized(inst, "branch-protect");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| gea_r(inst, &repo, here, args);
+
+    g(&["branch", "protect", "main", "--add-status-check", "ci/build"]).assert_ok("create");
+    g(&["branch", "protect", "main", "--required-approvals", "2"]).assert_ok("patch");
+    let rule = g(&[
+        "branch",
+        "protection",
+        "view",
+        "main",
+        "--json",
+        "required_approvals,status_check_contexts",
+    ]);
+    assert_eq!(
+        rule.assert_ok("protection view").json(),
+        serde_json::json!({"required_approvals": 2, "status_check_contexts": ["ci/build"]}),
+        "a patch must not drop the status check"
+    );
+
+    // Created first: the rule allows no direct pushes, and creating a branch is one.
+    g(&["branch", "create", "release/x"]).assert_ok("a release branch");
+    g(&["branch", "protect", "--pattern", "release/*"]).assert_ok("a pattern rule");
+
+    // A rule for one branch whose name is a glob escapes it.
+    g(&["branch", "create", "feat{a,b}"]).assert_ok("a branch with glob characters");
+    g(&["branch", "protect", "feat{a,b}"]).assert_ok("protect it");
+    let list = g(&["branch", "protection", "list", "--json", "rule_name"]);
+    let rules: Vec<String> = list
+        .assert_ok("protection list")
+        .json()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|r| r["rule_name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(rules.iter().any(|r| r == r"feat\{a,b\}"), "{rules:?}");
+    g(&["branch", "protection", "list"]).assert_ok("human list");
+
+    // A branch covered only by the pattern rule is refused, naming the rule.
+    g(&["branch", "unprotect", "release/x", "--yes"])
+        .assert_code(2, "covered by a pattern")
+        .assert_says("release/*");
+
+    g(&["branch", "unprotect", "main", "release/*", "feat{a,b}", "--yes"]).assert_ok("unprotect");
+    let left = g(&["branch", "protection", "list", "--json", "rule_name"]);
+    assert_eq!(left.assert_ok("emptied").json(), serde_json::json!([]));
+
+    g(&["branch", "protect", "main", "--add-pusher", "someorg/team"])
+        .assert_code(2, "a team on a user's repository");
+    let still = g(&["branch", "protection", "list", "--json", "rule_name"]);
+    assert_eq!(still.assert_ok("nothing written").json(), serde_json::json!([]));
+}
+
+#[test]
+fn tags_are_created_listed_viewed_and_deleted() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["tag create", "tag list", "tag view", "tag delete"]);
+    let repo = TestRepo::create_initialized(inst, "tag-crud");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| gea_r(inst, &repo, here, args);
+
+    g(&["tag", "create", "v1"]).assert_ok("a lightweight tag");
+    g(&["tag", "create", "v2", "--target", "main", "--message", "two"]).assert_ok("annotated");
+    g(&["tag", "create", "v3", "--message", ""]).assert_code(2, "an empty message");
+
+    let listed = g(&["tag", "list", "--json", "name"]);
+    let names = listed.assert_ok("list").json().to_string();
+    assert!(names.contains("\"v1\"") && names.contains("\"v2\""), "{names}");
+    let v2 = g(&["tag", "view", "v2", "--json", "message"]);
+    assert_eq!(v2.assert_ok("view").json()["message"].as_str().map(str::trim), Some("two"));
+
+    g(&["tag", "delete", "v1", "nope", "--yes"]).assert_code(1, "one missing of two");
+    g(&["tag", "delete", "v1", "v2", "--yes"]).assert_ok("delete both");
+    g(&["tag", "view", "v1"]).assert_code(5, "v1 is gone");
+
+    g(&["tag", "create", "v4"]).assert_ok("one more");
+    publish(inst, &repo);
+    assert_page(inst, &repo, here, &["tag", "list", "-w"]);
+    assert_page(inst, &repo, here, &["tag", "view", "v4", "-w"]);
+}
+
+#[test]
+fn tag_protection_resolves_patterns_to_ids() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["tag protect", "tag unprotect", "tag protection list"]);
+    let repo = TestRepo::create_initialized(inst, "tag-protect");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let here = dir.path();
+    let g = |args: &[&str]| gea_r(inst, &repo, here, args);
+
+    g(&["tag", "protect", "v*"]).assert_code(2, "a rule that allows nobody");
+    g(&["tag", "protect", "v*", "--add-allowed", &inst.user]).assert_ok("protect");
+    let list = g(&["tag", "protection", "list", "--json", "name_pattern,whitelist_usernames"]);
+    assert_eq!(
+        list.assert_ok("protection list").json(),
+        serde_json::json!([{"name_pattern": "v*", "whitelist_usernames": [inst.user]}])
+    );
+    g(&["tag", "protection", "list"]).assert_ok("human list");
+    g(&["tag", "unprotect", "x*", "--yes"]).assert_code(2, "no such rule").assert_says("v*");
+    g(&["tag", "unprotect", "v*", "--yes"]).assert_ok("unprotect");
+    let left = g(&["tag", "protection", "list", "--json", "name_pattern"]);
+    assert_eq!(left.assert_ok("emptied").json(), serde_json::json!([]));
+}
