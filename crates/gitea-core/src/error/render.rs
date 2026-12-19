@@ -548,18 +548,28 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
     )
 }
 
+/// How [`api_command`] repeats the request that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resend {
+    /// With its own method: what "run it again, and see" means.
+    AsSent,
+    /// As a `GET` of the same resource, whatever the method was: what "read the current state"
+    /// means. Repeating a `DELETE` to find out whether it went through would send it again.
+    Read,
+}
+
 /// The `gea api …` command equivalent to the request that failed, on the instance it ran
 /// against. Runnable, and useful in its own right: layer 1 always works even when a generated
 /// model or a porcelain command does not.
-fn api_command(ctx: &RequestCtx) -> String {
+fn api_command(ctx: &RequestCtx, how: Resend) -> String {
     let Some(path) = ctx.path.as_deref() else {
         return "gea auth status".to_owned();
     };
     let rel = path.split_once("/api/v1/").map_or(path, |(_, r)| r).trim_start_matches('/');
     let rel = crate::dry_run::shell_word(rel);
-    let words = match ctx.method.as_deref() {
-        Some("GET") | None => format!("api {rel}"),
-        Some(m) => format!("api -X {m} {rel}"),
+    let words = match (how, ctx.method.as_deref()) {
+        (Resend::Read, _) | (Resend::AsSent, Some("GET") | None) => format!("api {rel}"),
+        (Resend::AsSent, Some(m)) => format!("api -X {m} {rel}"),
     };
     here(ctx, None, &words, None)
 }
@@ -1425,7 +1435,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "resolve the conflict described in the server message before retrying.",
             ))
-            .todo(Line::step(1, api_command(ctx)).and_text("  (inspect the request response)"))
+            .todo(Line::step(1, api_command(ctx, Resend::AsSent)).and_text("  (inspect the request response)"))
             .todo(Line::text("2. correct the reported conflict, then retry")),
 
         Validation { fields, server_message } => {
@@ -1485,7 +1495,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the current state prevents this operation. Check the server message above.",
             ))
-            .todo(Line::step(1, api_command(ctx)).and_text("  (read the current state)"))
+            .todo(Line::step(1, api_command(ctx, Resend::Read)).and_text("  (read the current state)"))
             .todo(
                 Line::text(
                     "2. resolve the reported state conflict, then retry",
@@ -1701,12 +1711,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(
                 Line::text("1. inspect the response headers: ")
-                    .and_cmd(format!("{} -i", api_command(ctx)))
+                    .and_cmd(format!("{} -i", api_command(ctx, Resend::AsSent)))
                     .hang(3),
             )
             .todo(
                 Line::text("2. request a limited number of items: ")
-                    .and_cmd(format!("{} --limit 500", api_command(ctx)))
+                    .and_cmd(format!("{} --limit 500", api_command(ctx, Resend::AsSent)))
                     .hang(3),
             )
             .todo(Line::text("3. report unexpected pagination behavior to the server or proxy administrator"))
@@ -1760,7 +1770,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("body", quoted(body_excerpt))
             .todo(Line::text("inspect the response for details."))
-            .todo(Line::step(1, format!("{} -i", api_command(ctx))).and_text("  (the full response)"))
+            .todo(Line::step(1, format!("{} -i", api_command(ctx, Resend::AsSent))).and_text("  (the full response)"))
             .todo(
                 Line::text(
                     "2. check the server and reverse proxy logs",
@@ -1776,7 +1786,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the response does not match the expected API format.",
             ))
-            .todo(Line::step(1, api_command(ctx)).and_text("  (inspect the API response)"))
+            .todo(Line::step(1, api_command(ctx, Resend::AsSent)).and_text("  (inspect the API response)"))
             .todo(Line::text("2. report the error with the field path shown above"))
             .todo(Line::note("a write may have succeeded before response decoding failed. Check before retrying.")),
 
@@ -1934,7 +1944,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         Cancelled => a
             .todo(Line::text("check the operation's result before retrying."))
-            .todo(Line::step(1, api_command(ctx)).and_text("  (check whether the request went through)"))
+            .todo(
+                Line::step(1, api_command(ctx, Resend::Read))
+                    .and_text("  (check whether the request went through)"),
+            )
             .todo(Line::note("a request already sent may still have completed on the server.")),
 
         // The command that would have run, verbatim for git and as its `gea api` equivalent for
@@ -1943,7 +1956,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("no write was sent. Run the command again without --dry-run, or this step on its own:"))
             .todo(Line::step(
                 1,
-                if what.starts_with("git ") { what.clone() } else { api_command(ctx) },
+                if what.starts_with("git ") { what.clone() } else { api_command(ctx, Resend::AsSent) },
             ))
             .todo(Line::note("a dry run stops at its first write, because later steps depend on its result.")),
     }
@@ -4179,13 +4192,42 @@ mod tests {
             ..ctx
         };
         assert_eq!(
-            api_command(&ctx),
+            api_command(&ctx, Resend::AsSent),
             "gea api 'repos/o/r/issues?state=all&page=2' --host 'bücher.example:3000'"
         );
         // Not known yet: as it was.
         assert_eq!(
-            api_command(&RequestCtx { instance: None, ..ctx }),
+            api_command(&RequestCtx { instance: None, ..ctx }, Resend::AsSent),
             "gea api 'repos/o/r/issues?state=all&page=2'"
         );
+    }
+
+    /// Bug this prevents: after a cancelled `DELETE` or a refused `PATCH`/`POST`, "read the
+    /// current state" or "check whether the request went through" advising `gea api -X DELETE
+    /// …`, which sends the write again. A read is a `GET` of the resource, whatever failed.
+    #[test]
+    fn a_remedy_that_reads_never_repeats_the_write() {
+        for method in ["DELETE", "PATCH", "POST", "PUT"] {
+            let ctx = RequestCtx {
+                method: Some(method.into()),
+                path: Some("/api/v1/repos/o/r/issues/5".into()),
+                ..ctx()
+            };
+            for kind in [
+                ErrorKind::Cancelled,
+                ErrorKind::StateConflict {
+                    resource: None,
+                    state: None,
+                    server_message: "closed".into(),
+                },
+            ] {
+                let text = render(
+                    &Error { kind: Box::new(kind), ctx: Box::new(ctx.clone()) },
+                    Color::Never,
+                );
+                assert!(text.contains("1. gea api repos/o/r/issues/5  ("), "{method}: {text}");
+                assert!(!text.contains(" -X "), "{method}: {text}");
+            }
+        }
     }
 }
