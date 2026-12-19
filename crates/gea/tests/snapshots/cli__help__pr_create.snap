@@ -29,6 +29,9 @@ Options:
       --fill-first
           Take the title and body from the first commit only
 
+      --fill-verbose
+          Take the title from the first commit and the body from every commit's whole message
+
   -d, --draft
           Open as a draft. Gitea marks drafts with a `WIP:` title prefix
 
@@ -56,6 +59,9 @@ Options:
   -p, --project <TITLE>
           Put it on this project board, by title (or id:N): the repository's, or its owner's.
           Repeatable
+
+      --no-maintainer-edit
+          Do not let the base repository's maintainers push to the head branch
 
       --recover
           Reuse the title and body saved by a run that failed
