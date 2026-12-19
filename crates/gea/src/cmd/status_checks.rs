@@ -137,14 +137,20 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on. A caller that needs the commit to exist checks that first.
 ///
-/// Every page of `statuses` is read, until one comes back empty or with nothing new: the route pages them, and a
-/// verdict over the first page alone passes a commit whose failed check is on the second. The
-/// body's `total_count` and `state` describe only the page they came with (the collection's size
-/// is in a header), so both are recomputed over every status read.
+/// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
+/// passes a commit whose failed check is on the second. The walk ends on an empty page, or a page
+/// with nothing new (a server that ignores `page`), never on a short one: an instance whose
+/// `max_response_items` is below the page size asked for clamps every page without saying so, and
+/// finding out would cost the `/settings/api` probe, which is dearer than the empty page. The
+/// body's `total_count` is the size of the page it came with, so it cannot end the walk either;
+/// and when more than one page held statuses, its
+/// `state` and `total_count` are recomputed over all of them, `state` from the same [`verdict`]
+/// the exit code comes from.
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
     let ops = api.repo();
     let mut first: Option<CombinedStatus> = None;
-    let mut statuses = Vec::new();
+    let mut statuses: Vec<CommitStatus> = Vec::new();
+    let mut pages = 0_u32;
     let walked = support::envelope(
         None,
         async |page| {
@@ -156,59 +162,63 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
                 .await?;
             let items = std::mem::take(&mut got.statuses);
             first.get_or_insert(got);
-            // Never the body's `total_count`: it is this page's size, so it would end the walk here.
             Ok((items, i64::MAX))
         },
         |items| {
-            // A page with nothing new ends the walk too: a server that ignores `page` would
-            // otherwise answer the same statuses for ever.
             let before = statuses.len();
             for item in items {
-                if !statuses.iter().any(|s: &CommitStatus| s.id == item.id) {
+                if !statuses.iter().any(|s| s.id == item.id) {
                     statuses.push(item);
                 }
             }
             if statuses.len() == before {
                 ControlFlow::Break(())
             } else {
+                pages += 1;
                 ControlFlow::Continue(())
             }
         },
     )
     .await;
+    let none = || CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() };
     match walked {
         Ok(_) => Ok(match first {
-            Some(status) => {
-                let state = statuses.iter().map(|c| &c.status).min_by_key(|s| precedence(s));
-                CombinedStatus {
-                    state: state.cloned().unwrap_or_else(|| status.state.clone()),
-                    total_count: i64::try_from(statuses.len()).unwrap_or(i64::MAX),
-                    statuses,
-                    ..status
+            Some(mut status) => {
+                if status.sha.is_empty() {
+                    // A commit with no CI is answered with a zero-valued document.
+                    status.sha = sha.to_string();
                 }
+                status.statuses = statuses;
+                if pages > 1 {
+                    if let Some(state) = combined_state(&status) {
+                        status.state = state;
+                    }
+                    status.total_count = i64::try_from(status.statuses.len()).unwrap_or(i64::MAX);
+                }
+                status
             }
-            None => CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() },
+            None => none(),
         }),
-        Err(e) if e.is_not_found() => {
-            Ok(CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() })
-        }
+        Err(e) if e.is_not_found() => Ok(none()),
         Err(e) => Err(e),
     }
 }
 
-/// How strongly one state colours the combined one, strongest first, as Gitea combines them: any
-/// error makes the whole `error`, then failure, warning, pending, success, skipped. A state this
-/// build does not know ranks last.
-fn precedence(state: &CommitStatusState) -> u8 {
-    match state {
-        CommitStatusState::Error => 0,
-        CommitStatusState::Failure => 1,
-        CommitStatusState::Warning => 2,
-        CommitStatusState::Pending => 3,
-        CommitStatusState::Success => 4,
-        CommitStatusState::Skipped => 5,
-        // The enum is open and non-exhaustive: `Unknown` and any state added later rank last.
-        _ => 6,
+/// The combined state of statuses read over several pages, as the [`verdict`] reads them: `error`
+/// or `failure` when one failed (`error` when any errored), `pending` while one runs (including
+/// Gitea's empty "queued" state), `success` otherwise. `None` with no statuses.
+fn combined_state(status: &CombinedStatus) -> Option<CommitStatusState> {
+    match verdict(status) {
+        Verdict::None => None,
+        Verdict::Failed => {
+            Some(if status.statuses.iter().any(|c| c.status == CommitStatusState::Error) {
+                CommitStatusState::Error
+            } else {
+                CommitStatusState::Failure
+            })
+        }
+        Verdict::Pending => Some(CommitStatusState::Pending),
+        Verdict::Passed => Some(CommitStatusState::Success),
     }
 }
 
@@ -520,6 +530,33 @@ mod tests {
         assert_eq!(verdict(&got), Verdict::Failed);
         assert_eq!((got.state, got.total_count), (CommitStatusState::Failure, 2), "--json agrees");
         assert_eq!(t::calls(&fake, "GET", &path).len(), 3, "until an empty page");
+    }
+
+    /// A commit with no CI, which Gitea answers with a zero-valued document, still names its
+    /// commit, and costs one request: an empty page ends the walk.
+    #[tokio::test]
+    async fn an_empty_answer_keeps_the_sha_and_ends_the_walk() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let settings = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = std::sync::Arc::new(t::on(
+            settings,
+            "GET",
+            &path,
+            Canned::json(200, r#"{"sha":"","state":"","total_count":0,"statuses":[]}"#),
+        ));
+        let api = t::api_at(t::EXAMPLE, fake.clone());
+        let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
+        assert_eq!(got.sha, sha.to_string());
+        assert_eq!(verdict(&got), Verdict::None);
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 1);
     }
 
     /// **The exit-code test.** `gh pr checks` exits 8 while checks are running, and every wrapper

@@ -98,7 +98,7 @@ lint	skipped		https://ci.test/lint
 -> ok
 
 $ gea commit status main --json state,sha
-{"state":"success","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}
+{"state":"","sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}
 -> ok
 
 $ gea commit status --json
