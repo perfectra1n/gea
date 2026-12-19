@@ -2573,3 +2573,61 @@ fn issue_list_filters_by_mention_time_assignee_and_kind() {
     all.assert_ok("gea issue list --kind all");
     assert!(all.stdout.lines().any(|l| l.contains("\tpr\t")), "{}", all.stdout);
 }
+
+/// The `type` and `body` of every event on an issue's timeline, in order.
+fn timeline_events(repo: &TestRepo<'_>, n: i64) -> Vec<(String, String)> {
+    let (code, body) = repo.api("GET", &format!("issues/{n}/timeline"), None);
+    assert_eq!(code, 200, "{body}");
+    let events: serde_json::Value = serde_json::from_str(&body).expect("a timeline");
+    events
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|e| {
+            let field = |k: &str| e[k].as_str().unwrap_or_default().to_owned();
+            (field("type"), field("body"))
+        })
+        .collect()
+}
+
+/// `pr lock`, `pr unlock` and `pr timeline` act on a pull request through the issue routes.
+///
+/// Measured here: Gitea answers a second lock with success and keeps the first reason, so gea
+/// does not send one and says the reason was not changed.
+#[test]
+fn a_pull_request_locks_unlocks_and_shows_its_timeline() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr lock", "pr unlock", "pr timeline"],
+        hits: ["issueLockIssue", "issueUnlockIssue", "issueGetCommentsAndTimeline"]
+    );
+    let repo = TestRepo::create_initialized(inst, "prlock");
+    let slug = repo.slug();
+    let pr = seed_pull(&repo, "locked-pr");
+    let n = pr.to_string();
+
+    inst.gea(["pr", "lock", &n, "-r", "resolved", "-R", &slug])
+        .assert_ok("gea pr lock -r resolved")
+        .assert_says("Locked pull request");
+    assert_eq!(read_issue(&repo, pr)["is_locked"], true);
+
+    // Again with another reason: not sent, and said so.
+    inst.gea(["pr", "lock", &n, "-r", "spam", "-R", &slug])
+        .assert_ok("gea pr lock -r spam")
+        .assert_says("reason was not changed");
+    let locks: Vec<String> = timeline_events(&repo, pr)
+        .into_iter()
+        .filter(|(kind, _)| kind == "lock")
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(locks, ["Resolved"], "one lock, with its first reason");
+
+    let events = inst
+        .gea(["pr", "timeline", &n, "-R", &slug, "--json", "type"])
+        .assert_ok("gea pr timeline --json type")
+        .json();
+    assert!(events.as_array().is_some_and(|a| a.iter().any(|e| e["type"] == "lock")), "{events}");
+
+    inst.gea(["pr", "unlock", &n, "-R", &slug]).assert_ok("gea pr unlock");
+    assert_eq!(read_issue(&repo, pr)["is_locked"], false);
+}
