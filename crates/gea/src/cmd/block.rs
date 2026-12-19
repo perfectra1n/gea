@@ -33,35 +33,35 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List blocked accounts
-    List(Scope),
+    List(ScopeArgs),
     /// Block an account
-    Add(Block),
+    Add(BlockArgs),
     /// Unblock an account
-    Remove(Who),
+    Remove(WhoArgs),
 }
 
 /// Whose blocklist: yours, or an organization's.
 #[derive(Debug, Clone, ClapArgs)]
-pub struct Scope {
+pub struct ScopeArgs {
     /// Act on this organization's blocklist instead of your own account's
     #[arg(long, value_name = "NAME")]
     pub org: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Who {
+pub struct WhoArgs {
     /// The account to block or unblock
     #[arg(value_name = "USER")]
     pub user: UserArg,
 
     #[command(flatten)]
-    pub scope: Scope,
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Block {
+pub struct BlockArgs {
     #[command(flatten)]
-    pub who: Who,
+    pub who: WhoArgs,
 
     /// A private note to keep with the block, shown in the web UI's blocklist
     #[arg(long, value_name = "TEXT")]
@@ -102,7 +102,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-async fn block(api: &Api, user: &str, scope: &Scope, note: Option<&str>) -> Result<()> {
+async fn block(api: &Api, user: &str, scope: &ScopeArgs, note: Option<&str>) -> Result<()> {
     match &scope.org {
         Some(org) => {
             let mut q = gitea_client::query::OrganizationBlockUserQuery::default();
@@ -184,8 +184,8 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
 
-        let mine = Scope { org: None };
-        let acme = Scope { org: Some("acme".into()) };
+        let mine = ScopeArgs { org: None };
+        let acme = ScopeArgs { org: Some("acme".into()) };
         block(&api, "mallory", &mine, Some("spam")).await.unwrap();
         api.user().unblock_user("mallory").await.unwrap();
         block(&api, "mallory", &acme, None).await.unwrap();

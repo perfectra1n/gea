@@ -48,7 +48,7 @@ use crate::runtime::Runtime;
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\
@@ -284,7 +284,7 @@ pub struct DeleteAssetArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let table = match &args.cmd {
+    let table = match &args.command {
         Cmd::Upload(_) | Cmd::DeleteAsset(_) => gitea_client::fields::FIELDS_ATTACHMENT,
         _ => gitea_client::fields::FIELDS_RELEASE,
     };
@@ -295,7 +295,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
-        match &args.cmd {
+        match &args.command {
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::Create(a) => create(cx, a).await,
             Cmd::View(a) => view(cx, a).await,

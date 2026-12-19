@@ -28,7 +28,7 @@ use crate::runtime::Runtime;
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\
@@ -141,7 +141,7 @@ pub struct IssuesArgs {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `issues` answers with issues; everything else with milestones. The table has to be right
     // before the first request, because bare `--json` is answered without one.
-    let table = match &args.cmd {
+    let table = match &args.command {
         Cmd::Issues(_) => gitea_client::fields::FIELDS_ISSUE,
         _ => gitea_client::fields::FIELDS_MILESTONE,
     };
@@ -152,7 +152,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
-        match &args.cmd {
+        match &args.command {
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::Create(a) => create(cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,

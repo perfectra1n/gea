@@ -38,7 +38,7 @@ use crate::runtime::Runtime;
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\
@@ -183,7 +183,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         // `--org` genuinely needs no repository, and resolving one anyway would make
         // `gea label list --org acme` fail outside a checkout for no reason.
-        let scope_args = match &args.cmd {
+        let scope_args = match &args.command {
             Cmd::List(a) => &a.scope,
             Cmd::Create(a) => &a.scope,
             Cmd::Edit(a) => &a.scope,
@@ -196,7 +196,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         };
         let scope = scope_of(cx, scope_args)?;
 
-        match &args.cmd {
+        match &args.command {
             Cmd::List(a) => list(cx, globals, &scope, a).await,
             Cmd::Create(a) => create(cx, &scope, a).await,
             Cmd::Edit(a) => edit(cx, &scope, a).await,
