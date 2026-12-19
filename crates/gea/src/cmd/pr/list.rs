@@ -106,7 +106,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return emit.json(&prs);
     }
     if prs.is_empty() {
-        support::empty_note(rt.term(), &format!("{} pull requests", args.state));
+        let otherwise = format!("no {} pull requests matched", args.state);
+        support::note(rt.term(), &window.empty_note(None, otherwise));
     }
     emit.text(&table(&prs, rt.term()))
 }
@@ -284,6 +285,57 @@ mod tests {
         report.push_str("== piped\n");
         report.push_str(&table(&prs, &Term::piped()));
         insta::assert_snapshot!(report);
+    }
+
+    /// A repository of 60 pull requests where the even-numbered ones carry `wip` in the title.
+    fn sixty_prs() -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |call| {
+            let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let prs: Vec<String> = (page * 50 - 49..=page * 50)
+                .filter(|n| *n <= 60)
+                .map(|n| {
+                    let wip = if n % 2 == 0 { "wip " } else { "" };
+                    format!(r#"{{"number":{n},"title":"{wip}change {n}","state":"open"}}"#)
+                })
+                .collect();
+            gitea_core::http::transport::Canned::json(200, format!("[{}]", prs.join(",")))
+        });
+        std::sync::Arc::new(fake)
+    }
+
+    async fn numbers(words: &[&str], globals: GlobalOpts) -> Vec<i64> {
+        let fake = sixty_prs();
+        let api = crate::cmd::support::testing::api(fake);
+        let args = args(words);
+        let window = support::Window::new(args.limit, &globals);
+        let prs = fetch(&api, &RepoSlug::new("o", "r"), &args, window).await.unwrap();
+        prs.iter().map(|p| p.number.get()).collect()
+    }
+
+    /// `--page` counts the rows that match, so page 1 is what the list shows without `--page`
+    /// and page 2 carries on from it, whatever the client-side filter skipped on the way.
+    #[tokio::test]
+    async fn page_two_is_the_next_slice_of_matching_pull_requests() {
+        let page = |n: &str| GlobalOpts { page: n.parse().ok(), ..GlobalOpts::default() };
+        assert_eq!(numbers(&["x", "-L", "5"], page("2")).await, [6, 7, 8, 9, 10]);
+        assert_eq!(
+            numbers(&["x", "-L", "5", "--search", "wip"], page("2")).await,
+            [12, 14, 16, 18, 20],
+            "the second five matches, not the matches among rows 6 to 10"
+        );
+        assert_eq!(
+            numbers(&["x", "-L", "5", "--search", "wip"], GlobalOpts::default()).await,
+            [2, 4, 6, 8, 10]
+        );
+        assert!(numbers(&["x", "-L", "5", "--search", "wip"], page("7")).await.is_empty());
+    }
+
+    /// Bug this prevents: `pr list --paginate` stopping at 30.
+    #[tokio::test]
+    async fn paginate_lists_every_pull_request() {
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        assert_eq!(numbers(&["x"], all).await.len(), 60);
     }
 
     #[test]
