@@ -40,13 +40,14 @@ use gitea_model::Package;
 
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
 use crate::cmd::support::usage;
-use crate::cmd::times::porcelain::{self, Fields, Machine};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
-use crate::output::Term;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
-const PACKAGE_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_PACKAGE);
-const FILE_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_PACKAGE_FILE);
+const PACKAGE_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_PACKAGE);
+const FILE_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_PACKAGE_FILE);
 
 const LONG_ABOUT: &str = "\
 Manage package versions.
@@ -168,28 +169,27 @@ pub struct DeleteArgs {
 }
 
 impl Cmd {
-    fn fields(&self) -> Option<Fields> {
+    fn fields(&self) -> FieldTable {
         match self {
-            Self::List(_) | Self::View(_) => Some(PACKAGE_FIELDS),
-            Self::Files(_) => Some(FILE_FIELDS),
-            Self::Delete(_) => None,
+            Self::List(_) | Self::View(_) => PACKAGE_FIELDS,
+            Self::Files(_) => FILE_FIELDS,
+            Self::Delete(_) => FieldTable::Ignored,
         }
     }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if let Some(fields) = args.command.fields()
-        && porcelain::discovery(globals, fields)?
-    {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
+        let mut emit = emit.bind(rt.term());
         match &args.command {
-            Cmd::List(a) => list(&rt, &api, globals, a).await,
-            Cmd::View(a) => view(&rt, &api, globals, a).await,
-            Cmd::Files(a) => files(&rt, &api, globals, a).await,
+            Cmd::List(a) => list(&rt, &api, globals, a, &mut emit).await,
+            Cmd::View(a) => view(&rt, &api, globals, a, &mut emit).await,
+            Cmd::Files(a) => files(&rt, &api, globals, a, &mut emit).await,
             Cmd::Delete(a) => delete(&rt, &api, globals, a).await,
         }
     })
@@ -197,7 +197,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // -------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &ListArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
@@ -219,20 +225,12 @@ async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ListArgs) ->
         packages.retain(|p| p.repository.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name)));
     }
 
-    let machine = Machine::compile(globals, PACKAGE_FIELDS)?;
-    if packages.is_empty() {
-        return porcelain::empty(globals, rt.term(), machine.as_ref(), &nothing(&owner, args));
-    }
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&packages)?);
-    }
-
-    porcelain::print(globals, &render_list(rt.term(), &packages))
+    let shown = Shown::counted("packages").when_empty(nothing(&owner, args));
+    emit.list(&packages, shown, |t| fill_list(t, &packages))
 }
 
 /// The `list` table.
-pub(crate) fn render_list(term: &Term, packages: &[Package]) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_list(t: &mut Table, packages: &[Package]) {
     t.headers(["NAME", "VERSION", "TYPE", "LINKED REPO", "CREATED"]);
     for p in packages {
         t.row([
@@ -245,7 +243,6 @@ pub(crate) fn render_list(term: &Term, packages: &[Package]) -> String {
             porcelain::when(p.created_at),
         ]);
     }
-    porcelain::rendered_table(term, t, "packages", None)
 }
 
 fn nothing(owner: &str, args: &ListArgs) -> String {
@@ -271,7 +268,13 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
 
 // ---------------------------------------------------------------------------- view / files
 
-async fn view(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
+async fn view(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &SelectArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
@@ -283,11 +286,7 @@ async fn view(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) 
     )
     .await?;
 
-    if let Some(m) = Machine::compile(globals, PACKAGE_FIELDS)? {
-        return m.write(globals, rt.term(), porcelain::json_of(&found)?);
-    }
-
-    porcelain::print(globals, &render_view(rt.term(), &found))
+    emit.one_text(&found, |term| render_view(term, &found))
 }
 
 /// The `view` detail.
@@ -331,7 +330,13 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     o
 }
 
-async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs) -> Result<()> {
+async fn files(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &SelectArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
@@ -348,34 +353,22 @@ async fn files(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &SelectArgs)
         .await
         .map_err(|e| explain(e, &owner))?;
 
-    let machine = Machine::compile(globals, FILE_FIELDS)?;
-    if files.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            &format!("{} {} has no files recorded", found.name, found.version),
-        );
+    let shown = Shown::counted("files")
+        .when_empty(format!("{} {} has no files recorded", found.name, found.version));
+    emit.list(&files, shown, |t| fill_files(t, &files))?;
+    if emit.machine() || files.is_empty() {
+        return Ok(());
     }
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&files)?);
-    }
-
-    porcelain::print(globals, &render_files(rt.term(), &files))?;
     let total: i64 = files.iter().map(|f| f.size).sum();
-    porcelain::note(
-        rt.term(),
-        &format!(
-            "{} of quota usage. Check `gea quota status`.",
-            crate::cmd::support::size::human(total)
-        ),
-    );
+    emit.done(&format!(
+        "{} of quota usage. Check `gea quota status`.",
+        crate::cmd::support::size::human(total)
+    ));
     Ok(())
 }
 
 /// The `files` table.
-pub(crate) fn render_files(term: &Term, files: &[gitea_model::PackageFile]) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_files(t: &mut Table, files: &[gitea_model::PackageFile]) {
     t.headers(["NAME", "SIZE", "SHA256"]);
     for f in files {
         t.row([
@@ -386,7 +379,6 @@ pub(crate) fn render_files(term: &Term, files: &[gitea_model::PackageFile]) -> S
             f.sha256.chars().take(12).collect::<String>(),
         ]);
     }
-    porcelain::rendered_table(term, t, "files", None)
 }
 
 // ------------------------------------------------------------------------------------ delete
@@ -727,6 +719,10 @@ mod tests {
         assert_eq!(fake.call_count(), 1, "no listing request should have been made");
     }
 
+    fn render_list(term: &Term, packages: &[Package]) -> String {
+        testing::listed(term, packages, Shown::counted("packages"), |t| fill_list(t, packages))
+    }
+
     #[test]
     fn the_list_table_renders_the_same_data_two_ways() {
         insta::assert_snapshot!("package_list_human", render_list(&testing::term(), &packages()));
@@ -737,11 +733,7 @@ mod tests {
     fn the_json_output_uses_the_apis_own_field_names() {
         insta::assert_snapshot!(
             "package_list_json",
-            testing::as_json(
-                PACKAGE_FIELDS,
-                "id,name,version,type,html_url",
-                porcelain::json_of(&packages()).unwrap()
-            )
+            testing::as_json(PACKAGE_FIELDS, "id,name,version,type,html_url", &packages())
         );
     }
 

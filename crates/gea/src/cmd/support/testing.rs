@@ -17,7 +17,7 @@ use gitea_core::http::transport::{Canned, RecordedCall};
 use gitea_core::http::{Auth, Client, FakeTransport, Request, RetryPolicy};
 use serde_json::Value;
 
-use super::emit::{Emit, FieldTable, Prepared, Sink};
+use super::emit::{Emit, FieldTable, Prepared, Shown, Sink};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
@@ -176,6 +176,17 @@ pub fn emitted(
 /// `value` the way `--json <select>` prints it, piped (so: compact, one line).
 pub fn as_json<T: serde::Serialize + ?Sized>(table: FieldTable, select: &str, value: &T) -> String {
     emitted(&json_globals(select), table, &Term::piped(), |e| e.json(value))
+}
+
+/// `items` the way a list command prints them for a human on `term`: the table `fill` builds,
+/// with the banner and empty-list behaviour `shown` asks for.
+pub fn listed<T: serde::Serialize>(
+    term: &Term,
+    items: &[T],
+    shown: Shown<'_>,
+    fill: impl FnOnce(&mut crate::output::Table),
+) -> String {
+    emitted(&GlobalOpts::default(), FieldTable::Ignored, term, |e| e.list(items, shown, fill))
 }
 
 /// A throwaway [`Request`] carrying the named method, so this module never names `http::Method`.
