@@ -61,6 +61,60 @@ impl FromStr for WorkDuration {
     }
 }
 
+/// How often a mirror syncs, as Gitea reads it with Go's `time.ParseDuration`.
+///
+/// Typed with [`parse_nanos`]'s grammar (`8h`, `30m`, `1h30m`) and re-emitted in the canonical
+/// `8h0m0s` form, so what reaches the server never depends on which spellings Go's parser takes.
+/// `0` is `0s`: "never on a schedule, only when asked". A negative interval is refused. Gitea
+/// itself refuses anything below its `MIN_INTERVAL` (ten minutes by default) and says so.
+///
+/// Shared by `gea mirror add --interval` and `gea repo migrate --mirror-interval`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorInterval(String);
+
+impl MirrorInterval {
+    /// The interval as Go writes it: `8h0m0s`, or `0s`.
+    pub fn as_go(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this is `0s`: the mirror syncs only when asked.
+    pub fn is_never(&self) -> bool {
+        self.0 == "0s"
+    }
+}
+
+impl FromStr for MirrorInterval {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        // Checked before the grammar, whose own negative refusal is about tracked time.
+        if s.trim().starts_with('-') {
+            return Err(Refusal::new(format!("a mirror interval cannot be negative, not {s:?}")));
+        }
+        let nanos = parse_nanos(s)?;
+        if nanos == 0 {
+            return Ok(Self("0s".to_owned()));
+        }
+        let seconds = nanos / NANOS_PER_SEC;
+        // Gitea keeps whole seconds, and `0s` means "never on a schedule": a sub-second
+        // interval silently turning into that is the opposite of what was asked for.
+        if seconds == 0 {
+            return Err(Refusal::new(format!(
+                "a mirror interval is whole seconds, and {s:?} is less than one; write 0 for \
+                 \"only when asked\", or at least 1s"
+            )));
+        }
+        Ok(Self(format!("{}h{}m{}s", seconds / 3_600, seconds % 3_600 / 60, seconds % 60)))
+    }
+}
+
+impl std::fmt::Display for MirrorInterval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Parse a Go-style duration into whole seconds.
 ///
 /// The API records integer seconds, so the result is rounded to nearest rather than truncated:
@@ -228,6 +282,36 @@ mod tests {
         let e = gitea_core::Error::from("90".parse::<WorkDuration>().unwrap_err());
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("write 90m for minutes"), "{e}");
+    }
+
+    /// Re-emitted in Go's own canonical form, so the server never sees a spelling its parser
+    /// might read differently; `0` means "never on a schedule".
+    #[test]
+    fn mirror_interval_canonicalises_like_go() {
+        let go = |s: &str| s.parse::<MirrorInterval>().map(|i| i.as_go().to_owned());
+        assert_eq!(go("8h").unwrap(), "8h0m0s");
+        assert_eq!(go("30m").unwrap(), "0h30m0s");
+        assert_eq!(go("10m0s").unwrap(), "0h10m0s");
+        assert_eq!(go("1h30m").unwrap(), "1h30m0s");
+        assert_eq!(go("0").unwrap(), "0s");
+        assert!("0".parse::<MirrorInterval>().unwrap().is_never());
+        assert!(!"8h".parse::<MirrorInterval>().unwrap().is_never());
+        assert!(go("soon").is_err());
+        assert!(go("8").is_err(), "a bare number is as ambiguous here as anywhere");
+        let e = go("-1h").unwrap_err();
+        assert!(e.to_string().contains("cannot be negative"), "{e}");
+    }
+
+    /// Only zero means never: an interval under a second would otherwise truncate to `0s` and
+    /// turn the schedule off.
+    #[test]
+    fn a_sub_second_mirror_interval_is_refused() {
+        for typed in ["500ms", "999ms", "1us"] {
+            let e = typed.parse::<MirrorInterval>().unwrap_err();
+            assert!(e.to_string().contains("less than one"), "{typed}: {e}");
+        }
+        assert!("0s".parse::<MirrorInterval>().unwrap().is_never());
+        assert_eq!("1500ms".parse::<MirrorInterval>().unwrap().as_go(), "0h0m1s");
     }
 
     #[test]
