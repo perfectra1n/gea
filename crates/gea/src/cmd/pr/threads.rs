@@ -157,11 +157,15 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
     }
     crate::runtime::block_on(async move {
         let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
+        // Settled from the command line alone, so before a host is looked for: with none set
+        // up, this is still the answer.
+        let one = || support::usage("a reply answers one comment; pass --to once");
+        if named.refs.len() != 1 {
+            return Err(one());
+        }
         let rt = Runtime::new(globals)?;
         let checked = named.on(rt.host())?;
-        let [target] = checked.refs.as_slice() else {
-            return Err(support::usage("a reply answers one comment; pass --to once"));
-        };
+        let [target] = checked.refs.as_slice() else { return Err(one()) };
         checked.in_repo(&rt, globals)?;
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;

@@ -1082,3 +1082,28 @@ fn logging_out_a_host_with_no_login_removes_it() {
     assert!(!after.contains("bare.example"), "{after}");
     assert!(after.contains("active = \"other.example\""), "{after}");
 }
+
+/// Bug this prevents: `gea pr reply` naming two comments (a comment URL and `--to`) with no
+/// `hosts.toml` reporting "no host set up", as though setting one up would make the command
+/// right. Which comment a reply answers is settled from the command line alone, so it is the
+/// usage error, exit 2, before any host is looked for or any request made.
+#[test]
+fn pr_reply_naming_two_comments_is_a_usage_error_before_any_host() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .args([
+            "pr",
+            "reply",
+            "https://git.example.org/o/r/pulls/42#issuecomment-1",
+            "--to",
+            "2",
+            "-b",
+            "fixed",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("a reply answers one comment"), "{stderr}");
+    assert!(!dir.path().join("hosts.toml").exists());
+}
