@@ -1,0 +1,51 @@
+---
+source: crates/gea/src/cmd/browse.rs
+expression: "t::output_report(runs, &fake, t::checkout)"
+---
+$ gea browse --settings
+https://forge.test/o/r/settings
+-> ok
+
+$ gea browse src/main.rs:12 --branch feat/a b
+https://forge.test/o/r/src/branch/feat%2Fa%20b/src/main.rs#L12
+-> ok
+
+$ gea browse src/a b#c.rs --commit abc123
+https://forge.test/o/r/src/commit/abc123/src/a%20b%23c.rs
+-> ok
+
+$ gea issue create --web --title a title & more -b x#y
+https://forge.test/o/r/issues/new?title=a%20title%20%26%20more&body=x%23y
+-> ok
+
+$ gea issue create --web
+https://forge.test/o/r/issues/new
+-> ok
+
+$ gea issue list --web -s closed
+https://forge.test/o/r/issues?state=closed
+-> ok
+
+$ gea pr list --web -s merged
+https://forge.test/o/r/pulls?state=closed
+-> ok
+
+$ gea pr create --web -B main -H feat/x --title t -b b
+https://forge.test/o/r/compare/main...feat/x
+-> ok
+
+$ gea repo view --web
+https://forge.test/o/r
+-> ok
+
+$ gea repo list acme --web
+https://forge.test/acme?tab=repositories
+-> ok
+
+$ gea repo list --web
+https://forge.test/me?tab=repositories
+-> ok
+
+$ gea search code c++ & go --web
+https://forge.test/explore/code?q=c%2B%2B%20%26%20go
+-> ok
