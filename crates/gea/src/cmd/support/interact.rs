@@ -77,20 +77,38 @@ impl std::fmt::Display for Why {
 /// Decide, from the session, the environment, the terminal and (when there is one) the
 /// configuration for `host`.
 pub fn prompting(config: Option<(&Config, Option<&str>)>) -> Prompting {
-    let why = if crate::session::previews_writes() {
+    let disabled = config.is_some_and(|(c, host)| c.prompt(host) == Prompt::Disabled);
+    refusal(Asking::Question, disabled).map_or(Prompting::Allowed, Prompting::Disabled)
+}
+
+/// What is about to be asked of the person at the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asking {
+    /// A prompt: needs stdin and stdout to be terminals.
+    Question,
+    /// An editor: needs no terminal at all (a GUI editor runs without one; see [`editor_stdio`]).
+    Editor,
+}
+
+/// The one decision behind every prompt and every editor: why the person may not be asked, if
+/// they may not. A dry run of a write, `--no-input`, `GEA_PROMPT_DISABLED` and a host's
+/// `prompt = "disabled"` stop both alike, as the docs promise; only a question also needs the
+/// streams to be terminals. `config_disabled` is that host setting, read by the caller that has
+/// the configuration.
+pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
+    if crate::session::previews_writes() {
         Some(Why::DryRun)
     } else if crate::session::no_input() {
         Some(Why::NoInput)
     } else if prompting_disabled() {
         Some(Why::Env)
-    } else if config.is_some_and(|(c, host)| c.prompt(host) == Prompt::Disabled) {
+    } else if config_disabled {
         Some(Why::Config)
-    } else if !streams_are_terminals() {
+    } else if asking == Asking::Question && !streams_are_terminals() {
         Some(Why::NotATerminal)
     } else {
         None
-    };
-    why.map_or(Prompting::Allowed, Prompting::Disabled)
+    }
 }
 
 /// Whether prompting has been switched off by the environment: `GEA_PROMPT_DISABLED` read as a
@@ -266,20 +284,15 @@ pub fn ask_with_help(
 }
 
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
-/// shares.
-///
-/// An editor the user asked for is not an unsolicited prompt, so neither a redirected stream nor
-/// `GEA_PROMPT_DISABLED` stops it, and neither does the lack of a terminal: a GUI editor
-/// (`code --wait`) needs none. Only a dry run of a write (which previews the command as typed)
-/// and `--no-input` do. Where the editor's streams go is [`editor_stdio`]'s question.
-pub fn editor_allowed() -> Result<()> {
-    if crate::session::previews_writes() {
-        return Err(usage(format!("an editor cannot be opened: {}", Why::DryRun)));
+/// shares, [`refusal`] for an [`Asking::Editor`]. Everything that stops a prompt stops it —
+/// a dry run of a write, `--no-input`, `GEA_PROMPT_DISABLED`, the host's `prompt = "disabled"`
+/// (`config_disabled`) — except the lack of a terminal: a GUI editor (`code --wait`) needs none.
+/// Where the editor's streams go is [`editor_stdio`]'s question.
+pub fn editor_allowed(config_disabled: bool) -> Result<()> {
+    match refusal(Asking::Editor, config_disabled) {
+        None => Ok(()),
+        Some(why) => Err(usage(format!("an editor cannot be opened: {why}"))),
     }
-    if crate::session::no_input() {
-        return Err(usage(format!("an editor cannot be opened: {}", Why::NoInput)));
-    }
-    Ok(())
 }
 
 /// Where an editor's stdin, stdout and stderr go.
@@ -395,14 +408,14 @@ fn split_windows_command(s: &str) -> Vec<String> {
 /// `times` notes all come through here, so the rules above, the private temporary file, and the
 /// streams the editor runs on cannot differ between them. `ext` gives the file a suffix so the
 /// editor picks the right syntax.
-pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
-    editor_allowed()?;
+pub fn edit_text(editor: &super::editor::Editor, seed: &str, ext: &str) -> Result<String> {
+    editor_allowed(editor.prompt_disabled())?;
     let stdio = editor_stdio(
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
         controlling_tty,
     );
-    edit_on(&stdio, command, seed, ext)
+    edit_on(&stdio, editor.command(), seed, ext)
 }
 
 fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<String> {
@@ -720,6 +733,28 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: `GEA_PROMPT_DISABLED` or a host's `prompt = "disabled"` stopping a
+    /// prompt but not an editor, which the docs promise they both do. One function decides
+    /// both; only the want of a terminal is a question's concern alone.
+    #[test]
+    fn prompts_and_editors_are_refused_by_one_rule() {
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        if prompting_disabled() {
+            return; // The environment running the tests already says no to everything.
+        }
+        assert_eq!(refusal(Asking::Editor, true), Some(Why::Config));
+        assert_eq!(refusal(Asking::Question, true), Some(Why::Config));
+        let e = editor_allowed(true).unwrap_err();
+        assert!(e.to_string().contains("prompt = \"disabled\""), "{e}");
+        if !streams_are_terminals() {
+            assert_eq!(refusal(Asking::Question, false), Some(Why::NotATerminal));
+            assert_eq!(refusal(Asking::Editor, false), None, "an editor needs no terminal");
+        }
+        crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
+        assert_eq!(refusal(Asking::Editor, false), Some(Why::NoInput));
+        crate::session::begin(&crate::global::GlobalOpts::default());
+    }
+
     /// Bug this prevents: a question helper that forgot the gate (`ask_yes_no` did) and so
     /// waited at a prompt under `--no-input`. Every helper is run, and each must refuse.
     #[test]
@@ -738,7 +773,10 @@ mod tests {
             ("ask_yes_no", ask_yes_no(n, "q").map(drop)),
             ("confirm", confirm(true, false, "q", "pass --yes".into())),
             ("confirm_typed", confirm_typed(true, false, "o/r", "pass --yes".into())),
-            ("edit_text", edit_text("true", "", "md").map(drop)),
+            (
+                "edit_text",
+                edit_text(&super::super::editor::Editor::plain("true"), "", "md").map(drop),
+            ),
         ];
         crate::session::begin(&crate::global::GlobalOpts::default());
         // The confirmations and `choose` answer with their own refusal (naming `--yes`, or the
@@ -850,7 +888,12 @@ mod tests {
         assert!(confirm_typed(true, false, "o/r", "pass --yes".into()).is_err());
         let refused = ask(Needed::Flag("--title"), "Title", None).unwrap_err().to_string();
         assert!(refused.contains("--no-input") && refused.contains("--title"), "{refused}");
-        assert!(edit_text("true", "", "md").unwrap_err().to_string().contains("--no-input"));
+        assert!(
+            edit_text(&super::super::editor::Editor::plain("true"), "", "md")
+                .unwrap_err()
+                .to_string()
+                .contains("--no-input")
+        );
 
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
         assert_eq!(prompting(None), Prompting::Disabled(Why::DryRun));

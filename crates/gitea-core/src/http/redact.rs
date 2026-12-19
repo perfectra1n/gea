@@ -158,14 +158,91 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
     {
         return masked;
     }
-    url(value).into_owned()
+    url_or_urls_in(value).into_owned()
+}
+
+/// Whether `s` is one URL and nothing else: `scheme://…` with no whitespace. A body value that
+/// is one (`clone_addr`) is redacted as a URL; anything else (an issue comment) only has the
+/// URLs inside it redacted, each on its own ([`urls_in_text`]) — handing prose to [`url`] would
+/// read `https://example.com or email bob@example.com` as having `example.com or email bob`
+/// for its userinfo.
+pub fn is_single_url(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once("://") else { return false };
+    !scheme.is_empty()
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && !rest.is_empty()
+        && !s.chars().any(char::is_whitespace)
+}
+
+fn url_or_urls_in(s: &str) -> Cow<'_, str> {
+    if is_single_url(s) { url(s) } else { urls_in_text(s) }
+}
+
+/// Redact every `scheme://` URL embedded in free text, leaving the rest byte-for-byte alone.
+///
+/// scp-like remotes (`git@host:owner/repo.git`) are deliberately not touched: that syntax has
+/// no place to put a password, so there is nothing to hide and rewriting it would only corrupt
+/// a message.
+pub fn urls_in_text(s: &str) -> Cow<'_, str> {
+    if !s.contains("://") {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0usize;
+    let mut rewrote = false;
+
+    while let Some(rel) = s[cursor..].find("://") {
+        let sep = cursor + rel;
+        // `.max(cursor)` because two URLs can abut with no delimiter between them; without it
+        // the second token's start would rewind into text already emitted.
+        let start = token_start(s, sep).max(cursor);
+        let end = token_end(s, sep);
+        out.push_str(&s[cursor..start]);
+        let token = &s[start..end];
+        match url(token) {
+            Cow::Borrowed(t) => out.push_str(t),
+            Cow::Owned(t) => {
+                out.push_str(&t);
+                rewrote = true;
+            }
+        }
+        cursor = end;
+    }
+    out.push_str(&s[cursor..]);
+
+    if rewrote { Cow::Owned(out) } else { Cow::Borrowed(s) }
+}
+
+/// Where the token containing a `://` at `at` starts.
+fn token_start(s: &str, at: usize) -> usize {
+    let mut start = 0;
+    for (i, c) in s[..at].char_indices() {
+        if is_left_delim(c) {
+            start = i + c.len_utf8();
+        }
+    }
+    start
+}
+
+/// Where that token ends.
+fn token_end(s: &str, at: usize) -> usize {
+    s[at..].char_indices().find(|(_, c)| is_right_delim(*c)).map_or(s.len(), |(i, _)| at + i)
+}
+
+fn is_left_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '(' | '[' | '=')
+}
+
+fn is_right_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\'' | '"' | '>' | ')' | ']')
 }
 
 /// `scheme://host/<redacted>` for an http(s) URL with a path or query that points somewhere other
 /// than `instance`; `None` for anything else (not a URL, the instance's own, nothing to hide).
 fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    if !is_single_url(value) || !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
     }
     let host = authority(value)?;
@@ -224,7 +301,7 @@ pub fn json_body(cx: BodyContext<'_>, value: &mut serde_json::Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(|v| json_body(cx, v)),
         Value::String(s) => {
-            if let Cow::Owned(scrubbed) = url(s) {
+            if let Cow::Owned(scrubbed) = url_or_urls_in(s) {
                 *s = scrubbed;
             }
         }
@@ -353,7 +430,8 @@ fn param_name(pair: &str) -> &str {
 fn userinfo_span(u: &str) -> Option<(usize, usize)> {
     let scheme_end = u.find("://").map(|i| i + 3)?;
     let rest = &u[scheme_end..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    // The authority ends at the path — or at whitespace, past which nothing is the URL's.
+    let authority_end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
     let at = rest[..authority_end].find('@')?;
     Some((scheme_end, scheme_end + at))
 }
@@ -371,8 +449,8 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
             out = Cow::Owned(out.replace(secret, MASK));
         }
     }
-    // A URL inside the message may still carry `?token=`.
-    match url(&out) {
+    // A URL inside the message may still carry `?token=` or a password, each found on its own.
+    match urls_in_text(&out) {
         Cow::Borrowed(_) => out,
         Cow::Owned(scrubbed) => Cow::Owned(scrubbed),
     }
@@ -381,6 +459,36 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: an issue comment's prose handed to the URL redactor whole, which took
+    /// everything from `https://` to the next `@` for a URL's userinfo and masked a sentence.
+    /// A value that is not one URL has only the URLs inside it redacted, each on its own.
+    #[test]
+    fn a_sentence_is_not_a_url_but_the_urls_in_it_are_redacted() {
+        let comment = "Ping me at https://example.com or email bob@example.com please";
+        let cx =
+            BodyContext::for_request("https://git.example.org/api/v1/repos/o/r/issues/1/comments");
+        assert_eq!(body_value(cx, "body", comment), comment, "untouched");
+        let mut json = serde_json::json!({ "body": comment });
+        json_body(cx, &mut json);
+        assert_eq!(json["body"], comment);
+
+        let leaky = "clone from https://bob:tok123secret@h/o/r.git then build";
+        let out = body_value(cx, "body", leaky);
+        assert_eq!(out, "clone from https://<redacted>@h/o/r.git then build");
+
+        assert!(is_single_url("https://bob:tok@h/o/r.git"));
+        assert!(!is_single_url("see https://h/o/r"));
+        assert!(!is_single_url("://nothing"));
+        // userinfo never reaches across whitespace, even when handed prose.
+        assert_eq!(
+            url("https://example.com or bob@example.com"),
+            "https://example.com or bob@example.com"
+        );
+        // The free-text scrubber, which error messages use, follows the same rule.
+        assert_eq!(text(comment, &[]), comment);
+        assert_eq!(text(leaky, &[]), "clone from https://<redacted>@h/o/r.git then build");
+    }
 
     /// Bug this prevents: the secret's value printed by a dry run of the web form, which posts
     /// to `…/settings/actions/secrets` with no trailing slash, because only the API's

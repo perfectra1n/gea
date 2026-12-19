@@ -458,3 +458,18 @@ fn a_global_value_before_the_command_word_is_skipped_by_aliases_and_raw() {
             .stdout(contains("GET /repos/{owner}/{repo}"));
     }
 }
+
+/// Bug this prevents: `GEA_PROMPT_DISABLED` stopping every prompt but still opening an editor,
+/// though the docs say it does what `--no-input` does.
+#[test]
+fn gea_prompt_disabled_refuses_an_editor_like_no_input() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .env("GEA_PROMPT_DISABLED", "1")
+        .args(["git-hook", "edit", "update", "-e", "-R", "o/r"])
+        .assert()
+        .code(2)
+        .stderr(contains("an editor cannot be opened").and(contains("GEA_PROMPT_DISABLED")));
+}

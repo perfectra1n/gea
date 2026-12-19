@@ -157,8 +157,32 @@ pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
 ///
 /// `GEA_EDITOR` → `gea config get editor` → `GIT_EDITOR` → `git config core.editor` → `VISUAL`
 /// → `EDITOR` → `vi` (`notepad` on Windows).
-pub fn command(rt: &Runtime) -> Result<String> {
+pub fn command(rt: &Runtime) -> Result<Editor> {
     EditorChoice::of(rt).resolve(rt.git())
+}
+
+/// An editor to open: the command, and whether the host's configuration turned prompting off —
+/// which stops an editor as it stops a prompt ([`super::interact::editor_allowed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editor {
+    command: String,
+    prompt_disabled: bool,
+}
+
+impl Editor {
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn prompt_disabled(&self) -> bool {
+        self.prompt_disabled
+    }
+
+    /// An editor with no configuration behind it, for tests.
+    #[cfg(test)]
+    pub fn plain(command: &str) -> Self {
+        Self { command: command.to_owned(), prompt_disabled: false }
+    }
 }
 
 /// The editor resolution, split so the `git` half runs only when an editor is really opened:
@@ -173,11 +197,17 @@ pub struct EditorChoice {
     explicit: Option<String>,
     /// `VISUAL` → `EDITOR` → the platform default: what `core.editor` outranks.
     fallback: String,
+    /// The host's `prompt = "disabled"`.
+    prompt_disabled: bool,
 }
 
 impl EditorChoice {
     pub fn of(rt: &Runtime) -> Self {
-        Self::from(&crate::env::PROCESS, rt.config().editor(Some(rt.host().as_str())))
+        let host = Some(rt.host().as_str());
+        Self {
+            prompt_disabled: rt.config().prompt(host) == gitea_core::config::Prompt::Disabled,
+            ..Self::from(&crate::env::PROCESS, rt.config().editor(host))
+        }
     }
 
     /// The chain from an environment and the configured editor, minus the `core.editor` link
@@ -190,24 +220,29 @@ impl EditorChoice {
         let fallback = set("VISUAL")
             .or_else(|| set("EDITOR"))
             .unwrap_or_else(|| if cfg!(windows) { "notepad".to_owned() } else { "vi".to_owned() });
-        Self { explicit, fallback }
+        Self { explicit, fallback, prompt_disabled: false }
     }
 
     /// A fixed editor, for tests.
     #[cfg(test)]
     pub fn fixed(command: &str) -> Self {
-        Self { explicit: Some(command.to_owned()), fallback: command.to_owned() }
+        Self {
+            explicit: Some(command.to_owned()),
+            fallback: command.to_owned(),
+            prompt_disabled: false,
+        }
     }
 
     /// The command to run, reading `core.editor` from `git` only if nothing outranks it.
-    pub fn resolve(&self, git: &dyn gitea_core::context::GitCtx) -> Result<String> {
-        if let Some(e) = &self.explicit {
-            return Ok(e.clone());
-        }
-        Ok(match git.config_get("core.editor")? {
-            Some(e) if !e.trim().is_empty() => e,
-            _ => self.fallback.clone(),
-        })
+    pub fn resolve(&self, git: &dyn gitea_core::context::GitCtx) -> Result<Editor> {
+        let command = match &self.explicit {
+            Some(e) => e.clone(),
+            None => match git.config_get("core.editor")? {
+                Some(e) if !e.trim().is_empty() => e,
+                _ => self.fallback.clone(),
+            },
+        };
+        Ok(Editor { command, prompt_disabled: self.prompt_disabled })
     }
 }
 
@@ -222,11 +257,15 @@ mod tests {
     fn the_editor_asks_git_only_when_it_must() {
         use gitea_core::context::git::FakeGit;
         let git = FakeGit::repo().with_config("core.editor", "hx");
-        let explicit = EditorChoice { explicit: Some("nano".into()), fallback: "vi".into() };
-        assert_eq!(explicit.resolve(&git).unwrap(), "nano");
-        let open = EditorChoice { explicit: None, fallback: "vi".into() };
-        assert_eq!(open.resolve(&git).unwrap(), "hx");
-        assert_eq!(open.resolve(&FakeGit::repo()).unwrap(), "vi");
+        let explicit = EditorChoice {
+            explicit: Some("nano".into()),
+            fallback: "vi".into(),
+            prompt_disabled: false,
+        };
+        assert_eq!(explicit.resolve(&git).unwrap().command(), "nano");
+        let open = EditorChoice { explicit: None, fallback: "vi".into(), prompt_disabled: false };
+        assert_eq!(open.resolve(&git).unwrap().command(), "hx");
+        assert_eq!(open.resolve(&FakeGit::repo()).unwrap().command(), "vi");
     }
 
     /// The documented order, link by link: each source wins over everything after it.
@@ -241,7 +280,11 @@ mod tests {
             .with("VISUAL", "visual")
             .with("EDITOR", "editor");
         let pick = |env: &MapEnv, configured: Option<&str>, git: &FakeGit| {
-            EditorChoice::from(env, configured.map(str::to_owned)).resolve(git).unwrap()
+            EditorChoice::from(env, configured.map(str::to_owned))
+                .resolve(git)
+                .unwrap()
+                .command()
+                .to_owned()
         };
         assert_eq!(pick(&all, Some("config"), &git), "gea-env");
         let no_gea = all.clone().with("GEA_EDITOR", "");

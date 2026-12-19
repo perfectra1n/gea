@@ -276,7 +276,9 @@ impl Source {
         if args.editor {
             // The one rule for opening an editor: refused only for a dry run of a write or
             // `--no-input`, each saying why.
-            support::interact::editor_allowed()?;
+            // The host's `prompt = "disabled"` is checked when the editor opens, once the
+            // configuration is loaded; everything else is known now.
+            support::interact::editor_allowed(false)?;
             return Ok(Self::Editor);
         }
         if support::may_prompt() {

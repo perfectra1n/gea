@@ -97,10 +97,12 @@ fn checkout(
     let pull_ref = format!("refs/pull/{index}/head");
 
     if args.detach {
-        // No local ref at all: fetch into FETCH_HEAD and detach onto it. `--detach` is for reading
-        // and testing, and leaving a branch behind after it would be litter.
+        // No local ref at all: fetch the pull request's head and detach onto its commit, named by
+        // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
+        // is for reading and testing, and leaving a branch behind after it would be litter.
+        let head = head_commit(pr)?;
         git.fetch(&FetchSpec::new(remote).with_refspec(&pull_ref).forced(args.force))?;
-        git.checkout(&Checkout::Detach("FETCH_HEAD".to_owned()))?;
+        git.checkout(&Checkout::Detach(head))?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
@@ -109,16 +111,7 @@ fn checkout(
     let refspec = format!("{pull_ref}:{branch}");
     let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
     if exists && !args.force {
-        // Fetching over an existing branch that has diverged loses commits. So the tip is fetched
-        // into FETCH_HEAD first and compared; refusing and naming the two ways out beats either
-        // silently discarding work or silently doing nothing.
-        git.fetch(&FetchSpec::new(remote).with_refspec(&pull_ref))?;
-        if !git.is_ancestor(&branch, "FETCH_HEAD")? {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "local branch {branch} already exists and has commits #{index} does not; pass -f to \
-                 reset it to the pull request's tip, or -b <name> to check out under another name"
-            ))));
-        }
+        guard_existing_branch(git, remote, &pull_ref, &branch, &head_commit(pr)?, index)?;
     }
     git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(args.force || exists))?;
     git.checkout(&Checkout::Rev(branch.clone()))?;
@@ -152,6 +145,44 @@ fn checkout(
 
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     post(rt, git, args)
+}
+
+/// The pull request's head commit, as `<sha>^{commit}`: what a fetched head is compared with or
+/// checked out by. By id rather than through `FETCH_HEAD`, which a dry run's fetch does not
+/// write and which another fetch can replace in between.
+fn head_commit(pr: &PullRequest) -> Result<String> {
+    pr.head
+        .as_ref()
+        .map(|h| h.sha.as_str())
+        .filter(|sha| !sha.is_empty())
+        .map(|sha| format!("{sha}^{{commit}}"))
+        .ok_or_else(|| {
+            Error::new(ErrorKind::Usage(format!(
+                "the server did not report the head commit of #{}, so it cannot be checked out",
+                pr.number.get()
+            )))
+        })
+}
+
+/// Fetching over an existing branch that has diverged loses commits. So the head is fetched
+/// first (objects only, into no ref) and the branch compared with it by commit id; refusing and
+/// naming the two ways out beats either silently discarding work or silently doing nothing.
+fn guard_existing_branch(
+    git: &dyn GitCtx,
+    remote: &str,
+    pull_ref: &str,
+    branch: &str,
+    head: &str,
+    index: i64,
+) -> Result<()> {
+    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref))?;
+    if git.is_ancestor(branch, head)? {
+        return Ok(());
+    }
+    Err(Error::new(ErrorKind::Usage(format!(
+        "local branch {branch} already exists and has commits #{index} does not; pass -f to reset \
+         it to the pull request's tip, or -b <name> to check out under another name"
+    ))))
 }
 
 fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
@@ -266,6 +297,33 @@ mod tests {
     }
 
     /// `--detach` creates no branch, so `-b` and `--worktree` have nothing to name.
+    /// Bug this prevents: comparing an existing branch with `FETCH_HEAD`, which a dry run's
+    /// fetch (`--no-write-fetch-head`) leaves unwritten — so the check read a stale or missing
+    /// ref. The head is compared by commit id, and nothing names `FETCH_HEAD`.
+    #[test]
+    fn an_existing_branch_is_compared_with_the_head_commit_not_fetch_head() {
+        use gitea_core::context::git::FakeGit;
+        let head = "abc123^{commit}";
+        let ahead = FakeGit::repo().with_ancestor("feature", head);
+        guard_existing_branch(&ahead, "origin", "refs/pull/5/head", "feature", head, 5)
+            .expect("the branch is behind the head: fine");
+        let diverged = FakeGit::repo();
+        let e = guard_existing_branch(&diverged, "origin", "refs/pull/5/head", "feature", head, 5)
+            .unwrap_err();
+        assert!(e.to_string().contains("-b <name>"), "{e}");
+        for git in [&ahead, &diverged] {
+            let lines = git.command_lines().join("\n");
+            assert!(!lines.contains("FETCH_HEAD"), "{lines}");
+            assert!(lines.contains("merge-base --is-ancestor feature abc123^{commit}"), "{lines}");
+        }
+        let mut p = pr("feature", None, 0);
+        assert!(head_commit(&p).is_err(), "no head sha: refused, not guessed");
+        if let Some(h) = p.head.as_mut() {
+            h.sha = "abc123".to_owned();
+        }
+        assert_eq!(head_commit(&p).unwrap(), head);
+    }
+
     #[test]
     fn detach_excludes_the_flags_that_need_a_branch() {
         #[derive(clap::Parser)]
