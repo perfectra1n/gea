@@ -34,6 +34,8 @@ checks, it says so and exits 0: nothing stands in the merge's way.
 
 --watch polls until every check has finished, stopping at the first failure, and follows
 the pull request's head when someone pushes. It exits 8 if --timeout comes first.
+It waits while no check has reported, because CI registers a moment after a push, so
+on a repository with no CI it waits until --timeout: run it without --watch there.
 
   gea pr checks
   gea pr checks 42
