@@ -186,11 +186,6 @@ impl Cx {
         support::interact::edit_text(&self.editor.resolve(self.git.as_ref())?, initial, "md")
     }
 
-    /// A destructive action's confirmation. `--yes` skips it; a non-terminal requires it.
-    pub fn confirm(&self, what: &str, yes: bool) -> Result<()> {
-        support::confirm_action(self.can_prompt(), yes, what)
-    }
-
     /// Ask for one line of text, which `flag` supplies otherwise. Callers must check
     /// [`Cx::can_prompt`] first.
     pub fn ask(&self, flag: &str, message: &str) -> Result<String> {

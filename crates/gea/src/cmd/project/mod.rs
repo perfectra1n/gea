@@ -474,10 +474,9 @@ async fn cmd_delete(
     let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
-    crate::cmd::support::confirm_runtime(
-        rt,
-        a.yes.given(),
-        &format!("delete board {:?} and its columns", found.title),
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!("delete board {:?} and its columns", found.title)),
     )?;
     ops::delete(api, &scope, found.id).await?;
     emit.line(&format!("✓ deleted board {:?}", found.title))
@@ -555,10 +554,12 @@ async fn cmd_column(
                 .iter()
                 .find(|c| c.id == column_id)
                 .ok_or_else(|| usage("that column vanished from the board"))?;
-            crate::cmd::support::confirm_runtime(
-                rt,
-                a.yes.given(),
-                &format!("delete column {:?} from {:?}", a.column, board.title),
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
+                    "delete column {:?} from {:?}",
+                    a.column, board.title
+                )),
             )?;
             ops::delete_column(api, &scope, board.id, column).await?;
             emit.line(&format!("✓ deleted column {:?}", a.column))

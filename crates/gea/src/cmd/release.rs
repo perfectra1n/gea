@@ -577,15 +577,15 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    cx.confirm(
-        &format!(
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!(
             "Delete {} {} and its {} asset(s) from {}",
             kind(&release),
             release.tag_name,
             release.assets.len(),
             cx.repo()?
-        ),
-        a.yes.given(),
+        )),
     )?;
     cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
     if a.cleanup_tag {
@@ -600,7 +600,13 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     let asset = shared::asset_by_name(&release, &a.name)
         .ok_or_else(|| unknown_asset(&release, &a.name))?
         .clone();
-    cx.confirm(&format!("Delete asset {:?} from {}", asset.name, release.tag_name), a.yes.given())?;
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!(
+            "Delete asset {:?} from {}",
+            asset.name, release.tag_name
+        )),
+    )?;
     cx.api
         .repo()
         .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())

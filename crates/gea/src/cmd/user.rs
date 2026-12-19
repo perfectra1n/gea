@@ -428,7 +428,7 @@ fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> 
 }
 
 async fn ssh_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes.given(), &format!("delete SSH key {}", args.id))?;
+    support::confirm(args.yes, support::Action::Fragment(&format!("delete SSH key {}", args.id)))?;
     api.user().current_delete_key(args.id).await?;
     support::note(rt.term(), &format!("deleted SSH key {}", args.id));
     Ok(())
@@ -501,7 +501,7 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
 }
 
 async fn gpg_delete(rt: &Runtime, api: &Api, args: &KeyDeleteArgs) -> Result<()> {
-    support::confirm_runtime(rt, args.yes.given(), &format!("delete GPG key {}", args.id))?;
+    support::confirm(args.yes, support::Action::Fragment(&format!("delete GPG key {}", args.id)))?;
     api.user().current_delete_gpg_key(args.id).await?;
     support::note(rt.term(), &format!("deleted GPG key {}", args.id));
     Ok(())
@@ -609,10 +609,12 @@ async fn token_delete(
     args: &TokenDeleteArgs,
 ) -> Result<()> {
     let username = UserArg::resolve_or_me(args.username.as_ref(), api).await?;
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the token {} from {}'s account", args.token, username),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "delete the token {} from {}'s account",
+            args.token, username
+        )),
     )?;
     // Same fallback as `list`: the route may or may not accept a token depending on the instance.
     match api.user().delete_access_token(&username, &args.token).await {

@@ -372,7 +372,7 @@ async fn delete(api: &Api, emit: &mut Emit, args: &Delete) -> Result<()> {
     } else {
         format!("delete the account {username}")
     };
-    support::confirm_term(emit.term(), args.yes.given(), &what)?;
+    support::confirm(args.yes, support::Action::Fragment(&what))?;
 
     let q = gitea_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
     api.admin().delete_user(&username, &q).await?;

@@ -313,10 +313,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Delete(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("delete webhook {} on {}", a.id, target),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("delete webhook {} on {}", a.id, target)),
                 )?;
                 delete(&api, &target, a.id).await?;
                 emit.done(&format!("deleted webhook {}", a.id));

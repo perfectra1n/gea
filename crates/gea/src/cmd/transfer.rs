@@ -105,10 +105,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::Start(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("offer {slug} to {} — they must accept it", a.new_owner),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!(
+                        "offer {slug} to {} — they must accept it",
+                        a.new_owner
+                    )),
                 )?;
                 let body = TransferRepoOption {
                     new_owner: a.new_owner.clone(),
@@ -134,10 +136,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Accept(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("accept ownership of {slug}"),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("accept ownership of {slug}")),
                 )?;
                 let repo = api.repo().accept_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("accepted transfer of {slug} to {}", repo.full_name));
@@ -145,10 +146,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Reject(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("reject ownership of {slug}"),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("reject ownership of {slug}")),
                 )?;
                 let repo = api.repo().reject_repo_transfer(&slug.owner, &slug.name).await?;
                 emit.done(&format!("rejected transfer of {slug}; ownership unchanged"));

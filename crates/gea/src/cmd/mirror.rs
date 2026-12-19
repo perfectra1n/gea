@@ -37,7 +37,7 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
 use crate::args::{YesArg, duration};
-use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
@@ -297,10 +297,9 @@ fn go_interval(text: &str) -> Result<String> {
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> Result<()> {
-    porcelain::confirm(
-        rt,
-        &format!("Stop mirroring {slug} to {}?", args.remote),
-        args.yes.given(),
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!("Stop mirroring {slug} to {}?", args.remote)),
     )?;
     api.repo()
         .delete_push_mirror(&slug.owner, &slug.name, &args.remote)

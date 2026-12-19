@@ -32,7 +32,7 @@ use gitea_core::types::sha::abbreviate;
 use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 
 use crate::args::YesArg;
-use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::cmd::times::porcelain::{self, BodyOpts};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
@@ -452,10 +452,9 @@ async fn edit(
 }
 
 async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> Result<()> {
-    porcelain::confirm(
-        rt,
-        &format!("Delete the wiki page {:?} from {slug}?", args.page),
-        args.yes.given(),
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!("Delete the wiki page {:?} from {slug}?", args.page)),
     )?;
     api.repo()
         .delete_wiki_page(&slug.owner, &slug.name, &wire_name(&args.page))
