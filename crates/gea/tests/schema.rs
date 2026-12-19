@@ -9,25 +9,10 @@ use std::process::Command;
 
 /// Every porcelain leaf, as the inventory counts them.
 fn leaves() -> Vec<String> {
-    fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
-        let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
-        if children.peek().is_none() {
-            out.push(path);
-            return;
-        }
-        for sub in children {
-            collect(sub, format!("{path} {}", sub.get_name()), out);
-        }
-    }
-    let root = gea::cli::command();
-    let mut out = Vec::new();
-    for group in root.get_subcommands() {
-        if matches!(group.get_name(), "api" | "web" | "raw" | "help") {
-            continue;
-        }
-        collect(group, group.get_name().to_owned(), &mut out);
-    }
-    out
+    gea::cli::leaf_paths(&gea::cli::command())
+        .into_iter()
+        .filter(|l| !matches!(l.split(' ').next(), Some("api" | "web" | "raw" | "help")))
+        .collect()
 }
 
 /// A value clap accepts for an argument with these value names: `1` for most, since most are

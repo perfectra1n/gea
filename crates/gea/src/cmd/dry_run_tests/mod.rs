@@ -365,24 +365,8 @@ fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
 
 /// The porcelain leaves, as `porcelain_inventory.rs` counts them.
 fn porcelain_leaves() -> Vec<String> {
-    let root = crate::cli::command();
-    let mut out = Vec::new();
-    for group in root.get_subcommands() {
-        if matches!(group.get_name(), "api" | "web" | "raw") {
-            continue;
-        }
-        collect(group, group.get_name().to_owned(), &mut out);
-    }
-    out
-}
-
-fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
-    let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
-    if children.peek().is_none() {
-        out.push(path);
-        return;
-    }
-    for sub in children {
-        collect(sub, format!("{path} {}", sub.get_name()), out);
-    }
+    crate::cli::leaf_paths(&crate::cli::command())
+        .into_iter()
+        .filter(|l| !matches!(l.split(' ').next(), Some("api" | "web" | "raw")))
+        .collect()
 }

@@ -62,6 +62,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("branch protection list", FieldTable::Model(f::FIELDS_BRANCH_PROTECTION)),
     ("branch protection view", FieldTable::Model(f::FIELDS_BRANCH_PROTECTION)),
     ("branch view", FieldTable::Model(f::FIELDS_BRANCH)),
+    ("ci", FieldTable::Model(f::FIELDS_ACTION_WORKFLOW_RUN)),
     ("ci status", FieldTable::Model(f::FIELDS_ACTION_WORKFLOW_RUN)),
     ("commit compare", FieldTable::Model(f::FIELDS_COMPARE)),
     ("commit list", FieldTable::Model(f::FIELDS_COMMIT)),
