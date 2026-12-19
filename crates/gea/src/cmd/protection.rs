@@ -88,6 +88,9 @@ pub trait Rule {
     type Key: Clone + fmt::Display;
     /// The rule in the words a refusal uses.
     const NOUN: Noun;
+    /// The route segment under `repos/{owner}/{repo}` its rules live at, for the `gea api`
+    /// command an ambiguity names.
+    const ROUTE: &'static str;
     /// The pattern the rule protects.
     fn pattern(&self) -> &str;
     /// What the edit and delete routes take.
@@ -101,7 +104,9 @@ impl Rule for BranchProtection {
         many: "branch protection rules",
         called: "for",
         keys: "patterns",
+        field: "rule_name",
     };
+    const ROUTE: &'static str = "branch_protections";
 
     /// `rule_name`. The deprecated `branch_name` is not read: Gitea fills it with the same
     /// value, and rules made before rule names existed were migrated to one.
@@ -121,7 +126,9 @@ impl Rule for TagProtection {
         many: "tag protection rules",
         called: "for",
         keys: "patterns",
+        field: "name_pattern",
     };
+    const ROUTE: &'static str = "tag_protections";
 
     fn pattern(&self) -> &str {
         &self.name_pattern
@@ -132,11 +139,16 @@ impl Rule for TagProtection {
     }
 }
 
+/// `repos/{slug}/<route>`, where `slug`'s rules of kind `R` live.
+fn collection<R: Rule>(slug: &RepoSlug) -> String {
+    format!("repos/{slug}/{}", R::ROUTE)
+}
+
 /// The rule a typed name or pattern means: the rule whose pattern is exactly what was typed,
 /// else the one for exactly that name ([`RulePattern::exactly`]'s escaped form), so `unprotect
 /// 'feat{a,b}'` finds the rule `feat\{a,b\}` that `protect 'feat{a,b}'` made. `None` when there
 /// is neither. Two rules with the same pattern are refused, listing their keys.
-pub fn find<'a, R: Rule>(rules: &'a [R], typed: &str) -> Result<Option<&'a R>> {
+pub fn find<'a, R: Rule>(rules: &'a [R], typed: &str, slug: &RepoSlug) -> Result<Option<&'a R>> {
     let escaped = escape(typed);
     let mut tries = vec![typed];
     if escaped != typed {
@@ -147,9 +159,13 @@ pub fn find<'a, R: Rule>(rules: &'a [R], typed: &str) -> Result<Option<&'a R>> {
             Ok(rule) => return Ok(Some(rule)),
             Err(Miss::None { .. }) => {}
             Err(miss @ Miss::Ambiguous { .. }) => {
-                return Err(
-                    miss.into_error(R::NOUN, name, &"this repository", |r| r.key().to_string())
-                );
+                return Err(miss.into_error(
+                    R::NOUN,
+                    name,
+                    slug,
+                    &collection::<R>(slug),
+                    |r: &R| r.key().to_string(),
+                ));
             }
         }
     }
@@ -158,12 +174,13 @@ pub fn find<'a, R: Rule>(rules: &'a [R], typed: &str) -> Result<Option<&'a R>> {
 
 /// [`find`], with no rule a usage error that names `slug` and lists every pattern it has.
 pub fn require<'a, R: Rule>(rules: &'a [R], typed: &str, slug: &RepoSlug) -> Result<&'a R> {
-    find(rules, typed)?.ok_or_else(|| {
+    find(rules, typed, slug)?.ok_or_else(|| {
         Miss::<R>::None { known: rules.iter().map(Rule::pattern).collect() }.into_error(
             R::NOUN,
             typed,
             slug,
-            |r| r.key().to_string(),
+            &collection::<R>(slug),
+            |r: &R| r.key().to_string(),
         )
     })
 }
@@ -219,6 +236,11 @@ mod tests {
         BranchProtection { rule_name: rule_name.to_owned(), ..BranchProtection::default() }
     }
 
+    /// The repository the rules are looked up in.
+    fn slug() -> RepoSlug {
+        RepoSlug::new("o", "r")
+    }
+
     fn tag_rule(id: i64, pattern: &str) -> TagProtection {
         TagProtection { id, name_pattern: pattern.to_owned(), ..TagProtection::default() }
     }
@@ -244,19 +266,22 @@ mod tests {
     fn find_prefers_the_exact_pattern_then_the_escaped_form() {
         let rules = [branch_rule("feat{a,b}"), branch_rule(r"feat\{a,b\}")];
         // Typed as stored, the glob rule is the one meant.
-        assert_eq!(find(&rules, "feat{a,b}").unwrap().map(Rule::pattern), Some("feat{a,b}"));
+        assert_eq!(
+            find(&rules, "feat{a,b}", &slug()).unwrap().map(Rule::pattern),
+            Some("feat{a,b}")
+        );
         let only_escaped = [branch_rule(r"feat\{a,b\}")];
         assert_eq!(
-            find(&only_escaped, "feat{a,b}").unwrap().map(Rule::pattern),
+            find(&only_escaped, "feat{a,b}", &slug()).unwrap().map(Rule::pattern),
             Some(r"feat\{a,b\}")
         );
-        assert!(find(&only_escaped, "main").unwrap().is_none());
+        assert!(find(&only_escaped, "main", &slug()).unwrap().is_none());
     }
 
     #[test]
     fn find_reports_ambiguity_with_every_key() {
         let rules = [tag_rule(3, "v*"), tag_rule(9, "v*")];
-        let err = find(&rules, "v*").expect_err("two rules for one pattern");
+        let err = find(&rules, "v*", &slug()).expect_err("two rules for one pattern");
         assert_eq!(err.exit_code(), 2);
         let text = err.to_string();
         assert!(text.contains('3') && text.contains('9'), "{text}");

@@ -25,6 +25,7 @@ use crate::cli::{Cmd, Parsed};
 use crate::runtime::testing::{self, Seam};
 
 mod cases_actions;
+mod cases_git_objects;
 mod cases_issue_pr;
 mod cases_misc;
 mod cases_repo;
@@ -55,6 +56,7 @@ fn all_cases() -> Vec<&'static Case> {
         .chain(cases_repo::CASES)
         .chain(cases_actions::CASES)
         .chain(cases_misc::CASES)
+        .chain(cases_git_objects::CASES)
         .collect()
 }
 
