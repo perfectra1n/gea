@@ -10,12 +10,13 @@
 
 use std::fmt;
 
+use futures::StreamExt;
 use futures::TryStreamExt;
 use gitea_client::Api;
-use gitea_core::error::{Error, Result};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{LabelId, MilestoneId};
-use gitea_model::{Label, Milestone};
+use gitea_model::{Label, Milestone, Team};
 
 use super::usage;
 use crate::args::StateFilter;
@@ -325,6 +326,52 @@ fn milestone_title(milestone: &Milestone) -> &str {
     &milestone.title
 }
 
+// ------------------------------------------------------------------------------------ teams
+
+/// How many teams to walk when resolving a name. An organization with more than this many teams
+/// exists, but a name that is not in the first thousand is better reported as "not found" than
+/// paged for forever.
+const TEAM_SCAN: usize = 1000;
+
+/// An organization's teams, the first [`TEAM_SCAN`] of them.
+pub async fn teams(api: &Api, org: &str) -> Result<Vec<Team>> {
+    let q = gitea_client::query::OrgListTeamsQuery::default();
+    api.org().list_teams(org, &q).take(TEAM_SCAN).try_collect().await
+}
+
+/// The team of `org` called `name`, ignoring case: Gitea's own team names are display-cased
+/// (`Owners`) while people type `owners`. Of two teams differing only in case, the one typed
+/// exactly wins.
+///
+/// Every team write route takes a numeric id, which is why this exists.
+pub async fn team(api: &Api, org: &str, name: &str) -> Result<Team> {
+    let all = teams(api, org).await?;
+    pick(&all, name, |t| t.name.as_str(), Matching::IgnoreCase).cloned().map_err(
+        |miss| match miss {
+            // `ResourceNotFound` rather than a `Usage` string: it exits 5, and its renderer already
+            // knows to suggest `gea team list`.
+            Miss::None { .. } => Error::new(ErrorKind::ResourceNotFound {
+                kind: Resource::Team,
+                // The organization goes in the identifier: `slug` is a repository, and filling it
+                // with an organization's name printed `repository: acme  (found)`.
+                id: format!("{name} in {org}"),
+                slug: None,
+                // Discovered locally: there was no server reply to quote.
+                server_message: None,
+            }),
+            Miss::Ambiguous { hits } => usage(format!(
+                "organization {org} has {} teams named {name:?} ({}); type the name with its exact \
+             case — gea will not guess which you meant",
+                hits.len(),
+                hits.iter()
+                    .map(|t| format!("{} (id {})", t.name, t.id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +575,23 @@ mod tests {
         assert_eq!(err.to_string(), r#"o/r has no milestone titled "3.0"; it has: 1.0, 1.0, 2.0"#);
         let err = milestone_id(&api, &slug, "3.0", IdFallback::Accept).await.unwrap_err();
         assert_eq!(err.to_string(), "o/r has no milestone called \"3.0\".\nit has: 1.0, 1.0, 2.0");
+    }
+
+    // -------------------------------------------------------------------------------- teams
+
+    /// Two teams differing only in case resolve when one is typed exactly, and are refused
+    /// with both listed when neither is.
+    #[tokio::test]
+    async fn a_team_typed_in_neither_case_of_two_is_refused() {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/orgs/acme/teams", |c| {
+            testing::paged(c, r#"[{"id":1,"name":"Owners"},{"id":2,"name":"owners"}]"#)
+        });
+        let api = testing::api(std::sync::Arc::new(fake));
+        assert_eq!(team(&api, "acme", "owners").await.unwrap().id.get(), 2);
+        assert_eq!(team(&api, "acme", "Owners").await.unwrap().id.get(), 1);
+        let err = team(&api, "acme", "OWNERS").await.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("Owners (id 1), owners (id 2)"), "{err}");
     }
 }

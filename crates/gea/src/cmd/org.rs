@@ -377,7 +377,10 @@ async fn member_list(
 /// Add a member — which means adding them to a team.
 async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()> {
     let Some(team_name) = &args.team else {
-        let teams = crate::cmd::team::names(api, &args.org).await.unwrap_or_default();
+        let teams: Vec<String> = support::resolve::teams(api, &args.org)
+            .await
+            .map(|teams| teams.into_iter().map(|t| t.name).collect())
+            .unwrap_or_default();
         return Err(usage(format!(
             "organization membership requires joining a team. Select one with --team.{}",
             if teams.is_empty() {
@@ -387,7 +390,7 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
             }
         )));
     };
-    let team = crate::cmd::team::resolve(api, &args.org, team_name).await?;
+    let team = support::resolve::team(api, &args.org, team_name).await?;
     api.org().add_team_member(team.id.get(), &args.user).await?;
     support::note(
         rt.term(),
@@ -530,7 +533,8 @@ mod tests {
                 Canned::json(200, "[]"),
             ],
         ));
-        let names = crate::cmd::team::names(&api_for(fake), "acme").await.unwrap();
+        let teams = support::resolve::teams(&api_for(fake), "acme").await.unwrap();
+        let names: Vec<&str> = teams.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["Owners", "Dev"]);
     }
 

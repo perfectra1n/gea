@@ -6,7 +6,7 @@
 //! add someone to the `Dev` team by hand you first list `/orgs/{org}/teams`, find the id, and then
 //! use it — every single time.
 //!
-//! So the one thing this group really provides is [`resolve`]: a team *name* becomes its id, and a
+//! So the one thing this group really provides is [`resolve::team`]: a team *name* becomes its id, and a
 //! name that does not exist becomes an error listing the ones that do. Everything else follows from
 //! that.
 //!
@@ -30,7 +30,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Resource, Result};
+use gitea_core::error::Result;
 use gitea_core::types::{RepoSlug, same_name};
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
@@ -38,13 +38,9 @@ use std::collections::BTreeMap;
 use crate::args::{DefaultOwner, RepoArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::resolve;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
-
-/// How many teams to walk when resolving a name. An organization with more than this many teams
-/// exists, but a name that is not in the first thousand is better reported as "not found" than
-/// paged for forever.
-const RESOLVE_CAP: usize = 1000;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -238,45 +234,6 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 // -------------------------------------------------------------------------- name → id, once
 
-/// Find a team by name.
-///
-/// Case-insensitive, because Gitea's own team names are display-cased (`Owners`) while people
-/// type `owners`. An exact match wins over a case-insensitive one so that two teams differing only
-/// in case still resolve deterministically.
-///
-/// This is the function the whole group exists for: every write route below takes a numeric id.
-pub(crate) async fn resolve(api: &Api, org: &str, name: &str) -> Result<Team> {
-    let teams = all(api, org).await?;
-    if let Some(exact) = teams.iter().find(|t| t.name == name) {
-        return Ok(exact.clone());
-    }
-    if let Some(loose) = teams.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
-        return Ok(loose.clone());
-    }
-    // `ResourceNotFound` rather than a `Usage` string: it exits 5, and its renderer already knows
-    // to suggest `gea team list`.
-    Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: Resource::Team,
-        // The organization goes in the identifier: `slug` is a repository, and filling it with
-        // an organization's name printed `repository: acme  (found)`.
-        id: format!("{name} in {org}"),
-        slug: None,
-        // Discovered locally: there was no server reply to quote.
-        server_message: None,
-    }))
-}
-
-/// Every team in an organization, capped.
-async fn all(api: &Api, org: &str) -> Result<Vec<Team>> {
-    let q = query::OrgListTeamsQuery::default();
-    api.org().list_teams(org, &q).take(RESOLVE_CAP).try_collect().await
-}
-
-/// Team names, for an error message that lists the options.
-pub(crate) async fn names(api: &Api, org: &str) -> Result<Vec<String>> {
-    Ok(all(api, org).await?.into_iter().map(|t| t.name).collect())
-}
-
 // ------------------------------------------------------------------------------------- list
 
 async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
@@ -322,7 +279,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 }
 
 async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     detail(rt, globals, &team)
 }
 
@@ -381,7 +338,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
 }
 
 async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) -> Result<()> {
-    let current = resolve(api, &args.org, &args.team).await?;
+    let current = resolve::team(api, &args.org, &args.team).await?;
     // Gitea declares this one route's `{id}` as int32 where every other team route says int64.
     let id = i32::try_from(current.id.get()).map_err(|_| {
         gitea_core::error::usage(format!(
@@ -463,7 +420,7 @@ fn unit_names(team: &Team) -> String {
 }
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     support::confirm_runtime(
         rt,
         args.yes.given(),
@@ -477,7 +434,7 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 // ----------------------------------------------------------------------------------- members
 
 async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamMembersQuery::default();
     let members: Vec<User> = api
         .org()
@@ -502,7 +459,7 @@ async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamA
 }
 
 async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     if add {
         api.org().add_team_member(team.id.get(), &args.user).await?;
         support::note(rt.term(), &format!("added {} to {}", args.user, team.name));
@@ -516,7 +473,7 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 // ------------------------------------------------------------------------------ repositories
 
 async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamReposQuery::default();
     let repos: Vec<gitea_model::Repository> = api
         .org()
@@ -552,7 +509,7 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     let slug = args.repo.complete(rt.host(), api, DefaultOwner::Org(&args.org)).await?;
     in_org(&slug, &args.repo, &args.org)?;
     let (owner, name) = (slug.owner, slug.name);
-    let team = resolve(api, &args.org, &args.team).await?;
+    let team = resolve::team(api, &args.org, &args.team).await?;
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));
@@ -603,8 +560,8 @@ mod tests {
     ///
     /// `on_fn` keyed on `?page`, not a canned reply: a canned reply ignores the query and
     /// re-serves a full page for ever. With no `Link` header, no `x-total-count`, no empty page
-    /// and no short page, not one of the paginator's termination rules can fire, so [`all`]
-    /// walks until its `RESOLVE_CAP` of 1000 items — about 500 round trips through the fake,
+    /// and no short page, not one of the paginator's termination rules can fire, so
+    /// [`resolve::teams`] walks until its cap of 1000 items — about 500 round trips through the fake,
     /// yielding 500 duplicate copies of every team. The name lookups below still found the right
     /// team, so the bug was invisible; it is the same shape as the one `admin cron` was fixed
     /// for.
@@ -625,16 +582,16 @@ mod tests {
     #[tokio::test]
     async fn a_team_name_resolves_to_its_id() {
         let api = api_for(teams_fake());
-        assert_eq!(resolve(&api, "acme", "Dev").await.unwrap().id, TeamId::new(7));
+        assert_eq!(resolve::team(&api, "acme", "Dev").await.unwrap().id, TeamId::new(7));
         // Gitea's names are display-cased and people type lower case.
-        assert_eq!(resolve(&api, "acme", "dev").await.unwrap().id, TeamId::new(7));
+        assert_eq!(resolve::team(&api, "acme", "dev").await.unwrap().id, TeamId::new(7));
     }
 
     /// Bug this prevents: a mistyped team name producing a 404 from `/teams/0/members/x` — or
     /// worse, silently acting on whichever team happened to be first.
     #[tokio::test]
     async fn an_unknown_team_is_a_not_found_naming_the_org() {
-        let e = resolve(&api_for(teams_fake()), "acme", "Ops").await.unwrap_err();
+        let e = resolve::team(&api_for(teams_fake()), "acme", "Ops").await.unwrap_err();
         assert_eq!(e.exit_code(), 5, "{e}");
         assert!(e.to_string().contains("Ops"), "{e}");
         let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
@@ -751,11 +708,11 @@ mod tests {
                 .on("PUT".parse().unwrap(), "/api/v1/teams/7/members/ada", Canned::new(204)),
         );
         let api = api_for(fake.clone());
-        let team = resolve(&api, "acme", "Dev").await.unwrap();
+        let team = resolve::team(&api, "acme", "Dev").await.unwrap();
         api.org().add_team_member(team.id.get(), "ada").await.unwrap();
         assert_eq!(fake.calls().last().unwrap().path, "/api/v1/teams/7/members/ada");
 
-        // And the walk terminates on the empty second page rather than running to `RESOLVE_CAP`.
+        // And the walk terminates on the empty second page rather than running to its cap.
         // Against the static fixture this used to be ~1000 round trips serving 1000 copies of the
         // same team; the lookups still found it, which is why the waste was invisible.
         let listings = fake.calls().iter().filter(|c| c.path == "/api/v1/orgs/acme/teams").count();
