@@ -1,26 +1,7 @@
-//! Shared plumbing for the Gitea-native groups (`times`, `stopwatch`, `wiki`, `mirror`,
-//! `package`, `nodeinfo`): their cell formatting and their interaction helpers.
+//! Cell renderers for human tables and detail views.
 //!
-//! It lives under `times` for a mechanical reason that has since expired: `cmd/mod.rs` was frozen
-//! while several waves of work ran in parallel, so a neutral `cmd/support.rs` could not be
-//! declared. [`crate::cmd::support`] now exists and owns the genuinely common half — the output
-//! facade, the prompting gate, the `--output` writer, the test scaffolding — which this module
-//! delegates to.
-//!
-//! A destructive action confirms on a terminal and demands `--yes` otherwise. Never prompt when
-//! stdin is not a terminal: a command that blocks forever inside a CI job is worse than one that
-//! fails.
-
-use gitea_core::error::Result;
-
-use crate::runtime::Runtime;
-
-/// Everything general this module used to define now lives in [`crate::cmd::support`]; these
-/// re-exports keep the six groups' call sites reading the same while there is one
-/// implementation behind each name.
-pub use crate::cmd::support::{item_cap as item_limit, note, usage};
-
-// ------------------------------------------------------------------------------ human output
+//! Each keeps the blank form its commands have always printed (`-` here), so moving a renderer
+//! here never changes a column.
 
 /// `-` for an absent value, so a column never collapses.
 pub fn dash(s: &str) -> String {
@@ -55,34 +36,6 @@ pub fn when_in(t: Option<gitea_core::types::Timestamp>, tz: &jiff::tz::TimeZone)
             )
         }
         _ => "-".to_owned(),
-    }
-}
-
-// -------------------------------------------------------------------------------- interaction
-
-/// Ask for a secret, echoing nothing.
-pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
-    if !crate::cmd::support::can_prompt(rt) {
-        return Err(usage(format!("{question}; pass {flag}")));
-    }
-    use crate::cmd::support::interact::{Needed, secret};
-    secret(Needed::Flag(flag), question)
-}
-
-/// Test scaffolding shared by the seven groups' unit tests.
-///
-/// A `#[cfg(test)]` module rather than a `tests/` file, because everything worth testing here is
-/// crate-private: the renderers take `&Term` and the fetchers take `&Api`, and an integration test
-/// would only be able to reach them by widening their visibility for no other reason.
-#[cfg(test)]
-pub mod testing {
-    pub use crate::cmd::support::testing::{as_json, emitted, listed, method, one_page, term};
-
-    /// An `Api` over a fake transport, at the base this wave's snapshots name.
-    pub fn api(
-        fake: std::sync::Arc<gitea_core::http::transport::FakeTransport>,
-    ) -> gitea_client::Api {
-        crate::cmd::support::testing::api_at(crate::cmd::support::testing::EXAMPLE, fake)
     }
 }
 

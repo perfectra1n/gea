@@ -38,7 +38,6 @@ use gitea_model::{PushMirror, Repository};
 
 use crate::args::{YesArg, duration};
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
-use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -196,12 +195,12 @@ pub(crate) fn fill_list(t: &mut Table, mirrors: &[PushMirror]) {
     t.headers(["REMOTE", "ADDRESS", "INTERVAL", "ON COMMIT", "LAST SYNC", "ERROR"]);
     for m in mirrors {
         t.row([
-            porcelain::dash(&m.remote_name),
-            porcelain::dash(&m.remote_address),
-            porcelain::dash(&m.interval),
+            support::render::dash(&m.remote_name),
+            support::render::dash(&m.remote_address),
+            support::render::dash(&m.interval),
             if m.sync_on_commit { "yes".to_owned() } else { "no".to_owned() },
-            porcelain::when(m.last_update),
-            porcelain::dash(&first_line(&m.last_error)),
+            support::render::when(m.last_update),
+            support::render::dash(&first_line(&m.last_error)),
         ]);
     }
 }
@@ -216,7 +215,7 @@ async fn add(
     emit: &mut Emit,
 ) -> Result<()> {
     if let Some(warning) = credentials_in_address(&args.address) {
-        porcelain::note(rt.term(), &warning);
+        support::note(rt.term(), &warning);
     }
 
     let interval = match &args.interval {
@@ -224,7 +223,7 @@ async fn add(
         None => None,
     };
     let password = match (&args.username, &args.password) {
-        (Some(user), None) => Some(porcelain::ask_secret(
+        (Some(user), None) => Some(ask_secret(
             rt,
             &format!("Password or token for {user} on the remote"),
             "--password (or omit --username for an unauthenticated remote)",
@@ -242,14 +241,14 @@ async fn add(
     let mirror =
         api.repo().add_push_mirror(&slug.owner, &slug.name, &body).await.map_err(explain)?;
 
-    porcelain::note(
+    support::note(
         rt.term(),
         &format!(
             "Mirroring {slug} to {} as {}: all branches and tags (force push, like git push \
              --mirror), every {}",
-            porcelain::dash(&mirror.remote_address),
-            porcelain::dash(&mirror.remote_name),
-            porcelain::dash(&mirror.interval)
+            support::render::dash(&mirror.remote_address),
+            support::render::dash(&mirror.remote_name),
+            support::render::dash(&mirror.interval)
         ),
     );
     // The note above is the human's answer; the document is a machine's.
@@ -289,7 +288,7 @@ fn go_interval(text: &str) -> Result<String> {
         return Ok("0s".to_owned());
     }
     if seconds < 0 {
-        return Err(porcelain::usage("a mirror interval cannot be negative"));
+        return Err(support::usage("a mirror interval cannot be negative"));
     }
     Ok(format!("{}h{}m{}s", seconds / 3_600, seconds % 3_600 / 60, seconds % 60))
 }
@@ -305,7 +304,7 @@ async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> 
         .delete_push_mirror(&slug.owner, &slug.name, &args.remote)
         .await
         .map_err(|e| explain_named(e, &args.remote))?;
-    porcelain::note(rt.term(), &format!("Removed push mirror {}", args.remote));
+    support::note(rt.term(), &format!("Removed push mirror {}", args.remote));
     Ok(())
 }
 
@@ -321,29 +320,29 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
     let do_push = args.push || (!args.pull && has_push);
 
     if !do_pull && !do_push {
-        return Err(porcelain::usage(format!(
+        return Err(support::usage(format!(
             "{slug} has no mirrors to sync. Add a push mirror with `gea mirror add <address>`. Pull mirrors must be created with `gea repo create --mirror-from`."
         )));
     }
 
     if do_pull {
         if !repo.mirror {
-            return Err(porcelain::usage(format!(
+            return Err(support::usage(format!(
                 "{slug} is not a pull mirror. Pull mirroring must be enabled when creating the repository."
             )));
         }
         api.repo().mirror_sync(&slug.owner, &slug.name).await.map_err(explain)?;
-        porcelain::note(
+        support::note(
             rt.term(),
             &format!(
                 "Queued a pull-mirror sync of {slug} from {}",
-                porcelain::dash(&repo.original_url)
+                support::render::dash(&repo.original_url)
             ),
         );
     }
     if do_push {
         api.repo().push_mirror_sync(&slug.owner, &slug.name).await.map_err(explain)?;
-        porcelain::note(
+        support::note(
             rt.term(),
             &format!(
                 "Queued a push to all mirrors of {slug}. Check results with `gea mirror list`."
@@ -395,9 +394,9 @@ pub(crate) fn render_status(
     let _ = writeln!(o);
     if repo.mirror {
         let _ = writeln!(o, "pull mirror  (this repository is read-only)");
-        let _ = writeln!(o, "  from      {}", porcelain::dash(&repo.original_url));
-        let _ = writeln!(o, "  interval  {}", porcelain::dash(&repo.mirror_interval));
-        let _ = writeln!(o, "  last      {}", porcelain::when(repo.mirror_updated));
+        let _ = writeln!(o, "  from      {}", support::render::dash(&repo.original_url));
+        let _ = writeln!(o, "  interval  {}", support::render::dash(&repo.mirror_interval));
+        let _ = writeln!(o, "  last      {}", support::render::when(repo.mirror_updated));
     } else {
         let _ = writeln!(o, "pull mirror  none");
         let _ = writeln!(
@@ -414,11 +413,11 @@ pub(crate) fn render_status(
     let _ = writeln!(o, "push mirrors  {} (force push of every branch and tag)", mirrors.len());
     for m in mirrors {
         let _ = writeln!(o);
-        let _ = writeln!(o, "  {}", porcelain::dash(&m.remote_name));
-        let _ = writeln!(o, "    to        {}", porcelain::dash(&m.remote_address));
-        let _ = writeln!(o, "    interval  {}", porcelain::dash(&m.interval));
+        let _ = writeln!(o, "  {}", support::render::dash(&m.remote_name));
+        let _ = writeln!(o, "    to        {}", support::render::dash(&m.remote_address));
+        let _ = writeln!(o, "    interval  {}", support::render::dash(&m.interval));
         let _ = writeln!(o, "    on commit {}", if m.sync_on_commit { "yes" } else { "no" });
-        let _ = writeln!(o, "    last sync {}", porcelain::when(m.last_update));
+        let _ = writeln!(o, "    last sync {}", support::render::when(m.last_update));
         if !m.last_error.trim().is_empty() {
             let _ = writeln!(o, "    error     {}", first_line(&m.last_error));
         }
@@ -475,7 +474,7 @@ async fn status_state(
 
 async fn fetch(api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<Vec<PushMirror>> {
     let query = gitea_client::query::RepoListPushMirrorsQuery::default();
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
+    let take = support::item_cap(globals).unwrap_or(usize::MAX);
     let mut stream = api.repo().list_push_mirrors(&slug.owner, &slug.name, &query).take(take);
     let mut out = Vec::new();
     while let Some(item) = stream.next().await {
@@ -510,10 +509,19 @@ fn explain_named(e: Error, remote: &str) -> Error {
     }
 }
 
+/// Ask for a secret the flags did not carry, echoing nothing; with nobody to ask, a usage error
+/// saying which flag supplies it.
+fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
+    if !support::can_prompt(rt) {
+        return Err(support::usage(format!("{question}; pass {flag}")));
+    }
+    support::interact::secret(support::interact::Needed::Flag(flag), question)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
