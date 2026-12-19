@@ -131,7 +131,7 @@ fn matching<'a>(
         pr.head.as_ref().is_some_and(|h| !h.sha.is_empty() && h.sha == branch.tip)
             && !super::cleanup::protected(branch, pr)
     };
-    let open = |pr: &&PullRequest| PrState::from(*pr) == PrState::Open;
+    let open = |pr: &&PullRequest| PrState::from(*pr).is_open();
     let (opened, closed): (Vec<&PullRequest>, Vec<&PullRequest>) = prs.iter().partition(open);
     [opened, closed].into_iter().find_map(|group| {
         group.iter().copied().find(by_name).or_else(|| group.iter().copied().find(by_commit))
@@ -341,8 +341,12 @@ mod tests {
         ));
         let branch =
             LocalBranch { name: "patch-1".into(), tip: tip.into(), remote: None, upstream: None };
-        let prs = [closed, fork];
+        let mut prs = [closed, fork];
         let hit = matching(&RepoSlug::new("o", "r"), &branch, &prs).map(|p| p.number.get());
         assert_eq!(hit, Some(8));
+        // A draft is open too, and wins the same way.
+        prs[1].draft = true;
+        let hit = matching(&RepoSlug::new("o", "r"), &branch, &prs).map(|p| p.number.get());
+        assert_eq!(hit, Some(8), "an open draft by commit beats a closed one by name");
     }
 }
