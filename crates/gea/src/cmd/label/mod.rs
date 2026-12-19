@@ -678,14 +678,16 @@ fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> Str
 }
 
 /// The words a suggested `gea label` command needs to act on `scope` again, wherever it is
-/// pasted: ` --org X` for an organization's labels, ` --host <saved> -R owner/name` for a
+/// pasted: ` --host <saved> --org X` for an organization's labels, ` --host <saved> -R owner/name` for a
 /// repository's.
 fn scope_args(cx: &Cx, scope: &LabelScope) -> String {
     match scope {
         LabelScope::Repo(slug) => {
             format!(" --host {} -R {}", shell_word(cx.host()), shell_word(&slug.to_string()))
         }
-        LabelScope::Org(org) => format!(" --org {}", shell_word(org)),
+        LabelScope::Org(org) => {
+            format!(" --host {} --org {}", shell_word(cx.host()), shell_word(org))
+        }
     }
 }
 
@@ -971,7 +973,10 @@ mod tests {
             scope_args(&cx, &LabelScope::Repo(slug())),
             " --host git.example.org -R perf3ct/gea"
         );
-        assert_eq!(scope_args(&cx, &LabelScope::Org("my org".to_owned())), " --org 'my org'");
+        assert_eq!(
+            scope_args(&cx, &LabelScope::Org("my org".to_owned())),
+            " --host git.example.org --org 'my org'"
+        );
     }
 
     /// Two labels of the very same name cannot be told apart by `gea label edit` or `delete`, so
