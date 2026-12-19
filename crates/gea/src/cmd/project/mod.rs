@@ -423,7 +423,7 @@ async fn cmd_view(
 
     if a.web {
         // The server's own link to the board, so there is no second way to build the URL.
-        return support::open_web(rt, &found.html_url);
+        return support::Interact::of(rt).open(&found.html_url);
     }
 
     let board = ops::view(api, &scope, &found).await?;
