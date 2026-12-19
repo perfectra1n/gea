@@ -351,6 +351,12 @@ pub struct FailedRun {
     pub failed_jobs: Vec<String>,
     /// The run's web URL, when the API gave one.
     pub url: Option<String>,
+    /// Why the run counts as failed when its conclusion is not one gea can read (none at all, or
+    /// one this build does not know): a predicate, `finished with no conclusion, which is not a
+    /// pass …`. `None` for a run that failed outright. Such a run has no failed job for
+    /// `gea ci rerun` to rerun, so the advice for a commit whose every failing run is one of
+    /// these says why rather than suggesting a rerun.
+    pub unreadable: Option<String>,
 }
 
 impl FailedRun {
@@ -369,7 +375,16 @@ impl FailedRun {
             conclusion: conclusion.into(),
             failed_jobs,
             url: url.filter(|u| !u.trim().is_empty()),
+            unreadable: None,
         }
+    }
+
+    /// The same run, marked as one whose conclusion gea cannot read, for `reason`: see
+    /// [`FailedRun::unreadable`](Self::unreadable).
+    #[must_use]
+    pub fn unreadable(mut self, reason: impl Into<String>) -> Self {
+        self.unreadable = Some(reason.into());
+        self
     }
 }
 

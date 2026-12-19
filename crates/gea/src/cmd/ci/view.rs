@@ -11,7 +11,7 @@ use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::select;
 use super::target::Resolved;
-use crate::args::actions::unreadable_note;
+use crate::args::actions::{unreadable_note, unreadable_reason};
 use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{
     LOG_CONCURRENCY, diagnose_waiting, duration, fetch_jobs, outcome, workflow_file,
@@ -132,13 +132,7 @@ pub(crate) fn verdict(
             if v.run.verdict() == Verdict::Unreadable {
                 support::warn(&unreadable_note(v.run.id, &v.run.conclusion));
             }
-            FailedRun::new(
-                v.run.id,
-                workflow_file(&v.run.path),
-                v.run.conclusion.clone(),
-                v.failed_jobs.iter().map(|j| j.name.clone()).collect(),
-                Some(v.run.html_url.clone()),
-            )
+            failed_run(v.run, v.failed_jobs.iter().map(|j| j.name.clone()).collect())
         })
         .collect();
     let (target, sha) = (resolved.selector.clone(), resolved.sha.clone());
@@ -153,6 +147,23 @@ pub(crate) fn verdict(
         return Err(Error::new(ErrorKind::CiPending { slug, target, sha, pending }));
     }
     Ok(())
+}
+
+/// `run` as a [`FailedRun`] of a `gea ci` error, with the jobs of it that failed; a run whose
+/// conclusion cannot be read carries [`unreadable_reason`], so the advice can say why there is
+/// nothing in it to rerun.
+pub(crate) fn failed_run(run: &ActionWorkflowRun, failed_jobs: Vec<String>) -> FailedRun {
+    let failed = FailedRun::new(
+        run.id,
+        workflow_file(&run.path),
+        run.conclusion.clone(),
+        failed_jobs,
+        Some(run.html_url.clone()),
+    );
+    match run.verdict() {
+        Verdict::Unreadable => failed.unreadable(unreadable_reason(&run.conclusion)),
+        Verdict::Failed | Verdict::Pending | Verdict::Passed => failed,
+    }
 }
 
 /// What a run is called in the view: its workflow file, qualified just enough that two

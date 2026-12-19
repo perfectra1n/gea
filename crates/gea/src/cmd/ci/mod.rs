@@ -37,10 +37,11 @@ use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ActionWorkflowRun;
 
+use crate::args::actions::unreadable_reason;
 use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;
@@ -411,7 +412,7 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
         writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
         out.flush()?;
     }
-    if reruns.into_result()? == 0 {
+    if reruns.into_result(&resolved, advice_slug(&resolved, globals))? == 0 {
         support::warn(&format!(
             "no run failed for {} ({}); there is nothing to rerun",
             resolved.sha.short(),
@@ -430,15 +431,30 @@ pub(crate) struct Reruns {
     refused: Vec<Error>,
     /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
     withheld: Option<Error>,
+    /// The failed runs skipped because their conclusion cannot be read, so there is no failed job
+    /// in them to rerun; each was reported as it was skipped.
+    unreadable: Vec<FailedRun>,
 }
 
 impl Reruns {
     /// How many runs were rerun, or the first refusal once every run was tried (its own exit
     /// code: 1 for a run the server will not rerun), or the dry run's withheld write.
-    pub(crate) fn into_result(self) -> Result<usize> {
+    ///
+    /// Nothing rerun while a run of `resolved` that cannot be read counts as failed is the
+    /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `slug` as
+    /// [`advice_slug`]): a failure is still there, and rerunning did nothing about it.
+    pub(crate) fn into_result(self, resolved: &Resolved, slug: Option<RepoSlug>) -> Result<usize> {
         match (self.refused.into_iter().next(), self.withheld) {
             (Some(refused), _) => Err(refused),
             (None, Some(withheld)) => Err(withheld),
+            (None, None) if self.reran == 0 && !self.unreadable.is_empty() => {
+                Err(Error::new(ErrorKind::CiFailed {
+                    slug,
+                    target: resolved.selector.clone(),
+                    sha: resolved.sha.clone(),
+                    failed: self.unreadable,
+                }))
+            }
             (None, None) => Ok(self.reran),
         }
     }
@@ -449,7 +465,8 @@ impl Reruns {
 /// Only a [`Verdict::Failed`] run is rerun. A run that passed or
 /// is still going is not touched: rerunning a green workflow is not what "rerun CI" means, and
 /// Gitea refuses one that has not finished. Nor is one whose conclusion cannot be read: it
-/// counts as failed for the exit code, but there is no failed job in it to rerun. A rerun the
+/// counts as failed for the exit code, but there is no failed job in it to rerun, so it is
+/// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A rerun the
 /// server refuses for that run alone ([`refuses_only_this_run`]) is said and the next run is
 /// tried, so one refusal does not leave the rest unrerun; any other failure — a token refused, a
 /// permission missing, the connection gone — would fail every run alike, and is the answer at
@@ -460,9 +477,18 @@ pub(crate) async fn rerun_failed(
     selected: &[&ActionWorkflowRun],
     mut say: impl FnMut(&str),
 ) -> Result<Reruns> {
-    let mut reruns = Reruns { reran: 0, refused: Vec::new(), withheld: None };
-    for run in selected.iter().filter(|r| r.verdict() == Verdict::Failed) {
+    let mut reruns = Reruns { reran: 0, refused: Vec::new(), withheld: None, unreadable: vec![] };
+    for run in selected.iter().filter(|r| r.verdict().fails()) {
         let workflow = workflow_file(&run.path);
+        if run.verdict() == Verdict::Unreadable {
+            say(&format!(
+                "skipped {workflow} (run {}): it {}; there is no failed job in it to rerun",
+                run.id,
+                unreadable_reason(&run.conclusion)
+            ));
+            reruns.unreadable.push(view::failed_run(run, Vec::new()));
+            continue;
+        }
         match request_rerun(api, slug, run.id, Rerun::Failed).await {
             Ok(_) => {
                 say(&format!("reran failed jobs of {workflow} (run {})", run.id));

@@ -903,7 +903,7 @@ async fn rerun_hits_the_failed_jobs_route_for_failed_runs_only() {
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
             .await
             .expect("only refusals of single runs");
-    assert_eq!(reruns.into_result().unwrap(), 1);
+    assert_eq!(reruns.into_result(&resolved(None), None).unwrap(), 1);
     assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     assert_eq!(said, ["reran failed jobs of ci.yml (run 6442)"]);
 }
@@ -940,11 +940,73 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
         paths,
         [format!("{RUNS}/6442/rerun-failed-jobs"), format!("{RUNS}/6445/rerun-failed-jobs")]
     );
-    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said.len(), 4, "{said:?}");
     assert!(said[0].starts_with("could not rerun the failed jobs of ci.yml (run 6442): "));
     assert_eq!(said[1], "reran failed jobs of lint.yml (run 6445)");
-    let err = reruns.into_result().unwrap_err();
+    assert!(said[2].starts_with("skipped none.yml (run 6447): "), "{said:?}");
+    assert!(said[3].starts_with("skipped odd.yml (run 6446): "), "{said:?}");
+    let err = reruns.into_result(&resolved(None), None).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
+}
+
+/// Bug this prevents: `gea ci rerun` passing over a run whose conclusion it cannot read without a
+/// word and exiting 0 with "no run failed", while `gea ci` fails the same commit for that run and
+/// advises the rerun. The rerun says why it skips each such run, and when nothing could be rerun
+/// it fails as `gea ci` does, with advice that does not send the reader back to `ci rerun`.
+#[tokio::test]
+async fn a_run_rerun_cannot_read_is_said_and_fails_when_nothing_was_rerun() {
+    let runs =
+        vec![run(6446, "odd.yml", "completed", "stale"), run(6447, "none.yml", "completed", "")];
+    let selected = select(&runs, false, None);
+    let fake = Arc::new(testing::transport());
+    let mut said = Vec::new();
+    let reruns =
+        rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
+            .await
+            .expect("nothing was sent");
+    assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
+    assert_eq!(said.len(), 2, "{said:?}");
+    for (line, (file, id, conclusion)) in
+        said.iter().zip([("none.yml", 6447, ""), ("odd.yml", 6446, "stale")])
+    {
+        assert!(line.starts_with(&format!("skipped {file} (run {id}): ")), "{line}");
+        let reason = crate::args::actions::unreadable_reason(conclusion);
+        assert!(line.contains(&reason), "{line}");
+    }
+    let err = reruns.into_result(&resolved(Some("main")), None).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::CiFailed { failed, .. } = err.kind() else { panic!("{err:?}") };
+    assert!(failed.iter().all(|f| f.unreadable.is_some()), "{failed:?}");
+    let out = rendered(&err);
+    assert!(!out.contains("gea ci rerun"), "{out}");
+
+    // One run rerun beside them is a rerun that happened: the command succeeds.
+    let fake = Arc::new(on(
+        testing::transport(),
+        "POST",
+        &format!("{RUNS}/6442/rerun-failed-jobs"),
+        testing::empty(),
+    ));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6446, "odd.yml", "completed", "stale"),
+    ];
+    let selected = select(&runs, false, None);
+    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await.expect("sent");
+    assert_eq!(reruns.into_result(&resolved(Some("main")), None).unwrap(), 1);
+}
+
+/// `gea ci` names the reason in the advice too, so the two commands agree about such a run.
+#[test]
+fn ci_status_advice_explains_a_run_it_cannot_read_instead_of_a_rerun() {
+    let runs = [run(6446, "odd.yml", "completed", "stale")];
+    let views = red_views(&runs);
+    let err = view::verdict(&resolved(Some("main")), &views, None).unwrap_err();
+    let out = rendered(&err);
+    assert!(!out.contains("gea ci rerun"), "{out}");
+    // The advice is wrapped; the reason is read across its lines.
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains(&crate::args::actions::unreadable_reason("stale")), "{out}");
 }
 
 /// Bug this prevents: a refused token, a missing permission or a dead connection on the first

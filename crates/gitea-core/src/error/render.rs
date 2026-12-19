@@ -595,8 +595,13 @@ pub fn ci_args(target: Option<&str>, slug: Option<&RepoSlug>) -> String {
 }
 
 /// One `failed:` fact for [`ErrorKind::CiFailed`]: `ci.yml (run 6442): failure — jobs: a, b — url`.
+/// A run that finished with no conclusion at all says so, rather than ending in a bare `: `.
 fn failed_run_line(run: &FailedRun) -> String {
-    let mut line = format!("{} (run {}): {}", run.workflow, run.id, run.conclusion);
+    let conclusion = match run.conclusion.trim() {
+        "" => "no conclusion",
+        c => c,
+    };
+    let mut line = format!("{} (run {}): {conclusion}", run.workflow, run.id);
     if !run.failed_jobs.is_empty() {
         line.push_str(&format!(" — jobs: {}", run.failed_jobs.join(", ")));
     }
@@ -1506,18 +1511,34 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 let text = failed_run_line(run);
                 a = if i == 0 { a.fact("failed", text) } else { a.cont(text) };
             }
-            a.todo(Line::text("read the logs of the jobs that failed, then fix or rerun them."))
-                .todo(
-                    Line::step(1, format!("gea ci logs{args}"))
-                        .and_text("  (only the failed jobs)"),
+            // A run whose conclusion gea cannot read has no failed job to rerun, so when every
+            // failing run is one, `ci rerun` would do nothing: say why instead.
+            if !failed.is_empty() && failed.iter().all(|r| r.unreadable.is_some()) {
+                a = a.todo(Line::text(
+                    "no run here failed in a way gea can rerun: each counts as failed for a conclusion gea cannot read, and has no failed job.",
+                ));
+                for run in failed {
+                    let why = run.unreadable.as_deref().unwrap_or_default();
+                    a = a.todo(Line::text(format!("{} (run {}) {why}.", run.workflow, run.id)));
+                }
+                a.todo(
+                    Line::step(1, format!("gea ci logs{args} --all"))
+                        .and_text("  (every job's log)"),
                 )
-                .todo(
-                    Line::step(2, format!("gea ci rerun{args}"))
-                        .and_text("  (rerun only the failed jobs)"),
-                )
-                .todo(Line::note(
-                    "a failed CI run returns exit code 1, as gea pr checks does for a failed check.",
-                ))
+            } else {
+                a.todo(Line::text("read the logs of the jobs that failed, then fix or rerun them."))
+                    .todo(
+                        Line::step(1, format!("gea ci logs{args}"))
+                            .and_text("  (only the failed jobs)"),
+                    )
+                    .todo(
+                        Line::step(2, format!("gea ci rerun{args}"))
+                            .and_text("  (rerun only the failed jobs)"),
+                    )
+            }
+            .todo(Line::note(
+                "a failed CI run returns exit code 1, as gea pr checks does for a failed check.",
+            ))
         }
 
         CiPending { slug, target, sha, pending } => {
@@ -3365,6 +3386,41 @@ mod tests {
             },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: advice to `gea ci rerun` a commit whose every failing run finished
+    /// with no conclusion gea can read, where `ci rerun` has no failed job to rerun and does
+    /// nothing. The advice says why instead, naming each run; with one run that did fail beside
+    /// them, `ci rerun` is still the remedy for that one.
+    #[test]
+    fn snapshot_ci_failed_with_only_unreadable_runs_does_not_advise_a_rerun() {
+        let unreadable = |id: i64, file: &str, conclusion: &str| {
+            FailedRun::new(id, file, conclusion, vec![], None).unreadable(format!(
+                "finished with the conclusion {conclusion:?}, which is not a pass"
+            ))
+        };
+        let kind = |failed| ErrorKind::CiFailed {
+            slug: None,
+            target: Some("main".into()),
+            sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
+            failed,
+        };
+        let out = snap(
+            kind(vec![unreadable(6446, "odd.yml", "stale"), unreadable(6447, "none.yml", "")]),
+            RequestCtx::default(),
+        );
+        assert!(!out.contains("gea ci rerun"), "{out}");
+        assert!(out.contains("odd.yml (run 6446) finished with the conclusion \"stale\""), "{out}");
+        insta::assert_snapshot!(out);
+
+        let mixed = snap(
+            kind(vec![
+                FailedRun::new(6442, "ci.yml", "failure", vec![], None),
+                unreadable(6446, "odd.yml", "stale"),
+            ]),
+            RequestCtx::default(),
+        );
+        assert!(mixed.contains("gea ci rerun main"), "{mixed}");
     }
 
     /// "Here": `gea ci` with no positional. Bug this prevents: advice reading `gea ci logs  -R …`

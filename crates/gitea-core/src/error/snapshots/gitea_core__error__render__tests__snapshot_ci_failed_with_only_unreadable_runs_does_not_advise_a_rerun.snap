@@ -1,0 +1,19 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: out
+---
+error: 2 workflow runs failed for commit f36d1a7
+
+  commit: f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+  target: main
+  failed: odd.yml (run 6446): stale
+          none.yml (run 6447): no conclusion
+
+what to do:
+  no run here failed in a way gea can rerun: each counts as failed for a
+  conclusion gea cannot read, and has no failed job.
+  odd.yml (run 6446) finished with the conclusion "stale", which is not a pass.
+  none.yml (run 6447) finished with the conclusion "", which is not a pass.
+  1. gea ci logs main --all  (every job's log)
+  note: a failed CI run returns exit code 1, as gea pr checks does for a
+        failed check.
