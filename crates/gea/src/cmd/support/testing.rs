@@ -17,7 +17,7 @@ use gitea_core::http::transport::{Canned, RecordedCall};
 use gitea_core::http::{Auth, Client, FakeTransport, Request, RetryPolicy};
 use serde_json::Value;
 
-use super::emit::Emit;
+use super::emit::{Emit, FieldTable, Prepared, Sink};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
@@ -143,6 +143,28 @@ pub fn captured(
         body(&mut emit).expect("command body");
     }
     String::from_utf8(buf).expect("output is UTF-8")
+}
+
+/// Run `body` with a prepared and bound [`Emit`] for `table` over a buffer, and return what it
+/// wrote: what a command's output step prints, without the command around it.
+pub fn emitted(
+    globals: &GlobalOpts,
+    table: FieldTable,
+    term: &Term,
+    body: impl FnOnce(&mut Emit<'static>) -> gitea_core::Result<()>,
+) -> String {
+    let Prepared::Ready(emit) = Emit::prepare(globals, table).expect("output flags") else {
+        panic!("a bare --json is answered before any output step")
+    };
+    let buf = crate::output::capture::Buffer::default();
+    let mut emit = emit.bind(term).to(Sink::Buffer(buf.clone()));
+    body(&mut emit).expect("output step");
+    buf.text()
+}
+
+/// `value` the way `--json <select>` prints it, piped (so: compact, one line).
+pub fn as_json<T: serde::Serialize + ?Sized>(table: FieldTable, select: &str, value: &T) -> String {
+    emitted(&json_globals(select), table, &Term::piped(), |e| e.json(value))
 }
 
 /// A throwaway [`Request`] carrying the named method, so this module never names `http::Method`.
