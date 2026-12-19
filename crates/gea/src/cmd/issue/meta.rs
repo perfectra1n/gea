@@ -12,7 +12,7 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::error::Result;
 use gitea_core::error::render::Command;
-use gitea_core::types::ids::IssueIndex;
+use gitea_core::types::ids::{IssueIndex, ProjectId};
 use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::Issue;
 use serde::ser::SerializeMap;
@@ -155,7 +155,7 @@ impl RefEdit {
 /// `-p/--project` on `create`.
 #[derive(Debug, Default, ClapArgs)]
 pub struct ProjectsArg {
-    /// Put it on this project board, by title (or id): the repository's, or its owner's.
+    /// Put it on this project board, by title (or id:N): the repository's, or its owner's.
     /// Repeatable
     #[arg(short = 'p', long = "project", value_name = "TITLE")]
     pub projects: Vec<String>,
@@ -164,11 +164,11 @@ pub struct ProjectsArg {
 /// `--add-project` and `--remove-project` on `edit`.
 #[derive(Debug, Default, ClapArgs)]
 pub struct ProjectsEdit {
-    /// Put it on this project board, by title (or id). Repeatable
+    /// Put it on this project board, by title (or id:N). Repeatable
     #[arg(long, value_name = "TITLE")]
     pub add_project: Vec<String>,
 
-    /// Take it off this project board, by title (or id). Repeatable
+    /// Take it off this project board, by title (or id:N). Repeatable
     #[arg(long, value_name = "TITLE")]
     pub remove_project: Vec<String>,
 }
@@ -208,23 +208,34 @@ pub async fn find_boards(api: &Api, slug: &RepoSlug, titles: &[String]) -> Resul
 pub async fn find_saved_boards(
     api: &Api,
     slug: &RepoSlug,
-    titles: &[String],
+    ids: &[ProjectId],
 ) -> Result<Vec<Board>> {
-    if titles.is_empty() {
+    if ids.is_empty() {
         return Ok(Vec::new());
     }
     let known = project::IssueBoards::of(api, slug).await?;
-    let mut boards = Vec::with_capacity(titles.len());
-    for title in titles {
-        match known.lookup(title)? {
+    let mut boards = Vec::with_capacity(ids.len());
+    for &id in ids {
+        match known.by_id(id) {
             Some((scope, board)) => boards.push(Board { scope, board }),
-            None => support::warn(&format!(
-                "the draft's board {title:?} is no longer on {slug} or {}; skipping it",
-                slug.owner
-            )),
+            None => support::warn(&saved_board_skipped(id, slug, &known.unreadable())),
         }
     }
     Ok(boards)
+}
+
+/// The warning for a recovered draft's board `id` that was not found: gone, or, when a side's
+/// boards could not be read (`unread`, each with its reason), perhaps only out of sight.
+fn saved_board_skipped(id: ProjectId, slug: &RepoSlug, unread: &[String]) -> String {
+    if unread.is_empty() {
+        format!("the draft's board id:{id} is no longer on {slug} or {}; skipping it", slug.owner)
+    } else {
+        format!(
+            "the draft's board id:{id} was not found, and not every board could be read ({}); \
+             skipping it",
+            unread.join("; ")
+        )
+    }
 }
 
 impl ProjectsEdit {
@@ -234,7 +245,18 @@ impl ProjectsEdit {
             return Ok((Vec::new(), Vec::new()));
         }
         let known = project::IssueBoards::of(api, slug).await?;
-        Ok((found(&known, &self.add_project)?, found(&known, &self.remove_project)?))
+        let (add, remove) =
+            (found(&known, &self.add_project)?, found(&known, &self.remove_project)?);
+        // Two spellings of one board (a title and its `id:N`) on both sides: the flags cancel
+        // out, as the same value on both does.
+        if let Some(both) = add.iter().find(|a| remove.iter().any(|r| r.board.id == a.board.id)) {
+            return Err(support::usage(format!(
+                "board {:?} (id:{}) is in both --add-project and --remove-project; drop one",
+                both.title(),
+                both.board.id
+            )));
+        }
+        Ok((add, remove))
     }
 }
 
@@ -243,27 +265,6 @@ fn found(known: &project::IssueBoards, titles: &[String]) -> Result<Vec<Board>> 
         .iter()
         .map(|title| known.find(title).map(|(scope, board)| Board { scope, board }))
         .collect()
-}
-
-/// Put `issue` on each board of `add` and take it off each of `remove`.
-///
-/// `issue` is an issue or a pull request **as an issue** (`get_issue(pr.number)`): the card
-/// routes take an issue's database id, which for a pull request is not `PullRequest.id`. A board
-/// already holding it (or, for a removal, not holding it) is a note on stderr and no write.
-pub async fn apply_projects(
-    api: &Api,
-    term: &Term,
-    issue: &Issue,
-    add: &[Board],
-    remove: &[Board],
-) -> Result<()> {
-    for board in add {
-        place(api, term, issue, board).await?;
-    }
-    for board in remove {
-        unplace(api, term, issue, board).await?;
-    }
-    Ok(())
 }
 
 /// Put `issue` on `board`, in its default column; a note and no write when it is there already.
@@ -294,6 +295,31 @@ impl Board {
     pub fn title(&self) -> &str {
         &self.board.title
     }
+
+    /// The board's id, which a saved draft keeps.
+    pub fn id(&self) -> ProjectId {
+        self.board.id
+    }
+
+    /// `gea {group} edit {n} --add-project <id>` (or `--remove-project`), the command that
+    /// retries putting the issue on this board or taking it off. By id, which always finds the
+    /// board: its title may be on both the repository's boards and the owner's.
+    fn retry(&self, steps: &FollowUps, group: &str, n: IssueIndex, flag: BoardFlag) -> Command {
+        let flag = match flag {
+            BoardFlag::Add => "--add-project",
+            BoardFlag::Remove => "--remove-project",
+        };
+        steps
+            .gea(format_args!("{group} edit {n}"))
+            .flag_value(flag, &format!("id:{}", self.board.id))
+    }
+}
+
+/// Which way a board retry goes.
+#[derive(Debug, Clone, Copy)]
+enum BoardFlag {
+    Add,
+    Remove,
 }
 
 // --------------------------------------------------------------------------- dependencies
@@ -468,24 +494,6 @@ pub async fn check_links(api: &Api, slug: &RepoSlug, links: &[Link]) -> Result<(
     Ok(())
 }
 
-/// Write every one of `links` for `this`, saying each on stderr.
-pub async fn write_links(
-    api: &Api,
-    slug: &RepoSlug,
-    term: &Term,
-    this: IssueIndex,
-    links: &[Link],
-) -> Result<()> {
-    if links.is_empty() {
-        return Ok(());
-    }
-    let current = current_links(api, slug, this).await?;
-    for link in links {
-        write_link(api, slug, term, this, *link, &current).await?;
-    }
-    Ok(())
-}
-
 /// The numbers `links` adds dependencies on, as `(blocked by, blocks)`: what a draft saves.
 pub fn link_numbers(links: &[Link]) -> (Vec<IssueIndex>, Vec<IssueIndex>) {
     let of = |direction: Direction| {
@@ -593,7 +601,7 @@ pub async fn write_link(
     }
 }
 
-// ------------------------------------------------------------------------- after a create
+// ------------------------------------------------------------------ after a create or an edit
 
 /// What a create puts in place once the issue exists, found before it was created.
 #[derive(Debug, Clone, Copy)]
@@ -602,35 +610,119 @@ pub struct Extras<'a> {
     pub links: &'a [Link],
 }
 
+/// What an edit changes after its `PATCH`, found before anything was written.
+#[derive(Debug, Clone, Copy)]
+pub struct EditExtras<'a> {
+    pub add: &'a [Board],
+    pub remove: &'a [Board],
+    pub links: &'a [Link],
+}
+
+impl EditExtras<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty() && self.links.is_empty()
+    }
+
+    /// Leave every change to retry with its own `gea {group} edit {n}` command: a read they all
+    /// needed failed (recorded with [`FollowUps::fail`]).
+    pub fn skip(&self, steps: &mut FollowUps, group: &str, n: IssueIndex) {
+        let edit = |steps: &FollowUps| steps.gea(format_args!("{group} edit {n}"));
+        let boards = (self.add.iter().map(|b| (BoardFlag::Add, b)))
+            .chain(self.remove.iter().map(|b| (BoardFlag::Remove, b)));
+        let commands = boards
+            .map(|(flag, board)| board.retry(steps, group, n, flag))
+            .chain(self.links.iter().map(|link| edit(steps).flag(&link.flag())))
+            .collect::<Vec<_>>();
+        for command in commands {
+            steps.skip(command);
+        }
+    }
+}
+
+/// Where the steps after a write act: the client, the repository, the terminal for notes, and
+/// `issue` or `pr` for the commands that retry them.
+#[derive(Clone, Copy)]
+pub struct Steps<'a> {
+    pub api: &'a Api,
+    pub slug: &'a RepoSlug,
+    pub term: &'a Term,
+    pub group: &'a str,
+}
+
 /// The steps a create takes once `issue` exists: each board, then each dependency, every one
 /// recorded in `steps` with the `gea {group} edit` command that retries it. They are independent,
 /// so a failure does not stop the rest.
 pub async fn after_create(
     steps: &mut FollowUps,
-    api: &Api,
-    slug: &RepoSlug,
-    term: &Term,
-    group: &str,
+    at: Steps<'_>,
     issue: &Issue,
     Extras { boards, links }: Extras<'_>,
+) -> Result<()> {
+    put_on(steps, at, issue, boards).await?;
+    // A new issue has no dependencies yet, so there is nothing to read first.
+    record_links(steps, at, issue.number, links, &(Vec::new(), Vec::new())).await
+}
+
+/// The steps an edit takes after its `PATCH`: each board to join, each to leave, then each
+/// dependency, every one recorded in `steps` as [`after_create`] records them, so a failed one
+/// neither stops the rest nor hides that the edit was partly made.
+pub async fn after_edit(
+    steps: &mut FollowUps,
+    at: Steps<'_>,
+    issue: &Issue,
+    EditExtras { add, remove, links }: EditExtras<'_>,
+) -> Result<()> {
+    let n = issue.number;
+    put_on(steps, at, issue, add).await?;
+    for board in remove {
+        let title = board.title();
+        let retry = board.retry(steps, at.group, n, BoardFlag::Remove);
+        let result = unplace(at.api, at.term, issue, board).await;
+        steps.record(format!("take it off {title:?}"), retry, result)?;
+    }
+    if links.is_empty() {
+        return Ok(());
+    }
+    match current_links(at.api, at.slug, n).await {
+        Ok(current) => record_links(steps, at, n, links, &current).await,
+        Err(e) => {
+            // Without them no change can be told from a repeat; every one is left to retry.
+            steps.fail(format!("read #{n}'s dependencies"), e)?;
+            EditExtras { add: &[], remove: &[], links }.skip(steps, at.group, n);
+            Ok(())
+        }
+    }
+}
+
+/// Put `issue` on each of `boards`, each a step in `steps`.
+async fn put_on(
+    steps: &mut FollowUps,
+    at: Steps<'_>,
+    issue: &Issue,
+    boards: &[Board],
 ) -> Result<()> {
     let n = issue.number;
     for board in boards {
         let title = board.title();
-        steps.record(
-            format!("put it on {title:?}"),
-            Command::new(&format!("{group} edit {n}")).flag_value("--add-project", title),
-            place(api, term, issue, board).await,
-        )?;
+        let retry = board.retry(steps, at.group, n, BoardFlag::Add);
+        let result = place(at.api, at.term, issue, board).await;
+        steps.record(format!("put it on {title:?}"), retry, result)?;
     }
-    // A new issue has no dependencies yet, so there is nothing to read first.
-    let none = (Vec::new(), Vec::new());
+    Ok(())
+}
+
+/// Write each of `links` for `n`, given the dependencies it has now, each a step in `steps`.
+async fn record_links(
+    steps: &mut FollowUps,
+    at: Steps<'_>,
+    n: IssueIndex,
+    links: &[Link],
+    current: &(Vec<IssueIndex>, Vec<IssueIndex>),
+) -> Result<()> {
     for link in links {
-        steps.record(
-            link.describe(),
-            Command::new(&format!("{group} edit {n}")).flag(&link.flag()),
-            write_link(api, slug, term, n, *link, &none).await,
-        )?;
+        let retry = steps.gea(format_args!("{} edit {n} {}", at.group, link.flag()));
+        let result = write_link(at.api, at.slug, at.term, n, *link, current).await;
+        steps.record(link.describe(), retry, result)?;
     }
     Ok(())
 }
@@ -661,6 +753,49 @@ mod tests {
         assert_eq!(clear.change().as_deref(), Some(""));
     }
 
+    /// Bug this prevents: a recovered draft's board reported as "no longer there" when it is
+    /// only that one side's boards could not be read (a 403, the projects unit off); the
+    /// warning says which and why.
+    #[test]
+    fn a_saved_board_on_an_unreadable_side_says_so() {
+        let slug: RepoSlug = "o/r".parse().unwrap();
+        let id = ProjectId::new(9);
+        let gone = saved_board_skipped(id, &slug, &[]);
+        assert!(gone.contains("id:9") && gone.contains("no longer on o/r or o"), "{gone}");
+        let unread = ["o's boards could not be read: forbidden (HTTP 403)".to_owned()];
+        let hidden = saved_board_skipped(id, &slug, &unread);
+        assert!(!hidden.contains("no longer"), "{hidden}");
+        assert!(hidden.contains("id:9") && hidden.contains("forbidden (HTTP 403)"), "{hidden}");
+    }
+
+    /// Bug this prevents: a retry that names a board by a title that is on both the
+    /// repository's boards and its owner's, which the retry then refuses as ambiguous. A
+    /// printed command names the board by id, which always finds it.
+    #[test]
+    fn a_board_retry_names_the_board_by_id() {
+        let board = |id: i64, title: &str| Board {
+            scope: Scope::Org { name: "o".into(), host: String::new() },
+            board: ProjectRef {
+                id: gitea_core::types::ids::ProjectId::new(id),
+                title: title.into(),
+                closed: false,
+                card_type: None,
+                html_url: String::new(),
+            },
+        };
+        let mut steps = FollowUps::new("issue #5 was updated", None);
+        let (add, remove) = ([board(8, "Shared")], [board(4, "Shared")]);
+        EditExtras { add: &add, remove: &remove, links: &[] }.skip(&mut steps, "issue", 5.into());
+        let e = steps.finish().unwrap_err();
+        let gitea_core::ErrorKind::PartlyDone { retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["gea issue edit 5 --add-project id:8", "gea issue edit 5 --remove-project id:4"]
+        );
+    }
+
     mod boards {
         use std::sync::Arc;
 
@@ -673,7 +808,7 @@ mod tests {
         const ORG: &str = "/api/v1/orgs/o/projects";
 
         /// `o` is an organization. The repository has boards `Roadmap` (3) and `Shared` (4), the
-        /// organization `Shared` (8), `Org` (9) and `roadmap` (10). Board 3 has columns 30 (default) and 31, and
+        /// organization `Shared` (8), `Org` (9), `roadmap` (10) and `3` (11). Board 3 has columns 30 (default) and 31, and
         /// issue 1 (database id 101) sits in 31. Pull request 2 is issue id 102, pull id 902.
         fn forge() -> Arc<FakeTransport> {
             let issue = |n: i64, id: i64, pull: &str| {
@@ -700,7 +835,7 @@ mod tests {
                 "GET",
                 ORG,
                 t::one_page(
-                    r#"[{"id":8,"title":"Shared","state":"open"},{"id":9,"title":"Org","state":"open"},{"id":10,"title":"roadmap","state":"open"}]"#,
+                    r#"[{"id":8,"title":"Shared","state":"open"},{"id":9,"title":"Org","state":"open"},{"id":10,"title":"roadmap","state":"open"},{"id":11,"title":"3","state":"open"}]"#,
                 ),
             );
             let fake = t::on(
@@ -920,7 +1055,7 @@ mod tests {
                 t::checkout,
             );
             let e = result.unwrap_err().to_string();
-            assert!(e.contains("id 4") && e.contains("id 8") && e.contains("its id"), "{e}");
+            assert!(e.contains("id:4") && e.contains("id:8") && e.contains("id:N"), "{e}");
             assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
         }
 
@@ -941,6 +1076,64 @@ mod tests {
                 "{requests:?}"
             );
             assert!(!requests.iter().any(|r| r.contains("/projects/10")), "{requests:?}");
+        }
+
+        /// `id:N` is a board's id and nothing else; bare digits that are both a title and an id
+        /// are refused rather than guessed.
+        #[test]
+        fn id_prefix_is_an_id_and_bare_digits_on_both_are_refused() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--add-project", "id:9", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(writes(&fake), ["POST /api/v1/orgs/o/projects/9/columns/90/issues/101"]);
+
+            // `3` is the title of board 11 and the id of board 3.
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--add-project", "3", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("id:3") && e.contains("id:11"), "{e}");
+            assert!(writes(&fake).is_empty());
+
+            // `id:` with no such board is not found, never a title.
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--add-project", "id:77", "-R", "o/r"],
+                forge(),
+                t::checkout,
+            );
+            assert!(result.is_err());
+        }
+
+        /// Bug this prevents: `--add-project Org --remove-project id:9`, one board on both
+        /// sides, putting the issue on it and taking it off again. Refused before any write.
+        #[test]
+        fn one_board_on_both_sides_is_refused() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &[
+                    "issue",
+                    "edit",
+                    "1",
+                    "--add-project",
+                    "Org",
+                    "--remove-project",
+                    "id:9",
+                    "-R",
+                    "o/r",
+                ],
+                fake.clone(),
+                t::checkout,
+            );
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(writes(&fake).is_empty());
         }
 
         /// A board's id picks it whatever its title: the way out of two boards with one title.

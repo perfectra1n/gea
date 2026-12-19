@@ -22,7 +22,7 @@ use gitea_client::{Api, fields};
 use gitea_core::error::ErrorKind;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
+use gitea_core::types::ids::{CommentId, IssueIndex, LabelId, ProjectId};
 use gitea_model::{Comment, Issue};
 
 use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
@@ -127,9 +127,10 @@ struct Draft {
     deadline: Option<gitea_core::types::Timestamp>,
     #[serde(default)]
     issue_ref: Option<IssueRef>,
-    /// The project boards to put it on, by title.
+    /// The project boards to put it on, by id: a title may be renamed, or taken by another
+    /// board, before the draft is recovered.
     #[serde(default)]
-    projects: Vec<String>,
+    boards: Vec<ProjectId>,
     /// The dependencies to record once it exists.
     #[serde(default)]
     blocked_by: Vec<IssueIndex>,
@@ -159,7 +160,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // draft's, of which one that has gone since is skipped with a warning instead.
     let boards = match &saved {
         Some(saved) if a.projects.projects.is_empty() => {
-            meta::find_saved_boards(&cx.api, cx.repo()?, &saved.projects).await?
+            meta::find_saved_boards(&cx.api, cx.repo()?, &saved.boards).await?
         }
         Some(_) | None => meta::find_boards(&cx.api, cx.repo()?, &a.projects.projects).await?,
     };
@@ -181,7 +182,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     };
     let mut draft = compose(cx, a, saved).await?;
     // Kept in the draft, so a create that fails saves them for `--recover` too.
-    draft.projects = boards.iter().map(|b| b.title().to_owned()).collect();
+    draft.boards = boards.iter().map(meta::Board::id).collect();
     (draft.blocked_by, draft.blocks) = meta::link_numbers(&links);
     let body = create_option(cx, &draft).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
@@ -203,17 +204,11 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     };
     // The issue exists: the steps after it each run, and any that failed are reported together,
     // with the commands that finish the job, after the issue itself is shown.
-    let mut steps = FollowUps::new(format!("issue #{} was created", issue.number));
-    meta::after_create(
-        &mut steps,
-        &cx.api,
-        cx.repo()?,
-        &cx.term,
-        "issue",
-        &issue,
-        meta::Extras { boards: &boards, links: &links },
-    )
-    .await?;
+    let mut steps =
+        FollowUps::new(format!("issue #{} was created", issue.number), cx.carried.clone());
+    let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
+    meta::after_create(&mut steps, at, &issue, meta::Extras { boards: &boards, links: &links })
+        .await?;
     emit_issue(cx, &issue, "Created")?;
     steps.finish()
 }
@@ -847,17 +842,20 @@ async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let (issue, notes) = apply_edit(cx, a).await?;
+    let (issue, notes, steps) = apply_edit(cx, a).await?;
     for note in &notes {
         support::note(&cx.term, note);
     }
-    emit_issue(cx, &issue, "Updated")
+    emit_issue(cx, &issue, "Updated")?;
+    steps.finish()
 }
 
 /// The edit `a` asks for, written, and the issue as it is now with the notes about the edit (a
-/// `--remove-label` naming a label that is not attached). The notes come back only once the last
-/// write has gone through, so a failed edit never prints a note about a change it did not make.
-async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
+/// `--remove-label` naming a label that is not attached) and the steps after its `PATCH` (boards
+/// and dependencies), each recorded so a failed one is reported with what was done. The notes come
+/// back only once the `PATCH` has gone through, so a failed edit never prints a note about a
+/// change it did not make.
+async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, FollowUps)> {
     let assignees = validate_edit(a)?;
     // Every board is found before anything is written.
     let (add_boards, remove_boards) = a.projects.find(&cx.api, cx.repo()?).await?;
@@ -895,18 +893,24 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
 
     let notes = edit_labels(cx, a, &mut current).await?;
 
-    let mut issue = if patch.is_empty() {
-        shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?
+    let n = a.target.number;
+    let (mut issue, what) = if patch.is_empty() {
+        (shared::get_issue(&cx.api, cx.repo()?, n).await?, format!("issue #{n} was found"))
     } else {
-        shared::patch_issue(&cx.api, cx.repo()?, a.target.number, &patch).await?
+        (
+            shared::patch_issue(&cx.api, cx.repo()?, n, &patch).await?,
+            format!("issue #{n} was updated"),
+        )
     };
-    if !a.projects.is_empty() || !links.is_empty() {
-        meta::apply_projects(&cx.api, &cx.term, &issue, &add_boards, &remove_boards).await?;
-        meta::write_links(&cx.api, cx.repo()?, &cx.term, a.target.number, &links).await?;
+    let mut steps = FollowUps::new(what, cx.carried.clone());
+    let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
+    if !extras.is_empty() {
+        let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
+        meta::after_edit(&mut steps, at, &issue, extras).await?;
         // Neither is in the patch's answer; the issue is read again to show them.
-        issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
+        issue = shared::get_issue(&cx.api, cx.repo()?, n).await?;
     }
-    Ok((issue, notes))
+    Ok((issue, notes, steps))
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
@@ -1997,7 +2001,7 @@ mod tests {
     fn a_recovered_draft_keeps_its_boards_and_dependencies() {
         let saved = Draft {
             title: "t".into(),
-            projects: vec!["Roadmap".into()],
+            boards: vec![ProjectId::new(3)],
             blocked_by: vec![IssueIndex::new(7)],
             ..Draft::default()
         };
@@ -2005,7 +2009,7 @@ mod tests {
         let path = dir.path().join("draft.json");
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let path = path.display().to_string();
-
+        // The board is looked up by id before the issue exists; this server cannot list boards.
         // The board is looked up before the issue exists; this server has no boards to find.
         let fake = dependable();
         let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
@@ -2016,7 +2020,7 @@ mod tests {
         assert!(writes(&fake).is_empty(), "{requests:?}");
 
         // Without the board, the dependency is recorded once the issue exists.
-        let saved = Draft { projects: Vec::new(), ..saved };
+        let saved = Draft { boards: Vec::new(), ..saved };
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let fake = dependable();
         let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
@@ -2042,7 +2046,7 @@ mod tests {
     fn a_recovered_draft_skips_what_no_longer_exists() {
         let saved = Draft {
             title: "t".into(),
-            projects: vec!["Gone".into()],
+            boards: vec![ProjectId::new(77)],
             blocked_by: vec![IssueIndex::new(8), IssueIndex::new(7)],
             ..Draft::default()
         };
@@ -2089,6 +2093,55 @@ mod tests {
             assert!(result.is_err(), "{extra:?}");
             assert!(writes(&fake).is_empty(), "{extra:?}");
         }
+    }
+
+    /// Bug this prevents: a recovered draft putting the issue on the wrong board, or on none,
+    /// because the board it saved by title was renamed, or another got its title, since. The
+    /// draft saves the board's id, which still finds it.
+    #[test]
+    fn a_recovered_draft_finds_its_board_by_id_after_a_rename() {
+        let saved =
+            Draft { title: "t".into(), boards: vec![ProjectId::new(9)], ..Draft::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let org = "/api/v1/orgs/o/projects";
+        let fake = Arc::into_inner(dependable()).expect("one owner");
+        let fake =
+            testing::on(fake, "GET", "/api/v1/orgs/o", Canned::json(200, r#"{"username":"o"}"#));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/projects", testing::one_page("[]"));
+        let fake = testing::on(
+            fake,
+            "GET",
+            org,
+            testing::one_page(r#"[{"id":9,"title":"Renamed","state":"open"}]"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            &format!("{org}/9/columns"),
+            testing::one_page(r#"[{"id":90,"title":"Todo","default":true,"sorting":0}]"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            &format!("{org}/9/columns/90/issues"),
+            testing::one_page("[]"),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            &format!("{org}/9/columns/90/issues/0"),
+            testing::empty(),
+        ));
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), format!("POST {org}/9/columns/90/issues/0")]
+        );
     }
 
     /// Issues 1 and 7 with the dependency routes of 1 answering; 8 is missing.
@@ -2278,11 +2331,60 @@ mod tests {
         assert_eq!(e.exit_code(), 7, "{e:?}");
         let ErrorKind::PartlyDone { done, retry, .. } = e.kind() else { panic!("{:?}", e.kind()) };
         assert_eq!(done, &["record that it is blocked by #7"]);
+        // `-R` was given, so the retry names the repository and its host.
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["gea issue edit 1 --add-blocks 9 --host forge.test -R o/r"]
+        );
+        assert!(out.starts_with("Created issue #1"), "the issue is still shown: {out}");
+    }
+
+    /// Bug this prevents: an edit whose `PATCH` went through and whose dependency write then
+    /// failed exiting with only that error, as if nothing had changed. The steps after the
+    /// `PATCH` are reported as a create's are: what was done, what failed, what is left.
+    #[test]
+    fn a_failed_step_after_an_edit_is_partly_done_with_only_its_retry() {
+        let issue = |n: i64| {
+            Canned::json(200, format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#))
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/7", issue(7));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/dependencies",
+            issue(7),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--title", "New", "--add-blocks", "9", "--add-blocked-by", "7"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 7, "{e:?}");
+        let ErrorKind::PartlyDone { what, done, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["record that it is blocked by #7"]);
+        // The repository came from the checkout, where the retry will run again.
         assert_eq!(
             retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
             ["gea issue edit 1 --add-blocks 9"]
         );
-        assert!(out.starts_with("Created issue #1"), "the issue is still shown: {out}");
+        assert!(out.contains("#1"), "the issue is still shown: {out}");
     }
 
     /// One number on both sides of a pair, or the issue itself, is refused before any request.
@@ -2913,7 +3015,7 @@ mod tests {
         let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
         let fake = routes(Canned::json(200, patched));
         let mut working = cx(fake, &buf, &globals, Term::piped());
-        let (issue, notes) = apply_edit(&mut working, &args).await.expect("edited");
+        let (issue, notes, _) = apply_edit(&mut working, &args).await.expect("edited");
         assert_eq!(issue.title, "x");
         assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }

@@ -527,9 +527,9 @@ impl Side {
             Ok(hit) => Ok(Some((scope.clone(), hit.clone(), hit.title == title))),
             Err(Miss::None { .. }) => Ok(None),
             Err(Miss::Ambiguous { hits }) => Err(usage(format!(
-                "{} boards are called {title:?} (ids {}); pass its id instead",
+                "{} boards are called {title:?} ({}); pass id:N instead",
                 hits.len(),
-                hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+                hits.iter().map(|p| format!("id:{}", p.id)).collect::<Vec<_>>().join(", ")
             ))),
         }
     }
@@ -582,13 +582,7 @@ impl IssueBoards {
         match self.lookup(title)? {
             Some(hit) => Ok(hit),
             None => {
-                let unread: Vec<String> = [
-                    self.repo.unread(&format!("{slug}'s")),
-                    self.owner.unread(&format!("{}'s", slug.owner)),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
+                let unread = self.unread();
                 let mut message = format!(
                     "neither {slug} nor {} has a board called {title:?}; `gea project list` \
                      lists them",
@@ -606,20 +600,66 @@ impl IssueBoards {
     /// an error; a title on both sides that case does not settle is still refused.
     pub fn lookup(&self, title: &str) -> Result<Option<(Scope, ProjectRef)>> {
         let slug = &self.slug;
-        match (self.repo.titled(title)?, self.owner.titled(title)?) {
-            (Some((scope, hit, _)), None) | (None, Some((scope, hit, _))) => Ok(Some((scope, hit))),
-            (Some((scope, hit, true)), Some((_, _, false)))
-            | (Some((_, _, false)), Some((scope, hit, true))) => Ok(Some((scope, hit))),
-            (Some((_, here, _)), Some((_, there, _))) => Err(usage(format!(
-                "{title:?} is a board of {slug} (id {}) and of {} (id {}); pass its id instead",
-                here.id, slug.owner, there.id
-            ))),
-            (None, None) => Ok(title
+        // `id:N` is an id and nothing else.
+        if let Some(id) = title.trim().strip_prefix("id:") {
+            let id = id
                 .trim()
                 .parse::<ProjectId>()
-                .ok()
-                .and_then(|id| self.repo.with_id(id).or_else(|| self.owner.with_id(id)))),
+                .map_err(|_| usage(format!("{title:?} is not a board id; write it as id:12")))?;
+            return Ok(self.by_id(id));
         }
+        // Bare digits are a title first and an id only when no title has them; both at once
+        // are refused rather than guessed.
+        let by_id = title.trim().parse::<ProjectId>().ok().and_then(|id| self.by_id(id));
+        let titled = match (self.repo.titled(title)?, self.owner.titled(title)?) {
+            (Some((scope, hit, _)), None) | (None, Some((scope, hit, _))) => Some((scope, hit)),
+            (Some((scope, hit, true)), Some((_, _, false)))
+            | (Some((_, _, false)), Some((scope, hit, true))) => Some((scope, hit)),
+            (Some((_, here, _)), Some((_, there, _))) => {
+                return Err(usage(format!(
+                    "{title:?} is a board of {slug} (id:{}) and of {} (id:{}); pass id:N instead",
+                    here.id, slug.owner, there.id
+                )));
+            }
+            (None, None) => None,
+        };
+        match (titled, by_id) {
+            (Some((_, named)), Some((_, numbered))) if named.id != numbered.id => {
+                Err(usage(format!(
+                    "{title:?} is the title of board id:{} and the id of board {:?}; pass \
+                     id:{} or id:{} instead",
+                    named.id, numbered.title, numbered.id, named.id
+                )))
+            }
+            (Some(hit), _) | (None, Some(hit)) => Ok(Some(hit)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Why each side whose boards were not searched was not: unreadable (with the reason), or
+    /// another user's.
+    pub fn unread(&self) -> Vec<String> {
+        let slug = &self.slug;
+        [self.repo.unread(&format!("{slug}'s")), self.owner.unread(&format!("{}'s", slug.owner))]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Why each side whose boards could not be read was not, with the reason: the sides where a
+    /// board not found may still be. Another user's side, never searched on purpose, is not one.
+    pub fn unreadable(&self) -> Vec<String> {
+        let slug = &self.slug;
+        [(&self.repo, format!("{slug}'s")), (&self.owner, format!("{}'s", slug.owner))]
+            .into_iter()
+            .filter(|(side, _)| matches!(side, Side::Unreadable(_)))
+            .filter_map(|(side, whose)| side.unread(&whose))
+            .collect()
+    }
+
+    /// The board with id `id`, on either side.
+    pub fn by_id(&self, id: ProjectId) -> Option<(Scope, ProjectRef)> {
+        self.repo.with_id(id).or_else(|| self.owner.with_id(id))
     }
 }
 
@@ -731,6 +771,23 @@ fn not_found(msg: &str) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::project::model::Column;
+
+    /// Bug this prevents: a recovered draft's missing board said to be perhaps out of sight
+    /// because the owner is another user, whose boards are never searched on purpose. Only a
+    /// side that could not be read is a reason the board may still be there.
+    #[test]
+    fn only_an_unreadable_side_is_unreadable() {
+        let slug: RepoSlug = "o/r".parse().unwrap();
+        let boards = IssueBoards {
+            slug: slug.clone(),
+            repo: Side::Unreadable(usage("forbidden")),
+            owner: Side::Unwritable("o".into()),
+        };
+        let unreadable = boards.unreadable();
+        assert_eq!(unreadable.len(), 1, "{unreadable:?}");
+        assert!(unreadable[0].contains("forbidden"), "{unreadable:?}");
+        assert_eq!(boards.unread().len(), 2);
+    }
 
     fn board() -> Vec<Column> {
         ["Backlog", "To Do", "Doing", "Done"]
