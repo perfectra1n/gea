@@ -351,7 +351,25 @@ async fn status(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
-    report(rt, emit, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
+    let shown = Shown {
+        resolved: &resolved,
+        runs: &runs,
+        selected: &selected,
+        workflow: args.workflow.as_deref(),
+    };
+    report(rt, emit, globals, api, &shown).await
+}
+
+/// The runs a commit has, and which of them a status view shows.
+pub(crate) struct Shown<'a> {
+    /// The commit the runs belong to.
+    pub resolved: &'a Resolved,
+    /// Every run of that commit.
+    pub runs: &'a [ActionWorkflowRun],
+    /// The ones to show: a subset of `runs`.
+    pub selected: &'a [&'a ActionWorkflowRun],
+    /// The `--workflow` filter, when one was given.
+    pub workflow: Option<&'a str>,
 }
 
 /// Print the status view (or `--json`) for `selected`, and turn it into the exit code.
@@ -363,17 +381,14 @@ async fn status(
 /// `selected` that a newer one superseded is marked as such in the human view and ignored by
 /// both. An empty `selected` is success: a listing with nothing in it is not an error, and
 /// gating on "CI looked at this commit" is `gea ci watch`'s job.
-#[allow(clippy::too_many_arguments, reason = "the status view needs every one of them")]
 pub(crate) async fn report(
     rt: &Runtime,
     emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
-    resolved: &Resolved,
-    runs: &[ActionWorkflowRun],
-    selected: &[&ActionWorkflowRun],
-    workflow: Option<&str>,
+    shown: &Shown<'_>,
 ) -> Result<()> {
+    let Shown { resolved, runs, selected, workflow } = *shown;
     let machine = emit.machine();
     // The waiting diagnosis costs requests and only the human view prints it.
     let mut views = view::gather(api, &resolved.slug, selected, !machine).await?;
