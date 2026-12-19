@@ -79,13 +79,14 @@ fn value(rest: &str) -> Result<String, String> {
     Ok(bare.trim_end().to_owned())
 }
 
-/// After a closing quote only a comment may follow.
+/// After a closing quote only a comment may follow. The refusal never quotes the text: it is
+/// most likely the rest of a value quoted only in part, which may be a secret.
 fn trailing(after: &str) -> Result<(), String> {
     let after = after.trim();
     if after.is_empty() || after.starts_with('#') {
         Ok(())
     } else {
-        Err(format!("unexpected {after:?} after the closing quote"))
+        Err("unexpected text after the closing quote".to_owned())
     }
 }
 
@@ -123,5 +124,8 @@ EMPTY=
             let err = parse_dotenv(bad).unwrap_err();
             assert!(err.to_string().starts_with(line), "{bad:?}: {err}");
         }
+        // Bug this prevents: a value quoted only in part printing the rest of the secret.
+        let err = parse_dotenv("DB_PASSWORD='s3cr'et!x9\n").unwrap_err().to_string();
+        assert!(!err.contains("et!x9"), "{err}");
     }
 }
