@@ -332,7 +332,10 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     );
     let ask = PasswordAsk { user: &user, may_prompt: target.interactive, missing: &missing };
     let password = mint::password(&ask, Then::Write)?;
-    let token = mint_once_or_with_a_code(globals, target, &user, &password, &name, &scopes)?;
+    // `user` is the name signed in with, which may be an email address; the token is minted,
+    // and named in what follows, under the account's own login.
+    let (token, user) =
+        mint_once_or_with_a_code(globals, target, &user, &password, &name, &scopes)?;
 
     let verified =
         Verified { token: &token.sha1, scopes: scopes.as_slice().to_vec(), created: Some(&name) };
@@ -354,7 +357,8 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
 }
 
 /// [`mint::mint`], asking once for a two-factor code when the account needs one and `--otp`
-/// gave none.
+/// gave none. With the token, the account's login: Gitea signs in by login or email, but mints
+/// only at `/users/{login}/tokens`, so the login is asked of `GET /user` first.
 fn mint_once_or_with_a_code(
     globals: &GlobalOpts,
     target: &Target,
@@ -362,11 +366,13 @@ fn mint_once_or_with_a_code(
     password: &SecretString,
     name: &TokenName,
     scopes: &MintScopes,
-) -> Result<AccessToken> {
+) -> Result<(AccessToken, String)> {
     let attempt = |otp: Option<&str>| {
         crate::runtime::block_on_value(async {
             let client = mint::basic_client(&target.url, &target.connection, user, password, otp)?;
-            mint::mint(&client, user, name, scopes.as_slice()).await
+            let login = common::whoami(&client).await?.login;
+            let token = mint::mint(&client, &login, name, scopes.as_slice()).await?;
+            Ok::<_, gitea_core::Error>((token, login))
         })
     };
     let minted = match attempt(globals.otp.as_deref()) {

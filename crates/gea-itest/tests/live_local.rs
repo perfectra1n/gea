@@ -557,6 +557,28 @@ fn a_password_mints_a_working_scoped_token() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     login(&[], &format!("{password}\n")).assert_ok("a second --create-token login");
 
+    // Signed in by email, the token is minted at the account's login, which /users/{email}
+    // would not find, and saved under it.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let email = format!("{name}@example.invalid");
+    let by_email = gea_stdin(
+        inst,
+        &env,
+        &format!("{password}\n"),
+        &[
+            "auth",
+            "login",
+            "--host",
+            inst.base_url.as_str(),
+            "--with-password",
+            "--create-token",
+            "--login",
+            email.as_str(),
+        ],
+    );
+    by_email.assert_ok("gea auth login --create-token --login <email>");
+    by_email.assert_says(&format!("as {name}"));
+
     let wrong = login(&[], "not-the-password\n");
     assert_eq!(wrong.code, Some(4), "a wrong password: {}", wrong.stderr);
 
