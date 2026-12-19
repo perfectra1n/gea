@@ -188,3 +188,11 @@ And several groups have no GitHub counterpart to copy from, so their shape is `g
 `gh` has `--paginate` on `gh api` only; its lists take `-L` and nothing else. In `gea`, `--paginate` and `--limit` are global and every porcelain list honours them, so `gea issue list --paginate` shows the whole collection and `--limit N` stops after N, exactly as they do for `gea api`.
 
 `-w/--web` (and `gea browse`) opens a browser only when stdout is a terminal, and then detached, so `gea` returns at once. In a pipe it prints the URL instead: `gea pr view 42 --web | pbcopy` copies the address, and a script never starts a browser nobody is looking at.
+
+## 12. Releases: several at once, the latest by default, assets renamed
+
+- **`gea release delete v1 v2` and `gea release delete-asset v1 a.tgz b.tgz`** take several targets; `gh release delete` and `delete-asset` take one. Every target is checked before anything is deleted, so a typo in the second tag deletes nothing; then one confirmation names them all; then each is deleted in turn, and the command exits 1 naming each one that failed. Under `--json` several targets print one array. With one target the output and exit code are what they always were.
+- **`gea release view` and `gea release download` without a tag** use the latest published release (not a draft, not a prerelease), as `gh` does, and also say which on stderr. `upload`, `edit` and `delete` still need a tag.
+- **`gea release edit-asset <TAG> <NAME> --name NEW`** renames an asset; `gh` has no rename. A new name another asset already has is refused, because Gitea would accept the duplicate.
+- **`gea release list --order asc|desc`** reads every release and sorts by publish date before `-L` cuts the list. `gh release list --order` does the same for GitHub.
+- **`gea release edit --target REF`** sets the commit a draft's tag will be made from. A published release's tag already exists, so Gitea ignores it, and `gea` says so.
