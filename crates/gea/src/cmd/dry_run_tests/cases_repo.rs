@@ -24,6 +24,15 @@ const PROJECTS: &str =
     r#"[{"id":7,"title":"B","state":"open","html_url":"https://forge.test/o/r/projects/7"}]"#;
 const COLUMNS: &str = r#"[{"id":11,"title":"Todo","color":"","sorting":1,"default":true},{"id":12,"title":"Done","color":"","sorting":2,"default":false}]"#;
 
+/// [`BOARD`], with issue #4 in its `Todo` column.
+const BOARD_WITH_CARD: &[(&str, &str)] = &[
+    ("/api/v1/repos/o/r/projects", PROJECTS),
+    ("/api/v1/repos/o/r/projects/7/columns", COLUMNS),
+    ("/api/v1/repos/o/r/projects/7/columns/11/issues", r#"[{"id":4,"number":4}]"#),
+    ("/api/v1/repos/o/r/projects/7/columns/12/issues", "[]"),
+    ("/api/v1/repos/o/r/issues/4", ISSUE),
+];
+
 /// What every command that finds board `B` by title and then reads it needs.
 const BOARD: &[(&str, &str)] = &[
     ("/api/v1/repos/o/r/projects", PROJECTS),
@@ -153,7 +162,22 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // ------------------------------------------------------------------------- project
-    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["project", "create", "N", "-R", "o/r"], reads: BOARD, git: checkout },
+    Case {
+        argv: &["project", "create", "B", "--update-existing", "-R", "o/r"],
+        reads: BOARD,
+        git: checkout,
+    },
+    Case {
+        argv: &["project", "edit", "B", "--card-type", "text-only", "-R", "o/r"],
+        reads: BOARD,
+        git: checkout,
+    },
+    Case {
+        argv: &["project", "card", "remove", "4", "--project", "B", "-R", "o/r"],
+        reads: BOARD_WITH_CARD,
+        git: checkout,
+    },
     Case { argv: &["project", "close", "B", "-R", "o/r"], reads: BOARD, git: checkout },
     Case { argv: &["project", "reopen", "B", "-R", "o/r"], reads: BOARD, git: checkout },
     Case { argv: &["project", "delete", "B", "--yes", "-R", "o/r"], reads: BOARD, git: checkout },

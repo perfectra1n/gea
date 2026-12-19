@@ -2,17 +2,17 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-Close a board
+Close boards
 
-Usage: gea project close [OPTIONS] <TITLE>
+Usage: gea project close [OPTIONS] <TITLE>...
 
 Arguments:
-  <TITLE>
-          Board title
+  <TITLE>...
+          Board titles. All are checked before any is changed
 
 Options:
       --id <ID>
-          Pick by id, when a title is ambiguous
+          Pick by id, when a title is ambiguous. Only with one title
 
       --owner <ORG>
           An organisation or user's boards instead of the repository's

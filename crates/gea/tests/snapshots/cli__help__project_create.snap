@@ -32,6 +32,20 @@ Options:
           
           [default: none]
 
+      --card-type <TYPE>
+          How the board draws its cards
+
+          Possible values:
+          - text-only:       The issue's title only
+          - images-and-text: The title, and the first image attached to the issue (the web UI's
+            default)
+          
+          [default: images-and-text]
+
+      --update-existing
+          Update the board of this title if there is one (its description and card type), instead of
+          refusing
+
       --owner <ORG>
           An organisation or user's boards instead of the repository's
 

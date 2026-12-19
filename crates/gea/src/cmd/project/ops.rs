@@ -28,7 +28,7 @@ use gitea_model::{
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
 };
 
-use super::model::{Board, Card, Column, ProjectRef};
+use super::model::{Board, Card, CardType, Column, ProjectRef};
 use crate::args::{ColorEdit, StateFilter};
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::resolve::{Matching, Miss, pick};
@@ -179,7 +179,7 @@ pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board>
         )?;
         out.push(Column::new(column, issues.into_iter().map(Card::from).collect()));
     }
-    Ok(Board { id: board.id, title: board.title.clone(), columns: out })
+    Ok(Board { id: board.id, title: board.title.clone(), card_type: board.card_type, columns: out })
 }
 
 /// A column on a board, by title.
@@ -206,14 +206,13 @@ pub async fn create(
     title: &str,
     description: &str,
     template: &str,
+    card_type: CardType,
 ) -> Result<ProjectRef> {
-    // `images_and_text` matches what the web UI creates, so a board made here looks the same as
-    // one made by hand.
     let body = CreateProjectOption {
         title: title.to_owned(),
         description: Some(description.to_owned()),
         template_type: Some(template.to_owned()),
-        card_type: Some("images_and_text".to_owned()),
+        card_type: Some(card_type.as_gitea().to_owned()),
     };
     let made: gitea_model::Project =
         at!(api, scope, create_project / current_create_project(&body))?;
@@ -226,6 +225,40 @@ pub async fn set_state(api: &Api, scope: &Scope, id: ProjectId, closed: bool) ->
     let _: gitea_model::Project =
         at!(api, scope, edit_project / current_edit_project(id.get(), &body))?;
     Ok(())
+}
+
+/// The fields `project edit` (and `create --update-existing`) change; `None` leaves one alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectPatch {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub card_type: Option<CardType>,
+}
+
+impl ProjectPatch {
+    /// Whether there is anything to send.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Change a board's title, description or card type. The body is sparse, so its state and
+/// everything else stay as they are.
+pub async fn edit(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    patch: &ProjectPatch,
+) -> Result<ProjectRef> {
+    let body = EditProjectOption {
+        title: patch.title.clone(),
+        description: patch.description.clone(),
+        card_type: patch.card_type.map(|t| t.as_gitea().to_owned()),
+        state: None,
+    };
+    let edited: gitea_model::Project =
+        at!(api, scope, edit_project / current_edit_project(id.get(), &body))?;
+    Ok(edited.into())
 }
 
 pub async fn delete(api: &Api, scope: &Scope, id: ProjectId) -> Result<()> {
@@ -329,6 +362,28 @@ pub async fn move_card(
 ) -> Result<()> {
     let body = MoveProjectIssueOption { column_id: column.get(), sorting: None };
     at!(api, scope, move_project_issue / current_move_project_issue(id.get(), issue.get(), &body))
+}
+
+/// Take an issue off a board: out of `column`, which must be the one holding it.
+pub async fn remove_card(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    column: ColumnId,
+    issue: IssueId,
+) -> Result<()> {
+    let (id, column, issue) = (id.get(), column.get(), issue.get());
+    at!(
+        api,
+        scope,
+        remove_issue_from_project_column
+            / current_remove_issue_from_project_column(id, column, issue)
+    )
+}
+
+/// The column of `board` that holds `issue`, if it is on the board.
+pub fn column_holding(board: &Board, issue: IssueId) -> Option<ColumnId> {
+    board.columns.iter().find(|c| c.cards.iter().any(|card| card.id == issue)).map(|c| c.id)
 }
 
 /// The column an issue lands in when none is named: the board's default, as in the web UI.
