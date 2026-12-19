@@ -404,7 +404,7 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
         no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
         return Ok(());
     }
-    let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
+    let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await?;
     // The reruns that went through are worth watching even when another was refused.
     if reruns.reran > 0 {
         let mut out = support::writer(globals)?;
@@ -449,14 +449,17 @@ impl Reruns {
 /// Only a [`Verdict::Failed`] run is rerun. A run that passed or
 /// is still going is not touched: rerunning a green workflow is not what "rerun CI" means, and
 /// Gitea refuses one that has not finished. Nor is one whose conclusion cannot be read: it
-/// counts as failed for the exit code, but there is no failed job in it to rerun. A refused
-/// rerun is said and the next run is tried, so one refusal does not leave the rest unrerun.
+/// counts as failed for the exit code, but there is no failed job in it to rerun. A rerun the
+/// server refuses for that run alone ([`refuses_only_this_run`]) is said and the next run is
+/// tried, so one refusal does not leave the rest unrerun; any other failure — a token refused, a
+/// permission missing, the connection gone — would fail every run alike, and is the answer at
+/// once.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
     selected: &[&ActionWorkflowRun],
     mut say: impl FnMut(&str),
-) -> Reruns {
+) -> Result<Reruns> {
     let mut reruns = Reruns { reran: 0, refused: Vec::new(), withheld: None };
     for run in selected.iter().filter(|r| r.verdict() == Verdict::Failed) {
         let workflow = workflow_file(&run.path);
@@ -468,6 +471,7 @@ pub(crate) async fn rerun_failed(
             Err(e) if gitea_core::dry_run::withheld(&e) => {
                 reruns.withheld = reruns.withheld.or(Some(e));
             }
+            Err(e) if !refuses_only_this_run(&e) => return Err(e),
             Err(e) => {
                 say(&format!(
                     "could not rerun the failed jobs of {workflow} (run {}): {}",
@@ -478,7 +482,25 @@ pub(crate) async fn rerun_failed(
             }
         }
     }
-    reruns
+    Ok(reruns)
+}
+
+/// Whether `e` is the server refusing to rerun one run — it is not in a state to rerun, it is
+/// gone, the request about it was invalid — rather than refusing the caller or not being reached,
+/// which no other run would fare better against.
+fn refuses_only_this_run(e: &Error) -> bool {
+    match e.kind() {
+        ErrorKind::Conflict { .. }
+        | ErrorKind::StateConflict { .. }
+        | ErrorKind::Validation { .. }
+        | ErrorKind::ResourceNotFound { .. } => true,
+        ErrorKind::UnexpectedStatus { status, .. } => {
+            (400..500).contains(status) && !matches!(status, 401 | 403 | 407 | 429)
+        }
+        // Authentication and permission, transport, rate limits, the server failing, and
+        // anything a rerun's answer cannot otherwise be: the same for every run.
+        _ => false,
+    }
 }
 
 #[cfg(test)]

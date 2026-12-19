@@ -901,7 +901,8 @@ async fn rerun_hits_the_failed_jobs_route_for_failed_runs_only() {
     let mut said = Vec::new();
     let reruns =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
-            .await;
+            .await
+            .expect("only refusals of single runs");
     assert_eq!(reruns.into_result().unwrap(), 1);
     assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     assert_eq!(said, ["reran failed jobs of ci.yml (run 6442)"]);
@@ -931,7 +932,8 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
     let mut said = Vec::new();
     let reruns =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
-            .await;
+            .await
+            .expect("only refusals of single runs");
     assert_eq!(reruns.reran, 1);
     let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
     assert_eq!(
@@ -943,6 +945,43 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
     assert_eq!(said[1], "reran failed jobs of lint.yml (run 6445)");
     let err = reruns.into_result().unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
+}
+
+/// Bug this prevents: a refused token, a missing permission or a dead connection on the first
+/// rerun reported once per failed run, each request sent anyway against a server that had already
+/// said no to all of them. Only the server refusing that one run moves the loop on to the next;
+/// an auth or transport failure is the command's answer at once.
+#[tokio::test]
+async fn an_auth_failure_stops_the_reruns_at_once() {
+    for (status, body) in [
+        (401, r#"{"message":"token is required"}"#),
+        (403, r#"{"message":"forbidden"}"#),
+        (500, "{}"),
+    ] {
+        let fake = on(
+            testing::transport(),
+            "POST",
+            &format!("{RUNS}/6442/rerun-failed-jobs"),
+            Canned::json(status, body),
+        );
+        let fake =
+            Arc::new(on(fake, "POST", &format!("{RUNS}/6445/rerun-failed-jobs"), testing::empty()));
+        let runs = vec![
+            run(6442, "ci.yml", "completed", "failure"),
+            run(6445, "lint.yml", "completed", "cancelled"),
+        ];
+        let selected = select(&runs, false, None);
+        let mut said = Vec::new();
+        let err = rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| {
+            said.push(l.to_owned())
+        })
+        .await
+        .expect_err("stops at the first");
+        let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
+        assert_eq!(paths, [format!("{RUNS}/6442/rerun-failed-jobs")], "{status}");
+        assert!(said.is_empty(), "{status}: {said:?}");
+        assert_ne!(err.exit_code(), 0, "{status}");
+    }
 }
 
 #[test]
