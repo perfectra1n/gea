@@ -201,7 +201,7 @@ fn every_porcelain_leaf_is_classified() {
         }
         cases.push(leaf);
     }
-    let refused: Vec<&str> = crate::cmd::policy::DRY_RUN_REFUSED.iter().map(|(l, _)| *l).collect();
+    let refused: Vec<&str> = crate::cmd::policy::DRY_RUN_REFUSED.iter().map(|r| r.leaf).collect();
     for leaf in porcelain_leaves() {
         let reads = READ_ONLY.iter().any(|r| r.leaf == leaf);
         let n = usize::from(cases.contains(&leaf) && !reads)
@@ -287,7 +287,7 @@ fn long_of(leaf: &str, id: &str) -> String {
 /// Every refused leaf answers `--dry-run` with a usage error and touches nothing.
 #[test]
 fn every_refused_leaf_says_so_before_doing_anything() {
-    for (leaf, why) in crate::cmd::policy::DRY_RUN_REFUSED {
+    for &crate::cmd::policy::Refused { leaf, why, .. } in crate::cmd::policy::DRY_RUN_REFUSED {
         let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
         argv.extend(leaf.split(' ').map(Into::into));
         argv.extend(required_args(leaf));
@@ -302,6 +302,37 @@ fn every_refused_leaf_says_so_before_doing_anything() {
         assert_eq!(e.exit_code(), 2, "{leaf}");
         assert!(e.to_string().contains(why), "{leaf}: {e}");
     }
+}
+
+/// A refused leaf's exceptions (`browse -n`, `upgrade --check`) are reads: `--dry-run` takes
+/// them, and the one classification calls them reads.
+#[test]
+fn every_exception_to_a_refusal_is_a_read_a_dry_run_takes() {
+    use crate::cmd::policy::{DRY_RUN_REFUSED, Effect};
+    let mut problems = Vec::new();
+    for refused in DRY_RUN_REFUSED {
+        for id in refused.unless {
+            let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
+            argv.extend(refused.leaf.split(' ').map(Into::into));
+            argv.extend(required_args(refused.leaf));
+            argv.push(long_of(refused.leaf, id).into());
+            argv.push("--dry-run".into());
+            let parsed = match Parsed::from_argv(&argv) {
+                Ok(p) => p,
+                Err(e) => panic!("{argv:?} does not parse: {e:?}"),
+            };
+            let mut globals = parsed.globals();
+            let leaf = parsed.leaf_path();
+            if Effect::of(&leaf, parsed.leaf(), &globals) != Effect::ReadOnly {
+                problems.push(format!("{argv:?}: not classified as a read"));
+            }
+            if let Err(e) = crate::cli::start(&mut globals, &leaf, parsed.leaf()) {
+                problems.push(format!("{argv:?}: refused: {e}"));
+            }
+            crate::session::begin(&crate::global::GlobalOpts::default());
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// A placeholder for every argument `leaf` requires, so clap accepts the line and the refusal
@@ -333,7 +364,7 @@ fn porcelain_leaves() -> Vec<String> {
     let root = crate::cli::command();
     let mut out = Vec::new();
     for group in root.get_subcommands() {
-        if matches!(group.get_name(), "api" | "web" | "raw" | "help") {
+        if matches!(group.get_name(), "api" | "web" | "raw") {
             continue;
         }
         collect(group, group.get_name().to_owned(), &mut out);

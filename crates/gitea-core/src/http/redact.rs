@@ -99,14 +99,39 @@ pub struct BodyContext<'a> {
 }
 
 impl<'a> BodyContext<'a> {
-    /// For a body sent to `request_url`. An Actions secret (`…/actions/secrets/…`) is recognised
-    /// from the URL, so no caller has to remember to say so.
+    /// For a body sent to `request_url`. An Actions secret is recognised from the URL, so no
+    /// caller has to remember to say so (see [`is_actions_secret_route`]).
     pub fn for_request(request_url: &'a str) -> Self {
         Self {
             instance: authority(request_url),
-            data_is_secret: request_url.contains("/actions/secrets/"),
+            data_is_secret: is_actions_secret_route(request_url),
         }
     }
+}
+
+impl BodyContext<'_> {
+    /// `key` as the masking rule should read it: an Actions secret's payload sits under the
+    /// innocuous key `data`, in the API's JSON and in the web form alike.
+    fn key<'k>(&self, key: &'k str) -> &'k str {
+        if self.data_is_secret && key == "data" { "secret" } else { key }
+    }
+}
+
+/// Whether a URL or path addresses Actions secrets: path segments `actions` and `secrets`
+/// adjacent, anywhere in the path. By segment rather than by substring, so the API's
+/// `…/actions/secrets/NAME` and the web form's `…/settings/actions/secrets` (no trailing slash,
+/// perhaps a query) are both caught, and `…/actions/secrets-backup` is not.
+pub fn is_actions_secret_route(url: &str) -> bool {
+    let after_authority = match url.find("://") {
+        Some(i) => {
+            let rest = &url[i + 3..];
+            rest.find('/').map_or("", |j| &rest[j..])
+        }
+        None => url,
+    };
+    let path = after_authority.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segments.windows(2).any(|w| w[0] == "actions" && w[1] == "secrets")
 }
 
 /// The one rule for a value in a request body, whatever the encoding:
@@ -124,6 +149,7 @@ impl<'a> BodyContext<'a> {
 /// [`json_body`] applies it at every depth of a JSON document; [`body_pairs`] to form fields,
 /// whether `application/x-www-form-urlencoded` or multipart.
 pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
+    let key = cx.key(key);
     if is_sensitive_body_key(key) && !value.is_empty() {
         return MASK.to_owned();
     }
@@ -182,8 +208,7 @@ pub fn json_body(cx: BodyContext<'_>, value: &mut serde_json::Value) {
     match value {
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                // An Actions secret's payload sits under the innocuous key `data`.
-                let key = if cx.data_is_secret && key == "data" { "secret" } else { key.as_str() };
+                let key = cx.key(key);
                 match item {
                     Value::String(s) => *s = body_value(cx, key, s),
                     // A non-string under a secret key (a number PIN, a nested credential object)
@@ -356,6 +381,39 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: the secret's value printed by a dry run of the web form, which posts
+    /// to `…/settings/actions/secrets` with no trailing slash, because only the API's
+    /// `…/actions/secrets/NAME` was recognised.
+    #[test]
+    fn an_actions_secret_is_recognised_on_every_route() {
+        for url in [
+            "https://h/api/v1/repos/o/r/actions/secrets/TOKEN",
+            "https://h/api/v1/orgs/acme/actions/secrets/TOKEN?x=1",
+            "https://h/o/r/settings/actions/secrets",
+            "https://h/o/r/settings/actions/secrets/",
+            "https://h/org/acme/settings/actions/secrets?tab=1",
+            "/repos/o/r/actions/secrets/TOKEN",
+        ] {
+            assert!(is_actions_secret_route(url), "{url}");
+        }
+        for url in [
+            "https://h/o/r/settings/actions/variables",
+            "https://h/o/r/actions/secrets-backup",
+            "https://actions/secrets",
+        ] {
+            assert!(!is_actions_secret_route(url), "{url}");
+        }
+        let web = BodyContext::for_request("https://h/o/r/settings/actions/secrets");
+        let form = body_pairs(web, [("name", "TOKEN"), ("data", "the-secret")]);
+        assert_eq!(form[1].1, MASK, "the web form's value");
+        let mut api = serde_json::json!({"data": "the-secret"});
+        json_body(
+            BodyContext::for_request("https://h/api/v1/repos/o/r/actions/secrets/TOKEN"),
+            &mut api,
+        );
+        assert_eq!(api["data"], MASK, "the API PUT's value");
+    }
 
     /// Bug this prevents: `gea web POST user/settings/account -f old_password=… -f password=… -f
     /// retype=… --dry-run` printing all three, because only `password` was a known word and

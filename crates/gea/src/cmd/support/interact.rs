@@ -268,11 +268,10 @@ pub fn ask_with_help(
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
 /// shares.
 ///
-/// An editor the user asked for is not an unsolicited prompt, so neither a redirected stdout nor
-/// `GEA_PROMPT_DISABLED` stops it: like git and gh, gea runs it on the controlling terminal
-/// ([`Terminal`]), whatever stdin and stdout are, so `-e --json > out.json` works. A dry run of a
-/// write and `--no-input` do stop it (a dry run previews the command as typed), and so does the
-/// absence of any terminal to run it on.
+/// An editor the user asked for is not an unsolicited prompt, so neither a redirected stream nor
+/// `GEA_PROMPT_DISABLED` stops it, and neither does the lack of a terminal: a GUI editor
+/// (`code --wait`) needs none. Only a dry run of a write (which previews the command as typed)
+/// and `--no-input` do. Where the editor's streams go is [`editor_stdio`]'s question.
 pub fn editor_allowed() -> Result<()> {
     if crate::session::previews_writes() {
         return Err(usage(format!("an editor cannot be opened: {}", Why::DryRun)));
@@ -280,88 +279,150 @@ pub fn editor_allowed() -> Result<()> {
     if crate::session::no_input() {
         return Err(usage(format!("an editor cannot be opened: {}", Why::NoInput)));
     }
-    Terminal::controlling().map(drop)
+    Ok(())
 }
 
-/// The controlling terminal, opened for an editor's stdin, stdout and stderr: `/dev/tty` on Unix,
-/// `CONIN$`/`CONOUT$` on Windows. The editor draws there and reads keys there even when gea's own
-/// stdout is a pipe or a file — including when a JSON dry-run report has pointed it at stderr.
+/// Where an editor's stdin, stdout and stderr go.
 #[derive(Debug)]
-pub struct Terminal {
-    input: std::fs::File,
-    output: std::fs::File,
+enum EditorStdio {
+    /// gea's own.
+    Inherit,
+    /// The controlling terminal, opened for reading and writing.
+    Tty(std::fs::File),
 }
 
-impl Terminal {
-    #[cfg(unix)]
-    const PATHS: (&'static str, &'static str) = ("/dev/tty", "/dev/tty");
-    #[cfg(windows)]
-    const PATHS: (&'static str, &'static str) = ("CONIN$", "CONOUT$");
-    #[cfg(not(any(unix, windows)))]
-    const PATHS: (&'static str, &'static str) = ("", "");
-
-    /// The process's controlling terminal, or the usage error that says there is none.
-    pub fn controlling() -> Result<Self> {
-        let (input, output) = Self::PATHS;
-        Self::open(std::path::Path::new(input), std::path::Path::new(output))
+/// The one rule for an editor's streams:
+///
+/// 1. stdin **and** stdout are terminals: the editor inherits them. The common case, and the one
+///    that works on every platform, mintty included.
+/// 2. otherwise, on Unix, if `/dev/tty` opens: the editor runs on it, so `-e --json | jq` (or a
+///    JSON dry-run report, which points stdout at stderr) still gets a working editor.
+/// 3. otherwise — no terminal at all, or Windows with a redirected stream — the editor inherits
+///    gea's streams and runs anyway. A GUI editor needs no terminal, and refusing would break it.
+///
+/// No `CONIN$`/`CONOUT$` on Windows: under mintty those name a hidden console, and an editor
+/// drawn there is invisible.
+fn editor_stdio(
+    stdin_tty: bool,
+    stdout_tty: bool,
+    open_tty: impl FnOnce() -> Option<std::fs::File>,
+) -> EditorStdio {
+    if stdin_tty && stdout_tty {
+        return EditorStdio::Inherit;
     }
-
-    /// The terminal at these paths. Split from [`Terminal::controlling`] so a test can stand
-    /// files in for a terminal, and a path that does not exist for the lack of one.
-    fn open(input: &std::path::Path, output: &std::path::Path) -> Result<Self> {
-        let rw = |p: &std::path::Path| std::fs::OpenOptions::new().read(true).write(true).open(p);
-        let opened = rw(input).and_then(|i| rw(output).map(|o| (i, o)));
-        match opened {
-            Ok((input, output)) => Ok(Self { input, output }),
-            Err(e) => Err(usage(format!(
-                "an editor needs a terminal, and none could be opened ({e}); pass the text with \
-                 -b/--body or -F/--body-file instead"
-            ))),
-        }
+    if cfg!(unix)
+        && let Some(tty) = open_tty()
+    {
+        return EditorStdio::Tty(tty);
     }
+    EditorStdio::Inherit
+}
 
-    /// stdin from the terminal, stdout and stderr to it.
+fn controlling_tty() -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()
+}
+
+impl EditorStdio {
     fn attach(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
-        cmd.stdin(self.input.try_clone()?)
-            .stdout(self.output.try_clone()?)
-            .stderr(self.output.try_clone()?);
+        if let Self::Tty(tty) = self {
+            cmd.stdin(tty.try_clone()?).stdout(tty.try_clone()?).stderr(tty.try_clone()?);
+        }
         Ok(())
     }
+}
+
+/// The editor command for `file`, run the way git runs `core.editor`.
+///
+/// On Unix through the shell — `sh -c '<editor> "$@"' <editor> <file>` — so an editor value is
+/// what it would be in git: arguments, quoting, `~`, even a small pipeline. On Windows there is
+/// no `sh` to rely on, so the value is split by [`split_windows_command`], which honours double
+/// quotes only: a backslash is a path separator there, never an escape.
+fn editor_command(editor: &str, file: &std::path::Path) -> Result<std::process::Command> {
+    if editor.trim().is_empty() {
+        return Err(usage(
+            "no editor is configured; set GEA_EDITOR, or `gea config set editor <cmd>`; `gea help environment` lists the order",
+        ));
+    }
+    if cfg!(windows) {
+        let mut argv = split_windows_command(editor);
+        let program = argv.remove(0);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(argv).arg(file);
+        Ok(cmd)
+    } else {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(format!("{editor} \"$@\"")).arg(editor).arg(file);
+        Ok(cmd)
+    }
+}
+
+/// Split a Windows command line into words: whitespace separates them, and a double-quoted run
+/// keeps its spaces. Nothing else is special, a backslash least of all, so
+/// `"C:\Program Files\Microsoft VS Code\Code.exe" --wait` is the program and `--wait`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_windows_command(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in s.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
 }
 
 /// Run `command` on a private temporary file holding `seed`, and return what the user saved.
 ///
 /// The single editor launcher: `-e/--editor`, the editor fallbacks, `git-hook edit` and the
 /// `times` notes all come through here, so the rules above, the private temporary file, and the
-/// terminal the editor runs on cannot differ between them. `ext` gives the file a suffix so the
+/// streams the editor runs on cannot differ between them. `ext` gives the file a suffix so the
 /// editor picks the right syntax.
 pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
     editor_allowed()?;
-    edit_on(&Terminal::controlling()?, command, seed, ext)
+    let stdio = editor_stdio(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        controlling_tty,
+    );
+    edit_on(&stdio, command, seed, ext)
 }
 
-fn edit_on(terminal: &Terminal, command: &str, seed: &str, ext: &str) -> Result<String> {
-    let mut argv = crate::output::pager::split_command(command);
-    if argv.is_empty() {
-        return Err(usage(
-            "no editor is configured; set GEA_EDITOR, or `gea config set editor <cmd>`; `gea help environment` lists the order",
-        ));
-    }
-    let program = argv.remove(0);
+fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<String> {
     let path = super::fs::write_private(
         super::fs::Target::Fresh { prefix: "gea-edit", ext },
         seed.as_bytes(),
     )
     .map_err(|e| usage(format!("could not create a private file for the editor: {e}")))?;
-    let mut cmd = std::process::Command::new(&program);
-    cmd.args(&argv).arg(&path);
-    let status = terminal.attach(&mut cmd).and_then(|()| cmd.status());
+    let status = editor_command(command, &path).and_then(|mut cmd| {
+        stdio
+            .attach(&mut cmd)
+            .and_then(|()| cmd.status())
+            .map_err(|e| usage(format!("could not run the editor {command:?}: {e}")))
+    });
     let text = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
-    let status = status.map_err(|e| usage(format!("could not run the editor {program:?}: {e}")))?;
+    let status = status?;
     if !status.success() {
         return Err(usage(format!(
-            "the editor {program:?} exited with {status}; nothing was sent"
+            "the editor {command:?} exited with {status}; nothing was sent"
         )));
     }
     Ok(text?)
@@ -594,33 +655,69 @@ mod tests {
         assert!(!may_prompt_for(&config, None));
     }
 
-    /// Bug this prevents: an editor drawn into a pipe or a file — `-e --json > out.json`, or a
-    /// JSON dry-run report's stdout — instead of on the terminal. The editor's three streams are
-    /// the terminal's, whatever gea's own are; files stand in for the terminal here.
-    #[cfg(unix)]
+    /// The editor's streams, by the rule on [`editor_stdio`]: inherited when gea's own are a
+    /// terminal; the controlling terminal when they are not and one opens (on Unix); inherited
+    /// again, and the editor run regardless, when there is none.
     #[test]
-    fn the_editor_runs_on_the_terminal_not_on_gea_s_own_streams() {
-        let dir = tempfile::tempdir().unwrap();
-        let (input, output) = (dir.path().join("tty-in"), dir.path().join("tty-out"));
-        std::fs::write(&input, "typed\n").unwrap();
-        std::fs::write(&output, "").unwrap();
-        let terminal = Terminal::open(&input, &output).unwrap();
-        // The file to edit is `$0`: read a line from the terminal, save it, and draw on both
-        // the terminal's output streams.
-        let editor = r#"sh -c 'read line; printf %s "$line" >> "$0"; echo drawn; echo noise >&2'"#;
-        let text = edit_on(&terminal, editor, "seed ", "md").unwrap();
-        assert_eq!(text, "seed typed", "stdin came from the terminal");
-        assert_eq!(std::fs::read_to_string(&output).unwrap(), "drawn\nnoise\n");
+    fn the_editor_s_streams_follow_the_one_rule() {
+        let file = || tempfile::tempfile().ok();
+        assert!(matches!(editor_stdio(true, true, file), EditorStdio::Inherit));
+        let redirected = editor_stdio(true, false, file);
+        if cfg!(unix) {
+            assert!(matches!(redirected, EditorStdio::Tty(_)), "stdout piped: the terminal");
+        } else {
+            assert!(matches!(redirected, EditorStdio::Inherit), "never CONIN$/CONOUT$");
+        }
+        assert!(matches!(editor_stdio(false, false, || None), EditorStdio::Inherit), "no tty");
     }
 
-    /// No terminal to open is the one reason an editor the user asked for is refused, and the
-    /// refusal names the flags that work instead.
+    /// Bug this prevents: `-e --json | jq` drawing the editor into the pipe. With the terminal
+    /// chosen, all three of the editor's streams are it; a file stands in for the terminal.
+    #[cfg(unix)]
     #[test]
-    fn no_terminal_is_a_usage_error_naming_the_alternatives() {
-        let missing = std::path::Path::new("/nonexistent/gea-test/tty");
-        let e = Terminal::open(missing, missing).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("-b/--body"), "{e}");
+    fn an_editor_on_the_terminal_reads_and_draws_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let tty_path = dir.path().join("tty");
+        std::fs::write(&tty_path, "typed\n").unwrap();
+        let tty = std::fs::OpenOptions::new().read(true).append(true).open(&tty_path).unwrap();
+        let editor = r#"sh -c 'read line; printf %s "$line" >> "$0"; echo drawn; echo noise >&2'"#;
+        let text = edit_on(&EditorStdio::Tty(tty), editor, "seed ", "md").unwrap();
+        assert_eq!(text, "seed typed", "stdin came from the terminal");
+        assert_eq!(std::fs::read_to_string(&tty_path).unwrap(), "typed\ndrawn\nnoise\n");
+    }
+
+    /// An editor value is run as git runs it, through the shell: a program in a directory with
+    /// spaces, quoted, with arguments of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_editor_value_with_arguments_and_spaces_runs_as_git_would() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("my editors");
+        std::fs::create_dir(&bin).unwrap();
+        let script = bin.join("ed it");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s|' \"$@\" >> \"$3\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let editor = format!("'{}' --wait 'two words'", script.display());
+        let text = edit_on(&EditorStdio::Inherit, &editor, "", "md").unwrap();
+        let (args, file) = text.split_at(text.find("/").unwrap_or(0));
+        assert_eq!(args, "--wait|two words|", "{text}");
+        assert!(file.ends_with(".md|"), "the file last: {text}");
+    }
+
+    #[test]
+    fn a_windows_editor_value_keeps_its_backslashes_and_quoted_spaces() {
+        assert_eq!(
+            split_windows_command(r#""C:\Program Files\Microsoft VS Code\Code.exe" --wait"#),
+            [r"C:\Program Files\Microsoft VS Code\Code.exe", "--wait"]
+        );
+        assert_eq!(split_windows_command(r"notepad.exe"), ["notepad.exe"]);
+        assert_eq!(
+            split_windows_command(r#"C:\tools\ed.exe "a b" """#),
+            [r"C:\tools\ed.exe", "a b", ""]
+        );
     }
 
     /// Bug this prevents: a question helper that forgot the gate (`ask_yes_no` did) and so

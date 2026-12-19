@@ -274,15 +274,10 @@ impl Source {
             return Ok(Self::Text(support::editor::read_source(path, stdin)?));
         }
         if args.editor {
-            if support::interact::editor_allowed().is_ok() {
-                return Ok(Self::Editor);
-            }
-            // Kept separate from the message below so that `-e` in a pipe says why `-e` in
-            // particular could not work, rather than listing itself as the remedy.
-            return Err(support::usage(
-                "-e/--editor needs a terminal; pass -b/--body or -F/--body-file instead (`-F -` \
-                 reads stdin)",
-            ));
+            // The one rule for opening an editor: refused only for a dry run of a write or
+            // `--no-input`, each saying why.
+            support::interact::editor_allowed()?;
+            return Ok(Self::Editor);
         }
         if support::may_prompt() {
             return Ok(Self::Editor);
@@ -534,11 +529,14 @@ mod tests {
             assert!(e.to_string().contains(flag), "{e}");
         }
 
-        // `-e` in a pipe says why `-e` could not work, rather than offering itself as the fix.
+        // An explicit `-e` is honoured without a terminal (a GUI editor needs none), and refused
+        // only for the reasons every editor is, each naming itself.
         let args = Edit { hook: "update".into(), body: None, body_file: None, editor: true };
+        assert!(matches!(Source::read(&args, &mut std::io::empty()), Ok(Source::Editor)));
+        crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();
-        assert!(e.to_string().contains("needs a terminal"), "{e}");
-        assert!(!e.to_string().contains("or -e/--editor"), "{e}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert!(e.to_string().contains("--no-input"), "{e}");
     }
 
     /// Bug this prevents: an editor seeded with an empty buffer for an inactive hook, so the

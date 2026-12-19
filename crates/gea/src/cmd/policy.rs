@@ -10,7 +10,7 @@
 //!
 //! - It changes things only through the API or `git`: nothing to do here.
 //! - It changes something else — a file, `config.toml`, the keyring, a browser — add it to
-//!   [`DRY_RUN_REFUSED`] with the reason.
+//!   [`DRY_RUN_REFUSED`] with the reason, and any flag under which it only reads.
 //! - It is a list that drains through `support::page::Window`: add it to [`PAGED`].
 
 use clap::ArgMatches;
@@ -20,22 +20,45 @@ use gitea_core::error::Result;
 use super::support::usage;
 use crate::global::GlobalOpts;
 
-/// Leaves `--dry-run` refuses, and why: each changes something that is neither an HTTP request
-/// nor a `git` command, so neither seam that withholds writes can see it happen.
-pub const DRY_RUN_REFUSED: &[(&str, &str)] = &[
-    ("alias delete", "it edits your aliases in config.toml"),
-    ("alias import", "it edits your aliases in config.toml"),
-    ("alias set", "it edits your aliases in config.toml"),
-    ("auth git-credential", "it is a git credential helper; git runs it, not you"),
-    ("auth import", "it stores a credential"),
-    ("auth login", "it stores a credential"),
-    ("auth logout", "it removes a stored credential"),
-    ("auth switch", "it changes the active account in hosts.toml"),
-    ("browse", "it opens a browser"),
-    ("config set", "it edits config.toml"),
-    ("config unset", "it edits config.toml"),
-    ("release download", "it writes the assets to disk"),
-    ("upgrade", "it replaces the gea executable"),
+/// A leaf `--dry-run` refuses, and why: it changes something that is neither an HTTP request
+/// nor a `git` command, so neither seam that withholds writes can see it happen — unless one of
+/// `unless` (clap argument ids) is given, which makes it a read.
+#[derive(Debug, Clone, Copy)]
+pub struct Refused {
+    pub leaf: &'static str,
+    /// Flags under which the leaf only reads: `browse -n`, `upgrade --check`.
+    pub unless: &'static [&'static str],
+    pub why: &'static str,
+}
+
+impl Refused {
+    const fn always(leaf: &'static str, why: &'static str) -> Self {
+        Self { leaf, unless: &[], why }
+    }
+
+    /// Whether this refusal is lifted by one of its `unless` flags.
+    fn lifted(&self, matches: &ArgMatches) -> bool {
+        self.unless.iter().any(|id| given(matches, id))
+    }
+}
+
+/// Leaves `--dry-run` refuses. See [`Refused`].
+pub const DRY_RUN_REFUSED: &[Refused] = &[
+    Refused::always("alias delete", "it edits your aliases in config.toml"),
+    Refused::always("alias import", "it edits your aliases in config.toml"),
+    Refused::always("alias set", "it edits your aliases in config.toml"),
+    Refused::always("auth git-credential", "it is a git credential helper; git runs it, not you"),
+    Refused::always("auth import", "it stores a credential"),
+    Refused::always("auth login", "it stores a credential"),
+    Refused::always("auth logout", "it removes a stored credential"),
+    Refused::always("auth switch", "it changes the active account in hosts.toml"),
+    // `-n/--no-browser` only prints the URL.
+    Refused { leaf: "browse", unless: &["no_browser"], why: "it opens a browser" },
+    Refused::always("config set", "it edits config.toml"),
+    Refused::always("config unset", "it edits config.toml"),
+    Refused::always("release download", "it writes the assets to disk"),
+    // `--check` only asks GitHub for the newest release.
+    Refused { leaf: "upgrade", unless: &["check"], why: "it replaces the gea executable" },
 ];
 
 /// A per-command flag a global behaviour cannot coexist with.
@@ -131,6 +154,8 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("git-hook delete"),
     Reads::only("git-hook list"),
     Reads::only("git-hook view"),
+    // `gea help <topic>`: prints a page.
+    Reads::only("help"),
     Reads::only("issue depends list"),
     Reads::only("issue list"),
     Reads::only("issue view"),
@@ -234,10 +259,12 @@ impl Effect {
                 .ok()
                 .and_then(|a| crate::web::method(&a).ok()),
             _ => {
+                // A read, or a refused leaf whose flag makes it one (`browse -n`).
                 let reads = READ_ONLY
                     .iter()
                     .find(|r| r.leaf == leaf)
-                    .is_some_and(|r| !r.writes_with.iter().any(|id| given(matches, id)));
+                    .is_some_and(|r| !r.writes_with.iter().any(|id| given(matches, id)))
+                    || DRY_RUN_REFUSED.iter().any(|r| r.leaf == leaf && r.lifted(matches));
                 return if reads { Self::ReadOnly } else { Self::MayWrite };
             }
         };
@@ -263,9 +290,11 @@ pub const PAGED: &[&str] = &[
 /// Refuse what `globals` asks of `leaf` that it cannot do. Called once, before the command runs.
 pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<()> {
     if globals.dry_run {
-        if let Some((_, why)) = DRY_RUN_REFUSED.iter().find(|(l, _)| *l == leaf) {
+        if let Some(refused) = DRY_RUN_REFUSED.iter().find(|r| r.leaf == leaf && !r.lifted(matches))
+        {
             return Err(usage(format!(
-                "--dry-run cannot preview `gea {leaf}`: {why}. Run it without --dry-run."
+                "--dry-run cannot preview `gea {leaf}`: {}. Run it without --dry-run.",
+                refused.why
             )));
         }
         if let Some(flag) = DRY_RUN_REFUSED_FLAGS.iter().find(|f| f.applies_to(leaf, matches)) {
@@ -312,8 +341,8 @@ mod tests {
     fn every_refused_leaf_exists_in_the_tree() {
         let mut leaves = Vec::new();
         collect(&crate::cli::command(), String::new(), &mut leaves);
-        for (leaf, _) in DRY_RUN_REFUSED {
-            assert!(leaves.iter().any(|l| l == leaf), "{leaf} is not a command");
+        for refused in DRY_RUN_REFUSED {
+            assert!(leaves.iter().any(|l| l == refused.leaf), "{} is not a command", refused.leaf);
         }
         for leaf in PAGED {
             assert!(leaves.iter().any(|l| l == leaf), "{leaf} is not a command");
