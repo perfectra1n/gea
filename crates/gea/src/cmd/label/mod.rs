@@ -33,7 +33,7 @@ use crate::args::{DefaultOwner, RepoArg, SortOrder, YesArg};
 use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
-use crate::cmd::support::resolve::{self, LabelScope};
+use crate::cmd::support::resolve::{self, LabelScope, Matching, Miss};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{FileArg, Shape, value_file};
 use crate::global::GlobalOpts;
@@ -440,20 +440,24 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
     // Gitea would make a second label of the same name, which `-l bug` can then never tell
     // apart from the first, so the name is checked before the write.
     let existing = resolve::labels(&cx.api, scope).await?;
-    let taken: Vec<&Label> =
-        existing.iter().filter(|l| resolve::same_name_ci(&l.name, &a.name)).collect();
-    if taken.len() > 1 {
-        let names: Vec<String> =
-            taken.iter().map(|l| format!("{:?} (id {})", l.name, l.id)).collect();
-        return Err(support::usage(format!(
-            "{scope} already has {} labels called {:?} ignoring case: {}; rename or delete one \
-             with `gea label edit` or `gea label delete` first",
-            taken.len(),
-            a.name,
-            names.join(", ")
-        )));
-    }
-    if let Some(taken) = taken.first() {
+    // The rule every lookup by name follows: ignoring case, an exact match winning, ambiguous
+    // only when nothing matches exactly and several match ignoring case.
+    let taken = match resolve::pick(&existing, &a.name, |l| l.name.as_str(), Matching::IgnoreCase) {
+        Ok(label) => Some(label),
+        Err(Miss::None { .. }) => None,
+        Err(Miss::Ambiguous { hits }) => {
+            let names: Vec<String> =
+                hits.iter().map(|l| format!("{:?} (id {})", l.name, l.id)).collect();
+            return Err(support::usage(format!(
+                "{scope} already has {} labels called {:?} ignoring case: {}; rename or delete \
+                 one with `gea label edit` or `gea label delete` first",
+                hits.len(),
+                a.name,
+                names.join(", ")
+            )));
+        }
+    };
+    if let Some(taken) = taken {
         if !a.update_existing {
             return Err(support::usage(format!(
                 "{scope} already has a label called {:?}; pass --update-existing to update it, \
@@ -627,8 +631,12 @@ fn finish(
         Ok(report) => emit_report(cx, &report, headline),
         Err(stopped) => {
             let sync::Stopped { report, error } = *stopped;
-            if !report.touched().is_empty() {
-                emit_report(cx, &report, headline)?;
+            // The API error is the answer: a failure to also print what was done (a closed
+            // pipe) is said beside it, never in its place.
+            if !report.touched().is_empty()
+                && let Err(write) = emit_report(cx, &report, headline)
+            {
+                support::warn(&format!("the labels written could not be listed either: {write}"));
             }
             Err(error)
         }
@@ -636,29 +644,47 @@ fn finish(
 }
 
 /// What a sync did: the labels it wrote under machine output; for a human, `headline` with
-/// how many, and what it left alone. A dry run that withheld every write prints nothing: the
-/// preview is the answer, and "0 labels" or `[]` would misreport it.
+/// how many, and what it left alone.
+///
+/// A dry run that withheld every write has no labels to give: no `[]` and no "0 labels" (the
+/// preview is the answer), but what it left alone is still said, because a dry run is how
+/// someone finds that out before the real run.
 fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> String) -> Result<()> {
     let touched = report.touched();
-    if touched.is_empty() && report.withheld > 0 {
-        return Ok(());
-    }
-    cx.emit.one_text(&touched, |_| {
-        let mut text = format!("{}\n", headline(touched.len()));
-        let skipped = &report.skipped;
-        if !skipped.is_empty() {
-            // Three parts, not one pronoun: "they already exist" wants the subject form and
-            // "update them" the object form, so one substitution cannot serve both.
-            let (subject, verb, object) =
-                if skipped.len() == 1 { ("it", "exists", "it") } else { ("they", "exist", "them") };
-            text.push_str(&format!(
-                "Left {} alone because {subject} already {verb} (pass --update-existing to \
-                 update {object})\n",
-                skipped.join(", ")
-            ));
+    let previewed = touched.is_empty() && report.withheld > 0;
+    if previewed {
+        let left = left_alone(report);
+        if cx.emit.machine() || left.is_empty() {
+            return Ok(());
         }
-        text
-    })
+        return cx.emit.text(&left);
+    }
+    cx.emit.one_text(&touched, |_| format!("{}\n{}", headline(touched.len()), left_alone(report)))
+}
+
+/// The lines naming what a sync left alone, and why.
+fn left_alone(report: &SyncReport) -> String {
+    let mut text = String::new();
+    let skipped = &report.skipped;
+    if !skipped.is_empty() {
+        // Three parts, not one pronoun: "they already exist" wants the subject form and
+        // "update them" the object form, so one substitution cannot serve both.
+        let (subject, verb, object) =
+            if skipped.len() == 1 { ("it", "exists", "it") } else { ("they", "exist", "them") };
+        text.push_str(&format!(
+            "Left {} alone because {subject} already {verb} (pass --update-existing to update \
+             {object})\n",
+            skipped.join(", ")
+        ));
+    }
+    if !report.ambiguous.is_empty() {
+        text.push_str(&format!(
+            "Left {} alone because several labels have that name ignoring case, and none \
+             exactly\n",
+            report.ambiguous.join(", ")
+        ));
+    }
+    text
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1236,6 +1262,21 @@ mod tests {
         };
         let e = create(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap_err();
         assert!(e.to_string().contains("already has a label called \"Ärger\""), "{e}");
+    }
+
+    /// Bug this prevents: a dry run of an import saying nothing about the rows it would leave
+    /// alone, which is what a dry run is for.
+    #[test]
+    fn a_dry_run_still_names_what_it_leaves_alone() {
+        let report = SyncReport {
+            skipped: vec!["bug".to_owned()],
+            ambiguous: vec!["ops".to_owned()],
+            withheld: 1,
+            ..SyncReport::default()
+        };
+        let text = left_alone(&report);
+        assert!(text.contains("Left bug alone because it already exists"), "{text}");
+        assert!(text.contains("Left ops alone because several labels"), "{text}");
     }
 
     #[test]

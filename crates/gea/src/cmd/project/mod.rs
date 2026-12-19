@@ -24,7 +24,7 @@ use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 pub use model::{Board, Card, CardType, Column, ProjectRef};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
-use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
@@ -42,9 +42,10 @@ pub struct Args {
 const LONG_ABOUT: &str = "\
 Manage project boards (kanban).
 
-Boards are named by title, not by id, and an ambiguous title is refused
-rather than guessed. Closed boards are searched too, so closing one does
-not make it unreachable.
+Boards are named by title, not by id. Titles match ignoring case, an
+exact match winning; several that differ only in case, none exactly, are
+refused rather than guessed. Closed boards are searched too, so closing
+one does not make it unreachable.
 
 These use Gitea's projects API, which needs Gitea 28 or later, and an
 ordinary token: no web session is involved.
@@ -574,19 +575,14 @@ async fn cmd_create(
     // Titles are how every other verb finds a board, and Gitea would accept a second one with
     // the same title, which `--id` is then the only way to tell apart.
     let all = ops::list(api, &scope, StateFilter::All).await?;
-    let taken: Vec<&ProjectRef> = all.iter().filter(|b| same_name_ci(&b.title, &a.title)).collect();
-    if let [_, _, ..] = taken.as_slice() {
-        // Which one to update is a guess, and the rule here is never to guess a board.
-        let ids: Vec<String> = taken.iter().map(|b| b.id.to_string()).collect();
-        return Err(usage(format!(
-            "{} boards are called {:?} ignoring case (ids {}); change one with \
-             `gea project edit <TITLE> --id <ID>`",
-            taken.len(),
-            a.title,
-            ids.join(", ")
-        )));
-    }
-    if let Some(taken) = taken.first() {
+    // Which one to update would be a guess when several match and none exactly, and the rule
+    // here is never to guess a board.
+    let taken = match pick(&all, &a.title, |b| b.title.as_str(), Matching::IgnoreCase) {
+        Ok(board) => Some(board),
+        Err(Miss::None { .. }) => None,
+        Err(Miss::Ambiguous { hits }) => return Err(ops::ambiguous(&a.title, &hits)),
+    };
+    if let Some(taken) = taken {
         if !a.update_existing {
             return Err(usage(format!(
                 "there is already a board called {:?} (id {}); pass --update-existing to update \
@@ -641,16 +637,21 @@ async fn cmd_edit(
     }
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
     let all = ops::list(api, &scope, StateFilter::All).await?;
-    let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
-    // Boards are addressed by title, so a rename onto another board's title would make both
-    // reachable only by id.
-    if let Some(new) = &a.new_title
-        && let Some(other) = all.iter().find(|b| b.id != found.id && same_name_ci(&b.title, new))
-    {
-        return Err(usage(format!(
-            "board {} is already called {:?}; pick another title",
-            other.id, other.title
-        )));
+    let found = ops::find_in(&all, &a.name.title, a.name.id)?;
+    // Boards are addressed by title, so a rename onto a title another board answers to (by the
+    // lookup rule) would leave one of them reachable only by id.
+    if let Some(new) = &a.new_title {
+        let others: Vec<ProjectRef> = all.iter().filter(|b| b.id != found.id).cloned().collect();
+        match pick(&others, new, |b| b.title.as_str(), Matching::IgnoreCase) {
+            Err(Miss::None { .. }) => {}
+            Ok(other) => {
+                return Err(usage(format!(
+                    "board {} is already called {:?}; pick another title",
+                    other.id, other.title
+                )));
+            }
+            Err(Miss::Ambiguous { hits }) => return Err(ops::ambiguous(new, &hits)),
+        }
     }
     let edited = ops::edit(api, &scope, found.id, &patch).await?;
     emit.line(&format!("✓ updated board {:?}", edited.title))
@@ -1191,7 +1192,8 @@ mod tests {
     #[test]
     fn update_existing_refuses_an_ambiguous_title_and_an_empty_change() {
         use gitea_core::http::transport::Canned;
-        let boards = r#"[{"id":7,"title":"B","state":"open"},{"id":8,"title":"b","state":"open"}]"#;
+        let boards =
+            r#"[{"id":7,"title":"Plan","state":"open"},{"id":8,"title":"PLAN","state":"open"}]"#;
         let fake = testing::on(
             testing::transport(),
             "GET",
@@ -1200,16 +1202,38 @@ mod tests {
         );
         let fake = std::sync::Arc::new(fake.fallback(Canned::json(200, "{}")));
         let argv =
-            ["project", "create", "B", "--update-existing", "--description", "x", "-R", "o/r"];
+            ["project", "create", "plan", "--update-existing", "--description", "x", "-R", "o/r"];
         let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
         let e = result.unwrap_err();
-        assert!(e.to_string().contains("2 boards are called \"B\""), "{e}");
+        assert!(e.to_string().contains("2 boards are called \"plan\""), "{e}");
         assert!(writes(&fake).is_empty());
 
         let (result, _, fake) = run(&["project", "create", "B", "--update-existing"]);
         let e = result.unwrap_err();
         assert!(e.to_string().starts_with("nothing to change on board \"B\""), "{e}");
         assert!(writes(&fake).is_empty());
+    }
+
+    /// Titles match as every lookup does: ignoring case (`roadmap` finds `Roadmap`), an exact
+    /// match winning (`b` is `b`, not `B`), ambiguous only with no exact match.
+    #[test]
+    fn titles_match_ignoring_case_with_an_exact_match_winning() {
+        let board = |id, title: &str| ProjectRef {
+            id: ProjectId::new(id),
+            title: title.into(),
+            closed: false,
+            card_type: None,
+            html_url: String::new(),
+        };
+        let all = [board(1, "Roadmap"), board(2, "B"), board(3, "b")];
+        assert_eq!(ops::find_in(&all, "roadmap", None).unwrap().id, ProjectId::new(1));
+        assert_eq!(ops::find_in(&all, "b", None).unwrap().id, ProjectId::new(3));
+        assert_eq!(ops::find_in(&all, "B", None).unwrap().id, ProjectId::new(2));
+        let e = ops::find_in(&all, "nope", None).unwrap_err();
+        assert!(e.to_string().contains("no board"), "{e}");
+        let only_case = [board(4, "Ops"), board(5, "OPS")];
+        let e = ops::find_in(&only_case, "ops", None).unwrap_err();
+        assert!(e.to_string().contains("2 boards are called \"ops\""), "{e}");
     }
 
     /// `--from-template` builds a new board's columns; on an existing board it would do nothing,
