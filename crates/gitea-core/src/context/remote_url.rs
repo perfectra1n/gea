@@ -198,8 +198,11 @@ pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
         // Gitea's SSH paths never carry the subpath, so for an SSH remote a "subpath" that
         // leaves no `owner/name` behind was the owner: `git@example.org:gitea/tea` is the
         // repository tea of the owner gitea on the install at example.org/gitea.
+        // Only when it is the one install saved on that host: with a root install beside it,
+        // `gitea/tea` may as well be the root's, and nothing says which.
+        let alone = known.iter().filter(|t| url.matches(t.key)).count() == 1;
         return match repo_path(host, &segments[skip..]) {
-            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 => {
+            Resolution::NotARepoPath { .. } if url.is_ssh_like() && skip > 0 && alone => {
                 repo_path(host, &segments)
             }
             found => found,
@@ -629,6 +632,12 @@ mod tests {
             matched(resolve("git@example.org:gitea/tea.git", &known)),
             ("example.org/gitea".to_owned(), "gitea/tea".to_owned())
         );
+        // Not with a root install beside it: either could be meant.
+        let beside = [key("https://example.org/gitea"), key("https://example.org")];
+        assert!(!matches!(
+            resolve("git@example.org:gitea/tea.git", &plain(&beside)),
+            Resolution::Matched { .. }
+        ));
         // An HTTPS remote still has to carry the subpath.
         assert!(!matches!(
             resolve("https://example.org/owner/repo", &known),
