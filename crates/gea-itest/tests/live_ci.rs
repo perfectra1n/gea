@@ -501,6 +501,17 @@ fn run_view_and_logs_accept_numbers_urls_and_job_names() {
         by_job_url.stdout
     );
 
+    // Stamps are stripped unless kept, and --tail keeps the last lines.
+    let last =
+        inst.gea(["run", "logs", &id.to_string(), "--job", "bad", "--tail", "1", "-R", &slug]);
+    last.assert_ok("gea run logs --tail 1");
+    assert_eq!(last.stdout.lines().count(), 1, "{}", last.stdout);
+    assert!(!is_stamped(&last.stdout), "{}", last.stdout);
+    let stamped =
+        inst.gea(["run", "logs", &id.to_string(), "--job", "bad", "--timestamps", "-R", &slug]);
+    stamped.assert_ok("gea run logs --timestamps");
+    assert!(stamped.stdout.lines().all(is_stamped), "{}", stamped.stdout);
+
     let ambiguous = inst.gea(["run", "logs", &id.to_string(), "--job", "lint", "-R", &slug]);
     ambiguous.assert_code(2, "an ambiguous --job");
     for name in ["lint-a", "lint-b"] {
@@ -910,4 +921,129 @@ fn run_list_finds_runs_by_short_commit_head_status_and_window() {
     let here = inst.gea_in(&p.clone, ["run", "list", "--commit", "HEAD", "--json", "id"]);
     here.assert_ok("gea run list --commit HEAD in a checkout");
     assert_eq!(here.json().as_array().map(Vec::len), Some(2), "{}", here.stdout);
+}
+
+/// Bug this prevents: `gea run cancel` reaching the wrong route, or posting a cancel for a run
+/// that already ended. One sleeping run is cancelled, a second one hard-cancelled, and a third
+/// cancel of the finished run is refused before anything is sent. With no RUN and no terminal,
+/// `run view` names what to pass and where to find it.
+#[test]
+fn run_cancel_stops_a_sleeping_run_and_hard_cancel_does_too() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["run cancel"],
+        hits: ["cancelWorkflowRun", "forceCancelWorkflowRun", "GetWorkflowRun"],
+    );
+    for (prefix, hard) in [("run-cancel-soft", false), ("run-cancel-hard", true)] {
+        let slow = Pushed::new(inst, prefix, "main", "[push]", &[("slow", "sleep 600")]);
+        let slug = slow.slug();
+        let id = first_run(&slow, runner);
+        let run = id.to_string();
+        let mut argv = vec!["run", "cancel", run.as_str(), "-R", &slug, "--json", "id"];
+        if hard {
+            argv.push("--hard");
+        }
+        let cancelled = inst.gea(argv);
+        cancelled.assert_ok("gea run cancel");
+        assert_eq!(cancelled.json()["id"], id, "{}", cancelled.stdout);
+        let after = wait_run(&slow, id, runner, "was cancelled", |r| r["status"] == "completed");
+        assert_eq!(after["conclusion"], "cancelled", "hard={hard}: {after}");
+
+        let again = inst.gea(["run", "cancel", &run, "-R", &slug]);
+        again.assert_code(2, "cancelling a finished run").assert_says("already finished");
+
+        let unpicked = inst.gea(["run", "view", "-R", &slug]);
+        unpicked.assert_code(2, "run view with no RUN off a terminal").assert_says("gea run list");
+    }
+}
+
+/// Bug this prevents: `run watch` waiting for ever in a script that set a deadline, and watching
+/// a run of some other commit than the one just pushed. `--no-jobs` reads the run alone.
+#[test]
+fn run_watch_times_out_on_a_sleeping_run_and_expect_head_guards_the_commit() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(porcelain: ["run watch", "run view"], hits: ["GetWorkflowRun"]);
+    let slow = Pushed::new(inst, "run-watch-timeout", "main", "[push]", &[("slow", "sleep 600")]);
+    let slug = slow.slug();
+    let id = first_run(&slow, runner);
+    let run = id.to_string();
+
+    let started = Instant::now();
+    let timed_out = inst.gea(["run", "watch", &run, "-i", "1", "--timeout", "3s", "-R", &slug]);
+    timed_out.assert_code(8, "run watch --timeout").assert_says("--timeout");
+    assert!(started.elapsed() >= Duration::from_secs(3), "it waited the timeout out");
+
+    let zeros = "0000000000000000000000000000000000000000";
+    let other = inst.gea(["run", "watch", &run, "--expect-head", zeros, "-R", &slug]);
+    other.assert_code(1, "run watch --expect-head of another commit");
+    let ours = inst.gea([
+        "run",
+        "watch",
+        &run,
+        "--expect-head",
+        &slow.sha[..7],
+        "--timeout",
+        "1s",
+        "-R",
+        &slug,
+    ]);
+    ours.assert_code(8, "run watch --expect-head of its own commit waits");
+
+    let alone = inst.gea(["run", "view", &run, "--no-jobs", "--json", "id", "-R", &slug]);
+    assert_eq!(alone.assert_ok("run view --no-jobs").json()["id"], id);
+
+    inst.gea(["run", "cancel", &run, "-R", &slug]).assert_ok("free the runner");
+    wait_run(&slow, id, runner, "was cancelled", |r| r["status"] == "completed");
+}
+
+/// Bug this prevents: `run logs --follow` printing a running job's log only once it ends (or
+/// never), and a follow with a deadline hanging a script. The job prints one marker, sleeps, and
+/// prints a second.
+#[test]
+fn run_logs_follow_prints_a_running_jobs_output_as_it_arrives() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["run logs"],
+        hits: ["getWorkflowJob", "downloadActionsRunJobLogs", "listWorkflowRunJobs"],
+    );
+    let (m1, m2) = (unique_marker("follow-1"), unique_marker("follow-2"));
+    let script = format!("{}\nsleep 4\n{}", echo_unseen(&m1), echo_unseen(&m2));
+    let p = Pushed::new(inst, "run-follow", "main", "[push]", &[("steady", &script)]);
+    let slug = p.slug();
+    let id = first_run(&p, runner).to_string();
+
+    let followed = inst.gea(["run", "logs", &id, "--follow", "-i", "1", "-R", &slug]);
+    followed.assert_ok("gea run logs --follow");
+    let (a, b) = (followed.stdout.find(&m1), followed.stdout.find(&m2));
+    assert!(
+        matches!((a, b), (Some(a), Some(b)) if a < b),
+        "both markers, in order:\n{}",
+        followed.stdout
+    );
+    let stamped = followed.stdout.lines().any(is_stamped);
+    assert!(!stamped, "stamps are stripped:\n{}", followed.stdout);
+
+    let refused = inst.gea(["run", "logs", &id, "--follow", "--dry-run", "-R", &slug]);
+    refused.assert_code(2, "--follow under --dry-run").assert_says("--follow");
+
+    let slow = Pushed::new(inst, "run-follow-slow", "main", "[push]", &[("slow", "sleep 600")]);
+    let slow_id = first_run(&slow, runner);
+    let run = slow_id.to_string();
+    let waited = inst.gea(["run", "logs", &run, "--follow", "--timeout", "2s", "-R", &slow.slug()]);
+    waited.assert_code(8, "run logs --follow --timeout");
+    inst.gea(["run", "cancel", &run, "-R", &slow.slug()]).assert_ok("free the runner");
+    wait_run(&slow, slow_id, runner, "was cancelled", |r| r["status"] == "completed");
+}
+
+/// A line that starts with the RFC 3339 stamp Gitea puts on every log line.
+fn is_stamped(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 11
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
 }
