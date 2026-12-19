@@ -758,3 +758,84 @@ mod tests {
         assert!(e.to_string().contains("bug, ci"), "{e}");
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const LABELS: &str = r##"[
+      {"id":4,"name":"bug","color":"e11d21","description":"Something is broken","exclusive":false},
+      {"id":5,"name":"docs","color":"#0075ca","description":"","exclusive":false}
+    ]"##;
+    const ORG_LABELS: &str = r#"[{"id":9,"name":"triage","color":"fbca04","description":"Needs a look","exclusive":false}]"#;
+    const BUG: &str = r#"{"id":4,"name":"bug","color":"e11d21","description":"Something is broken","exclusive":false}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/labels", t::one_page(LABELS));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/labels", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/o/labels", t::one_page(ORG_LABELS));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/labels", t::one_page(ORG_LABELS));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/labels", Canned::json(201, BUG));
+        let fake = t::on(fake, "POST", "/api/v1/orgs/acme/labels", Canned::json(201, BUG));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/labels/4", Canned::json(200, BUG));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/labels/5", Canned::json(200, BUG));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/labels/4", t::empty());
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/other/src/labels",
+            t::one_page(
+                r#"[{"id":1,"name":"bug","color":"ff0000","description":"x","exclusive":false},
+                    {"id":2,"name":"feature","color":"00ff00","description":"y","exclusive":false},
+                    {"id":3,"name":"docs","color":"0000ff","description":"z","exclusive":false}]"#,
+            ),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/other/none/labels", t::one_page("[]"));
+
+        let runs: [&[&str]; 30] = [
+            &["label", "list"],
+            &["label", "list", "--json", "name,color"],
+            &["label", "list", "--jq", ".[].name"],
+            &["label", "list", "--json"],
+            &["label", "list", "-R", "o/empty"],
+            &["label", "list", "-R", "o/empty", "--json", "name"],
+            &["label", "list", "--include-org"],
+            &["label", "list", "--include-org", "--json", "name"],
+            &["label", "list", "--org", "acme"],
+            &["label", "list", "--org", "acme", "--jq", ".[].name"],
+            &["label", "create", "bug", "-c", "e11d21"],
+            &["label", "create", "bug", "--json", "id,name"],
+            &["label", "create", "bug", "--jq", ".color"],
+            &["label", "create", "bug", "--org", "acme"],
+            &["label", "edit", "bug", "-d", "Something is broken"],
+            &["label", "edit", "bug", "-d", "Something is broken", "--json", "description"],
+            &["label", "edit", "bug", "-d", "Something is broken", "--jq", ".id"],
+            &["label", "delete", "bug", "--yes"],
+            &["label", "delete", "bug", "--yes", "--json", "name"],
+            &["label", "delete", "bug", "--yes", "--jq", ".id"],
+            &["label", "delete", "bug", "--json"],
+            &["label", "clone", "other/src"],
+            &["label", "clone", "other/src", "--json", "name"],
+            &["label", "clone", "other/src", "--jq", ".[].name"],
+            &["label", "clone", "other/src", "--json"],
+            &["label", "clone", "other/none"],
+            &["label", "clone", "other/none", "--json", "name"],
+            &["label", "clone", "other/src", "--overwrite"],
+            &["label", "clone", "other/src", "--overwrite", "--json", "name"],
+            &["label", "list", "-L", "1"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
