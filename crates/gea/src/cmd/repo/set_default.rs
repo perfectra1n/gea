@@ -19,8 +19,6 @@
 //! `set-default` is how such a checkout is made to work at all — which is why the resolver reads
 //! that value *verbatim* rather than looking at the URL again.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::context::{
@@ -29,8 +27,8 @@ use gitea_core::context::{
 use gitea_core::types::RepoSlug;
 
 use crate::args::{DefaultOwner, RepoArg};
-use crate::cmd::support;
 use crate::cmd::support::usage;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -76,13 +74,18 @@ impl Candidate {
     }
 }
 
-pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     // Every path here writes or reads git config in *this* checkout, so unlike the rest of the
     // group there is no `-R` shortcut: without a work tree there is nothing to configure.
     gitea_core::context::require_git_repo(rt.git())?;
 
     if args.view {
-        return view(rt, globals);
+        return view(rt, globals, emit);
     }
     if args.unset {
         return unset(rt);
@@ -104,9 +107,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
 /// The `source` line is the point. "gea is talking to them/proj" invites the question "why?", and
 /// `RepoSource` already knows the answer — `-R`, an environment variable, this very config key, or
 /// remote-name scoring with the score it won by.
-fn view(rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
+fn view(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit<'_>) -> Result<()> {
     let ctx = rt.repo(globals)?;
-    writeln!(crate::output::stdout(), "{}", ctx.slug)?;
+    emit.line(&ctx.slug.to_string())?;
     support::note(rt.term(), &format!("resolved from {}", ctx.source));
     Ok(())
 }

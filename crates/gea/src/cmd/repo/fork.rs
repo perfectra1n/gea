@@ -15,8 +15,6 @@
 //! prefer `upstream` over `origin`, but writing it down means the answer does not change if
 //! somebody later adds a third remote.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::context::git::{CloneSpec, FetchSpec};
@@ -103,8 +101,7 @@ pub async fn run(
     if emit.machine() {
         return emit.json(&fork);
     }
-    writeln!(crate::output::stdout(), "{}", fork.html_url)?;
-    Ok(())
+    emit.line(&fork.html_url)
 }
 
 /// What the network half of the command produced.

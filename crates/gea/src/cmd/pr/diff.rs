@@ -18,15 +18,13 @@
 //! name, which clap answers with a panic. So `gea pr diff --color never` works, and there is no
 //! per-command flag to keep in step with it.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
@@ -66,7 +64,12 @@ pub struct Args {
     pub allow_escape_sequences: bool,
 }
 
-pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
@@ -78,14 +81,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
             found.index(),
             &query,
         );
-        let mut out = crate::output::stdout();
         while let Some(item) = stream.next().await {
             let file = item?;
             // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
             // and this is the path that would otherwise print it raw.
-            writeln!(out, "{}", sanitize(&file.filename, args.allow_escape_sequences))?;
+            emit.line(&sanitize(&file.filename, args.allow_escape_sequences))?;
         }
-        out.flush()?;
         return Ok(());
     }
 
@@ -105,10 +106,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
         )
         .await?;
 
-    let mut out = crate::output::stdout();
-    out.write_all(render(&text, rt.term(), args.allow_escape_sequences).as_bytes())?;
-    out.flush()?;
-    Ok(())
+    emit.text(&render(&text, rt.term(), args.allow_escape_sequences))
 }
 
 /// Sanitise, then colourise if colour is on.
