@@ -23,7 +23,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
 use gitea_model::{Comment, Issue};
 
-use crate::args::{OpenClosed, UserArg, resolve_users};
+use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -65,6 +65,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());
     };
+    if let Cmd::List(a) = &args.command {
+        validate_list(a)?;
+    }
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
@@ -327,60 +330,85 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
 
 // ---------------------------------------------------------------------------------- list
 
+/// The refusals `list` can make from its flags alone, before the runtime.
+fn validate_list(a: &ListArgs) -> Result<()> {
+    if let (Some(since), Some(until)) = (a.since, a.until)
+        && since.0 > until.0
+    {
+        return Err(support::usage("--since is after --until, so no issue could match both"));
+    }
+    if a.web {
+        // The issues page takes its own query language, and these have no place in it. Refused
+        // rather than dropped: a page that ignored `-l bug` would look like an answer.
+        let carried_nowhere = [
+            ("-a/--assignee", a.assignee.is_some()),
+            ("--no-assignee", a.no_assignee),
+            ("-A/--author", a.author.is_some()),
+            ("--mention", a.mention.is_some()),
+            ("-l/--label", !a.label.is_empty()),
+            ("-m/--milestone", !a.milestone.is_empty()),
+            ("--since", a.since.is_some()),
+            ("--until", a.until.is_some()),
+            ("--kind all", a.kind == IssueKind::All),
+        ];
+        if let Some((flag, _)) = carried_nowhere.iter().find(|(_, given)| *given) {
+            return Err(support::usage(format!(
+                "-w/--web opens the issues page with -s, --kind and -S only; it cannot carry \
+                 {flag}, so drop one of them"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if a.web {
-        let url = cx
-            .web
-            .clone()
-            .repo(cx.repo()?)?
-            .segment("issues")?
-            .query(&[("state", a.state.as_query())]);
+        let page = match a.kind {
+            IssueKind::Pulls => "pulls",
+            IssueKind::Issues | IssueKind::All => "issues",
+        };
+        let mut query = vec![("state", a.state.as_query())];
+        if let Some(q) = &a.search {
+            query.push(("q", q.as_str()));
+        }
+        let url = cx.web.clone().repo(cx.repo()?)?.segment(page)?.query(&query);
         return cx.interact.open(&url);
     }
-
-    // `type=issues`: this endpoint answers with pull requests too, and a pull request that
-    // arrives in `gea issue list` is one `gea issue close` away from real damage.
-    let mut query =
-        IssueListIssuesQuery::default().with_state(a.state.as_query()).with_type("issues");
-    if !a.label.is_empty() {
-        query = query.with_labels(&a.label.join(","));
-    }
-    if let Some(m) = &a.milestone {
-        // The API takes names and falls back to ids, so a title goes straight through — and
-        // unlike `create`, a missing milestone here means "no matches", not an error.
-        query = query.with_milestones(m);
-    }
-    if let Some(user) = &a.assignee {
-        query = query.with_assigned_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(user) = &a.author {
-        query = query.with_created_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(q) = &a.search {
-        query = query.with_q(q);
+    if a.kind.includes_pulls() {
+        support::note(
+            &cx.term,
+            "pull requests are included; `gea issue close` refuses them, use `gea pr close`",
+        );
     }
 
+    let query = list_query(cx, a).await?;
     // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
     // starting `--page`'s worth in.
     let window = support::Window::new(a.limit, globals);
-    let cap = window.cap();
 
-    // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
+    // The typed stream, capped by the window. `ItemStream` follows the collection properly —
     // terminating on the `Link` header rather than on a short page — which matters because
     // Gitea silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
-    // page size is 50 would otherwise stop at 50 and exit 0. See
-    // `gitea_core::http::paginate`.
-    let issues: Vec<Issue> =
-        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
-    cx.trace(&format!("{} issue(s) after a cap of {cap}", issues.len()));
+    // page size is 50 would otherwise stop at 50 and exit 0. See `gitea_core::http::paginate`.
+    let stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query);
+    // `--no-assignee` has no server filter, so it filters while draining: `-L 5` is then five
+    // unassigned issues, not five issues less the assigned ones.
+    let issues: Vec<Issue> = if a.no_assignee {
+        window.drain(stream.try_filter(|i| std::future::ready(i.assignees.is_empty()))).await?
+    } else {
+        window.drain(stream).await?
+    };
+    cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
 
     if cx.emit.machine() {
         return cx.emit.json(&issues);
     }
     // The banner's one job is to admit what it withheld, and a capped `ItemStream` cannot say:
-    // it stopped at `cap` and never reported how many were behind it. Scoped so the borrow of
-    // `cx.api` ends before the table is written.
-    let total = {
+    // it stopped at `cap` and never reported how many were behind it. A filtered list has no
+    // server count to ask for. Scoped so the borrow of `cx.api` ends before the table is written.
+    let total = if a.no_assignee {
+        None
+    } else {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
         support::total_if_truncated(issues.len(), window, |p| {
@@ -389,22 +417,32 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         .await
     };
     let repo = cx.repo()?.clone();
+    let (one, many) = a.kind.noun();
     if issues.is_empty() {
-        let otherwise = format!("no {} issues in {repo}", a.state.as_query());
+        let otherwise = format!("no {} {many} in {repo}", a.state.as_query());
         support::note(&cx.term, &window.empty_note(total, otherwise));
     }
     let n = total.unwrap_or(issues.len() as u64);
-    let noun = format!("{} issue{} in {repo}", a.state.as_query(), support::plural_s(n));
+    let noun = format!("{} {} in {repo}", a.state.as_query(), if n == 1 { one } else { many });
     let term = *cx.emit.term();
+    let with_kind = a.kind == IssueKind::All;
     // Still exit 0, with an empty table: emptiness is not an error.
     cx.emit.one(&issues, |table| {
         if issues.is_empty() {
             return;
         }
-        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
+        let mut headers = vec!["NUMBER"];
+        if with_kind {
+            headers.push("KIND");
+        }
+        headers.extend(["STATE", "TITLE", "LABELS", "UPDATED"]);
+        table.headers(headers);
         for issue in &issues {
-            table.row([
-                format!("#{}", issue.number),
+            let mut row = vec![format!("#{}", issue.number)];
+            if with_kind {
+                row.push(if issue.pull_request.is_some() { "pr" } else { "issue" }.to_owned());
+            }
+            row.extend([
                 issue.state.to_string(),
                 issue.title.clone(),
                 issue
@@ -415,9 +453,53 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
                     .join(", "),
                 support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
             ]);
+            table.row(row);
         }
         table.banner(support::banner(issues.len(), total, &noun));
     })
+}
+
+/// The `GET /issues` query `list`'s filters describe, with every `@me` resolved.
+async fn list_query(cx: &Cx, a: &ListArgs) -> Result<IssueListIssuesQuery> {
+    // `type=issues` by default: this endpoint answers with pull requests too, and a pull request
+    // that arrives in `gea issue list` is one `gea issue close` away from real damage.
+    let mut query = IssueListIssuesQuery::default().with_state(a.state.as_query());
+    if let Some(kind) = a.kind.as_query() {
+        query = query.with_type(kind);
+    }
+    if !a.label.is_empty() {
+        query = query.with_labels(&a.label.join(","));
+    }
+    if !a.milestone.is_empty() {
+        // The API takes names and falls back to ids, so titles go straight through — and unlike
+        // `create`, a missing milestone here means "no matches", not an error.
+        query = query.with_milestones(&a.milestone.join(","));
+    }
+    // Gitea filters both on the time an issue was last updated.
+    if let Some(since) = a.since {
+        query = query.with_since(since.0);
+    }
+    if let Some(until) = a.until {
+        query = query.with_before(until.0);
+    }
+    if let Some(q) = &a.search {
+        query = query.with_q(q);
+    }
+    // One `GET /user` however many of these say `@me`.
+    let wanted = [a.assignee.clone(), a.author.clone(), a.mention.clone()];
+    let given: Vec<UserArg> = wanted.iter().flatten().cloned().collect();
+    let mut logins = resolve_users(&cx.api, &given).await?.into_iter();
+    let [assignee, author, mention] = wanted.map(|user| user.and_then(|_| logins.next()));
+    if let Some(login) = assignee {
+        query = query.with_assigned_by(&login);
+    }
+    if let Some(login) = author {
+        query = query.with_created_by(&login);
+    }
+    if let Some(login) = mention {
+        query = query.with_mentioned_by(&login);
+    }
+    Ok(query)
 }
 
 // ---------------------------------------------------------------------------------- view
@@ -1490,6 +1572,152 @@ mod tests {
         assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
     }
 
+    const ISSUES: &str = "/api/v1/repos/o/r/issues";
+
+    /// A page of four: an assigned issue, an unassigned one, an assigned pull request, an
+    /// unassigned pull request.
+    fn mixed_page() -> Arc<FakeTransport> {
+        let page = serde_json::json!([
+            {"number": 1, "title": "a", "state": "open", "assignees": [{"login": "bob"}]},
+            {"number": 2, "title": "b", "state": "open", "assignees": []},
+            {"number": 3, "title": "c", "state": "open", "assignees": [{"login": "bob"}], "pull_request": {}},
+            {"number": 4, "title": "d", "state": "open", "pull_request": {}},
+        ]);
+        Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            ISSUES,
+            testing::one_page(&page.to_string()),
+        ))
+    }
+
+    /// `--kind all` leaves `type` out, so both kinds come back, and says which is which.
+    #[test]
+    fn kind_all_sends_no_type_and_adds_a_kind_column() {
+        let fake = mixed_page();
+        let (result, out) = testing::run_captured(
+            &["issue", "list", "--kind", "all", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let call = &testing::calls(&fake, "GET", ISSUES)[0];
+        assert_eq!(call.query_param("type"), None, "{}", call.query);
+        let kinds: Vec<&str> = out.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+        assert_eq!(kinds, ["issue", "issue", "pr", "pr"], "{out}");
+
+        let (result, _) = testing::run_captured(
+            &["issue", "list", "--kind", "pulls", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let call = &testing::calls(&fake, "GET", ISSUES)[1];
+        assert_eq!(call.query_param("type"), Some("pulls"));
+    }
+
+    /// Bug this prevents: `-L 2 --no-assignee` filtering after the cap, which shows one
+    /// unassigned issue (or none) where two exist. The filter runs while draining.
+    #[test]
+    fn no_assignee_fills_the_limit_with_unassigned_issues() {
+        let fake = mixed_page();
+        let (result, out) = testing::run_captured(
+            &[
+                "issue",
+                "list",
+                "--kind",
+                "all",
+                "--no-assignee",
+                "-L",
+                "2",
+                "-R",
+                "o/r",
+                "--json",
+                "number",
+            ],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "[{\"number\":2},{\"number\":4}]\n");
+    }
+
+    /// Each filter reaches the query under the name Gitea reads.
+    #[test]
+    fn mention_since_until_and_two_milestones_reach_the_query() {
+        let fake = mixed_page();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "list",
+                "--mention",
+                "carol",
+                "--since",
+                "2026-01-01T00:00:00Z",
+                "--until",
+                "2026-02-01T00:00:00Z",
+                "-m",
+                "1.0",
+                "-m",
+                "1.1",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let call = &testing::calls(&fake, "GET", ISSUES)[0];
+        assert_eq!(call.query_param("mentioned_by"), Some("carol"));
+        assert_eq!(call.query_param("since"), Some("2026-01-01T00%3A00%3A00Z"));
+        assert_eq!(call.query_param("before"), Some("2026-02-01T00%3A00%3A00Z"));
+        assert_eq!(call.query_param("milestones"), Some("1.0%2C1.1"));
+        assert_eq!(call.query_param("type"), Some("issues"));
+    }
+
+    /// A window that cannot hold anything is refused before any request.
+    #[test]
+    fn until_before_since_is_a_usage_error() {
+        let fake = mixed_page();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "list",
+                "--since",
+                "2026-02-01T00:00:00Z",
+                "--until",
+                "2026-01-01T00:00:00Z",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(fake.calls().is_empty());
+    }
+
+    /// Bug this prevents: `--web -l bug` opening the unfiltered page as if it were the answer.
+    #[test]
+    fn web_refuses_a_filter_it_cannot_carry() {
+        let fake = mixed_page();
+        let (result, _) = testing::run_captured(
+            &["issue", "list", "-w", "-l", "bug", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("-l/--label"), "{e}");
+        let (result, out) = testing::run_captured(
+            &["issue", "list", "-w", "--kind", "pulls", "-S", "crash", "-s", "closed", "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "https://forge.test/o/r/pulls?state=closed&q=crash\n");
+    }
+
     /// One confirmation names every issue; without `--yes` and no one to ask, nothing is
     /// deleted.
     #[test]
@@ -1545,8 +1773,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::from(["bug".to_owned()]),
-            milestone: Some("1.0".to_owned()),
+            milestone: Vec::from(["1.0".to_owned()]),
             limit: None,
             search: None,
             web: false,
@@ -1602,8 +1835,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             limit: Some(1),
             search: None,
             web: false,
@@ -1661,8 +1899,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             limit: None,
             search: None,
             web: false,
@@ -1969,8 +2212,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             limit: None,
             search: None,
             web: false,

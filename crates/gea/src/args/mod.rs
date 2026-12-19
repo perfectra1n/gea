@@ -45,7 +45,7 @@ pub use rev::RevArg;
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
 pub use state::{
-    OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, SubjectKind, ThreadState,
+    IssueKind, OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, SubjectKind, ThreadState,
 };
 pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};

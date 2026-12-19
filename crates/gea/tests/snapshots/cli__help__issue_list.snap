@@ -13,17 +13,35 @@ Options:
           [default: open]
           [possible values: open, closed, all]
 
+      --kind <KIND>
+          Issues, pull requests, or both. Pull requests are listed by the same route
+          
+          [default: issues]
+          [possible values: issues, pulls, all]
+
   -a, --assignee <USER>
           Only issues assigned to this user; '@me' is you
 
+      --no-assignee
+          Only issues nobody is assigned to
+
   -A, --author <USER>
           Only issues opened by this user; '@me' is you
+
+      --mention <USER>
+          Only issues that mention this user; '@me' is you
 
   -l, --label <NAME>
           Only issues with this label. Repeatable
 
   -m, --milestone <TITLE>
-          Only issues in this milestone, by title
+          Only issues in this milestone, by title. Repeatable: in any of them
+
+      --since <WHEN>
+          Only issues updated since: a date, an RFC 3339 instant, or a duration ago (7d)
+
+      --until <WHEN>
+          Only issues last updated before: a date, an RFC 3339 instant, or a duration ago (7d)
 
   -L <N>
           Maximum number of issues (also settable as --limit)
@@ -32,7 +50,7 @@ Options:
           Search issue titles and bodies
 
   -w, --web
-          Open the issue list in a browser
+          Open the issue list in a browser; takes -s, --kind issues|pulls and -S only
 
   -h, --help
           Print help (see a summary with '-h')

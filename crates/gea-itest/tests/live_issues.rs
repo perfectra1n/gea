@@ -2514,3 +2514,62 @@ fn an_issue_timeline_lists_what_happened_in_order() {
     table.assert_ok("gea issue timeline").assert_says("added label bug");
     assert_eq!(table.stdout.lines().count(), kinds.len(), "{}", table.stdout);
 }
+
+/// `issue list`'s filters against what the server holds: a mention, an assignment, the
+/// unassigned ones, an update-time window, and the two kinds.
+#[test]
+fn issue_list_filters_by_mention_time_assignee_and_kind() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue list"], hits: ["issueListIssues"]);
+    let repo = TestRepo::create_initialized(inst, "listfilters");
+    let slug = repo.slug();
+    let me = inst.user.as_str();
+    // Gitea never records you as mentioned by your own issue, so the mention names a second
+    // account, and a collaborator, since a mention of somebody who cannot see the repository
+    // is not recorded either.
+    let other = inst
+        .scoped_user("mentionee", &["read:user"])
+        .unwrap_or_else(|e| panic!("could not mint a second account: {e}"));
+    let (code, body) =
+        repo.api("PUT", &format!("collaborators/{}", other.name), Some(r#"{"permission":"read"}"#));
+    assert!((200..300).contains(&code), "adding a collaborator failed: HTTP {code}: {body}");
+    let (code, body) = repo.api(
+        "POST",
+        "issues",
+        Some(&format!(r#"{{"title":"mentions","body":"cc @{}"}}"#, other.name)),
+    );
+    assert!((200..300).contains(&code), "{body}");
+    let mentioned = serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"]
+        .as_i64()
+        .expect("a number");
+    let (code, body) = repo.api(
+        "POST",
+        "issues",
+        Some(&format!(r#"{{"title":"assigned","assignees":["{me}"]}}"#)),
+    );
+    assert!((200..300).contains(&code), "{body}");
+    let assigned = serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"]
+        .as_i64()
+        .expect("a number");
+    let pr = seed_pull(&repo, "list-filters-pr");
+    let list = |extra: &[&str]| {
+        let mut argv = vec!["issue", "list", "-R", slug.as_str(), "--json", "number"];
+        argv.extend_from_slice(extra);
+        let out = inst.gea(argv.clone());
+        out.assert_ok(&format!("gea {}", argv.join(" ")));
+        numbers_in(&out.json())
+    };
+
+    assert_eq!(list(&["--mention", &other.name]), [mentioned]);
+    assert_eq!(list(&["-a", "@me"]), [assigned]);
+    assert_eq!(list(&["--no-assignee"]), [mentioned]);
+    assert_eq!(list(&[]), [mentioned, assigned], "the default lists issues only");
+    assert_eq!(list(&["--kind", "pulls"]), [pr]);
+    assert_eq!(list(&["--kind", "all"]), [mentioned, assigned, pr]);
+    assert_eq!(list(&["--since", "1h"]), [mentioned, assigned], "updated in the last hour");
+    assert_eq!(list(&["--until", "1h"]), Vec::<i64>::new(), "nothing is older than an hour");
+
+    let all = inst.gea(["issue", "list", "--kind", "all", "-R", &slug]);
+    all.assert_ok("gea issue list --kind all");
+    assert!(all.stdout.lines().any(|l| l.contains("\tpr\t")), "{}", all.stdout);
+}
