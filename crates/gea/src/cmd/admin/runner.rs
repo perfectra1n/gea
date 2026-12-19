@@ -76,7 +76,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             let response = api.admin().get_admin_runners(&q).await?;
             let total = u64::try_from(response.total_count).ok();
             let mut runners = response.runners;
-            if let Some(cap) = support::item_cap(globals) {
+            if let Some(cap) = support::Window::new(None, globals).bound() {
                 runners.truncate(cap);
             }
             // Filtered here because the endpoint has no status parameter.

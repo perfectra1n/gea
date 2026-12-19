@@ -64,12 +64,11 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
 use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
-use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit, Shown};
+use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -341,52 +340,40 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 // --------------------------------------------------------------------------------- the calls
 
 async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
-    let cap = support::item_cap(globals);
-    let (hooks, total) = if globals.paginate {
-        let hooks = match target {
-            OwnerScope::Repo(RepoSlug { owner, name }) => {
-                let q = gitea_client::query::RepoListHooksQuery::default();
-                support::drain(api.repo().list_hooks(owner, name, &q), cap).await?
-            }
-            OwnerScope::Org(org) => {
-                let q = gitea_client::query::OrgListHooksQuery::default();
-                support::drain(api.org().list_hooks(org, &q), cap).await?
-            }
-            OwnerScope::Me => {
-                let q = gitea_client::query::UserListHooksQuery::default();
-                support::drain(api.user().list_hooks(&q), cap).await?
-            }
-            OwnerScope::Global => {
-                let q = gitea_client::query::AdminListHooksQuery::default();
-                support::drain(api.admin().list_hooks(&q), cap).await?
-            }
-        };
-        let n = hooks.len() as u64;
-        (hooks, Some(n))
-    } else {
-        let paging = Paging { limit: cap, per_page: None };
-        let (hooks, info) = match target {
-            OwnerScope::Repo(RepoSlug { owner, name }) => {
-                let q = gitea_client::query::RepoListHooksQuery::default();
-                api.repo().list_hooks_page(owner, name, &q, paging).await?
-            }
-            OwnerScope::Org(org) => {
-                let q = gitea_client::query::OrgListHooksQuery::default();
-                api.org().list_hooks_page(org, &q, paging).await?
-            }
-            OwnerScope::Me => {
-                let q = gitea_client::query::UserListHooksQuery::default();
-                api.user().list_hooks_page(&q, paging).await?
-            }
-            OwnerScope::Global => {
-                let q = gitea_client::query::AdminListHooksQuery::default();
-                api.admin().list_hooks_page(&q, paging).await?
-            }
-        };
-        (hooks, info.total_count)
+    let hooks = match target {
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            let q = gitea_client::query::RepoListHooksQuery::default();
+            let ops = api.repo();
+            support::fetch(globals, None, ops.list_hooks(owner, name, &q), |p| {
+                ops.list_hooks_page(owner, name, &q, p)
+            })
+            .await?
+        }
+        OwnerScope::Org(org) => {
+            let q = gitea_client::query::OrgListHooksQuery::default();
+            let ops = api.org();
+            support::fetch(globals, None, ops.list_hooks(org, &q), |p| {
+                ops.list_hooks_page(org, &q, p)
+            })
+            .await?
+        }
+        OwnerScope::Me => {
+            let q = gitea_client::query::UserListHooksQuery::default();
+            let ops = api.user();
+            support::fetch(globals, None, ops.list_hooks(&q), |p| ops.list_hooks_page(&q, p))
+                .await?
+        }
+        OwnerScope::Global => {
+            let q = gitea_client::query::AdminListHooksQuery::default();
+            let ops = api.admin();
+            support::fetch(globals, None, ops.list_hooks(&q), |p| ops.list_hooks_page(&q, p))
+                .await?
+        }
     };
 
-    emit.list(&hooks, Shown::counted("webhooks").total(total), |table| {
+    let shown = hooks.counted("webhooks");
+    let hooks = hooks.items;
+    emit.list(&hooks, shown, |table| {
         table.headers(["ID", "TYPE", "URL", "EVENTS", "ACTIVE"]);
         for h in &hooks {
             table.row([
@@ -679,7 +666,7 @@ mod tests {
                 FakeTransport::new(),
                 "GET",
                 path,
-                Canned::json(200, ONE_HOOK),
+                testing::one_page(ONE_HOOK),
             ));
             let api = testing::api(fake.clone());
             let globals = GlobalOpts::default();
@@ -691,7 +678,7 @@ mod tests {
                 &buf,
             );
             list(&api, &target, &globals, &mut emit).await.unwrap();
-            assert_eq!(fake.calls()[0].path, path, "{target:?}");
+            assert_eq!(testing::requests(&fake), [format!("GET {path}")], "{target:?}");
             assert_eq!(
                 buf.text(),
                 "4\tgitea\thttps://ci.example/hook\tpush,pull_request\tactive\n"

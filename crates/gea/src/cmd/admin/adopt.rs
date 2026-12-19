@@ -24,11 +24,10 @@
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 
 use crate::args::{Refusal, YesArg};
-use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, Subcommand)]
@@ -87,19 +86,14 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             if let Some(p) = &a.pattern {
                 q = q.with_query(p);
             }
-            let cap = support::item_cap(globals);
-            let (paths, total) = if globals.paginate {
-                let paths = support::drain(api.admin().unadopted_list(&q), cap).await?;
-                let n = paths.len() as u64;
-                (paths, Some(n))
-            } else {
-                let (paths, info) = api
-                    .admin()
-                    .unadopted_list_page(&q, Paging { limit: cap, per_page: None })
-                    .await?;
-                (paths, info.total_count)
-            };
-            emit.list(&paths, Shown::counted("unadopted directories").total(total), |table| {
+            let ops = api.admin();
+            let paths = support::fetch(globals, None, ops.unadopted_list(&q), |p| {
+                ops.unadopted_list_page(&q, p)
+            })
+            .await?;
+            let shown = paths.counted("unadopted directories");
+            let paths = paths.items;
+            emit.list(&paths, shown, |table| {
                 for p in &paths {
                     table.row([p.clone()]);
                 }
@@ -154,7 +148,6 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
     use std::sync::Arc;
 
     #[test]
@@ -173,7 +166,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/admin/unadopted",
-            Canned::json(200, r#"["ada/restored","acme/leftover"]"#),
+            testing::one_page(r#"["ada/restored","acme/leftover"]"#),
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
