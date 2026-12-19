@@ -505,7 +505,7 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
 async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     if a.web {
-        return cx.interact.open(&release.html_url);
+        return cx.interact.open(&support::WebUrl::from_server(&release.html_url));
     }
     cx.emit.one_text(&release, |term| view_text(term, &release))
 }

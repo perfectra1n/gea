@@ -62,6 +62,7 @@ pub mod set_edit;
 pub mod size;
 #[cfg(test)]
 pub mod testing;
+pub mod web;
 
 pub use editor::{BodyOpts, TitleBody, editor_seed, read_flagged, read_source, split_editor_text};
 pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
@@ -71,6 +72,7 @@ pub use page::{
     truncation_banner,
 };
 pub use set_edit::{Compare, SetEdit};
+pub use web::WebUrl;
 
 /// A usage error: exit 2, and the message is the whole content.
 pub use gitea_core::error::usage;
