@@ -31,11 +31,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
-    support::confirm_question(
-        support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
-        args.yes.given(),
-        &format!("Log {login} out of {key}?"),
-    )?;
+    // No runtime here, so the host's `prompt` setting is adopted by hand.
+    crate::session::adopt_host_prompt(setup.config.prompt(Some(key.as_str())));
+    support::confirm(args.yes, support::Action::Question(&format!("Log {login} out of {key}?")))?;
 
     let mut creds = setup.credentials(Some(&key));
     // `forget` before `remove_login`, not after: the file store finds the token *through* the

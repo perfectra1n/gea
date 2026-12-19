@@ -104,10 +104,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
         }
 
         Cmd::Delete(a) => {
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!("unregister runner {} from this instance", a.id),
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
+                    "unregister runner {} from this instance",
+                    a.id
+                )),
             )?;
             api.admin().delete_admin_runner(&a.id).await?;
             emit.done(&format!(

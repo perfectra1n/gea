@@ -108,13 +108,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
 
         Cmd::Adopt(a) => {
             let RepoSlug { owner, name } = &a.path;
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!(
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
                     "adopt the directory {}/{} as a repository owned by {}",
                     owner, name, owner
-                ),
+                )),
             )?;
             api.admin().adopt_repository(owner, name).await?;
             emit.done(&format!("adopted repository {owner}/{name}"));
@@ -123,12 +122,11 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
 
         Cmd::Delete(a) => {
             let RepoSlug { owner, name } = &a.path;
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!(
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
                     "permanently delete the git directory {owner}/{name} from this server's disk"
-                ),
+                )),
             )?;
             api.admin().delete_unadopted_repository(owner, name).await?;
             emit.done(&format!("deleted the unadopted directory {owner}/{name}"));
