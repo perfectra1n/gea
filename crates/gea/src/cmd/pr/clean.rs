@@ -31,8 +31,8 @@ Delete a merged or closed pull request's branches.
 
 Deletes the local branch (found by the pull request's head commit, so a renamed one
 too), switching to the base branch and fast-forwarding it first if you are on it;
-then the head branch on the server, unless it is in a fork, has moved, or open pull
-requests are based on it (deleting it would close them); then a fork's remote no
+then the head branch on the server, unless it is in a fork, has moved, or other open
+pull requests use it as base or head (deleting it would close them); then a fork's remote no
 other branch tracks. A local branch with commits the pull request does not have is
 kept, nothing is deleted, and the command exits 1.
 
@@ -104,11 +104,11 @@ async fn tidy(
             server_message: cleanup::moved(branch, now, commits),
         }));
     }
-    if let cleanup::RemoteHead::Stacked { branch, on } = &done {
+    if let cleanup::RemoteHead::InUse { branch, by } = &done {
         return Err(Error::new(ErrorKind::StateConflict {
             resource: Some(format!("branch {branch}")),
-            state: Some("the base of open pull requests".to_owned()),
-            server_message: cleanup::stacked(branch, on),
+            state: Some("in use by open pull requests".to_owned()),
+            server_message: cleanup::in_use(branch, by),
         }));
     }
     cleanup::note_remote_head(term, &done);
@@ -222,7 +222,7 @@ mod tests {
         stacked_on(tip, "[]")
     }
 
-    /// [`server_at`], with these open pull requests (JSON) based on `topic`.
+    /// [`server_at`], with these open pull requests (JSON).
     fn stacked_on(tip: &str, open: &'static str) -> Arc<FakeTransport> {
         let fake =
             testing::on_fn(testing::transport(), "GET", PULLS, move |c| testing::paged(c, open));
@@ -373,23 +373,28 @@ mod tests {
         assert_eq!(fake.call_count(), 0);
     }
 
-    /// Bug this prevents: deleting the head branch of #7 closing #8, which is based on it; Gitea
-    /// retargets a stacked pull request only when it deletes the branch itself, on merge.
+    /// Bug this prevents: deleting the head branch of #7 closing #8, which is based on it (Gitea
+    /// retargets a stacked pull request only when it deletes the branch itself, on merge), and
+    /// #10, which has the same head; a fork's namesake head (#11) does not count.
     #[tokio::test]
-    async fn a_head_branch_open_pull_requests_are_based_on_is_kept() {
-        let open = r#"[{"number":8,"base":{"ref":"topic"}},{"number":9,"base":{"ref":"main"}}]"#;
+    async fn a_head_branch_other_open_pull_requests_use_is_kept() {
+        let open = r#"[{"number":8,"base":{"ref":"topic"}},{"number":9,"base":{"ref":"main"}},
+            {"number":10,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"rel"}},
+            {"number":11,"head":{"ref":"topic","repo":{"full_name":"alice/r"}},"base":{"ref":"rel"}},
+            {"number":7,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
         let fake = stacked_on(HEAD, open);
         let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
             .await
             .unwrap_err();
         assert_eq!(err.exit_code(), 1);
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-        assert!(said.contains("#8 is based on it"), "{said}");
-        assert!(!said.contains("#9"), "an old server's unfiltered answer is filtered: {said}");
+        assert!(said.contains("#8, #10 use it"), "{said}");
+        for other in ["#9", "#11", "#7"] {
+            assert!(!said.contains(other), "{other} does not use it: {said}");
+        }
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
         let asked = testing::calls(&fake, "GET", PULLS);
-        assert_eq!(asked[0].query_param("base_branch").as_deref(), Some("topic"));
-        assert_eq!(asked[0].query_param("state").as_deref(), Some("open"));
+        assert_eq!(asked[0].query_param("state"), Some("open"));
     }
 
     /// A branch name is the author's text: an escape sequence in it reaches the error defanged.

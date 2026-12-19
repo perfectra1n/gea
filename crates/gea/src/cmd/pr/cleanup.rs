@@ -214,9 +214,10 @@ pub enum RemoteHead {
     /// The branch has moved past the pull request's head since it was merged or closed: these
     /// commits (`short subject`, oldest first) would be lost, so it was kept.
     Moved { branch: String, now: String, commits: Vec<String> },
-    /// Open pull requests are based on the branch: deleting it would close them (only Gitea's own
-    /// post-merge deletion retargets them), so it was kept.
-    Stacked { branch: String, on: Vec<IssueIndex> },
+    /// Other open pull requests use the branch, as their base (stacked on it) or as their head:
+    /// deleting it would close them (only Gitea's own post-merge deletion retargets a stacked
+    /// one), so it was kept.
+    InUse { branch: String, by: Vec<IssueIndex> },
 }
 
 /// Delete the pull request's head branch on the server, when it is in the base repository.
@@ -248,9 +249,9 @@ pub async fn delete_remote_head(
         let commits = new_commits(api, slug, &head.sha, &now).await;
         return Ok(RemoteHead::Moved { branch, now, commits });
     }
-    let on = based_on(api, slug, &branch).await?;
-    if !on.is_empty() {
-        return Ok(RemoteHead::Stacked { branch, on });
+    let by = in_use_by(api, slug, pr, &branch).await?;
+    if !by.is_empty() {
+        return Ok(RemoteHead::InUse { branch, by });
     }
     match api.repo().delete_branch(owner, name, &branch).await {
         Ok(()) => Ok(RemoteHead::Deleted(branch)),
@@ -259,33 +260,37 @@ pub async fn delete_remote_head(
     }
 }
 
-/// The open pull requests whose base is `branch`, by number.
-///
-/// Filtered here as well as by `base_branch`, because a server older than that filter ignores it
-/// and answers every open pull request.
-async fn based_on(api: &Api, slug: &RepoSlug, branch: &str) -> Result<Vec<IssueIndex>> {
+/// The other open pull requests that use `branch` of `slug`: as their base, or as their head in
+/// `slug` itself. Gitea closes both kinds when the branch is deleted.
+async fn in_use_by(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    branch: &str,
+) -> Result<Vec<IssueIndex>> {
     let query = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state(StateFilter::Open.as_query())
-        .with_base_branch(branch);
+        .with_state(StateFilter::Open.as_query());
     api.repo()
         .list_pull_requests(&slug.owner, &slug.name, &query)
-        .try_filter_map(|pr| async move {
-            let on = pr.base.as_ref().is_some_and(|b| b.r#ref == branch);
-            Ok(on.then_some(pr.number))
+        .try_filter_map(|other| async move {
+            let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
+            let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
+                && common::head_in_repo(slug, &other);
+            let uses = other.number != pr.number && (based || headed);
+            Ok(uses.then_some(other.number))
         })
         .try_collect()
         .await
 }
 
-/// The sentence for a [`RemoteHead::Stacked`] branch.
-pub fn stacked(branch: &str, on: &[IssueIndex]) -> String {
-    let list: Vec<String> = on.iter().map(|n| format!("#{n}")).collect();
-    let (them, are) = if on.len() == 1 { ("it", "is") } else { ("them", "are") };
+/// The sentence for a [`RemoteHead::InUse`] branch.
+pub fn in_use(branch: &str, by: &[IssueIndex]) -> String {
+    let list: Vec<String> = by.iter().map(|n| format!("#{n}")).collect();
+    let (s, them, uses) = if by.len() == 1 { ("", "it", "uses") } else { ("s", "them", "use") };
     crate::output::table::defang_line(&format!(
-        "kept branch {branch} on the server: open pull request{} {} {are} based on it, and \
-         deleting it would close {them}; retarget {them} with `gea pr edit <number> --base \
-         <branch>` first",
-        if on.len() == 1 { "" } else { "s" },
+        "kept branch {branch} on the server: open pull request{s} {} {uses} it as base or head, \
+         and deleting it would close {them}; retarget (`gea pr edit <number> --base <branch>`) \
+         or close {them} first",
         list.join(", "),
     ))
 }
@@ -338,7 +343,7 @@ pub fn note_remote_head(term: &Term, done: &RemoteHead) {
             format!("kept branch {branch}: it is the base or the default branch")
         }
         RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
-        RemoteHead::Stacked { branch, on } => stacked(branch, on),
+        RemoteHead::InUse { branch, by } => in_use(branch, by),
     };
     support::note(term, &said);
 }
