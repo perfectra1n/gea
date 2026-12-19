@@ -1,5 +1,6 @@
 ---
 source: crates/gitea-core/src/error/render.rs
+assertion_line: 2792
 expression: table
 ---
 Dns                          6
@@ -89,6 +90,7 @@ AgitRefused                  1
 UpdateAvailable              3
 Io                           1
 TargetsFailed                1
+PartlyDone                   1
 Cancelled                    130
 DryRunWithheld               0
 Upgrade(ReleaseList)         6
