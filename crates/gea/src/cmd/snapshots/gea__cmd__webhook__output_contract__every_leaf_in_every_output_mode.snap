@@ -1,0 +1,83 @@
+---
+source: crates/gea/src/cmd/webhook.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea webhook list
+4	gitea	https://ci.test/hook	push	active
+-> ok
+
+$ gea webhook list --json id,active
+[{"id":4,"active":true}]
+-> ok
+
+$ gea webhook list --jq .[].config.url
+https://ci.test/hook
+-> ok
+
+$ gea webhook list --json
+active
+authorization_header
+branch_filter
+config
+created_at
+events
+id
+name
+type
+updated_at
+-> ok
+
+$ gea webhook list --org acme
+-> ok
+
+$ gea webhook list --org acme --json id
+[]
+-> ok
+
+$ gea webhook view 4
+id	4
+type	gitea
+url	https://ci.test/hook
+active	true
+events	push
+config.content_type	json
+-> ok
+
+$ gea webhook view 4 --json events
+{"events":["push"]}
+-> ok
+
+$ gea webhook create --url https://ci.test/hook
+id	4
+type	gitea
+url	https://ci.test/hook
+active	true
+events	push
+config.content_type	json
+-> ok
+
+$ gea webhook create --url https://ci.test/hook --jq .id
+4
+-> ok
+
+$ gea webhook edit 4 --url https://ci.test/hook --clear-authorization
+id	4
+type	gitea
+url	https://ci.test/hook
+active	true
+events	push
+config.content_type	json
+-> ok
+
+$ gea webhook edit 4 --clear-authorization --json id
+{"id":4}
+-> ok
+
+$ gea webhook delete 4 --yes
+-> ok
+
+$ gea webhook delete 4 --yes --json id
+-> ok
+
+$ gea webhook test 4 --jq .
+-> ok

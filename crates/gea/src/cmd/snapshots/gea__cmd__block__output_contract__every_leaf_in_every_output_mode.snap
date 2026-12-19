@@ -1,0 +1,60 @@
+---
+source: crates/gea/src/cmd/block.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea block list
+mallory	Mallory M
+-> ok
+
+$ gea block list --json login
+[{"login":"mallory"}]
+-> ok
+
+$ gea block list --jq .[].login
+mallory
+-> ok
+
+$ gea block list --json
+active
+avatar_url
+created
+description
+email
+followers_count
+following_count
+full_name
+html_url
+id
+is_admin
+language
+last_login
+location
+login
+login_name
+prohibit_login
+restricted
+source_id
+starred_repos_count
+type
+visibility
+website
+-> ok
+
+$ gea block list --org acme
+-> ok
+
+$ gea block list --org acme --json login
+[]
+-> ok
+
+$ gea block add mallory
+-> ok
+
+$ gea block add mallory --json login
+-> ok
+
+$ gea block remove mallory
+-> ok
+
+$ gea block remove mallory --jq .
+-> ok
