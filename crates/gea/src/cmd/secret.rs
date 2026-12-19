@@ -480,13 +480,13 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         let e =
             Harness::command().try_get_matches_from(["gea", "set", "A", "--org", "acme", "--user"]);
         assert!(e.is_err(), "--org and --user are two different owners");
         let m = Harness::try_parse_from(["gea", "set", "A", "--org", "acme"]).unwrap();
-        let Cmd::Set(s) = m.cmd else { panic!("set") };
+        let Cmd::Set(s) = m.command else { panic!("set") };
         assert_eq!(s.scope.org.as_deref(), Some("acme"));
     }
 }

@@ -44,7 +44,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
     // able to answer before anything is built. `comment` produces a Comment; everything that
     // produces output at all produces an Issue.
-    let table = match &args.cmd {
+    let table = match &args.command {
         Cmd::Comment(_) => fields::FIELDS_COMMENT,
         _ => fields::FIELDS_ISSUE,
     };
@@ -55,7 +55,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
-        match &args.cmd {
+        match &args.command {
             Cmd::Create(a) => create(cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
