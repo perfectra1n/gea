@@ -10,7 +10,7 @@ use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::size;
 use crate::cmd::support::{Emit, Shown};
 use crate::global::GlobalOpts;
-use crate::output::table::defang;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 pub(super) async fn artifacts(
@@ -40,7 +40,7 @@ pub(super) async fn artifacts(
         for a in &items {
             t.row([
                 a.id.to_string(),
-                defang(&a.name),
+                defang_line(&a.name),
                 size::human(a.size_in_bytes),
                 a.workflow_run.as_ref().map(|r| r.id.to_string()).unwrap_or_default(),
                 support::render::yes_no(a.expired, YesNo::YesBlank).to_owned(),

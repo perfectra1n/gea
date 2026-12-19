@@ -9,7 +9,7 @@ use crate::args::ActionsOutcome;
 use crate::cmd::support;
 use crate::cmd::support::{Emit, Shown};
 use crate::global::GlobalOpts;
-use crate::output::table::defang;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 pub(super) async fn jobs(
@@ -27,11 +27,14 @@ pub(super) async fn jobs(
         for j in &jobs {
             t.row([
                 j.id.to_string(),
-                defang(&j.name),
-                support::render::state_cell(rt.term(), defang(outcome(&j.status, &j.conclusion))),
-                defang(&labels(&j.labels)),
+                defang_line(&j.name),
+                support::render::state_cell(
+                    rt.term(),
+                    defang_line(outcome(&j.status, &j.conclusion)),
+                ),
+                defang_line(&labels(&j.labels)),
                 j.run_attempt.to_string(),
-                defang(&j.runner_name),
+                defang_line(&j.runner_name),
             ]);
         }
     })?;

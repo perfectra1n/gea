@@ -14,7 +14,7 @@ use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::cmd::support::render::{Blank, fact};
 use crate::global::GlobalOpts;
-use crate::output::table::defang;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 pub(super) async fn view(
@@ -84,7 +84,10 @@ fn run_rows(rt: &Runtime, run: &ActionWorkflowRun) -> Vec<(String, String)> {
         fact("title", &run.display_title),
         (
             "status".to_owned(),
-            support::render::state_cell(rt.term(), defang(outcome(&run.status, &run.conclusion))),
+            support::render::state_cell(
+                rt.term(),
+                defang_line(outcome(&run.status, &run.conclusion)),
+            ),
         ),
         fact("workflow", workflow_file(&run.path)),
         fact("event", &run.event),

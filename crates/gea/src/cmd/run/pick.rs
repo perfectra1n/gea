@@ -19,7 +19,7 @@ use crate::args::ActionsOutcome;
 use crate::cmd::support::interact::{self, Needed};
 use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{self, usage};
-use crate::output::table::defang;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// How many of the newest runs the picker offers.
@@ -81,10 +81,10 @@ pub(crate) fn pick_choices(runs: &[ActionWorkflowRun], pickable: Pickable) -> Ve
         .map(|r| {
             let label = format!(
                 "{} {} · {} · {} (run {}, {})",
-                defang(outcome(&r.status, &r.conclusion)),
-                defang(&r.display_title),
-                defang(workflow_file(&r.path)),
-                defang(&r.head_branch),
+                defang_line(outcome(&r.status, &r.conclusion)),
+                defang_line(&r.display_title),
+                defang_line(workflow_file(&r.path)),
+                defang_line(&r.head_branch),
                 r.id,
                 render::ago(r.started_at.as_ref(), Blank::Dash),
             );
