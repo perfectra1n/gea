@@ -56,6 +56,10 @@ pub fn check_readable(path: &Path) -> Result<()> {
             path.display()
         )));
     }
+    // Opened, not only looked at: a file that exists but cannot be read would pass a stat and
+    // fail mid-upload, after the release it was for was made.
+    std::fs::File::open(path)
+        .map_err(|e| support::usage(format!("cannot attach {}: {e}", path.display())))?;
     Ok(())
 }
 
@@ -326,12 +330,21 @@ pub fn select<'a>(
     patterns: &[String],
 ) -> Result<Vec<&'a Attachment>> {
     let picked = pick(holder, items, names, patterns)?;
+    // Compared as the files they become: the last path segment (what `destination` keeps), and
+    // ignoring case, since a case-insensitive disk (macOS, Windows) makes `A.tgz` and `a.tgz`
+    // one file.
+    let file =
+        |a: &Attachment| Path::new(&a.name).file_name().map(|f| f.to_string_lossy().into_owned());
     for (i, a) in picked.iter().enumerate() {
-        if picked[..i].iter().any(|earlier| earlier.name == a.name) {
+        let Some(this) = file(a) else { continue };
+        let twin = picked[..i].iter().find(|earlier| {
+            file(earlier).is_some_and(|other| support::resolve::same_name_ci(&other, &this))
+        });
+        if let Some(twin) = twin {
             return Err(support::usage(format!(
-                "{} has several {}s called {:?}, which would be saved to one file; rename one \
+                "{} has {}s called {:?} and {:?}, which would be saved to one file; rename one \
                  of them first",
-                holder.name, holder.noun, a.name
+                holder.name, holder.noun, twin.name, a.name
             )));
         }
     }
@@ -449,9 +462,14 @@ pub async fn write_stream(
     .await;
     if let Err(e) = written {
         // A half-written file would pass for the download next time: refused as existing, or
-        // kept by `--skip-existing`. Removed, so a rerun fetches it again.
+        // kept by `--skip-existing`. Removed, so a rerun fetches it again; but only a regular
+        // file, never a device or FIFO `-O` named (`-O /dev/null` as root), nor a path whose
+        // bytes went to stderr because a dry-run report owns it.
         drop(sink);
-        if let Dest::File(path) = dest {
+        if let Dest::File(path) = dest
+            && !crate::session::report_owns_output(path)
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+        {
             let _ = std::fs::remove_file(path);
         }
         return Err(e);
@@ -629,7 +647,15 @@ mod tests {
         let items = [attachment("a.tgz"), attachment("b.zip"), attachment("a.tgz")];
         let e = select(&RELEASE, &items, &[], &[]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().starts_with("v1.0.0 has several assets called \"a.tgz\""), "{e}");
+        assert!(
+            e.to_string().starts_with("v1.0.0 has assets called \"a.tgz\" and \"a.tgz\""),
+            "{e}"
+        );
+        // One file on a case-insensitive disk, and one file once the directory is dropped.
+        for twins in [["Gea.tgz", "gea.tgz"], ["x/a.tgz", "a.tgz"]] {
+            let items = [attachment(twins[0]), attachment(twins[1])];
+            assert!(select(&RELEASE, &items, &[], &[]).is_err(), "{twins:?}");
+        }
         // A pick that leaves the twins out is fine.
         assert_eq!(select(&RELEASE, &items, &["b.zip".to_owned()], &[]).unwrap().len(), 1);
     }
