@@ -381,8 +381,16 @@ async fn dispatch(
     let slug = rt.repo(globals)?.slug.clone();
     let mut inputs = collect_inputs(args)?;
 
+    // The ref is settled first: the workflow is looked up, prompted for and checked as it is
+    // on the ref it will run on, not as the default branch has it.
+    let git_ref = match &args.git_ref {
+        Some(r) => r.clone(),
+        None => support::resolve::current_or_default_branch(rt.git(), api, &slug).await?,
+    };
+
     // The file name, not a path and not an id: that is what the endpoint takes.
-    let entry = best_effort(&args.file, resolve_file(api, &slug, &args.file, None).await)?;
+    let found = resolve_file(api, &slug, &args.file, Some(&git_ref)).await;
+    let entry = best_effort(&args.file, found)?;
     let filename = match &entry {
         Some(e) => e.name.clone(),
         None => file_name(&args.file).to_owned(),
@@ -401,7 +409,7 @@ async fn dispatch(
     // Validate against the file when we can read it. Doing this before the request turns
     // "the run started and did nothing" into a message naming the input.
     if let Some(e) = &entry
-        && let Ok(source) = read_source(api, &slug, &e.path, None).await
+        && let Ok(source) = read_source(api, &slug, &e.path, Some(&git_ref)).await
     {
         let parsed = yaml::parse(&source);
         if support::can_prompt(rt)
@@ -411,11 +419,6 @@ async fn dispatch(
         }
         check_inputs(rt.term(), &parsed, &inputs, &filename)?;
     }
-
-    let git_ref = match &args.git_ref {
-        Some(r) => r.clone(),
-        None => support::resolve::current_or_default_branch(rt.git(), api, &slug).await?,
-    };
 
     let body = gitea_model::CreateActionWorkflowDispatch {
         inputs: Some(inputs.clone()),
@@ -475,6 +478,8 @@ async fn follow(
             waited: ticker.waited(),
             resume: support::Resume::new(&["run", "watch", &id.to_string()])
                 .switch("--exit-status", true)
+                .interval(args.interval, "3")
+                .opt("--timeout", timeout)
                 .on(here),
         })
     };
