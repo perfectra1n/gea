@@ -19,6 +19,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::context::git::{CloneSpec, FetchSpec};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::types::RepoSlug;
@@ -27,8 +28,8 @@ use gitea_model::{CreateForkOption, Repository};
 
 use super::clone::clone_url;
 use crate::args::RepoArg;
-use crate::cmd::support;
 use crate::cmd::support::usage;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -80,12 +81,14 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_REPOSITORY)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let source_slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
         let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
@@ -101,15 +104,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             rewire_here(&rt, args, &fork, &source_slug)?;
         }
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&fork)?)
-            }
-            _ => {
-                writeln!(crate::output::stdout(), "{}", fork.html_url)?;
-                Ok(())
-            }
+        if emit.machine() {
+            return emit.json(&fork);
         }
+        writeln!(crate::output::stdout(), "{}", fork.html_url)?;
+        Ok(())
     })
 }
 
