@@ -96,3 +96,26 @@ fn gea_schema_agrees_with_every_commands_bare_json() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// A row for a flag variant (`pr list --local`, whose rows are not the leaf's usual documents)
+/// must agree with that command line's bare `--json`, as a leaf's row agrees with the leaf's.
+#[test]
+fn schema_lists_pr_list_local() {
+    let dir = tempfile::tempdir().expect("a sandbox");
+    let leaves = leaves();
+    for (row, fields) in gea::cmd::schema::SCHEMA {
+        if leaves.iter().any(|l| l == row) {
+            continue;
+        }
+        let (leaf, flags) = row.split_once(" --").expect("a leaf and its flag");
+        assert!(leaves.iter().any(|l| l == leaf), "{row}: {leaf} is not a command");
+        let mut c = Command::new(env!("CARGO_BIN_EXE_gea"));
+        c.current_dir(dir.path()).env("GEA_CONFIG_DIR", dir.path());
+        c.args(leaf.split(' ')).arg(format!("--{flags}")).arg("--json");
+        let out = c.output().expect("gea runs");
+        let got: Vec<String> =
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+        let want: Vec<String> = fields.specs().iter().map(|s| s.name.to_owned()).collect();
+        assert_eq!(got, want, "{row}");
+    }
+}

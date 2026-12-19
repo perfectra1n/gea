@@ -108,9 +108,45 @@ pub struct Args {
     /// Open the pull request list in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
+
+    /// This clone's branches instead, each with its pull request and checks
+    #[arg(long, conflicts_with_all = [
+        "base", "head", "assignee", "author", "label", "search", "milestone", "draft",
+        "no_assignee", "sort", "web",
+    ])]
+    pub local: bool,
+}
+
+impl Args {
+    /// `--local` with `-s`, which has a default and so is not a clap conflict, or with a global
+    /// it cannot honour: refused before the runtime.
+    pub fn check(&self, globals: &GlobalOpts) -> Result<()> {
+        if !self.local {
+            return Ok(());
+        }
+        let refused = if self.state != PrStateFilter::Open {
+            Some("-s/--state")
+        } else if globals.page.is_some() {
+            Some("--page")
+        } else if globals.repo.is_some() {
+            Some("-R/--repo (the branches are this clone's)")
+        } else {
+            None
+        };
+        match refused {
+            Some(flag) => Err(support::usage(format!("--local does not take {flag}"))),
+            None => Ok(()),
+        }
+    }
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    if args.local && !matches!(rt.git().git_dir(), Ok(Some(_))) {
+        return Err(support::usage(
+            "--local lists this clone's branches, and this is not a git checkout; run it inside \
+             one, or drop --local",
+        ));
+    }
     let api = support::api(rt);
     let slug = rt.repo(globals)?.slug.clone();
 
@@ -126,6 +162,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     let window = support::Window::new(args.limit, globals);
+    if args.local {
+        return local(rt, &api, &slug, window.reach(), emit).await;
+    }
     let prs = fetch(&api, &slug, args, window).await?;
 
     if emit.machine() {
@@ -136,6 +175,24 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         support::note(rt.term(), &window.empty_note(None, otherwise));
     }
     emit.text(&table(&prs, rt.term()))
+}
+
+/// `--local`: this clone's branches and their pull requests.
+async fn local(
+    rt: &Runtime,
+    api: &Api,
+    slug: &RepoSlug,
+    limit: usize,
+    emit: &mut Emit,
+) -> Result<()> {
+    let rows = super::local::rows(rt.git(), api, slug, limit).await?;
+    if emit.machine() {
+        return emit.json(&rows);
+    }
+    if rows.is_empty() {
+        support::note(rt.term(), "this clone has no local branches");
+    }
+    emit.text(&super::local::table(&rows, rt.term()))
 }
 
 async fn fetch(

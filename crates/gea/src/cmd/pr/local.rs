@@ -1,0 +1,297 @@
+//! `gea pr list --local` — this clone's branches, each with its pull request and checks.
+//!
+//! The rows are local branches (`git for-each-ref refs/heads`), not pull requests, so `--json`
+//! has its own field table ([`FIELDS`]). A branch is matched to a pull request by its head: by
+//! name for a pull request whose head is in this repository, and by head commit for any (a
+//! fork's, checked out as `pr/N`). An open pull request wins over a closed one; among closed ones
+//! only the most recent [`CLOSED_SCAN`] are looked at, so a repository with thousands of old pull
+//! requests is not walked. Each open match's checks are read, at most four at a time.
+
+use futures::{StreamExt, TryStreamExt};
+use gitea_client::Api;
+use gitea_core::Result;
+use gitea_core::context::git::{GitCtx, LocalBranch};
+use gitea_core::types::{CommitSha, RepoSlug};
+use gitea_model::PullRequest;
+
+use super::common;
+use crate::args::{PrState, StateFilter};
+use crate::cmd::status_checks;
+use crate::output::Term;
+use crate::output::project::{FieldKind, FieldSpec};
+use crate::output::table::{Table, defang_line};
+
+/// How many open pull requests are read, at most.
+const OPEN_SCAN: usize = 500;
+/// How many recently closed pull requests are read, at most.
+pub const CLOSED_SCAN: usize = 100;
+
+/// `--json` fields of `pr list --local`.
+pub const FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "branch", kind: FieldKind::Str, doc: "local branch name" },
+    FieldSpec { name: "current", kind: FieldKind::Bool, doc: "whether it is checked out" },
+    FieldSpec { name: "commit", kind: FieldKind::Str, doc: "the branch's tip, full id" },
+    FieldSpec { name: "number", kind: FieldKind::Int, doc: "its pull request, or null" },
+    FieldSpec {
+        name: "state",
+        kind: FieldKind::Enum(&["open", "draft", "merged", "closed"]),
+        doc: "the pull request's state, or null",
+    },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the pull request's title, or null" },
+    FieldSpec { name: "url", kind: FieldKind::Str, doc: "the pull request's web page, or null" },
+    FieldSpec {
+        name: "head_sha",
+        kind: FieldKind::Str,
+        doc: "the pull request's head commit on the server, or null",
+    },
+    FieldSpec {
+        name: "checks",
+        kind: FieldKind::Enum(&["none", "passed", "pending", "failed"]),
+        doc: "an open pull request's checks, or null",
+    },
+];
+
+/// One local branch and what the server knows about it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocalRow {
+    pub branch: String,
+    pub current: bool,
+    pub commit: String,
+    pub number: Option<i64>,
+    pub state: Option<&'static str>,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub head_sha: Option<String>,
+    pub checks: Option<&'static str>,
+}
+
+/// The rows for this clone's branches in `slug`, at most `limit` of them.
+pub async fn rows(
+    git: &dyn GitCtx,
+    api: &Api,
+    slug: &RepoSlug,
+    limit: usize,
+) -> Result<Vec<LocalRow>> {
+    let branches = git.local_branches()?;
+    let current = git.current_branch().ok().flatten();
+    let prs = pull_requests(api, slug).await?;
+    let mut rows: Vec<LocalRow> = branches
+        .iter()
+        .take(limit)
+        .map(|b| row(b, current.as_deref(), matching(slug, b, &prs)))
+        .collect();
+    let checks: Vec<Option<&'static str>> =
+        futures::stream::iter(rows.iter().map(|r| async move {
+            let open = matches!(r.state, Some("open" | "draft"));
+            match r.head_sha.as_deref().map(str::parse::<CommitSha>) {
+                Some(Ok(sha)) if open => status_checks::combined(api, slug, &sha)
+                    .await
+                    .map(|s| Some(status_checks::verdict(&s).as_str())),
+                _ => Ok(None),
+            }
+        }))
+        .buffered(4)
+        .try_collect()
+        .await?;
+    for (row, checks) in rows.iter_mut().zip(checks) {
+        row.checks = checks;
+    }
+    Ok(rows)
+}
+
+/// The open pull requests, then the most recently closed ones.
+async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
+    let list = |state: StateFilter, take: usize| {
+        let query = gitea_client::query::RepoListPullRequestsQuery::default()
+            .with_state(state.as_query())
+            .with_sort("recentupdate");
+        api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(take).try_collect()
+    };
+    let (open, closed): (Vec<PullRequest>, Vec<PullRequest>) = futures::try_join!(
+        list(StateFilter::Open, OPEN_SCAN),
+        list(StateFilter::Closed, CLOSED_SCAN)
+    )?;
+    Ok(open.into_iter().chain(closed).collect())
+}
+
+/// `branch`'s pull request: the first in `prs` (open ones come first) whose head is this branch
+/// by name in this repository, or by commit anywhere.
+fn matching<'a>(
+    slug: &RepoSlug,
+    branch: &LocalBranch,
+    prs: &'a [PullRequest],
+) -> Option<&'a PullRequest> {
+    prs.iter().find(|pr| {
+        let Some(head) = pr.head.as_ref() else { return false };
+        let by_name = common::head_in_repo(slug, pr) && head.r#ref == branch.name;
+        by_name || (!head.sha.is_empty() && head.sha == branch.tip)
+    })
+}
+
+fn row(branch: &LocalBranch, current: Option<&str>, pr: Option<&PullRequest>) -> LocalRow {
+    LocalRow {
+        branch: branch.name.clone(),
+        current: current == Some(branch.name.as_str()),
+        commit: branch.tip.clone(),
+        number: pr.map(|p| p.number.get()),
+        state: pr.map(|p| PrState::from(p).as_str()),
+        title: pr.map(|p| p.title.clone()),
+        url: pr.map(|p| p.html_url.clone()),
+        head_sha: pr.and_then(|p| p.head.as_ref()).map(|h| h.sha.clone()),
+        checks: None,
+    }
+}
+
+/// The human view: `*` on the branch you are on, then its pull request and checks.
+pub fn table(rows: &[LocalRow], term: &Term) -> String {
+    let mut t = Table::new(term);
+    t.headers(["", "BRANCH", "PR", "STATE", "CHECKS", "TITLE"]);
+    for r in rows {
+        let dash = || "-".to_owned();
+        t.row([
+            if r.current { "*".to_owned() } else { String::new() },
+            defang_line(&r.branch),
+            r.number.map_or_else(dash, |n| format!("#{n}")),
+            r.state.map_or_else(dash, str::to_owned),
+            r.checks.map_or_else(dash, str::to_owned),
+            r.title.as_deref().map_or_else(dash, defang_line),
+        ]);
+    }
+    t.render_to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::context::git::FakeGit;
+    use gitea_core::http::transport::Canned;
+
+    use super::*;
+    use crate::cmd::support::testing;
+
+    const OPEN: &str = r#"[
+        {"number":3,"title":"feature work","state":"open","html_url":"https://forge.test/o/r/pulls/3",
+         "head":{"ref":"feature","sha":"1111111111111111111111111111111111111111","repo":{"full_name":"o/r"}}},
+        {"number":4,"title":"from a fork","state":"open","html_url":"https://forge.test/o/r/pulls/4",
+         "head":{"ref":"feature","sha":"2222222222222222222222222222222222222222","repo":{"full_name":"alice/r"}}}
+    ]"#;
+    const CLOSED: &str = r#"[
+        {"number":1,"title":"old \u001b[2J one","state":"closed","merged":true,"html_url":"https://forge.test/o/r/pulls/1",
+         "head":{"ref":"done","sha":"3333333333333333333333333333333333333333","repo":{"full_name":"o/r"}}}
+    ]"#;
+
+    fn server() -> Arc<gitea_core::http::FakeTransport> {
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
+            testing::paged(c, if c.query_param("state") == Some("open") { OPEN } else { CLOSED })
+        });
+        // The fork's head has no CI: Gitea answers 404, which is "none".
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/commits/2222222222222222222222222222222222222222/status",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/commits/1111111111111111111111111111111111111111/status",
+            Canned::json(
+                200,
+                r#"{"state":"pending","statuses":[{"context":"ci","status":"pending"}]}"#,
+            ),
+        ))
+    }
+
+    fn git() -> FakeGit {
+        FakeGit::repo()
+            .with_branch("feature")
+            .with_local_branch(
+                "feature",
+                "1111111111111111111111111111111111111111",
+                Some("origin"),
+            )
+            .with_local_branch("pr/4", "2222222222222222222222222222222222222222", None)
+            .with_local_branch("done", "3333333333333333333333333333333333333333", None)
+            .with_local_branch("orphan", "4444444444444444444444444444444444444444", None)
+    }
+
+    async fn listed() -> Vec<LocalRow> {
+        let api = testing::api(server());
+        rows(&git(), &api, &RepoSlug::new("o", "r"), 30).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_rows_match_branches_to_prs_and_mark_current() {
+        let rows = listed().await;
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|r| (r.branch.as_str(), r.current, r.number, r.state, r.checks))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("feature", true, Some(3), Some("open"), Some("pending")),
+                ("pr/4", false, Some(4), Some("open"), Some("none")),
+                ("done", false, Some(1), Some("merged"), None),
+                ("orphan", false, None, None, None),
+            ]
+        );
+    }
+
+    /// Bug this prevents: a fork's `feature` taken for this repository's `feature` because the
+    /// names agree. The fork's pull request matches the branch holding its commit, `pr/4`.
+    #[tokio::test]
+    async fn a_forks_pr_matches_by_head_sha_not_name() {
+        let rows = listed().await;
+        assert_eq!(rows[0].number, Some(3), "feature is #3, not the fork's #4");
+        assert_eq!(rows[1].number, Some(4));
+    }
+
+    #[tokio::test]
+    async fn the_table_marks_the_current_branch_and_defangs_titles() {
+        let shown = table(&listed().await, &Term::piped());
+        assert!(shown.lines().any(|l| l.starts_with('*') && l.contains("feature")), "{shown}");
+        assert!(!shown.contains('\u{1b}') && shown.contains("^["), "{shown:?}");
+    }
+
+    #[test]
+    fn local_outside_a_checkout_is_a_usage_error() {
+        let fake = Arc::new(testing::transport());
+        let err = testing::run_argv(&["pr", "list", "--local"], fake.clone(), FakeGit::not_a_repo)
+            .expect_err("no clone, no branches");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--local"), "{err}");
+        assert_eq!(fake.call_count(), 0);
+        // And the flags it cannot honour are refused before anything is asked.
+        for extra in [&["-R", "o/r"][..], &["-s", "closed"], &["--page", "2"]] {
+            let mut argv = vec!["pr", "list", "--local"];
+            argv.extend_from_slice(extra);
+            let err = testing::run_argv(&argv, fake.clone(), git).expect_err("refused");
+            assert_eq!(err.exit_code(), 2, "{extra:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn local_json_uses_local_fields() {
+        let (result, out) = testing::run_captured(
+            &["pr", "list", "--local", "--json", "branch,number,checks"],
+            server(),
+            git_in_o_r,
+        );
+        result.unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(
+            rows[0],
+            serde_json::json!({"branch": "feature", "number": 3, "checks": "pending"})
+        );
+        assert_eq!(
+            rows[3],
+            serde_json::json!({"branch": "orphan", "number": null, "checks": null})
+        );
+    }
+
+    fn git_in_o_r() -> FakeGit {
+        git().with_remote("origin", "https://forge.test/o/r.git")
+    }
+}

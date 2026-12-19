@@ -36,6 +36,7 @@ pub mod create;
 pub mod diff;
 pub mod files;
 pub mod list;
+pub mod local;
 pub mod merge;
 pub mod review;
 pub mod reviewers;
@@ -112,6 +113,7 @@ impl Cmd {
     fn fields(&self) -> FieldTable {
         use gitea_client::fields;
         match self {
+            Self::List(a) if a.local => FieldTable::Local(local::FIELDS),
             Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
@@ -148,6 +150,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
+            a.check(globals)?;
             in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
         }
         Cmd::View(a) => {
@@ -307,6 +310,8 @@ mod output_contract {
             &["pr", "list", "--json"],
             &["pr", "list", "-R", "o/empty"],
             &["pr", "list", "-R", "o/empty", "--json", "number"],
+            &["pr", "list", "--local"],
+            &["pr", "list", "--local", "--json", "branch,number"],
             &["pr", "view", "5"],
             &["pr", "view", "5", "-c"],
             &["pr", "view", "5", "--json", "number,state"],
