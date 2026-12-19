@@ -31,6 +31,19 @@ Options:
   -S, --search <TEXT>
           Only pull requests whose title or body contains this text
 
+  -m, --milestone <TITLE>
+          Only pull requests in this milestone (its title; a numeric id is also accepted)
+
+  -d, --draft
+          Only drafts
+
+      --no-assignee
+          Only pull requests nobody is assigned to
+
+      --sort <ORDER>
+          Order: recentupdate (default), oldest, recentclose, leastupdate, mostcomment, leastcomment
+          or priority
+
   -L <N>
           Maximum number of pull requests. The long form is the global `--limit`
 
