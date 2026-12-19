@@ -16,8 +16,8 @@
 //!
 //! | exit | when | how |
 //! | --- | --- | --- |
-//! | 0 | every check passed (`success`, `skipped`, `warning`), or none reported | `Ok(())`, with a `no checks` note on a terminal |
-//! | 1 | at least one check is `failure` or `error`; a failure outranks a pending sibling | [`ErrorKind::ChecksFailed`] |
+//! | 0 | every check passed (`success`, `skipped`), or none reported | `Ok(())`, with a `no checks` note on a terminal |
+//! | 1 | at least one check is `failure`, `error` or `warning`; a failure outranks a pending sibling | [`ErrorKind::ChecksFailed`] |
 //! | 8 | nothing failed and at least one check is pending or queued | [`ErrorKind::ChecksPending`] |
 //!
 //! `--json` gets the same exit code; its stdout is the [`CombinedStatus`] document alone.
@@ -87,9 +87,15 @@ pub enum Verdict {
 
 /// How one check counts towards the verdict and the summary line.
 ///
-/// The one reading of a check's state: `failure`/`error` failed, `pending` or empty (queued) is
-/// pending, `skipped` is skipped, and everything else — `success`, `warning`, and any state a
+/// The one reading of a check's state: `failure`/`error`/`warning` failed, `pending` or empty
+/// (queued) is pending, `skipped` is skipped, and everything else — `success`, and any state a
 /// newer server invents — passed.
+///
+/// `warning` is a failure because Gitea makes it one: `CommitStatusStates.Combine`
+/// (`modules/commitstatus/commit_status.go`, Gitea 28.4) folds `error`, `failure` *and*
+/// `warning` into `failure`, and `services/pull/commit_status.go` blocks a merge on any required
+/// check whose combined state is not `success`. Counting it as passed would let
+/// `gea pr checks && gea pr merge` walk into a merge the server refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tally {
     Passed,
@@ -101,7 +107,9 @@ pub(crate) enum Tally {
 /// How one check counts. An empty status is Gitea's "queued but not started", so it is pending.
 pub(crate) fn tally(check: &CommitStatus) -> Tally {
     match &check.status {
-        CommitStatusState::Failure | CommitStatusState::Error => Tally::Failed,
+        CommitStatusState::Failure | CommitStatusState::Error | CommitStatusState::Warning => {
+            Tally::Failed
+        }
         CommitStatusState::Pending => Tally::Pending,
         CommitStatusState::Unknown(s) if s.is_empty() => Tally::Pending,
         CommitStatusState::Skipped => Tally::Skipped,
@@ -703,6 +711,19 @@ mod tests {
         assert_eq!(summary(&none), "none configured");
     }
 
+    /// Bug this prevents: `gea pr checks && gea pr merge` passing the gate on a `warning`, and the
+    /// merge then refused, because Gitea folds `warning` into `failure` when it decides whether
+    /// the required checks passed (see [`tally`]).
+    #[test]
+    fn warning_counts_as_failed_because_gitea_blocks_the_merge_on_it() {
+        let warned = status(vec![check("build", "success"), check("style", "warning")]);
+        assert_eq!(verdict(&warned), Verdict::Failed);
+        assert_eq!(summary(&warned), "1 of 2 failed");
+        let err = finish(verdict(&warned), &RepoSlug::new("them", "proj"), pr42(), &warned)
+            .expect_err("a warning blocks the merge");
+        assert_eq!(err.exit_code(), EXIT_FAILED);
+    }
+
     /// A queued check arrives with an *empty* state rather than `pending`. Rendering that as a blank
     /// cell makes the row look truncated, and counting it as passed would be wrong.
     #[test]
@@ -896,7 +917,7 @@ mod tests {
         let s = status(vec![
             actions("ci / build", "success", 6441),
             check("lint", "success"),
-            check("style", "warning"),
+            check("style", "skipped"),
         ]);
         let out = human(&s, false);
         assert!(!out.contains("next:"));
