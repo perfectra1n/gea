@@ -26,6 +26,8 @@
 //! storing it is `gea auth login`'s job, and doing it in two places would mean two places to leak
 //! from.
 
+mod keys;
+
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -86,6 +88,8 @@ pub enum KeyCmd {
     List(KeyListArgs),
     /// Add an SSH key from a file, or from stdin with `-`
     Add(KeyAddArgs),
+    /// Show one of your SSH keys, by id or title
+    View(keys::KeyViewArgs),
     /// Delete an SSH key by id
     Delete(KeyDeleteArgs),
 }
@@ -96,6 +100,15 @@ pub enum GpgCmd {
     List(KeyListArgs),
     /// Add an armoured GPG public key from a file, or from stdin with `-`
     Add(GpgAddArgs),
+    /// Show one of your GPG keys, by id or key id
+    View(keys::GpgViewArgs),
+    /// Print the token to sign with your key, to prove it is yours
+    ///
+    /// Sign and verify in one pipe:
+    ///   gea user gpg-key token | gpg -a --default-key KEY-ID --detach-sig | gea user gpg-key verify KEY-ID -
+    Token,
+    /// Mark a GPG key verified, with a signature of the token
+    Verify(keys::GpgVerifyArgs),
     /// Delete a GPG key by id
     Delete(KeyDeleteArgs),
 }
@@ -225,10 +238,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
             Cmd::SshKey(KeyCmd::List(a)) => ssh_list(emit, globals, &api, a).await,
             Cmd::SshKey(KeyCmd::Add(a)) => ssh_add(rt, emit, &api, a).await,
+            Cmd::SshKey(KeyCmd::View(a)) => keys::ssh_view(emit, &api, a).await,
             Cmd::SshKey(KeyCmd::Delete(a)) => ssh_delete(rt, &api, a).await,
 
             Cmd::GpgKey(GpgCmd::List(a)) => gpg_list(emit, globals, &api, a).await,
             Cmd::GpgKey(GpgCmd::Add(a)) => gpg_add(rt, emit, &api, a).await,
+            Cmd::GpgKey(GpgCmd::View(a)) => keys::gpg_view(emit, &api, a).await,
+            Cmd::GpgKey(GpgCmd::Token) => keys::gpg_token(emit, &api).await,
+            Cmd::GpgKey(GpgCmd::Verify(a)) => keys::gpg_verify(emit, &api, a).await,
             Cmd::GpgKey(GpgCmd::Delete(a)) => gpg_delete(rt, &api, a).await,
 
             Cmd::Token(TokenCmd::List(a)) => token_list(rt, emit, globals, &api, a).await,
@@ -251,11 +268,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::View(_) | Cmd::List(_) => FieldTable::Op("userGet"),
-        Cmd::SshKey(KeyCmd::List(_)) | Cmd::SshKey(KeyCmd::Add(_)) => {
+        Cmd::SshKey(KeyCmd::List(_) | KeyCmd::Add(_) | KeyCmd::View(_)) => {
             FieldTable::Op("userCurrentListKeys")
         }
-        Cmd::GpgKey(GpgCmd::List(_)) | Cmd::GpgKey(GpgCmd::Add(_)) => {
+        Cmd::GpgKey(GpgCmd::List(_) | GpgCmd::Add(_) | GpgCmd::View(_) | GpgCmd::Verify(_)) => {
             FieldTable::Op("userCurrentListGPGKeys")
+        }
+        Cmd::GpgKey(GpgCmd::Token) => {
+            FieldTable::Prose("this command prints the token alone, ready to pipe into gpg")
         }
         Cmd::Token(TokenCmd::List(_)) => FieldTable::Op("userGetTokens"),
         Cmd::Token(TokenCmd::Create(_)) => FieldTable::Op("userCreateToken"),
