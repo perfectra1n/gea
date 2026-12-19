@@ -63,8 +63,8 @@ pub async fn run_unpin(
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     if found.pr.pin_order == 0 {
-        support::note(rt.term(), &format!("#{} is not pinned", found.pr.number));
-        return emit.one_text(&found.pr, |_| said("Unpinned", &found.pr));
+        // Nothing was unpinned, so stdout does not say it was.
+        return emit.one_text(&found.pr, |_| not_pinned(&found.pr));
     }
     api.issue().unpin_issue(&found.slug.owner, &found.slug.name, found.index()).await?;
     // Unpinning answers with no body.
@@ -80,6 +80,16 @@ async fn reread(api: &Api, found: &common::Found) -> Result<PullRequest> {
 fn said(verb: &str, pr: &PullRequest) -> String {
     format!(
         "{verb} pull request #{} ({})\n{}\n",
+        pr.number,
+        defang_line(&pr.title),
+        defang_line(&pr.html_url)
+    )
+}
+
+/// What `pr unpin` prints for a pull request that was not pinned: its state, not an action.
+fn not_pinned(pr: &PullRequest) -> String {
+    format!(
+        "Pull request #{} ({}) is not pinned\n{}\n",
         pr.number,
         defang_line(&pr.title),
         defang_line(&pr.html_url)
@@ -154,5 +164,8 @@ mod tests {
         };
         let text = super::said("Pinned", &evil);
         assert!(!text.contains('\u{1b}') && text.contains("^["), "{text:?}");
+        let text = super::not_pinned(&evil);
+        assert!(!text.contains('\u{1b}') && text.contains("is not pinned"), "{text:?}");
+        assert!(!text.contains("Unpinned"), "an unpin that never happened is not reported");
     }
 }
