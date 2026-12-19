@@ -19,6 +19,8 @@
 //! `set-default` is how such a checkout is made to work at all — which is why the resolver reads
 //! that value *verbatim* rather than looking at the URL again.
 
+use std::io::Write;
+
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::context::{
@@ -107,7 +109,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// remote-name scoring with the score it won by.
 fn view(rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
     let ctx = rt.repo(globals)?;
-    println!("{}", ctx.slug);
+    writeln!(crate::output::stdout(), "{}", ctx.slug)?;
     support::note(rt.term(), &format!("resolved from {}", ctx.source));
     Ok(())
 }

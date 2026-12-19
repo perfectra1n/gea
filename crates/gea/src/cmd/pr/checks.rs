@@ -137,7 +137,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 rt.term(),
                 &found,
                 Hint { host: rt.host(), scoped },
-                &mut std::io::stdout().lock(),
+                &mut crate::output::stdout(),
                 &mut std::io::stderr().lock(),
             )?;
             if status.statuses.is_empty() {
@@ -162,7 +162,7 @@ pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
             status_for(&api, &found, !matches!(wanted, support::machine::Wanted::Machine(_))).await;
 
         common::emit_or(&rt, globals, &wanted, &found.pr, || {
-            let mut out = std::io::stdout().lock();
+            let mut out = crate::output::stdout();
             out.write_all(common::detail(&found.pr, rt.term(), false).as_bytes())?;
             let mut table = Table::new(rt.term());
             table.row([
