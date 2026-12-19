@@ -260,7 +260,15 @@ fn compare_refuses_two_dots_before_any_request() {
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("BASE...HEAD"), "{err}");
     assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
-    for bad in [&["a...-x"][..], &["main"][..], &["...b"][..]] {
+    for bad in [
+        &["a...-x"][..],
+        &["main"][..],
+        &["...b"][..],
+        &["a...b...c"][..],
+        &["a..b...c"][..],
+        &["a", "b..c"][..],
+        &["a..b", "c"][..],
+    ] {
         let refs: Vec<String> = bad.iter().map(ToString::to_string).collect();
         assert!(super::compare::CompareSpec::parse(&refs).is_err(), "{bad:?}");
     }
@@ -351,7 +359,7 @@ fn commit_pr_404_keeps_not_found_and_adds_the_hint() {
     assert_eq!(err.exit_code(), 5);
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
     assert!(text.contains("gea commit view"), "{text}");
-    assert!(text.contains("pull request does not exist"), "the server's words stay: {text}");
+    assert!(text.contains("pull request 0123456"), "names the pull request asked for: {text}");
 }
 
 /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
@@ -479,4 +487,35 @@ fn commit_status_on_an_unpushed_detached_head_is_not_found() {
     assert!(
         t::calls(&fake, "GET", &format!("/api/v1/repos/o/r/commits/{PARENT}/status")).is_empty()
     );
+}
+
+/// An unpushed detached HEAD is not found for `commit list` either, rather than listing from a
+/// commit the server lacks.
+#[test]
+fn commit_list_on_an_unpushed_detached_head_is_not_found() {
+    let fake = Arc::new(t::on(
+        server(&green()),
+        "GET",
+        &format!("/api/v1/repos/o/r/git/commits/{PARENT}"),
+        Canned::json(404, r#"{"message":"object does not exist"}"#),
+    ));
+    let (result, _) = t::run_captured(&["commit", "list"], fake.clone(), detached_unpushed);
+    assert_eq!(result.unwrap_err().exit_code(), 5);
+    assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/commits").is_empty());
+}
+
+/// An author name with a newline and tabs does not forge a row or columns of `commit list`'s TSV.
+#[test]
+fn a_subject_cannot_forge_a_row() {
+    let forged = listed_json()
+        .replace(r#""login":"alice""#, r#""login":"""#)
+        .replace(r#""name":"Alice""#, r#""name":"Al\nf00\tforged\tx""#);
+    let fake =
+        Arc::new(t::on_fn(server(&green()), "GET", "/api/v1/repos/o/forged/commits", move |c| {
+            t::paged(c, &format!("[{forged}]"))
+        }));
+    let (result, out) = t::run_captured(&["commit", "list", "-R", "o/forged"], fake, t::checkout);
+    result.unwrap();
+    assert_eq!(out.lines().count(), 1, "{out:?}");
+    assert!(out.contains("Al^Jf00^Iforged^Ix"), "{out:?}");
 }

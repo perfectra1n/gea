@@ -634,6 +634,20 @@ pub async fn expand_sha(
     expands(&commit.sha).ok_or_else(|| not_found(Resource::Commit, short, slug))
 }
 
+/// A 404 for `id`, in either shape [`is_missing`] accepts, re-pointed at the `kind` and `id` the
+/// user typed: [`Error::retarget_not_found`] for a resource 404 (keeping the server's words), and
+/// a local `ResourceNotFound` for a repository 404 the client did not probe. Anything else is
+/// returned unchanged.
+pub fn retarget_missing(e: Error, kind: Resource, id: impl fmt::Display, slug: &RepoSlug) -> Error {
+    if e.is_not_found() {
+        e.retarget_not_found(kind, id, Some(slug))
+    } else if is_missing(&e) {
+        not_found(kind, id, slug)
+    } else {
+        e
+    }
+}
+
 /// A 404 that means "no such branch or commit", in either shape `http::classify` gives it.
 pub fn is_missing(e: &Error) -> bool {
     matches!(

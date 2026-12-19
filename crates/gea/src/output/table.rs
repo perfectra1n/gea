@@ -62,7 +62,7 @@ impl Table {
         self
     }
 
-    /// A row of text the server sent (names, messages, contexts), every cell [`defang`]ed.
+    /// A row of text the server sent (names, subjects, contexts), every cell [`defang_line`]d.
     ///
     /// The constructor for a row of untrusted text: anything a user other than the reader chose
     /// reaches the terminal through here, so an escape sequence in a commit author's name cannot
@@ -72,7 +72,7 @@ impl Table {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.rows.push(cells.into_iter().map(|c| defang(c.as_ref())).collect());
+        self.rows.push(cells.into_iter().map(|c| defang_line(c.as_ref())).collect());
         self
     }
 
@@ -277,19 +277,43 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
     assigned.into_iter().map(|w| w.unwrap_or(1).max(1)).collect()
 }
 
-/// Text a user chose (a diff, a commit message, a name), with control characters replaced by
-/// caret notation so it cannot reprogram the terminal it is printed to.
-///
-/// `\t`, `\n` and `\r` survive: a diff of a file containing tabs has to remain one, and none of the
-/// three can reprogram a terminal. Everything else in C0, plus DEL and the C1 range, becomes `^X` —
+/// Text a user chose that is printed as **one line**, a table cell or a detail value (a name, a
+/// subject, a check's context): every control character, `\t`, `\n` and `\r` included, becomes
+/// caret notation. A newline in a cell would forge a row of its own, and a tab a column, in
+/// exactly the TSV a script splits. [`Table::text_row`] and `render::fact` always use this.
+pub fn defang_line(text: &str) -> String {
+    defang(text, Keep::Nothing)
+}
+
+/// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message):
+/// control characters become caret notation, but `\t`, `\n` and `\r` survive, because a diff of
+/// a file containing tabs has to remain one, and none of the three can reprogram a terminal.
+pub fn defang_block(text: &str) -> String {
+    defang(text, Keep::Layout)
+}
+
+/// Which harmless control characters survive [`defang`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// None: the text is one cell.
+    Nothing,
+    /// `\t`, `\n`, `\r`: the text is a block with its own layout.
+    Layout,
+}
+
+/// Control characters as caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
 /// visible, harmless, and reversible by eye.
-pub fn defang(text: &str) -> String {
-    if !text.chars().any(is_dangerous) {
+fn defang(text: &str, keep: Keep) -> String {
+    let dangerous = |c: char| match (c, keep) {
+        ('\t' | '\n' | '\r', Keep::Layout) => false,
+        (c, Keep::Layout | Keep::Nothing) => c.is_control(),
+    };
+    if !text.chars().any(dangerous) {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        if !is_dangerous(c) {
+        if !dangerous(c) {
             out.push(c);
             continue;
         }
@@ -307,15 +331,21 @@ pub fn defang(text: &str) -> String {
     out
 }
 
-fn is_dangerous(c: char) -> bool {
-    match c {
-        '\t' | '\n' | '\r' => false,
-        c => c.is_control(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    /// **Security.** A cell holding `alice\nfake\trow` must not become a second row (or a
+    /// second column) in the TSV a script splits: in a cell, newline, carriage return and tab
+    /// are caret notation; in a block they survive.
+    #[test]
+    fn a_text_row_cell_cannot_forge_a_row_or_a_column() {
+        let mut t = Table::new(&Term::piped());
+        t.text_row(["1", "alice\nforged\trow\r"]);
+        let out = t.render_to_string();
+        assert_eq!(out, "1\talice^Jforged^Irow^M\n");
+        assert_eq!(out.lines().count(), 1);
+        assert_eq!(defang_block("a\tb\nc\x1b"), "a\tb\nc^[");
+    }
+
     use super::*;
 
     fn sample(term: &Term) -> Table {
