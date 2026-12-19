@@ -579,19 +579,11 @@ const INPUT_FLAG: support::interact::Needed<'static> =
 /// pre-filled, since Enter would then send something other than the file's default.
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
-        let shown = Some(input.default.as_str()).filter(|d| !d.is_empty() && defang_line(d) == *d);
-        // A default too unruly to pre-fill (a block scalar's newline) is still the answer to
-        // Enter: said in the help, and sent when nothing is typed.
-        let hidden = shown.is_none() && !input.default.is_empty();
-        let mut help = defang_line(&input.description);
-        if hidden {
-            let sep = if help.is_empty() { "" } else { " " };
-            help.push_str(&format!("{sep}(Enter keeps the workflow's default)"));
-        }
-        let help = Some(help).filter(|h| !h.is_empty());
+        // `prompt_inputs` never asks for an input whose default it could not pre-fill as is.
+        let default = Some(input.default.as_str()).filter(|d| !d.is_empty());
+        let help = Some(defang_line(&input.description)).filter(|d| !d.is_empty());
         let name = defang_line(&input.name);
-        let answer = support::interact::ask_with_help(INPUT_FLAG, &name, shown, help.as_deref())?;
-        Ok(if hidden && answer.is_empty() { input.default.clone() } else { answer })
+        support::interact::ask_with_help(INPUT_FLAG, &name, default, help.as_deref())
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
@@ -623,6 +615,12 @@ pub(crate) fn prompt_inputs(
     let ask_all = given.is_empty();
     for input in declared {
         if given.contains_key(&input.name) || !(input.required || ask_all) {
+            continue;
+        }
+        // A default that cannot be offered as it is (a block scalar, escapes, text defanging
+        // would change) is left to the server, which applies the file's own: asked, Enter
+        // would send something else.
+        if input.default_unread || defang_line(&input.default) != input.default {
             continue;
         }
         let value = match input.kind_or_default() {
@@ -746,8 +744,12 @@ fn check_inputs(
     // required inputs and none given took three dispatches to find out what it wanted, each one
     // a round trip that ended in the same refusal. Reporting before the request is the whole
     // point of this function, and it is only worth anything if it reports all of it at once.
-    let missing: Vec<&yaml::Input> =
-        declared.iter().filter(|i| i.required && !given.contains_key(&i.name)).collect();
+    // A required input with a default is not missing: the server applies the default.
+    let has_default = |i: &yaml::Input| !i.default.is_empty() || i.default_unread;
+    let missing: Vec<&yaml::Input> = declared
+        .iter()
+        .filter(|i| i.required && !has_default(i) && !given.contains_key(&i.name))
+        .collect();
     match missing.as_slice() {
         [] => {}
         [only] => {
@@ -1305,6 +1307,13 @@ mod tests {
         prompt_inputs(&declared, &mut given, &Scripted).unwrap();
         assert_eq!(given["env"], "prod");
         assert_eq!(given["dry"], "true");
+
+        // A default that cannot be offered as it is goes unasked and unsent: the server applies
+        // the file's own.
+        let unread = yaml::Input { default_unread: true, ..input("notes", "", true, &[]) };
+        let mut given = BTreeMap::new();
+        prompt_inputs(&[unread], &mut given, &Scripted).unwrap();
+        assert!(given.is_empty(), "{given:?}");
     }
 
     /// The five newest runs of that workflow, on its own route.

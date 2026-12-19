@@ -30,6 +30,10 @@ pub(crate) struct Input {
     pub kind: String,
     pub description: String,
     pub default: String,
+    /// The file declares a default this scanner cannot read faithfully: a block scalar
+    /// (`default: |`), or a quoted one with escapes. `default` is then empty, and a caller that
+    /// cannot send the real value leaves the input out, so the server applies it.
+    pub default_unread: bool,
     pub required: bool,
     pub options: Vec<String>,
 }
@@ -194,8 +198,13 @@ pub(crate) fn parse(source: &str) -> Parsed {
                 }
                 match line.key {
                     Some("type") => current.kind = scalar(line.value).to_owned(),
-                    Some("description") => current.description = scalar(line.value).to_owned(),
-                    Some("default") => current.default = scalar(line.value).to_owned(),
+                    Some("description") => {
+                        current.description = readable(line.value).unwrap_or_default().to_owned();
+                    }
+                    Some("default") => match readable(line.value) {
+                        Some(v) => current.default = v.to_owned(),
+                        None => current.default_unread = true,
+                    },
                     Some("required") => current.required = scalar(line.value) == "true",
                     Some("options") => {
                         options_at = Some(line.indent);
@@ -285,6 +294,17 @@ fn strip_comment(s: &str) -> &str {
     s.trim_end()
 }
 
+/// A scalar this line scanner reads faithfully, its quotes removed; `None` for a block scalar
+/// (`|`, `>-`, …), whose text is on the lines below, or a quoted one holding escapes.
+fn readable(value: &str) -> Option<&str> {
+    let v = value.trim();
+    let block = (v.starts_with('|') || v.starts_with('>'))
+        && v[1..].chars().all(|c| matches!(c, '-' | '+' | '0'..='9'));
+    let escaped = (v.starts_with('"') && v.contains('\\'))
+        || (v.starts_with('\'') && v[1..].trim_end_matches('\'').contains("''"));
+    (!block && !escaped).then(|| scalar(v))
+}
+
 /// A scalar with its quotes removed.
 fn scalar(value: &str) -> &str {
     let v = value.trim();
@@ -338,6 +358,23 @@ jobs:
   package:
     runs-on: [self-hosted, arm64]
 "#;
+
+    /// Bug this prevents: `default: |` read as the default `|`, which a prompt then pre-filled
+    /// and Enter sent in place of the file's real text.
+    #[test]
+    fn a_default_this_scanner_cannot_read_is_marked_unread() {
+        let p = parse(
+            "on:\n  workflow_dispatch:\n    inputs:\n      notes:\n        description: >-\n          long\n        default: |\n          line one\n      quoted:\n        default: \"a\\tb\"\n      plain:\n        default: 'it''s'\n      ok:\n        default: \"fine\"\n",
+        );
+        let inputs = p.dispatch.unwrap();
+        let by = |n: &str| inputs.iter().find(|i| i.name == n).unwrap();
+        assert!(by("notes").default_unread && by("notes").default.is_empty());
+        assert!(by("notes").description.is_empty());
+        assert!(by("quoted").default_unread);
+        assert!(by("plain").default_unread);
+        assert!(!by("ok").default_unread);
+        assert_eq!(by("ok").default, "fine");
+    }
 
     #[test]
     fn a_realistic_workflow_yields_its_name_events_inputs_and_labels() {
