@@ -136,8 +136,11 @@ pub(super) async fn poll(
 
         // Diagnose once, not every poll: a run waiting on a label nobody offers will still be
         // waiting on the next poll, and repeating the explanation every three seconds is noise.
-        if !announced_wait && run.run_status().is_queued() {
-            let jobs = fetch_jobs(api, slug, run.id).await?;
+        // Its read rides out a blip as the run's own does; the diagnosis waits for the next poll.
+        if !announced_wait
+            && run.run_status().is_queued()
+            && let Some(jobs) = outage.record(fetch_jobs(api, slug, run.id).await)?
+        {
             for line in diagnose_waiting(api, slug, &jobs).await {
                 support::note(term, &line);
             }
