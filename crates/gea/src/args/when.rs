@@ -13,6 +13,52 @@ use jiff::tz::TimeZone;
 use super::Refusal;
 use super::duration;
 
+/// A point in time as written: an RFC 3339 instant, or a bare `YYYY-MM-DD` date, which each type
+/// here reads as its own midnight.
+enum Written {
+    Instant(jiff::Timestamp),
+    Date(jiff::civil::Date),
+}
+
+impl Written {
+    /// `None` for text shaped like neither, which the caller may read otherwise (a duration).
+    ///
+    /// Only a bare `YYYY-MM-DD` is a date: a `civil::Date` also reads a whole date and time,
+    /// dropping the time. A time of day with no offset (`2026-12-31T13:45:00`) is refused
+    /// rather than read in some zone: it could mean any of a day's worth of instants, and the
+    /// fix is one character.
+    fn read(text: &str) -> Result<Option<Self>, Refusal> {
+        if let Ok(ts) = text.parse::<jiff::Timestamp>() {
+            return Ok(Some(Self::Instant(ts)));
+        }
+        if is_bare_date(text) {
+            return text
+                .parse::<jiff::civil::Date>()
+                .map(|d| Some(Self::Date(d)))
+                .map_err(|e| Refusal::new(format!("{text:?} is not a date: {e}")));
+        }
+        let has_time = text.contains(['T', 't', ' ']);
+        if has_time && text.parse::<jiff::civil::DateTime>().is_ok() {
+            return Err(Refusal::new(format!(
+                "{text:?} has a time of day but no UTC offset, so it could be any of a day's \
+                 worth of instants; add Z for UTC (e.g. 2026-12-31T13:45:00Z) or an offset \
+                 (e.g. 2026-12-31T13:45:00+02:00), or write the bare date"
+            )));
+        }
+        Ok(None)
+    }
+}
+
+/// `YYYY-MM-DD` and nothing else: four digits, a dash, two, a dash, two.
+fn is_bare_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+}
+
 /// A deadline: a full RFC 3339 timestamp, or a bare `YYYY-MM-DD` meaning midnight UTC.
 ///
 /// A bare date is not valid RFC 3339, so without this the server answers `parsing time
@@ -26,14 +72,15 @@ impl FromStr for Deadline {
 
     fn from_str(text: &str) -> Result<Self, Refusal> {
         let trimmed = text.trim();
-        if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
-            return Ok(Self(Timestamp::from_jiff(ts)));
-        }
-        if let Ok(date) = trimmed.parse::<jiff::civil::Date>() {
-            let zoned = date
-                .to_zoned(TimeZone::UTC)
-                .map_err(|e| Refusal::new(format!("{trimmed:?} is not a date gea can use: {e}")))?;
-            return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
+        match Written::read(trimmed)? {
+            Some(Written::Instant(ts)) => return Ok(Self(Timestamp::from_jiff(ts))),
+            Some(Written::Date(date)) => {
+                let zoned = date.to_zoned(TimeZone::UTC).map_err(|e| {
+                    Refusal::new(format!("{trimmed:?} is not a date gea can use: {e}"))
+                })?;
+                return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
+            }
+            None => {}
         }
         Err(Refusal::new(format!(
             "{trimmed:?} is not a date; write it as YYYY-MM-DD (e.g. 2026-12-31) or as a full RFC \
@@ -56,14 +103,15 @@ impl TimeBound {
     /// Parse `input` as seen at `now` from the time zone `tz`.
     pub fn parse_at(input: &str, now: jiff::Timestamp, tz: &TimeZone) -> Result<Self, Refusal> {
         let text = input.trim();
-        if let Ok(t) = text.parse::<jiff::Timestamp>() {
-            return Ok(Self(Timestamp::from_jiff(t)));
-        }
-        if let Ok(date) = text.parse::<jiff::civil::Date>() {
-            let zoned = date
-                .to_zoned(tz.clone())
-                .map_err(|e| Refusal::new(format!("{text:?} is not a usable date: {e}")))?;
-            return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
+        match Written::read(text)? {
+            Some(Written::Instant(t)) => return Ok(Self(Timestamp::from_jiff(t))),
+            Some(Written::Date(date)) => {
+                let zoned = date
+                    .to_zoned(tz.clone())
+                    .map_err(|e| Refusal::new(format!("{text:?} is not a usable date: {e}")))?;
+                return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
+            }
+            None => {}
         }
         if let Ok(seconds) = duration::parse_seconds(text) {
             // Checked: `now - 999999999w` is before the earliest instant there is, and plain
@@ -136,6 +184,31 @@ mod tests {
         }
         // The largest that fits still parses.
         assert!(bound("1000w").is_ok());
+    }
+
+    /// Bug this prevents: `2026-12-31T13:45:00`, with no offset, read as the bare date
+    /// `2026-12-31` with its time of day silently dropped. A time of day with no offset could
+    /// mean any of twenty-odd instants, so it is refused, naming the two ways to say which.
+    #[test]
+    fn a_time_of_day_without_an_offset_is_refused() {
+        for input in ["2026-12-31T13:45:00", "2026-12-31T13:45", "2026-12-31 13:45:00"] {
+            let e = gitea_core::Error::from(input.parse::<Deadline>().unwrap_err());
+            assert_eq!(e.exit_code(), 2, "{input}: {e}");
+            assert!(e.to_string().contains("offset"), "{input}: {e}");
+            let e = gitea_core::Error::from(bound(input).unwrap_err());
+            assert_eq!(e.exit_code(), 2, "{input}: {e}");
+            assert!(e.to_string().contains("offset"), "{input}: {e}");
+        }
+        // With an offset, the time of day is kept.
+        let Deadline(ts) = "2026-12-31T13:45:00+02:00".parse().unwrap();
+        assert_eq!(ts.as_jiff().to_string(), "2026-12-31T11:45:00Z");
+        assert_eq!(bound("2026-09-01T09:00:00+02:00").unwrap(), "2026-09-01T07:00:00Z");
+        // Only a bare YYYY-MM-DD is a date; nothing else shaped like one is.
+        for input in ["garbage", "2026-13-01", "2026-02-30", "20261231"] {
+            let e = gitea_core::Error::from(input.parse::<Deadline>().unwrap_err());
+            assert_eq!(e.exit_code(), 2, "{input}: {e}");
+            assert!(bound(input).is_err(), "{input}");
+        }
     }
 
     #[test]
