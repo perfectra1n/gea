@@ -38,7 +38,6 @@ use gitea_model::StopWatch;
 use crate::args::{YesArg, duration};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
-use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
@@ -154,7 +153,7 @@ async fn start(
     // issue is holding the timer, and that is the only fact the user needs.
     if let Some(running) = running(api).await? {
         if is_same(&running, &slug, args.issue) {
-            porcelain::note(
+            support::note(
                 rt.term(),
                 &format!("Already timing {} ({})", label(&running), elapsed(&running)),
             );
@@ -167,7 +166,7 @@ async fn start(
         .start_stop_watch(&slug.owner, &slug.name, args.issue.get())
         .await
         .map_err(|e| explain(e, &slug))?;
-    porcelain::note(rt.term(), &format!("Timing {slug}#{}", args.issue));
+    support::note(rt.term(), &format!("Timing {slug}#{}", args.issue));
 
     // Only re-read when someone is going to look at the document; the note above is the whole
     // answer for a human, and a second round trip for it would be waste.
@@ -219,7 +218,7 @@ async fn stop(
         // from the read that preceded it — which is also why `stop` is worth a porcelain
         // command: the API's 204 tells you nothing about what was recorded.
         Some(w) => {
-            porcelain::note(
+            support::note(
                 rt.term(),
                 &format!(
                     "Stopped {} and recorded {}. View with `gea times list {}`.",
@@ -231,7 +230,7 @@ async fn stop(
             report(emit, w)
         }
         None => {
-            porcelain::note(rt.term(), &format!("Stopped the timer on {}", target.describe()));
+            support::note(rt.term(), &format!("Stopped the timer on {}", target.describe()));
             Ok(())
         }
     }
@@ -257,14 +256,14 @@ async fn cancel(
         .map_err(|e| explain(e, &target.slug))?;
     match &target.watch {
         Some(w) => {
-            porcelain::note(
+            support::note(
                 rt.term(),
                 &format!("Discarded {} on {}. No time recorded.", elapsed(w), label(w)),
             );
             report(emit, w)
         }
         None => {
-            porcelain::note(rt.term(), &format!("Discarded the timer on {}", target.describe()));
+            support::note(rt.term(), &format!("Discarded the timer on {}", target.describe()));
             Ok(())
         }
     }
@@ -295,9 +294,9 @@ pub(crate) fn render_status(term: &Term, w: &StopWatch) -> String {
     use std::fmt::Write as _;
     let mut o = String::new();
     if term.tty {
-        let _ = writeln!(o, "{}  {}", label(w), porcelain::dash(&w.issue_title));
+        let _ = writeln!(o, "{}  {}", label(w), support::render::dash(&w.issue_title));
         let _ = writeln!(o, "elapsed  {}", elapsed(w));
-        let _ = writeln!(o, "started  {}", porcelain::when(w.created));
+        let _ = writeln!(o, "started  {}", support::render::when(w.created));
         let _ = writeln!(o, "\nNot yet recorded. Save with `gea stopwatch stop`.");
     } else {
         let _ = writeln!(o, "{}\t{}\t{}", label(w), w.seconds, w.issue_title);
@@ -352,7 +351,7 @@ async fn target(
             issue: IssueIndex::new(w.issue_index),
             watch: Some(w),
         }),
-        (None, None) => Err(porcelain::usage(
+        (None, None) => Err(support::usage(
             "no stopwatch is running. Start one with `gea stopwatch start <issue>`.",
         )),
         (Some(index), w) => {
@@ -396,7 +395,7 @@ fn explain(e: Error, slug: &RepoSlug) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
