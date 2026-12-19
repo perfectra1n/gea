@@ -88,6 +88,21 @@ impl Triad {
     }
 }
 
+impl Triad {
+    /// Render one record of a stream through the pipeline (see [`Pipeline::render_record`]).
+    pub fn render_record(
+        &self,
+        value: Value,
+        term: &Term,
+        header: crate::output::csv::Header,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        self.pipeline().render_record(value, term, header, out)?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
 /// A field list as typed, trimmed, empties dropped: `"id, name,"` is `["id", "name"]`.
 pub fn split_fields(list: &str) -> Vec<String> {
     list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
