@@ -57,6 +57,7 @@ gea issue list --label bug --state all -L 50
 gea release create v0.1.0 ./dist/*        # create a release and upload its assets
 gea ci                                   # CI for the branch you are on; exit 1 red, 8 running
 gea ci logs 42                           # logs of the failed jobs in pull request 42's CI
+gea commit status main                   # a commit's checks; exit 1 failed, 8 pending
 gea run watch 1234 --exit-status         # wait for an Actions run to finish
 ```
 

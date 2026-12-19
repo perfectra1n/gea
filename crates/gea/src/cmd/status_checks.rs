@@ -474,8 +474,7 @@ mod tests {
     #[test]
     fn commit_subject_advises_commit_status_not_pr_checks() {
         let pending = status(vec![check("build", "pending")]);
-        let err = finish(Verdict::Pending, &repo(), on_main(), &pending)
-            .expect_err("pending");
+        let err = finish(Verdict::Pending, &repo(), on_main(), &pending).expect_err("pending");
         assert_eq!(err.exit_code(), EXIT_PENDING);
         let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(text.contains("checks are pending on commit main"), "{text}");

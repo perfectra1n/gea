@@ -1,0 +1,80 @@
+//! `gea commit list`.
+
+use clap::Args as ClapArgs;
+use gitea_core::error::Result;
+
+use super::target;
+use crate::args::RevArg;
+use crate::cmd::support::{self, Emit, resolve};
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+List commits, newest first.
+
+REF is a branch, a tag or a commit SHA. Without one, lists from the branch you are on, or the
+default branch outside a checkout.
+
+  gea commit list
+  gea commit list v1.2.0 -L 5
+  gea commit list main --path src/lib.rs
+  gea commit list feature --not main
+  gea commit list --json sha,commit --jq '.[].sha'")]
+pub struct Args {
+    /// Branch, tag or commit to list from. Defaults to the branch you are on
+    #[arg(value_name = "REF")]
+    pub rev: Option<RevArg>,
+
+    /// Only commits that changed this file or directory
+    #[arg(long, value_name = "PATH")]
+    pub path: Option<String>,
+
+    /// Leave out the commits this ref also has
+    #[arg(long, value_name = "REF")]
+    pub not: Option<RevArg>,
+
+    /// Maximum number of commits (also settable as --limit)
+    #[arg(short = 'L', value_name = "N")]
+    pub limit: Option<usize>,
+
+    /// Open the commit history in a browser
+    #[arg(short = 'w', long)]
+    pub web: bool,
+}
+
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) -> Result<()> {
+    let (slug, from) = target::list_from(rt, globals, a.rev.as_ref())?;
+    if a.web {
+        // The history page needs a ref: `/commits` alone is a 404.
+        let from = match &from {
+            Some(from) => from.clone(),
+            None => resolve::default_branch(&support::api(rt), &slug).await?,
+        };
+        let url = support::WebUrl::root(rt).repo(&slug)?.segment("commits")?.segment(&from)?;
+        return support::Interact::of(rt).open(&url);
+    }
+    // Stats, files and signatures cost the server work for every commit listed, so they are
+    // asked for only when the output will show them. The signature lives in `commit`.
+    let query = gitea_client::query::RepoGetAllCommitsQuery {
+        sha: from,
+        path: a.path.clone(),
+        not: a.not.as_ref().map(ToString::to_string),
+        stat: Some(emit.selects("stats")),
+        files: Some(emit.selects("files")),
+        verification: Some(emit.selects("commit")),
+        ..Default::default()
+    };
+    let api = support::api(rt);
+    let ops = api.repo();
+    let commits = support::fetch(
+        globals,
+        a.limit,
+        ops.get_all_commits(&slug.owner, &slug.name, &query),
+        |p| ops.get_all_commits_page(&slug.owner, &slug.name, &query, p),
+    )
+    .await?;
+    let shown = commits.counted("commits");
+    let commits = commits.items;
+    emit.list(&commits, shown, |table| super::table(table, &commits))
+}

@@ -5227,11 +5227,18 @@ mod tests {
         });
         assert!(run.contains(&format!("gea run view 6442{scope} --log-failed")), "{run}");
         assert!(run.contains(&format!("gea run logs 6442{scope}")), "{run}");
-        let pending =
-            out(ErrorKind::ChecksPending { repo: repo.clone(), subject: CheckSubject::PullRequest { index: "42".into() }, pending: vec![] });
+        let pending = out(ErrorKind::ChecksPending {
+            repo: repo.clone(),
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            pending: vec![],
+        });
         assert!(pending.contains(&format!("gea pr checks 42{scope}")), "{pending}");
         assert!(pending.contains(&format!("gea pr merge 42{scope} --auto")), "{pending}");
-        let failed = out(ErrorKind::ChecksFailed { repo, subject: CheckSubject::PullRequest { index: "42".into() }, failed: vec![] });
+        let failed = out(ErrorKind::ChecksFailed {
+            repo,
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            failed: vec![],
+        });
         assert!(failed.contains(&format!("gea pr checks 42{scope} --web")), "{failed}");
         // The note wraps; the command in it is whole once the lines are joined.
         let joined = failed.split_whitespace().collect::<Vec<_>>().join(" ");
