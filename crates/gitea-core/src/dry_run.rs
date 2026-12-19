@@ -296,11 +296,21 @@ pub struct DryRunGit<G> {
     log: Arc<DryRunLog>,
     /// Shown as `git -C <dir>` in the report.
     dir: Option<PathBuf>,
+    /// The git underneath, asked once and only when a read needs an option that depends on it.
+    /// `None` inside: the answer did not parse, and git is taken to be current.
+    version: std::sync::OnceLock<Option<GitVersion>>,
 }
 
 impl<G: GitCtx> DryRunGit<G> {
     pub fn new(inner: G, log: Arc<DryRunLog>, dir: Option<PathBuf>) -> Self {
-        Self { inner, log, dir }
+        Self { inner, log, dir, version: std::sync::OnceLock::new() }
+    }
+
+    fn version(&self) -> Option<GitVersion> {
+        *self.version.get_or_init(|| {
+            let out = self.inner.exec(&os(&["version"]), GitIo::Capture).ok()?;
+            GitVersion::parse(&out.stdout)
+        })
     }
 
     fn withhold(&self, args: &[OsString]) -> Error {
@@ -314,10 +324,13 @@ impl<G: GitCtx> DryRunGit<G> {
 
 impl<G: GitCtx> GitCtx for DryRunGit<G> {
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
-        if git_reads_only(argv) {
-            self.inner.exec(&read_argv(argv), io)
-        } else {
-            Err(self.withhold(argv))
+        if !git_reads_only(argv) {
+            return Err(self.withhold(argv));
+        }
+        match read_argv(argv, self.version()) {
+            Some(read) => self.inner.exec(&read, io),
+            // This git cannot run it as a read (a fetch without `--refmap`): it is withheld.
+            None => Err(self.withhold(argv)),
         }
     }
 
@@ -354,39 +367,87 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
     }
 }
 
+/// A git release, major and minor: as much as the dry run's option gates need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GitVersion(pub u32, pub u32);
+
+impl GitVersion {
+    /// From `git version`'s line: `git version 2.39.2`, `git version 2.39.2.windows.1`,
+    /// `git version 2.39.3 (Apple Git-146)`.
+    pub fn parse(line: &str) -> Option<Self> {
+        let number = line.trim().strip_prefix("git version ")?.split_whitespace().next()?;
+        let mut parts = number.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some(Self(major, minor))
+    }
+}
+
+/// An option a dry-run read is run with, and the git release that first has it.
+#[derive(Debug, Clone, Copy)]
+pub struct GatedOption {
+    pub option: &'static str,
+    pub since: GitVersion,
+    /// Without it the read is not safe to run: an older git has the read withheld instead.
+    /// Without an inessential one, the read runs and the one effect it prevented happens.
+    pub essential: bool,
+}
+
+const fn gated(option: &'static str, since: GitVersion, essential: bool) -> GatedOption {
+    GatedOption { option, since, essential }
+}
+
+/// `--no-optional-locks` (git's spelling of `GIT_OPTIONAL_LOCKS=0`), so a read such as `status`
+/// does not refresh the index behind an editor's back. Before 2.15 git takes no optional locks
+/// to skip, so leaving it out there loses nothing.
+pub const NO_OPTIONAL_LOCKS: GatedOption = gated("--no-optional-locks", GitVersion(2, 15), false);
+
 /// Options a fetch runs with under a dry run, so that it adds objects and changes nothing a user
 /// can see: no tags, no pruning, no `FETCH_HEAD`, no submodules, and — `--refmap=` with the
 /// refspecs on the command line — no remote-tracking ref updated either. A command that needs
 /// what it fetched resolves it by object id, never through a ref (`pr create --fill`, `pr
 /// merge`'s head check), so it still finds it.
-pub const DRY_RUN_FETCH: &[&str] = &[
-    "--no-tags",
-    "--no-prune",
-    "--no-prune-tags",
-    "--no-write-fetch-head",
-    "--no-recurse-submodules",
-    "--refmap=",
+///
+/// On an older git: before 2.29 there is no `--no-write-fetch-head`, so `FETCH_HEAD` is written
+/// (the one visible effect a dry-run fetch can have, and only there); before 2.17 there is no
+/// `--no-prune-tags`, and no `fetch.pruneTags` for it to override either; before 2.1 there is no
+/// `--refmap`, and a fetch is withheld rather than run.
+pub const DRY_RUN_FETCH: &[GatedOption] = &[
+    gated("--no-tags", GitVersion(1, 0), true),
+    gated("--no-prune", GitVersion(1, 0), true),
+    gated("--no-prune-tags", GitVersion(2, 17), false),
+    gated("--no-write-fetch-head", GitVersion(2, 29), false),
+    gated("--no-recurse-submodules", GitVersion(1, 8), true),
+    gated("--refmap=", GitVersion(2, 1), true),
 ];
 
-/// The argv a read actually runs with during a dry run, decided here once for every read:
-///
-/// - `--no-optional-locks` (git's spelling of `GIT_OPTIONAL_LOCKS=0`), so a read such as
-///   `status` does not refresh the index behind an editor's back;
-/// - a `fetch` gets [`DRY_RUN_FETCH`].
-pub fn read_argv(argv: &[OsString]) -> Vec<OsString> {
+/// The argv a read actually runs with during a dry run, decided here once for every read: with
+/// [`NO_OPTIONAL_LOCKS`], and a `fetch` with [`DRY_RUN_FETCH`], each as far as `version` has it.
+/// `None` when an essential option is missing, so the read cannot be run safely. An unknown
+/// version is taken to be current.
+pub fn read_argv(argv: &[OsString], version: Option<GitVersion>) -> Option<Vec<OsString>> {
+    let has = |o: &GatedOption| version.is_none_or(|v| v >= o.since);
     let words: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let sub_at = words.len() - skip_global_options(&words).len();
     let mut out: Vec<OsString> = Vec::with_capacity(argv.len() + 1 + DRY_RUN_FETCH.len());
-    out.push("--no-optional-locks".into());
+    if has(&NO_OPTIONAL_LOCKS) {
+        out.push(NO_OPTIONAL_LOCKS.option.into());
+    }
     out.extend(argv[..sub_at].iter().cloned());
     if let Some(sub) = argv.get(sub_at) {
         out.push(sub.clone());
         if sub == "fetch" {
-            out.extend(DRY_RUN_FETCH.iter().map(OsString::from));
+            for option in DRY_RUN_FETCH {
+                match (has(option), option.essential) {
+                    (true, _) => out.push(option.option.into()),
+                    (false, true) => return None,
+                    (false, false) => {}
+                }
+            }
         }
         out.extend(argv[sub_at + 1..].iter().cloned());
     }
-    out
+    Some(out)
 }
 
 fn os(args: &[&str]) -> Vec<OsString> {
@@ -845,11 +906,14 @@ mod tests {
             v.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         assert_eq!(
-            words(read_argv(&os(&["status", "--porcelain"]))),
+            words(read_argv(&os(&["status", "--porcelain"]), None).unwrap()),
             ["--no-optional-locks", "status", "--porcelain"]
         );
         assert_eq!(
-            words(read_argv(&os(&["-c", "http.x=y", "fetch", "--quiet", "origin", "main"]))),
+            words(
+                read_argv(&os(&["-c", "http.x=y", "fetch", "--quiet", "origin", "main"]), None)
+                    .unwrap()
+            ),
             [
                 "--no-optional-locks",
                 "-c",
@@ -872,6 +936,46 @@ mod tests {
         let ran = git.inner.actions()[0].argv.join(" ");
         assert!(ran.starts_with("--no-optional-locks fetch --no-tags"), "{ran}");
         assert!(ran.contains("--refmap= origin main"), "{ran}");
+    }
+
+    /// Bug this prevents: a dry-run fetch failing outright on a git older than one of its
+    /// options (`--no-write-fetch-head` is 2.29). The version is asked once, an inessential
+    /// option is left out, and a fetch that cannot be made safe is withheld instead of run.
+    #[test]
+    fn a_dry_run_read_adapts_to_an_older_git() {
+        let line = |v: &str| GitVersion::parse(&format!("git version {v}"));
+        assert_eq!(line("2.39.2.windows.1"), Some(GitVersion(2, 39)));
+        assert_eq!(
+            GitVersion::parse("git version 2.39.3 (Apple Git-146)"),
+            Some(GitVersion(2, 39))
+        );
+        assert_eq!(GitVersion::parse("not git"), None);
+
+        let fetch = || crate::context::git::FetchSpec::new("origin").with_refspec("main");
+        let git = DryRunGit::new(
+            FakeGit::repo().with_version("git version 2.28.0"),
+            DryRunLog::new(),
+            None,
+        );
+        git.fetch(&fetch()).unwrap();
+        git.fetch(&fetch()).unwrap();
+        let ran = git.inner.actions()[0].argv.join(" ");
+        assert!(!ran.contains("--no-write-fetch-head"), "{ran}");
+        assert!(ran.contains("--no-prune-tags") && ran.contains("--refmap="), "{ran}");
+        assert_eq!(git.inner.actions().len(), 2, "the version is not asked again");
+
+        let ancient = DryRunGit::new(
+            FakeGit::repo().with_version("git version 2.0.5"),
+            DryRunLog::new(),
+            None,
+        );
+        let e = ancient.fetch(&fetch()).unwrap_err();
+        assert!(withheld(&e), "no --refmap: withheld, not run: {e:?}");
+        assert!(ancient.inner.actions().is_empty());
+        let status = ancient.exec(&os(&["status", "--porcelain"]), GitIo::Capture);
+        assert!(status.is_ok());
+        let ran = ancient.inner.actions()[0].argv.join(" ");
+        assert_eq!(ran, "status --porcelain", "no --no-optional-locks before 2.15");
     }
 
     /// The rewrite against a real `git`: a fetch under a dry run brings the commit in, so a

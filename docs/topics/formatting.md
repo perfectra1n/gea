@@ -58,10 +58,15 @@ and the like the path is the secret. With `--json` or `--jq` the report is JSON 
 
     {"dry_run":true,"requests":[{"method":"POST","url":"…","body":{…}},{"command":"git push …"}]}
 
+and stdout then carries that report and nothing else: it is printed even when nothing would
+be sent (`{"dry_run":true,"requests":[]}`), `--jq` always runs on it, and what the command
+itself prints goes to stderr.
+
 A JSON body is shown as JSON, a form as a list of `[name, value]` pairs (a form can repeat a
 name), and an upload as a sentence describing it.
 
 The report goes to stdout, or into the file `--output` names.
 
 A command that only reads prints its ordinary output under `--dry-run`, and its `--json` keeps
-its ordinary meaning: a bare `--json` still lists its fields.
+its ordinary meaning: a bare `--json` still lists its fields. That is decided per invocation:
+`notification list --mark-read` writes, and `gea api` or `gea web` with GET or HEAD reads.

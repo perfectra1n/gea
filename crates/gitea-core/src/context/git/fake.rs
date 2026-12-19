@@ -62,6 +62,9 @@ pub struct FakeGit {
     // ---- what an unrecognised invocation returns
     responses: RefCell<VecDeque<GitOutput>>,
 
+    /// What `git version` says; `None` is a current git.
+    version: Option<String>,
+
     actions: RefCell<Vec<GitAction>>,
 }
 
@@ -80,6 +83,14 @@ impl FakeGit {
             ff_only_succeeds: true,
             ..Self::default()
         }
+    }
+
+    /// What `git version` answers, e.g. `git version 2.28.0`, for code that adapts to an older
+    /// git. The answer is not recorded as an action: asking is not something a command does.
+    #[must_use]
+    pub fn with_version(mut self, line: &str) -> Self {
+        self.version = Some(line.to_owned());
+        self
     }
 
     /// Adds a remote whose fetch and push URLs are the same, which is the usual case.
@@ -202,6 +213,10 @@ fn full_message(c: &CommitMessage) -> String {
 impl GitCtx for FakeGit {
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let args: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        if args == ["version"] {
+            let line = self.version.clone().unwrap_or_else(|| "git version 2.99.0".to_owned());
+            return Ok(GitOutput::success().with_stdout(line));
+        }
         self.actions.borrow_mut().push(GitAction { argv: args.clone(), io });
         // A dry run prefixes every read with `--no-optional-locks`; the reads below are
         // recognised the same with or without it.

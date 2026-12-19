@@ -146,26 +146,66 @@ fn webhook_edit_under_a_dry_run_asks_for_no_header() {
     assert!(o.sent.is_empty() && o.withheld.is_empty());
 }
 
+/// The JSON report's contract, through whole commands: under `--json` a write that has nothing
+/// to do withholds nothing and succeeds (its report is the empty one, which `exit::report`
+/// always prints in this mode), and a read made a write by its flag reports every write.
+#[test]
+fn the_json_report_mode_through_whole_commands() {
+    const PINNED: &str = r#"{"number":4,"title":"t","state":"open","pin_order":3,"html_url":"https://forge.test/o/r/issues/4"}"#;
+    const READS: &[(&str, &str)] = &[("/api/v1/repos/o/r/issues/4", PINNED)];
+    let reads = READS;
+    let o =
+        run(&Case { argv: &["issue", "pin", "4", "-R", "o/r", "--json"], reads, git: checkout });
+    assert!(o.result.is_ok(), "already pinned: nothing to do: {:?}", o.result);
+    assert!(o.withheld.is_empty() && o.sent.is_empty());
+    assert_eq!(
+        crate::dry_run::to_json(&o.withheld),
+        serde_json::json!({"dry_run": true, "requests": []})
+    );
+
+    let o = run(&Case {
+        argv: &["notification", "list", "--mark-read", "--json"],
+        reads: &[(
+            "/api/v1/notifications",
+            r#"[{"id":1,"unread":true,"pinned":false},{"id":2,"unread":true,"pinned":false}]"#,
+        )],
+        git: no_checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    let report = crate::dry_run::to_json(&o.withheld);
+    let text = serde_json::to_string(&report).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("parseable");
+    let patches: Vec<&str> = parsed["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["url"].as_str().filter(|_| r["method"] == "PATCH"))
+        .collect();
+    assert_eq!(patches.len(), 2, "every listed thread's PATCH: {parsed}");
+    assert!(patches.iter().all(|u| u.contains("/notifications/threads/")), "{patches:?}");
+}
+
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.
 #[test]
 fn every_porcelain_leaf_is_classified() {
-    let cases: Vec<String> = all_cases()
-        .iter()
-        .map(|c| {
-            let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
-            argv.extend(c.argv.iter().map(Into::into));
-            match Parsed::from_argv(&argv) {
-                Ok(p) => p.leaf_path(),
-                Err(e) => panic!("`gea {}` does not parse: {e:?}", c.argv.join(" ")),
-            }
-        })
-        .collect();
-    let refused: Vec<&str> = crate::cmd::policy::DRY_RUN_REFUSED.iter().map(|(l, _)| *l).collect();
-    let reads = crate::cmd::policy::READ_ONLY;
+    use crate::cmd::policy::{Effect, READ_ONLY};
     let mut problems = Vec::new();
+    // Every case is a write by the one classification `--dry-run` uses, so a case can never
+    // describe a leaf (or a flag) that the policy table calls a read.
+    let mut cases: Vec<String> = Vec::new();
+    for c in all_cases() {
+        let parsed = parse(c.argv);
+        let leaf = parsed.leaf_path();
+        if Effect::of(&leaf, parsed.leaf(), &parsed.globals()) != Effect::MayWrite {
+            problems.push(format!("gea {}: a Case, but classified as a read", c.argv.join(" ")));
+        }
+        cases.push(leaf);
+    }
+    let refused: Vec<&str> = crate::cmd::policy::DRY_RUN_REFUSED.iter().map(|(l, _)| *l).collect();
     for leaf in porcelain_leaves() {
-        let n = usize::from(cases.contains(&leaf))
-            + usize::from(reads.contains(&leaf.as_str()))
+        let reads = READ_ONLY.iter().any(|r| r.leaf == leaf);
+        let n = usize::from(cases.contains(&leaf) && !reads)
+            + usize::from(reads)
             + usize::from(refused.contains(&leaf.as_str()));
         match n {
             1 => {}
@@ -176,6 +216,72 @@ fn every_porcelain_leaf_is_classified() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A read that a flag turns into a write (`notification list --mark-read`) honours `--dry-run`
+/// like any write: each such flag has a `Case` that gives it, or the leaf refuses a dry run with
+/// it (`man --dir`, which writes files).
+#[test]
+fn every_flag_that_makes_a_read_write_is_covered() {
+    let mut problems = Vec::new();
+    for reads in crate::cmd::policy::READ_ONLY {
+        for id in reads.writes_with {
+            let long = long_of(reads.leaf, id);
+            let covered = all_cases().iter().any(|c| {
+                parse(c.argv).leaf_path() == reads.leaf && c.argv.contains(&long.as_str())
+            });
+            if covered {
+                continue;
+            }
+            let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
+            argv.extend(reads.leaf.split(' ').map(Into::into));
+            argv.extend(required_args(reads.leaf));
+            argv.extend([long.clone().into(), "x".into(), "--dry-run".into()]);
+            let refused = match Parsed::from_argv(&argv) {
+                Ok(parsed) => {
+                    let mut globals = parsed.globals();
+                    let leaf = parsed.leaf_path();
+                    crate::cli::start(&mut globals, &leaf, parsed.leaf()).and_then(|()| {
+                        match &parsed.cli.command {
+                            Cmd::Porcelain(p) => p.run(&globals),
+                            Cmd::Api(_) | Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                        }
+                    })
+                }
+                Err(e) => panic!("{argv:?} does not parse: {e:?}"),
+            };
+            crate::session::begin(&crate::global::GlobalOpts::default());
+            if !refused.as_ref().is_err_and(|e| e.exit_code() == 2) {
+                problems.push(format!("{} {long}: no Case, and not refused", reads.leaf));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn parse(words: &[&str]) -> Parsed {
+    let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
+    argv.extend(words.iter().map(Into::into));
+    match Parsed::from_argv(&argv) {
+        Ok(p) => p,
+        Err(e) => panic!("`gea {}` does not parse: {e:?}", words.join(" ")),
+    }
+}
+
+/// `--long` for the argument `id` of `leaf`.
+fn long_of(leaf: &str, id: &str) -> String {
+    let mut cmd = crate::cli::command();
+    for word in leaf.split(' ') {
+        cmd = match cmd.find_subcommand(word) {
+            Some(sub) => sub.clone(),
+            None => panic!("{leaf} is not a command"),
+        };
+    }
+    let arg = cmd.get_arguments().find(|a| a.get_id() == id);
+    match arg.and_then(clap::Arg::get_long) {
+        Some(long) => format!("--{long}"),
+        None => panic!("`gea {leaf}` has no flag with id {id:?}"),
+    }
 }
 
 /// Every refused leaf answers `--dry-run` with a usage error and touches nothing.

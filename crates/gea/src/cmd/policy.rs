@@ -87,122 +87,139 @@ const EDITOR: Flag = Flag {
     elsewhere: &[],
 };
 
-/// Leaves that never write: there is nothing for a dry run to withhold, so `--dry-run` leaves
-/// their globals as it found them — a bare `--json` still lists fields. Every other leaf either
-/// writes (and has a case in the dry-run tests) or is in [`DRY_RUN_REFUSED`]; a test holds the
-/// whole command tree to that.
-pub const READ_ONLY: &[&str] = &[
-    "admin adopt list",
-    "admin cron list",
-    "admin email search",
-    "admin org list",
-    "admin repo list",
-    "admin runner list",
-    "admin user list",
-    "alias list",
-    "auth export",
-    "auth status",
-    "auth token",
-    "block list",
-    "ci logs",
-    "ci status",
-    "ci watch",
-    "completion",
-    "config get",
-    "config list",
-    "deploy-key list",
-    "deploy-key view",
+/// A leaf that only reads, unless one of `writes_with` (clap argument ids) is given.
+#[derive(Debug, Clone, Copy)]
+pub struct Reads {
+    pub leaf: &'static str,
+    /// Flags that turn the read into a write: `notification list --mark-read`.
+    pub writes_with: &'static [&'static str],
+}
+
+impl Reads {
+    const fn only(leaf: &'static str) -> Self {
+        Self { leaf, writes_with: &[] }
+    }
+}
+
+/// Leaves that read, and the flags that make each one write. Read, there is nothing for a dry
+/// run to withhold, so `--dry-run` leaves the globals as it found them — a bare `--json` still
+/// lists fields. Every other leaf (and every leaf given one of its `writes_with` flags) either
+/// writes, with a case in the dry-run tests, or is refused; a test holds the whole command tree
+/// to that.
+pub const READ_ONLY: &[Reads] = &[
+    Reads::only("admin adopt list"),
+    Reads::only("admin cron list"),
+    Reads::only("admin email search"),
+    Reads::only("admin org list"),
+    Reads::only("admin repo list"),
+    Reads::only("admin runner list"),
+    Reads::only("admin user list"),
+    Reads::only("alias list"),
+    Reads::only("auth export"),
+    Reads::only("auth status"),
+    Reads::only("auth token"),
+    Reads::only("block list"),
+    Reads::only("ci logs"),
+    Reads::only("ci status"),
+    Reads::only("ci watch"),
+    Reads::only("completion"),
+    Reads::only("config get"),
+    Reads::only("config list"),
+    Reads::only("deploy-key list"),
+    Reads::only("deploy-key view"),
     // A hidden spelling that only explains why there is no delete, then fails.
-    "git-hook delete",
-    "git-hook list",
-    "git-hook view",
-    "issue depends list",
-    "issue list",
-    "issue view",
-    "label list",
+    Reads::only("git-hook delete"),
+    Reads::only("git-hook list"),
+    Reads::only("git-hook view"),
+    Reads::only("issue depends list"),
+    Reads::only("issue list"),
+    Reads::only("issue view"),
+    Reads::only("label list"),
     // `man --dir` writes files, and refuses a dry run itself; without it, it only prints.
-    "man",
-    "milestone issues",
-    "milestone list",
-    "mirror list",
-    "mirror status",
-    "nodeinfo limits",
-    "notification list",
-    "org list",
-    "org member list",
-    "org view",
-    "package files",
-    "package list",
-    "package view",
-    "pr checks",
-    "pr diff",
-    "pr files",
-    "pr list",
-    "pr status",
-    "pr threads",
-    "pr view",
-    "project list",
-    "project view",
-    "reaction list",
-    "release list",
-    "release view",
-    "repo list",
-    "repo view",
-    "run artifacts",
-    "run jobs",
-    "run list",
-    "run logs",
-    "run runners",
-    "run view",
-    "run watch",
-    "schema",
-    "search code",
-    "search issues",
-    "search prs",
-    "search repos",
-    "search topics",
-    "search users",
+    Reads { leaf: "man", writes_with: &["dir"] },
+    Reads::only("milestone issues"),
+    Reads::only("milestone list"),
+    Reads::only("mirror list"),
+    Reads::only("mirror status"),
+    Reads::only("nodeinfo limits"),
+    // `--mark-read` marks the listed threads read, one PATCH each.
+    Reads { leaf: "notification list", writes_with: &["mark_read"] },
+    Reads::only("org list"),
+    Reads::only("org member list"),
+    Reads::only("org view"),
+    Reads::only("package files"),
+    Reads::only("package list"),
+    Reads::only("package view"),
+    Reads::only("pr checks"),
+    Reads::only("pr diff"),
+    Reads::only("pr files"),
+    Reads::only("pr list"),
+    Reads::only("pr status"),
+    Reads::only("pr threads"),
+    Reads::only("pr view"),
+    Reads::only("project list"),
+    Reads::only("project view"),
+    Reads::only("reaction list"),
+    Reads::only("release list"),
+    Reads::only("release view"),
+    Reads::only("repo list"),
+    Reads::only("repo view"),
+    Reads::only("run artifacts"),
+    Reads::only("run jobs"),
+    Reads::only("run list"),
+    Reads::only("run logs"),
+    Reads::only("run runners"),
+    Reads::only("run view"),
+    Reads::only("run watch"),
+    Reads::only("schema"),
+    Reads::only("search code"),
+    Reads::only("search issues"),
+    Reads::only("search prs"),
+    Reads::only("search repos"),
+    Reads::only("search topics"),
+    Reads::only("search users"),
     // Always refuses: the API cannot return a secret's value.
-    "secret get",
-    "secret list",
-    "status",
-    "stopwatch status",
-    "team list",
-    "team member list",
-    "team repo list",
-    "team view",
-    "times list",
-    "topic list",
-    "transfer status",
-    "user gpg-key list",
-    "user list",
-    "user ssh-key list",
-    "user stars",
-    "user token list",
-    "user view",
-    "variable get",
-    "variable list",
-    "webhook list",
-    "webhook view",
-    "wiki list",
-    "wiki revisions",
-    "wiki view",
-    "workflow list",
-    "workflow view",
+    Reads::only("secret get"),
+    Reads::only("secret list"),
+    Reads::only("status"),
+    Reads::only("stopwatch status"),
+    Reads::only("team list"),
+    Reads::only("team member list"),
+    Reads::only("team repo list"),
+    Reads::only("team view"),
+    Reads::only("times list"),
+    Reads::only("topic list"),
+    Reads::only("transfer status"),
+    Reads::only("user gpg-key list"),
+    Reads::only("user list"),
+    Reads::only("user ssh-key list"),
+    Reads::only("user stars"),
+    Reads::only("user token list"),
+    Reads::only("user view"),
+    Reads::only("variable get"),
+    Reads::only("variable list"),
+    Reads::only("webhook list"),
+    Reads::only("webhook view"),
+    Reads::only("wiki list"),
+    Reads::only("wiki revisions"),
+    Reads::only("wiki view"),
+    Reads::only("workflow list"),
+    Reads::only("workflow view"),
 ];
 
 /// What a leaf does, as far as a dry run is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
-    /// Listed in [`READ_ONLY`], or `gea api`/`gea web` with a reading method.
+    /// Listed in [`READ_ONLY`] and given none of its writing flags, or `gea api`/`gea web` with
+    /// a reading method.
     ReadOnly,
     /// Anything else: a porcelain write, a write through `api` or `web`, a raw operation.
     MayWrite,
 }
 
 impl Effect {
-    /// The one classification, from the leaf's path and, for `api` and `web`, its own
-    /// arguments: those two are reads or writes by their method, which is decided by the very
+    /// The one classification, from the leaf's path, the flags [`READ_ONLY`] says turn a read
+    /// into a write, and, for `api` and `web`, their own arguments: those two are reads or writes by their method, which is decided by the very
     /// function each uses to send the request (`-X`, a positional method, or `-f`/`-F`/`--input`
     /// implying POST). A method that does not parse counts as a write; the command refuses it.
     pub fn of(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Self {
@@ -214,8 +231,13 @@ impl Effect {
             "web" => crate::web::WebArgs::from_arg_matches(matches)
                 .ok()
                 .and_then(|a| crate::web::method(&a).ok()),
-            _ if READ_ONLY.contains(&leaf) => return Self::ReadOnly,
-            _ => return Self::MayWrite,
+            _ => {
+                let reads = READ_ONLY
+                    .iter()
+                    .find(|r| r.leaf == leaf)
+                    .is_some_and(|r| !r.writes_with.iter().any(|id| given(matches, id)));
+                return if reads { Self::ReadOnly } else { Self::MayWrite };
+            }
         };
         let reads = method
             .and_then(|m| m.parse::<gitea_core::http::Method>().ok())

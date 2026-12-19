@@ -205,11 +205,21 @@ async fn mark_each(
     let q = to_status(status);
     // Gitea declares the thread `{id}` as a string, so each one is rendered before its request.
     let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
-    futures::stream::iter(ids.iter())
+    let mut marked = futures::stream::iter(ids.iter())
         .map(|id| notify.read_thread(id, &q))
-        .buffered(MARK_CONCURRENCY)
-        .try_collect()
-        .await
+        .buffered(MARK_CONCURRENCY);
+    // A dry run withholds each PATCH; carrying on past them is what puts every one in the report.
+    // A real failure still stops at the first.
+    let mut out = Vec::with_capacity(ids.len());
+    let mut withheld = None;
+    while let Some(result) = marked.next().await {
+        match result {
+            Ok(thread) => out.push(thread),
+            Err(e) if gitea_core::dry_run::withheld(&e) => withheld = withheld.or(Some(e)),
+            Err(e) => return Err(e),
+        }
+    }
+    withheld.map_or(Ok(out), Err)
 }
 
 /// `-s/--state` wins over `-a/--all`, and `--all` means "every state".

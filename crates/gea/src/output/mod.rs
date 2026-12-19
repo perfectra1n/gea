@@ -274,6 +274,9 @@ pub fn write_bytes(
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
         Dest::Stdout => Ok(Box::new(io::stdout())),
+        // `--output` under a JSON dry-run report is the report's: the command's own output goes
+        // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
+        Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
         Dest::File(path) => Ok(Box::new(create_file(path)?)),
     }
 }

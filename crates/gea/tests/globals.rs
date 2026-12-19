@@ -318,3 +318,117 @@ fn no_input_refuses_an_explicit_editor() {
         .code(2)
         .stderr(contains("--no-input cannot be combined with --editor"));
 }
+
+// ------------------------------------------------------------------------------------------------
+// The JSON report owns stdout, against a stub instance that answers the reads.
+
+/// A loopback instance answering `GET path` with fixed JSON, and 404 for anything else. Only reads
+/// reach it in these tests: a dry run sends no write.
+fn stub(routes: &[(&'static str, &'static str)]) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let routes: Vec<(&str, &str)> = routes.to_vec();
+    // Detached: every test is its own process under nextest, and the thread dies with it.
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let target = head.split_whitespace().nth(1).unwrap_or("/");
+            let path = target.split('?').next().unwrap_or("/");
+            let (status, body) = routes
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map_or((404, r#"{"message":"not found"}"#), |(_, b)| (200, *b));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+/// Bug this prevents: a dry run of a write with `--json` putting the command's own output — or
+/// nothing at all — on stdout, so `… --dry-run --json | jq` broke depending on the server's
+/// state. Stdout is the report and only the report, empty when nothing would be sent.
+#[test]
+fn the_json_report_is_all_of_stdout_even_when_nothing_is_withheld() {
+    let host = stub(&[(
+        "/api/v1/repos/o/r/issues/4",
+        r#"{"number":4,"title":"t","state":"open","pin_order":3,"html_url":"https://x/o/r/issues/4"}"#,
+    )]);
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        .args(["issue", "pin", "4", "-R", "o/r", "--dry-run", "--json"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only the report");
+    assert_eq!(v, serde_json::json!({"dry_run": true, "requests": []}));
+
+    // A broken --jq on that empty report fails: it always runs.
+    cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        .args(["issue", "pin", "4", "-R", "o/r", "--dry-run", "--jq", ".bad["])
+        .assert()
+        .failure();
+}
+
+/// Bug this prevents: `notification list --mark-read --dry-run --json` printing the listing as
+/// JSON (or a table) and no report, because the read was classified by its name alone. The table
+/// goes to stderr; stdout is the report with one PATCH per listed thread.
+#[test]
+fn a_read_made_a_write_by_its_flag_reports_its_writes() {
+    let host = stub(&[(
+        "/api/v1/notifications",
+        r#"[{"id":1,"unread":true,"pinned":false,"subject":{"title":"one","type":"Issue"}},
+            {"id":2,"unread":true,"pinned":false,"subject":{"title":"two","type":"Issue"}}]"#,
+    )]);
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        // `--limit 2`: the stub has no pagination, so without it the same page repeats.
+        .args(["notification", "list", "--mark-read", "--limit", "2", "--dry-run", "--json"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("only the report");
+    let methods: Vec<&str> =
+        v["requests"].as_array().unwrap().iter().filter_map(|r| r["method"].as_str()).collect();
+    assert_eq!(methods, ["PATCH", "PATCH"], "{v}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("two"), "the listing went to stderr");
+}
+
+/// Bug this prevents: a command that failed and a report that could not be written either, with
+/// only the first said. The command's failure decides the exit code; the report's is a warning.
+#[test]
+fn a_failed_command_still_says_its_report_could_not_be_written() {
+    let host = stub(&[]);
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        .args(["issue", "pin", "4", "-R", "o/r", "--dry-run", "--jq", ".bad["])
+        .output()
+        .expect("runs");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning:"), "the report's failure is said: {stderr}");
+    assert!(stderr.contains("error"), "and the command's: {stderr}");
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+}

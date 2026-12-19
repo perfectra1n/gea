@@ -317,10 +317,10 @@ impl GlobalOpts {
             && self.report == Report::Text
             && (self.json.is_some() || self.jq.is_some())
         {
+            // Stdout then carries the report and nothing else, so the command's own field
+            // selection goes too, bare or not: its human output is sent to stderr.
             self.report = Report::Json { jq: self.jq.take() };
-            if self.json.as_deref() == Some("") {
-                self.json = None;
-            }
+            self.json = None;
         }
         Ok(())
     }
@@ -769,7 +769,8 @@ mod tests {
 
         let mut g = parse(&["gea", "--dry-run", "--json", "number"]);
         g.validate(Effect::MayWrite).unwrap();
-        assert_eq!((g.report, g.json.as_deref()), (Report::Json { jq: None }, Some("number")));
+        // Stdout is the report's alone, so a field selection is taken from the command too.
+        assert_eq!((g.report, g.json.as_deref()), (Report::Json { jq: None }, None));
 
         let mut g = parse(&["gea", "--json"]);
         g.validate(Effect::MayWrite).unwrap();

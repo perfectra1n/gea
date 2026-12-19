@@ -15,10 +15,14 @@ use crate::output::{Dest, Filter, Term, jq, open_report_file, write_json};
 use crate::session::{DryRun, Report};
 
 /// Write the report for `dry_run` where the invocation's output goes: `--output`'s file when one
-/// was given (plain, as for any other output written to a file), else stdout. Opens nothing when
-/// there is nothing to report, so `--output` is not truncated by a dry run that withheld nothing.
+/// was given (plain, as for any other output written to a file), else stdout.
+///
+/// The text report is printed only when something was withheld; a command that wrote nothing has
+/// said everything in its own output, and `--output` is not truncated. The JSON report is the
+/// whole of stdout in its mode, so it is **always** printed, `{"dry_run":true,"requests":[]}`
+/// included, and a `--jq` on it always runs.
 pub fn write_report_to_dest(dry_run: &DryRun) -> Result<()> {
-    if dry_run.log().entries().is_empty() {
+    if dry_run.report() == &Report::Text && dry_run.log().entries().is_empty() {
         return Ok(());
     }
     match dry_run.dest() {
@@ -27,13 +31,10 @@ pub fn write_report_to_dest(dry_run: &DryRun) -> Result<()> {
     }
 }
 
-/// Write the report for `dry_run` to `out`. Nothing at all when nothing was withheld: the
-/// command's own output, if any, already said everything.
+/// Write the report for `dry_run` to `out`: as text, one block per withheld write, or as JSON,
+/// which is written even when nothing was withheld (see [`write_report_to_dest`]).
 pub fn write_report(dry_run: &DryRun, term: &Term, out: &mut impl Write) -> Result<()> {
     let entries = dry_run.log().entries();
-    if entries.is_empty() {
-        return Ok(());
-    }
     match dry_run.report() {
         Report::Text => {
             for entry in &entries {
@@ -187,11 +188,35 @@ mod tests {
     }
 
     #[test]
-    fn nothing_withheld_prints_nothing() {
+    fn nothing_withheld_prints_no_text_report() {
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
         let dr = crate::session::dry_run().unwrap();
         let mut buf = Vec::new();
         write_report(&dr, &Term::piped(), &mut buf).unwrap();
         assert!(buf.is_empty());
+    }
+
+    /// Bug this prevents: `gea issue pin 4 --dry-run --json` on an issue already pinned printing
+    /// nothing — or the command's own output — where a script expects the report. The JSON report
+    /// is stdout's whole content in that mode, so it is there even when it is empty, and its
+    /// `--jq` runs, failing loudly when it is broken.
+    #[test]
+    fn the_json_report_is_printed_even_when_empty_and_its_jq_always_runs() {
+        let begin = |jq: Option<&str>| {
+            crate::session::begin(&GlobalOpts {
+                dry_run: true,
+                report: Report::Json { jq: jq.map(str::to_owned) },
+                ..GlobalOpts::default()
+            });
+            crate::session::dry_run().unwrap()
+        };
+        let mut buf = Vec::new();
+        write_report(&begin(None), &Term::piped(), &mut buf).unwrap();
+        let v: Value = serde_json::from_slice(&buf).expect("JSON");
+        assert_eq!(v, json!({"dry_run": true, "requests": []}));
+
+        let e = write_report(&begin(Some(".bad[")), &Term::piped(), &mut Vec::new());
+        assert!(e.is_err(), "a broken --jq fails even with nothing withheld");
+        crate::session::begin(&GlobalOpts::default());
     }
 }

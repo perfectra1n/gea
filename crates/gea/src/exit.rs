@@ -60,7 +60,13 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
     });
     let settled = match (settle(result, dry_run.is_some()), report_failed) {
         (Settled::Quiet(_), Some(e)) => Settled::Printed(Printed::Run(e)),
-        (settled, _) => settled,
+        // The command's own failure is what gets reported and decides the exit code, but a
+        // report that could not be written is said too, rather than vanishing behind it.
+        (settled, Some(e)) => {
+            warn(e.kind(), color);
+            settled
+        }
+        (settled, None) => settled,
     };
     let code = match settled {
         Settled::Quiet(code) => code,

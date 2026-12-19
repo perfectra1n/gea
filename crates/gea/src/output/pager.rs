@@ -115,6 +115,11 @@ impl Pager {
     /// A pager that fails to spawn is **not** an error: the user asked to see output, not to
     /// see `less`. We fall back to stdout, which is the outcome they wanted anyway.
     pub fn start(env: &dyn Env, term: &Term, config: Option<&str>) -> Self {
+        // The JSON dry-run report owns stdout; what the command prints is going to stderr, and a
+        // pager there would sit waiting for a key in front of a script.
+        if crate::session::report_owns_stdout() {
+            return Self { child: None };
+        }
         let Some(argv) = resolve(env, term, config) else {
             return Self { child: None };
         };

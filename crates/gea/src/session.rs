@@ -110,6 +110,21 @@ pub fn output_written() -> bool {
     CURRENT.with(|s| s.borrow().output_written)
 }
 
+/// Whether stdout belongs to the dry run's JSON report alone: a dry run of a write with `--json`
+/// or `--jq`. The command's own output then goes to stderr (see `main`, and
+/// [`crate::output::open_dest`]), and nothing pages.
+pub fn report_owns_stdout() -> bool {
+    CURRENT.with(|s| {
+        s.borrow().dry_run.as_ref().is_some_and(|d| matches!(d.report, Report::Json { .. }))
+    })
+}
+
+/// Whether `path` is `--output`'s file and the JSON report owns it, as it owns stdout without
+/// one ([`report_owns_stdout`]).
+pub fn report_owns_output(path: &Path) -> bool {
+    report_owns_stdout() && CURRENT.with(|s| s.borrow().output.as_deref() == Some(path))
+}
+
 /// The active dry run, if this invocation is one.
 pub fn dry_run() -> Option<DryRun> {
     CURRENT.with(|s| s.borrow().dry_run.clone())

@@ -83,7 +83,8 @@ Five global flags change what a command does without the command asking for them
 - **An error handler around a write must let a withheld write through untouched**: match `gitea_core::dry_run::withheld(&err)` first and return it, rather than treating it as a failure to report or recover from (`issue create`'s draft rescue is the example).
 - **A loop over independent targets may carry on past a withheld write** — check `withheld(&err)`, print nothing for that target, and continue — so the report lists every write the run would have made.
 - **A side effect that is neither HTTP nor `git`** (`config.toml`, the keyring, a file download, a browser) cannot be withheld: add the leaf to `cmd::policy::DRY_RUN_REFUSED` with the reason. A flag with that kind of effect (`--web`, `--editor`, `--follow`) is refused for every leaf there too.
-- Add a `Case` for the leaf in `crates/gea/src/cmd/dry_run_tests/`, or, if it never writes, list it in `cmd::policy::READ_ONLY` — which is also what keeps a bare `--json` meaning field discovery on it under `--dry-run`.
+- Add a `Case` for the leaf in `crates/gea/src/cmd/dry_run_tests/`, or, if it reads, list it in `cmd::policy::READ_ONLY` — which is also what keeps its `--json` its own under `--dry-run`. A read that a flag turns into a write (`notification list --mark-read`) names that flag's id in its entry's `writes_with`, and has a `Case` giving the flag (or refuses a dry run with it). `cmd::policy::Effect::of` is the one classification, `gea api`/`gea web` by method included.
+- Under `--dry-run --json` (or `--jq`) on a write, stdout is the JSON report alone: `main` points stdout at stderr while the command runs. Do not work around it; print as usual.
 
 ## Interaction rules
 
