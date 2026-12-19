@@ -137,7 +137,12 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
             }
             Settled::Quiet(0)
         }
-        Err(Fail::Run(e)) => Settled::Printed(Printed::Run(e)),
+        // Named once, here, rather than by every command: a remedy's `-R` is only as good as
+        // the host it reaches.
+        Err(Fail::Run(e)) => Settled::Printed(Printed::Run(match crate::session::instance() {
+            Some(instance) => e.on_instance(instance),
+            None => e,
+        })),
     }
 }
 
@@ -408,6 +413,34 @@ mod tests {
         assert!(matches!(settle(Ok(()), false), Settled::Quiet(0)));
         let real = gitea_core::error::usage("nope");
         assert!(matches!(settle(Err(Fail::Run(real)), false), Settled::Printed(_)));
+    }
+
+    /// Bug this prevents: `gea --host other.example pr view 42 -R o/r` failing on a missing pull
+    /// request and advising `gea pr list --state all -R o/r`, which reaches the default host. A
+    /// printed failure carries the saved name of the host the command ran against, and a remedy's
+    /// `-R` names it; before any host was chosen there is none to name.
+    #[test]
+    fn a_printed_failure_names_the_host_the_command_ran_against() {
+        let missing = || {
+            Error::new(ErrorKind::ResourceNotFound {
+                kind: gitea_core::error::Resource::PullRequest,
+                id: "42".into(),
+                slug: Some(gitea_core::types::RepoSlug::new("o", "r")),
+                server_message: None,
+            })
+        };
+        let printed = |e| match settle(Err(Fail::Run(e)), false) {
+            Settled::Printed(Printed::Run(e)) => render::render(&e, render::Color::Never),
+            _ => panic!("a failure is printed"),
+        };
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert!(printed(missing()).contains("gea pr list --state all -R o/r"));
+        let host = gitea_core::config::HostKey::parse("h.example/gitea").expect("a host");
+        crate::session::ran_against(&host);
+        let text = printed(missing());
+        assert!(text.contains("gea pr list --state all --host h.example/gitea -R o/r"), "{text}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert!(printed(missing()).contains("gea pr list --state all -R o/r"), "a new invocation");
     }
 
     #[test]

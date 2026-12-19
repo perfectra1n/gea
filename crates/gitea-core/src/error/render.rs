@@ -681,9 +681,15 @@ fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
     a
 }
 
+/// `slug` on the instance the command ran against ([`RequestCtx::instance`]), as a remedy's
+/// `-R` names it through [`repo_args`]: with `--host` once that is known.
+fn on_instance(slug: &RepoSlug, ctx: &RequestCtx) -> RepoRef {
+    RepoRef { host: ctx.instance.clone(), slug: slug.clone() }
+}
+
 /// A porcelain command that lists things of this kind, for a `ResourceNotFound` remedy.
-fn list_command(kind: Resource, slug: Option<&RepoSlug>) -> String {
-    let scope = slug.map(|s| format!(" -R {s}")).unwrap_or_default();
+fn list_command(kind: Resource, slug: Option<&RepoSlug>, ctx: &RequestCtx) -> String {
+    let scope = repo_args(slug.map(|s| on_instance(s, ctx)).as_ref());
     match kind {
         Resource::PullRequest => format!("gea pr list --state all{scope}"),
         Resource::Issue => format!("gea issue list --state all{scope}"),
@@ -1363,7 +1369,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
             )))
-            .todo(Line::step(1, list_command(*kind, slug.as_ref())))
+            .todo(Line::step(1, list_command(*kind, slug.as_ref(), ctx)))
             .todo(Line::note(
                 "most issue and pull request paths use the number shown in the web UI, not the database ID.",
             ))
@@ -1439,7 +1445,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .hang(3),
             )
             .todo(Line::text("2. then run the command again"))
-            .todo(Line::text("reads still work: ").and_cmd(format!("gea issue list -R {slug}"))),
+            .todo(Line::text("reads still work: ").and_cmd(format!(
+                "gea issue list{}",
+                match slug.parse::<RepoSlug>() {
+                    Ok(s) => repo_args(Some(&on_instance(&s, ctx))),
+                    Err(_) => format!(" -R {}", crate::dry_run::shell_word(slug)),
+                }
+            ))),
 
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
@@ -2151,6 +2163,7 @@ mod tests {
             status: Some(403),
             token_source: Some(TokenSource::Keyring { entry: "gea:git.example.org".into() }),
             credential_kind: Some(CredentialKind::Pat),
+            instance: None,
             hint: None,
         }
     }
@@ -4004,6 +4017,42 @@ mod tests {
         // The note wraps; the command in it is whole once the lines are joined.
         let joined = failed.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(joined.contains(&format!("gea ci logs 42{scope}")), "{failed}");
+    }
+
+    /// Bug this prevents: a missing pull request or an archived repository on `--host
+    /// other.example` advising `gea pr list --state all -R o/r` or `gea issue list -R o/r`,
+    /// which reach the default host. Once the instance the command ran against is known, every
+    /// `-R` a remedy prints comes with its `--host`, as saved and quoted for a shell; until then
+    /// it is the bare `-R` it was.
+    #[test]
+    fn list_remedies_name_the_instance_they_ran_against() {
+        let missing = || ErrorKind::ResourceNotFound {
+            kind: Resource::PullRequest,
+            id: "42".into(),
+            slug: Some(RepoSlug::new("o", "r")),
+            server_message: None,
+        };
+        let archived = || ErrorKind::Archived { slug: "o/r".into(), host: "h.example".into() };
+        let out = |kind, instance: Option<&str>| {
+            let e = Error::new(kind);
+            let e = match instance {
+                Some(i) => e.on_instance(i),
+                None => e,
+            };
+            render(&e, Color::Never)
+        };
+        let scope = " --host 'bücher.example:3000' -R o/r";
+        let text = out(missing(), Some("bücher.example:3000"));
+        assert!(text.contains(&format!("gea pr list --state all{scope}")), "{text}");
+        let text = out(archived(), Some("bücher.example:3000"));
+        assert!(text.contains(&format!("gea issue list{scope}")), "{text}");
+        let text = out(missing(), None);
+        assert!(text.contains("gea pr list --state all -R o/r\n"), "{text}");
+        let text = out(archived(), None);
+        assert!(text.trim_end().ends_with("gea issue list -R o/r"), "{text}");
+        // An instance already attached is the one that stays.
+        let e = Error::new(missing()).on_instance("first.example").on_instance("second.example");
+        assert_eq!(e.ctx.instance.as_deref(), Some("first.example"));
     }
 
     /// Bug this prevents: a `gea ci` advice naming another host's repository as

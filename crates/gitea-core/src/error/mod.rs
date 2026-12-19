@@ -46,7 +46,8 @@ impl Error {
     /// A hint already attached survives, unless the new context brings its own.
     pub fn with_ctx(mut self, ctx: RequestCtx) -> Self {
         let hint = ctx.hint.or_else(|| self.ctx.hint.take());
-        self.ctx = Box::new(RequestCtx { hint, ..ctx });
+        let instance = ctx.instance.or_else(|| self.ctx.instance.take());
+        self.ctx = Box::new(RequestCtx { hint, instance, ..ctx });
         self
     }
 
@@ -58,6 +59,15 @@ impl Error {
     /// keeps both, and is rendered as a `note:` under "what to do".
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.ctx.hint = Some(hint.into());
+        self
+    }
+
+    /// Record the saved name of the instance the command ran against, unless one is already
+    /// recorded. Done once, as the error leaves the command, by whatever knows the host it chose.
+    pub fn on_instance(mut self, instance: impl Into<String>) -> Self {
+        if self.ctx.instance.is_none() {
+            self.ctx.instance = Some(instance.into());
+        }
         self
     }
 
@@ -209,6 +219,10 @@ pub struct RequestCtx {
     /// What kind of credential it was. Decides whether a 401 advises creating a new token or
     /// logging in again.
     pub credential_kind: Option<CredentialKind>,
+    /// The saved name of the instance the command ran against, from [`Error::on_instance`]. A
+    /// remedy that names a repository with `-R` names this host with it, so the command reaches
+    /// the same instance from wherever it is pasted.
+    pub instance: Option<String>,
     /// The command's explanation of the failure, from [`Error::with_hint`]. Kept here rather
     /// than on [`Error`] so that `Error` stays two pointers wide.
     pub hint: Option<String>,

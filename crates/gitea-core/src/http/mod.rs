@@ -974,6 +974,8 @@ impl Client {
                 // about them would put a wrong remedy in a 401.
                 Auth::None | Auth::Basic { .. } => None,
             },
+            // Which saved host the command chose is the command's to say, as it leaves.
+            instance: None,
             // The transport knows what failed, never why: only a command can explain that.
             hint: None,
         }

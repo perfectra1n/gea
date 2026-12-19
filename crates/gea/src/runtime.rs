@@ -216,6 +216,7 @@ impl Runtime {
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
+        crate::session::ran_against(&host);
         let rt = Self {
             config,
             hosts,
