@@ -310,14 +310,15 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let description = create_description(cx, a, existing.as_ref())?;
     let due = a.deadline.map(|Deadline(due)| due);
     if let Some(existing) = existing {
+        // Only what differs from the milestone as it is: a value it already has is no change.
         let patch = MilestonePatch {
-            description,
-            state: a.state,
-            due_on: due,
+            description: description.filter(|d| *d != existing.description),
+            state: a.state.filter(|s| existing.state != gitea_model::StateType::from(s.as_str())),
+            due_on: due.filter(|d| existing.due_on.as_ref() != Some(d)),
             ..MilestonePatch::default()
         };
         if patch.is_empty() {
-            // Nothing was asked to change, so nothing was sent: not "Updated".
+            // Nothing would change, so nothing was sent: not "Updated".
             let said = format!("Milestone {:?} already exists, unchanged", existing.title);
             return emit_said(cx, &existing, &said);
         }
@@ -875,7 +876,7 @@ mod output_contract {
             }
         });
 
-        let runs: [&[&str]; 29] = [
+        let runs: [&[&str]; 30] = [
             &["milestone", "list"],
             &["milestone", "list", "--json", "title,open_issues"],
             &["milestone", "list", "--jq", ".[].title"],
@@ -888,6 +889,7 @@ mod output_contract {
             &["milestone", "create", "1.0"],
             &["milestone", "create", "1.0", "--update-existing", "-s", "closed"],
             &["milestone", "create", "1.0", "--update-existing"],
+            &["milestone", "create", "1.0", "--update-existing", "-s", "open"],
             &["milestone", "edit", "1.0", "--description", "x"],
             &["milestone", "edit", "1.0", "--description", "x", "--json", "state"],
             &["milestone", "close", "1.0"],
