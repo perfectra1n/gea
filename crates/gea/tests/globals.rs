@@ -557,3 +557,97 @@ fn a_mistyped_field_fails_with_and_without_a_dry_run() {
         .code(2)
         .stderr(contains("empty name"));
 }
+
+/// Bug this prevents: a password typed inside a URL coming back in the refusal of that URL. Every
+/// argument that takes a URL (a pull request, a comment, a `gea ci` target, a repository, a run,
+/// an issue, `status --exclude`, an endpoint, a host, a mirror's address) is handed one with
+/// `user:password@` in each shape a URL is typed (`https://`, scheme-relative `//`, bare, with
+/// whitespace around it), on another instance and on this one, and the password must appear in
+/// neither the text nor the JSON form of whatever the command answers.
+#[test]
+fn a_password_in_a_url_never_comes_back_in_a_refusal() {
+    const SECRET: &str = "hunter2-in-the-url";
+    let dir = tmp();
+    let other = format!("https://user:{SECRET}@other.example");
+    let here = format!("https://user:{SECRET}@127.0.0.1:9");
+    let relative = format!("//user:{SECRET}@other.example");
+    let bare = format!("user:{SECRET}@other.example");
+    let comment = |base: &str, tail: &str| format!("{base}/o/r/pulls/1{tail}");
+    let cases: Vec<Vec<String>> = [
+        // A pull request, in every `gea pr` positional.
+        vec!["pr".into(), "view".into(), comment(&other, "")],
+        vec!["pr".into(), "view".into(), comment(&relative, "")],
+        vec!["pr".into(), "view".into(), format!(" {}", comment(&relative, ""))],
+        vec!["pr".into(), "checkout".into(), comment(&other, "")],
+        vec!["pr".into(), "diff".into(), comment(&other, "/files")],
+        vec!["pr".into(), "threads".into(), comment(&other, "")],
+        // A comment, in the pull request's slot and in its flag.
+        vec!["pr".into(), "resolve".into(), comment(&other, "#issuecomment-2")],
+        vec!["pr".into(), "resolve".into(), comment(&here, "#issuecomment-x")],
+        vec!["pr".into(), "resolve".into(), comment(&relative, "#issuecomment-2")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), comment(&other, "#issuecomment-2")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), comment(&here, "")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), comment(&relative, "#x")],
+        vec!["pr".into(), "resolve".into(), "--comment".into(), format!("{here}/o/r/issues/1")],
+        vec![
+            "pr".into(),
+            "reply".into(),
+            "--to".into(),
+            comment(&relative, "#issuecomment-2"),
+            "-b".into(),
+            "hi".into(),
+        ],
+        // A `gea ci` target: a pull request, and what is left over, a branch.
+        vec!["ci".into(), "status".into(), comment(&other, "")],
+        vec!["ci".into(), "status".into(), comment(&relative, "")],
+        vec!["ci".into(), "logs".into(), format!("{here}/o/r")],
+        vec!["ci".into(), "rerun".into(), format!("{relative}/o/r")],
+        // A repository, as -R and as a positional.
+        vec!["issue".into(), "list".into(), "-R".into(), format!("{other}/o/r")],
+        vec!["issue".into(), "list".into(), "-R".into(), format!("{relative}/o/r")],
+        vec!["issue".into(), "list".into(), "-R".into(), format!("{bare}/o/r")],
+        vec!["issue".into(), "list".into(), "-R".into(), here.clone()],
+        vec!["repo".into(), "view".into(), format!("{other}/o/r")],
+        vec!["repo".into(), "view".into(), format!(" {bare}/o/r ")],
+        vec!["label".into(), "clone".into(), format!("{other}/o/r"), "-R".into(), "o/r".into()],
+        // An issue, a run, and the repositories `status` leaves out.
+        vec!["issue".into(), "view".into(), format!("{other}/o/r/issues/1")],
+        vec!["issue".into(), "view".into(), format!("{here}/o/r/issues/x")],
+        vec!["run".into(), "view".into(), format!("{other}/o/r/actions/runs/1")],
+        vec!["run".into(), "view".into(), format!("{here}/o/r/actions/nope")],
+        vec!["run".into(), "view".into(), format!("{relative}/o/r/actions/runs/1")],
+        vec!["status".into(), "--exclude".into(), format!("{here}/o/r")],
+        vec!["status".into(), "--exclude".into(), format!(" {bare}/o")],
+        // An endpoint, a host, and a mirror's address.
+        vec!["api".into(), format!("{other}/api/v1/version")],
+        vec!["api".into(), format!("{relative}/api/v1/version")],
+        vec!["issue".into(), "list".into(), "--host".into(), other.clone()],
+        vec!["issue".into(), "list".into(), "--host".into(), bare.clone()],
+        vec!["mirror".into(), "add".into(), format!("{bare}/o/r.git"), "-R".into(), "o/r".into()],
+    ]
+    .into_iter()
+    .collect();
+    let mut leaked = Vec::new();
+    for argv in &cases {
+        for format in ["text", "json"] {
+            let out = cmd(dir.path())
+                .current_dir(dir.path())
+                .env("GEA_HOST", NOWHERE)
+                .env("GEA_TOKEN", "t")
+                .env("GEA_ERROR_FORMAT", format)
+                .args(argv)
+                .output()
+                .expect("runs");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "{format} {argv:?} succeeded:\n{said}");
+            if said.contains(SECRET) {
+                leaked.push(format!("{format} {argv:?}:\n{said}"));
+            }
+        }
+    }
+    assert!(leaked.is_empty(), "the password came back:\n{}", leaked.join("\n"));
+}

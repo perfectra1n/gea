@@ -15,6 +15,15 @@ use crate::error::{Result, usage};
 use crate::http::redact;
 use crate::types::RepoSlug;
 
+/// Whether `raw` is written as a URL: it has a scheme (`https://…`) or is scheme-relative
+/// (`//host/…`), whitespace around it aside. Such a value is never a branch, a name or an id
+/// (git refuses `:` and `//` in a ref name), so it is read as a URL, and its credentials are
+/// masked wherever it is kept or quoted.
+pub fn written_as_url(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.contains("://") || raw.starts_with("//")
+}
+
 /// A page on some Gitea instance: `https://host[/subpath]/owner/name/<marker>/<rest>`.
 ///
 /// Parsed by [`InstanceUrl::parse`]. The repository and the page are reachable only through

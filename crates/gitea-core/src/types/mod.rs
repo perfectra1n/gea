@@ -9,7 +9,7 @@ pub mod slug;
 pub mod timestamp;
 
 pub use color::{HexColor, ParseColorError};
-pub use instance_url::{InstanceUrl, OnInstance, refuse_other_host};
+pub use instance_url::{InstanceUrl, OnInstance, refuse_other_host, written_as_url};
 pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};
 pub use slug::{RepoRef, RepoSlug, same_name_ci};

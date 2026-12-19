@@ -5,8 +5,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use gitea_core::http::redact;
-use gitea_core::types::InstanceUrl;
 use gitea_core::types::ids::IssueIndex;
+use gitea_core::types::{InstanceUrl, written_as_url};
 
 /// A pull request as the user named it: a number, a URL, or a branch.
 ///
@@ -59,11 +59,7 @@ impl FromStr for PrSelector {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // A value with a scheme or a leading `//` is a URL, never a branch (git refuses `:` and
         // `//` in a branch name), so its credentials are masked wherever it is kept.
-        let typed = if s.contains("://") || s.trim_start().starts_with("//") {
-            redact::typed(s)
-        } else {
-            s.to_owned()
-        };
+        let typed = if written_as_url(s) { redact::typed(s) } else { s.to_owned() };
         let named = if let Some(url) = Self::parse_url(s) {
             PrRef::Url(url)
         } else if let Ok(index) = s.parse::<IssueIndex>() {

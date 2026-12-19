@@ -36,6 +36,7 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
+use gitea_core::http::redact;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 use gitea_core::types::{OnInstance, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
@@ -410,14 +411,15 @@ impl CommentRef {
             return match (id, pr.named()) {
                 (Some(id), PrRef::Url { .. }) => Ok(Self { id, pr_url: Some(pr) }),
                 _ => Err(support::usage(format!(
-                    "{raw:?} is not a review comment URL; expected one ending in \
-                     /pulls/<n>#issuecomment-<id>"
+                    "{:?} is not a review comment URL; expected one ending in \
+                     /pulls/<n>#issuecomment-<id>",
+                    redact::typed(raw)
                 ))),
             };
         }
-        raw.parse()
-            .map(|id| Self { id, pr_url: None })
-            .map_err(|_| support::usage(format!("{raw:?} is not a comment id or a comment URL")))
+        raw.parse().map(|id| Self { id, pr_url: None }).map_err(|_| {
+            support::usage(format!("{:?} is not a comment id or a comment URL", redact::typed(raw)))
+        })
     }
 }
 
@@ -702,6 +704,22 @@ mod tests {
         );
         for bad in ["abc", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"] {
             assert_eq!(CommentRef::parse(bad).unwrap_err().exit_code(), 2, "{bad}");
+        }
+    }
+
+    /// Bug this prevents: a refused comment echoing the password of the URL it was typed as.
+    #[test]
+    fn a_refused_comment_is_quoted_masked() {
+        for bad in [
+            "https://user:pass@h/o/r/pulls/42",
+            "https://user:pass@h/o/r/issues/1#issuecomment-2",
+            "user:pass@h/o/r/pulls/1#issuecomment-2",
+            " //user:pass@h/o/r/pulls/1#issuecomment-x",
+        ] {
+            let e = CommentRef::parse(bad).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{bad}: {e}");
+            assert!(!e.to_string().contains("pass"), "{bad}: {e}");
+            assert!(e.to_string().contains("<redacted>@h/o/r"), "{bad}: {e}");
         }
     }
 

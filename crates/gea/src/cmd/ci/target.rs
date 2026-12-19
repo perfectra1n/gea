@@ -36,7 +36,8 @@ use gitea_client::{Api, query};
 use gitea_core::context::RepoSource;
 use gitea_core::context::git::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
+use gitea_core::http::redact;
+use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug, written_as_url};
 use gitea_model::{ActionWorkflowRun, PullRequest};
 
 use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
@@ -106,7 +107,10 @@ impl FromStr for Target {
         {
             return Ok(Target::Commit(sha));
         }
-        Ok(Target::Branch(s.to_owned()))
+        // What is left is a branch name, unless it is written as a URL that names no pull
+        // request: that is kept, and later quoted, with its credentials masked.
+        let branch = if written_as_url(s) { redact::typed(s) } else { s.to_owned() };
+        Ok(Target::Branch(branch))
     }
 }
 
@@ -528,6 +532,19 @@ mod tests {
         ];
         for (raw, want) in cases {
             assert_eq!(raw.parse::<Target>().as_ref().ok(), Some(want), "{raw:?}");
+        }
+    }
+
+    /// Bug this prevents: a URL that names no pull request kept, credentials and all, as the
+    /// branch it falls back to, and then quoted in the "no such branch" refusal and the label.
+    #[test]
+    fn a_url_kept_as_a_branch_is_kept_masked() {
+        for (raw, kept) in [
+            ("https://user:pass@h/o/r", "https://<redacted>@h/o/r"),
+            ("//user:pass@h/o/r", "//<redacted>@h/o/r"),
+            (" //user:pass@h/o/r/tree/main", "//<redacted>@h/o/r/tree/main"),
+        ] {
+            assert_eq!(raw.parse::<Target>().ok(), Some(Target::Branch(kept.into())), "{raw}");
         }
     }
 
