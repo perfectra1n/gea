@@ -28,6 +28,7 @@ mod cases_actions;
 mod cases_git_objects;
 mod cases_issue_pr;
 mod cases_misc;
+mod cases_pr_flags;
 mod cases_repo;
 
 /// One write: `argv` after `gea` (without `--dry-run`, which the harness adds), the reads that
@@ -57,6 +58,7 @@ fn all_cases() -> Vec<&'static Case> {
         .chain(cases_actions::CASES)
         .chain(cases_misc::CASES)
         .chain(cases_git_objects::CASES)
+        .chain(cases_pr_flags::CASES)
         .collect()
 }
 
