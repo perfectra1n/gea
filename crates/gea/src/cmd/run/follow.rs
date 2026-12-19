@@ -84,6 +84,7 @@ async fn follow_one(
 ) -> Result<Followed> {
     let mut seen: Vec<u8> = Vec::new();
     let mut announced = false;
+    let mut vanished = 0u32;
     // One grace per route: a status route that keeps failing must not be excused by log reads
     // that succeed in between, nor the reverse.
     let (mut status_outage, mut log_outage) = (Outage::default(), Outage::default());
@@ -99,7 +100,18 @@ async fn follow_one(
         {
             finished = Some(now);
         }
-        if let Some(log) = log_outage.record(log_so_far(tail, job.id).await)? {
+        let read = log_outage.record(log_so_far(tail, job.id).await)?;
+        // A log that printed and then reads as missing may be one moving to storage as its job
+        // ends: read again a few times before calling it replaced.
+        let read = match read {
+            Some(log) if log.is_empty() && !seen.is_empty() && vanished < VANISHED_POLLS => {
+                vanished += 1;
+                None
+            }
+            other => other,
+        };
+        if let Some(log) = read {
+            vanished = 0;
             if !log.starts_with(&seen) {
                 return Err(support::usage(format!(
                     "the log of job {} changed while it was followed (was it rerun?); run \
@@ -130,6 +142,9 @@ async fn follow_one(
         }
     }
 }
+
+/// How many polls in a row a log that has printed may read as missing before the follow stops.
+const VANISHED_POLLS: u32 = 3;
 
 /// The job as the server has it now.
 async fn job_now(tail: &Tail<'_>, job: JobId) -> Result<ActionWorkflowJob> {
@@ -294,6 +309,27 @@ mod tests {
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("gea run logs 7 --job 11 --follow -R o/r"), "{err}");
         assert_eq!(out, "first attempt\n");
+    }
+
+    /// Bug this prevents: one 404 of a log that had printed (moving to storage as the job ends)
+    /// ending the follow with "was it rerun?".
+    #[tokio::test(start_paused = true)]
+    async fn a_log_missing_for_a_poll_is_read_again() {
+        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = FakeTransport::new()
+            .on_sequence(
+                testing::method("GET"),
+                JOB_11,
+                vec![status("in_progress"), status("in_progress"), status("completed")],
+            )
+            .on_sequence(
+                testing::method("GET"),
+                LOG_11,
+                vec![Canned::text(200, "one\n"), missing, Canned::text(200, "one\ntwo\n")],
+            );
+        let (got, out, _) = follow(fake, &[job(11, "build")], "0", true).await;
+        assert_eq!(got.unwrap(), Followed::Done);
+        assert_eq!(out, "one\ntwo\n");
     }
 
     #[tokio::test(start_paused = true)]
