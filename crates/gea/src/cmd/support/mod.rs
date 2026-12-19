@@ -61,6 +61,7 @@ pub mod poll;
 pub mod render;
 pub mod resolve;
 pub mod set_edit;
+pub mod shell;
 pub mod size;
 pub mod targets;
 #[cfg(test)]
@@ -77,6 +78,7 @@ pub use page::{
 };
 pub use poll::{Interval, Outage, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
+pub use shell::shell_quote;
 pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;
 
