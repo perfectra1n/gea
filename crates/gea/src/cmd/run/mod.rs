@@ -1,0 +1,468 @@
+//! `gea run` — Gitea Actions runs.
+//!
+//! # Why this group is not `gh run` with the names changed
+//!
+//! Gitea Actions differs from GitHub Actions in one way that dominates the design here:
+//! **`runs-on` is a runner *label*, not a hosted image name.** GitHub guarantees that
+//! `runs-on: ubuntu-latest` finds a machine; Gitea guarantees nothing at all. What a job gets
+//! depends entirely on the labels the runner was registered with, and if no runner carries the
+//! label the job does not fail — it **waits forever**, with no error anywhere in the API.
+//!
+//! That single fact is why:
+//!
+//! * [`runners`](Cmd::Runners) prints **labels** as a first-class column.
+//! * `run view`, `run jobs` and `run watch` cross-reference each waiting job's labels against the
+//!   runners that could serve the repository and say *why* the job is not moving. Without that,
+//!   the honest answer `gea` could give a stuck user is a status column reading `queued` forever.
+//! * `run list` notices waiting runs and points at the two commands that explain them.
+//!
+//! # Gitea lists runners per scope, not per reach
+//!
+//! `GET /repos/{owner}/{repo}/actions/runners` returns the runners registered *against that
+//! repository* and nothing else — not the organization's, not the instance's, even though both
+//! pick up the repository's jobs. So "which runner could take this job?" is answered here by
+//! asking every scope the token can read (repository, then the owning organization, then the
+//! instance for an administrator) and merging the answers. A scope the token cannot read is
+//! skipped rather than failing the command, and the diagnosis says what it could not see.
+//!
+//! # Status and conclusion
+//!
+//! Gitea's API reports runs and jobs the way GitHub does: `status` is where it is in its life
+//! (`queued`, `waiting`, `in_progress`, `completed`) and `conclusion` is how it ended (`success`,
+//! `failure`, `cancelled`, `skipped`), set only once `status` is `completed`. The tables print one
+//! column that reads the conclusion when there is one and the status otherwise, because "completed"
+//! on its own answers nothing anyone asked.
+//!
+//! # Run ids
+//!
+//! `ActionWorkflowRun` carries both `id` (the database row, which the API path wants) and
+//! `run_number` (the per-repository counter). The ID column prints the value the path wants, so
+//! what you read is what you can pass back. `NUMBER` is printed alongside precisely because the
+//! two differ once an instance has more than one repository, and mixing them up addresses a real
+//! run belonging to someone else.
+//!
+//! Every `<RUN>` positional is a [`RunRef`], resolved by [`resolve_run`] before anything else
+//! happens, and accepts three forms:
+//!
+//! * `6442` — an id. **Only** if no run has that id (a 404) is it retried as a run number, and a
+//!   note on stderr says so; an id that is neither is still the server's 404. `delete` and
+//!   `rerun` never retry: a guess that acts on the wrong run cannot be taken back, so for them a
+//!   missing id is the 404, with a note to type `#6442` if the number was meant.
+//! * `#3623` — explicitly the run number, found by paging the run list newest first.
+//! * the run's web URL, `…/actions/runs/6442[/jobs/33898]` — the id in it (never retried as a
+//!   number: a URL's segment is always an id), and with `/jobs/<id>` that job, which
+//!   `view --log`, `logs` and `rerun` act on unless `--job` says otherwise.
+//!
+//! `--job` is a [`JobRef`]: a job id, or a job's name — an exact match, else an unambiguous
+//! substring. An ambiguous name is refused with the candidates listed, never guessed. See
+//! `run_ref.rs` for both.
+//!
+//! # No `run cancel`
+//!
+//! Gitea 1.27's API has no route that cancels a run; only the web UI can. The command is absent
+//! rather than present-and-failing, and `gea run view --web` opens the page that has the button.
+
+use clap::{Args as ClapArgs, Subcommand};
+use gitea_core::context::RepoContext;
+use gitea_core::error::Result;
+use gitea_core::types::RepoSlug;
+
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
+
+use crate::cmd::run_ref::{JobRef, RunRef};
+
+use crate::args::{RunStatusFilter, UserArg, YesArg};
+use crate::cmd::support;
+use crate::cmd::support::{Emit, FieldTable, Prepared};
+
+mod artifacts;
+mod delete;
+mod jobs;
+mod list;
+mod logs;
+mod render;
+mod rerun;
+pub(crate) mod run_ref;
+mod runners;
+mod view;
+mod watch;
+
+#[cfg(test)]
+mod tests;
+
+use artifacts::artifacts;
+use delete::delete;
+use jobs::jobs;
+use list::list;
+use logs::logs;
+pub(crate) use logs::{concat_logs, fetch_jobs, fetch_logs, fetch_view, print_logs};
+pub(crate) use render::{
+    WorkflowPath, duration, labels, outcome, warn_if_actions_disabled, workflow_file,
+};
+use rerun::rerun;
+pub(crate) use rerun::{Rerun, request_rerun};
+use runners::runners;
+pub(crate) use runners::{diagnose_waiting, list_runners};
+use view::view;
+use watch::watch;
+
+/// How many job logs [`print_logs`] fetches at once.
+///
+/// Bounded rather than "one per job": a matrix build has dozens of jobs, and an unbounded burst
+/// against a self-hosted instance behind a reverse proxy trips its rate limit — after which
+/// `gitea_core::http`'s retry layer spends the whole win back in backoff.
+pub(crate) const LOG_CONCURRENCY: usize = 6;
+
+/// The field tables `--json` validates against. Items, never the envelopes the list endpoints
+/// wrap them in, because what the commands print is the items.
+pub(crate) const RUN_FIELDS: FieldTable = FieldTable::Op("GetWorkflowRun");
+pub(crate) const JOB_FIELDS: FieldTable = FieldTable::Op("getWorkflowJob");
+const ARTIFACT_FIELDS: FieldTable = FieldTable::Op("getArtifact");
+const RUNNER_FIELDS: FieldTable = FieldTable::Op("getRepoRunner");
+/// Why a log pump has no `--json` fields.
+pub(crate) const LOGS_ARE_TEXT: &str = "job logs are text, not a JSON document";
+
+#[derive(Debug, ClapArgs)]
+pub struct Args {
+    #[command(subcommand)]
+    pub command: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// List Actions runs in this repository
+    List(ListArgs),
+    /// Show one run, its jobs, and why any of them is waiting
+    View(ViewArgs),
+    /// Run a finished run again, or only its failed jobs, or one job
+    Rerun(RerunArgs),
+    /// Delete a finished run
+    Delete(DeleteArgs),
+    /// Print the logs of a run's jobs
+    Logs(LogsArgs),
+    /// Follow a run until it finishes
+    Watch(WatchArgs),
+    /// List the jobs of a run, with the labels each one asks for
+    Jobs(OneArgs),
+    /// List artifacts of a run, or of the whole repository
+    Artifacts(ArtifactsArgs),
+    /// List the runners registered for this repository, an organization, you, or the instance
+    Runners(RunnersArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ListArgs {
+    /// Only runs of this workflow file, e.g. `ci.yml`
+    #[arg(long, value_name = "FILE")]
+    pub workflow: Option<String>,
+    /// Only runs with this status or conclusion
+    #[arg(long, value_name = "STATUS", value_enum)]
+    pub status: Option<RunStatusFilter>,
+    /// Only runs triggered by this event, e.g. `push`, `workflow_dispatch`
+    #[arg(long, value_name = "EVENT")]
+    pub event: Option<String>,
+    /// Only runs on this branch
+    #[arg(short = 'b', long, value_name = "BRANCH")]
+    pub branch: Option<String>,
+    /// Only runs for this commit
+    #[arg(long, value_name = "SHA")]
+    pub commit: Option<String>,
+    /// Only runs triggered by this user
+    #[arg(short = 'u', long, value_name = "LOGIN")]
+    pub user: Option<UserArg>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ViewArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Print the run's logs instead of its summary
+    #[arg(long)]
+    pub log: bool,
+    /// Print only the logs of the jobs that failed
+    #[arg(long = "log-failed")]
+    pub log_failed: bool,
+    /// Only this job: its id, or its name (an unambiguous part of it)
+    #[arg(short = 'j', long, value_name = "JOB")]
+    pub job: Option<JobRef>,
+    /// Exit non-zero unless the run passed (success, skipped or neutral)
+    #[arg(long = "exit-status")]
+    pub exit_status: bool,
+    /// Open the run in a browser instead
+    #[arg(short = 'w', long)]
+    pub web: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct OneArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct RerunArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Only the jobs that failed, and the jobs that depend on them
+    #[arg(long, conflicts_with = "job")]
+    pub failed: bool,
+    /// Only this job, and the jobs that depend on it: its id, or its name (an unambiguous part
+    /// of it)
+    #[arg(short = 'j', long, value_name = "JOB")]
+    pub job: Option<JobRef>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct DeleteArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    #[command(flatten)]
+    pub yes: YesArg,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct LogsArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Only this job: its id, or its name (an unambiguous part of it)
+    #[arg(short = 'j', long, value_name = "JOB")]
+    pub job: Option<JobRef>,
+    /// Only the logs of jobs that failed
+    #[arg(long)]
+    pub failed: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct WatchArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL
+    pub run: RunRef,
+    /// Seconds between polls
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 3,
+          value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub interval: u64,
+    /// Exit non-zero unless the run passed (success, skipped or neutral)
+    #[arg(long = "exit-status")]
+    pub exit_status: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ArtifactsArgs {
+    /// Only artifacts of this run: an id (6442), a run number (#3623), or the run's URL; omit for
+    /// the whole repository
+    pub run: Option<RunRef>,
+    /// Only artifacts with this name
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct RunnersArgs {
+    /// Runners of an organization instead of this repository
+    #[arg(long, value_name = "ORG", conflicts_with_all = ["user", "admin"])]
+    pub org: Option<String>,
+    /// Your own runners instead of this repository's
+    #[arg(long, conflicts_with = "admin")]
+    pub user: bool,
+    /// Every runner on the instance (admin only)
+    #[arg(long)]
+    pub admin: bool,
+}
+
+pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before the runtime, so `gea run list --json` needs no host, no token and no network.
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
+        return Ok(());
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let api = support::api(rt);
+        match &args.command {
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
+            Cmd::Rerun(a) => rerun(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete(rt, globals, &api, a).await,
+            Cmd::Logs(a) => logs(rt, emit, globals, &api, a).await,
+            Cmd::Watch(a) => watch(rt, globals, &api, a).await,
+            Cmd::Jobs(a) => jobs(rt, emit, globals, &api, a).await,
+            Cmd::Artifacts(a) => artifacts(rt, emit, globals, &api, a).await,
+            Cmd::Runners(a) => runners(rt, emit, globals, &api, a).await,
+        }
+    })
+}
+
+/// Which generated field table `--json` validates against, per subcommand.
+fn fields_for(cmd: &Cmd) -> FieldTable {
+    match cmd {
+        Cmd::List(_) => RUN_FIELDS,
+        // `--log` turns the command into a text pump, which no output flag can apply to: refused
+        // before the logs are downloaded rather than after.
+        Cmd::View(a) if a.log || a.log_failed => FieldTable::Prose(LOGS_ARE_TEXT),
+        Cmd::View(_) => RUN_FIELDS,
+        Cmd::Jobs(_) => JOB_FIELDS,
+        Cmd::Artifacts(_) => ARTIFACT_FIELDS,
+        Cmd::Runners(_) => RUNNER_FIELDS,
+        Cmd::Logs(_) => FieldTable::Prose(LOGS_ARE_TEXT),
+        Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
+            FieldTable::Prose("this command reports on stderr and prints no document")
+        }
+    }
+}
+
+fn slug<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoSlug> {
+    Ok(&here(rt, globals)?.slug)
+}
+
+/// The repository the command works in, and the instance it is on, which a run URL is checked
+/// against.
+fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
+    rt.repo(globals)
+}
+
+/// The generated client takes run and job ids as `i32` — the spec declares them `integer` with no
+/// format — while the ids themselves are `int64`. An id past `i32::MAX` is refused here with a
+/// message rather than wrapped into someone else's run.
+pub(crate) fn int(id: i64) -> Result<i32> {
+    i32::try_from(id).map_err(|_| support::usage(format!("id {id} is out of range for this API")))
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const RUN: &str = r#"{"id":7,"run_number":3,"display_title":"Add a thing","status":"completed","conclusion":"success","path":"ci.yml@refs/heads/main","event":"push","head_branch":"main","head_sha":"abc123","run_attempt":1,"html_url":"https://forge.test/o/r/actions/runs/3"}"#;
+    const JOBS: &str = r#"{"total_count":2,"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"success","labels":["ubuntu-latest"],"run_attempt":1,"runner_name":"r1"},{"id":12,"name":"test","status":"completed","conclusion":"success","labels":["ubuntu-latest"],"run_attempt":1,"runner_name":"r1"}]}"#;
+    const ARTIFACTS: &str = r#"{"total_count":1,"artifacts":[{"id":5,"name":"dist","size_in_bytes":2048,"expired":false,"workflow_run":{"id":7}}]}"#;
+    const RUNNERS: &str = r#"{"total_count":1,"runners":[{"id":2,"name":"r1","status":"online","busy":false,"disabled":false,"labels":[{"id":1,"name":"ubuntu-latest","type":"custom"}]}]}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the log text,
+    /// and the leaves that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/runs",
+            Canned::json(200, format!(r#"{{"total_count":1,"workflow_runs":[{RUN}]}}"#)),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty/actions/runs",
+            Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty",
+            Canned::json(200, r#"{"id":2,"full_name":"o/empty","has_actions":true}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7", Canned::json(200, RUN));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7/jobs", Canned::json(200, JOBS));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/11/logs",
+            Canned::text(200, "building\n"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/12/logs",
+            Canned::text(200, "testing\n"),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/runs/7", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/artifacts", Canned::json(200, ARTIFACTS));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/runners", Canned::json(200, RUNNERS));
+
+        let runs: [&[&str]; 22] = [
+            &["run", "list"],
+            &["run", "list", "--json", "id,status"],
+            &["run", "list", "--jq", ".[].display_title"],
+            &["run", "list", "--json"],
+            &["run", "list", "-R", "o/empty"],
+            &["run", "list", "-R", "o/empty", "--json", "id"],
+            &["run", "view", "7"],
+            &["run", "view", "7", "--json", "id,conclusion"],
+            &["run", "view", "7", "--log"],
+            &["run", "view", "7", "--log", "--json", "id"],
+            &["run", "logs", "7"],
+            &["run", "logs", "7", "--job", "11"],
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--json"],
+            &["run", "jobs", "7"],
+            &["run", "jobs", "7", "--json", "id,name"],
+            &["run", "artifacts"],
+            &["run", "artifacts", "--jq", ".[].name"],
+            &["run", "runners"],
+            &["run", "runners", "--json", "name,status"],
+            &["run", "delete", "7", "--yes", "--json"],
+            &["run", "watch", "7", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `run artifacts` and `run runners` making one request and cutting its
+    /// answer, so `--paginate` and a `--limit` past Gitea's first page showed that page alone.
+    #[test]
+    fn artifacts_and_runners_walk_every_page() {
+        fn two_pages(
+            key: &'static str,
+        ) -> impl Fn(&gitea_core::http::transport::RecordedCall) -> Canned {
+            move |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let items = match page {
+                    1 => r#"{"id":1,"name":"a"},{"id":2,"name":"b"}"#,
+                    2 => r#"{"id":3,"name":"c"},{"id":4,"name":"d"}"#,
+                    _ => "",
+                };
+                Canned::json(200, format!(r#"{{"total_count":4,"{key}":[{items}]}}"#))
+            }
+        }
+        for (argv, path, key) in [
+            (&["run", "artifacts"][..], "/api/v1/repos/o/r/actions/artifacts", "artifacts"),
+            (&["run", "runners"][..], "/api/v1/repos/o/r/actions/runners", "runners"),
+        ] {
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages(key)));
+            let mut all = argv.to_vec();
+            all.extend(["--paginate", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&all, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{all:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n4\n", "{all:?}");
+            assert_eq!(t::page_requests(&fake, path), ["page=1 limit=50", "page=2 limit=50"]);
+
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages(key)));
+            let mut three = argv.to_vec();
+            three.extend(["--limit", "3", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&three, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{three:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n", "{three:?}");
+        }
+    }
+
+    /// Bug this prevents: `run logs 7 --jq .` downloading every job's log and only then refusing a
+    /// filter that could never apply to text.
+    #[test]
+    fn the_log_leaves_refuse_machine_flags_before_any_request() {
+        let runs: [&[&str]; 6] = [
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--template", "{{.}}"],
+            &["run", "view", "7", "--log", "--jq", "."],
+            &["run", "view", "7", "--log-failed", "--template", "{{.}}"],
+            &["ci", "logs", "--jq", "."],
+            &["ci", "logs", "--template", "{{.}}"],
+        ];
+        for argv in runs {
+            let fake = Arc::new(t::transport());
+            let result = t::run_argv(argv, Arc::clone(&fake), t::checkout);
+            assert_eq!(result.err().map(|e| e.exit_code()), Some(2), "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?} sent {:?}", fake.calls());
+        }
+    }
+}
