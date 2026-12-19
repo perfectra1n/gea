@@ -217,75 +217,155 @@ pub enum RemoteHead {
     /// Other open pull requests use the branch, as their base (stacked on it) or as their head:
     /// deleting it would close them (only Gitea's own post-merge deletion retargets a stacked
     /// one), so it was kept.
-    InUse { branch: String, by: Vec<IssueIndex> },
+    InUse { branch: String, by: Vec<UsedBy> },
 }
 
-/// Delete the pull request's head branch on the server, when it is in the base repository.
+/// An open pull request that uses a branch: in the same repository (`repo` is `None`), or in
+/// the repository it is a fork of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsedBy {
+    pub repo: Option<RepoSlug>,
+    pub number: IssueIndex,
+}
+
+impl std::fmt::Display for UsedBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.repo {
+            Some(repo) => write!(f, "{repo}#{}", self.number),
+            None => write!(f, "#{}", self.number),
+        }
+    }
+}
+
+/// What [`inspect_remote_head`] found: the head branch may be deleted, or why it stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inspected {
+    /// Nothing keeps it: [`delete_inspected`] may delete this branch.
+    Deletable(String),
+    /// It stays (or is gone already), and why.
+    Stays(RemoteHead),
+}
+
+/// Delete the pull request's head branch on the server, when it is in the base repository:
+/// [`inspect_remote_head`], then [`delete_inspected`].
 pub async fn delete_remote_head(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
 ) -> Result<RemoteHead> {
-    if common::is_agit(pr) {
-        return Ok(RemoteHead::Agit);
+    match inspect_remote_head(api, slug, pr).await? {
+        Inspected::Deletable(branch) => delete_inspected(api, slug, branch).await,
+        Inspected::Stays(why) => Ok(why),
     }
-    let Some(head) = pr.head.as_ref() else { return Ok(RemoteHead::NotOurs) };
-    if !common::head_in_repo(slug, pr) {
-        return Ok(RemoteHead::NotOurs);
-    }
-    let branch = head.r#ref.clone();
-    if protected_name(&branch, pr) {
-        return Ok(RemoteHead::Protected(branch));
-    }
-    // Read first: a branch somebody pushed to after the merge carries work the pull request
-    // does not, and deleting it would lose that work.
-    let (owner, name) = (&slug.owner, &slug.name);
-    let now = match api.repo().get_branch(owner, name, &branch).await {
-        Ok(found) => found.commit.map(|c| c.id).unwrap_or_default(),
-        Err(e) if support::resolve::is_missing(&e) => return Ok(RemoteHead::AlreadyGone(branch)),
-        Err(e) => return Err(e),
-    };
-    if !head.sha.is_empty() && !now.is_empty() && now != head.sha {
-        let commits = new_commits(api, slug, &head.sha, &now).await;
-        return Ok(RemoteHead::Moved { branch, now, commits });
-    }
-    let by = in_use_by(api, slug, pr, &branch).await?;
-    if !by.is_empty() {
-        return Ok(RemoteHead::InUse { branch, by });
-    }
-    match api.repo().delete_branch(owner, name, &branch).await {
+}
+
+/// Delete the branch [`inspect_remote_head`] found deletable.
+pub async fn delete_inspected(api: &Api, slug: &RepoSlug, branch: String) -> Result<RemoteHead> {
+    match api.repo().delete_branch(&slug.owner, &slug.name, &branch).await {
         Ok(()) => Ok(RemoteHead::Deleted(branch)),
         Err(e) if support::resolve::is_missing(&e) => Ok(RemoteHead::AlreadyGone(branch)),
         Err(e) => Err(e),
     }
 }
 
-/// The other open pull requests that use `branch` of `slug`: as their base, or as their head in
-/// `slug` itself. Gitea closes both kinds when the branch is deleted.
+/// Whether the pull request's head branch on the server may be deleted, reading only: it is in
+/// the base repository, is not the base or default branch, has not moved since, and no other
+/// open pull request uses it.
+pub async fn inspect_remote_head(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> Result<Inspected> {
+    use Inspected::Stays;
+    if common::is_agit(pr) {
+        return Ok(Stays(RemoteHead::Agit));
+    }
+    let Some(head) = pr.head.as_ref() else { return Ok(Stays(RemoteHead::NotOurs)) };
+    if !common::head_in_repo(slug, pr) {
+        return Ok(Stays(RemoteHead::NotOurs));
+    }
+    let branch = head.r#ref.clone();
+    if protected_name(&branch, pr) {
+        return Ok(Stays(RemoteHead::Protected(branch)));
+    }
+    // Read first: a branch somebody pushed to after the merge carries work the pull request
+    // does not, and deleting it would lose that work.
+    let (owner, name) = (&slug.owner, &slug.name);
+    let now = match api.repo().get_branch(owner, name, &branch).await {
+        Ok(found) => found.commit.map(|c| c.id).unwrap_or_default(),
+        Err(e) if support::resolve::is_missing(&e) => {
+            return Ok(Stays(RemoteHead::AlreadyGone(branch)));
+        }
+        Err(e) => return Err(e),
+    };
+    if !head.sha.is_empty() && !now.is_empty() && now != head.sha {
+        let commits = new_commits(api, slug, &head.sha, &now).await;
+        return Ok(Stays(RemoteHead::Moved { branch, now, commits }));
+    }
+    let by = in_use_by(api, slug, pr, &branch).await?;
+    if !by.is_empty() {
+        return Ok(Stays(RemoteHead::InUse { branch, by }));
+    }
+    Ok(Inspected::Deletable(branch))
+}
+
+/// The other open pull requests that use `branch` of `slug`, which Gitea closes when the branch
+/// is deleted: in `slug`, those based on it and those whose head it is; in the repository `slug`
+/// is a fork of, those whose head it is. A parent the token cannot read is not looked into.
 async fn in_use_by(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
-) -> Result<Vec<IssueIndex>> {
-    let query = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state(StateFilter::Open.as_query());
-    api.repo()
-        .list_pull_requests(&slug.owner, &slug.name, &query)
-        .try_filter_map(|other| async move {
+) -> Result<Vec<UsedBy>> {
+    let ours = || async {
+        let mut used = Vec::new();
+        for other in open_pull_requests(api, slug).await? {
             let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
             let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
                 && common::head_in_repo(slug, &other);
-            let uses = other.number != pr.number && (based || headed);
-            Ok(uses.then_some(other.number))
-        })
-        .try_collect()
-        .await
+            if other.number != pr.number && (based || headed) {
+                used.push(UsedBy { repo: None, number: other.number });
+            }
+        }
+        Ok::<_, gitea_core::Error>(used)
+    };
+    let parents = || async {
+        let parent = match api.repo().get(&slug.owner, &slug.name).await {
+            Ok(repo) => repo.parent.and_then(|p| p.full_name.parse::<RepoSlug>().ok()),
+            Err(e) if support::resolve::is_missing(&e) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(parent) = parent else { return Ok(Vec::new()) };
+        let open = match open_pull_requests(api, &parent).await {
+            Ok(open) => open,
+            Err(e) if support::resolve::is_missing(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(open
+            .into_iter()
+            .filter(|other| {
+                other.head.as_ref().is_some_and(|h| h.r#ref == branch)
+                    && common::head_in_repo(slug, other)
+            })
+            .map(|other| UsedBy { repo: Some(parent.clone()), number: other.number })
+            .collect())
+    };
+    let (mut used, theirs) = futures::try_join!(ours(), parents())?;
+    used.extend(theirs);
+    Ok(used)
+}
+
+/// Every open pull request of `slug`.
+async fn open_pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
+    let query = gitea_client::query::RepoListPullRequestsQuery::default()
+        .with_state(StateFilter::Open.as_query());
+    api.repo().list_pull_requests(&slug.owner, &slug.name, &query).try_collect().await
 }
 
 /// The sentence for a [`RemoteHead::InUse`] branch.
-pub fn in_use(branch: &str, by: &[IssueIndex]) -> String {
-    let list: Vec<String> = by.iter().map(|n| format!("#{n}")).collect();
+pub fn in_use(branch: &str, by: &[UsedBy]) -> String {
+    let list: Vec<String> = by.iter().map(UsedBy::to_string).collect();
     let (s, them, uses) = if by.len() == 1 { ("", "it", "uses") } else { ("s", "them", "use") };
     crate::output::table::defang_line(&format!(
         "kept branch {branch} on the server: open pull request{s} {} {uses} it as base or head, \

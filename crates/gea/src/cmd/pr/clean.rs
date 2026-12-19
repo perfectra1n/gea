@@ -16,7 +16,7 @@ use gitea_core::context::git::GitCtx;
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 
-use super::cleanup::{self, KeptBecause, Match, Pruned};
+use super::cleanup::{self, Inspected, KeptBecause, Match, Pruned, RemoteHead};
 use super::common;
 use crate::args::{PrSelector, PrState};
 use crate::cmd::support::{self, usage};
@@ -68,6 +68,9 @@ struct Here<'a> {
 }
 
 /// The local branch, then the head branch on the server, then a fork's remote.
+///
+/// The server branch is inspected before anything is deleted: when it has to stay (it moved,
+/// or another open pull request uses it, whose local branch this may well be), nothing is.
 async fn tidy(
     here: &Here<'_>,
     found: &common::Found,
@@ -78,6 +81,12 @@ async fn tidy(
     let n = found.pr.number;
     if PrState::from(&found.pr).is_open() {
         return Err(usage(format!("#{n} is still open; merge or close it first")));
+    }
+    let inspected = cleanup::inspect_remote_head(api, &found.slug, &found.pr).await?;
+    if let Inspected::Stays(stays) = &inspected
+        && let Some(refused) = refusal(stays)
+    {
+        return Err(refused);
     }
     match cleanup::prune(git, found, remote, by) {
         Pruned::Kept { branch, why } => return Err(kept(&branch, why, n.get())),
@@ -96,21 +105,10 @@ async fn tidy(
         }
     }
 
-    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
-    if let cleanup::RemoteHead::Moved { branch, now, commits } = &done {
-        return Err(Error::new(ErrorKind::StateConflict {
-            resource: Some(format!("branch {branch}")),
-            state: Some("moved past the pull request".to_owned()),
-            server_message: cleanup::moved(branch, now, commits),
-        }));
-    }
-    if let cleanup::RemoteHead::InUse { branch, by } = &done {
-        return Err(Error::new(ErrorKind::StateConflict {
-            resource: Some(format!("branch {branch}")),
-            state: Some("in use by open pull requests".to_owned()),
-            server_message: cleanup::in_use(branch, by),
-        }));
-    }
+    let done = match inspected {
+        Inspected::Deletable(branch) => cleanup::delete_inspected(api, &found.slug, branch).await?,
+        Inspected::Stays(stays) => stays,
+    };
     cleanup::note_remote_head(term, &done);
 
     if let Some(fork) = fork_slug(found)
@@ -129,6 +127,29 @@ async fn tidy(
         support::note(term, &defang_line(&said));
     }
     Ok(())
+}
+
+/// The error for a head branch on the server that has to stay, which `pr clean` exits with;
+/// `None` for the reasons that are only a note (a fork's head, an AGit one, the base branch).
+fn refusal(stays: &RemoteHead) -> Option<Error> {
+    let (branch, state, message) = match stays {
+        RemoteHead::Moved { branch, now, commits } => {
+            (branch, "moved past the pull request", cleanup::moved(branch, now, commits))
+        }
+        RemoteHead::InUse { branch, by } => {
+            (branch, "in use by open pull requests", cleanup::in_use(branch, by))
+        }
+        RemoteHead::Deleted(_)
+        | RemoteHead::AlreadyGone(_)
+        | RemoteHead::NotOurs
+        | RemoteHead::Agit
+        | RemoteHead::Protected(_) => return None,
+    };
+    Some(Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("branch {branch}")),
+        state: Some(state.to_owned()),
+        server_message: message,
+    }))
 }
 
 /// The fork the head lives in, when it is not the base repository.
@@ -192,6 +213,7 @@ mod tests {
     const HEAD: &str = "abc0000000000000000000000000000000000000";
     const BRANCH: &str = "/api/v1/repos/o/r/branches/topic";
     const PULLS: &str = "/api/v1/repos/o/r/pulls";
+    const REPO: &str = "/api/v1/repos/o/r";
 
     fn found(head_repo: &str, state: &str) -> common::Found {
         let repo = |full: &str| Repository {
@@ -226,6 +248,7 @@ mod tests {
     fn stacked_on(tip: &str, open: &'static str) -> Arc<FakeTransport> {
         let fake =
             testing::on_fn(testing::transport(), "GET", PULLS, move |c| testing::paged(c, open));
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, r#"{"full_name":"o/r"}"#));
         let branch = format!(r#"{{"name":"topic","commit":{{"id":"{tip}"}}}}"#);
         let fake = testing::on(fake, "GET", BRANCH, Canned::json(200, branch));
         let fake = testing::on(
@@ -395,6 +418,54 @@ mod tests {
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
         let asked = testing::calls(&fake, "GET", PULLS);
         assert_eq!(asked[0].query_param("state"), Some("open"));
+    }
+
+    /// Bug this prevents: `pr clean` deleting the local branch, which is the open #10's too,
+    /// before finding that the server branch has to stay. Nothing local is touched.
+    #[tokio::test]
+    async fn a_head_branch_in_use_keeps_the_local_branch_too() {
+        let open = r#"[{"number":10,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"rel"}}]"#;
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        let fake = stacked_on(HEAD, open);
+        let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(!deleted(&git, "topic"), "{:?}", git.command_lines());
+        assert!(git.action_starting_with(&["checkout"]).is_none(), "{:?}", git.command_lines());
+    }
+
+    /// A fork's head branch can be the head of an open pull request into the repository it is a
+    /// fork of; Gitea closes that one too when the branch goes.
+    #[tokio::test]
+    async fn a_head_branch_an_open_pull_request_in_the_parent_uses_is_kept() {
+        let fake = testing::on_fn(testing::transport(), "GET", PULLS, |c| testing::paged(c, "[]"));
+        let fake = testing::on(
+            fake,
+            "GET",
+            REPO,
+            Canned::json(200, r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#),
+        );
+        let theirs = r#"[{"number":30,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}},
+            {"number":31,"head":{"ref":"topic","repo":{"full_name":"up/r"}},"base":{"ref":"main"}}]"#;
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", move |c| {
+            testing::paged(c, theirs)
+        });
+        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{HEAD}"}}}}"#);
+        let fake = Arc::new(testing::on(
+            testing::on(fake, "GET", BRANCH, Canned::json(200, branch)),
+            "DELETE",
+            BRANCH,
+            testing::empty(),
+        ));
+        let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("up/r#30 uses it"), "{said}");
+        assert!(!said.contains("#31"), "up/r's own topic is another branch: {said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
     }
 
     /// A branch name is the author's text: an escape sequence in it reaches the error defanged.
