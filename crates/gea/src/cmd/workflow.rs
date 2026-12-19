@@ -437,9 +437,10 @@ async fn dispatch(
     if !args.follow {
         return emit.detail(support::to_value(&started)?, rows);
     }
-    // Following: the logs are the output, so the summary goes to stderr.
+    // Following: the logs are the output, so the summary goes to stderr, always: a script that
+    // captures the logs still needs to know which run they are.
     for (key, value) in &rows[..4] {
-        support::note(rt.term(), &format!("{key}: {value}"));
+        support::warn(&format!("{key}: {value}"));
     }
     if started.workflow_run_id == 0 {
         // The dispatch went through, so this is not a failure of the command: there is only no
@@ -483,9 +484,11 @@ async fn follow(
                 .on(here),
         })
     };
+    let mut outage = support::Outage::default();
     let jobs = loop {
-        let jobs = run::fetch_jobs(api, slug, id).await?;
-        if !jobs.is_empty() {
+        if let Some(jobs) = outage.record(run::fetch_jobs(api, slug, id).await)?
+            && !jobs.is_empty()
+        {
             break jobs;
         }
         if ticker.next().await == Tick::TimedOut {
@@ -556,17 +559,23 @@ struct Terminal;
 const INPUT_FLAG: support::interact::Needed<'static> =
     support::interact::Needed::Flag("-f NAME=VALUE");
 
+/// Everything a prompt shows comes from the workflow file, which a contributor's branch can
+/// write: it reaches the terminal defanged. A default that defanging would change is not
+/// pre-filled, since Enter would then send something other than the file's default.
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
-        let default = (!input.default.is_empty()).then_some(input.default.as_str());
-        let help = (!input.description.is_empty()).then_some(input.description.as_str());
-        support::interact::ask_with_help(INPUT_FLAG, &input.name, default, help)
+        let default =
+            Some(input.default.as_str()).filter(|d| !d.is_empty() && defang_line(d) == *d);
+        let help = Some(defang_line(&input.description)).filter(|d| !d.is_empty());
+        let name = defang_line(&input.name);
+        support::interact::ask_with_help(INPUT_FLAG, &name, default, help.as_deref())
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
         let start = input.options.iter().position(|o| *o == input.default).unwrap_or(0);
-        let chosen =
-            support::interact::select_from(INPUT_FLAG, &input.name, &input.options, start)?;
+        let shown: Vec<String> = input.options.iter().map(|o| defang_line(o)).collect();
+        let name = defang_line(&input.name);
+        let chosen = support::interact::select_from(INPUT_FLAG, &name, &shown, start)?;
         input
             .options
             .get(chosen)
@@ -575,7 +584,8 @@ impl Asker for Terminal {
     }
 
     fn yes_no(&self, input: &yaml::Input) -> Result<bool> {
-        support::interact::ask_yes_no_or(INPUT_FLAG, &input.name, input.default_bool())
+        let name = defang_line(&input.name);
+        support::interact::ask_yes_no_or(INPUT_FLAG, &name, input.default_bool())
     }
 }
 
