@@ -127,7 +127,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+        let api = support::api(&rt);
         let mut emit = emit.bind(rt.term());
         match &args.command {
             Cmd::Start(a) => start(&rt, &api, globals, a, &mut emit).await,
