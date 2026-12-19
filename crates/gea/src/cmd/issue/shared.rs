@@ -49,7 +49,6 @@
 //! wrappers at the bottom of this file take the newtypes, so every call site in layers above
 //! is type-checked, and `.get()` appears in exactly one place per operation.
 
-use std::io;
 
 use gitea_client::Api;
 use gitea_core::error::{Resource, Result};
@@ -177,42 +176,6 @@ impl Cx {
     /// [`Cx::can_prompt`] first.
     pub fn ask(&self, flag: &str, message: &str) -> Result<String> {
         support::interact::ask(support::interact::Needed::Flag(flag), message, None)
-    }
-}
-
-/// Where a title and a body came from on the command line.
-///
-/// Held as one struct so that the precedence rules — and the "first line is the title" rule —
-/// live in one place instead of being re-derived by `issue create`, `issue comment` and
-/// `release create`.
-#[derive(Debug, Default, Clone)]
-pub struct BodyFlags<'a> {
-    pub body: Option<&'a str>,
-    pub body_file: Option<&'a str>,
-    pub editor: bool,
-}
-
-impl BodyFlags<'_> {
-    /// The body as written on the command line, with no editor involved.
-    ///
-    /// `-F -` reads stdin, which is why this takes the reader: a test must not need a real one.
-    pub fn read(&self, stdin: &mut dyn io::Read) -> Result<Option<String>> {
-        match (self.body, self.body_file) {
-            (Some(_), Some(_)) => Err(support::usage(
-                "-b/--body and -F/--body-file both set the body; use one of them",
-            )),
-            (Some(b), None) => Ok(Some(b.to_owned())),
-            (None, Some("-")) => {
-                let mut buf = String::new();
-                stdin.read_to_string(&mut buf)?;
-                Ok(Some(buf))
-            }
-            (None, Some(path)) => Ok(Some(
-                std::fs::read_to_string(path)
-                    .map_err(|e| support::usage(format!("-F/--body-file {path}: {e}")))?,
-            )),
-            (None, None) => Ok(None),
-        }
     }
 }
 
@@ -646,20 +609,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(one, r#"{"state":"closed"}"#);
-    }
-
-    #[test]
-    fn a_body_file_of_dash_reads_stdin() {
-        let flags = BodyFlags { body_file: Some("-"), ..BodyFlags::default() };
-        let mut stdin: &[u8] = b"from a pipe";
-        assert_eq!(flags.read(&mut stdin).unwrap().as_deref(), Some("from a pipe"));
-    }
-
-    #[test]
-    fn body_and_body_file_together_are_a_usage_error() {
-        let flags = BodyFlags { body: Some("x"), body_file: Some("y"), editor: false };
-        let e = flags.read(&mut io::empty()).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
     }
 
     /// Bug this prevents: a label created with a three-digit colour (`-c f00`, which Gitea

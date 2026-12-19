@@ -34,8 +34,9 @@ use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::{Attachment, Release};
 
 use crate::args::YesArg;
-use crate::cmd::issue::shared::{self, BodyFlags, Cx, ReleasePatch};
+use crate::cmd::issue::shared::{self, Cx, ReleasePatch};
 use crate::cmd::support;
+use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::{self, Dest, Table, Term};
@@ -404,10 +405,13 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             .map_err(|e| unverified_tag(e, cx.repo().ok(), &a.tag))?;
     }
 
-    let mut notes =
-        BodyFlags { body: a.notes.as_deref(), body_file: a.notes_file.as_deref(), editor: false }
-            .read(&mut std::io::stdin())?
-            .unwrap_or_default();
+    let mut notes = BodySource {
+        text: a.notes.as_deref(),
+        file: a.notes_file.as_deref(),
+        names: crate::cmd::support::editor::BODY,
+    }
+    .read(&mut std::io::stdin())?
+    .unwrap_or_default();
 
     if a.generate_notes {
         let generated = generate_notes(cx, &a.tag).await?;
@@ -545,9 +549,12 @@ fn view_text(term: &Term, release: &Release) -> String {
 // ---------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let notes =
-        BodyFlags { body: a.notes.as_deref(), body_file: a.notes_file.as_deref(), editor: false }
-            .read(&mut std::io::stdin())?;
+    let notes = BodySource {
+        text: a.notes.as_deref(),
+        file: a.notes_file.as_deref(),
+        names: crate::cmd::support::editor::BODY,
+    }
+    .read(&mut std::io::stdin())?;
 
     let patch = ReleasePatch {
         tag_name: a.new_tag.clone(),

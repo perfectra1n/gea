@@ -30,11 +30,12 @@ use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
-use super::shared::{self, BodyFlags, Cx, IssuePatch, label_chip, markdown, timeago};
+use super::shared::{self, Cx, IssuePatch, label_chip, markdown, timeago};
 use super::{
     Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
     PinArgs, TargetArgs, ViewArgs,
 };
+use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::{self, Compare, SetEdit, usage};
@@ -148,9 +149,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         }
     }
 
-    if let Some(body) =
-        (BodyFlags { body: a.body.as_deref(), body_file: a.body_file.as_deref(), editor: a.editor })
-            .read(&mut std::io::stdin())?
+    if let Some(body) = (BodySource {
+        text: a.body.as_deref(),
+        file: a.body_file.as_deref(),
+        names: support::editor::BODY,
+    })
+    .read(&mut std::io::stdin())?
     {
         draft.body = body;
     }
@@ -502,8 +506,11 @@ async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
         return cx.browse(&issue.html_url);
     }
 
-    let flags =
-        BodyFlags { body: a.body.as_deref(), body_file: a.body_file.as_deref(), editor: a.editor };
+    let flags = BodySource {
+        text: a.body.as_deref(),
+        file: a.body_file.as_deref(),
+        names: support::editor::BODY,
+    };
     let mut body = flags.read(&mut std::io::stdin())?.unwrap_or_default();
 
     // Editing prefills the editor with what is there now, so `--edit <id> -e` is an amend
@@ -582,8 +589,11 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     if let Some(title) = &a.title {
         patch.title = Some(title.clone());
     }
-    let flags =
-        BodyFlags { body: a.body.as_deref(), body_file: a.body_file.as_deref(), editor: a.editor };
+    let flags = BodySource {
+        text: a.body.as_deref(),
+        file: a.body_file.as_deref(),
+        names: support::editor::BODY,
+    };
     if let Some(body) = flags.read(&mut std::io::stdin())? {
         patch.body = Some(body);
     }
