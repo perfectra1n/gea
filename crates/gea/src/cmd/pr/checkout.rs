@@ -105,13 +105,7 @@ fn checkout(
     }
 
     let branch = local_branch(args, pr);
-    let refspec = format!("{pull_ref}:{branch}");
-    let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
-    if exists && !args.force {
-        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
-        guard_existing_branch(git, &branch, &head, index)?;
-    }
-    git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(args.force || exists))?;
+    update_branch(git, remote, pr, &branch, args.force)?;
     git.checkout(&Checkout::Rev(branch.clone()))?;
 
     // Only for a pull request whose head branch is in the base repository. See the module docs.
@@ -143,6 +137,47 @@ fn checkout(
 
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     post(rt, git, args)
+}
+
+/// Bring the local `branch` to the pull request's head: create it, fast-forward it, or with
+/// `force` reset it. A branch that has commits the pull request does not is refused without `-f`.
+///
+/// This is what `gt pr checkout --update` does, and gea does it on every run. The branch that is
+/// checked out needs another route: `git fetch` will not write the current branch, forced or not,
+/// so its head is fetched into no ref and the branch moved by `merge --ff-only` (or, with `-f`,
+/// `reset --hard`, only on a clean working tree).
+fn update_branch(
+    git: &dyn GitCtx,
+    remote: &str,
+    pr: &PullRequest,
+    branch: &str,
+    force: bool,
+) -> Result<()> {
+    let index = pr.number.get();
+    let pull_ref = format!("refs/pull/{index}/head");
+    if git.current_branch()?.as_deref() == Some(branch) {
+        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        if force {
+            if !git.is_clean()? {
+                return Err(usage(format!(
+                    "{branch} is checked out and has uncommitted changes, which -f would \
+                     discard; commit or stash them first"
+                )));
+            }
+            return git.reset_hard(&head);
+        }
+        if git.merge_ff_only(&head)? {
+            return Ok(());
+        }
+        return Err(diverged(branch, index));
+    }
+    let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
+    if exists && !force {
+        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        guard_existing_branch(git, branch, &head, index)?;
+    }
+    let refspec = format!("{pull_ref}:{branch}");
+    git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(force || exists))
 }
 
 /// Fetch the pull request's head into no ref, and name its commit, as `<id>^{commit}`.
@@ -207,10 +242,14 @@ fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64)
     if git.is_ancestor(branch, head)? {
         return Ok(());
     }
-    Err(usage(format!(
+    Err(diverged(branch, index))
+}
+
+fn diverged(branch: &str, index: i64) -> gitea_core::Error {
+    usage(format!(
         "local branch {branch} already exists and has commits #{index} does not; pass -f to reset \
          it to the pull request's tip, or -b <name> to check out under another name"
-    )))
+    ))
 }
 
 fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
@@ -426,5 +465,38 @@ mod tests {
             <Harness as clap::Parser>::try_parse_from(["gea", "--detach", "--worktree", "p"])
                 .is_err()
         );
+    }
+
+    fn current_feature() -> gitea_core::context::git::FakeGit {
+        gitea_core::context::git::FakeGit::repo()
+            .with_branch("feature")
+            .with_advertised("refs/pull/42/head", "fresh")
+            .with_rev("fresh^{commit}")
+    }
+
+    /// Bug this prevents: re-running `gea pr checkout 42` on the branch it checked out, after the
+    /// author pushed again, failing because `git fetch` refuses to write the current branch. It
+    /// fast-forwards instead, and never fetches into `refs/heads/feature`.
+    #[test]
+    fn rechecking_out_the_current_branch_fast_forwards_it() {
+        let git = current_feature();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("merge --ff-only fresh^{commit}"), "{lines}");
+        assert!(!lines.contains(":feature"), "no refspec into the checked-out branch: {lines}");
+    }
+
+    #[test]
+    fn a_diverged_current_branch_is_refused() {
+        let git = current_feature().with_diverged_branch();
+        let e =
+            update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("pass -f"), "{e}");
+        // With -f, a clean checkout is reset to the pull request's tip.
+        let git = current_feature().with_diverged_branch();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("reset --hard fresh^{commit}"), "{lines}");
     }
 }
