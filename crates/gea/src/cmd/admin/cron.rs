@@ -30,11 +30,11 @@ pub enum Cmd {
     ///
     /// The task runs in the background on the server; this command returns as soon as the
     /// instance has accepted it, not when it has finished.
-    Run(Run),
+    Run(RunArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Run {
+pub struct RunArgs {
     /// The task's name, exactly as `gea admin cron list` prints it
     #[arg(value_name = "TASK")]
     pub task: String,
@@ -177,7 +177,7 @@ mod tests {
             &crate::output::Term::piped(),
             &buf,
         );
-        let cmd = Cmd::Run(Run { task: "update_mirror".into(), yes: YesArg { yes: true } });
+        let cmd = Cmd::Run(RunArgs { task: "update_mirror".into(), yes: YesArg { yes: true } });
         let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("update_mirrors"), "{e}");
@@ -200,7 +200,7 @@ mod tests {
             &crate::output::Term::piped(),
             &buf,
         );
-        let cmd = Cmd::Run(Run { task: "update_mirrors".into(), yes: YesArg { yes: true } });
+        let cmd = Cmd::Run(RunArgs { task: "update_mirrors".into(), yes: YesArg { yes: true } });
         run(&api, &globals, &mut emit, &cmd).await.unwrap();
         assert!(
             fake.calls()

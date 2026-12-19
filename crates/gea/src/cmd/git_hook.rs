@@ -86,28 +86,28 @@ pub enum Cmd {
     /// List the repository's git hooks and which ones are active
     List,
     /// Print one hook's script, verbatim
-    View(View),
+    View(ViewArgs),
     /// Replace one hook's script
-    Edit(Edit),
+    Edit(EditArgs),
     /// Empty one hook's script, so it stops running
-    Disable(Disable),
+    Disable(DisableArgs),
     /// Not a real operation; explains why and points at `disable`
     ///
     /// Hidden on purpose: it exists so that the obvious-but-wrong command answers with the truth
     /// instead of "unrecognized subcommand".
     #[command(hide = true)]
-    Delete(Disable),
+    Delete(DisableArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct View {
+pub struct ViewArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Edit {
+pub struct EditArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
@@ -126,7 +126,7 @@ pub struct Edit {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Disable {
+pub struct DisableArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
@@ -237,9 +237,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// the runtime starts.
 enum Ready<'a> {
     List,
-    View(&'a View),
-    Edit(&'a Edit, Source),
-    Disable(&'a Disable),
+    View(&'a ViewArgs),
+    Edit(&'a EditArgs, Source),
+    Disable(&'a DisableArgs),
 }
 
 impl<'a> Ready<'a> {
@@ -272,7 +272,7 @@ impl Source {
     /// launched from a CI job either fails oddly or waits for a keystroke nobody will type. Doing
     /// this here rather than after the `GET` is the difference between a usage error and a usage
     /// error charged to the user's rate limit.
-    fn read(args: &Edit, stdin: &mut dyn std::io::Read) -> Result<Self> {
+    fn read(args: &EditArgs, stdin: &mut dyn std::io::Read) -> Result<Self> {
         if let Some(text) = &args.body {
             return Ok(Self::Text(text.clone()));
         }
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn body_and_body_file_are_read_before_anything_else_and_dash_means_stdin() {
-        let args = Edit {
+        let args = EditArgs {
             hook: "update".into(),
             body: Some("echo hi\n".into()),
             body_file: None,
@@ -507,8 +507,12 @@ mod tests {
             Source::Text("echo hi\n".to_owned())
         );
 
-        let args =
-            Edit { hook: "update".into(), body: None, body_file: Some("-".into()), editor: false };
+        let args = EditArgs {
+            hook: "update".into(),
+            body: None,
+            body_file: Some("-".into()),
+            editor: false,
+        };
         let mut stdin = SCRIPT.as_bytes();
         assert_eq!(
             Source::read(&args, &mut stdin).unwrap(),
@@ -527,7 +531,7 @@ mod tests {
         if support::interact::streams_are_terminals() {
             return;
         }
-        let args = Edit { hook: "update".into(), body: None, body_file: None, editor: false };
+        let args = EditArgs { hook: "update".into(), body: None, body_file: None, editor: false };
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         for flag in ["-b/--body", "-F/--body-file", "-e/--editor"] {
@@ -536,7 +540,7 @@ mod tests {
 
         // An explicit `-e` is honoured without a terminal (a GUI editor needs none), and refused
         // only for the reasons every editor is, each naming itself.
-        let args = Edit { hook: "update".into(), body: None, body_file: None, editor: true };
+        let args = EditArgs { hook: "update".into(), body: None, body_file: None, editor: true };
         assert!(matches!(Source::read(&args, &mut std::io::empty()), Ok(Source::Editor)));
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();

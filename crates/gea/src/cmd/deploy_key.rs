@@ -50,15 +50,15 @@ pub enum Cmd {
     /// List the repository's deploy keys and what each one may do
     List,
     /// Add a deploy key, read-only unless --allow-write is given
-    Add(Add),
+    Add(AddArgs),
     /// Show one deploy key
-    View(View),
+    View(ViewArgs),
     /// Remove a deploy key
-    Delete(Delete),
+    Delete(DeleteArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Add {
+pub struct AddArgs {
     /// A file holding one OpenSSH public key; `-` reads stdin
     #[arg(value_name = "KEY-FILE")]
     pub key_file: PathBuf,
@@ -80,14 +80,14 @@ pub struct Add {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct View {
+pub struct ViewArgs {
     /// The key's numeric id, as shown by `gea deploy-key list`
     #[arg(value_parser = crate::args::refusing::<KeyId>, value_name = "ID")]
     pub id: KeyId,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Delete {
+pub struct DeleteArgs {
     #[arg(value_parser = crate::args::refusing::<KeyId>, value_name = "ID")]
     pub id: KeyId,
     #[command(flatten)]
@@ -170,8 +170,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 enum Ready<'a> {
     List,
     Add(Pending),
-    View(&'a View),
-    Delete(&'a Delete),
+    View(&'a ViewArgs),
+    Delete(&'a DeleteArgs),
 }
 
 impl<'a> Ready<'a> {
@@ -192,7 +192,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn read(args: &Add, stdin: &mut dyn std::io::Read) -> Result<Self> {
+    fn read(args: &AddArgs, stdin: &mut dyn std::io::Read) -> Result<Self> {
         let raw = support::editor::read_source(&args.key_file, stdin)?;
         let key = raw.trim();
         if key.is_empty() {
@@ -258,8 +258,8 @@ mod tests {
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI deploy@ci";
 
-    fn add(title: Option<&str>, allow_write: bool) -> Add {
-        Add {
+    fn add(title: Option<&str>, allow_write: bool) -> AddArgs {
+        AddArgs {
             key_file: PathBuf::from("-"),
             title: title.map(str::to_owned),
             read_only: false,

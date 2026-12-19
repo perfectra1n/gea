@@ -33,29 +33,29 @@ use crate::global::GlobalOpts;
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Show git directories on the server's disk that Gitea has no record of
-    List(List),
+    List(ListArgs),
 
     /// Register an unadopted directory as a repository owned by an existing account
     ///
     /// The owner in OWNER/NAME must already exist as an account or organization; adoption does
     /// not create one.
-    Adopt(One),
+    Adopt(OneArgs),
 
     /// Delete an unadopted directory from the server's disk
     ///
     /// This erases files. Nothing in Gitea undoes it.
-    Delete(One),
+    Delete(OneArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct List {
+pub struct ListArgs {
     /// Only paths matching this glob, as `owner` or `owner/name` (e.g. `alice/*`)
     #[arg(value_name = "PATTERN")]
     pub pattern: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct One {
+pub struct OneArgs {
     /// The directory, as `gea admin adopt list` prints it: owner/name
     #[arg(value_name = "OWNER/NAME", value_parser = owner_name)]
     pub path: RepoSlug,
@@ -178,7 +178,7 @@ mod tests {
                 &crate::output::Term::piped(),
                 &buf,
             );
-            run(&api, &globals, &mut emit, &Cmd::List(List { pattern: None })).await.unwrap();
+            run(&api, &globals, &mut emit, &Cmd::List(ListArgs { pattern: None })).await.unwrap();
         }
         assert_eq!(buf.text(), "ada/restored\nacme/leftover\n");
     }
@@ -209,7 +209,7 @@ mod tests {
             &buf,
         );
 
-        let one = |yes| One { path: RepoSlug::new("ada", "restored"), yes: YesArg { yes } };
+        let one = |yes| OneArgs { path: RepoSlug::new("ada", "restored"), yes: YesArg { yes } };
         run(&api, &globals, &mut emit, &Cmd::Adopt(one(true))).await.unwrap();
         run(&api, &globals, &mut emit, &Cmd::Delete(one(true))).await.unwrap();
 
@@ -238,7 +238,7 @@ mod tests {
             &buf,
         );
         let cmd =
-            Cmd::Delete(One { path: RepoSlug::new("ada", "restored"), yes: YesArg::default() });
+            Cmd::Delete(OneArgs { path: RepoSlug::new("ada", "restored"), yes: YesArg::default() });
         let e = run(&api, &globals, &mut emit, &cmd).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("ada/restored"), "{e}");
