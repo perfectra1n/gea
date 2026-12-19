@@ -439,6 +439,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     for path in &a.assets {
         transfer::check_readable(path)?;
     }
+    let names = upload_names(&a.assets, None)?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
@@ -483,8 +484,8 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
 
     let mut uploaded = Vec::new();
-    for path in &a.assets {
-        uploaded.push(upload_one(cx, release.id, path, None, false, &[]).await?);
+    for (path, name) in a.assets.iter().zip(&names) {
+        uploaded.push(upload_one(cx, release.id, path, name, false, &[]).await?);
     }
 
     if cx.emit.machine() {
@@ -671,6 +672,8 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     // deleted (and are in the `--json` array); each tag left behind is a warning with the command
     // that finishes the job, and the run fails because it did not do all that was asked.
     let left: std::cell::RefCell<Vec<(String, StepFailure)>> = std::cell::RefCell::new(Vec::new());
+    // Releases that had no git tag to clean up (a draft), so the line says no more than was done.
+    let untagged: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let mut deleted_tags: Vec<String> = Vec::new();
     let api = &cx.api;
     let result = plan
@@ -692,17 +695,13 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                 if a.cleanup_tag
                     && let Err(e) =
                         api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
-                    // No such tag is what was asked for: a draft's tag exists only once it is
-                    // published, so deleting a draft has none to clean up. A 404 has two shapes
-                    // (with and without the repository probe); a repository found missing is
-                    // a real failure.
-                    && !matches!(
-                        e.kind(),
-                        ErrorKind::ResourceNotFound { .. }
-                            | ErrorKind::RouteNotFound { .. }
-                            | ErrorKind::RepoNotFound { probed: false, .. }
-                    )
                 {
+                    // No such tag is what was asked for: a draft's tag exists only once it is
+                    // published, so deleting a draft has none to clean up.
+                    if support::answered_not_found(&e) {
+                        untagged.borrow_mut().push(release.tag_name.clone());
+                        return Ok(release);
+                    }
                     // A dry run withheld it: what the preview asked for.
                     if gitea_core::dry_run::withheld(&e) {
                         return Err(e);
@@ -714,10 +713,12 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             },
             |release| {
                 let kept = left.borrow().iter().any(|(tag, _)| *tag == release.tag_name);
-                let tag = match (a.cleanup_tag, kept) {
-                    (true, false) => " and its git tag",
-                    (true, true) => ", but not its git tag",
-                    (false, _) => "",
+                let none = untagged.borrow().contains(&release.tag_name);
+                let tag = match (a.cleanup_tag, kept, none) {
+                    (true, _, true) => ", which had no git tag",
+                    (true, false, false) => " and its git tag",
+                    (true, true, false) => ", but not its git tag",
+                    (false, _, _) => "",
                 };
                 format!("Deleted release {}{tag}\n", release.tag_name)
             },
@@ -895,21 +896,12 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     for path in &a.assets {
         transfer::check_readable(path)?;
     }
+    let names = upload_names(&a.assets, a.name.as_ref().map(AttachmentName::as_str))?;
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
 
     let mut uploaded = Vec::new();
-    for path in &a.assets {
-        uploaded.push(
-            upload_one(
-                cx,
-                release.id,
-                path,
-                a.name.as_ref().map(AttachmentName::as_str),
-                a.clobber,
-                &release.assets,
-            )
-            .await?,
-        );
+    for (path, name) in a.assets.iter().zip(&names) {
+        uploaded.push(upload_one(cx, release.id, path, name, a.clobber, &release.assets).await?);
     }
 
     cx.emit.one_text(&uploaded, |_| {
@@ -927,16 +919,33 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
 /// **Errors are returned untouched.** A 413 here is `ErrorKind::QuotaExceeded`, which the
 /// renderer turns into a message naming the quota and what to delete; replacing it with
 /// "could not upload asset.tar.gz" would discard the only useful part.
+/// The asset name each file uploads as (`rename`, else its basename), refusing two files that
+/// would upload as one name: two assets of one name are served at random. Checked before
+/// anything is sent.
+fn upload_names(paths: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> {
+    let names =
+        paths.iter().map(|path| transfer::upload_name(path, rename)).collect::<Result<Vec<_>>>()?;
+    for (i, name) in names.iter().enumerate() {
+        if let Some(j) = names[..i].iter().position(|earlier| earlier == name) {
+            return Err(support::usage(format!(
+                "{} and {} would both be uploaded as {name:?}; upload one of them on its own \
+                 with `gea release upload --name` to call it something else",
+                paths[j].display(),
+                paths[i].display()
+            )));
+        }
+    }
+    Ok(names)
+}
+
 async fn upload_one(
     cx: &Cx,
     release: ReleaseId,
     path: &Path,
-    rename: Option<&str>,
+    name: &str,
     clobber: bool,
     existing: &[Attachment],
 ) -> Result<Attachment> {
-    let name = transfer::upload_name(path, rename)?;
-
     if let Some(old) = existing.iter().find(|a| a.name == name) {
         if !clobber {
             // `Usage`, not `ErrorKind::Conflict`: nothing has been sent, so a headline saying
@@ -1498,6 +1507,37 @@ mod tests {
             yes: YesArg { yes: true },
         };
         delete(&mut cx, &args).await.unwrap();
+        assert_eq!(text(&buf), "Deleted release v1.0.0, which had no git tag\n");
+    }
+
+    /// Bug this prevents: `upload v1 linux/app.tgz mac/app.tgz` making two assets of one name,
+    /// which the release then serves at random.
+    #[tokio::test]
+    async fn upload_refuses_two_files_of_one_name_before_any_request() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["linux", "mac"]
+            .iter()
+            .map(|sub| {
+                std::fs::create_dir(dir.path().join(sub)).unwrap();
+                let path = dir.path().join(sub).join("app.tgz");
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("would both be uploaded as \"app.tgz\""), "{e}");
+        assert!(fake.calls().is_empty(), "nothing was sent");
     }
 
     /// Bug this prevents: a tag left behind counted as one more failed target when another

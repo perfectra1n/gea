@@ -124,6 +124,19 @@ pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) ->
     })
 }
 
+/// Whether the server answered 404 for the thing asked about, in any of the shapes
+/// `http::classify` gives one: with its repository probe (`ResourceNotFound`), without it
+/// (`RepoNotFound { probed: false }`), or for the route (`RouteNotFound`). A repository the probe
+/// found missing is excluded: nothing in it will be found either, and that is a real failure.
+pub fn answered_not_found(e: &Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::ResourceNotFound { .. }
+            | ErrorKind::RouteNotFound { .. }
+            | ErrorKind::RepoNotFound { probed: false, .. }
+    )
+}
+
 /// Build the runtime once, give `emit` its terminal, and run `verb` with both.
 ///
 /// A group's `run` calls it after [`Emit::prepare`] and after any check of the command line that
