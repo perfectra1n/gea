@@ -1,0 +1,20 @@
+---
+source: crates/gea/src/cmd/support/targets.rs
+expression: report
+---
+stdout:
+Deleted issue #1 (issue 1)
+Deleted issue #3 (issue 3)
+
+stderr:
+failed: 2: permission denied (HTTP 403)
+
+error: 1 of 3 targets failed
+
+  failed: 2: permission denied (HTTP 403)
+
+what to do:
+  fix what each failure names, then run the same command for only these targets:
+  1. 2
+  note: every target is checked before any is changed, so a failed check
+        changed nothing; a failure while acting leaves the other targets done.

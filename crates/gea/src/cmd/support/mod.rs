@@ -61,6 +61,7 @@ pub mod render;
 pub mod resolve;
 pub mod set_edit;
 pub mod size;
+pub mod targets;
 #[cfg(test)]
 pub mod testing;
 pub mod web;
