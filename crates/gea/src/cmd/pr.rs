@@ -34,11 +34,13 @@ pub mod clean;
 pub mod cleanup;
 pub mod common;
 pub mod create;
+pub mod delete;
 pub mod diff;
 pub mod files;
 pub mod list;
 pub mod local;
 pub mod merge;
+pub mod pin;
 pub mod review;
 pub mod reviewers;
 pub mod state;
@@ -116,6 +118,12 @@ pub enum Cmd {
     Clean(clean::Args),
     /// Cherry-pick a merged pull request onto other branches
     Backport(backport::Args),
+    /// Pin a pull request to the top of the repository's list
+    Pin(pin::PinArgs),
+    /// Unpin a pull request
+    Unpin(pin::UnpinArgs),
+    /// Delete pull requests permanently (the branches stay)
+    Delete(delete::DeleteArgs),
     /// Files attached to a pull request or to one of its comments
     #[command(subcommand)]
     Attachment(attachment::AttachmentCmd<AttachmentTarget>),
@@ -136,7 +144,9 @@ impl Cmd {
         use gitea_client::fields;
         match self {
             Self::List(a) if a.local => FieldTable::Local(local::FIELDS),
-            Self::Backport(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
+            Self::Backport(_) | Self::Pin(_) | Self::Unpin(_) | Self::Delete(_) => {
+                FieldTable::Model(fields::FIELDS_PULL_REQUEST)
+            }
             Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
@@ -268,6 +278,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| backport::run(rt, globals, a, out).await)
         }
         Cmd::Clean(a) => in_runtime(globals, emit, async |rt, _| clean::run(rt, globals, a).await),
+        Cmd::Pin(a) => {
+            crate::cmd::conversation::check_position(a.position)?;
+            in_runtime(globals, emit, async |rt, out| pin::run_pin(rt, globals, a, out).await)
+        }
+        Cmd::Unpin(a) => {
+            in_runtime(globals, emit, async |rt, out| pin::run_unpin(rt, globals, a, out).await)
+        }
+        Cmd::Delete(a) => {
+            in_runtime(globals, emit, async |rt, out| delete::run(rt, globals, a, out).await)
+        }
     }
 }
 

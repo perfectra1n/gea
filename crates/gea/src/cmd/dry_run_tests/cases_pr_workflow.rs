@@ -60,7 +60,25 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/pulls/5", MERGED_PR)],
         git: backport_clone,
     },
+    Case {
+        argv: &["pr", "pin", "5", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR), ("/api/v1/repos/o/r/issues/5", UNPINNED)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "unpin", "5", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PINNED_PR)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "delete", "5", "-R", "o/r", "--yes"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        git: checkout,
+    },
 ];
+
+const UNPINNED: &str = r#"{"number":5,"title":"t","pin_order":0}"#;
+const PINNED_PR: &str = r#"{"number":5,"title":"t","state":"open","pin_order":2,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
 
 /// [`checkout`], where the remote advertises the base, the pull request's head and the target,
 /// and the merge commit has two parents (so its merged commits are the picks).
