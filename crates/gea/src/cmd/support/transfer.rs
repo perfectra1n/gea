@@ -36,6 +36,7 @@ use gitea_core::error::Result;
 use gitea_core::http::{Accept, ByteStream, Part, Progress, Request};
 use gitea_model::Attachment;
 
+use crate::args::Refusal;
 use crate::cmd::support::{self, Emit, size};
 use crate::output::{self, Dest, Term};
 
@@ -56,6 +57,41 @@ pub fn check_readable(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// An attachment name as typed (`--name`): not blank, and one path segment, so a download can
+/// never be asked to write it somewhere other than its directory. Checked at the command line,
+/// before any request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentName(String);
+
+impl AttachmentName {
+    /// The name, as Gitea takes it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for AttachmentName {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        if s.trim().is_empty() {
+            return Err(Refusal::new("an attachment name cannot be empty"));
+        }
+        if s.contains(['/', '\\']) {
+            return Err(Refusal::new(format!(
+                "{s:?} is not a file name: an attachment name cannot contain '/' or '\\'"
+            )));
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl std::fmt::Display for AttachmentName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The attachment name for `path`: `rename`, else the file's basename.
@@ -550,6 +586,14 @@ mod tests {
         );
         let e = select(&RELEASE, &[], &["c.zip".to_owned()], &[]).unwrap_err();
         assert!(e.to_string().ends_with("it has: none"), "{e}");
+    }
+
+    #[test]
+    fn an_attachment_name_is_one_non_blank_segment() {
+        assert_eq!("gea.tgz".parse::<AttachmentName>().unwrap().as_str(), "gea.tgz");
+        for bad in ["", "   ", "dist/gea.tgz", "..\\x"] {
+            assert!(bad.parse::<AttachmentName>().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
