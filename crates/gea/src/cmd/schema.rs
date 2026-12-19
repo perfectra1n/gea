@@ -153,6 +153,8 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("pr edit", FieldTable::Model(f::FIELDS_PULL_REQUEST)),
     ("pr files", FieldTable::Model(f::FIELDS_CHANGED_FILE)),
     ("pr list", FieldTable::Model(f::FIELDS_PULL_REQUEST)),
+    // A flag variant: `--local` lists branches, not pull requests.
+    ("pr list --local", FieldTable::Local(crate::cmd::pr::local::FIELDS)),
     ("pr lock", FieldTable::Model(f::FIELDS_ISSUE)),
     ("pr reply", FieldTable::Model(f::FIELDS_PULL_REVIEW_COMMENT)),
     ("pr review", FieldTable::Model(f::FIELDS_PULL_REVIEW)),

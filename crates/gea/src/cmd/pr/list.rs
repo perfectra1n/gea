@@ -21,6 +21,7 @@ use clap::Args as ClapArgs;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::Result;
+use gitea_core::context::RepoSource;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_model::PullRequest;
@@ -108,11 +109,51 @@ pub struct Args {
     /// Open the pull request list in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
+
+    /// This clone's branches instead, each with its pull request and checks
+    #[arg(long, conflicts_with_all = [
+        "base", "head", "assignee", "author", "label", "search", "milestone", "draft",
+        "no_assignee", "sort", "web",
+    ])]
+    pub local: bool,
+}
+
+impl Args {
+    /// `--local` with `-s`, which has a default and so is not a clap conflict, or with a global
+    /// it cannot honour: refused before the runtime.
+    pub fn check(&self, globals: &GlobalOpts) -> Result<()> {
+        if !self.local {
+            return Ok(());
+        }
+        let refused = if self.state != PrStateFilter::Open {
+            Some("-s/--state")
+        } else if globals.page.is_some() {
+            Some("--page")
+        } else if globals.repo.is_some() {
+            Some("-R/--repo (the branches are this clone's)")
+        } else {
+            None
+        };
+        match refused {
+            Some(flag) => Err(support::usage(format!("--local does not take {flag}"))),
+            None => Ok(()),
+        }
+    }
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    if args.local && !matches!(rt.git().git_dir(), Ok(Some(_))) {
+        return Err(support::usage(
+            "--local lists this clone's branches, and this is not a git checkout; run it inside \
+             one, or drop --local",
+        ));
+    }
     let api = support::api(rt);
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    if args.local {
+        local_needs_the_checkout(&ctx.source)?;
+    }
+    let slug = ctx.slug.clone();
 
     if args.web {
         // The web UI has no `merged` tab either; `closed` is where merged ones live.
@@ -126,6 +167,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     let window = support::Window::new(args.limit, globals);
+    if args.local {
+        return local(rt, &api, &slug, window.reach(), emit).await;
+    }
     let prs = fetch(&api, &slug, args, window).await?;
 
     if emit.machine() {
@@ -137,6 +181,38 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
     let drawn = *emit.term();
     emit.text(&table(&prs, &drawn))
+}
+
+/// `--local` matches this clone's branches against the repository's pull requests, so the
+/// repository must be the one the checkout resolves: one named by `$GEA_REPO` (or an alias of
+/// it) can be any repository, whose pull requests these branches say nothing about. `-R` is
+/// refused before the runtime, by [`Args::check`].
+fn local_needs_the_checkout(source: &RepoSource) -> Result<()> {
+    if support::resolve::from_checkout(source) {
+        return Ok(());
+    }
+    Err(support::usage(format!(
+        "--local lists this clone's branches, but the repository came from {source}, not this \
+         checkout; unset it, or drop --local"
+    )))
+}
+
+/// `--local`: this clone's branches and their pull requests.
+async fn local(
+    rt: &Runtime,
+    api: &Api,
+    slug: &RepoSlug,
+    limit: usize,
+    emit: &mut Emit,
+) -> Result<()> {
+    let rows = super::local::rows(rt.git(), api, slug, limit).await?;
+    if emit.machine() {
+        return emit.json(&rows);
+    }
+    if rows.is_empty() {
+        support::note(rt.term(), "this clone has no local branches");
+    }
+    emit.text(&super::local::table(&rows, rt.term()))
 }
 
 async fn fetch(
@@ -264,6 +340,24 @@ pub(crate) fn table(prs: &[PullRequest], term: &Term) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `GEA_REPO=other/repo gea pr list --local` matching this clone's
+    /// branches against another repository's pull requests. Only a repository the checkout
+    /// resolved is used; the variable, under any of its names, is refused and named.
+    #[test]
+    fn local_refuses_a_repository_the_checkout_did_not_resolve() {
+        for var in ["GEA_REPO", "GITEA_CLI_REPO"] {
+            let e = local_needs_the_checkout(&RepoSource::Env { var: var.to_owned() })
+                .expect_err("not this checkout's");
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains(var), "{e}");
+        }
+        assert!(local_needs_the_checkout(&RepoSource::Flag).is_err());
+        let remote = RepoSource::Remote { remote: "origin".to_owned(), score: 3 };
+        assert!(local_needs_the_checkout(&remote).is_ok());
+        let pinned = RepoSource::GitConfig { remote: "origin".to_owned(), value: "o/r".to_owned() };
+        assert!(local_needs_the_checkout(&pinned).is_ok());
+    }
     use gitea_core::types::ids::IssueIndex;
     use gitea_model::{PrBranchInfo, StateType, User};
 

@@ -62,6 +62,13 @@ $ gea pr list -R o/empty --json number
 []
 -> ok
 
+$ gea pr list --local
+-> ok
+
+$ gea pr list --local --json branch,number
+[]
+-> ok
+
 $ gea pr view 5
 Add the thing #5
 open • alice wants to merge into main from feature • +3 -1
