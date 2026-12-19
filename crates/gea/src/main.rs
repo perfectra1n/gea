@@ -17,15 +17,6 @@
 //! rather than by [`gea_raw::build`] for exactly that reason: the globals belong to the binary,
 //! and hanging the `raw` subtree off our own root is how they reach it.
 
-// This crate is `publish = false`, so its rustdoc exists for contributors, who read it with
-// `--document-private-items`. Module docs here deliberately link to the private helpers they
-// describe — that is the useful thing to link to when explaining how a module works — and those
-// links resolve under that flag. Suppressing the lint keeps the links navigable rather than
-// demoting sixteen of them to inert code spans. The published crates (gitea-core, -model,
-// -client) do NOT carry this allow: docs.rs renders no private items, so there a link to one is
-// genuinely broken for the only audience that sees it.
-#![allow(rustdoc::private_intra_doc_links)]
-
 use gitea_core::error::usage;
 use std::ffi::OsString;
 use std::process::ExitCode;
