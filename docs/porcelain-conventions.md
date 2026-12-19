@@ -90,6 +90,10 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Compare two names ignoring case (labels, boards, logins, owners) | `support::resolve::same_name_ci(a, b)`, the one rule (Unicode-aware) `pick`'s `Matching::IgnoreCase` and `Compare::IgnoreCase` apply |
 | A label, milestone or team by name | `support::resolve::{label, label_ids, milestone, milestone_id(.., IdFallback::Refuse), team}`; any other name: `resolve::pick(items, name, key, Matching::…)` and `Miss::into_error` |
 | The branch to act on | `resolve::current_branch(git, "-H/--head")`, `current_or_default_branch`, `default_branch`; its pull request: `resolve::pr_for_branch` |
+| The commit you are on | `resolve::here(git, instead)` → `Here::{Branch, Detached}`; the server's tip of a branch: `resolve::branch_tip`, then `resolve::note_if_local_differs(git, branch, &tip)`; whether the checkout is the repository's: `resolve::from_checkout(&ctx.source)` |
+| A short SHA a user typed | `gitea_core::types::AbbrevSha` → `resolve::expand_sha(local, api, slug, &short)` (local `git` only when `from_checkout`); `resolve::is_missing(&err)` for either 404 shape |
+| A commit's status checks, exit 0/1/8 | `cmd::status_checks::show(rt, emit, api, Checked { slug, sha, subject: CheckSubject::…, scoped: status_checks::needs_repo_flag(..) })`; a summary only: `combined` + `summary`; the parts: `verdict`, `table`, `report`, `finish` |
+| A diff, or any text a contributor chose | `cmd::diff_view::render(text, term, allow_escapes)` (defang, then colour); `diff_view::sanitize(text, allow)` for a file name or a subject |
 | `--add-X` / `--remove-X` | `support::SetEdit::new(&add, &remove)`, `.validate(flag, Compare::…)` before the runtime, `.apply(current, ..)` for a replace-only route |
 | A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
 | Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown)` (the editor is `interact::EditorCmd`'s choice) |

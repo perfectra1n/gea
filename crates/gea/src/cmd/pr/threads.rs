@@ -41,8 +41,8 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 
 use super::common;
-use super::diff::sanitize;
 use crate::args::{PrRef, PrSelector};
+use crate::cmd::diff_view::sanitize;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
