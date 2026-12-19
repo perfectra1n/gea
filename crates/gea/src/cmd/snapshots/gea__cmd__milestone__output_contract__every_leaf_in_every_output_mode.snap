@@ -55,6 +55,10 @@ $ gea milestone create 1.0 --update-existing -s closed
 Updated milestone "1.0" (closed, due 2026-12-31)
 -> ok
 
+$ gea milestone create 1.0 --update-existing
+Milestone "1.0" already exists, unchanged (open, due 2026-12-31)
+-> ok
+
 $ gea milestone edit 1.0 --description x
 Updated milestone "1.0" (closed, due 2026-12-31)
 -> ok
