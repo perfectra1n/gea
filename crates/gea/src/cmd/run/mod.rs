@@ -80,12 +80,14 @@ use crate::cmd::run_ref::{JobRef, RunRef};
 
 use crate::args::{RevArg, RunStatusFilter, TimeBound, UserArg, YesArg};
 use crate::cmd::support;
+use crate::cmd::support::download::Destination;
 use crate::cmd::support::{Emit, FieldTable, Interval, Prepared, Timeout};
 pub(crate) use log_shape::LogShape;
 
 mod artifacts;
 mod cancel;
 mod delete;
+mod download;
 pub(crate) mod follow;
 mod jobs;
 mod list;
@@ -105,6 +107,7 @@ mod tests;
 use artifacts::artifacts;
 use cancel::cancel;
 use delete::delete;
+use download::download;
 use jobs::jobs;
 use list::list;
 use logs::logs;
@@ -159,6 +162,8 @@ pub enum Cmd {
     Jobs(OneArgs),
     /// List artifacts of a run, or of the whole repository
     Artifacts(ArtifactsArgs),
+    /// Download a run's artifacts, or its log archive
+    Download(DownloadArgs),
     /// List the runners registered for this repository, an organization, you, or the instance
     Runners(RunnersArgs),
 }
@@ -309,6 +314,23 @@ pub struct ArtifactsArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+pub struct DownloadArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
+    /// Only the artifact with this name. Repeatable
+    #[arg(short = 'n', long, value_name = "NAME")]
+    pub name: Vec<String>,
+    /// Save each artifact as its ZIP archive instead of unpacking it
+    #[arg(long, conflicts_with = "logs")]
+    pub zip: bool,
+    /// Download the run's log archive (a ZIP of every job's log) instead of its artifacts
+    #[arg(long, conflicts_with = "name")]
+    pub logs: bool,
+    #[command(flatten)]
+    pub dest: Destination,
+}
+
+#[derive(Debug, ClapArgs)]
 pub struct RunnersArgs {
     /// Runners of an organization instead of this repository
     #[arg(long, value_name = "ORG", conflicts_with_all = ["user", "admin"])]
@@ -338,6 +360,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Watch(a) => watch(rt, globals, &api, a).await,
             Cmd::Jobs(a) => jobs(rt, emit, globals, &api, a).await,
             Cmd::Artifacts(a) => artifacts(rt, emit, globals, &api, a).await,
+            Cmd::Download(a) => download(rt, emit, globals, &api, a).await,
             Cmd::Runners(a) => runners(rt, emit, globals, &api, a).await,
         }
     })
@@ -354,6 +377,9 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::Artifacts(_) => ARTIFACT_FIELDS,
         Cmd::Runners(_) => RUNNER_FIELDS,
         Cmd::Logs(_) => FieldTable::None(LOGS_ARE_TEXT),
+        Cmd::Download(_) => {
+            FieldTable::Prose("this command writes files and reports them, and prints no document")
+        }
         Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
             FieldTable::Prose("this command reports on stderr and prints no document")
         }

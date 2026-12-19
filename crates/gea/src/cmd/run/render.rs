@@ -58,15 +58,3 @@ pub(super) fn format_seconds(seconds: i64) -> String {
     let (m, s) = (seconds / 60, seconds % 60);
     if m == 0 { format!("{s}s") } else { format!("{m}m{s:02}s") }
 }
-
-/// Bytes as `1.4 MiB`. Binary units, because that is what Gitea's own UI shows.
-pub(super) fn size(bytes: i64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
-}

@@ -996,3 +996,62 @@ fn is_stamped(line: &str) -> bool {
         && b[7] == b'-'
         && b[10] == b'T'
 }
+
+/// The step that uploads an artifact named `dist` holding `hello.txt`, through the v3 artifact
+/// protocol act_runner serves to every step (`ACTIONS_RUNTIME_URL`, `ACTIONS_RUNTIME_TOKEN`).
+/// The host-mode runner has no `node`, so `actions/upload-artifact` cannot run; `curl` can speak
+/// the same three requests. A runner without `curl` (or without the runtime variables) leaves the
+/// run with no artifact, and the test then says so instead of failing.
+const UPLOAD_DIST: &str = r#"set -e
+echo hi > hello.txt
+command -v curl
+base="${ACTIONS_RUNTIME_URL%/}/_apis/pipelines/workflows/${GITHUB_RUN_ID}/artifacts?api-version=6.0-preview"
+auth="Authorization: Bearer ${ACTIONS_RUNTIME_TOKEN}"
+url=$(curl -sf -X POST -H "$auth" -H 'Content-Type: application/json' -d '{"type":"actions_storage","name":"dist"}' "$base" | sed -n 's/.*"fileContainerResourceUrl":"\([^"]*\)".*/\1/p')
+curl -sf -X PUT -H "$auth" -H 'Content-Type: application/octet-stream' -H 'Content-Range: bytes 0-2/3' -H 'x-tfs-filelength: 3' --data-binary @hello.txt "${url}?itemPath=dist/hello.txt"
+curl -sf -X PATCH -H "$auth" -H 'Content-Type: application/json' -d '{"size":3}' "${base}&artifactName=dist""#;
+
+/// Bug this prevents: `run download` writing the wrong bytes, or nothing, for the run's log
+/// archive and its artifacts; and a name that matches nothing passing silently.
+#[test]
+fn run_download_writes_the_log_archive_and_extracts_artifacts() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(porcelain: ["run download"], hits: ["getArtifactsOfRun", "getWorkflowRunLogs"]);
+    let script = format!("({UPLOAD_DIST}) || echo 'no artifact upload on this runner'");
+    let p = Pushed::new(inst, "run-download", "main", "[push]", &[("build", &script)]);
+    let slug = p.slug();
+    let id = id_of(&p.wait(1, runner)[0]).to_string();
+    let out = tempfile::tempdir().expect("a scratch directory");
+    let dir = out.path().display().to_string();
+
+    inst.gea(["run", "download", &id, "--logs", "-D", &dir, "-R", &slug])
+        .assert_ok("gea run download --logs");
+    let archive = std::fs::read(out.path().join(format!("run-{id}-logs.zip"))).expect("written");
+    assert!(archive.starts_with(b"PK\x03\x04"), "not a zip archive: {} bytes", archive.len());
+    inst.gea(["run", "download", &id, "--logs", "-D", &dir, "-R", &slug])
+        .assert_code(2, "a second download onto the same file")
+        .assert_says("--clobber");
+
+    let nope = inst.gea(["run", "download", &id, "-n", "nope", "-D", &dir, "-R", &slug]);
+    nope.assert_code(2, "an artifact name the run does not have");
+
+    let (code, body) = p.repo.api("GET", &format!("actions/runs/{id}/artifacts"), None);
+    assert_eq!(code, 200, "{body}");
+    let listed: Value = serde_json::from_str(&body).expect("artifacts");
+    if listed["artifacts"].as_array().is_none_or(Vec::is_empty) {
+        eprintln!(
+            "this runner produced no artifact; the extract path is covered by unit tests only"
+        );
+        inst.gea(["run", "download", &id, "-D", &dir, "-R", &slug])
+            .assert_ok("gea run download on a run with no artifacts");
+        return;
+    }
+    inst.gea(["run", "download", &id, "-D", &dir, "-R", &slug]).assert_ok("gea run download");
+    let hello = std::fs::read_to_string(out.path().join("dist/hello.txt")).expect("extracted");
+    assert_eq!(hello.trim(), "hi");
+    inst.gea(["run", "download", &id, "-n", "dist", "--zip", "-D", &dir, "-R", &slug])
+        .assert_ok("gea run download --zip");
+    let zipped = std::fs::read(out.path().join("dist.zip")).expect("the archive");
+    assert!(zipped.starts_with(b"PK\x03\x04"));
+}

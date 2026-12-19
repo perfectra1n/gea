@@ -3,13 +3,14 @@
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
 
-use super::render::size;
 use super::run_ref::{Fallback, resolve_run};
 use super::*;
 use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
+use crate::cmd::support::size;
 use crate::cmd::support::{Emit, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang;
 use crate::runtime::Runtime;
 
 pub(super) async fn artifacts(
@@ -39,8 +40,8 @@ pub(super) async fn artifacts(
         for a in &items {
             t.row([
                 a.id.to_string(),
-                a.name.clone(),
-                size(a.size_in_bytes),
+                defang(&a.name),
+                size::human(a.size_in_bytes),
                 a.workflow_run.as_ref().map(|r| r.id.to_string()).unwrap_or_default(),
                 support::render::yes_no(a.expired, YesNo::YesBlank).to_owned(),
                 support::render::ago(a.created_at.as_ref(), Blank::Empty),

@@ -580,11 +580,7 @@ fn statuses_read_as_their_conclusion_once_there_is_one() {
 }
 
 #[test]
-fn sizes_and_durations_are_human_readable() {
-    assert_eq!(size(0), "0 B");
-    assert_eq!(size(1023), "1023 B");
-    assert_eq!(size(1024), "1.0 KiB");
-    assert_eq!(size(1024 * 1024 * 3 / 2), "1.5 MiB");
+fn durations_are_human_readable() {
     assert_eq!(format_seconds(0), "");
     assert_eq!(format_seconds(9), "9s");
     assert_eq!(format_seconds(125), "2m05s");

@@ -11,6 +11,7 @@ use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::{Emit, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang;
 use crate::runtime::Runtime;
 
 pub(super) async fn runners(
@@ -49,9 +50,9 @@ pub(super) async fn runners(
         for r in &items {
             t.row([
                 r.id.to_string(),
-                r.name.clone(),
-                support::render::state_cell(rt.term(), &r.status),
-                labels(&runner_labels(r)),
+                defang(&r.name),
+                support::render::state_cell(rt.term(), defang(&r.status)),
+                defang(&labels(&runner_labels(r))),
                 support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
                 support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
             ]);
