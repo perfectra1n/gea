@@ -37,8 +37,8 @@ impl RepoSlug {
     /// The instance and repository a web page belongs to, and what `read` makes of the path
     /// after the page's marker segment.
     ///
-    /// `url` is `https://host[/subpath]/owner/name/<marker>/<rest>`, or the same path without
-    /// scheme and host (`/owner/name/<marker>/<rest>`, which is what Gitea puts in an Actions
+    /// `url` is `https://host[/subpath]/owner/name/<marker>/<rest>` (or scheme-relative,
+    /// `//host/…`), or the same path without scheme and host (`/owner/name/<marker>/<rest>`, which is what Gitea puts in an Actions
     /// commit status's `target_url`). A `?query` and a `#fragment` are not part of the path and
     /// are dropped. Each of `markers` is one or more path segments (`"pulls"`, `"actions/runs"`),
     /// and the two segments in front of a marker are the slug. `rest`, handed to `read`, has no
@@ -56,8 +56,10 @@ impl RepoSlug {
         mut read: impl FnMut(&'a str) -> Option<T>,
     ) -> Option<WebPath<T>> {
         let url = url.trim();
-        let (authority, path) = match url.split_once("://") {
-            Some((_scheme, rest)) => {
+        // After a scheme, or a leading `//` (a scheme-relative URL), comes an authority.
+        let after_scheme = url.split_once("://").map(|(_scheme, rest)| rest);
+        let (authority, path) = match after_scheme.or_else(|| url.strip_prefix("//")) {
+            Some(rest) => {
                 let (authority, path) = rest.split_once('/')?;
                 // Userinfo ends at the authority's last `@`, and is never kept.
                 (Some(authority.rsplit_once('@').map_or(authority, |(_creds, a)| a)), path)
@@ -316,6 +318,18 @@ mod tests {
         assert_eq!(site("https://h/o/r/pulls/1").as_deref(), Some("h"));
         assert_eq!(site("https://u:p@w@h:3000/sub/o/r/pulls/1").as_deref(), Some("h:3000/sub"));
         assert_eq!(site("/o/r/pulls/1"), None);
+    }
+
+    /// Bug this prevents: a scheme-relative URL (`//other/o/r/pulls/1`) read as a path whose
+    /// first segment is ignored, so the instance it names went unseen and a command acted on the
+    /// same-named repository of its own instance.
+    #[test]
+    fn a_scheme_relative_url_names_its_instance() {
+        let web = |url| RepoSlug::from_web_path(url, &["pulls"], Some);
+        let w = web("//other:3000/o/r/pulls/1").expect("a web path");
+        assert_eq!(w.site.as_deref(), Some("other:3000"));
+        assert_eq!((w.slug.to_string(), w.page), ("o/r".to_owned(), "1"));
+        assert_eq!(web("//u@other/o/r/pulls/1").and_then(|w| w.site).as_deref(), Some("other"));
     }
 
     #[test]

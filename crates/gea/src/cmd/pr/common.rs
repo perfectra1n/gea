@@ -306,16 +306,15 @@ mod tests {
 
         use crate::cmd::support::testing;
 
-        let fake = Arc::new(testing::transport());
-        let e = testing::run_argv(
-            &["pr", "view", "https://other.test/o/r/pulls/1"],
-            fake.clone(),
-            testing::checkout,
-        )
-        .expect_err("another instance");
-        assert_eq!(e.exit_code(), 2, "{e}");
-        assert!(e.to_string().contains("add --host other.test"), "{e}");
-        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
+        // A scheme-relative URL names its instance as surely as one with a scheme.
+        for url in ["https://other.test/o/r/pulls/1", "//other.test/o/r/pulls/1"] {
+            let fake = Arc::new(testing::transport());
+            let e = testing::run_argv(&["pr", "view", url], fake.clone(), testing::checkout)
+                .expect_err("another instance");
+            assert_eq!(e.exit_code(), 2, "{url}: {e}");
+            assert!(e.to_string().contains("add --host other.test"), "{url}: {e}");
+            assert_eq!(fake.call_count(), 0, "{url}: {:?}", fake.calls());
+        }
 
         let fake = Arc::new(testing::transport());
         let _ = testing::run_argv(
