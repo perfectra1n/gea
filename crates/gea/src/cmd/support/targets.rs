@@ -157,9 +157,10 @@ impl<T> Plan<T> {
                 }
             })
             .await;
-        // A dry run withheld every write, so there are no results to give: an empty array would
-        // read as "nothing matched", and the preview report is the answer.
-        if !gathered || (done.is_empty() && withheld > 0) {
+        // No result to give: a dry run withheld every write (the preview report is the answer),
+        // or every target failed (the error is). An empty array would read as "nothing
+        // matched".
+        if !gathered || (done.is_empty() && (withheld > 0 || result.is_err())) {
             return result;
         }
         match (emit.json(&done), result) {
@@ -372,6 +373,23 @@ mod tests {
         assert_eq!(buf.text(), "", "nothing was deleted, so nothing says it was");
         assert!(deletes(&fake).is_empty(), "a dry run sends no write");
         assert_eq!(log.entries().len(), 3, "every target's write is in the preview");
+    }
+
+    /// Under `--json`, several targets that all failed write no `[]`: the error is the answer.
+    #[tokio::test]
+    async fn every_target_failing_prints_no_empty_array() {
+        let mut fake = testing::transport();
+        for n in 1..=2 {
+            let path = format!("{ISSUE}/{n}");
+            fake = testing::on(fake, "GET", &path, issue(n));
+            fake = testing::on(fake, "DELETE", &path, Canned::json(403, r#"{"message":"no"}"#));
+        }
+        let api = testing::api(Arc::new(fake));
+        let (mut emit, buf) =
+            testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let (result, _) = delete_emitting(&api, &numbers(&[1, 2]), &mut emit).await;
+        assert!(matches!(result.unwrap_err().kind(), ErrorKind::TargetsFailed { .. }));
+        assert_eq!(buf.text(), "");
     }
 
     /// Under `--json`, a dry run of several targets writes no `[]`: nothing was done, and an
