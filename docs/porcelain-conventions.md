@@ -102,6 +102,7 @@ Several global flags change what a command does without the command asking for t
 Every command routes through `gea::output`. Never `println!` a result directly.
 
 - Provide a human renderer using the shared `Table` (`output::table`), and pass the field table from `gitea_client::fields` so `--json` works and bare `--json` can list names.
+- Render cells with `cmd::support::render`: `ago`, `date`, `local_time`/`when` and `rfc3339` for timestamps (an unset Gitea timestamp becomes the `Blank` you pass, never `1970-01-01` or `55 years ago`), `yes_no` for booleans, `state_cell` for state words, `label_chip` and `markdown`. Keep the `Blank` and `YesNo` form the command already prints; a column's blank and yes/no wording is part of its output.
 - **Human output goes to stdout; progress and warnings go to stderr.** A `Showing N of M` banner is terminal-only.
 - An empty list is **exit 0** with an empty table (or `[]` under `--json`), plus a one-line "no results" note on stderr for a terminal. Emptiness is not an error.
 - Never invent field names. `--json` names are the API's own, snake_case — see [output.md](output.md) for why.

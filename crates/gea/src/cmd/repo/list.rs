@@ -18,12 +18,11 @@ use gitea_core::{ErrorKind, Result};
 use gitea_model::Repository;
 
 use crate::args::UserArg;
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
-use crate::output::color::autocolor;
 use crate::output::table::Table;
-use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -182,8 +181,8 @@ pub(crate) fn table(repos: &[Repository], term: &Term) -> String {
         t.row([
             repo.full_name.clone(),
             repo.description.clone(),
-            autocolor(term, visibility(repo)),
-            repo.updated_at.map(|ts| timeago(&ts.to_string())).unwrap_or_default(),
+            support::render::state_cell(term, visibility(repo)),
+            support::render::ago(repo.updated_at.as_ref(), Blank::Empty),
         ]);
     }
     t.render_to_string()

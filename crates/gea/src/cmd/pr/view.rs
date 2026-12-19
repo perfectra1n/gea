@@ -5,6 +5,7 @@ use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
@@ -89,10 +90,7 @@ fn render_comments(comments: &[gitea_model::Comment], term: &crate::output::Term
     let mut out = String::new();
     for comment in comments {
         let who = comment.user.as_ref().map(|u| u.login.clone()).unwrap_or_default();
-        let when = comment
-            .created_at
-            .map(|ts| crate::output::template::funcs::timeago(&ts.to_string()))
-            .unwrap_or_default();
+        let when = support::render::ago(comment.created_at.as_ref(), Blank::Empty);
         out.push('\n');
         out.push_str(&paint(term, bold, &who));
         out.push_str(&paint(term, dim, &format!(" • {when}\n")));

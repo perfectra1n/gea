@@ -57,7 +57,7 @@ use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use gitea_core::types::{HexColor, RepoSlug, Timestamp};
+use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
@@ -68,8 +68,7 @@ use crate::cmd::support::emit::Emit;
 use crate::cmd::support::emit::Sink;
 use crate::cmd::support::resolve::LabelScope;
 use crate::global::GlobalOpts;
-use crate::output::template::funcs::timeago_between;
-use crate::output::{self, Term};
+use crate::output::Term;
 use crate::runtime::Runtime;
 
 /// Everything a porcelain command in these four groups needs.
@@ -116,7 +115,7 @@ impl Cx {
         term: Term,
         globals: &GlobalOpts,
         table: &'static [gitea_client::meta_types::FieldSpec],
-        buf: &output::capture::Buffer,
+        buf: &crate::output::capture::Buffer,
     ) -> Self {
         let Ok(crate::cmd::support::emit::Prepared::Ready(emit)) =
             Emit::prepare(globals, crate::cmd::support::emit::FieldTable::Model(table))
@@ -156,128 +155,6 @@ impl Cx {
             let _ = writeln!(std::io::stderr(), "debug: {message}");
         }
     }
-}
-
-/// `3 minutes ago`, `2 days ago`, `—` for an unset timestamp.
-///
-/// The doc comment this replaces said a second implementation "would disagree in the first
-/// week", and it did. The hand-rolled buckets here said `about 3 minutes ago` where the
-/// documented helper says `3 minutes ago`, `just now` where it says `less than a minute ago`,
-/// and had no future case at all — so a Gitea whose clock ran a minute ahead of the client's
-/// rendered as `just now` in a column and `in 1 minute` under
-/// `--template '{{timeago .updated_at}}'`, for the same field of the same response.
-///
-/// [`timeago_between`] is the one implementation, so this delegates to it rather than matching
-/// its vocabulary by hand — matching by hand is what failed. Only the unset case stays local:
-/// the template helper renders an absent timestamp as the empty string, which is right in a
-/// template and wrong in a table, where a blank cell is indistinguishable from a missing column.
-pub fn timeago(ts: Option<Timestamp>) -> String {
-    match ts.filter(|t| !t.is_unset()) {
-        Some(t) => timeago_between(jiff::Timestamp::now(), t.as_jiff()),
-        None => "—".to_owned(),
-    }
-}
-
-/// `2026-09-12` for a date-only column, `—` when unset.
-pub fn date(ts: Option<Timestamp>) -> String {
-    match ts.filter(|t| !t.is_unset()) {
-        Some(t) => t.as_jiff().to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%d").to_string(),
-        None => "—".to_owned(),
-    }
-}
-
-/// A label's name, painted in the label's own colour on a colour terminal.
-///
-/// Gitea stores the colour as `RRGGBB` or `RGB` (sometimes with a leading `#`); anything else,
-/// such as a name, leaves the label plain rather than failing. It is applied as a
-/// **foreground** colour: as a background it would be unreadable against half the themes in
-/// use, since Gitea does not record whether the label was designed for a light or dark one.
-pub fn label_chip(term: &Term, label: &Label) -> String {
-    match (term.color, label.color.parse::<HexColor>()) {
-        (true, Ok(color)) => {
-            let (r, g, b) = color.rgb();
-            let style = anstyle::Style::new()
-                .fg_color(Some(anstyle::Color::Rgb(anstyle::RgbColor(r, g, b))));
-            output::color::paint(term, style, &label.name)
-        }
-        _ => label.name.clone(),
-    }
-}
-
-/// A very small markdown renderer for terminal detail views.
-///
-/// No markdown crate: adding a dependency is out of scope for this change, and the useful
-/// subset is small. Headings become bold, list bullets become `•`, fenced code is indented and
-/// dimmed, and inline emphasis markers are dropped. Everything else is passed through
-/// verbatim, because mangling text nobody asked to be reformatted is worse than leaving a `*`
-/// on screen. When output is not a terminal the text is returned unchanged — a piped body must
-/// stay byte-identical to what the server holds.
-pub fn markdown(term: &Term, text: &str) -> String {
-    if !term.tty {
-        return text.to_owned();
-    }
-    let bold = anstyle::Style::new().bold();
-    let dim = anstyle::Style::new().dimmed();
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut in_code = false;
-    for line in text.lines() {
-        let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            out.push_str(&output::color::paint(term, dim, &format!("    {trimmed}")));
-        } else if let Some(rest) = trimmed.trim_start().strip_prefix('#') {
-            let heading = rest.trim_start_matches('#').trim();
-            out.push_str(&output::color::paint(term, bold, heading));
-        } else if let Some(rest) = bullet(trimmed) {
-            out.push_str(&format!("  • {}", inline(rest)));
-        } else {
-            out.push_str(&inline(trimmed));
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn bullet(line: &str) -> Option<&str> {
-    let t = line.trim_start();
-    ["- ", "* ", "+ "].iter().find_map(|m| t.strip_prefix(m))
-}
-
-/// Drop **paired** `**` and `__` emphasis markers. Single `*`/`_` are left alone, and so are
-/// backticks: in a terminal a backtick is the only signal that `--json` is a literal rather
-/// than prose, and unlike emphasis, removing it destroys the one thing the span was carrying.
-///
-/// # Why the pairing test
-///
-/// This used to replace unconditionally, which ate any line with an ODD number of markers:
-///
-/// | input | was | is |
-/// | --- | --- | --- |
-/// | `capacity is 2 ** 10 bytes` | `capacity is 2  10 bytes` | unchanged |
-/// | `**********` (a rule line) | (empty line) | unchanged |
-/// | `the separator is ***` | `the separator is *` | unchanged |
-/// | `GLOB is a__b` | `GLOB is ab` | unchanged |
-///
-/// The first turns a true statement false, and the second silently deletes a line that was
-/// carrying meaning. Both reach `gea issue view` and `gea release view`, on a TTY only.
-///
-/// The rule is `cmd/repo/view.rs::inline`'s, arrived at independently there and correct; this
-/// copy had drifted. It is a heuristic, not a parser, and it is still wrong for an even number
-/// of markers that were never emphasis — `if __name__ == "__main__":` renders as
-/// `if name == "main":` here and in `repo`'s copy alike. A real fix is a markdown parser, which
-/// is a larger decision than either renderer should make on its own.
-fn inline(line: &str) -> String {
-    let mut out = line.to_owned();
-    for marker in ["**", "__"] {
-        let n = out.matches(marker).count();
-        if n >= 2 && n.is_multiple_of(2) {
-            out = out.replace(marker, "");
-        }
-    }
-    out
 }
 
 // ------------------------------------------------------------------ sparse patch bodies
@@ -480,34 +357,6 @@ pub fn comment_id(comment: &Comment) -> CommentId {
 
 #[cfg(test)]
 mod tests {
-
-    /// Found by diffing this against `cmd/repo/view.rs::inline` on the same inputs, after the
-    /// two were noticed to disagree. Every row here was wrong before the pairing test.
-    #[test]
-    fn an_odd_run_of_markers_is_not_emphasis_and_must_survive() {
-        for line in [
-            "capacity is 2 ** 10 bytes",
-            "the separator is ***",
-            "**********",
-            "**Note: this is unclosed",
-            "GLOB is a__b",
-        ] {
-            assert_eq!(inline(line), line, "an odd run of markers was eaten: {line:?}");
-        }
-    }
-
-    /// The pairing test must not stop it doing its job.
-    #[test]
-    fn paired_emphasis_is_still_dropped_and_backticks_are_still_kept() {
-        assert_eq!(inline("a **bold** word"), "a bold word");
-        assert_eq!(inline("an __underlined__ word"), "an underlined word");
-        // A backtick is the only mark that survives, deliberately: without it `--json` reads
-        // as prose rather than as something to type.
-        assert_eq!(inline("pass `--json` to it"), "pass `--json` to it");
-        // Single markers were never touched, despite what the old doc comment claimed.
-        assert_eq!(inline("2 * 3 * 4"), "2 * 3 * 4");
-        assert_eq!(inline("snake_case_name"), "snake_case_name");
-    }
     use super::*;
 
     /// Bug this prevents: `issue view --web | cat` (and release's) starting a browser and
@@ -518,7 +367,7 @@ mod tests {
             crate::cmd::support::testing::transport(),
         ));
         let globals = GlobalOpts::default();
-        let buf = output::capture::Buffer::default();
+        let buf = crate::output::capture::Buffer::default();
         let cx = Cx::for_test(
             api,
             None,
@@ -588,61 +437,5 @@ mod tests {
         })
         .unwrap();
         assert_eq!(one, r#"{"state":"closed"}"#);
-    }
-
-    /// Bug this prevents: a label created with a three-digit colour (`-c f00`, which Gitea
-    /// accepts) printed uncoloured, because only six digits were read.
-    #[test]
-    fn label_chips_are_painted_in_three_or_six_digit_colours_and_never_panic() {
-        let term = Term { color: true, ..Term::tty(80) };
-        let chip = |color: &str| {
-            let label = Label { name: "bug".into(), color: color.into(), ..Label::default() };
-            label_chip(&term, &label)
-        };
-        assert_eq!(chip("#e11d21"), "\x1b[38;2;225;29;33mbug\x1b[0m");
-        assert_eq!(chip("e11d21"), chip("#e11d21"));
-        assert_eq!(chip("f00"), "\x1b[38;2;255;0;0mbug\x1b[0m");
-        assert_eq!(chip("red"), "bug");
-        assert_eq!(chip(""), "bug");
-        assert_eq!(chip("#12345"), "bug");
-    }
-
-    /// A piped body must be byte-identical to what the server holds: a script doing
-    /// `gea issue view 1 --json body --jq .body > file` and one doing `gea issue view 1`
-    /// should not disagree about the text.
-    #[test]
-    fn markdown_is_untouched_when_output_is_not_a_terminal() {
-        let src = "# Title\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
-        assert_eq!(markdown(&Term::piped(), src), src);
-        let rendered = markdown(&Term::tty(80), src);
-        assert!(rendered.contains("Title"), "{rendered}");
-        assert!(rendered.contains("• one"), "{rendered}");
-        assert!(!rendered.contains("```"), "{rendered}");
-    }
-
-    #[test]
-    fn timeago_and_date_report_an_unset_timestamp_as_a_dash() {
-        assert_eq!(timeago(None), "—");
-        assert_eq!(timeago(Some(Timestamp::default())), "—");
-        assert_eq!(date(None), "—");
-    }
-
-    /// Bug this prevents: a column and `--template '{{timeago .updated_at}}'` printing
-    /// different words for the same field of the same response.
-    ///
-    /// This file used to carry its own buckets, and they drifted exactly as the doc comment
-    /// predicted: `about 3 minutes ago` against `3 minutes ago`, `just now` against `less than
-    /// a minute ago`, and no future case at all, so a server clock a minute ahead rendered as
-    /// `just now` here and `in 1 minute` there. The two agreed only on the hour buckets — which
-    /// is the single range the `issue` snapshots happen to exercise, which is why nothing caught
-    /// it. The offsets below are chosen to sit in the ranges those snapshots do not reach.
-    #[test]
-    fn the_column_and_the_template_helper_render_the_same_words() {
-        for offset_secs in [0_i64, 30, 60, 180, 2_700, 5_400, 90_000, 3_000_000, -60, -3_600] {
-            let then = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(offset_secs);
-            let column = timeago(Some(Timestamp::from_jiff(then)));
-            let template = crate::output::template::funcs::timeago(&then.to_string());
-            assert_eq!(column, template, "offset {offset_secs}s");
-        }
     }
 }

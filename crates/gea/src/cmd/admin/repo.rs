@@ -153,7 +153,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
                         r.full_name.clone(),
                         visibility(r),
                         r.size.to_string(),
-                        r.updated_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                        support::render::rfc3339(r.updated_at.as_ref()),
                     ]);
                 }
             })

@@ -36,15 +36,15 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::http::{Client, Request};
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoSlug, Timestamp};
 use serde_json::{Value, json};
 
 use crate::api::paginate;
 use crate::args::{Refusal, StateFilter, UserArg};
 use crate::cmd::support;
+use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::output::template::funcs::timeago;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selects whole sections, because that is what the top-level keys are.
@@ -312,8 +312,19 @@ fn issue_row(item: &Value) -> [String; 3] {
     [
         format!("{repo}#{number}"),
         item["title"].as_str().unwrap_or_default().to_owned(),
-        timeago(item["updated_at"].as_str().unwrap_or_default()),
+        updated(item),
     ]
+}
+
+/// How long ago `updated_at` was, or empty when it is missing, unparsable or unset.
+///
+/// Parsed here because these rows are untyped JSON (see the module docs).
+fn updated(item: &Value) -> String {
+    let ts = item["updated_at"]
+        .as_str()
+        .and_then(|s| s.trim().parse::<jiff::Timestamp>().ok())
+        .map(Timestamp::from_jiff);
+    render::ago(ts.as_ref(), Blank::Empty)
 }
 
 /// A notification thread. The subject's *type* is shown next to the repository because `issue` and
@@ -329,7 +340,7 @@ fn activity_row(item: &Value) -> [String; 3] {
             (false, false) => format!("{repo} ({kind})"),
         },
         title.to_owned(),
-        timeago(item["updated_at"].as_str().unwrap_or_default()),
+        updated(item),
     ]
 }
 

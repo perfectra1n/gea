@@ -31,6 +31,7 @@ use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, Visibility
 
 use crate::args::{UserArg, YesArg, known_enum};
 use crate::cmd::support;
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -364,7 +365,7 @@ async fn member_list(
                 u.login.clone(),
                 u.full_name.clone(),
                 u.email.clone(),
-                if u.is_admin { "yes".to_owned() } else { String::new() },
+                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
             ]);
         }
     })

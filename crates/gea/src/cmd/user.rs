@@ -38,6 +38,7 @@ use gitea_model::{
 
 use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg};
 use crate::cmd::support;
+use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -293,10 +294,13 @@ async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
             ("followers".to_owned(), user.followers_count.to_string()),
             ("following".to_owned(), user.following_count.to_string()),
             ("starred".to_owned(), user.starred_repos_count.to_string()),
-            ("admin".to_owned(), yes_no(user.is_admin)),
+            (
+                "admin".to_owned(),
+                support::render::yes_no(user.is_admin, YesNo::YesBlank).to_owned(),
+            ),
             ("visibility".to_owned(), user.visibility.to_string()),
-            ("created".to_owned(), support::ago(user.created.as_ref())),
-            ("last login".to_owned(), support::ago(user.last_login.as_ref())),
+            ("created".to_owned(), support::render::ago(user.created.as_ref(), Blank::Empty)),
+            ("last login".to_owned(), support::render::ago(user.last_login.as_ref(), Blank::Empty)),
             ("url".to_owned(), user.html_url.clone()),
         ],
     )
@@ -321,8 +325,8 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
                 u.login.clone(),
                 u.full_name.clone(),
                 u.email.clone(),
-                yes_no(u.is_admin),
-                support::ago(u.created.as_ref()),
+                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
+                support::render::ago(u.created.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -358,7 +362,7 @@ async fn ssh_list(
                 k.title.clone(),
                 key_type(&k.key),
                 k.fingerprint.clone(),
-                support::ago(k.created_at.as_ref()),
+                support::render::ago(k.created_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -463,9 +467,9 @@ async fn gpg_list(
                 k.id.to_string(),
                 k.key_id.clone(),
                 k.emails.iter().map(|e| e.email.clone()).collect::<Vec<_>>().join(", "),
-                yes_no(k.can_sign),
-                yes_no(k.verified),
-                support::ago(k.expires_at.as_ref()),
+                support::render::yes_no(k.can_sign, YesNo::YesBlank).to_owned(),
+                support::render::yes_no(k.verified, YesNo::YesBlank).to_owned(),
+                support::render::ago(k.expires_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -497,7 +501,10 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
         vec![
             ("id".to_owned(), created.id.to_string()),
             ("key id".to_owned(), created.key_id.clone()),
-            ("verified".to_owned(), yes_no(created.verified)),
+            (
+                "verified".to_owned(),
+                support::render::yes_no(created.verified, YesNo::YesBlank).to_owned(),
+            ),
         ],
     )
 }
@@ -549,7 +556,7 @@ async fn token_list(
                 // The last eight characters are all Gitea keeps of the value, and they are what
                 // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
                 tok.token_last_eight.clone(),
-                support::ago(tok.created_at.as_ref()),
+                support::render::ago(tok.created_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -752,7 +759,7 @@ async fn stars(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &StarsArg
                     r.full_name.clone(),
                     r.stars_count.to_string(),
                     r.description.clone(),
-                    support::ago(r.updated_at.as_ref()),
+                    support::render::ago(r.updated_at.as_ref(), Blank::Empty),
                 ]);
             }
         },
@@ -803,10 +810,6 @@ async fn target_repo(
 /// The type prefix of an OpenSSH public key, for the listing's TYPE column.
 fn key_type(key: &str) -> String {
     key.split_whitespace().next().unwrap_or_default().to_owned()
-}
-
-fn yes_no(v: bool) -> String {
-    if v { "yes".to_owned() } else { String::new() }
 }
 
 fn read_key(path: &str) -> Result<String> {

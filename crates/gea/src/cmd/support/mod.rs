@@ -173,18 +173,6 @@ pub fn empty_note(term: &Term, what: &str) {
     note(term, &format!("no {what} matched"));
 }
 
-/// A timestamp as `gh` shows one in a table: `about 2 hours ago`.
-///
-/// Routed through [`crate::output::template::funcs::timeago`] rather than reimplemented, so a
-/// column and a `--template {{timeago .updated_at}}` agree on the words.
-pub fn ago(ts: Option<&gitea_core::types::Timestamp>) -> String {
-    match ts {
-        // An unset timestamp is the zero value, which `timeago` would render as "55 years ago".
-        Some(t) if !t.is_unset() => crate::output::template::funcs::timeago(&t.to_string()),
-        _ => String::new(),
-    }
-}
-
 /// A progress or status line. **stderr**, and only when the output terminal is real.
 ///
 /// stdout is the machine channel: `gea topic add rust --json topics | jq` must not receive

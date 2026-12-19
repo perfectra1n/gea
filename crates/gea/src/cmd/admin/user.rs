@@ -298,7 +298,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &List) -> 
                 u.email.clone(),
                 if u.is_admin { "admin" } else { "user" }.to_owned(),
                 state_of(u),
-                u.last_login.as_ref().map(ToString::to_string).unwrap_or_default(),
+                support::render::rfc3339(u.last_login.as_ref()),
             ]);
         }
     })
