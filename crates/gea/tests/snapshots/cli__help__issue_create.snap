@@ -35,7 +35,7 @@ Options:
           Start from a repository issue template, by name or file name
 
       --deadline <DATE>
-          Due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
+          Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
 
       --ref <REF>
           The branch or tag the issue refers to

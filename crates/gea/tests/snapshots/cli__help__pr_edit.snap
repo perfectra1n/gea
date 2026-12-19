@@ -43,7 +43,7 @@ Options:
           Milestone, by title. An empty value clears it
 
       --deadline <DATE>
-          Set the due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
+          Set the due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
 
       --remove-deadline
           Clear the due date

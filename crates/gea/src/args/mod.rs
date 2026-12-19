@@ -35,7 +35,7 @@ pub use state::{
 };
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, LockReason, PackageType, RepoSort, RunnerStatus, UserSort};
-pub use when::{Deadline, TimeBound};
+pub use when::{Deadline, DueDay, TimeBound};
 pub use yes::YesArg;
 
 #[cfg(test)]

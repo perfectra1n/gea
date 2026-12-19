@@ -18,7 +18,7 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use super::shared::{self, Change, Direction};
-use crate::args::{Deadline, Refusal};
+use crate::args::{DueDay, Refusal};
 use crate::cmd::project::model::ProjectRef;
 use crate::cmd::project::ops::{self as project, Scope};
 use crate::cmd::support::follow_ups::FollowUps;
@@ -50,24 +50,24 @@ impl Serialize for DueDate {
 /// `--deadline` on `create`.
 #[derive(Debug, Default, ClapArgs)]
 pub struct DeadlineArg {
-    /// Due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
+    /// Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
     #[arg(long, value_name = "DATE")]
-    pub deadline: Option<Deadline>,
+    pub deadline: Option<DueDay>,
 }
 
 impl DeadlineArg {
-    /// The due date to send: the end of the deadline's UTC day.
+    /// The due date to send: the end of its day, UTC.
     pub fn due(&self) -> Option<Timestamp> {
-        self.deadline.map(Deadline::day_end_utc)
+        self.deadline.map(DueDay::end_utc)
     }
 }
 
 /// `--deadline` and `--remove-deadline` on `edit`.
 #[derive(Debug, Default, ClapArgs)]
 pub struct DeadlineEdit {
-    /// Set the due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
+    /// Set the due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
     #[arg(long, value_name = "DATE")]
-    pub deadline: Option<Deadline>,
+    pub deadline: Option<DueDay>,
 
     /// Clear the due date
     #[arg(long, conflicts_with = "deadline")]
@@ -78,7 +78,7 @@ impl DeadlineEdit {
     /// The change these flags ask for, if any.
     pub fn change(&self) -> Option<DueDate> {
         match (self.deadline, self.remove_deadline) {
-            (Some(deadline), _) => Some(DueDate::Set(deadline.day_end_utc())),
+            (Some(deadline), _) => Some(DueDate::Set(deadline.end_utc())),
             (None, true) => Some(DueDate::Clear),
             (None, false) => None,
         }
@@ -568,7 +568,7 @@ mod tests {
     /// Bug this prevents: a body with both fields, which Gitea reads as a clear.
     #[test]
     fn due_date_and_unset_are_never_sent_together() {
-        let at = "2026-12-31".parse::<Deadline>().unwrap().day_end_utc();
+        let at = "2026-12-31".parse::<DueDay>().unwrap().end_utc();
         assert_eq!(
             serde_json::to_value(DueDate::Set(at)).unwrap(),
             serde_json::json!({"due_date": "2026-12-31T23:59:59Z"})
