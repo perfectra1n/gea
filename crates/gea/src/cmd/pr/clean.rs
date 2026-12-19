@@ -31,10 +31,11 @@ Delete a merged or closed pull request's branches.
 
 Deletes the local branch (found by the pull request's head commit, so a renamed one
 too), switching to the base branch and fast-forwarding it first if you are on it;
-then the head branch on the server, unless it is in a fork, has moved, or other open
-pull requests use it as base or head (deleting it would close them); then a fork's remote no
-other branch tracks. A local branch with commits the pull request does not have is
-kept, nothing is deleted, and the command exits 1.
+then the head branch on the server, unless it is in a fork or a protection rule covers
+it; then a fork's remote no other branch tracks. Nothing is deleted, and the command
+exits 1, when the local branch has commits the pull request does not have, when the
+server branch has moved, or when other open pull requests use it as base or head
+(deleting it would close them) or come from the same fork branch.
 
   gea pr clean
   gea pr clean 42
@@ -70,8 +71,8 @@ struct Here<'a> {
 
 /// The local branch, then the head branch on the server, then a fork's remote.
 ///
-/// The server branch is inspected before anything is deleted: when it has to stay (it moved, a
-/// protection rule covers it, or another open pull request uses it, whose local branch this may
+/// The server branch is inspected before anything is deleted: when it has to stay for a reason
+/// that may pass (it moved, or another open pull request uses it, whose local branch this may
 /// well be), nothing is. A fork's head is not ours to delete, but another open pull request
 /// from the same fork branch still keeps the local branch. The delete itself inspects again,
 /// since the local steps fetch, and the branch can move meanwhile.
@@ -87,10 +88,11 @@ async fn tidy(
         return Err(usage(format!("#{n} is still open; merge or close it first")));
     }
     match cleanup::inspect_remote_head(api, &found.slug, &found.pr).await? {
-        Inspected::Stays(RemoteHead::NotOurs) => {
-            let by = cleanup::fork_head_in_use(api, &found.slug, &found.pr).await?;
-            if !by.is_empty() {
-                return Err(local_in_use(found, &by));
+        // Only a local branch there is to delete can be the other pull request's.
+        Inspected::Stays(RemoteHead::NotOurs) if cleanup::find_local(git, found, by).is_some() => {
+            let users = cleanup::fork_head_in_use(api, &found.slug, &found.pr).await?;
+            if !users.is_empty() {
+                return Err(local_in_use(found, &users));
             }
         }
         Inspected::Stays(stays) => {
@@ -119,6 +121,8 @@ async fn tidy(
 
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
     if let Some(refused) = refusal(&done) {
+        // It changed since the first look, while the local steps above ran; those stand.
+        support::note(term, "the server branch changed while the local branch was cleaned up");
         return Err(refused);
     }
     cleanup::note_remote_head(term, &done);
@@ -142,7 +146,8 @@ async fn tidy(
 }
 
 /// The error for a head branch on the server that has to stay, which `pr clean` exits with;
-/// `None` for the reasons that are only a note (a fork's head, an AGit one, the base branch).
+/// `None` for the reasons that are only a note (a fork's head, an AGit one, the base branch, a
+/// protected one: none of them will change, so the local branch is still cleaned up).
 fn refusal(stays: &RemoteHead) -> Option<Error> {
     let (branch, state, message) = match stays {
         RemoteHead::Moved { branch, now, commits } => {
@@ -151,12 +156,12 @@ fn refusal(stays: &RemoteHead) -> Option<Error> {
         RemoteHead::InUse { branch, by } => {
             (branch, "in use by open pull requests", cleanup::in_use(branch, by))
         }
-        RemoteHead::RuleProtected(branch) => (branch, "protected", cleanup::rule_protected(branch)),
         RemoteHead::Deleted(_)
         | RemoteHead::AlreadyGone(_)
         | RemoteHead::NotOurs
         | RemoteHead::Agit
-        | RemoteHead::Protected(_) => return None,
+        | RemoteHead::Protected(_)
+        | RemoteHead::RuleProtected { .. } => return None,
     };
     Some(Error::new(ErrorKind::StateConflict {
         resource: Some(format!("branch {branch}")),
@@ -505,9 +510,10 @@ mod tests {
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
     }
 
-    /// A protection rule covers the head: Gitea refuses the delete, so nothing at all is done.
+    /// A protection rule covers the head: Gitea refuses the delete, so the server branch stays
+    /// with a note naming the rule's listing, and the local branch is still cleaned up.
     #[tokio::test]
-    async fn a_rule_protected_head_keeps_everything() {
+    async fn a_rule_protected_head_is_kept_on_the_server_only() {
         let git = merged_checkout()
             .with_branch("topic")
             .with_rev("refs/heads/topic")
@@ -519,11 +525,11 @@ mod tests {
             BRANCH,
             testing::empty(),
         ));
-        let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
-        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-        assert!(said.contains("protection rule"), "{said}");
-        assert!(!deleted(&git, "topic"));
+        clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap();
+        assert!(deleted(&git, "topic"), "the local branch is not the rule's");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+        let said = cleanup::rule_protected("topic", &RepoSlug::new("o", "r"));
+        assert!(said.contains("gea branch protection list -R o/r"), "{said}");
     }
 
     /// Two pull requests from one fork branch: cleaning the closed one leaves the local branch
@@ -540,6 +546,8 @@ mod tests {
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(said.contains("#10 comes from the same fork branch"), "{said}");
         assert!(!deleted(&git, "pr/7"));
+        // With no local branch to take, there is nothing to keep, and nothing to refuse.
+        clean(&merged_checkout(), &fake, &found("alice/r", "closed"), Match::Name).await.unwrap();
     }
 
     /// A branch name is the author's text: an escape sequence in it reaches the error defanged.

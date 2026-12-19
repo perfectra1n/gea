@@ -87,7 +87,7 @@ pub fn protected(branch: &LocalBranch, pr: &PullRequest) -> bool {
 /// The name comes first: the branch named after a head in this repository. Only failing that,
 /// under [`Match::HeadSha`], a branch whose tip is the head commit, never the base or default
 /// branch ([`protected`]).
-fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<String> {
+pub fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<String> {
     let pr = &found.pr;
     let head = pr.head.as_ref()?;
     // Only a head branch in this repository has a local namesake worth pruning by name. For a
@@ -212,7 +212,7 @@ pub enum RemoteHead {
     /// The head is the base or the default branch ([`protected_name`]): never deleted.
     Protected(String),
     /// A branch protection rule covers the head branch, and Gitea refuses to delete it.
-    RuleProtected(String),
+    RuleProtected { branch: String, slug: RepoSlug },
     /// The branch has moved past the pull request's head since it was merged or closed: these
     /// commits (`short subject`, oldest first) would be lost, so it was kept.
     Moved { branch: String, now: String, commits: Vec<String> },
@@ -310,7 +310,9 @@ pub async fn inspect_remote_head(
     // does not, and deleting it would lose that work.
     let (owner, name) = (&slug.owner, &slug.name);
     let now = match api.repo().get_branch(owner, name, &branch).await {
-        Ok(found) if found.protected => return Ok(Stays(RemoteHead::RuleProtected(branch))),
+        Ok(found) if found.protected => {
+            return Ok(Stays(RemoteHead::RuleProtected { branch, slug: slug.clone() }));
+        }
         Ok(found) => found.commit.map(|c| c.id).unwrap_or_default(),
         Err(e) if support::resolve::is_missing(&e) => {
             return Ok(Stays(RemoteHead::AlreadyGone(branch)));
@@ -466,10 +468,11 @@ async fn new_commits(api: &Api, slug: &RepoSlug, from: &str, to: &str) -> Vec<St
 }
 
 /// The sentence for a [`RemoteHead::RuleProtected`] branch.
-pub fn rule_protected(branch: &str) -> String {
+pub fn rule_protected(branch: &str, slug: &RepoSlug) -> String {
+    let repo = gitea_core::dry_run::shell_word(&slug.to_string());
     crate::output::table::defang_line(&format!(
         "kept branch {branch} on the server: a branch protection rule covers it, and Gitea will \
-         not delete it; `gea branch protection list` shows the rule"
+         not delete it; `gea branch protection list -R {repo}` shows the rule"
     ))
 }
 
@@ -499,7 +502,7 @@ pub fn note_remote_head(term: &Term, done: &RemoteHead) {
         RemoteHead::Protected(branch) => {
             format!("kept branch {branch}: it is the base or the default branch")
         }
-        RemoteHead::RuleProtected(branch) => rule_protected(branch),
+        RemoteHead::RuleProtected { branch, slug } => rule_protected(branch, slug),
         RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
         RemoteHead::InUse { branch, by } => in_use(branch, by),
     };
