@@ -697,3 +697,41 @@ fn view_defangs_what_the_server_sent() {
     result.unwrap();
     assert!(!out.contains('\x1b') && out.contains("^[]0;owned^G"), "{out:?}");
 }
+
+/// Bug this prevents: a job reported as waiting for ever when the runner that matches it is on
+/// the second page of a scope's runners. Every page of every scope is read.
+#[tokio::test]
+async fn the_diagnosis_reads_every_page_of_runners() {
+    use crate::cmd::support::testing as t;
+    let page_of = |call: &gitea_core::http::transport::RecordedCall| {
+        let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let size: i64 = call.query_param("limit").and_then(|p| p.parse().ok()).unwrap_or(30);
+        let items: Vec<String> = ((page - 1) * size + 1..=(page * size).min(60))
+            .map(|id| {
+                let label = if id == 60 { "arm64" } else { "x86" };
+                format!(r#"{{"id":{id},"name":"r{id}","status":"online","labels":[{{"name":"{label}"}}]}}"#)
+            })
+            .collect();
+        Canned::json(200, format!(r#"{{"total_count":60,"runners":[{}]}}"#, items.join(",")))
+    };
+    let fake = t::on_fn(t::transport(), "GET", "/api/v1/repos/o/r/actions/runners", page_of);
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/orgs/o/actions/runners",
+        Canned::json(200, r#"{"total_count":0,"runners":[]}"#),
+    );
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/admin/actions/runners",
+        Canned::json(403, r#"{"message":"no"}"#),
+    ));
+    let lines = diagnose_waiting(
+        &api_for(fake),
+        &RepoSlug::new("o", "r"),
+        &[job("build", &["arm64"], "queued")],
+    )
+    .await;
+    assert!(lines[0].contains("r60 could take it"), "{lines:?}");
+}

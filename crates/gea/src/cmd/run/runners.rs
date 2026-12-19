@@ -1,15 +1,16 @@
 //! `gea run runners`, and the diagnosis of a job that waits for a runner.
 
-use gitea_client::{Api, query};
+use gitea_client::Api;
 use gitea_core::error::Result;
+use gitea_core::http::{Request, encode};
 use gitea_core::types::RepoSlug;
-use gitea_model::{ActionRunner, ActionWorkflowJob};
+use gitea_model::{ActionRunner, ActionRunnersResponse, ActionWorkflowJob};
 
 use super::*;
 use crate::args::{ActionsOutcome, OwnerScope, RunnerStatus};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
-use crate::cmd::support::{Emit, Shown};
+use crate::cmd::support::{Emit, Scan, Scanned, Shown, Window};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
@@ -21,29 +22,11 @@ pub(super) async fn runners(
     api: &Api,
     args: &RunnersArgs,
 ) -> Result<()> {
-    let limit = support::Window::new(None, globals).cap();
     let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
         slug(rt, globals).cloned()
     })?;
-    let mut items: Vec<ActionRunner> = match &scope {
-        OwnerScope::Global => {
-            let q = query::GetAdminRunnersQuery::default();
-            api.admin().get_admin_runners(&q).await?.runners
-        }
-        OwnerScope::Me => {
-            let q = query::GetUserRunnersQuery::default();
-            api.user().get_user_runners(&q).await?.runners
-        }
-        OwnerScope::Org(org) => {
-            let q = query::GetOrgRunnersQuery::default();
-            api.org().get_org_runners(org, &q).await?.runners
-        }
-        OwnerScope::Repo(slug) => {
-            let q = query::GetRepoRunnersQuery::default();
-            api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?.runners
-        }
-    };
-    items.truncate(limit);
+    let window = Window::new(None, globals);
+    let items = list_runners(api, &scope, false, window, |_| Scan::Keep).await?.items;
 
     emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("runners"), |t| {
         t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
@@ -87,34 +70,73 @@ pub(super) async fn candidate_runners(
     api: &Api,
     slug: &RepoSlug,
 ) -> (Vec<ActionRunner>, Vec<&'static str>) {
-    // All bound up front: each is borrowed by a future the `join!` below holds across awaits.
-    let (repos, orgs, admin) = (api.repo(), api.org(), api.admin());
-    let (rq, oq, aq) = (
-        query::GetRepoRunnersQuery::default(),
-        query::GetOrgRunnersQuery::default(),
-        query::GetAdminRunnersQuery::default(),
-    );
-    let (repo, org, admin) = futures::join!(
-        repos.get_repo_runners(&slug.owner, &slug.name, &rq),
-        orgs.get_org_runners(&slug.owner, &oq),
-        admin.get_admin_runners(&aq),
-    );
+    let everything = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
+    let scopes = [
+        ("repository", OwnerScope::Repo(slug.clone())),
+        ("organization", OwnerScope::Org(slug.owner.clone())),
+        ("instance", OwnerScope::Global),
+    ];
+    let lists = futures::future::join_all(
+        scopes.iter().map(|(_, scope)| list_runners(api, scope, false, everything, |_| Scan::Keep)),
+    )
+    .await;
     let mut runners: Vec<ActionRunner> = Vec::new();
     let mut unseen = Vec::new();
-    for (scope, got) in [("repository", repo), ("organization", org), ("instance", admin)] {
+    for ((name, _), got) in scopes.iter().zip(lists) {
         match got {
-            Ok(r) => {
-                for runner in r.runners {
+            Ok(found) => {
+                for runner in found.items {
                     // The admin listing repeats every repository and organization runner.
                     if !runners.iter().any(|x| x.id == runner.id) {
                         runners.push(runner);
                     }
                 }
             }
-            Err(_) => unseen.push(scope),
+            Err(_) => unseen.push(*name),
         }
     }
     (runners, unseen)
+}
+
+/// The runners registered at `scope` that `judge` keeps, through `window`.
+///
+/// The four listing routes page — Gitea reads `page` and `limit` on them
+/// (`utils.GetListOptions`, 30 by default) — though the specification declares neither
+/// parameter, so the generated operations cannot send them and a scope with more than one page
+/// of runners would lose the rest. The request is built here, with the route and token scope the
+/// generated ones use, and walked by [`support::scan`] until `total_count`.
+pub(crate) async fn list_runners(
+    api: &Api,
+    scope: &OwnerScope,
+    disabled: bool,
+    window: Window,
+    judge: impl FnMut(&ActionRunner) -> Scan,
+) -> Result<Scanned<ActionRunner>> {
+    let (path, token_scope) = match scope {
+        OwnerScope::Repo(slug) => (
+            format!(
+                "/repos/{}/{}/actions/runners",
+                encode::seg(&slug.owner),
+                encode::seg(&slug.name)
+            ),
+            "read:repository",
+        ),
+        OwnerScope::Org(org) => {
+            (format!("/orgs/{}/actions/runners", encode::seg(org)), "read:organization")
+        }
+        OwnerScope::Me => ("/user/actions/runners".to_owned(), "read:user"),
+        OwnerScope::Global => ("/admin/actions/runners".to_owned(), "read:admin"),
+    };
+    support::scan(window, usize::MAX, judge, async |page, size| {
+        let mut req =
+            Request::get(path.clone()).scope(token_scope).query("page", page).query("limit", size);
+        if disabled {
+            req = req.query("disabled", true);
+        }
+        let got: ActionRunnersResponse = api.client().json(req).await?;
+        Ok((got.runners, Some(got.total_count)))
+    })
+    .await
 }
 
 /// Explain, in words, why each waiting job is waiting.

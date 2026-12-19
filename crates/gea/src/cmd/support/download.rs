@@ -222,66 +222,86 @@ pub fn report_written(
 }
 
 /// Unpack a ZIP archive held in memory into `dir`, which is created; the files written, in
-/// archive order.
-///
-/// Every entry's path is checked before anything is written: one that is absolute or climbs
-/// out with `..` would let whoever produced the archive write anywhere the user can, so the
-/// whole archive is refused. Files already there follow `existing` (`--clobber`,
-/// `--skip-existing`).
+/// archive order. [`Unpack::plan`] then [`Unpack::write`]; a caller unpacking several archives
+/// plans them all first, so a conflict in the last refuses before the first is written.
 pub fn extract_zip(
     bytes: &[u8],
     dir: &Path,
     existing: &Destination,
     term: &Term,
 ) -> Result<Vec<PathBuf>> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
-    // First pass: every entry's place, and what to do about a file already there, settled
-    // before anything is written — a refusal on the last entry must not leave the first ones
-    // half-extracted.
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
-        let Some(inside) = entry.enclosed_name() else {
-            return Err(usage(format!(
-                "the archive holds {:?}, which would be written outside {}; nothing was \
-                 extracted",
-                entry.name(),
-                dir.display()
-            )));
-        };
-        let path = dir.join(inside);
-        if entry.is_dir() {
-            dirs.push(path);
-        } else {
-            files.push((i, path));
+    Unpack::plan(bytes, dir, existing, term)?.write()
+}
+
+/// A ZIP archive whose every entry has been placed and checked, and nothing written yet.
+pub struct Unpack<'a> {
+    archive: zip::ZipArchive<std::io::Cursor<&'a [u8]>>,
+    dir: PathBuf,
+    dirs: Vec<PathBuf>,
+    /// The entries to write (by index) and where; entries `--skip-existing` keeps are not here.
+    files: Vec<(usize, PathBuf)>,
+}
+
+impl<'a> Unpack<'a> {
+    /// Place every entry of `bytes` under `dir` and settle what to do about each file already
+    /// there, writing nothing.
+    ///
+    /// An entry that is absolute or climbs out with `..` would let whoever produced the archive
+    /// write anywhere the user can, so the whole archive is refused. Files already there follow
+    /// `existing` (`--clobber`, `--skip-existing`); a refusal of any of them refuses the archive.
+    pub fn plan(bytes: &'a [u8], dir: &Path, existing: &Destination, term: &Term) -> Result<Self> {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
+        let mut dirs = Vec::new();
+        let mut placed = Vec::new();
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
+            let Some(inside) = entry.enclosed_name() else {
+                return Err(usage(format!(
+                    "the archive holds {}, which would be written outside {}; nothing was \
+                     extracted",
+                    defang_line(&format!("{:?}", entry.name())),
+                    dir.display()
+                )));
+            };
+            let path = dir.join(inside);
+            if entry.is_dir() {
+                dirs.push(path);
+            } else {
+                placed.push((i, path));
+            }
         }
-    }
-    let mut wanted = Vec::with_capacity(files.len());
-    for (i, path) in files {
-        if existing.check(&path, term)? == Existing::Write {
-            wanted.push((i, path));
+        let mut files = Vec::with_capacity(placed.len());
+        for (i, path) in placed {
+            if existing.check(&path, term)? == Existing::Write {
+                files.push((i, path));
+            }
         }
+        Ok(Self { archive, dir: dir.to_owned(), dirs, files })
     }
-    std::fs::create_dir_all(dir).map_err(|e| usage(format!("{}: {e}", dir.display())))?;
-    for path in &dirs {
-        std::fs::create_dir_all(path)?;
-    }
-    let mut written = Vec::with_capacity(wanted.len());
-    for (i, path) in wanted {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+
+    /// Write what [`Unpack::plan`] placed; the files written.
+    pub fn write(mut self) -> Result<Vec<PathBuf>> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| usage(format!("{}: {e}", self.dir.display())))?;
+        for path in &self.dirs {
+            std::fs::create_dir_all(path)?;
         }
-        let mut entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
-        let mut contents = Vec::new();
-        entry.read_to_end(&mut contents).map_err(|e| bad_archive(&e))?;
-        let mut sink = output::open_dest(&Dest::File(path.clone()))?;
-        sink.write_all(&contents)?;
-        sink.flush()?;
-        written.push(path);
+        let mut written = Vec::with_capacity(self.files.len());
+        for (i, path) in std::mem::take(&mut self.files) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut entry = self.archive.by_index(i).map_err(|e| bad_archive(&e))?;
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).map_err(|e| bad_archive(&e))?;
+            let mut sink = output::open_dest(&Dest::File(path.clone()))?;
+            sink.write_all(&contents)?;
+            sink.flush()?;
+            written.push(path);
+        }
+        Ok(written)
     }
-    Ok(written)
 }
 
 fn bad_archive(e: &dyn std::fmt::Display) -> gitea_core::Error {
