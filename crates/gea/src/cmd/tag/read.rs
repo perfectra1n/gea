@@ -10,6 +10,8 @@ use crate::args::RefName;
 use crate::cmd::support::render::{dash, fact};
 use crate::cmd::support::{self, Emit, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_block;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -102,20 +104,23 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
         .get_tag(&slug.owner, &slug.name, a.tag.as_str())
         .await
         .map_err(|e| e.retarget_not_found(Resource::Tag, &a.tag, Some(&slug)))?;
-    emit.detail(support::to_value(&tag)?, tag_rows(&tag))
+    emit.one_text(&tag, |term| tag_view(&tag, term))
 }
 
-/// A tag as a detail view, every value defanged ([`fact`]).
-pub(crate) fn tag_rows(t: &Tag) -> Vec<(String, String)> {
-    let mut rows = vec![
-        fact("tag", &t.name),
-        fact("commit", t.commit.as_ref().map(|c| c.sha.as_str()).unwrap_or_default()),
-    ];
+/// A tag as its human view: the name and commit as facts, then, for an annotated tag, its whole
+/// message as a block (defanged, its lines kept), as `commit view` prints a commit message.
+pub(crate) fn tag_view(t: &Tag, term: &Term) -> String {
+    let mut facts = Table::new(term);
+    facts.text_row(["tag", &t.name]);
+    facts.text_row(["commit", t.commit.as_ref().map(|c| c.sha.as_str()).unwrap_or_default()]);
+    let mut out = facts.render_to_string();
     let message = t.message.trim_end();
     if !message.is_empty() {
-        rows.push(fact("message", message));
+        out.push('\n');
+        out.push_str(&defang_block(message));
+        out.push('\n');
     }
-    rows
+    out
 }
 
 /// The short id of the commit a tag points at.

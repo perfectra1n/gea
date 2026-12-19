@@ -1203,6 +1203,14 @@ fn list_command(
         Resource::Commit => "commit list",
         Resource::Tag => "tag list",
         Resource::TagProtection => "tag protection list",
+        // A ref is a branch or a tag, and the two are listed apart.
+        Resource::Ref => {
+            return format!(
+                "{}; {}",
+                here(ctx, None, "branch list", slug),
+                here(ctx, None, "tag list", slug)
+            );
+        }
         // `team list` lists one organization's teams, so without one it is the organizations.
         Resource::Team => {
             return match org {
@@ -1226,7 +1234,6 @@ fn list_command(
         | Resource::Member
         | Resource::Package
         | Resource::PushMirror
-        | Resource::Ref
         | Resource::Review
         | Resource::ReviewComment
         | Resource::Runner

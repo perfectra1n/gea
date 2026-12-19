@@ -571,7 +571,9 @@ fn create_from_a_missing_source_names_the_source() {
         t::run_captured(&["branch", "create", "topic", "-s", "nope"], fake, t::checkout);
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 5);
-    assert!(err.to_string().contains("commit nope"), "{err}");
+    assert!(err.to_string().contains("ref nope"), "{err}");
+    let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(text.contains("gea branch list") && text.contains("gea tag list"), "{text}");
 }
 
 /// A check named twice is required once.

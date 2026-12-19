@@ -704,6 +704,13 @@ pub async fn expand_sha(
     expands(&commit.sha).ok_or_else(|| not_found(Resource::Commit, short, slug))
 }
 
+/// What a REF the server could not find is called in the error: a commit when it reads as a
+/// commit id (`AbbrevSha::looks_like`), else a ref, a branch or a tag, which the error's advice
+/// lists both of.
+pub fn ref_kind(typed: &str) -> Resource {
+    if AbbrevSha::looks_like(typed) { Resource::Commit } else { Resource::Ref }
+}
+
 /// A 404 for `id`, in either shape [`is_missing`] accepts, re-pointed at the `kind` and `id` the
 /// user typed: [`Error::retarget_not_found`] for a resource 404 (keeping the server's words), and
 /// a local `ResourceNotFound` for a repository 404 the client did not probe. Anything else is

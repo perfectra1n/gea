@@ -81,9 +81,13 @@ pub async fn create(
         api.repo().create_branch(&slug.owner, &slug.name, &option).await.map_err(|e| {
             if let Some(source) = a.source.as_ref().filter(|_| resolve::is_missing(&e)) {
                 // The new branch cannot be missing; what is, is the ref it starts from.
-                resolve::retarget_missing(e, Resource::Commit, source, &slug)
+                resolve::retarget_missing(e, resolve::ref_kind(source.as_str()), source, &slug)
             } else if matches!(e.kind(), ErrorKind::Conflict { .. }) {
-                e.with_hint(format!("{} already exists: `gea branch view {}`", a.branch, a.branch))
+                e.with_hint(format!(
+                    "{} already exists: `gea branch view {}`",
+                    a.branch,
+                    support::shell_quote(a.branch.as_str())
+                ))
             } else {
                 e
             }
@@ -113,7 +117,11 @@ pub async fn rename(
     }
     support::note(
         rt.term(),
-        &format!("in a checkout: git branch -m {} {} && git fetch -p", a.from, a.to),
+        &format!(
+            "in a checkout: git branch -m {} {} && git fetch -p",
+            support::shell_quote(a.from.as_str()),
+            support::shell_quote(a.to.as_str())
+        ),
     );
     Ok(())
 }
