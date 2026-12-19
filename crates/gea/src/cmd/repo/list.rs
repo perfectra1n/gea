@@ -11,6 +11,8 @@
 //! Walking `ItemStream` and filtering here means `-L` is honoured exactly, at the cost of fetching
 //! rows we then discard.
 
+use std::io::Write;
+
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
@@ -110,7 +112,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 if repos.is_empty() {
                     support::empty_note(rt.term(), "repositories");
                 }
-                print!("{}", table(&repos, rt.term()));
+                crate::output::stdout().write_all(table(&repos, rt.term()).as_bytes())?;
                 Ok(())
             }
         }

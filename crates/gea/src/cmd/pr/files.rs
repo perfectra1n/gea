@@ -5,6 +5,8 @@
 //! rewrite. Filenames are sanitised the same way a diff's contents are — see
 //! [`crate::cmd::pr::diff`] for why that is a security property and not a formatting one.
 
+use std::io::Write;
+
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_core::Result;
@@ -78,7 +80,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 if files.is_empty() {
                     support::empty_note(rt.term(), "changed files");
                 }
-                print!("{}", table(&files, rt.term(), args.allow_escape_sequences));
+                crate::output::stdout()
+                    .write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
                 Ok(())
             }
         }

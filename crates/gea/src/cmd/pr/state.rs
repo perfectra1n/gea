@@ -19,6 +19,8 @@
 //!    An edit with replace-semantics silently discards labels somebody else added between your read
 //!    and your write; the add/remove pair reads the current set first and sends the union.
 
+use std::io::Write;
+
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::types::RepoSlug;
@@ -245,7 +247,7 @@ pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
                 support::machine::emit(&rt, globals, m, support::to_value(&comment)?)
             }
             _ => {
-                println!("{}", comment.html_url);
+                writeln!(crate::output::stdout(), "{}", comment.html_url)?;
                 Ok(())
             }
         }
@@ -321,7 +323,7 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             }
             _ => {
                 support::note(rt.term(), &format!("Updated #{}", updated.number));
-                println!("{}", updated.html_url);
+                writeln!(crate::output::stdout(), "{}", updated.html_url)?;
                 Ok(())
             }
         }
