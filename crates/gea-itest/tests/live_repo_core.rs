@@ -229,6 +229,11 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         "--as-template did not stick: {marked}"
     );
 
+    // A label on the template, so `--no-copy labels` has something to leave behind.
+    let (code, body) =
+        template.api("POST", "labels", Some(r#"{"name":"template-label","color":"00aa00"}"#));
+    assert!((200..300).contains(&code), "could not seed a template label: {code} {body}");
+
     let name = inst.unique_repo_name("rc-gen");
     let slug = format!("{}/{name}", inst.user);
     inst.gea([
@@ -240,6 +245,9 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         &template.slug(),
         "--description",
         "from a template",
+        "--no-copy",
+        "labels",
+        "--as-template",
     ])
     .assert_ok("gea repo create --from-template");
 
@@ -252,6 +260,14 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
     );
     let (code, body) = inst.api("GET", &format!("repos/{slug}/contents/README.md"), None);
     assert_eq!(code, 200, "the template's README was not copied: {body}");
+    assert_eq!(
+        generated["template"],
+        serde_json::json!(true),
+        "--as-template did not mark the generated repository: {generated}"
+    );
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_eq!(labels.trim(), "[]", "--no-copy labels still copied them: {labels}");
 
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
@@ -1126,6 +1142,51 @@ fn granting_a_team_access_to_an_organization_repository_shows_up_in_its_team_lis
         gone.stdout,
         gone.stderr
     );
+}
+
+/// `repo create ORG/NAME --team T --label-set Default`: the team is granted access, and the
+/// issue labels are seeded from the set. Gitea seeds a label set without `auto_init`, so the
+/// repository stays empty.
+#[test]
+fn a_repository_created_for_an_org_gives_the_team_access_and_seeds_labels() {
+    let inst = instance_or_skip!();
+    let mut org = TestOrg::create(inst, "rcteamcreate");
+    cover!(porcelain: ["repo create"], hits: ["createOrgRepo", "repoAddTeam"]);
+
+    let team = "builders";
+    let (code, body) = inst.api(
+        "POST",
+        &format!("orgs/{}/teams", org.name),
+        Some(&format!(r#"{{"name":"{team}","permission":"write","units":["repo.code"]}}"#)),
+    );
+    assert!((200..300).contains(&code), "could not create a team: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-orgteam");
+    let slug = format!("{}/{name}", org.name);
+    let run =
+        inst.gea(["repo", "create", &slug, "--private", "--team", team, "--label-set", "Default"]);
+    org.owns(&name);
+    run.assert_ok("gea repo create --team --label-set");
+
+    let (code, teams) = inst.api("GET", &format!("repos/{slug}/teams"), None);
+    assert_eq!(code, 200, "{teams}");
+    assert!(teams.contains(&format!(r#""name":"{team}""#)), "the team has no access: {teams}");
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_ne!(labels.trim(), "[]", "--label-set Default seeded no labels");
+
+    // A team the organization does not have creates nothing.
+    let other = inst.unique_repo_name("rc-orgteam-no");
+    let run = inst.gea([
+        "repo",
+        "create",
+        &format!("{}/{other}", org.name),
+        "--private",
+        "--team",
+        "no-such-team",
+    ]);
+    assert!(!run.ok(), "an unknown team was accepted:\n{}", run.stdout);
+    assert!(!exists(inst, &format!("{}/{other}", org.name)), "an unknown team still created it");
 }
 
 /// Stargazers and subscribers, seeded by a *second* account so neither list is trivially the

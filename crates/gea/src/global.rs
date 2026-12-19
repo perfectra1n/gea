@@ -189,6 +189,15 @@ impl GlobalOpts {
     /// placed on one side. `--host` is left to the caller, which knows the instance it actually
     /// resolved (with its scheme), not only what was typed.
     pub fn carried(&self) -> Vec<std::ffi::OsString> {
+        self.carried_flags()
+            .into_iter()
+            .flat_map(|(flag, value)| std::iter::once(flag.into()).chain(value))
+            .collect()
+    }
+
+    /// [`GlobalOpts::carried`] kept in parts: each flag (`--sudo`) with its value, if it takes
+    /// one, so a printed command can quote the value as a value.
+    pub fn carried_flags(&self) -> Vec<(String, Option<std::ffi::OsString>)> {
         let Self {
             // The caller passes the resolved instance instead.
             host: _,
@@ -225,10 +234,8 @@ impl GlobalOpts {
             insecure_skip_tls_verify,
             cwd,
         } = self;
-        let mut argv = Vec::new();
-        let mut value = |id: &str, v: std::ffi::OsString| {
-            argv.extend([long_flag(id).into(), v]);
-        };
+        let mut flags = Vec::new();
+        let mut value = |id: &str, v: std::ffi::OsString| flags.push((long_flag(id), Some(v)));
         if let Some(v) = login {
             value(LOGIN, v.into());
         }
@@ -248,10 +255,10 @@ impl GlobalOpts {
             [(*debug, DEBUG), (*no_retry, NO_RETRY), (*insecure_skip_tls_verify, INSECURE_TLS)]
         {
             if on {
-                argv.push(long_flag(id).into());
+                flags.push((long_flag(id), None));
             }
         }
-        argv
+        flags
     }
 
     /// Read the globals back out of matches.

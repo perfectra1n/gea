@@ -8,6 +8,7 @@
 use clap::Args as ClapArgs;
 use gitea_core::config::{GitProtocol, SshHost};
 use gitea_core::context::remote_url::with_ssh_host;
+use gitea_core::error::render::Command;
 use gitea_model::Repository;
 
 use crate::runtime::Runtime;
@@ -28,6 +29,16 @@ impl ProtocolArgs {
     /// The flag, then the `git_protocol` preference for this host, then HTTPS.
     pub fn resolve(self, rt: &Runtime) -> GitProtocol {
         self.or(|| rt.config().git_protocol(Some(rt.host().as_str())))
+    }
+
+    /// `cmd` with the flag given here, if any, so a command printed to run again uses the same
+    /// protocol.
+    pub fn carried(self, cmd: Command) -> Command {
+        match (self.ssh, self.https) {
+            (true, _) => cmd.flag("--ssh"),
+            (false, true) => cmd.flag("--https"),
+            (false, false) => cmd,
+        }
     }
 
     /// The flag, else whatever `configured` says.
