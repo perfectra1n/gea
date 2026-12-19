@@ -46,7 +46,8 @@ hosts are unchanged. By default gea's helper replaces any other for the host;
 the others answer first. --all configures every host gea has a login for.
 
 A host's ca_file and client certificate are written for git too (http.<url>.
-sslCAInfo, sslCert, sslKey), and cleared there once the host has them no more.
+sslCAInfo, sslCert, sslKey); one the host has no more is cleared there when the
+file it names is gone, and otherwise left, as it may be your own.
 git trusts that ca_file alone for the instance, where gea adds it to the
 system's CAs. Its insecure setting is not written: turning certificate checks
 off in git's own configuration would affect every program that uses it.
@@ -66,6 +67,16 @@ enum ConfigScope {
     Global,
     /// The `.git/config` of the checkout in this directory.
     Local(PathBuf),
+}
+
+impl ConfigScope {
+    /// The `git config` flag that selects this file.
+    const fn flag(&self) -> &'static str {
+        match self {
+            Self::Global => "--global",
+            Self::Local(_) => "--local",
+        }
+    }
 }
 
 /// Whether gea's helper is the only one for the host, or added after the others.
@@ -176,7 +187,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let entry = hosts
                 .get(key)
                 .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
-            Ok((key.clone(), plan(entry, &helper, mode), insecure_note(entry)))
+            let steps = stale_only(plan(entry, &helper, mode), |key| read_all(key, &scope));
+            Ok((key.clone(), steps, insecure_note(entry)))
         },
         |(key, _, _): &(HostKey, Vec<Step>, Option<String>)| key.clone(),
     ))?;
@@ -219,13 +231,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// Whether the login the helper answers with, the host's active one, signs its requests (by its
 /// advisory `kind`), so git has no token to ask the helper for.
+///
+/// Chosen as [`gitea_core::config::Hosts::resolve_login`] chooses it: the active login when it
+/// is there, else the only one.
 fn active_login_signs(entry: &HostEntry) -> bool {
-    let active = match (&entry.active_login, entry.logins.as_slice()) {
-        (Some(user), _) => entry.login(user),
-        (None, [only]) => Some(only),
+    let active = entry.active_login.as_deref().and_then(|user| entry.login(user));
+    let answering = match (active, entry.logins.as_slice()) {
+        (Some(login), _) | (None, [login]) => Some(login),
         (None, _) => None,
     };
-    active.is_some_and(|l| l.kind.as_deref() == Some(common::SIGNED_KIND))
+    answering.is_some_and(|l| l.kind.as_deref() == Some(common::SIGNED_KIND))
 }
 
 /// The checkout `--local` writes to: `--cwd`, or the current directory, which must be in a git
@@ -280,8 +295,9 @@ fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
 
     // The CA and client certificate git needs to reach the instance at all. Certificate checks
     // stay on: `insecure` is never written into git's configuration (see `insecure_note`). One
-    // the host no longer has is cleared, so a CA or certificate since removed from the host is
-    // not left for git to keep using.
+    // the host no longer has is offered for clearing, so a CA or certificate since removed from
+    // the host is not left for git to keep using; `stale_only` keeps the offer only where the
+    // file it names is gone.
     let tls = GitTls::for_settings(&entry.settings, Insecure::Verify);
     if let Some(root) = InstanceRoot::from_instance_url(url) {
         let set = tls.settings_for(&root, true);
@@ -314,10 +330,7 @@ fn insecure_note(entry: &HostEntry) -> Option<String> {
 
 /// `step` as `git` arguments for `scope`.
 fn argv(step: &Step, scope: &ConfigScope) -> Vec<String> {
-    let scope_flag = match scope {
-        ConfigScope::Global => "--global",
-        ConfigScope::Local(_) => "--local",
-    };
+    let scope_flag = scope.flag();
     let mut out = vec!["config".to_owned(), scope_flag.to_owned()];
     match step {
         Step::ReplaceAll { key, value } => {
@@ -331,6 +344,42 @@ fn argv(step: &Step, scope: &ConfigScope) -> Vec<String> {
         Step::UnsetAll { key } => out.extend(["--unset-all".to_owned(), key.clone()]),
     }
     out
+}
+
+/// `steps`, with each [`Step::UnsetAll`] kept only when every value `values` reads for its key
+/// is an absolute path to a file that is gone: what an earlier run wrote for a CA or certificate
+/// since removed. A value that still names a file, or one gea would not have written (relative,
+/// `~/`), may be the user's own setting for git, and stays.
+fn stale_only(steps: Vec<Step>, values: impl Fn(&str) -> Vec<String>) -> Vec<Step> {
+    steps
+        .into_iter()
+        .filter(|step| match step {
+            Step::UnsetAll { key } => {
+                let found = values(key);
+                !found.is_empty()
+                    && found.iter().map(Path::new).all(|p| p.is_absolute() && !p.exists())
+            }
+            Step::ReplaceAll { .. }
+            | Step::Add { .. }
+            | Step::Set { .. }
+            | Step::UnsetMatching { .. } => true,
+        })
+        .collect()
+}
+
+/// Every value of `key` in `scope`'s git configuration; none when git cannot say.
+fn read_all(key: &str, scope: &ConfigScope) -> Vec<String> {
+    let scope_flag = scope.flag();
+    let mut cmd = Command::new("git");
+    if let Some(dir) = scope_dir(scope) {
+        cmd.arg("-C").arg(dir);
+    }
+    match cmd.args(["config", scope_flag, "--get-all", key]).output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+        }
+        Ok(_) | Err(_) => Vec::new(),
+    }
 }
 
 /// The directory git runs in: the checkout for `--local`, nowhere in particular otherwise.
@@ -414,6 +463,8 @@ mod tests {
         entry.logins[0] = login("alice", common::SIGNED_KIND);
         entry.active_login = None;
         assert!(active_login_signs(entry), "the only login answers");
+        entry.active_login = Some("gone".to_owned());
+        assert!(active_login_signs(entry), "a stale active login: the only one answers");
     }
 
     /// Bug this prevents: a helper entry that names the bare word `gea`, so a developer testing
@@ -507,6 +558,29 @@ mod tests {
         assert_eq!(pattern, r"^!'/a b/gea\.exe' auth git-credential$");
         let re_meta = exactly("!/x/(gea)+[1]? auth git-credential");
         assert_eq!(re_meta, r"^!/x/\(gea\)\+\[1\]\? auth git-credential$");
+    }
+
+    /// Bug this prevents: clearing a TLS setting the user wrote for git themselves, which still
+    /// works, because the host has no such setting in gea.
+    #[test]
+    fn only_a_setting_naming_a_file_that_is_gone_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("ca.pem");
+        std::fs::write(&there, "x").unwrap();
+        let gone = dir.path().join("old.pem").display().to_string();
+        let steps = vec![
+            Step::UnsetAll { key: "a".into() },
+            Step::UnsetAll { key: "b".into() },
+            Step::UnsetAll { key: "c".into() },
+            Step::UnsetAll { key: "d".into() },
+        ];
+        let kept = stale_only(steps, |key| match key {
+            "a" => vec![gone.clone()],
+            "b" => vec![there.display().to_string()],
+            "c" => vec!["relative.pem".to_owned()],
+            _ => Vec::new(),
+        });
+        assert_eq!(kept, [Step::UnsetAll { key: "a".into() }]);
     }
 
     /// Bug this prevents: `--keep-helpers` leaving the helper a gea at another path wrote (an
@@ -668,8 +742,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The helper's four, then clearing TLS settings the host does not have.
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        // The helper's four; nothing stale to clear in a checkout that never had TLS settings.
+        assert_eq!(commands.len(), 4, "{commands:?}");
         assert!(commands.iter().all(|(dir, _)| dir.is_some()), "{commands:?}");
         assert!(
             commands[0]
