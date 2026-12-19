@@ -1,0 +1,200 @@
+---
+source: crates/gea/src/cmd/release.rs
+expression: "report.replace(&root, \"[tmp]\")"
+---
+$ gea release list
+v1.0.0	First	release	2	—
+v0.1.0		draft	0	—
+-> ok
+
+$ gea release list --json tag_name,draft
+[{"tag_name":"v1.0.0","draft":false},{"tag_name":"v0.1.0","draft":true}]
+-> ok
+
+$ gea release list --jq .[].tag_name
+v1.0.0
+v0.1.0
+-> ok
+
+$ gea release list --json
+assets
+author
+body
+created_at
+draft
+html_url
+id
+name
+prerelease
+published_at
+tag_name
+tarball_url
+target_commitish
+upload_url
+url
+zipball_url
+-> ok
+
+$ gea release list -R o/empty
+-> ok
+
+$ gea release list -R o/empty --json id
+[]
+-> ok
+
+$ gea release view v1.0.0
+v1.0.0 — First
+release • published by alice
+
+notes here
+gea-x86_64.tar.gz	2.0 KiB	7
+checksums.txt	64 B	1
+
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ gea release view v0.1.0
+v0.1.0 — 
+draft
+
+No release notes.
+
+https://forge.test/o/r/releases/tag/v0.1.0
+-> ok
+
+$ gea release view v1.0.0 --json tag_name,name
+{"tag_name":"v1.0.0","name":"First"}
+-> ok
+
+$ gea release view v1.0.0 --jq .assets[].name
+gea-x86_64.tar.gz
+checksums.txt
+-> ok
+
+$ gea release view v1.0.0 --json
+assets
+author
+body
+created_at
+draft
+html_url
+id
+name
+prerelease
+published_at
+tag_name
+tarball_url
+target_commitish
+upload_url
+url
+zipball_url
+-> ok
+
+$ gea release create v1.0.0 -n notes here
+Created release v1.0.0
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ gea release create v1.0.0 -n notes here --json id,tag_name
+{"id":3,"tag_name":"v1.0.0"}
+-> ok
+
+$ gea release create v1.0.0 -n notes here --jq .assets | length
+2
+-> ok
+
+$ gea release create v1.0.0 [tmp]/notes.txt
+Created release v1.0.0
+https://forge.test/o/r/releases/tag/v1.0.0
+Uploaded notes.txt
+-> ok
+
+$ gea release edit v1.0.0 --title First
+Updated release v1.0.0
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ gea release edit v1.0.0 --title First --json name
+{"name":"First"}
+-> ok
+
+$ gea release edit v1.0.0 --title First --jq .html_url
+https://forge.test/o/r/releases/tag/v1.0.0
+-> ok
+
+$ gea release delete v1.0.0 --yes
+Deleted release v1.0.0
+-> ok
+
+$ gea release delete v1.0.0 --yes --json tag_name
+{"tag_name":"v1.0.0"}
+-> ok
+
+$ gea release delete v1.0.0 --yes --jq .id
+3
+-> ok
+
+$ gea release delete-asset v1.0.0 checksums.txt --yes
+Deleted asset "checksums.txt" from v1.0.0
+-> ok
+
+$ gea release delete-asset v1.0.0 checksums.txt --yes --json id,name
+{"id":12,"name":"checksums.txt"}
+-> ok
+
+$ gea release delete-asset v1.0.0 checksums.txt --yes --jq .size
+64
+-> ok
+
+$ gea release delete-asset v1.0.0 checksums.txt --json
+browser_download_url
+created_at
+download_count
+id
+name
+size
+uuid
+-> ok
+
+$ gea release upload v1.0.0 [tmp]/notes.txt
+Uploaded notes.txt (5 B)
+-> ok
+
+$ gea release upload v1.0.0 [tmp]/notes.txt --json name,size
+[{"name":"notes.txt","size":5}]
+-> ok
+
+$ gea release upload v1.0.0 [tmp]/notes.txt --jq .[].name
+notes.txt
+-> ok
+
+$ gea release upload v1.0.0 [tmp]/notes.txt --json
+browser_download_url
+created_at
+download_count
+id
+name
+size
+uuid
+-> ok
+
+$ gea release download v1.0.0 -D [tmp]/all
+Downloaded [tmp]/all/gea-x86_64.tar.gz (7 B)
+Downloaded [tmp]/all/checksums.txt (9 B)
+-> ok
+
+$ gea release download v1.0.0 -D [tmp]/one -p *.txt --json id
+-> ok
+
+$ gea release download v1.0.0 -D [tmp]/all --skip-existing
+-> ok
+
+$ gea release download v1.0.0 -D [tmp]/both --jq .
+-> ok
+
+$ gea release download v0.1.0
+-> ok
+
+$ gea release download v1.0.0 -A tar.gz -O -
+ARCHIVE
+-> ok

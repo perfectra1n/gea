@@ -585,3 +585,74 @@ mod tests {
         assert_eq!(fake.call_count(), 0);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const MILESTONES: &str = r#"[
+        {"id": 7, "title": "1.0", "state": "open", "open_issues": 2, "closed_issues": 3,
+         "due_on": "2026-12-31T00:00:00Z", "description": "first stable release"},
+        {"id": 8, "title": "2.0", "state": "open", "open_issues": 0, "closed_issues": 0}
+    ]"#;
+    const ONE: &str = r#"{"id": 7, "title": "1.0", "state": "closed", "open_issues": 2,
+        "closed_issues": 3, "due_on": "2026-12-31T00:00:00Z"}"#;
+    const ISSUES: &str = r#"[{"id": 942, "number": 42, "title": "It broke", "state": "open",
+        "labels": [{"id": 4, "name": "bug", "color": "e11d21"}]}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/milestones", t::one_page(MILESTONES));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/milestones", t::one_page("[]"));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/milestones", Canned::json(201, ONE));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/milestones/7", Canned::json(200, ONE));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/milestones/7", t::empty());
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", |call| {
+            match call.query_param("milestones").as_deref() {
+                Some("1.0") => t::one_page(ISSUES),
+                _ => t::one_page("[]"),
+            }
+        });
+
+        let runs: [&[&str]; 26] = [
+            &["milestone", "list"],
+            &["milestone", "list", "--json", "title,open_issues"],
+            &["milestone", "list", "--jq", ".[].title"],
+            &["milestone", "list", "--json"],
+            &["milestone", "list", "-R", "o/empty"],
+            &["milestone", "list", "-R", "o/empty", "--json", "title"],
+            &["milestone", "create", "1.0"],
+            &["milestone", "create", "1.0", "--json", "id,title"],
+            &["milestone", "create", "1.0", "--jq", ".due_on"],
+            &["milestone", "edit", "1.0", "--description", "x"],
+            &["milestone", "edit", "1.0", "--description", "x", "--json", "state"],
+            &["milestone", "close", "1.0"],
+            &["milestone", "close", "1.0", "--json", "state"],
+            &["milestone", "close", "1.0", "--jq", ".state"],
+            &["milestone", "reopen", "1.0"],
+            &["milestone", "reopen", "1.0", "--json", "title"],
+            &["milestone", "delete", "1.0", "--yes"],
+            &["milestone", "delete", "1.0", "--yes", "--json", "title"],
+            &["milestone", "delete", "1.0", "--yes", "--jq", ".id"],
+            &["milestone", "delete", "1.0", "--json"],
+            &["milestone", "issues", "1.0"],
+            &["milestone", "issues", "1.0", "--json", "number,title"],
+            &["milestone", "issues", "1.0", "--jq", ".[].number"],
+            &["milestone", "issues", "1.0", "--json"],
+            &["milestone", "issues", "2.0"],
+            &["milestone", "issues", "2.0", "--json", "number"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
