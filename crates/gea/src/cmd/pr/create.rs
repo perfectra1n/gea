@@ -65,6 +65,7 @@ use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions
 use super::common;
 use crate::args::{StateFilter, UserArg, resolve_users};
 
+use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -478,7 +479,9 @@ async fn classic(
     let resolve_labels = support::resolve::label_ids(api, slug, &args.label);
     let resolve_milestone = async {
         match &args.milestone {
-            Some(title) => common::milestone_id(api, slug, title).await.map(Some),
+            Some(title) => {
+                support::resolve::milestone_id(api, slug, title, IdFallback::Accept).await.map(Some)
+            }
             None => Ok(None),
         }
     };
@@ -486,7 +489,7 @@ async fn classic(
     body.assignees = Some(resolved.0?);
     body.labels = Some(resolved.1?.into_iter().map(LabelId::get).collect());
     if let Some(id) = resolved.2? {
-        body.milestone = Some(id);
+        body.milestone = Some(id.get());
     }
 
     api.repo().create_pull_request(&slug.owner, &slug.name, &body).await

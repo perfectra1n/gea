@@ -7,7 +7,7 @@
 //! What this adds over `gea raw`, which reaches the same routes: **everything is named by
 //! title.** Gitea's project routes are all `/projects/{id}/{columnID}`, and nobody knows that
 //! a board called `Roadmap` is id 3 or that its `Done` column is id 12. The same reasoning put
-//! `milestone_by_title` behind `gea milestone`, and the same corollary applies — an ambiguous
+//! `support::resolve::milestone` behind `gea milestone`, and the same corollary applies — an ambiguous
 //! title is refused with the matches listed, never guessed, because Gitea is perfectly happy
 //! to hold two boards called `Roadmap`.
 //!

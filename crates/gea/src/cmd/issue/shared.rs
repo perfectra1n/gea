@@ -54,7 +54,6 @@ use std::io::{self, Write};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-use futures::StreamExt;
 use gitea_client::Api;
 use gitea_client::meta_types::FieldSpec as GenSpec;
 use gitea_core::error::{Resource, Result};
@@ -614,51 +613,6 @@ pub async fn patch_label(
         ),
     };
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
-}
-
-/// Resolve a milestone **title** to its id.
-///
-/// `-m/--milestone` is by title in every porcelain command, by the conventions, because a
-/// milestone id is not something a human has. Both open and closed milestones are searched:
-/// closing a milestone must not stop `gea issue list -m 1.0` from working.
-///
-/// **Two milestones may share a title.** Gitea does not enforce uniqueness — creating `1.0`
-/// twice succeeds and yields two ids — so an ambiguous title is refused rather than resolved to
-/// whichever one the server listed first. Silently picking one is the same class of bug as
-/// confusing an `IssueIndex` with an `IssueId`: it succeeds, and it operates on the wrong object.
-pub async fn milestone_by_title(cx: &Cx, title: &str) -> Result<Milestone> {
-    let q = gitea_client::query::IssueGetMilestonesListQuery::default().with_state("all");
-    let mut stream = cx.api.issue().get_milestones_list(cx.owner()?, cx.name()?, &q);
-    let mut hits: Vec<Milestone> = Vec::new();
-    let mut titles: Vec<String> = Vec::new();
-    while let Some(item) = stream.next().await {
-        let m = item?;
-        if m.title.eq_ignore_ascii_case(title) {
-            hits.push(m);
-        } else {
-            titles.push(m.title);
-        }
-    }
-    match hits.len() {
-        1 => Ok(hits.remove(0)),
-        0 => {
-            titles.sort();
-            // `Usage`, for the reason given on `label_missing`: this is a name the user typed
-            // that does not exist, discovered locally, and the list of what does exist is the
-            // useful part.
-            Err(support::usage(format!(
-                "{} has no milestone titled {title:?}; it has: {}",
-                cx.repo()?,
-                if titles.is_empty() { "none".to_owned() } else { titles.join(", ") }
-            )))
-        }
-        n => Err(support::usage(format!(
-            "{} has {n} milestones titled {title:?} (ids {}); Gitea does not require titles to \
-             be unique, so rename or delete one — gea will not guess which you meant",
-            cx.repo()?,
-            hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")
-        ))),
-    }
 }
 
 /// A release by tag, with a message that says which tag when there is none.

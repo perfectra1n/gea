@@ -313,44 +313,6 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     out
 }
 
-/// Turn a `-m/--milestone` title into the id the API wants, refusing a title two milestones share.
-pub async fn milestone_id(api: &Api, slug: &RepoSlug, title: &str) -> Result<i64> {
-    // A number is accepted as itself: somebody who already has the id should not be forced to look
-    // up a title for it.
-    if let Ok(id) = title.parse::<i64>() {
-        return Ok(id);
-    }
-    let query = gitea_client::query::IssueGetMilestonesListQuery::default()
-        .with_state(StateFilter::All.as_query());
-    let mut stream = api.issue().get_milestones_list(&slug.owner, &slug.name, &query);
-    let mut hits: Vec<i64> = Vec::new();
-    let mut titles: Vec<String> = Vec::new();
-    while let Some(item) = stream.next().await {
-        let m = item?;
-        if m.title.eq_ignore_ascii_case(title) {
-            hits.push(m.id.get());
-        } else {
-            titles.push(m.title);
-        }
-    }
-    match hits.as_slice() {
-        [id] => Ok(*id),
-        [] => Err(usage(format!(
-            "{slug} has no milestone called {title:?}.\nit has: {}",
-            if titles.is_empty() { "none at all".to_owned() } else { titles.join(", ") }
-        ))),
-        // Gitea does not require titles to be unique. Guessing attaches the wrong milestone and
-        // reports success, so refuse, and name the ids: `-m <id>` is the way to pick one.
-        many => Err(usage(format!(
-            "{slug} has {} milestones titled {title:?} (ids {}); Gitea does not require titles \
-             to be unique, so pass one of the ids with -m <id>, or rename or delete one — gea \
-             will not guess which you meant",
-            many.len(),
-            many.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
-        ))),
-    }
-}
-
 /// Do not print the human view when `--json`/`--jq`/`--template` asked for machine output.
 pub fn emit_or(
     rt: &Runtime,
@@ -419,26 +381,6 @@ mod tests {
         forked.head.as_mut().expect("head").label = "contributor:feature".to_owned();
         assert!(head_matches(&forked, "feature"));
         assert!(!head_matches(&forked, "other"));
-    }
-
-    /// Bug this prevents: `pr create/edit -m 1.0` attaching whichever of two milestones called
-    /// `1.0` the server listed first. Gitea does not require titles to be unique, so a guess
-    /// attaches the wrong milestone and reports success.
-    #[tokio::test]
-    async fn two_milestones_with_one_title_are_refused_rather_than_guessed() {
-        use crate::cmd::support::testing;
-        let fake =
-            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/milestones", |c| {
-                testing::paged(c, r#"[{"id":7,"title":"1.0"},{"id":8,"title":"1.0"}]"#)
-            });
-        let api = testing::api(std::sync::Arc::new(fake));
-        let err = milestone_id(&api, &RepoSlug::new("o", "r"), "1.0").await.unwrap_err();
-        assert_eq!(err.exit_code(), 2, "{err}");
-        let message = err.to_string();
-        assert!(message.contains("ids 7, 8"), "{message}");
-
-        // A number is still taken as the id itself, which is the way out of the ambiguity.
-        assert_eq!(milestone_id(&api, &RepoSlug::new("o", "r"), "8").await.unwrap(), 8);
     }
 
     /// The draft-is-a-title-prefix rule, in both directions. Getting `strip_wip` wrong leaves a

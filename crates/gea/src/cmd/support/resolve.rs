@@ -10,14 +10,15 @@
 
 use std::fmt;
 
-use futures::StreamExt;
+use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::LabelId;
-use gitea_model::Label;
+use gitea_core::types::ids::{LabelId, MilestoneId};
+use gitea_model::{Label, Milestone};
 
 use super::usage;
+use crate::args::StateFilter;
 
 /// How a typed name is matched against what exists. Each caller states its rule; nothing is
 /// guessed.
@@ -108,6 +109,10 @@ pub struct Noun {
 /// A repository's or organization's label, called by its name.
 pub const LABEL: Noun = Noun { one: "label", many: "labels", called: "named", keys: "names" };
 
+/// A repository's milestone, called by its title.
+pub const MILESTONE: Noun =
+    Noun { one: "milestone", many: "milestones", called: "titled", keys: "titles" };
+
 impl<T> Miss<'_, T> {
     /// The convention's refusal (`docs/porcelain-conventions.md`): a `Usage` error naming
     /// `place` and, when nothing matched, every name there is, sorted.
@@ -171,24 +176,16 @@ impl fmt::Display for LabelScope {
 
 /// Every label in a scope, following pagination to the end.
 pub async fn labels(api: &Api, scope: &LabelScope) -> Result<Vec<Label>> {
-    let mut out = Vec::new();
     match scope {
         LabelScope::Repo(slug) => {
             let q = gitea_client::query::IssueListLabelsQuery::default();
-            let mut stream = api.issue().list_labels(&slug.owner, &slug.name, &q);
-            while let Some(item) = stream.next().await {
-                out.push(item?);
-            }
+            api.issue().list_labels(&slug.owner, &slug.name, &q).try_collect().await
         }
         LabelScope::Org(org) => {
             let q = gitea_client::query::OrgListLabelsQuery::default();
-            let mut stream = api.org().list_labels(org, &q);
-            while let Some(item) = stream.next().await {
-                out.push(item?);
-            }
+            api.org().list_labels(org, &q).try_collect().await
         }
     }
-    Ok(out)
 }
 
 /// The label of `scope` called `name`, ignoring case: label names are display strings, and
@@ -250,6 +247,82 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
 
 fn label_name(label: &Label) -> &str {
     &label.name
+}
+
+// ------------------------------------------------------------------------------- milestones
+
+/// Whether a `-m/--milestone` that is a number is taken as the milestone's id.
+///
+/// Only `gea pr` does, as it always has: somebody who already has the id should not be forced
+/// to look up a title for it. Everywhere else a milestone is named by title, so that `-m 2024`
+/// means the milestone titled `2024`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdFallback {
+    /// A number is the id, unchecked; anything else is a title.
+    Accept,
+    /// Always a title.
+    Refuse,
+}
+
+/// Every milestone of `slug`, open and closed: closing a milestone must not stop
+/// `gea issue list -m 1.0` from working.
+async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
+    let q = gitea_client::query::IssueGetMilestonesListQuery::default()
+        .with_state(StateFilter::All.as_query());
+    api.issue().get_milestones_list(&slug.owner, &slug.name, &q).try_collect().await
+}
+
+/// The milestone of `slug` titled `title`, ignoring case.
+///
+/// **Two milestones may share a title.** Gitea does not enforce uniqueness — creating `1.0`
+/// twice succeeds and yields two ids — so an ambiguous title is refused rather than resolved to
+/// whichever one the server listed first. Silently picking one is the same class of bug as
+/// confusing an `IssueIndex` with an `IssueId`: it succeeds, and it operates on the wrong
+/// object.
+pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milestone> {
+    let all = milestones(api, slug).await?;
+    pick(&all, title, milestone_title, Matching::IgnoreCase)
+        .cloned()
+        .map_err(|miss| miss.into_error(MILESTONE, title, slug, |m| m.id.to_string()))
+}
+
+/// The id a `-m/--milestone` names: [`milestone`]'s, or under [`IdFallback::Accept`] the
+/// number itself. An ambiguous title is refused either way.
+pub async fn milestone_id(
+    api: &Api,
+    slug: &RepoSlug,
+    title: &str,
+    ids: IdFallback,
+) -> Result<MilestoneId> {
+    match ids {
+        IdFallback::Refuse => Ok(milestone(api, slug, title).await?.id),
+        IdFallback::Accept => {
+            if let Ok(id) = title.parse::<i64>() {
+                return Ok(MilestoneId::new(id));
+            }
+            let all = milestones(api, slug).await?;
+            pick(&all, title, milestone_title, Matching::IgnoreCase).map(|m| m.id).map_err(|miss| {
+                match miss {
+                    Miss::None { known } => usage(format!(
+                        "{slug} has no milestone called {title:?}.\nit has: {}",
+                        if known.is_empty() { "none at all".to_owned() } else { known.join(", ") }
+                    )),
+                    // Naming the ids is the way out here: `-m <id>` picks one.
+                    Miss::Ambiguous { hits } => usage(format!(
+                        "{slug} has {} milestones titled {title:?} (ids {}); Gitea does not \
+                         require titles to be unique, so pass one of the ids with -m <id>, or \
+                         rename or delete one — gea will not guess which you meant",
+                        hits.len(),
+                        hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")
+                    )),
+                }
+            })
+        }
+    }
+}
+
+fn milestone_title(milestone: &Milestone) -> &str {
+    &milestone.title
 }
 
 #[cfg(test)]
@@ -403,5 +476,57 @@ mod tests {
                 .contains(r#"o/r has no label named "nope"; it has: Bug, bug, dup, dup, org-only"#),
             "{err}"
         );
+    }
+
+    // --------------------------------------------------------------------------- milestones
+
+    fn two_milestones_titled_one_point_oh() -> gitea_client::Api {
+        use crate::cmd::support::testing;
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/milestones", |c| {
+                testing::paged(
+                    c,
+                    r#"[{"id":7,"title":"1.0"},{"id":8,"title":"1.0"},{"id":9,"title":"2.0"}]"#,
+                )
+            });
+        testing::api(std::sync::Arc::new(fake))
+    }
+
+    /// Bug this prevents: `pr create/edit -m 1.0` attaching whichever of two milestones called
+    /// `1.0` the server listed first. Gitea does not require titles to be unique, so a guess
+    /// attaches the wrong milestone and reports success.
+    #[tokio::test]
+    async fn two_milestones_with_one_title_are_refused_rather_than_guessed() {
+        let api = two_milestones_titled_one_point_oh();
+        let slug = RepoSlug::new("o", "r");
+        for ids in [IdFallback::Accept, IdFallback::Refuse] {
+            let err = milestone_id(&api, &slug, "1.0", ids).await.unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{err}");
+            assert!(err.to_string().contains("ids 7, 8"), "{err}");
+        }
+        let err = milestone(&api, &slug, "1.0").await.unwrap_err();
+        assert!(
+            err.to_string().contains(r#"o/r has 2 milestones titled "1.0" (ids 7, 8)"#),
+            "{err}"
+        );
+
+        // `gea pr` takes a number as the id itself, which is the way out of the ambiguity.
+        assert_eq!(
+            milestone_id(&api, &slug, "8", IdFallback::Accept).await.unwrap(),
+            MilestoneId::new(8)
+        );
+        assert!(milestone_id(&api, &slug, "8", IdFallback::Refuse).await.is_err());
+        assert_eq!(milestone(&api, &slug, "2.0").await.unwrap().id, MilestoneId::new(9));
+    }
+
+    /// Each caller keeps its own wording for a title nothing has.
+    #[tokio::test]
+    async fn a_missing_title_lists_the_titles_there_are() {
+        let api = two_milestones_titled_one_point_oh();
+        let slug = RepoSlug::new("o", "r");
+        let err = milestone(&api, &slug, "3.0").await.unwrap_err();
+        assert_eq!(err.to_string(), r#"o/r has no milestone titled "3.0"; it has: 1.0, 1.0, 2.0"#);
+        let err = milestone_id(&api, &slug, "3.0", IdFallback::Accept).await.unwrap_err();
+        assert_eq!(err.to_string(), "o/r has no milestone called \"3.0\".\nit has: 1.0, 1.0, 2.0");
     }
 }

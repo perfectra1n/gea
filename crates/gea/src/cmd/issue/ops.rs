@@ -35,6 +35,7 @@ use super::{
     Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
     PinArgs, TargetArgs, ViewArgs,
 };
+use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, Compare, SetEdit, usage};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -188,7 +189,11 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     let resolve_labels = support::resolve::label_ids(&cx.api, cx.repo()?, &draft.labels);
     let resolve_milestone = async {
         match &draft.milestone {
-            Some(title) => shared::milestone_by_title(cx, title).await.map(Some),
+            Some(title) => {
+                support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                    .await
+                    .map(Some)
+            }
             None => Ok(None),
         }
     };
@@ -206,7 +211,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         ..gitea_model::CreateIssueOption::default()
     };
     if let Some(m) = &milestone {
-        body.milestone = Some(m.id.get());
+        body.milestone = Some(m.get());
     }
 
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
@@ -583,7 +588,11 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     }
 
     if let Some(title) = &a.milestone {
-        patch.milestone = Some(shared::milestone_by_title(cx, title).await?.id.get());
+        patch.milestone = Some(
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get(),
+        );
     }
     if a.remove_milestone {
         // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the

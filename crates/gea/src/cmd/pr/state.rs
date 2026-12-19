@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, BodyOpts, Compare, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -340,7 +341,11 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             match &args.milestone {
                 None => Ok(None),
                 Some(title) if title.trim().is_empty() => Ok(Some(0)),
-                Some(title) => common::milestone_id(&api, &found.slug, title).await.map(Some),
+                Some(title) => {
+                    support::resolve::milestone_id(&api, &found.slug, title, IdFallback::Accept)
+                        .await
+                        .map(|id| Some(id.get()))
+                }
             }
         };
         let resolve_labels = async {

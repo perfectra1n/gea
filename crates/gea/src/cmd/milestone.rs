@@ -5,7 +5,7 @@
 //! milestone called `1.0` is id 7. `list --state all` is searched, so closing a milestone does
 //! not make it unreachable, and an *ambiguous* title is refused rather than guessed —
 //! Gitea happily allows two milestones called `1.0`, which real testing turned up. See
-//! `crate::cmd::issue::shared::milestone_by_title`.
+//! `crate::cmd::support::resolve::milestone`.
 //!
 //! `issues` is the other reason this group exists: it is `issue list -m <title>` with the
 //! milestone's own progress counters in the banner, which is the question people actually ask
@@ -255,13 +255,13 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
         ));
     }
 
-    let existing = shared::milestone_by_title(cx, &a.target.title).await?;
+    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
     let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
     emit(cx, &milestone, "Updated")
 }
 
 async fn set_state(cx: &Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
-    let existing = shared::milestone_by_title(cx, &a.title).await?;
+    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.title).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
     // `title:""`, which Gitea rejects outright.
     let patch = MilestonePatch { state: Some(state), ..MilestonePatch::default() };
@@ -274,7 +274,7 @@ async fn set_state(cx: &Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
 }
 
 async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
-    let existing = shared::milestone_by_title(cx, &a.target.title).await?;
+    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
     cx.confirm(
         &format!(
             "Delete milestone {:?} from {} ({} open, {} closed issue(s) lose it)",
@@ -297,7 +297,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
 async fn issues(cx: &Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()> {
     // Resolved first, so a mistyped title is "no milestone titled …, it has: …" rather than an
     // empty list that looks like a finished milestone.
-    let milestone = shared::milestone_by_title(cx, &a.target.title).await?;
+    let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
 
     // `type=issues` for the same reason as `gea issue list`: this endpoint answers with pull
     // requests too. `milestones` takes the title; the id would also work, but the title is what
