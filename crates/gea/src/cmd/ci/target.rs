@@ -128,8 +128,9 @@ pub(crate) struct Resolved {
     /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
     /// as the user gave it, or `None` for "here", which must stay implicit.
     pub selector: Option<String>,
-    /// The host the runs live on when it is not the one a bare `-R owner/name` reaches
-    /// ([`Runtime::elsewhere`]): a follow-up command that carries `-R` names it.
+    /// The host the runs live on, as saved, when it is not the one a bare `-R owner/name`
+    /// reaches or `--host` named it ([`Runtime::elsewhere`]): a follow-up command that carries
+    /// `-R` names it with `--host`.
     pub elsewhere: Option<HostKey>,
 }
 

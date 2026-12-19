@@ -219,25 +219,41 @@ fn hints_name_the_target_and_carry_an_explicit_repo() {
 }
 
 /// Bug this prevents: `gea ci status -R o/r --host other.example` printing `gea ci logs -R o/r`
-/// as its next command and advice, which from anywhere else reaches `o/r` on the default host.
-/// The `-R` a `gea ci` hint carries names the host whenever the command talks to another, as a
-/// `gea run view` hint's does; one rule decides both.
+/// as its next command and advice, which from anywhere else reaches `o/r` on the default host,
+/// and then `-R other.example/gitea/o/r` for a subpath install, which `-R` reads as the
+/// repository `gitea/o` plus a path. A `gea ci` hint names the host with `--host`, as saved, and
+/// the repository with `-R owner/name`, whenever the command talks to another host or `--host`
+/// named it, as a `gea run view` hint does; one rule decides both.
 #[test]
 fn a_carried_repo_names_the_host_when_it_is_not_the_default() {
     let runs = [run(1, "ci.yml", "completed", "failure")];
     let views = red_views(&runs);
-    let other = gitea_core::config::HostKey::parse("other.example:3000").unwrap();
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
     let here = GlobalOpts::default();
+    let hosted = GlobalOpts { host: Some("Other.Example:3000".into()), ..GlobalOpts::default() };
     let url = "https://other.example:3000/o/r/pulls/7";
-    for (target, globals, want) in [
-        (Some("main"), &flagged, "gea ci logs main -R other.example:3000/o/r"),
-        (None, &flagged, "gea ci logs -R other.example:3000/o/r"),
-        (Some("main"), &here, "gea ci logs main"),
-        (Some(url), &flagged, &*format!("gea ci logs {url}")),
+    for (host, target, globals, want) in [
+        (
+            "other.example:3000",
+            Some("main"),
+            &flagged,
+            "gea ci logs main --host other.example:3000 -R o/r",
+        ),
+        ("other.example:3000", None, &flagged, "gea ci logs --host other.example:3000 -R o/r"),
+        ("other.example:3000", Some("main"), &here, "gea ci logs main"),
+        ("other.example:3000", Some(url), &flagged, &*format!("gea ci logs {url}")),
+        // `--host` inside a checkout of another host: without it, the hint reaches the checkout's.
+        ("other.example:3000", None, &hosted, "gea ci logs --host other.example:3000 -R o/r"),
+        (
+            "h.example/gitea",
+            Some("main"),
+            &flagged,
+            "gea ci logs main --host h.example/gitea -R o/r",
+        ),
     ] {
-        let r = Resolved { elsewhere: Some(other.clone()), ..resolved(target) };
-        assert_eq!(hint("logs", &r, globals), want, "{target:?}");
+        let saved = gitea_core::config::HostKey::parse(host).unwrap();
+        let r = Resolved { elsewhere: Some(saved), ..resolved(target) };
+        assert_eq!(hint("logs", &r, globals), want, "{host} {target:?}");
         let out =
             rendered(&view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci)).unwrap_err());
         assert!(out.contains(&format!("1. {want}  (")), "{target:?}:\n{out}");
@@ -1173,6 +1189,8 @@ fn logs_names_run_view_with_the_repository_it_was_given() {
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
     let plain = GlobalOpts::default();
     let other = gitea_core::config::HostKey::parse("other.example:3000").unwrap();
+    let subpath = gitea_core::config::HostKey::parse("h.example/gitea").unwrap();
+    let hosted = GlobalOpts { host: Some("other.example:3000".into()), ..GlobalOpts::default() };
     let url = Some("https://h/o/r/pulls/1");
     for (target, globals, elsewhere, want) in [
         (None, &flagged, None, "`gea run view 8 -R o/r`"),
@@ -1180,8 +1198,11 @@ fn logs_names_run_view_with_the_repository_it_was_given() {
         (None, &plain, Some(&other), "`gea run view 8`"),
         (url, &flagged, None, "`gea run view 8 -R o/r`"),
         (url, &plain, None, "`gea run view 8 -R o/r`"),
-        (url, &plain, Some(&other), "`gea run view 8 -R other.example:3000/o/r`"),
-        (None, &flagged, Some(&other), "`gea run view 8 -R other.example:3000/o/r`"),
+        (url, &plain, Some(&other), "`gea run view 8 --host other.example:3000 -R o/r`"),
+        (None, &flagged, Some(&other), "`gea run view 8 --host other.example:3000 -R o/r`"),
+        (None, &plain, Some(&subpath), "`gea run view 8`"),
+        (None, &flagged, Some(&subpath), "`gea run view 8 --host h.example/gitea -R o/r`"),
+        (None, &hosted, Some(&other), "`gea run view 8 --host other.example:3000 -R o/r`"),
     ] {
         let resolved = Resolved { elsewhere: elsewhere.cloned(), ..resolved(target) };
         let repo = repo_flag(&resolved, globals, FollowUp::Run);

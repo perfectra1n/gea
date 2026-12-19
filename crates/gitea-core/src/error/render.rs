@@ -589,10 +589,25 @@ pub fn ci_args(target: Option<&str>, repo: Option<&RepoRef>) -> String {
         out.push(' ');
         out.push_str(&crate::dry_run::shell_word(&t));
     }
-    if let Some(r) = repo {
-        out.push_str(&format!(" -R {}", crate::dry_run::shell_word(&r.to_string())));
-    }
+    out.push_str(&repo_args(repo));
     out
+}
+
+/// ` [--host <host>] -R owner/name`, how a `gea ci` or `gea run` command a hint or an advice names
+/// reaches `repo`: the host, when it has one, in `--host`, as `hosts.toml` saves it, which selects
+/// it exactly, and never folded into `-R host/owner/name`, which `-R` reads otherwise for a
+/// subpath install (`h.example/gitea/o/r` is the repository `gitea/o` on `h.example`). Each word
+/// quoted where a shell would split it; empty for `None`.
+///
+/// The one rendering of such a repository, for [`ci_args`] and for `gea ci logs`'s
+/// `gea run view` hint.
+pub fn repo_args(repo: Option<&RepoRef>) -> String {
+    let Some(r) = repo else { return String::new() };
+    let word = crate::dry_run::shell_word;
+    match &r.host {
+        Some(h) => format!(" --host {} -R {}", word(h), word(&r.slug.to_string())),
+        None => format!(" -R {}", word(&r.slug.to_string())),
+    }
 }
 
 /// One `failed:` fact for [`ErrorKind::CiFailed`]: `ci.yml (run 6442): failure — jobs: a, b — url`.
@@ -3818,5 +3833,23 @@ mod tests {
             },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: a `gea ci` advice naming another host's repository as
+    /// `-R host/owner/name`, which for a subpath install (`h.example/gitea`) `-R` reads as the
+    /// repository `gitea/o` on `h.example`. The host goes in `--host`, as saved and quoted for a
+    /// shell, and the repository in `-R owner/name`.
+    #[test]
+    fn ci_args_name_another_host_with_host() {
+        let slug = RepoSlug::new("o", "r");
+        let on = |host: Option<&str>| RepoRef { host: host.map(str::to_owned), slug: slug.clone() };
+        for (repo, want) in [
+            (None, " main"),
+            (Some(on(None)), " main -R o/r"),
+            (Some(on(Some("h.example/gitea"))), " main --host h.example/gitea -R o/r"),
+            (Some(on(Some("bücher.example:3000"))), " main --host 'bücher.example:3000' -R o/r"),
+        ] {
+            assert_eq!(ci_args(Some("main"), repo.as_ref()), want, "{repo:?}");
+        }
     }
 }

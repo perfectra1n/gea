@@ -135,9 +135,7 @@ pub(super) fn nothing_to_print(
         format!("the runs for {sha} have no jobs yet")
     } else if let Some(r) = selected.iter().find(|r| r.verdict().fails()) {
         let (workflow, id) = (workflow_file(&r.path), r.id);
-        let scope =
-            repo.map(|r| format!(" -R {}", gitea_core::dry_run::shell_word(&r.to_string())));
-        let view = format!("gea run view {id}{}", scope.unwrap_or_default());
+        let view = format!("gea run view {id}{}", gitea_core::error::render::repo_args(repo));
         match r.verdict() {
             Verdict::Unreadable => format!(
                 "{workflow} (run {id}) {}, and no job in it failed; `{view}` shows why",

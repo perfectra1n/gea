@@ -280,14 +280,16 @@ pub(crate) enum FollowUp {
 /// The repository a follow-up command must name with `-R`, or `None` when it reaches the same
 /// one without.
 ///
-/// `-R` is carried over when the user gave it, so the command runs as printed from wherever the
-/// user is — one that only works inside the checkout is not "the exact next command". With no
-/// `-R` the repository came from the checkout, where a `gea ci` command will run again; a target
-/// written as a URL names its repository, so a `gea ci` command leaves `-R` off, while a
-/// `gea run` command, whose run id names none, carries the repository the URL named.
+/// `-R` is carried over when the user gave it, or `--host`, so the command runs as printed from
+/// wherever the user is — one that only works inside the checkout is not "the exact next
+/// command", and one that drops `--host` reaches the checkout's host there. With neither, the
+/// repository came from the checkout, where a `gea ci` command will run again; a target written
+/// as a URL names its repository, so a `gea ci` command leaves `-R` off, while a `gea run`
+/// command, whose run id names none, carries the repository the URL named.
 ///
-/// The value names the host, `host/owner/name`, whenever the command talks to another than a
-/// bare `-R owner/name` would reach ([`Resolved::elsewhere`]).
+/// The value names the host whenever the command talks to another than a bare `-R owner/name`
+/// would reach, or `--host` named it ([`Resolved::elsewhere`]); it is printed as
+/// `--host <saved name> -R owner/name` ([`repo_args`](gitea_core::error::render::repo_args)).
 ///
 /// The one source of this decision. [`hint`] prints it; the `gea ci` error variants carry it as
 /// their `repo`, which `gitea-core` renders as `-R` whenever it is set.
@@ -297,9 +299,10 @@ pub(crate) fn repo_flag(
     follow_up: FollowUp,
 ) -> Option<RepoRef> {
     let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
+    let named = globals.repo.is_some() || globals.host.is_some();
     let carried = match follow_up {
-        FollowUp::Ci => globals.repo.is_some() && !is_url,
-        FollowUp::Run => globals.repo.is_some() || is_url,
+        FollowUp::Ci => named && !is_url,
+        FollowUp::Run => named || is_url,
     };
     carried.then(|| RepoRef {
         host: resolved.elsewhere.as_ref().map(ToString::to_string),
