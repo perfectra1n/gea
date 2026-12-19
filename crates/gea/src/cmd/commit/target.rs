@@ -18,7 +18,7 @@
 use gitea_client::Api;
 use gitea_core::context::git::GitCtx;
 use gitea_core::error::{Resource, Result};
-use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
+use gitea_core::types::{CommitSha, RepoSlug};
 
 use crate::args::RevArg;
 use crate::cmd::support::resolve::{self, Here};
@@ -142,12 +142,13 @@ async fn on_server(api: &Api, slug: &RepoSlug, sha: CommitSha) -> Result<CommitS
 /// `run watch --expect-head`).
 ///
 /// * A whole id (40 or 64 hex digits) is used as typed: no request.
-/// * A short id (hex with a letter in it, see [`AbbrevSha::looks_like`]) goes through
-///   [`resolve::expand_sha`]: the checkout first, the server second, and the answer must start
-///   with what was typed.
-/// * Anything else is a revision: `git rev-parse --verify <rev>^{commit}` in the checkout when
+/// * Anything else is looked up: `git rev-parse --verify <rev>^{commit}` in the checkout when
 ///   `git` is given (so `HEAD` means the commit on screen), else — or when the checkout does not
 ///   know it — the server's commit lookup, which takes branch and tag names too.
+/// * A value of 4 to 39 hex digits (`f36d`, `1234567`) is taken for a short commit id, and the
+///   answer, from either source, must **start with what was typed**: both lookups also resolve
+///   ref names, and a branch called `cafe` answering with its tip would otherwise pass for
+///   commit `cafe…`. Such a branch is reached as `refs/heads/cafe`.
 ///
 /// Pass `git` only when the repository is the checkout's ([`resolve::from_checkout`]).
 pub async fn revision(
@@ -160,22 +161,29 @@ pub async fn revision(
     if let Ok(full) = typed.parse::<CommitSha>() {
         return Ok(full);
     }
-    if AbbrevSha::looks_like(typed)
-        && let Ok(short) = typed.parse::<AbbrevSha>()
-    {
-        return resolve::expand_sha(git, api, slug, &short).await;
-    }
+    let short = short_sha(typed);
+    let accept = |full: CommitSha| match &short {
+        Some(prefix) => full.as_str().starts_with(prefix.as_str()).then_some(full),
+        None => Some(full),
+    };
     if let Some(git) = git
         && git.git_dir()?.is_some()
     {
         let out = git.try_run(&["rev-parse", "--verify", &format!("{typed}^{{commit}}")])?;
         if out.ok
-            && let Ok(full) = out.stdout.parse::<CommitSha>()
+            && let Some(full) = out.stdout.parse::<CommitSha>().ok().and_then(accept)
         {
             return Ok(full);
         }
     }
-    resolve::commit_of(api, slug, rev).await
+    let found = resolve::commit_of(api, slug, rev).await?;
+    accept(found).ok_or_else(|| not_found(Resource::Commit, rev, slug))
+}
+
+/// `typed`, lowercased, when it could be a short commit id: 4 to 39 hex digits.
+fn short_sha(typed: &str) -> Option<String> {
+    ((4..=39).contains(&typed.len()) && typed.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| typed.to_ascii_lowercase())
 }
 
 /// The commit's web page, which is where `-w` goes for a single commit.
@@ -275,6 +283,41 @@ mod tests {
         assert_eq!(sha.as_str(), SHA);
         assert!(git.command_lines().is_empty());
         assert_eq!(fake.call_count(), 0);
+    }
+
+    /// An all-digit or very short hex value is a candidate short id too, and the server's answer
+    /// must start with it — `1234` naming a branch whose tip is another commit is not a match.
+    #[tokio::test]
+    async fn every_short_hex_value_is_prefix_checked() {
+        let answer = |typed: &str| {
+            Arc::new(on(
+                testing::transport(),
+                "GET",
+                &format!("/api/v1/repos/o/r/git/commits/{typed}"),
+                Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
+            ))
+        };
+        for (typed, ok) in [("f36d", true), ("F36D1A7", true), ("1234", false), ("1234567", false)]
+        {
+            let got =
+                revision(None, &testing::api(answer(typed)), &RepoSlug::new("o", "r"), &rev(typed))
+                    .await;
+            assert_eq!(got.is_ok(), ok, "{typed}: {got:?}");
+            if let Err(e) = got {
+                assert_eq!(e.exit_code(), 5, "{typed}");
+            }
+        }
+        // In a checkout too: a local answer that does not start with it is not this commit.
+        let git =
+            FakeGit::repo().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
+        let got = revision(
+            Some(&git),
+            &testing::api(answer("1234")),
+            &RepoSlug::new("o", "r"),
+            &rev("1234"),
+        )
+        .await;
+        assert_eq!(got.unwrap_err().exit_code(), 5);
     }
 
     /// A revision nothing has is "commit X not found" (exit 5), not a bare 404.
