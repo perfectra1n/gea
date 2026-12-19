@@ -1149,9 +1149,38 @@ pub(crate) fn outcome<'a>(status: &'a str, conclusion: &'a str) -> &'a str {
     if conclusion.is_empty() { status } else { conclusion }
 }
 
-/// `ci.yml` from the run's `path`, which Gitea spells `<workflow file>@<ref>`.
+/// A run's `path`, which Gitea spells `<workflow file>@<ref>`, in its two parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkflowPath<'a> {
+    /// The workflow file: `ci.yml`, `deploy@prod.yml`.
+    pub file: &'a str,
+    /// The ref the run was for, as Gitea gave it (`refs/heads/main`); `None` when there is none.
+    pub git_ref: Option<&'a str>,
+}
+
+impl<'a> WorkflowPath<'a> {
+    /// Split `path` at the `@` that starts the ref. Both a file name and a ref may contain an
+    /// `@`, so it is the one before `refs/` when there is one (a ref Gitea gives in full), and
+    /// otherwise the last. The server wrote it, so nothing is refused: a part that would be
+    /// empty is no part, and the ref is then absent, with the whole path as the file.
+    pub(crate) fn parse(path: &'a str) -> Self {
+        let at = path.find("@refs/").or_else(|| path.rfind('@'));
+        let parts = at
+            .and_then(|i| path.split_at_checked(i))
+            .map(|(file, rest)| (file, rest.strip_prefix('@').unwrap_or(rest)));
+        match parts {
+            Some((file, git_ref)) if !file.is_empty() && !git_ref.is_empty() => {
+                Self { file, git_ref: Some(git_ref) }
+            }
+            Some((file, _)) if !file.is_empty() => Self { file, git_ref: None },
+            _ => Self { file: path, git_ref: None },
+        }
+    }
+}
+
+/// `ci.yml` from the run's `path`: [`WorkflowPath::file`].
 pub(crate) fn workflow_file(path: &str) -> &str {
-    path.split_once('@').map_or(path, |(file, _)| file)
+    WorkflowPath::parse(path).file
 }
 
 /// Labels as `a, b`, or a dash when there are none. A dash rather than an empty cell because in
@@ -1952,6 +1981,29 @@ mod tests {
         assert_eq!(outcome("queued", ""), "queued");
         assert_eq!(workflow_file("ci.yml@refs/heads/main"), "ci.yml");
         assert_eq!(workflow_file("ci.yml"), "ci.yml");
+    }
+
+    /// Bug this prevents: a workflow file with an `@` in its name split at that `@`, so
+    /// `deploy@prod.yml@main` read as the workflow `deploy` on the ref `prod.yml@main`. The ref is
+    /// what follows the `@` before `refs/`, or else the last `@`; a ref may contain one too.
+    #[test]
+    fn a_run_path_splits_at_the_ref_not_the_first_at() {
+        let parts = |p| {
+            let w = WorkflowPath::parse(p);
+            (w.file, w.git_ref)
+        };
+        assert_eq!(parts("deploy@prod.yml@main"), ("deploy@prod.yml", Some("main")));
+        assert_eq!(
+            parts("deploy@prod.yml@refs/heads/main"),
+            ("deploy@prod.yml", Some("refs/heads/main"))
+        );
+        assert_eq!(parts("ci.yml@refs/heads/me@work"), ("ci.yml", Some("refs/heads/me@work")));
+        assert_eq!(parts("ci.yml@refs/heads/main"), ("ci.yml", Some("refs/heads/main")));
+        assert_eq!(parts("ci.yml"), ("ci.yml", None));
+        // Nothing either side of the `@` is not a part: the ref is absent, the file is the path.
+        assert_eq!(parts("ci.yml@"), ("ci.yml", None));
+        assert_eq!(parts("@main"), ("@main", None));
+        assert_eq!(workflow_file("deploy@prod.yml@main"), "deploy@prod.yml");
     }
 
     #[test]

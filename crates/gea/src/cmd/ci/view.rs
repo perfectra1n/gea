@@ -196,7 +196,7 @@ pub(crate) fn names(runs: &[&ActionWorkflowRun]) -> Vec<String> {
 /// The ref part of a run's `path` (`ci.yml@refs/heads/main`), as a person would say it: `main`,
 /// `v1`, `pull/2626/merge`. Empty when the path carries no ref.
 fn short_ref(path: &str) -> &str {
-    let full = path.split_once('@').map_or("", |(_, r)| r);
+    let full = crate::cmd::run::WorkflowPath::parse(path).git_ref.unwrap_or_default();
     ["refs/heads/", "refs/tags/", "refs/"].iter().find_map(|p| full.strip_prefix(p)).unwrap_or(full)
 }
 
