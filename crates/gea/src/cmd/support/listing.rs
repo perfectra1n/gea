@@ -60,7 +60,7 @@ pub fn discover(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
     match project::resolve(raw, &specs)? {
         Selection::Discover => {
             let term = Term::detect();
-            let mut out = std::io::stdout().lock();
+            let mut out = crate::output::stdout();
             project::write_field_list(&specs, &term, &mut out)?;
             out.flush()?;
             Ok(true)
