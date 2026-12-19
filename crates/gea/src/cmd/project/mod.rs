@@ -580,7 +580,7 @@ async fn cmd_create(
     let taken = match pick(&all, &a.title, |b| b.title.as_str(), Matching::IgnoreCase) {
         Ok(board) => Some(board),
         Err(Miss::None { .. }) => None,
-        Err(Miss::Ambiguous { hits }) => return Err(ops::ambiguous(&a.title, &hits)),
+        Err(Miss::Ambiguous { hits }) => return Err(ops::clash(&a.title, &hits)),
     };
     if let Some(taken) = taken {
         if !a.update_existing {
@@ -650,7 +650,7 @@ async fn cmd_edit(
                     other.id, other.title
                 )));
             }
-            Err(Miss::Ambiguous { hits }) => return Err(ops::ambiguous(new, &hits)),
+            Err(Miss::Ambiguous { hits }) => return Err(ops::clash(new, &hits)),
         }
     }
     let edited = ops::edit(api, &scope, found.id, &patch).await?;
@@ -1205,7 +1205,11 @@ mod tests {
             ["project", "create", "plan", "--update-existing", "--description", "x", "-R", "o/r"];
         let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
         let e = result.unwrap_err();
-        assert!(e.to_string().contains("2 boards are called \"plan\""), "{e}");
+        let msg = e.to_string();
+        assert!(msg.contains("2 boards are already called \"plan\""), "{msg}");
+        // `project create` has no --id, so the way out is a rename, not --id.
+        assert!(!msg.contains("Name one with --id"), "{msg}");
+        assert!(msg.contains("gea project edit Plan --id <ID> --title <NEW>"), "{msg}");
         assert!(writes(&fake).is_empty());
 
         let (result, _, fake) = run(&["project", "create", "B", "--update-existing"]);
