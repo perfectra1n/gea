@@ -446,7 +446,8 @@ pub(crate) enum CiState {
     Failed,
     /// Not finished: queued, waiting or in progress.
     Pending,
-    /// Finished with `success` — or `skipped`, which blocks nothing and so counts as passing.
+    /// Finished with `success` — or `skipped` or `neutral`, which block nothing and so count
+    /// as passing.
     Passed,
     /// Finished with a conclusion this build does not recognise.
     Other,
@@ -935,6 +936,7 @@ mod tests {
             run(13, "ci.yml@refs/pull/4/merge", "pull_request", "completed", "cancelled"),
             run(15, "zz.yml@refs/heads/main", "push", "completed", "skipped"),
             run(16, "aa.yml@refs/heads/main", "push", "completed", "neutral"),
+            run(17, "ab.yml@refs/heads/main", "push", "completed", "stale"),
         ];
         let got: Vec<(i64, CiState)> =
             latest_per_workflow(&runs).iter().map(|r| (r.id.get(), ci_state(r))).collect();
@@ -944,9 +946,10 @@ mod tests {
                 (13, CiState::Failed),  // ci.yml, pull_request: a different workflow key
                 (11, CiState::Failed),  // release.yml
                 (12, CiState::Pending), // lint.yml
+                (16, CiState::Passed),  // aa.yml: neutral counts as passing
                 (14, CiState::Passed),  // ci.yml push: superseded run 10 is gone
                 (15, CiState::Passed),  // skipped counts as passing
-                (16, CiState::Other),
+                (17, CiState::Other),
             ]
         );
     }

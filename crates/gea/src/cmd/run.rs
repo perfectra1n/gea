@@ -158,7 +158,7 @@ pub struct ViewArgs {
     /// Only this job: its id, or its name (an unambiguous part of it)
     #[arg(short = 'j', long, value_name = "JOB")]
     pub job: Option<JobRef>,
-    /// Exit non-zero when the run failed, was cancelled or timed out
+    /// Exit non-zero unless the run passed (success, skipped or neutral)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
     /// Open the run in a browser instead
@@ -213,7 +213,7 @@ pub struct WatchArgs {
     #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 3,
           value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub interval: u64,
-    /// Exit non-zero when the run failed, was cancelled or timed out
+    /// Exit non-zero unless the run passed (success, skipped or neutral)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
 }
@@ -461,18 +461,20 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 }
 
 /// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run that finished
-/// failed (`failure`, `cancelled` or `timed_out`, as `gea ci` counts it), naming the `jobs` that
-/// failed. `jobs` may be empty when the caller did not
-/// fetch them; the advice then names the run alone.
+/// without passing as `gea ci` counts it (anything but `success`, `skipped` or `neutral`), naming
+/// the `jobs` that failed. `jobs` may be empty when the caller did not fetch them; the advice
+/// then names the run alone. A conclusion that is neither passing nor a failure (empty, or one
+/// this build does not know) fails too, after a note saying which, since a script asking
+/// "did it pass" must not hear yes for an answer nobody can read.
 fn exit_status(
     wanted: bool,
     slug: &RepoSlug,
     run: &ActionWorkflowRun,
     jobs: &[ActionWorkflowJob],
 ) -> Result<()> {
-    // Failed as `gea ci` counts it: only `failure`, `cancelled` or `timed_out`. A skipped or
-    // neutral run blocks nothing.
-    if !wanted || (run.run_status().is_finished() && !run.conclusion().is_failure()) {
+    // Passed as `gea ci` counts it: `success`, `skipped` or `neutral`, which block nothing.
+    let conclusion = run.conclusion();
+    if !wanted || (run.run_status().is_finished() && conclusion.is_passing()) {
         return Ok(());
     }
     if !run.run_status().is_finished() {
@@ -481,6 +483,16 @@ fn exit_status(
              either wait for it with `gea run watch {} --exit-status` or drop the flag",
             run.id, run.status, run.id
         )));
+    }
+    if !conclusion.is_failure() {
+        let named = match run.conclusion.trim() {
+            "" => "no conclusion".to_owned(),
+            c => format!("the conclusion {c:?}"),
+        };
+        support::warn(&format!(
+            "note: run {} finished with {named}, which is not a pass (success, skipped or              neutral); --exit-status fails it",
+            run.id
+        ));
     }
     Err(Error::new(ErrorKind::RunFailed {
         slug: Some(slug.clone()),
@@ -1456,6 +1468,18 @@ mod tests {
                 crate::cmd::ci::target::ci_state(&run),
                 crate::cmd::ci::target::CiState::Failed,
                 "{conclusion}"
+            );
+        }
+        // Bug this prevents: a finished run with no conclusion, or one this build does not
+        // know, passing `--exit-status`, so a script's "did it pass" heard yes for an answer
+        // nobody could read.
+        for conclusion in ["", "stale", "action_required"] {
+            let err = exit_status(true, &slug, &ended(conclusion), &[]).unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{conclusion:?}: {err}");
+            assert_ne!(
+                crate::cmd::ci::target::ci_state(&ended(conclusion)),
+                crate::cmd::ci::target::CiState::Passed,
+                "{conclusion:?}"
             );
         }
 

@@ -71,9 +71,11 @@ impl Conclusion {
         matches!(self, Self::Failure | Self::Cancelled | Self::TimedOut)
     }
 
-    /// It ended without blocking anything: `success`, or `skipped`.
+    /// It ended without blocking anything: `success`, `skipped` or `neutral`. The one
+    /// definition, used for `gea ci`'s verdict and for `--exit-status`, which fails on anything
+    /// else.
     pub fn is_passing(&self) -> bool {
-        matches!(self, Self::Success | Self::Skipped)
+        matches!(self, Self::Success | Self::Skipped | Self::Neutral)
     }
 }
 
@@ -164,10 +166,12 @@ mod tests {
         for word in ["success", "skipped", "neutral", "", "stale"] {
             assert!(!Conclusion::from(word).is_failure(), "{word}");
         }
-        assert!(
-            Conclusion::from("success").is_passing() && Conclusion::from("skipped").is_passing()
-        );
-        assert!(!Conclusion::from("neutral").is_passing());
+        for word in ["success", "skipped", "neutral"] {
+            assert!(Conclusion::from(word).is_passing(), "{word}");
+        }
+        for word in ["failure", "cancelled", "timed_out", "", "stale"] {
+            assert!(!Conclusion::from(word).is_passing(), "{word}");
+        }
     }
 
     #[test]
