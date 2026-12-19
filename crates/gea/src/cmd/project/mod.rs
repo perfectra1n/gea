@@ -35,7 +35,7 @@ use ops::Scope;
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\
@@ -350,7 +350,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so a bare `gea project list --json` lists the fields with no host,
     // no token and no request.
-    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.cmd))? else {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
     let rt = Runtime::new(globals)?;
@@ -366,7 +366,7 @@ async fn dispatch(
     args: &Args,
     emit: &mut Emit,
 ) -> Result<()> {
-    match &args.cmd {
+    match &args.command {
         Cmd::List(a) => cmd_list(rt, globals, api, a, emit).await,
         Cmd::View(a) => cmd_view(rt, globals, api, a, emit).await,
         Cmd::Create(a) => {

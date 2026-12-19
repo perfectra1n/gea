@@ -1518,7 +1518,7 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         assert!(
             Harness::command()
@@ -1526,7 +1526,7 @@ mod tests {
                 .is_err()
         );
         let m = Harness::try_parse_from(["gea", "watch", "1"]).unwrap();
-        let Cmd::Watch(w) = m.cmd else { panic!("watch") };
+        let Cmd::Watch(w) = m.command else { panic!("watch") };
         assert_eq!(w.interval, 3);
     }
 
@@ -1808,10 +1808,10 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         let m = Harness::try_parse_from(["gea", "view", "#3623", "--log", "-j", "lint"]).unwrap();
-        let Cmd::View(v) = m.cmd else { panic!("view") };
+        let Cmd::View(v) = m.command else { panic!("view") };
         assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
         assert_eq!(v.job, Some(JobRef::Name("lint".into())));
         for sub in ["view", "rerun", "delete", "logs", "watch", "jobs", "artifacts"] {
