@@ -19,7 +19,7 @@ use crate::runtime::Runtime;
 /// Everything general this module used to define now lives in [`crate::cmd::support`]; these
 /// re-exports keep the six groups' call sites reading the same while there is one
 /// implementation behind each name.
-pub use crate::cmd::support::{item_cap as item_limit, note, usage, writer};
+pub use crate::cmd::support::{item_cap as item_limit, note, usage};
 
 // ------------------------------------------------------------------------------ human output
 
