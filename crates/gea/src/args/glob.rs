@@ -16,7 +16,9 @@ const GLOB_META: &[char] = &['*', '?', '[', '{'];
 /// * a **directory** (`docs/`, with the trailing slash) matches only what is under it;
 /// * a **glob** (anything with `* ? [ {`) matches the whole path, `*` stopping at `/` and `**`
 ///   crossing it (`src/**/mod.rs`); a glob with no `/` in it matches the file name at any
-///   depth, as `.gitignore` reads one, so `*.rs` is every Rust file.
+///   depth, as `.gitignore` reads one, so `*.rs` is every Rust file. A glob that matches a
+///   directory matches everything under it, as a name does (`packages/*` is every file in every
+///   package); with a trailing slash (`packages/*/`) it matches only directories.
 #[derive(Debug, Clone)]
 pub struct PathGlob {
     raw: String,
@@ -33,6 +35,8 @@ enum Shape {
         glob: Glob,
         literal: String,
         file_name_only: bool,
+        /// Written with a trailing `/`: only a directory, never the path itself, matches.
+        dir_only: bool,
     },
 }
 
@@ -42,11 +46,23 @@ impl PathGlob {
         match &self.shape {
             Shape::Name(name) => named(path, name),
             Shape::Dir(dir) => path.starts_with(dir.as_str()),
-            Shape::Glob { glob, literal, file_name_only } => {
-                let subject =
-                    if *file_name_only { path.rsplit('/').next().unwrap_or(path) } else { path };
-                let literally = *file_name_only && subject == literal;
-                literally || named(path, literal) || glob.matches(subject, Separator::Slash)
+            Shape::Glob { glob, literal, file_name_only, dir_only } => {
+                if named(path, literal) {
+                    return true;
+                }
+                // The directories above `path`, then `path` itself unless only a directory may
+                // match: a glob matching any of them matches `path`.
+                let dirs = path.match_indices('/').map(|(i, _)| &path[..i]);
+                let own = (!*dir_only).then_some(path);
+                dirs.chain(own).any(|candidate| {
+                    let subject = if *file_name_only {
+                        candidate.rsplit('/').next().unwrap_or(candidate)
+                    } else {
+                        candidate
+                    };
+                    (*file_name_only && subject == literal)
+                        || glob.matches(subject, Separator::Slash)
+                })
             }
         }
     }
@@ -69,13 +85,16 @@ impl FromStr for PathGlob {
             ));
         }
         let shape = if pattern.contains(GLOB_META) {
-            let glob = Glob::new(pattern)
+            // As a name, `app/[id]/` is the directory `app/[id]`; as a glob, `packages/*/` is
+            // `packages/*` matched against directories only.
+            let bare = pattern.trim_end_matches('/');
+            let glob = Glob::new(bare)
                 .map_err(|why| Refusal::new(format!("{raw:?} is not a glob: {why}")))?;
             Shape::Glob {
                 glob,
-                // As a name, `app/[id]/` is the directory `app/[id]`.
-                literal: pattern.trim_end_matches('/').to_owned(),
-                file_name_only: !pattern.contains('/'),
+                literal: bare.to_owned(),
+                file_name_only: !bare.contains('/'),
+                dir_only: bare.len() < pattern.len(),
             }
         } else if pattern.ends_with('/') {
             Shape::Dir(pattern.to_owned())
@@ -122,6 +141,18 @@ mod tests {
         assert!(!glob("src/*.rs").matches("src/deep/a.rs"), "* stops at /");
         assert!(glob("src/**/mod.rs").matches("src/a/b/mod.rs"));
         assert!(glob("{a,b}.txt").matches("dir/b.txt"));
+    }
+
+    /// Bug this prevents: `packages/*/` matching nothing, since no path ends in `/`.
+    #[test]
+    fn a_glob_matching_a_directory_matches_what_is_under_it() {
+        assert!(glob("packages/*/").matches("packages/a/src/x.rs"));
+        assert!(!glob("packages/*/").matches("packages/README.md"), "a file is no directory");
+        assert!(glob("packages/*").matches("packages/a/src/x.rs"));
+        assert!(glob("packages/*").matches("packages/README.md"));
+        assert!(glob("build*/").matches("src/build-out/x.o"), "a name glob at any depth");
+        assert!(!glob("build*/").matches("src/build.rs"));
+        assert!(!glob("src/*.rs").matches("lib/src/a.rs"), "a path glob is from the root");
     }
 
     #[test]
