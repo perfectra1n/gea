@@ -1,6 +1,7 @@
 # Exit codes
 
-    0    success, including an empty list, and a --dry-run that stopped at a write
+    0    success, including an empty list, a --dry-run that stopped at a write, and a
+         stream (notification watch) that reached its --timeout
     1    the command failed, including a failed check (pr checks, commit status) or
          failed CI (ci)
     2    usage error: an unknown command or flag, a missing or invalid argument, or a
