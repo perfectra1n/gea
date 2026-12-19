@@ -17,7 +17,7 @@ use super::run_ref::{Fallback, RunRef, resolve_run};
 use super::*;
 use crate::args::ActionsOutcome;
 use crate::cmd::support;
-use crate::cmd::support::{Emit, Ticker, Timeout};
+use crate::cmd::support::{Emit, Resume, Ticker, Timeout};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
@@ -76,15 +76,14 @@ async fn follow(
         Followed::TimedOut => Err(Error::new(ErrorKind::StillPending {
             what: format!("run {}", run.id),
             waited: ticker.waited(),
-            resume: {
-                let words = format!("run logs {} --follow", run.id);
-                let cmd = gitea_core::error::render::command_with(&words, &[], None, Some(slug))
-                    .flag_value("--timeout", &timeout.to_string());
-                match only {
-                    Some(j) => cmd.flag_value("--job", &j.to_string()),
-                    None => cmd,
-                }
-            },
+            resume: Resume::new(&["run", "logs", &run.id.to_string()])
+                .opt("-R", slug)
+                .switch("--follow", true)
+                .opt_if("--job", only)
+                .switch("--timestamps", args.shape.timestamps)
+                .interval(args.interval, "3")
+                .opt("--timeout", timeout)
+                .into(),
         })),
     }
 }

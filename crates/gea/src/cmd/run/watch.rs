@@ -11,7 +11,7 @@ use super::view::exit_status;
 use super::*;
 use crate::args::ActionsOutcome;
 use crate::cmd::commit::target;
-use crate::cmd::support::{self, Tick, Ticker, resolve};
+use crate::cmd::support::{self, Resume, Tick, Ticker, resolve};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::defang_line;
@@ -58,11 +58,25 @@ pub(super) async fn watch(
         Watched::TimedOut(run) => Err(Error::new(ErrorKind::StillPending {
             what: format!("run {} ({})", run.id, defang_line(&run.status)),
             waited: ticker.waited(),
-            resume: ctx
-                .command_with(&format!("run watch {}", run.id), &[])
-                .flag_value("--timeout", &timeout.to_string()),
+            resume: resume(run.id, slug, args, timeout),
         })),
     }
+}
+
+/// `gea run watch` again, as it was given: the run by id, and every flag that changes the wait.
+pub(super) fn resume(
+    id: gitea_core::types::ids::RunId,
+    slug: &RepoSlug,
+    args: &WatchArgs,
+    timeout: Timeout,
+) -> gitea_core::error::render::Command {
+    Resume::new(&["run", "watch", &id.to_string()])
+        .opt("-R", slug)
+        .switch("--exit-status", args.exit_status)
+        .opt_if("--expect-head", args.expect_head.as_ref())
+        .interval(args.interval, "3")
+        .opt("--timeout", timeout)
+        .into()
 }
 
 /// How a watch ended, with the run as last seen.
@@ -187,6 +201,38 @@ mod tests {
         });
         assert_eq!(err.exit_code(), 8);
         assert!(err.to_string().contains("still pending after 3s"), "{err}");
+    }
+
+    /// The resume hint waits the way the watch did: its flags, quoted.
+    #[test]
+    fn the_resume_hint_repeats_the_watchs_flags() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: WatchArgs,
+        }
+        let args = Harness::try_parse_from([
+            "t",
+            "7",
+            "--exit-status",
+            "--expect-head",
+            "HEAD~1",
+            "-i",
+            "5",
+        ])
+        .unwrap()
+        .args;
+        let hint = resume(
+            gitea_core::types::ids::RunId::new(7),
+            &RepoSlug::new("o", "r"),
+            &args,
+            "10m".parse().unwrap(),
+        );
+        assert_eq!(
+            hint.to_string(),
+            "gea run watch 7 -R o/r --exit-status --expect-head 'HEAD~1' -i 5s --timeout 10m"
+        );
     }
 
     #[test]

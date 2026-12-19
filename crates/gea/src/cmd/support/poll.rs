@@ -45,6 +45,8 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
+use gitea_core::dry_run::shell_word;
+use gitea_core::error::render::Command;
 use gitea_core::error::{Error, Result, usage};
 use tokio::time::Instant;
 
@@ -346,6 +348,54 @@ pub fn changes<K: PartialEq>(before: &[Observation<K>], now: &[Observation<K>]) 
         .collect()
 }
 
+/// The command that resumes a wait, as `StillPending`'s advice prints it: rebuilt from the flags
+/// the waiting command was given, every value quoted through [`Command::flag_value`], so pasting
+/// it waits the same way (`gea run watch 6442 -R o/r --exit-status --timeout 10m`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resume(Command);
+
+impl Resume {
+    /// `gea` and the words of the command: `["run", "watch", "6442"]`.
+    pub fn new<S: AsRef<str>>(words: &[S]) -> Self {
+        let words: Vec<String> = words.iter().map(|w| shell_word(w.as_ref())).collect();
+        Self(Command::new(&words.join(" ")))
+    }
+
+    /// `flag value`, the value quoted.
+    #[must_use]
+    pub fn opt(self, flag: &str, value: impl fmt::Display) -> Self {
+        Self(self.0.flag_value(flag, &value.to_string()))
+    }
+
+    /// `flag value` when there is a value.
+    #[must_use]
+    pub fn opt_if(self, flag: &str, value: Option<impl fmt::Display>) -> Self {
+        match value {
+            Some(v) => self.opt(flag, v),
+            None => self,
+        }
+    }
+
+    /// `flag` when it was given.
+    #[must_use]
+    pub fn switch(self, flag: &str, on: bool) -> Self {
+        if on { Self(self.0.flag(flag)) } else { self }
+    }
+
+    /// `-i/--interval` unless it is the command's default, which needs no repeating.
+    #[must_use]
+    pub fn interval(self, given: Interval, default: &str) -> Self {
+        let default = default.parse::<Interval>().ok();
+        if Some(given) == default { self } else { self.opt("-i", given) }
+    }
+}
+
+impl From<Resume> for Command {
+    fn from(r: Resume) -> Self {
+        r.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +428,26 @@ mod tests {
         }
         let e = "0".parse::<Interval>().unwrap_err();
         assert!(e.to_string().contains("at least 1s"), "{e}");
+    }
+
+    /// The resume hint repeats what was typed, quoted for a shell, and leaves defaults out.
+    #[test]
+    fn a_resume_hint_repeats_the_flags_given_and_quotes_them() {
+        let hint: Command = Resume::new(&["run", "watch", "7"])
+            .opt("-R", "o/r")
+            .switch("--exit-status", true)
+            .switch("--timestamps", false)
+            .opt_if("--expect-head", Some("HEAD~1; rm"))
+            .opt_if("--job", None::<&str>)
+            .interval(interval("3"), "3")
+            .opt("--timeout", timeout("10m"))
+            .into();
+        assert_eq!(
+            hint.to_string(),
+            "gea run watch 7 -R o/r --exit-status --expect-head 'HEAD~1; rm' --timeout 10m"
+        );
+        let fast: Command = Resume::new(&["x"]).interval(interval("1"), "3").into();
+        assert_eq!(fast.to_string(), "gea x -i 1s");
     }
 
     #[test]
