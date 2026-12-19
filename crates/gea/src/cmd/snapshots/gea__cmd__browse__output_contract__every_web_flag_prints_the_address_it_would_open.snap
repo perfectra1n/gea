@@ -30,9 +30,12 @@ $ gea pr list --web -s merged
 https://forge.test/o/r/pulls?state=closed
 -> ok
 
-$ gea pr create --web -B main -H feat/x --title t -b b
+$ gea pr create --web -B main -H feat/x
 https://forge.test/o/r/compare/main...feat/x
 -> ok
+
+$ gea pr create --web -B main -H feat/x --title t -b b
+-> exit 2: -w/--web opens the compare page, where only the branches carry over; it cannot carry --title, so drop one of them
 
 $ gea repo view --web
 https://forge.test/o/r
