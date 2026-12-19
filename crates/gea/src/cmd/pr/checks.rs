@@ -175,6 +175,9 @@ fn narrowed(required: Option<&Required>, status: CombinedStatus) -> CombinedStat
     }
 }
 
+/// `-i`'s default, as `default_value = "5"` spells it.
+const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `--watch` reached `--timeout`: exit 8, with the command that waits again.
 fn timed_out(
     args: &Args,
@@ -184,6 +187,12 @@ fn timed_out(
 ) -> Error {
     let n = found.pr.number;
     let required = if args.required { " --required" } else { "" };
+    // `-i` only when it is not the default, so the resumed watch polls as this one did.
+    let interval = if args.interval.get() == DEFAULT_INTERVAL {
+        String::new()
+    } else {
+        format!(" -i {}", args.interval)
+    };
     // `--host`, as saved, with `-R`, as the checks view's own `next:` hint carries them.
     let scope = scoped.map_or_else(String::new, |host| {
         let repo = RepoRef { host: Some(host.to_string()), slug: found.slug.clone() };
@@ -192,7 +201,10 @@ fn timed_out(
     Error::new(ErrorKind::StillPending {
         what: format!("the checks on #{n}"),
         waited,
-        resume: format!("gea pr checks {n} --watch{required} --timeout {}{scope}", args.timeout),
+        resume: format!(
+            "gea pr checks {n} --watch{required}{interval} --timeout {}{scope}",
+            args.timeout
+        ),
     })
 }
 
@@ -406,6 +418,11 @@ mod tests {
         let err = timed_out(&args, &found, None, std::time::Duration::from_secs(3600));
         let ErrorKind::StillPending { resume, .. } = err.kind() else { panic!() };
         assert_eq!(resume, "gea pr checks 7 --watch --timeout 1h");
+        // A non-default interval is carried over too.
+        let args = parse(&["x", "--watch", "-i", "30"]);
+        let err = timed_out(&args, &found, None, std::time::Duration::from_secs(3600));
+        let ErrorKind::StillPending { resume, .. } = err.kind() else { panic!() };
+        assert_eq!(resume, "gea pr checks 7 --watch -i 30s --timeout 1h");
     }
 
     /// `-i` and `--timeout` only mean something while watching.
