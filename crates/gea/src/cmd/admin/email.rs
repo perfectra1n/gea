@@ -14,7 +14,7 @@ use gitea_client::Api;
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 
 pub const OP_EMAIL: &str = "adminSearchEmails";
@@ -34,9 +34,9 @@ pub struct Search {
     pub query: Option<String>,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::Search(_) => OP_EMAIL,
+        Cmd::Search(_) => FieldTable::Op(OP_EMAIL),
     }
 }
 
@@ -78,9 +78,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         }
     };
 
-    emit.many(&emails, total, "email addresses", |table, emails| {
+    emit.list(&emails, Shown::counted("email addresses").total(total), |table| {
         table.headers(["EMAIL", "ACCOUNT", "PRIMARY", "VERIFIED"]);
-        for e in emails {
+        for e in &emails {
             table.row([
                 e.email.clone(),
                 e.username.clone(),
@@ -120,10 +120,14 @@ mod tests {
         let fake = instance();
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::Search(Search { query: Some("ada".into()) }))
                 .await
                 .unwrap();
@@ -144,14 +148,18 @@ mod tests {
     async fn the_view_names_the_account_that_owns_the_address() {
         let api = testing::api(instance());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(80), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::tty(80),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::Search(Search { query: Some("ada".into()) }))
                 .await
                 .unwrap();
         }
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 }

@@ -161,14 +161,10 @@ ada/restored
 -> ok
 
 $ gea admin adopt list --json x
-ada/restored
-acme/leftover
--> ok
+-> exit 2: no selectable --json fields for `adminUnadoptedList`. Use --jq to filter the response.
 
 $ gea admin adopt list --json
-ada/restored
-acme/leftover
--> ok
+-> exit 2: no selectable --json fields for `adminUnadoptedList`. Use --jq to filter the response.
 
 $ gea admin adopt adopt ada/restored --yes
 -> ok

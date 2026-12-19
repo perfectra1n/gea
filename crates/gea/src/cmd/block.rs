@@ -18,7 +18,7 @@ use gitea_client::gitea_model::User;
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -69,20 +69,17 @@ pub struct Block {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let fields = match &args.command {
-        Cmd::List(_) => match Json::resolve(globals, OP_LIST)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        },
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
         // Blocking and unblocking answer 204.
-        _ => None,
+        Cmd::Add(_) | Cmd::Remove(_) => FieldTable::Ignored,
     };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
-        let mut stdout = crate::output::stdout();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, &mut emit).await,
@@ -156,9 +153,9 @@ async fn list(
         }
     };
 
-    emit.many(&blocked, total, "blocked accounts", |table, users| {
+    emit.list(&blocked, Shown::counted("blocked accounts").total(total), |table| {
         table.headers(["USER", "NAME"]);
-        for u in users {
+        for u in &blocked {
             table.row([u.login.clone(), u.full_name.clone()]);
         }
     })
@@ -234,13 +231,10 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-            list(&api, None, &globals, &mut emit).await.unwrap();
-        }
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        let (mut emit, buf) =
+            testing::buffered(&globals, FieldTable::Op(OP_LIST), &crate::output::Term::piped());
+        list(&api, None, &globals, &mut emit).await.unwrap();
+        insta::assert_snapshot!(buf.text());
         assert_eq!(fake.call_count(), 1);
     }
 }
@@ -273,6 +267,12 @@ mod output_contract {
             &["block", "remove", "mallory"],
             &["block", "remove", "mallory", "--jq", "."],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["block", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }
