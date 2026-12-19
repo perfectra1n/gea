@@ -422,7 +422,18 @@ pub fn url(u: &str) -> Cow<'_, str> {
 ///
 /// Called where a typed value is stored, so the credentials never sit in the type at all and
 /// every message that quotes it, now or later, quotes it masked.
+///
+/// Whitespace around the value is kept as typed, and the value inside it is what is read: a
+/// leading space would otherwise put the authority's start in front of the `//`.
 pub fn typed(value: &str) -> String {
+    let core = value.trim();
+    let start = value.len() - value.trim_start().len();
+    let (lead, trail) = (&value[..start], &value[start + core.len()..]);
+    format!("{lead}{}{trail}", typed_core(core))
+}
+
+/// [`typed`] for a value with no whitespace around it.
+fn typed_core(value: &str) -> String {
     let masked = url(value);
     if masked.contains("://") {
         return masked.into_owned();
@@ -501,6 +512,22 @@ mod tests {
             ("42", "42"),
         ] {
             assert_eq!(typed(value), kept, "{value}");
+        }
+    }
+
+    /// Bug this prevents: a space or a newline in front of a scheme-relative or a bare
+    /// `user:pass@host/…` value (a paste, a quoted shell word) hiding its credentials from the
+    /// masking, because the authority was read from the first character on. The whitespace is
+    /// kept as typed; only what it surrounds is read.
+    #[test]
+    fn whitespace_around_a_typed_value_does_not_defeat_the_masking() {
+        for (value, kept) in [
+            (" //user:pass@h/o/r/pulls/1", " //<redacted>@h/o/r/pulls/1"),
+            ("\t user:pass@h/o/r\n", "\t <redacted>@h/o/r\n"),
+            ("  https://user:pass@h/o/r  ", "  https://<redacted>@h/o/r  "),
+            (" o/r ", " o/r "),
+        ] {
+            assert_eq!(typed(value), kept, "{value:?}");
         }
     }
 
