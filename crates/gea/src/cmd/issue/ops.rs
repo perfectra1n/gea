@@ -39,6 +39,7 @@ use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::Needed;
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Compare, SetEdit, usage};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -469,35 +470,50 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 // ------------------------------------------------------------------- close, reopen, delete
 
 async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
-    // The comment goes first: closing and *then* failing to explain why is the worse order.
-    if let Some(text) = comment_text {
-        let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
-        cx.api.issue().create_comment(cx.owner()?, cx.name()?, target.number.get(), &body).await?;
-    }
-    let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
-    let issue = shared::patch_issue(cx, target.number, &patch).await?;
-    emit_issue(cx, &issue, "Closed")
+    let plan = numbered(&target.number).await?;
+    plan.run(async |index| {
+        // The comment goes first: closing and *then* failing to explain why is the worse order.
+        if let Some(text) = comment_text {
+            let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
+            cx.api.issue().create_comment(cx.owner()?, cx.name()?, index.get(), &body).await?;
+        }
+        let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
+        let issue = shared::patch_issue(cx, index, &patch).await?;
+        emit_issue(cx, &issue, "Closed")
+    })
+    .await
 }
 
 async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
-    let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
-    let issue = shared::patch_issue(cx, a.number, &patch).await?;
-    emit_issue(cx, &issue, "Reopened")
+    let plan = numbered(&a.number).await?;
+    plan.run(async |index| {
+        let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
+        let issue = shared::patch_issue(cx, index, &patch).await?;
+        emit_issue(cx, &issue, "Reopened")
+    })
+    .await
+}
+
+/// The plan for a state change. An issue number needs no lookup to be acted on: the write is
+/// what finds a missing one, so the request sequence stays one `PATCH` per issue.
+async fn numbered(number: &IssueIndex) -> Result<Plan<IssueIndex>> {
+    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n)).await
 }
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let issue = shared::get_issue(cx, a.target.number).await?;
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
-            "Delete issue #{} ({}) from {}",
-            issue.number,
-            issue.title,
-            cx.repo()?
-        )),
-    )?;
-    cx.api.issue().delete(cx.owner()?, cx.name()?, a.target.number.get()).await?;
-    cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
+    let plan = Plan::resolve(std::slice::from_ref(&a.target.number), async |n: &IssueIndex| {
+        shared::get_issue(cx, *n).await
+    })
+    .await?;
+    let repo = cx.repo()?.to_string();
+    plan.confirm(a.yes, |issue| {
+        format!("Delete issue #{} ({}) from {repo}", issue.number, issue.title)
+    })?;
+    plan.run(async |issue| {
+        cx.api.issue().delete(cx.owner()?, cx.name()?, issue.number.get()).await?;
+        cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
+    })
+    .await
 }
 
 // -------------------------------------------------------------------------------- comment
