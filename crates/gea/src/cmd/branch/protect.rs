@@ -26,7 +26,7 @@ use gitea_model::{BranchProtection, CreateBranchProtectionOption, EditBranchProt
 
 use super::read::{pushers, rule_rows, rules};
 use crate::args::{Principal, RefName, Switch, YesArg};
-use crate::cmd::protection::{self, AllowListEdit, Rule, RulePattern};
+use crate::cmd::protection::{self, AllowListEdit, Rule, RuleLookup, RulePattern};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, usage};
@@ -202,13 +202,16 @@ impl<'a> ProtectionChange<'a> {
         }
     }
 
-    /// The body that edits `current`: only the fields this change names, with each list computed
-    /// from the rule's current one.
+    /// The body that edits `current`: only the fields this change names, each list computed
+    /// from what the rule enforces now. An allow-list or a check list that is switched off holds
+    /// nothing, whatever names the server kept in it. A removal that would change nothing is
+    /// refused, and so is removing a pusher from a rule that lets anyone with write access push.
     pub fn edit_body(
         &self,
         pushers: &AllowListEdit,
         current: &BranchProtection,
-    ) -> EditBranchProtectionOption {
+        pattern: &RulePattern,
+    ) -> Result<EditBranchProtectionOption> {
         let mut body = EditBranchProtectionOption {
             required_approvals: self.approvals.map(i64::from),
             block_on_rejected_reviews: self.block_on_rejected.get(),
@@ -216,8 +219,30 @@ impl<'a> ProtectionChange<'a> {
             ..Default::default()
         };
         if !self.pushers.is_empty() {
-            let (users, teams) =
-                pushers.apply(&current.push_whitelist_usernames, &current.push_whitelist_teams);
+            let (held_users, held_teams): (&[String], &[String]) =
+                if current.enable_push && current.enable_push_whitelist {
+                    (&current.push_whitelist_usernames, &current.push_whitelist_teams)
+                } else {
+                    (&[], &[])
+                };
+            if pushers.removes() {
+                if current.enable_push && !current.enable_push_whitelist {
+                    return Err(usage(format!(
+                        "{pattern} lets anyone with write access push directly, so there is no \
+                         allow-list to remove from; --add-pusher limits direct pushes to the \
+                         users and teams you list"
+                    )));
+                }
+                let absent = pushers.absent_removals(held_users, held_teams);
+                if !absent.is_empty() {
+                    return Err(usage(format!(
+                        "{} cannot push directly to {pattern} now, so removing them changes \
+                         nothing",
+                        absent.join(", ")
+                    )));
+                }
+            }
+            let (users, teams) = pushers.apply(held_users, held_teams);
             let may_push = !(users.is_empty() && teams.is_empty());
             body.enable_push = Some(may_push);
             body.enable_push_whitelist = Some(may_push);
@@ -225,19 +250,39 @@ impl<'a> ProtectionChange<'a> {
             body.push_whitelist_teams = Some(teams);
         }
         if !self.checks.is_empty() {
-            let contexts = self.checks.apply(current.status_check_contexts.clone(), Compare::Exact);
+            let held: &[String] =
+                if current.enable_status_check { &current.status_check_contexts } else { &[] };
+            let absent: Vec<&String> =
+                self.checks.remove.iter().filter(|c| !held.contains(c)).collect();
+            if let Some(first) = absent.first() {
+                return Err(usage(format!(
+                    "{first} is not a required check of {pattern}, so removing it changes nothing"
+                )));
+            }
+            let contexts = self.checks.apply(held.to_vec(), Compare::Exact);
             body.enable_status_check = Some(!contexts.is_empty());
             body.status_check_contexts = Some(contexts);
         }
-        body
+        Ok(body)
     }
 }
 
-/// One `protect` target, checked: the pattern its rule has, and that rule when there is one.
+/// What `protect` does for one target, decided (and every refusal made) before any write.
+#[derive(Debug)]
+enum Action {
+    /// No rule yet: create one with this body.
+    Create(CreateBranchProtectionOption),
+    /// Edit the rule with this name.
+    Edit(String, EditBranchProtectionOption),
+    /// The rule exists and no flag names a setting: show it.
+    Unchanged(Box<BranchProtection>),
+}
+
+/// One checked `protect` target: the pattern its rule has, and what to do about it.
 #[derive(Debug)]
 struct Target {
     pattern: RulePattern,
-    existing: Option<BranchProtection>,
+    action: Action,
 }
 
 pub async fn protect(
@@ -253,65 +298,69 @@ pub async fn protect(
     // Every check that can refuse happens here, before the first write.
     protection::check_teams(&api, &slug, &change.principals()).await?;
     let pushers = change.pushers(&api).await?;
-    let check_one = async |pattern: RulePattern| -> Result<Target> {
-        let existing = protection::find(&all, pattern.as_str())?.cloned();
-        if existing.is_none() && change.removes() {
-            return Err(usage(format!(
-                "{pattern} has no protection rule yet, so there is nothing to remove; drop \
-                 --remove-pusher and --remove-status-check"
-            )));
-        }
-        Ok(Target { pattern, existing })
+    let decide = |pattern: RulePattern| -> Result<Target> {
+        let action = match protection::find(&all, RuleLookup::Pattern(&pattern))? {
+            None if change.removes() => {
+                return Err(usage(format!(
+                    "{pattern} has no protection rule yet, so there is nothing to remove; drop \
+                     --remove-pusher and --remove-status-check"
+                )));
+            }
+            None => Action::Create(change.create_body(&pushers, &pattern)),
+            Some(current) if change.is_empty() => Action::Unchanged(Box::new(current.clone())),
+            Some(current) => {
+                Action::Edit(current.key(), change.edit_body(&pushers, current, &pattern)?)
+            }
+        };
+        Ok(Target { pattern, action })
     };
+    // Two names for one rule (`protect main main`) act once.
+    let same_rule = |t: &Target| t.pattern.clone();
     let plan = match &a.pattern {
         Some(glob) => {
-            Plan::resolve(std::slice::from_ref(glob), async |g: &RulePattern| {
-                check_one(g.clone()).await
-            })
+            Plan::resolve(
+                std::slice::from_ref(glob),
+                async |g: &RulePattern| decide(g.clone()),
+                same_rule,
+            )
             .await?
         }
         None => {
-            Plan::resolve(&a.branches, async |b: &RefName| {
-                api.repo()
-                    .get_branch(&slug.owner, &slug.name, b.as_str())
-                    .await
-                    .map_err(|e| e.retarget_not_found(Resource::Branch, b, Some(&slug)))?;
-                check_one(RulePattern::exactly(b)).await
-            })
+            Plan::resolve(
+                &a.branches,
+                async |b: &RefName| {
+                    api.repo()
+                        .get_branch(&slug.owner, &slug.name, b.as_str())
+                        .await
+                        .map_err(|e| e.retarget_not_found(Resource::Branch, b, Some(&slug)))?;
+                    decide(RulePattern::exactly(b))
+                },
+                same_rule,
+            )
             .await?
         }
     };
-    plan.run(async |t| apply_one(&api, &slug, change, &pushers, t, emit).await).await
+    plan.run(async |t| apply_one(&api, &slug, t, emit).await).await
 }
 
-/// Create the target's rule, or patch it, or say there was nothing to change.
-async fn apply_one(
-    api: &Api,
-    slug: &RepoSlug,
-    change: &ProtectionChange<'_>,
-    pushers: &AllowListEdit,
-    t: Target,
-    emit: &mut Emit,
-) -> Result<()> {
+/// Carry out what [`protect`] decided for one target.
+async fn apply_one(api: &Api, slug: &RepoSlug, t: Target, emit: &mut Emit) -> Result<()> {
     let ops = api.repo();
-    let rule = match &t.existing {
-        None => {
-            let body = change.create_body(pushers, &t.pattern);
+    let rule = match t.action {
+        Action::Create(body) => {
             let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
             emit.done(&format!("Protected {} of {slug} ({})", t.pattern, summary(&rule)));
             rule
         }
-        Some(current) if change.is_empty() => {
+        Action::Unchanged(current) => {
             support::warn(&format!(
                 "{} of {slug} is already protected; pass the settings to change",
                 t.pattern
             ));
-            return emit.detail(support::to_value(current)?, rule_rows(current));
+            return emit.detail(support::to_value(&current)?, rule_rows(&current));
         }
-        Some(current) => {
-            let body = change.edit_body(pushers, current);
-            let rule =
-                ops.edit_branch_protection(&slug.owner, &slug.name, &current.key(), &body).await?;
+        Action::Edit(name, body) => {
+            let rule = ops.edit_branch_protection(&slug.owner, &slug.name, &name, &body).await?;
             emit.done(&format!(
                 "Updated the protection of {} of {slug} ({})",
                 t.pattern,
@@ -337,7 +386,7 @@ fn summary(r: &BranchProtection) -> String {
     if r.enable_status_check && !r.status_check_contexts.is_empty() {
         parts.push(format!("checks {}", r.status_check_contexts.join(", ")));
     }
-    parts.join(", ")
+    crate::output::table::defang(&parts.join(", "))
 }
 
 pub async fn unprotect(
@@ -349,15 +398,22 @@ pub async fn unprotect(
     let slug = rt.repo(globals)?.slug.clone();
     let api = support::api(rt);
     let all = rules(&api, &slug).await?;
-    let plan = Plan::resolve(&a.rules, async |typed: &String| {
-        match protection::require(&all, typed, &slug) {
+    let plan = Plan::resolve(
+        &a.rules,
+        async |typed: &String| match protection::require(
+            &all,
+            RuleLookup::LiteralBranch(typed),
+            &slug,
+        ) {
             Ok(rule) => Ok(rule.key()),
             Err(e) => Err(match covered_by(&api, &slug, typed).await {
                 Some(hint) => e.with_hint(hint),
                 None => e,
             }),
-        }
-    })
+        },
+        // `feat{a,b}` and `feat\{a,b\}` both name the rule `feat\{a,b\}`: removed once.
+        Clone::clone,
+    )
     .await?;
     plan.confirm(a.yes, |rule| format!("remove branch protection rule {rule} from {slug}"))?;
     plan.run(async |rule| {
@@ -368,15 +424,9 @@ pub async fn unprotect(
     .await
 }
 
-/// When `typed` is a branch that a pattern rule protects, the hint naming that rule. Any failure
-/// to find out (no such branch, not a branch name) is no hint.
+/// When `typed` is a branch that a rule protects, the hint naming that rule. Any failure to find
+/// out (no such branch, not a branch name) is no hint.
 async fn covered_by(api: &Api, slug: &RepoSlug, typed: &str) -> Option<String> {
     let branch = api.repo().get_branch(&slug.owner, &slug.name, typed).await.ok()?;
-    let rule = branch.effective_branch_protection_name;
-    (branch.protected && !rule.is_empty()).then(|| {
-        format!(
-            "{typed} is covered by the rule {rule:?}, which protects every branch it matches: \
-             `gea branch unprotect '{rule}'`"
-        )
-    })
+    super::protection_hint(&branch)
 }

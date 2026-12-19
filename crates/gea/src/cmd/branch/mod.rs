@@ -116,3 +116,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         },
     }
 }
+
+/// How to unprotect a protected branch, for an error about it: the branch's own rule by name, or,
+/// when a pattern rule covers it, that rule, saying it covers other branches too. `None` when the
+/// branch is not protected.
+pub(crate) fn protection_hint(b: &gitea_model::Branch) -> Option<String> {
+    let rule = crate::output::table::defang(&b.effective_branch_protection_name);
+    if !b.protected || rule.is_empty() {
+        return None;
+    }
+    Some(if crate::cmd::protection::RulePattern::is_exactly(&rule, &b.name) {
+        format!("{} is protected: `gea branch unprotect {rule}`", b.name)
+    } else {
+        format!(
+            "{} is protected by the rule {rule:?}, which covers every branch it matches, not \
+             only this one: `gea branch unprotect '{rule}'` unprotects them all",
+            b.name
+        )
+    })
+}

@@ -14,7 +14,7 @@ use gitea_model::{CreateTagProtectionOption, EditTagProtectionOption, TagProtect
 
 use super::read::{rule_rows, rules};
 use crate::args::{Principal, YesArg};
-use crate::cmd::protection::{self, AllowListEdit, Rule, RulePattern};
+use crate::cmd::protection::{self, AllowListEdit, Rule, RuleLookup, RulePattern};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, usage};
@@ -55,7 +55,7 @@ Remove tag protection rules, named by their pattern. Every rule is found before 
 pub struct UnprotectArgs {
     /// The rules' patterns
     #[arg(value_name = "PATTERN", required = true, num_args = 1..)]
-    pub patterns: Vec<String>,
+    pub patterns: Vec<RulePattern>,
 
     #[command(flatten)]
     pub yes: YesArg,
@@ -92,32 +92,47 @@ pub async fn protect(
     protection::check_teams(&api, &slug, &principals).await?;
     let edit = AllowListEdit::resolve(&api, allowed).await?;
     // Every refusal happens here, before the first write.
-    let plan = Plan::resolve(&a.patterns, async |pattern: &RulePattern| {
-        let existing = protection::find(&all, pattern.as_str())?.cloned();
-        let (users, teams) = match &existing {
-            Some(r) => edit.apply(&r.whitelist_usernames, &r.whitelist_teams),
-            None if !allowed.remove.is_empty() => {
-                return Err(usage(format!(
-                    "{pattern} has no protection rule yet, so there is nothing to remove; drop \
-                     --remove-allowed"
-                )));
+    let plan = Plan::resolve(
+        &a.patterns,
+        async |pattern: &RulePattern| {
+            let existing = protection::find(&all, RuleLookup::Pattern(pattern))?.cloned();
+            let (users, teams) = match &existing {
+                Some(r) => {
+                    let absent = edit.absent_removals(&r.whitelist_usernames, &r.whitelist_teams);
+                    if !absent.is_empty() {
+                        return Err(usage(format!(
+                            "{} cannot create tags matching {pattern} now, so removing them \
+                             changes nothing",
+                            absent.join(", ")
+                        )));
+                    }
+                    edit.apply(&r.whitelist_usernames, &r.whitelist_teams)
+                }
+                None if edit.removes() => {
+                    return Err(usage(format!(
+                        "{pattern} has no protection rule yet, so there is nothing to remove; \
+                         drop --remove-allowed"
+                    )));
+                }
+                None => edit.apply(&[], &[]),
+            };
+            if users.is_empty() && teams.is_empty() && !(existing.is_some() && allowed.is_empty()) {
+                return Err(usage(match existing {
+                    None => format!(
+                        "a rule that allows nobody blocks every tag matching {pattern}; add \
+                         --add-allowed USER or ORG/TEAM"
+                    ),
+                    Some(_) => format!(
+                        "that would leave nobody allowed, which blocks every tag matching \
+                         {pattern}; `gea tag unprotect '{pattern}'` removes the rule instead"
+                    ),
+                }));
             }
-            None => edit.apply(&[], &[]),
-        };
-        if users.is_empty() && teams.is_empty() && !(existing.is_some() && allowed.is_empty()) {
-            return Err(usage(match existing {
-                None => format!(
-                    "a rule that allows nobody blocks every tag matching {pattern}; add \
-                     --add-allowed USER or ORG/TEAM"
-                ),
-                Some(_) => format!(
-                    "that would leave nobody allowed, which blocks every tag matching \
-                     {pattern}; `gea tag unprotect '{pattern}'` removes the rule instead"
-                ),
-            }));
-        }
-        Ok(Target { pattern: pattern.clone(), existing, users, teams })
-    })
+            Ok(Target { pattern: pattern.clone(), existing, users, teams })
+        },
+        // `protect 'v*' 'v*'` acts once.
+        |t: &Target| t.pattern.clone(),
+    )
     .await?;
     plan.run(async |t| {
         apply_one(&api, &slug, allowed.is_empty(), edit.added_users(), t, emit).await
@@ -193,10 +208,14 @@ pub async fn unprotect(
     let slug = rt.repo(globals)?.slug.clone();
     let api = support::api(rt);
     let all = rules(&api, &slug).await?;
-    let plan = Plan::resolve(&a.patterns, async |typed: &String| {
-        let rule = protection::require(&all, typed, &slug)?;
-        Ok((rule.pattern().to_owned(), i32::try_from(rule.key())?))
-    })
+    let plan = Plan::resolve(
+        &a.patterns,
+        async |pattern: &RulePattern| {
+            let rule = protection::require(&all, RuleLookup::Pattern(pattern), &slug)?;
+            Ok((rule.pattern().to_owned(), i32::try_from(rule.key())?))
+        },
+        |(_, id): &(String, i32)| *id,
+    )
     .await?;
     plan.confirm(a.yes, |(pattern, _)| {
         format!("remove tag protection rule {pattern} from {slug}")
