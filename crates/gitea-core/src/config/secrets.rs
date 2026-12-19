@@ -44,7 +44,7 @@ use zeroize::Zeroize;
 
 use super::Env;
 use super::hosts::{HostKey, Hosts};
-use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource};
+use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource, usage};
 use crate::types::Scope;
 
 /// The keyring service name. Stable forever: changing it would orphan every stored token.
@@ -653,10 +653,10 @@ impl CredStore for EnvStore<'_> {
         _token: &SecretString,
         _hosts: &mut Hosts,
     ) -> Result<TokenSource> {
-        Err(Error::new(ErrorKind::Usage(format!(
+        Err(usage(format!(
             "cannot save a token into an environment variable; unset {STORE_VAR}=env, or pass \
              --insecure-storage to write it to hosts.toml"
-        ))))
+        )))
     }
 
     fn delete(&self, _host: &HostKey, _login: &str, _slot: Slot, _hosts: &mut Hosts) -> Result<()> {
@@ -694,10 +694,13 @@ impl<'a> Credentials<'a> {
             Some(v) => match v.parse::<CredentialStore>() {
                 Ok(s) => Some(s),
                 Err(()) => {
-                    warnings.push(ErrorKind::Usage(format!(
-                        "ignoring {STORE_VAR}={v:?}; expected one of: {}",
-                        CredentialStore::VALUES.join(", ")
-                    )));
+                    warnings.push(
+                        *usage(format!(
+                            "ignoring {STORE_VAR}={v:?}; expected one of: {}",
+                            CredentialStore::VALUES.join(", ")
+                        ))
+                        .kind,
+                    );
                     None
                 }
             },

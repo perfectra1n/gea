@@ -17,7 +17,7 @@ pub mod secrets;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, ErrorKind, Result, local_failure};
+use crate::error::{Error, Result, local_failure, usage};
 
 pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login, Origin};
 pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Token};
@@ -180,9 +180,7 @@ pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
         return Ok(PathBuf::from(dir).join("gea"));
     }
     let base = etcetera::choose_base_strategy().map_err(|e| {
-        Error::new(ErrorKind::Usage(format!(
-            "cannot locate a configuration directory ({e}); set GEA_CONFIG_DIR"
-        )))
+        usage(format!("cannot locate a configuration directory ({e}); set GEA_CONFIG_DIR"))
     })?;
     Ok(etcetera::BaseStrategy::config_dir(&base).join("gea"))
 }
@@ -202,7 +200,7 @@ pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Erro
     });
     let spanned = span.and_then(|s| text.get(s)).unwrap_or_default();
     let secrets = [spanned, spanned.trim_matches(['"', '\''])];
-    crate::error::usage(format!(
+    usage(format!(
         "{} is not valid TOML: {}{}",
         path.display(),
         at.unwrap_or_default(),
@@ -401,17 +399,13 @@ impl Config {
                     .entry("hosts".to_owned())
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let Some(hosts) = hosts.as_table_mut() else {
-                    return Err(Error::new(ErrorKind::Usage(
-                        "config.toml: `hosts` is not a table".into(),
-                    )));
+                    return Err(usage("config.toml: `hosts` is not a table"));
                 };
                 let entry = hosts
                     .entry(h.as_str().to_owned())
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let Some(entry) = entry.as_table_mut() else {
-                    return Err(Error::new(ErrorKind::Usage(format!(
-                        "config.toml: `hosts.{h}` is not a table"
-                    ))));
+                    return Err(usage(format!("config.toml: `hosts.{h}` is not a table")));
                 };
                 entry.insert(key.to_owned(), toml::Value::String(value));
             }
@@ -578,18 +572,14 @@ impl Config {
     /// belongs to the binary, which is the only place that knows the command tree.
     pub fn set_alias(&mut self, name: &str, expansion: &str) -> Result<()> {
         if name.trim().is_empty() || name.starts_with('-') {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "{name:?} is not a usable alias name"
-            ))));
+            return Err(usage(format!("{name:?} is not a usable alias name")));
         }
         let t = self
             .table
             .entry("aliases".to_owned())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         let Some(t) = t.as_table_mut() else {
-            return Err(Error::new(ErrorKind::Usage(
-                "config.toml: `aliases` is not a table".into(),
-            )));
+            return Err(usage("config.toml: `aliases` is not a table"));
         };
         t.insert(name.to_owned(), toml::Value::String(expansion.to_owned()));
         Ok(())
@@ -606,19 +596,16 @@ impl Config {
 
 fn check_key(key: &str) -> Result<&'static str> {
     KEYS.iter().find(|&&k| k == key).copied().ok_or_else(|| {
-        Error::new(ErrorKind::Usage(format!(
-            "unknown config key {key:?}; known keys: {}",
-            KEYS.join(", ")
-        )))
+        usage(format!("unknown config key {key:?}; known keys: {}", KEYS.join(", ")))
     })
 }
 
 fn check_value(key: &'static str, value: &str) -> Result<String> {
     let bad = |allowed: &[&str]| {
-        Error::new(ErrorKind::Usage(format!(
+        usage(format!(
             "{value:?} is not a valid value for {key}; expected one of: {}",
             allowed.join(", ")
-        )))
+        ))
     };
     match key {
         "prompt" => {
@@ -660,6 +647,7 @@ fn render_scalar(v: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
 
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()

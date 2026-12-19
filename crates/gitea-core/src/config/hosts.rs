@@ -91,7 +91,7 @@ impl HostKey {
         // exactly the case that is quoted back.
         let bad = |why: &str| {
             let shown = crate::http::redact::typed(input);
-            Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}")))
+            usage(format!("{shown:?} is not a usable host: {why}"))
         };
 
         // Read by the WHATWG standard, as the request will be; a value it reads otherwise than
@@ -890,10 +890,10 @@ impl Hosts {
         };
         if host.login(user).is_none() {
             let have: Vec<&str> = host.logins.iter().map(|l| l.user.as_str()).collect();
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "no login {user:?} on {key}; configured logins: {}",
                 if have.is_empty() { "(none)".to_owned() } else { have.join(", ") }
-            ))));
+            )));
         }
         host.active_login = Some(user.to_owned());
         self.dirty = true;
@@ -908,9 +908,9 @@ impl Hosts {
         if let Some(u) = requested {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
-                None => Err(Error::new(ErrorKind::Usage(format!(
+                None => Err(usage(format!(
                     "no login {u:?} on {key}; run `gea auth login --host {key}`"
-                )))),
+                ))),
             };
         }
         if let Some(active) = &host.active_login
