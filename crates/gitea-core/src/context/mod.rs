@@ -38,11 +38,6 @@
 //!    scoring, the same walk and the same order this module uses for the repository.
 //! 4. `active`, or the sole configured host.
 
-// See the note in `crate::config`: `crate::Error` exceeds clippy's 128-byte threshold because
-// `RequestCtx` is stored inline, so this fires on every fallible function here. The fix
-// belongs in `error/mod.rs`.
-#![allow(clippy::result_large_err)]
-
 pub mod git;
 pub mod remote_url;
 
