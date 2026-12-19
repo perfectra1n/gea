@@ -311,7 +311,7 @@ set -eu
 # on a planted defect in that same file. A classifier nobody has seen fail is
 # not known to work.
 BUDGET=0
-python3 .mise/scan.py selftest
+python3 .mise/scan.py selftest zero
 COUNT=$(python3 .mise/scan.py zero)
 echo "==> zero values in omittable request-body fields: $COUNT (budget: $BUDGET)"
 if [ "$COUNT" -gt "$BUDGET" ]; then
@@ -324,6 +324,54 @@ if [ "$COUNT" -gt "$BUDGET" ]; then
 fi
 if [ "$COUNT" -lt "$BUDGET" ]; then
   echo "note: zero-valued body fields dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
+fi
+'''
+
+[tasks.plumbing-check]
+description = "Ratchet gate: fail if shared-plumbing bypasses outside the owning modules grow"
+run = '''
+set -eu
+# RATCHET: constructs that bypass the porcelain's shared plumbing must never
+# GROW, and the target is ZERO.
+#
+# Every cross-cutting job has one owner: prompts and the browser live in
+# crates/gea/src/cmd/support/ (`interact`), rendering in crates/gea/src/output/,
+# typed flag grammar in crates/gea/src/args/, the usage error in
+# gitea_core::error::usage, environment variables in crates/gea/src/env.rs. A
+# command that reaches past them still compiles and usually still works, which
+# is why it needs a gate: the second copy drifts from the first (a prompt that
+# ignores --no-input, a browser launch that blocks in a pipe, a state compared
+# as a string after clap already typed it), and nothing fails until a user hits
+# the difference.
+#
+# Counted outside those owners, tests and generated/: `inquire::`,
+# `open::that*`/`open::with*`, `Pipeline::new(`, `fn usage(`,
+# `ErrorKind::Usage(` (outside gitea-core/src/error/), `value_parser = [`,
+# `.as_str() == "` / `match ...as_str()` on a state/status/conclusion receiver,
+# `std::env::var("GEA_` (outside env.rs/runtime.rs), `eprintln!`/`eprint!`
+# (outside main.rs/exit.rs and xtask), and, everywhere, `#[allow(` without a
+# `reason =`. The selftest runs first: prose and #[cfg(test)] must count zero,
+# the same file with real code must count one per pattern, and each owner is
+# exempt from exactly what it owns. See docs/ratchets.md.
+#
+# Set `VERBOSE=1` to list every offender even when the count is within budget.
+BUDGET=51
+python3 .mise/scan.py selftest plumbing
+COUNT=$(python3 .mise/scan.py plumbing)
+echo "==> shared-plumbing bypasses outside the owning modules: $COUNT (budget: $BUDGET)"
+python3 .mise/scan.py plumbing --summary
+if [ "$COUNT" -gt "$BUDGET" ] || [ -n "${VERBOSE:-}" ]; then
+  python3 .mise/scan.py plumbing --list
+fi
+if [ "$COUNT" -gt "$BUDGET" ]; then
+  echo "error: shared-plumbing bypasses grew ($COUNT > $BUDGET)." >&2
+  echo "Use the owner instead: support::interact for prompts and the browser, support::emit" >&2
+  echo "for output, gea::args for typed flags, support::usage for usage errors, crate::env" >&2
+  echo "for GEA_ variables; give every #[allow] a reason. Do not raise BUDGET." >&2
+  exit 1
+fi
+if [ "$COUNT" -lt "$BUDGET" ]; then
+  echo "note: plumbing bypasses dropped below the budget; lower BUDGET to $COUNT in .mise/config.toml"
 fi
 '''
 
@@ -593,7 +641,7 @@ description = "Every ratchet gate, in one go"
 # coverage-check is deliberately NOT here: it needs Docker, and `mise run
 # ratchets` is the fast text-scan gate a developer runs constantly. CI runs it
 # as part of the integration job instead.
-depends = ["panic-check", "exit-check", "support-check", "zero-check", "complexity-check"]
+depends = ["panic-check", "exit-check", "support-check", "zero-check", "plumbing-check", "complexity-check"]
 
 [tasks.ci]
 description = "The full local gate, in CI's order: format, ratchets, lint, build, test, drift, docs, audit, budgets, release-binary checks"
@@ -607,6 +655,7 @@ run = [
   "mise run exit-check",
   "mise run support-check",
   "mise run zero-check",
+  "mise run plumbing-check",
   "mise run clippy",
   "mise run complexity-check",
   "mise run build",
