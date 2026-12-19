@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod color;
 pub mod duration;
+pub mod merge_style;
 pub mod open_enum;
 pub mod principal;
 pub mod refname;
@@ -33,6 +34,7 @@ pub mod yes;
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter, Verdict};
 pub use color::ColorEdit;
 pub use duration::MirrorInterval;
+pub use merge_style::MergeStyleUnit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use principal::{Principal, TeamRef};
 pub use refname::RefName;
