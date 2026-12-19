@@ -36,16 +36,23 @@ $ gea milestone list -R o/empty --json title
 []
 -> ok
 
-$ gea milestone create 1.0
+$ gea milestone create 3.0
 Created milestone "1.0" (closed, due 2026-12-31)
 -> ok
 
-$ gea milestone create 1.0 --json id,title
+$ gea milestone create 3.0 --json id,title
 {"id":7,"title":"1.0"}
 -> ok
 
-$ gea milestone create 1.0 --jq .due_on
+$ gea milestone create 3.0 --jq .due_on
 2026-12-31T00:00:00Z
+-> ok
+
+$ gea milestone create 1.0
+-> exit 2: o/r already has a milestone titled "1.0" (id 7); pass --update-existing to change it, or use `gea milestone edit "1.0"`
+
+$ gea milestone create 1.0 --update-existing -s closed
+Updated milestone "1.0" (closed, due 2026-12-31)
 -> ok
 
 $ gea milestone edit 1.0 --description x

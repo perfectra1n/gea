@@ -393,6 +393,23 @@ pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milest
         .map_err(|miss| miss.into_error(MILESTONE, title, slug, |m| m.id.to_string()))
 }
 
+/// The milestone titled `title`, or `None` when there is none. Two with that title are refused
+/// as [`milestone`] refuses them.
+pub async fn milestone_if_any(
+    api: &Api,
+    slug: &RepoSlug,
+    title: &str,
+) -> Result<Option<Milestone>> {
+    let all = milestones(api, slug).await?;
+    match pick(&all, title, milestone_title, Matching::IgnoreCase) {
+        Ok(hit) => Ok(Some(hit.clone())),
+        Err(Miss::None { .. }) => Ok(None),
+        Err(miss @ Miss::Ambiguous { .. }) => {
+            Err(miss.into_error(MILESTONE, title, slug, |m| m.id.to_string()))
+        }
+    }
+}
+
 /// The id a `-m/--milestone` names: [`milestone`]'s, or under [`IdFallback::Accept`] the
 /// number itself. An ambiguous title is refused either way.
 pub async fn milestone_id(
