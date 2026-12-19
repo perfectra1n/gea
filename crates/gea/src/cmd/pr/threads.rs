@@ -38,7 +38,7 @@ use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::http::redact;
 use gitea_core::types::ids::{CommentId, IssueIndex};
-use gitea_core::types::{OnInstance, RepoSlug};
+use gitea_core::types::{OnInstance, RepoSlug, written_as_url};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 
@@ -402,9 +402,10 @@ pub(crate) struct CommentRef {
 }
 
 impl CommentRef {
-    /// `123`, `#123`, or `https://host/o/r/pulls/42#issuecomment-123`.
+    /// `123`, `#123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative,
+    /// `//host/…`).
     pub fn parse(raw: &str) -> Result<Self> {
-        if raw.contains("://") {
+        if written_as_url(raw) {
             let (pr_url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
             let id = fragment.strip_prefix("issuecomment-").and_then(|n| n.parse().ok());
             let Ok(pr) = pr_url.parse::<PrSelector>();
@@ -455,7 +456,7 @@ pub(crate) fn targets(
     let mut selector = positional.cloned();
     if let Some(raw) = positional
         .map(PrSelector::as_str)
-        .filter(|p| p.contains("://") && p.contains("#issuecomment-"))
+        .filter(|p| written_as_url(p) && p.contains("#issuecomment-"))
     {
         let named = CommentRef::parse(raw)?;
         selector.clone_from(&named.pr_url);
@@ -705,6 +706,18 @@ mod tests {
         for bad in ["abc", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"] {
             assert_eq!(CommentRef::parse(bad).unwrap_err().exit_code(), 2, "{bad}");
         }
+    }
+
+    /// A scheme-relative comment URL is a comment URL, as it is a pull request URL everywhere
+    /// else, in either slot.
+    #[test]
+    fn a_scheme_relative_comment_url_is_a_comment_url() {
+        let url = "//h/o/r/pulls/42#issuecomment-7";
+        let parsed = CommentRef::parse(url).unwrap();
+        assert_eq!(parsed.id, CommentId::new(7));
+        assert_eq!(parsed.pr_url.as_ref().map(PrSelector::as_str), Some("//h/o/r/pulls/42"));
+        let (pr, refs) = on(Some(&sel(url)), &[], "--to").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("//h/o/r/pulls/42"), vec![7]));
     }
 
     /// Bug this prevents: a refused comment echoing the password of the URL it was typed as.

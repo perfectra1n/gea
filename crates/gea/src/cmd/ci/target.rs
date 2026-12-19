@@ -514,6 +514,7 @@ mod tests {
             ("42", pr("42")),
             ("#42", pr("#42")),
             ("https://git.example.org/o/r/pulls/42", pr("https://git.example.org/o/r/pulls/42")),
+            ("//git.example.org/o/r/pulls/42", pr("//git.example.org/o/r/pulls/42")),
             // All digits is a pull request number even at SHA length: the letter rule exists so
             // a number never turns into a commit.
             ("1234567", pr("1234567")),

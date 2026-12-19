@@ -554,6 +554,9 @@ fn error_advice_carries_r_exactly_when_the_next_line_does() {
     let url = "https://git.example.org/o/r/pulls/7";
     check(Some(url), &flagged, &format!("gea ci logs {url}"));
     check(Some(url), &here, &format!("gea ci logs {url}"));
+    // A scheme-relative URL names its repository too.
+    let url = "//git.example.org/o/r/pulls/7";
+    check(Some(url), &flagged, &format!("gea ci logs {url}"));
 }
 
 /// The same rule for pending and for no runs at all.

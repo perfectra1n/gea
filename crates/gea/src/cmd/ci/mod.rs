@@ -281,7 +281,7 @@ pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> Str
 /// The one source of this decision. [`hint`] prints it; the `gea ci` error variants carry it as
 /// their `slug`, which `gitea-core` renders as `-R` whenever it is set.
 pub(crate) fn repo_flag<'a>(resolved: &'a Resolved, globals: &GlobalOpts) -> Option<&'a RepoSlug> {
-    let is_url = resolved.selector.as_deref().is_some_and(|s| s.contains("://"));
+    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
     (globals.repo.is_some() && !is_url).then_some(&resolved.slug)
 }
 
