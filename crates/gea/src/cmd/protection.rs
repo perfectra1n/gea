@@ -22,8 +22,9 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::TagProtectionId;
 use gitea_model::{BranchProtection, TagProtection};
 
-use crate::args::{Principal, RefName, Refusal};
+use crate::args::{Principal, RefName, Refusal, UserArg, resolve_users};
 use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
+use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::usage;
 
 /// The characters Gitea's glob matcher gives a meaning to, which a rule for one exact name has to
@@ -204,6 +205,51 @@ pub async fn check_teams(api: &Api, slug: &RepoSlug, principals: &[&Principal]) 
         resolve::team(api, t.org(), t.team()).await?;
     }
     Ok(())
+}
+
+/// An allow-list edit (`--add-pusher`/`--remove-pusher`, `--add-allowed`/`--remove-allowed`)
+/// with `@me` resolved: the logins and team names to add and to remove.
+///
+/// Gitea keeps an allow-list as two lists, logins and team names (without the organization,
+/// which [`check_teams`] has already held to the repository's owner).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AllowListEdit {
+    add_users: Vec<String>,
+    remove_users: Vec<String>,
+    add_teams: Vec<String>,
+    remove_teams: Vec<String>,
+}
+
+impl AllowListEdit {
+    /// `edit` with `@me` resolved, in one `GET /user` however many say it (none when nobody
+    /// does). Call [`SetEdit::validate`] on `edit` first.
+    pub async fn resolve(api: &Api, edit: SetEdit<'_, Principal>) -> Result<Self> {
+        let side = async |list: &[Principal]| -> Result<(Vec<String>, Vec<String>)> {
+            let (users, teams) = Principal::split(list);
+            let users: Vec<UserArg> = users.into_iter().cloned().collect();
+            let teams = teams.iter().map(|t| t.team().to_owned()).collect();
+            Ok((resolve_users(api, &users).await?, teams))
+        };
+        let (add_users, add_teams) = side(edit.add).await?;
+        let (remove_users, remove_teams) = side(edit.remove).await?;
+        Ok(Self { add_users, remove_users, add_teams, remove_teams })
+    }
+
+    /// The `(logins, teams)` an allow-list holds after this edit, from what it holds now (empty
+    /// for a new rule). Logins and team names compare ignoring case, as Gitea's do.
+    pub fn apply(&self, users: &[String], teams: &[String]) -> (Vec<String>, Vec<String>) {
+        (
+            SetEdit::new(&self.add_users, &self.remove_users)
+                .apply(users.to_vec(), Compare::IgnoreCase),
+            SetEdit::new(&self.add_teams, &self.remove_teams)
+                .apply(teams.to_vec(), Compare::IgnoreCase),
+        )
+    }
+
+    /// The logins this edit adds, for checking what the server kept.
+    pub fn added_users(&self) -> &[String] {
+        &self.add_users
+    }
 }
 
 #[cfg(test)]
