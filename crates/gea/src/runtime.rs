@@ -70,9 +70,6 @@ pub struct Runtime {
     config: Config,
     hosts: Hosts,
     host: HostKey,
-    /// The host a command reaches when nothing names one ([`Hosts::resolve_host`] with no
-    /// flag), for [`Runtime::elsewhere`]; `None` when there is none.
-    default_host: Option<HostKey>,
     login: Option<String>,
     client: Client,
     term: Term,
@@ -219,12 +216,10 @@ impl Runtime {
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
-        let default_host = default_host(globals, &hosts, env);
         let rt = Self {
             config,
             hosts,
             host,
-            default_host,
             login,
             client,
             term,
@@ -272,13 +267,6 @@ impl Runtime {
 
     pub fn host(&self) -> &HostKey {
         &self.host
-    }
-
-    /// The host, when it is not the one a command reaches with nothing naming one, or `--host`
-    /// named it: chosen by `--host` or a checkout's remote. A hint meant to run from anywhere
-    /// names it then.
-    pub fn elsewhere(&self) -> Option<&HostKey> {
-        (self.default_host.as_ref() != Some(&self.host)).then_some(&self.host)
     }
 
     pub fn term(&self) -> &Term {
@@ -568,17 +556,6 @@ fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
     hosts.adopt_env_host(Some(&url), env)
 }
 
-/// The host a command pasted from a hint reaches with nothing naming one, for
-/// [`Runtime::elsewhere`]: `$GEA_HOST`/`$GITEA_HOST` or `hosts.toml`'s. None when `--host` named
-/// the host, which a pasted command without it, run in a checkout of another host, would not
-/// reach: a hint then always names it.
-fn default_host(globals: &GlobalOpts, hosts: &Hosts, env: &dyn Env) -> Option<HostKey> {
-    if globals.host.is_some() {
-        return None;
-    }
-    hosts.resolve_host(None, env).ok()
-}
-
 /// Whether the user named a host outright, in either of the three places that count.
 fn host_named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> bool {
     globals.host.is_some() || env.get("GEA_HOST").is_some() || env.get("GITEA_HOST").is_some()
@@ -821,7 +798,6 @@ pub mod testing {
         Ok(Runtime {
             config,
             hosts,
-            default_host: Some(host.clone()),
             host,
             login: Some("tester".to_owned()),
             client,
@@ -880,23 +856,6 @@ mod tests {
         let env = MapEnv::new().with("GITEA_INSTANCE_URL", "https://ci.example");
         let e = resolve_host(None, &mut hosts, &env).expect_err("refused");
         assert!(e.to_string().contains("for the same instance"), "{e}");
-    }
-
-    /// Bug this prevents: `gea --host B ci …` inside a checkout of host A, with B the default,
-    /// printing a hint that names no host, which pasted in that checkout reaches A. A host named
-    /// with `--host` is never the default a pasted command reaches.
-    #[test]
-    fn a_host_named_with_host_is_never_the_default() {
-        use gitea_core::config::MapEnv;
-        let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
-        hosts.add_host("b.example").unwrap();
-        let env = MapEnv::new();
-        let named = GlobalOpts { host: Some("b.example".into()), ..GlobalOpts::default() };
-        assert_eq!(default_host(&named, &hosts, &env), None);
-        assert_eq!(
-            default_host(&GlobalOpts::default(), &hosts, &env).as_ref().map(HostKey::as_str),
-            Some("b.example")
-        );
     }
 
     /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into

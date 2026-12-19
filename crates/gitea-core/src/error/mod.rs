@@ -905,8 +905,8 @@ pub enum ErrorKind {
     /// [`ErrorKind::ChecksFailed`]: these are Actions runs found by listing runs for the SHA, so
     /// every one has a run id and a log `gea` can print.
     CiFailed {
-        /// The repository the advice names with `-R`: `owner/name`, or `host/owner/name` when
-        /// the instance is not the one a bare `owner/name` reaches; `None` when it needs no `-R`.
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here",
         /// the branch of the current checkout, and the advice then omits the positional.
@@ -921,8 +921,8 @@ pub enum ErrorKind {
     /// The `gea ci` counterpart to [`ErrorKind::ChecksPending`], and it exits 8 for the same
     /// reason — see [`ErrorKind::exit_code`].
     CiPending {
-        /// The repository the advice names with `-R`: `owner/name`, or `host/owner/name` when
-        /// the instance is not the one a bare `owner/name` reaches; `None` when it needs no `-R`.
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
@@ -944,8 +944,8 @@ pub enum ErrorKind {
     /// `gea ci status` with no runs is *not* this error: an empty listing is success there, as
     /// every listing's is. Gating belongs to `gea ci watch`.
     CiNoRuns {
-        /// The repository the advice names with `-R`: `owner/name`, or `host/owner/name` when
-        /// the instance is not the one a bare `owner/name` reaches; `None` when it needs no `-R`.
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,

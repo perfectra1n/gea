@@ -31,7 +31,7 @@ fn resolved(selector: Option<&str>) -> Resolved {
         sha: SHA.parse().expect("a whole commit id"),
         label: "PR #2626 (renovate/zip-9.x)".into(),
         selector: selector.map(str::to_owned),
-        elsewhere: None,
+        host: gitea_core::config::HostKey::parse("git.example.org").expect("a host"),
     }
 }
 
@@ -213,7 +213,10 @@ fn hints_name_the_target_and_carry_an_explicit_repo() {
     assert_eq!(hint("logs", &resolved(Some("2626")), &g), "gea ci logs 2626");
     assert_eq!(hint("watch", &resolved(None), &g), "gea ci watch");
     let g = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
-    assert_eq!(hint("logs", &resolved(Some("main")), &g), "gea ci logs main -R o/r");
+    assert_eq!(
+        hint("logs", &resolved(Some("main")), &g),
+        "gea ci logs main --host git.example.org -R o/r"
+    );
     let url = "https://git.example.org/o/r/pulls/7";
     assert_eq!(hint("logs", &resolved(Some(url)), &g), format!("gea ci logs {url}"));
 }
@@ -221,11 +224,11 @@ fn hints_name_the_target_and_carry_an_explicit_repo() {
 /// Bug this prevents: `gea ci status -R o/r --host other.example` printing `gea ci logs -R o/r`
 /// as its next command and advice, which from anywhere else reaches `o/r` on the default host,
 /// and then `-R other.example/gitea/o/r` for a subpath install, which `-R` reads as the
-/// repository `gitea/o` plus a path. A `gea ci` hint names the host with `--host`, as saved, and
-/// the repository with `-R owner/name`, whenever the command talks to another host or `--host`
-/// named it, as a `gea run view` hint does; one rule decides both.
+/// repository `gitea/o` plus a path; and a guess at which host a bare `-R` reaches leaving the
+/// host out where it reaches another. A `gea ci` hint that carries `-R owner/name` always names
+/// the host with `--host`, as saved, as a `gea run view` hint does; one rule decides both.
 #[test]
-fn a_carried_repo_names_the_host_when_it_is_not_the_default() {
+fn a_carried_repo_always_names_its_host() {
     let runs = [run(1, "ci.yml", "completed", "failure")];
     let views = red_views(&runs);
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
@@ -252,7 +255,7 @@ fn a_carried_repo_names_the_host_when_it_is_not_the_default() {
         ),
     ] {
         let saved = gitea_core::config::HostKey::parse(host).unwrap();
-        let r = Resolved { elsewhere: Some(saved), ..resolved(target) };
+        let r = Resolved { host: saved, ..resolved(target) };
         assert_eq!(hint("logs", &r, globals), want, "{host} {target:?}");
         let out =
             rendered(&view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci)).unwrap_err());
@@ -595,8 +598,8 @@ fn error_advice_carries_r_exactly_when_the_next_line_does() {
     check(None, &here, "gea ci logs");
     check(Some("2626"), &here, "gea ci logs 2626");
     // With -R, the advice keeps it.
-    check(None, &flagged, "gea ci logs -R o/r");
-    check(Some("main"), &flagged, "gea ci logs main -R o/r");
+    check(None, &flagged, "gea ci logs --host git.example.org -R o/r");
+    check(Some("main"), &flagged, "gea ci logs main --host git.example.org -R o/r");
     // A URL names its repository; -R after it would be noise at best.
     let url = "https://git.example.org/o/r/pulls/7";
     check(Some(url), &flagged, &format!("gea ci logs {url}"));
@@ -646,12 +649,15 @@ fn pending_and_no_runs_advice_follow_the_same_r_rule() {
     assert!(out.contains("1. gea ci watch main  ("), "{out}");
     let out =
         rendered(&view::verdict(&r, &views, repo_flag(&r, &flagged, FollowUp::Ci)).unwrap_err());
-    assert!(out.contains("1. gea ci watch main -R o/r  ("), "{out}");
+    assert!(out.contains("1. gea ci watch main --host git.example.org -R o/r  ("), "{out}");
 
     let out = rendered(&no_runs_error(&r, &here, None));
     assert!(out.contains("gea ci watch main --appear-timeout"), "{out}");
     let out = rendered(&no_runs_error(&r, &flagged, None));
-    assert!(out.contains("gea ci watch main -R o/r --appear-timeout"), "{out}");
+    assert!(
+        out.contains("gea ci watch main --host git.example.org -R o/r --appear-timeout"),
+        "{out}"
+    );
 }
 
 // ------------------------------------------------------------------------------------ logs
@@ -1181,32 +1187,28 @@ fn logs_words_an_unreadable_run_as_the_status_note_does() {
 /// Bug this prevents: `gea ci logs -R o/r`, or `gea ci logs <pull request URL>`, naming
 /// `gea run view 8`, which run from anywhere but the checkout reads another repository's run 8 or
 /// none. A run id names no repository, so the command carries `-R` whenever the user named one,
-/// with the host when it is not the one a bare `-R owner/name` reaches.
+/// always with the host, as saved, in `--host`.
 #[test]
 fn logs_names_run_view_with_the_repository_it_was_given() {
     let runs = [run(8, "ci.yml", "completed", "cancelled")];
     let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
     let plain = GlobalOpts::default();
-    let other = gitea_core::config::HostKey::parse("other.example:3000").unwrap();
-    let subpath = gitea_core::config::HostKey::parse("h.example/gitea").unwrap();
     let hosted = GlobalOpts { host: Some("other.example:3000".into()), ..GlobalOpts::default() };
     let url = Some("https://h/o/r/pulls/1");
-    for (target, globals, elsewhere, want) in [
-        (None, &flagged, None, "`gea run view 8 -R o/r`"),
-        (None, &plain, None, "`gea run view 8`"),
-        (None, &plain, Some(&other), "`gea run view 8`"),
-        (url, &flagged, None, "`gea run view 8 -R o/r`"),
-        (url, &plain, None, "`gea run view 8 -R o/r`"),
-        (url, &plain, Some(&other), "`gea run view 8 --host other.example:3000 -R o/r`"),
-        (None, &flagged, Some(&other), "`gea run view 8 --host other.example:3000 -R o/r`"),
-        (None, &plain, Some(&subpath), "`gea run view 8`"),
-        (None, &flagged, Some(&subpath), "`gea run view 8 --host h.example/gitea -R o/r`"),
-        (None, &hosted, Some(&other), "`gea run view 8 --host other.example:3000 -R o/r`"),
+    for (target, globals, host, want) in [
+        (None, &flagged, "git.example.org", "`gea run view 8 --host git.example.org -R o/r`"),
+        (None, &plain, "git.example.org", "`gea run view 8`"),
+        (None, &plain, "other.example:3000", "`gea run view 8`"),
+        (url, &flagged, "git.example.org", "`gea run view 8 --host git.example.org -R o/r`"),
+        (url, &plain, "other.example:3000", "`gea run view 8 --host other.example:3000 -R o/r`"),
+        (None, &flagged, "h.example/gitea", "`gea run view 8 --host h.example/gitea -R o/r`"),
+        (None, &hosted, "other.example:3000", "`gea run view 8 --host other.example:3000 -R o/r`"),
     ] {
-        let resolved = Resolved { elsewhere: elsewhere.cloned(), ..resolved(target) };
+        let host = gitea_core::config::HostKey::parse(host).unwrap();
+        let resolved = Resolved { host, ..resolved(target) };
         let repo = repo_flag(&resolved, globals, FollowUp::Run);
         let said = logs::nothing_to_print(&resolved, &selected, false, repo.as_ref());
-        assert!(said.contains(want), "{target:?} {elsewhere:?}: {said}");
+        assert!(said.contains(want), "{target:?} {}: {said}", resolved.host);
     }
 }

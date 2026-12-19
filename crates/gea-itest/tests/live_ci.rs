@@ -613,7 +613,10 @@ fn ci_watch_on_a_branch_with_no_workflow_gives_up_with_exit_8() {
     watched.assert_code(8, "gea ci watch on a commit no workflow ran on");
     assert!(started.elapsed() >= Duration::from_secs(2), "it waited out --appear-timeout");
     watched.assert_says(&format!("no Actions run appeared for commit {}", &sha[..7]));
-    watched.assert_says(&format!("gea ci watch no-ci -R {slug} --appear-timeout"));
+    // `--host`, as saved, beside `-R`: a bare `-R owner/name` reaches whichever host the place
+    // the advice is pasted in does.
+    let host = gitea_core::config::HostKey::parse(&inst.base_url).expect("the instance's host");
+    watched.assert_says(&format!("gea ci watch no-ci --host {host} -R {slug} --appear-timeout"));
     assert!(!watched.stdout.contains("next:"), "{}", watched.stdout);
 
     // `gea ci status` on the same commit: an empty listing, which is success.

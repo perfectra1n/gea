@@ -41,7 +41,7 @@ use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::context::{RepoContext, RepoSource};
 use gitea_core::error::FailedCheck;
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CombinedStatus, CommitStatus, CommitStatusState};
 
@@ -130,7 +130,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 &mut std::io::sink(),
             )?;
         } else {
-            let scoped = needs_repo_flag(rt.repo(globals).ok(), &found.slug);
+            let scoped =
+                needs_repo_flag(rt.repo(globals).ok(), &found.slug, globals.host.is_some());
             write_report(
                 None,
                 &status,
@@ -392,13 +393,17 @@ fn tally(check: &CommitStatus) -> Tally {
     }
 }
 
-/// Whether a `next:` hint has to carry `-R owner/name` to reach the same repository.
+/// Whether a `next:` hint has to carry `--host <saved name> -R owner/name` to reach the same
+/// repository.
 ///
 /// It does unless the repository the hint would resolve on its own — from the checkout, `git
-/// config` or `$GEA_REPO` — is the one the pull request lives in. `-R` itself does not survive
-/// into the next command, and a pull request named by URL can live anywhere.
-fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug) -> bool {
-    context.is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !ctx.slug.same_repo(slug))
+/// config` or `$GEA_REPO` — is the one the pull request lives in, on the host it would reach on
+/// its own. `-R` and `--host` (`host_named`) do not survive into the next command, and a pull
+/// request named by URL can live anywhere.
+fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug, host_named: bool) -> bool {
+    host_named
+        || context
+            .is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !ctx.slug.same_repo(slug))
 }
 
 /// What the `next:` hint needs besides the pull request.
@@ -406,7 +411,7 @@ fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug) -> bool {
 struct Hint<'a> {
     /// The instance the command talks to: a run on any other is not one `gea ci` can follow.
     host: &'a HostKey,
-    /// Whether the hint carries `-R owner/name`: see [`needs_repo_flag`].
+    /// Whether the hint carries `--host <saved name> -R owner/name`: see [`needs_repo_flag`].
     scoped: bool,
 }
 
@@ -462,7 +467,14 @@ fn footer(status: &CombinedStatus, hint: Hint<'_>, slug: &RepoSlug, pr: i64) -> 
     } else {
         return out;
     };
-    let scope = if scoped { format!(" -R {slug}") } else { String::new() };
+    // `--host`, as saved, with `-R`: a bare `-R owner/name` reaches whichever host the place it
+    // is pasted in does.
+    let scope = if scoped {
+        let repo = RepoRef { host: Some(host.to_string()), slug: slug.clone() };
+        gitea_core::error::render::repo_args(Some(&repo))
+    } else {
+        String::new()
+    };
     out.push_str(&format!("next: gea ci {verb} {pr}{scope}\n"));
     out
 }
@@ -819,17 +831,21 @@ mod tests {
     }
 
     /// A failure outranks a pending sibling, as it does in [`verdict`]: watching a run whose
-    /// sibling already failed is a wait that ends red.
+    /// sibling already failed is a wait that ends red. A hint that carries `-R` names the host
+    /// too, as saved, or it reaches whichever host the place it is pasted in does.
     #[test]
     fn logs_outranks_watch_and_the_hint_carries_the_repo_when_it_must() {
         let s = status(vec![actions("a", "pending", 1), actions("b", "error", 2)]);
         let out = human(&s, true);
-        assert!(out.ends_with("next: gea ci logs 42 -R them/proj\n"), "{out}");
+        assert!(
+            out.ends_with("next: gea ci logs 42 --host gitea.example.org -R them/proj\n"),
+            "{out}"
+        );
     }
 
     /// `-R` survives into the hint exactly when the hint would otherwise land somewhere else: the
-    /// repository came from `-R`, there was none to infer, or the pull request was named by a URL
-    /// for a different repository than the checkout's.
+    /// repository came from `-R`, there was none to infer, the pull request was named by a URL
+    /// for a different repository than the checkout's, or `--host` named the instance.
     #[test]
     fn the_hint_names_the_repo_only_when_it_was_not_inferred() {
         let here = RepoSlug::new("them", "proj");
@@ -840,15 +856,17 @@ mod tests {
             source,
         };
         let remote = ctx(RepoSource::Remote { remote: "origin".to_owned(), score: 3 });
-        assert!(!needs_repo_flag(Some(&remote), &here));
-        assert!(!needs_repo_flag(Some(&remote), &RepoSlug::new("Them", "Proj")));
+        assert!(!needs_repo_flag(Some(&remote), &here, false));
+        assert!(!needs_repo_flag(Some(&remote), &RepoSlug::new("Them", "Proj"), false));
         assert!(!needs_repo_flag(
             Some(&ctx(RepoSource::Env { var: "GEA_REPO".to_owned() })),
-            &here
+            &here,
+            false
         ));
-        assert!(needs_repo_flag(Some(&ctx(RepoSource::Flag)), &here));
-        assert!(needs_repo_flag(Some(&remote), &RepoSlug::new("someone", "else")));
-        assert!(needs_repo_flag(None, &here));
+        assert!(needs_repo_flag(Some(&ctx(RepoSource::Flag)), &here, false));
+        assert!(needs_repo_flag(Some(&remote), &RepoSlug::new("someone", "else"), false));
+        assert!(needs_repo_flag(None, &here, false));
+        assert!(needs_repo_flag(Some(&remote), &here, true), "--host inside the checkout");
     }
 
     /// `--json` is a contract with scripts: the summary line and the hint are human output, and

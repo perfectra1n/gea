@@ -566,13 +566,12 @@ fn settings_hint(ctx: &RequestCtx) -> String {
 
 /// The arguments after `gea ci <verb>` that re-address what the user asked about: the target
 /// when there was one (none means "the branch you are on", which must stay implicit), then
-/// `-R <repo>` whenever a repository was given: `owner/name`, or `host/owner/name` when the
-/// caller says the instance must be named too.
+/// `--host <saved name> -R owner/name` whenever a repository was given ([`repo_args`]).
 ///
 /// The rule here is deliberately dumb — repository present, `-R` printed — because the decision
-/// of whether the command *needs* `-R`, and the host in it, belongs to the caller, which knows
-/// whether the user gave one, whether the target already names the repository (a pull request URL
-/// does) and which instance the command talks to. `gea ci` builds its own `next:` hint with this
+/// of whether the command *needs* `-R` belongs to the caller, which knows whether the user gave
+/// one, whether the target already names the repository (a pull request URL does) and which
+/// instance the command talks to, which it always names with the repository. `gea ci` builds its own `next:` hint with this
 /// too, and sets `repo` only when that hint carries `-R`, so the two never disagree.
 ///
 /// What is printed is meant to be pasted, so it is pasteable: a target written as a URL loses
@@ -593,11 +592,13 @@ pub fn ci_args(target: Option<&str>, repo: Option<&RepoRef>) -> String {
     out
 }
 
-/// ` [--host <host>] -R owner/name`, how a `gea ci` or `gea run` command a hint or an advice names
-/// reaches `repo`: the host, when it has one, in `--host`, as `hosts.toml` saves it, which selects
-/// it exactly, and never folded into `-R host/owner/name`, which `-R` reads otherwise for a
-/// subpath install (`h.example/gitea/o/r` is the repository `gitea/o` on `h.example`). Each word
-/// quoted where a shell would split it; empty for `None`.
+/// ` --host <host> -R owner/name`, how a `gea ci` or `gea run` command a hint or an advice names
+/// reaches `repo`: the host in `--host`, as `hosts.toml` saves it, which selects it exactly, and
+/// never folded into `-R host/owner/name`, which `-R` reads otherwise for a subpath install
+/// (`h.example/gitea/o/r` is the repository `o/r` on `h.example`). A hint's caller always sets
+/// the host: a bare `-R owner/name` reaches whichever host the place it is pasted in does. Each
+/// word quoted where a shell would split it; empty for `None`, and ` -R owner/name` for a
+/// repository with no host.
 ///
 /// The one rendering of such a repository, for [`ci_args`] and for `gea ci logs`'s
 /// `gea run view` hint.

@@ -287,9 +287,10 @@ pub(crate) enum FollowUp {
 /// as a URL names its repository, so a `gea ci` command leaves `-R` off, while a `gea run`
 /// command, whose run id names none, carries the repository the URL named.
 ///
-/// The value names the host whenever the command talks to another than a bare `-R owner/name`
-/// would reach, or `--host` named it ([`Resolved::elsewhere`]); it is printed as
-/// `--host <saved name> -R owner/name` ([`repo_args`](gitea_core::error::render::repo_args)).
+/// The value always names the instance, as saved ([`Resolved::host`]), and is printed as
+/// `--host <saved name> -R owner/name` ([`repo_args`](gitea_core::error::render::repo_args)): a
+/// bare `-R owner/name` reaches whichever host the place it is run from does, which need not be
+/// this one, and no guess about where that is is worth a command that reaches another instance.
 ///
 /// The one source of this decision. [`hint`] prints it; the `gea ci` error variants carry it as
 /// their `repo`, which `gitea-core` renders as `-R` whenever it is set.
@@ -304,10 +305,7 @@ pub(crate) fn repo_flag(
         FollowUp::Ci => named && !is_url,
         FollowUp::Run => named || is_url,
     };
-    carried.then(|| RepoRef {
-        host: resolved.elsewhere.as_ref().map(ToString::to_string),
-        slug: resolved.slug.clone(),
-    })
+    carried.then(|| RepoRef { host: Some(resolved.host.to_string()), slug: resolved.slug.clone() })
 }
 
 /// The error `gea ci watch` ends with when no run appeared for the commit in time.

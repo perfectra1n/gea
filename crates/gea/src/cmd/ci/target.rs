@@ -115,7 +115,7 @@ impl FromStr for Target {
     }
 }
 
-/// A target, resolved to the commit whose runs answer it.
+/// A target, resolved to the commit whose runs answer it, on the instance they live on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Resolved {
     /// The repository the runs live in — a pull request URL can name a different one from the
@@ -128,26 +128,39 @@ pub(crate) struct Resolved {
     /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
     /// as the user gave it, or `None` for "here", which must stay implicit.
     pub selector: Option<String>,
-    /// The host the runs live on, as saved, when it is not the one a bare `-R owner/name`
-    /// reaches or `--host` named it ([`Runtime::elsewhere`]): a follow-up command that carries
-    /// `-R` names it with `--host`.
-    pub elsewhere: Option<HostKey>,
+    /// The instance the runs live on, as saved: a follow-up command that carries `-R` always
+    /// names it with `--host`, so it reaches this instance wherever it is run.
+    pub host: HostKey,
+}
+
+/// What the helpers below find for a target: a [`Resolved`] but for the instance, which
+/// [`resolve_target`] adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    slug: RepoSlug,
+    sha: CommitSha,
+    label: String,
+    selector: Option<String>,
+}
+
+impl Found {
+    fn on(self, host: &HostKey) -> Resolved {
+        let Self { slug, sha, label, selector } = self;
+        Resolved { slug, sha, label, selector, host: host.clone() }
+    }
 }
 
 /// Resolve the optional positional of a `gea ci` subcommand.
 ///
 /// Errors: a pull request, branch or commit that does not exist is `ResourceNotFound` (exit 5);
 /// no positional outside a checkout is a usage error naming the positional.
-///
-/// The one place a [`Resolved`] gets its [`elsewhere`](Resolved::elsewhere); the helpers below
-/// leave it `None`.
 pub(crate) async fn resolve_target(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
     target: Option<&Target>,
 ) -> Result<Resolved> {
-    let resolved = match target {
+    let found = match target {
         Some(Target::Pr(sel)) => {
             let found = common::find(rt, globals, api, Some(sel)).await?;
             // A number is handed back as the number; a URL as the URL, because it may name a
@@ -176,7 +189,7 @@ pub(crate) async fn resolve_target(
             resolve_commit(local, api, &ctx.slug, c).await
         }
     }?;
-    Ok(Resolved { elsewhere: rt.elsewhere().cloned(), ..resolved })
+    Ok(found.on(rt.host()))
 }
 
 /// How a hint names a pull request the user gave as a URL: its page on the instance it was
@@ -189,7 +202,7 @@ fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> String {
 }
 
 /// A pull request's head commit.
-fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result<Resolved> {
+fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result<Found> {
     let head = pr.head.as_ref();
     let Some(sha) = head.and_then(|h| h.sha.parse::<CommitSha>().ok()) else {
         return Err(support::usage(format!(
@@ -206,7 +219,7 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
         Some(b) => format!("PR #{} ({b})", pr.number),
         None => format!("PR #{}", pr.number),
     };
-    Ok(Resolved { slug, sha, label, selector, elsewhere: None })
+    Ok(Found { slug, sha, label, selector })
 }
 
 /// A branch: its open pull request's head when it has one, else its tip.
@@ -215,7 +228,7 @@ async fn resolve_branch(
     slug: &RepoSlug,
     branch: &str,
     selector: Option<String>,
-) -> Result<Resolved> {
+) -> Result<Found> {
     // A fork's pull request is never "the branch's pull request": a fork opening one from its own
     // `main` has a head labelled `main` too, and matching on the name alone made `gea ci main`
     // report the fork's commit as the base repository's `main`.
@@ -233,13 +246,7 @@ async fn resolve_branch(
     let Some(sha) = found.commit.and_then(|c| c.id.parse::<CommitSha>().ok()) else {
         return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
     };
-    Ok(Resolved {
-        slug: slug.clone(),
-        label: format!("branch {branch}"),
-        sha,
-        selector,
-        elsewhere: None,
-    })
+    Ok(Found { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
 }
 
 /// Whether the repository was inferred from the current checkout's remotes, so that the
@@ -262,7 +269,7 @@ async fn resolve_commit(
     api: &Api,
     slug: &RepoSlug,
     given: &AbbrevSha,
-) -> Result<Resolved> {
+) -> Result<Found> {
     let full = match given.as_full() {
         Some(full) => full,
         None => match expand_sha(git, api, slug, given).await {
@@ -281,12 +288,11 @@ async fn resolve_commit(
             Err(e) => return Err(e),
         },
     };
-    Ok(Resolved {
+    Ok(Found {
         slug: slug.clone(),
         label: format!("commit {}", full.short()),
         sha: full,
         selector: Some(given.to_string()),
-        elsewhere: None,
     })
 }
 
@@ -367,12 +373,7 @@ fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
     out.stdout.parse().ok()
 }
 
-async fn resolve_here(
-    git: &dyn GitCtx,
-    api: &Api,
-    slug: &RepoSlug,
-    here: Here,
-) -> Result<Resolved> {
+async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) -> Result<Found> {
     match here {
         Here::Branch(branch) => {
             let resolved = resolve_branch(api, slug, &branch, None).await?;
@@ -386,12 +387,11 @@ async fn resolve_here(
             }
             Ok(resolved)
         }
-        Here::Detached(sha) => Ok(Resolved {
+        Here::Detached(sha) => Ok(Found {
             slug: slug.clone(),
             label: format!("commit {} (detached HEAD)", sha.short()),
             sha,
             selector: None,
-            elsewhere: None,
         }),
     }
 }
