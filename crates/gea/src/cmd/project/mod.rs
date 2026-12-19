@@ -24,6 +24,7 @@ use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 pub use model::{Board, Card, Column, ProjectRef};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -458,9 +459,12 @@ async fn set_state(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
-    let found = ops::find(api, &scope, &a.title, a.id).await?;
-    ops::set_state(api, &scope, found.id, closed).await?;
-    emit.line(&format!("✓ {said} board {:?}", found.title))
+    let plan = boards(api, &scope, a).await?;
+    plan.run(async |found| {
+        ops::set_state(api, &scope, found.id, closed).await?;
+        emit.line(&format!("✓ {said} board {:?}", found.title))
+    })
+    .await
 }
 
 async fn cmd_delete(
@@ -471,15 +475,23 @@ async fn cmd_delete(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
-    let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
+    let plan = boards(api, &scope, &a.name).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!("delete board {:?} and its columns", found.title)),
-    )?;
-    ops::delete(api, &scope, found.id).await?;
-    emit.line(&format!("✓ deleted board {:?}", found.title))
+    plan.confirm(a.yes, |found| format!("delete board {:?} and its columns", found.title))?;
+    plan.run(async |found| {
+        ops::delete(api, &scope, found.id).await?;
+        emit.line(&format!("✓ deleted board {:?}", found.title))
+    })
+    .await
+}
+
+/// Every board named, found before any is changed.
+async fn boards(api: &Api, scope: &Scope, a: &NameArgs) -> Result<Plan<ProjectRef>> {
+    Plan::resolve(&[a.title.as_str()], async |title: &&str| {
+        ops::find(api, scope, title, a.id).await
+    })
+    .await
 }
 
 /// The board a column command names, read whole.
