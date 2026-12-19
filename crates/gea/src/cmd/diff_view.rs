@@ -66,14 +66,48 @@ pub fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
     out
 }
 
-/// Whether a diff or patch is printed with its escape sequences as they are: when the user passed
-/// `--allow-escape-sequences`, and for a `--patch` written anywhere but a terminal.
+/// Which of the server's two renderings of a change is wanted: `--patch` or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
+    /// A unified diff, for reading.
+    Diff,
+    /// A `git format-patch` mail, for `git am`.
+    Patch,
+}
+
+impl DiffKind {
+    /// `Patch` when `--patch` was given.
+    pub fn from_patch_flag(patch: bool) -> Self {
+        if patch { Self::Patch } else { Self::Diff }
+    }
+
+    /// The `{diffType}` the `.diff`/`.patch` routes take.
+    pub fn route(self) -> &'static str {
+        match self {
+            Self::Diff => "diff",
+            Self::Patch => "patch",
+        }
+    }
+}
+
+/// What a diff or patch leaf prints: [`render`]'s defanged and coloured view, except for a patch
+/// that is going to a file or a pipe (`off_terminal`: stdout is not a terminal, or `--output`
+/// named a file), which is the text as the client decoded it, neither defanged nor coloured.
 ///
-/// A patch off a terminal is a file for `git am`, and one whose form feeds had become `^L` no
-/// longer applies; there is no terminal for it to reprogram. A diff stays defanged in a pipe too,
-/// because a pipe so often ends in a pager or a log someone reads on a terminal.
-pub fn keeps_escapes(allow: bool, patch: bool, term: &Term) -> bool {
-    allow || (patch && !term.tty)
+/// Such a patch is input for `git am`, and one whose form feeds had become `^L`, or whose lines
+/// carried colour codes, no longer applies; there is no terminal for it to reprogram. A diff stays
+/// defanged in a pipe too, because a pipe so often ends in a pager or a log read on a terminal.
+pub fn for_output(
+    text: &str,
+    term: &Term,
+    kind: DiffKind,
+    off_terminal: bool,
+    allow_escapes: bool,
+) -> String {
+    match kind {
+        DiffKind::Patch if off_terminal => text.to_owned(),
+        DiffKind::Patch | DiffKind::Diff => render(text, term, allow_escapes),
+    }
 }
 
 /// Replace control characters with caret notation, unless `allow` (the user passed
@@ -126,15 +160,19 @@ mod tests {
     /// and `^[` for an ESC byte, so `git am x.patch` rejected the hunk whose context no longer
     /// matched the file. A patch off a terminal keeps its bytes; on one, and a diff anywhere,
     /// is still defanged unless asked.
+    /// Colour forced into a pipe (`CLICOLOR_FORCE=1`, `--color always`) or a terminal writing to
+    /// `--output` must not reach the patch either.
     #[test]
-    fn only_a_patch_off_a_terminal_keeps_its_escapes() {
-        let (pipe, tty) = (Term::piped(), Term::tty(80));
-        assert!(keeps_escapes(false, true, &pipe));
-        assert!(!keeps_escapes(false, true, &tty));
-        assert!(!keeps_escapes(false, false, &pipe));
-        assert!(keeps_escapes(true, false, &tty));
-        let patch = "+\x0cpage\n";
-        assert_eq!(render(patch, &pipe, keeps_escapes(false, true, &pipe)), patch);
+    fn only_a_patch_off_a_terminal_keeps_its_bytes() {
+        let patch = "+\x0cpage\n-gone\n";
+        let coloured = Term { tty: false, width: 80, color: true, hyperlinks: false };
+        assert_eq!(for_output(patch, &coloured, DiffKind::Patch, true, false), patch);
+        let tty = Term { tty: true, ..coloured };
+        assert_eq!(for_output(patch, &tty, DiffKind::Patch, true, false), patch, "--output");
+        let shown = for_output(patch, &tty, DiffKind::Patch, false, false);
+        assert!(shown.contains("^L") && shown.contains("\x1b["), "{shown:?}");
+        let diff = for_output(patch, &Term::piped(), DiffKind::Diff, true, false);
+        assert!(diff.contains("^L"), "a diff stays defanged in a pipe: {diff:?}");
     }
 
     /// Bug this prevents: colourising before sanitising, which would strip the SGR codes we just

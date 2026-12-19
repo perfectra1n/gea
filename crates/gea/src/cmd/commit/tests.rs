@@ -134,13 +134,14 @@ fn query_of(fake: &FakeTransport, path: &str) -> String {
 fn list_sends_ref_path_and_not_and_skips_costly_fields() {
     let fake = fake(&green());
     let (result, _) = t::run_captured(
-        &["commit", "list", "v1", "--path", "src", "--not", "v0"],
+        &["commit", "list", "v1", "--path", "src", "--not", "main"],
         fake.clone(),
         t::checkout,
     );
     result.unwrap();
     let q = query_of(&fake, "/api/v1/repos/o/r/commits");
-    for want in ["sha=v1", "path=src", "not=v0", "stat=false", "files=false", "verification=false"]
+    for want in
+        ["sha=v1", "path=src", "not=main", "stat=false", "files=false", "verification=false"]
     {
         assert!(q.contains(want), "{want} missing from {q}");
     }
@@ -523,4 +524,48 @@ fn a_subject_cannot_forge_a_row() {
     result.unwrap();
     assert_eq!(out.lines().count(), 1, "{out:?}");
     assert!(out.contains("Al^Jf00^Iforged^Ix"), "{out:?}");
+}
+
+/// A server that has no `nope` or `gone` and answers a comparison naming one with a 404.
+fn missing_refs() -> Arc<FakeTransport> {
+    let gone = || Canned::json(404, r#"{"message":"object does not exist"}"#);
+    let fake = t::on(server(&green()), "GET", "/api/v1/repos/o/r/git/commits/nope", gone());
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/gone", gone());
+    Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/compare/main...gone", gone()))
+}
+
+/// Bug this prevents: `gea commit list main --not mian` reaching `git rev-list` on the server,
+/// which answers an unknown ref with a 500, or a 404 blamed on `main`. The `--not` ref is looked
+/// up first and named as typed, before the list is asked for.
+#[test]
+fn list_names_a_missing_not_ref_before_listing() {
+    let fake = missing_refs();
+    let (result, _) =
+        t::run_captured(&["commit", "list", "main", "--not", "nope"], fake.clone(), t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5, "{err}");
+    assert!(err.to_string().contains("nope"), "{err}");
+    assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/commits").is_empty());
+}
+
+/// The history page has no `--not`: refused before any request, rather than dropped silently.
+#[test]
+fn list_web_refuses_not() {
+    let fake = fake(&green());
+    let (result, _) =
+        t::run_captured(&["commit", "list", "-w", "--not", "main"], fake.clone(), t::checkout);
+    assert_eq!(result.unwrap_err().exit_code(), 2);
+    assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
+}
+
+/// Bug this prevents: `gea commit compare main...gone` reporting the comparison as missing
+/// rather than which side of it is.
+#[test]
+fn compare_names_the_missing_side() {
+    let (result, _) =
+        t::run_captured(&["commit", "compare", "main...gone"], missing_refs(), t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5, "{err}");
+    assert!(err.to_string().contains("gone"), "{err}");
+    assert!(!err.to_string().contains("main...gone"), "{err}");
 }

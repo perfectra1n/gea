@@ -4,8 +4,12 @@ use clap::Args as ClapArgs;
 use gitea_core::error::Result;
 use gitea_core::http::encode;
 
+use gitea_client::Api;
+use gitea_core::types::RepoSlug;
+
+use super::target;
 use crate::args::RevArg;
-use crate::cmd::support::{self, Emit, usage};
+use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -108,7 +112,14 @@ pub async fn run(
         verification: Some(false),
         ..Default::default()
     };
-    let compared = api.repo().compare_diff(&slug.owner, &slug.name, &spec.basehead(), &q).await?;
+    let compared =
+        match api.repo().compare_diff(&slug.owner, &slug.name, &spec.basehead(), &q).await {
+            Ok(compared) => compared,
+            Err(e) if resolve::is_missing(&e) => {
+                return Err(missing_side(&api, &slug, spec, e).await);
+            }
+            Err(e) => return Err(e),
+        };
     let term = *rt.term();
     if !emit.machine() {
         match compared.total_commits {
@@ -134,4 +145,22 @@ pub async fn run(
         }
         table.render_to_string()
     })
+}
+
+/// The error for a comparison the server could not find: the side that does not exist, named as
+/// typed (BASE first), or the server's own answer when both sides exist.
+async fn missing_side(
+    api: &Api,
+    slug: &RepoSlug,
+    spec: &CompareSpec,
+    e: gitea_core::Error,
+) -> gitea_core::Error {
+    for side in [&spec.base, &spec.head] {
+        if let Err(missing) = target::commit_of(api, slug, side).await
+            && resolve::is_missing(&missing)
+        {
+            return missing;
+        }
+    }
+    e
 }

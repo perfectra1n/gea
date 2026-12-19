@@ -2,6 +2,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_core::error::Result;
+use gitea_core::http::encode;
 
 use super::target;
 use crate::args::RevArg;
@@ -45,6 +46,11 @@ pub struct Args {
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
+    if a.web && a.not.is_some() {
+        return Err(support::usage(
+            "the commit history page has no --not; drop -w to list the commits here",
+        ));
+    }
     let (slug, from) = target::list_from(rt, globals, &api, a.rev.as_ref()).await?;
     if a.web {
         // The history page needs a ref: `/commits` alone is a 404.
@@ -52,8 +58,17 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
             Some(from) => from.clone(),
             None => resolve::default_branch(&api, &slug).await?,
         };
-        let url = support::WebUrl::root(rt).repo(&slug)?.segment("commits")?.segment(&from)?;
+        let mut url = support::WebUrl::root(rt).repo(&slug)?.segment("commits")?.segment(&from)?;
+        if let Some(path) = a.path.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty())
+        {
+            url = url.path(&encode::path_like(path)?);
+        }
         return support::Interact::of(rt).open(&url);
+    }
+    // The server feeds `--not` to `git rev-list` and answers one it lacks with a 500, so it is
+    // looked up first, and a missing one is named as typed.
+    if let Some(not) = &a.not {
+        target::commit_of(&api, &slug, not).await?;
     }
     // Stats, files and signatures cost the server work for every commit listed, so they are
     // asked for only when the output will show them. The signature lives in `commit`.

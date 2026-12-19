@@ -5,7 +5,7 @@ use gitea_core::error::Result;
 
 use super::target;
 use crate::args::RevArg;
-use crate::cmd::diff_view;
+use crate::cmd::diff_view::{self, DiffKind};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -16,7 +16,8 @@ Show a commit's diff against its first parent, or its patch.
 
 Terminal escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
-A --patch that is piped or redirected is written byte for byte, so it applies with git am.
+A --patch that is piped, redirected or saved with --output is written without caret notation
+or color, so it applies with git am.
 Color is controlled by the global --color option.
 
   gea commit diff
@@ -48,11 +49,22 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     if a.web {
         return support::Interact::of(rt).open(&target::web_page(rt, &rev)?);
     }
-    let kind = if a.patch { "patch" } else { "diff" };
+    let kind = DiffKind::from_patch_flag(a.patch);
     let text = api
         .repo()
-        .download_commit_diff_or_patch(&rev.slug.owner, &rev.slug.name, rev.sha.as_str(), kind)
+        .download_commit_diff_or_patch(
+            &rev.slug.owner,
+            &rev.slug.name,
+            rev.sha.as_str(),
+            kind.route(),
+        )
         .await?;
-    let keep = diff_view::keeps_escapes(a.allow_escape_sequences, a.patch, rt.term());
-    emit.text(&diff_view::render(&text, rt.term(), keep))
+    let off_terminal = !rt.term().tty || globals.output.is_some();
+    emit.text(&diff_view::for_output(
+        &text,
+        rt.term(),
+        kind,
+        off_terminal,
+        a.allow_escape_sequences,
+    ))
 }
