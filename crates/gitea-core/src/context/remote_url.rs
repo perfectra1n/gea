@@ -214,28 +214,32 @@ fn repo_path<'a>(host: &'a HostKey, segments: &[&str]) -> Resolution<'a> {
 /// the path: `git@ssh.example:o/r.git` becomes `git@work-forge:o/r.git`. A remote written this
 /// way goes through the user's `~/.ssh/config`, and resolves again through `ssh_host`.
 ///
-/// The URL's own port is dropped, since an alias's port is ssh_config's business; an alias that
-/// names a port gets it, in the `ssh://` form, because the scp-like form cannot carry one.
+/// An alias that names a port gets it; one that does not keeps the URL's own port, since an
+/// instance's SSH server on a non-standard port is still there behind the alias. Either way a
+/// port is written in the `ssh://` form, because the scp-like form cannot carry one.
 /// `None` when `ssh_url` is not an SSH URL.
 pub fn with_ssh_host(ssh_url: &str, alias: &SshHost) -> Option<String> {
     let t = ssh_url.trim();
-    let (scheme, user, path) = match t.split_once("://") {
+    let (scheme, user, port, path) = match t.split_once("://") {
         Some((scheme, rest)) => {
             let scheme = scheme.to_ascii_lowercase();
             if !matches!(scheme.as_str(), "ssh" | "git+ssh") {
                 return None;
             }
             let (authority, path) = rest.split_once('/')?;
-            (Some(scheme), user_of(authority), path)
+            let (_, port) = split_host_port(strip_userinfo(authority))?;
+            (Some(scheme), user_of(authority), port, path)
         }
         None => {
             let user = user_of(t.split_once(':')?.0);
             let (_, tail) = split_scp(strip_userinfo(t))?;
-            (None, user, tail)
+            (None, user, None, tail)
         }
     };
     let host = alias.host();
-    Some(match (scheme, alias.port()) {
+    // The alias's own port wins; without one, the instance's SSH port is kept (in the `ssh://`
+    // form, the only one that carries a port), since an alias need not set a `Port`.
+    Some(match (scheme, alias.port().or(port)) {
         (Some(scheme), Some(port)) => format!("{scheme}://{user}{host}:{port}/{path}"),
         (Some(scheme), None) => format!("{scheme}://{user}{host}/{path}"),
         (None, Some(port)) => format!("ssh://{user}{host}:{port}/{path}"),
@@ -582,8 +586,9 @@ mod tests {
         let forge = alias("work-forge");
         let cases = [
             ("git@ssh.example:o/r.git", "git@work-forge:o/r.git"),
-            ("git@ssh.example:2222/o/r.git", "git@work-forge:o/r.git"),
-            ("ssh://git@ssh.example:2222/o/r.git", "ssh://git@work-forge/o/r.git"),
+            ("git@ssh.example:2222/o/r.git", "git@work-forge:2222/o/r.git"),
+            ("ssh://git@ssh.example:2222/o/r.git", "ssh://git@work-forge:2222/o/r.git"),
+            ("ssh://git@ssh.example/o/r.git", "ssh://git@work-forge/o/r.git"),
             ("ssh.example:o/r.git", "work-forge:o/r.git"),
         ];
         for (input, want) in cases {
