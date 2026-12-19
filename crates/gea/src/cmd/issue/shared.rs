@@ -49,7 +49,6 @@
 //! wrappers at the bottom of this file take the newtypes, so every call site in layers above
 //! is type-checked, and `.get()` appears in exactly one place per operation.
 
-
 use gitea_client::Api;
 use gitea_core::error::{Resource, Result};
 use gitea_core::http::Request;
