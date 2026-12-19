@@ -786,10 +786,11 @@ mod tests {
     fn edit_merges_named_units_over_the_current_map() {
         let args = edit_args(|a| a.units = vec![grant("repo.code=write")]);
         let body = merge_edit(&args, dev()).unwrap();
+        let wire = serde_json::to_value(&body).unwrap();
+        assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
         let units = body.units_map.unwrap();
         assert_eq!(units["repo.code"], "write");
         assert_eq!(units["repo.issues"], "read", "an unnamed unit lost its level");
-        assert!(serde_json::to_value(&body.units).unwrap().is_null());
     }
 
     #[test]
