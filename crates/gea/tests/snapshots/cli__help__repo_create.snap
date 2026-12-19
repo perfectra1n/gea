@@ -38,10 +38,10 @@ Options:
           Add a README, so the repository is not empty
 
       --gitignore <NAME>
-          Gitignore template(s) to seed, comma-separated (`gea raw misc list-gitignores-templates`)
+          Gitignore template(s) to seed, comma-separated (`gea repo gitignore list`)
 
       --license <NAME>
-          Licence template to seed (`gea raw misc list-license-templates`)
+          Licence template to seed (`gea repo license list`)
 
       --from-template <OWNER/NAME>
           Create from a template repository. Spelled `--from-template` because `--template` is the

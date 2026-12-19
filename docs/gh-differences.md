@@ -22,6 +22,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `GEA_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after gea's settings; see 10 below |
 | `--paginate` | `gh api` only | every list too | One way to say "all of it"; see 11 below |
 | `--web` in a pipe | opens a browser | prints the URL | A script has no browser; see 11 below |
+| import credentials | `--auth-password`/`--auth-token` values (`gt`) | files, stdin or a prompt only | Argv lands in shell history; see 12 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -188,3 +189,9 @@ And several groups have no GitHub counterpart to copy from, so their shape is `g
 `gh` has `--paginate` on `gh api` only; its lists take `-L` and nothing else. In `gea`, `--paginate` and `--limit` are global and every porcelain list honours them, so `gea issue list --paginate` shows the whole collection and `--limit N` stops after N, exactly as they do for `gea api`.
 
 `-w/--web` (and `gea browse`) opens a browser only when stdout is a terminal, and then detached, so `gea` returns at once. In a pipe it prints the URL instead: `gea pr view 42 --web | pbcopy` copies the address, and a script never starts a browser nobody is looking at.
+
+## 12. `repo migrate` takes source credentials from a file, stdin or a prompt, never a value
+
+`gh` has no import command; the official Gitea CLI (`gt repo migrate`) takes the source's password and token as `--auth-password` and `--auth-token` values, with a note to prefer the file forms. `gea repo migrate` has only the safe forms: `--auth-user USER` with the password from `--auth-password-file FILE`, a hidden prompt, or the first line of a pipe; and a token from `--auth-token-file FILE` or `--with-token` (a hidden prompt, or a pipe). A file flag takes `-` for stdin, so `pass show gh | gea repo migrate URL --service github --auth-token-file - --private` works. A value on the command line lands in shell history and in the process list, and an import is exactly the moment someone pastes a long-lived token for another forge. An address with credentials in it (`https://user:pass@host/…`) is refused for the same reason, and because Gitea would store it with the repository. Under `--dry-run` nothing is read and the report shows the mask where the secret would travel.
+
+Visibility follows `gea repo create`: `--public` or `--private`, or the prompt, never a default.

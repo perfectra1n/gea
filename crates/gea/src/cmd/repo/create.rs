@@ -17,11 +17,12 @@ use gitea_core::Result;
 use gitea_core::context::git::{CloneSpec, PushSpec};
 use gitea_core::types::{RepoSlug, same_name};
 use gitea_model::{
-    CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
+    CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptionsService,
     ObjectFormatName, Repository,
 };
 
-use crate::args::known_enum;
+use super::migrate;
+use crate::args::{CloneUrl, known_enum};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit};
 use crate::runtime::Runtime;
@@ -77,11 +78,11 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["source", "mirror_from"])]
     pub add_readme: bool,
 
-    /// Gitignore template(s) to seed, comma-separated (`gea raw misc list-gitignores-templates`)
+    /// Gitignore template(s) to seed, comma-separated (`gea repo gitignore list`)
     #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"])]
     pub gitignore: Option<String>,
 
-    /// Licence template to seed (`gea raw misc list-license-templates`)
+    /// Licence template to seed (`gea repo license list`)
     #[arg(long, value_name = "NAME", conflicts_with_all = ["source", "mirror_from"])]
     pub license: Option<String>,
 
@@ -93,7 +94,7 @@ pub struct Args {
     /// Create as a pull mirror of this URL. Only possible at creation time — Gitea cannot
     /// convert an existing repository into a pull mirror
     #[arg(long, value_name = "URL")]
-    pub mirror_from: Option<String>,
+    pub mirror_from: Option<CloneUrl>,
 
     /// Git object format. Gitea-only, and permanent
     #[arg(long, value_name = "FORMAT", value_parser = known_enum::<ObjectFormatName>())]
@@ -118,22 +119,24 @@ pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit) -> Result<()> {
 /// The one API call, and the interaction that has to happen before it.
 async fn create(rt: &Runtime, api: &Api, args: &Args) -> Result<Repository> {
     let slug = name_for(rt, api, args).await?;
-    let private = visibility(rt, args)?;
+    let private = visibility(rt, args.public, args.private)?;
 
     if let Some(url) = &args.mirror_from {
-        // A pull mirror is `POST /repos/migrate` with `mirror: true`, not `POST /user/repos`.
-        // Everything else here would be silently ignored by that endpoint, so the flags that
-        // cannot apply are `conflicts_with`ed on the argument instead of dropped quietly.
-        let body = MigrateRepoOptions {
-            clone_addr: url.clone(),
-            repo_name: slug.name.clone(),
-            repo_owner: Some(slug.owner.clone()),
-            description: args.description.clone(),
-            mirror: Some(true),
-            private: Some(private),
-            ..MigrateRepoOptions::default()
+        // A pull mirror is `POST /repos/migrate` with `mirror: true`, not `POST /user/repos`:
+        // `gea repo migrate --mirror`'s body. Everything else here would be silently ignored by
+        // that endpoint, so the flags that cannot apply are `conflicts_with`ed on the argument
+        // instead of dropped quietly.
+        let opts = migrate::MigrateOpts {
+            service: &MigrateRepoOptionsService::Git,
+            description: args.description.as_deref(),
+            mirror: true,
+            interval: None,
+            items: migrate::Items::default(),
+            lfs: false,
+            lfs_endpoint: None,
+            auth: &migrate::SourceAuth::None,
         };
-        return api.repo().migrate(&body).await;
+        return migrate::post(api, &migrate::body(&(&slug).into(), url, private, &opts)).await;
     }
 
     if let Some(template) = &args.from_template {
@@ -212,11 +215,13 @@ pub(crate) fn repo_option(args: &Args, name: &str, private: bool) -> CreateRepoO
 /// Deliberately no default. A default of public eventually publishes somebody's private work; a
 /// default of private surprises the other half of users. `gh` prompts for exactly this reason and
 /// refuses non-interactively, and so do we.
-fn visibility(rt: &Runtime, args: &Args) -> Result<bool> {
-    if args.private {
+///
+/// Shared with `repo migrate`, which takes the same `--public`/`--private` pair.
+pub(crate) fn visibility(rt: &Runtime, public: bool, private: bool) -> Result<bool> {
+    if private {
         return Ok(true);
     }
-    if args.public {
+    if public {
         return Ok(false);
     }
     if !support::can_prompt(rt) {
@@ -311,7 +316,9 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {
+/// The new repository: its document under `--json`, otherwise its URL on stdout. Shared with
+/// `repo migrate`.
+pub(crate) fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {
     if emit.machine() {
         return emit.json(repo);
     }

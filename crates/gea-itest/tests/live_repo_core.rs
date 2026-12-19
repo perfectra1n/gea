@@ -1556,6 +1556,108 @@ fn migrating_produces_a_mirror_that_syncs() {
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
 
+/// `gea repo migrate` from another Gitea, with its issues and labels, the source token piped in
+/// through `--auth-token-file -`.
+///
+/// The `gitea` service reads the source through its API, so the address is the repository's web
+/// address on the address the *server* can reach ([`Instance::internal_url`]), without `.git`:
+/// `http://localhost:3000/owner/name`.
+#[test]
+fn migrating_from_gitea_copies_issues_and_labels() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migsrc");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let (code, body) =
+        source.api("POST", "labels", Some(r#"{"name":"carried-label","color":"ff0000"}"#));
+    assert!((200..300).contains(&code), "could not seed a label: {code} {body}");
+    let (code, body) = source.api("POST", "issues", Some(r#"{"title":"carried over issue"}"#));
+    assert!((200..300).contains(&code), "could not seed an issue: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-migdst");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}", inst.internal_url(), source.slug());
+    let run = inst.gea_stdin(
+        [
+            "repo",
+            "migrate",
+            &url,
+            &dest,
+            "--service",
+            "gitea",
+            "--issues",
+            "--labels",
+            "--private",
+            "--auth-token-file",
+            "-",
+        ],
+        &format!("{}\n", inst.token),
+    );
+    run.assert_ok("gea repo migrate --service gitea");
+
+    let (code, issues) = inst.api("GET", &format!("repos/{dest}/issues?state=all"), None);
+    assert_eq!(code, 200, "{issues}");
+    assert!(issues.contains("carried over issue"), "the issue did not come along: {issues}");
+    let (code, labels) = inst.api("GET", &format!("repos/{dest}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert!(labels.contains("carried-label"), "the label did not come along: {labels}");
+    assert_eq!(repo_json(inst, &dest)["private"], serde_json::json!(true));
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// `--mirror --mirror-interval` produces a pull mirror on the source's commit, with the interval
+/// as Gitea stores it.
+#[test]
+fn migrating_as_a_mirror_records_the_interval() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migmir");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let name = inst.unique_repo_name("rc-migmird");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}.git", inst.internal_url(), source.slug());
+    inst.gea(["repo", "migrate", &url, &dest, "--mirror", "--mirror-interval", "10m", "--public"])
+        .assert_ok("gea repo migrate --mirror");
+
+    let made = repo_json(inst, &dest);
+    assert_eq!(made["mirror"], serde_json::json!(true), "{made}");
+    assert_eq!(made["mirror_interval"], serde_json::json!("10m0s"), "{made}");
+    assert_eq!(made["private"], serde_json::json!(false), "{made}");
+    assert_eq!(
+        branch_head(inst, &dest, "main"),
+        branch_head(inst, &source.slug(), "main"),
+        "the mirror is not on its source's commit"
+    );
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// A mirror cannot carry issues; that is refused before anything is created.
+#[test]
+fn a_mirror_with_issues_is_refused_locally() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo migrate"]);
+    let name = inst.unique_repo_name("rc-migref");
+    let dest = format!("{}/{name}", inst.user);
+    let run = inst.gea([
+        "repo",
+        "migrate",
+        "https://example.com/a/b.git",
+        &dest,
+        "--mirror",
+        "--issues",
+        "--service",
+        "github",
+        "--private",
+    ]);
+    run.assert_code(2, "a mirror with issues");
+    assert!(run.stderr.contains("a mirror copies git data only"), "{}", run.stderr);
+    assert!(!exists(inst, &dest), "a refused import created {dest}");
+}
+
 // ---------------------------------------------------------------- repository Actions
 
 /// The repository runner lifecycle, which needs no runner process: the registration token is minted

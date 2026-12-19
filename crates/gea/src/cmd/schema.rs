@@ -129,6 +129,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("repo edit", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("repo fork", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("repo list", FieldTable::Model(f::FIELDS_REPOSITORY)),
+    ("repo migrate", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("repo view", FieldTable::Model(f::FIELDS_REPOSITORY)),
     ("run artifacts", FieldTable::Model(f::FIELDS_ACTION_ARTIFACT)),
     ("run jobs", FieldTable::Model(f::FIELDS_ACTION_WORKFLOW_JOB)),
