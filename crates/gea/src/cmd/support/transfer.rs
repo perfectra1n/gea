@@ -264,7 +264,14 @@ impl SaveArgs {
         match std::fs::metadata(&dir) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Err(not_a_dir()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Missing is fine, unless what does exist on the way to it is a file: Windows
+            // reports a path through a file as not found, not as "not a directory".
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let nearest = dir.ancestors().skip(1).find_map(|a| std::fs::metadata(a).ok());
+                if nearest.is_some_and(|m| !m.is_dir()) {
+                    return Err(not_a_dir());
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Err(not_a_dir()),
             Err(e) => {
                 return Err(support::usage(format!("cannot use -D/--dir {}: {e}", dir.display())));
@@ -664,14 +671,12 @@ mod tests {
         let save = SaveArgs { dir: Some(file), ..SaveArgs::default() };
         let e = save.destination("x.tgz").unwrap_err();
         assert!(e.to_string().contains("not a directory"), "{e}");
-        // A path through a file is refused too, not left for the first write to fail on. Unix
-        // only: Windows reports such a path as not found.
-        if cfg!(unix) {
-            let through =
-                SaveArgs { dir: Some(dir.path().join("out").join("sub")), ..SaveArgs::default() };
-            let e = through.destination("x.tgz").unwrap_err();
-            assert!(e.to_string().contains("not a directory"), "{e}");
-        }
+        // A path through a file is refused too (Unix says "not a directory", Windows "not
+        // found"), not left for the first write to fail on.
+        let through =
+            SaveArgs { dir: Some(dir.path().join("out").join("sub")), ..SaveArgs::default() };
+        let e = through.destination("x.tgz").unwrap_err();
+        assert!(e.to_string().contains("not a directory"), "{e}");
     }
 
     #[test]
