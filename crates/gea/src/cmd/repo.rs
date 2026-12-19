@@ -196,3 +196,73 @@ mod tests {
         assert_eq!(remote_in(&git, &host(), &slug).unwrap().as_deref(), Some("upstream"));
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","description":"The thing","owner":{"login":"o"},"private":false,"fork":false,"archived":false,"stars_count":3,"forks_count":1,"open_issues_count":2,"open_pr_counter":1,"default_branch":"main","html_url":"https://forge.test/o/r","clone_url":"https://forge.test/o/r.git","ssh_url":"git@forge.test:o/r.git"}"#;
+    const NEW: &str = r#"{"id":2,"name":"n","full_name":"me/n","owner":{"login":"me"},"default_branch":"main","html_url":"https://forge.test/me/n","clone_url":"https://forge.test/me/n.git"}"#;
+    const FORK: &str = r#"{"id":3,"name":"r","full_name":"me/r","owner":{"login":"me"},"fork":true,"default_branch":"main","html_url":"https://forge.test/me/r","clone_url":"https://forge.test/me/r.git"}"#;
+
+    fn fake() -> Arc<gitea_core::http::FakeTransport> {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/user/repos", t::one_page(&format!("[{REPO}]")));
+        let fake = t::on(fake, "GET", "/api/v1/users/nobody/repos", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, REPO));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r", Canned::json(200, REPO));
+        let fake = t::on(fake, "POST", "/api/v1/user/repos", Canned::json(201, NEW));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/forks", Canned::json(202, FORK));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":7,"login":"me"}"#));
+        Arc::new(fake)
+    }
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf
+    /// that prints on stdout; and that the leaves which print nothing there still print nothing.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let runs: &[&[&str]] = &[
+            &["repo", "list"],
+            &["repo", "list", "--json", "full_name,private"],
+            &["repo", "list", "--jq", ".[].name"],
+            &["repo", "list", "--json"],
+            &["repo", "list", "nobody"],
+            &["repo", "list", "nobody", "--json", "name"],
+            &["repo", "view", "o/r"],
+            &["repo", "view", "o/r", "--json", "full_name,stars_count"],
+            &["repo", "view", "o/r", "--jq", ".default_branch"],
+            &["repo", "view", "o/r", "--json"],
+            &["repo", "create", "n", "--private"],
+            &["repo", "create", "n", "--private", "--json", "full_name"],
+            &["repo", "create", "n", "--private", "--jq", ".clone_url"],
+            &["repo", "create", "n", "--private", "--json"],
+            &["repo", "fork", "o/r"],
+            &["repo", "fork", "o/r", "--json", "full_name,fork"],
+            &["repo", "fork", "o/r", "--jq", ".html_url"],
+            &["repo", "fork", "o/r", "--json"],
+            &["repo", "edit", "o/r", "--description", "The thing"],
+            &["repo", "edit", "o/r", "--description", "The thing", "--json", "description"],
+            &["repo", "edit", "o/r", "--description", "The thing", "--jq", ".name"],
+            &["repo", "edit", "o/r", "--json"],
+            &["repo", "rename", "o/r", "r2"],
+            &["repo", "rename", "o/r", "r2", "--json"],
+            &["repo", "set-default", "--view"],
+            &["repo", "set-default", "--view", "--json"],
+            &["repo", "archive", "o/r", "--yes"],
+            &["repo", "unarchive", "o/r", "--yes", "--json"],
+            &["repo", "delete", "o/r", "--yes"],
+        ];
+        insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
+    }
+}
