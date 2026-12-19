@@ -128,7 +128,7 @@ pub struct SetArgs {
     pub body: Option<String>,
     /// Read the value from a file; `-` means stdin. Bytes are sent verbatim
     #[arg(short = 'F', long = "body-file", value_name = "FILE")]
-    pub body_file: Option<String>,
+    pub body_file: Option<support::FileArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -271,48 +271,42 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
 /// overwhelmingly common shape, and a trailing `\n` inside a token is invisible, ends up in an
 /// `Authorization` header, and fails with a 401 that nobody connects to this command. Anyone who
 /// needs the bytes exactly says `--body-file -`, which trims nothing.
+///
+/// Steps 2 to 4 are [`support::interact::read_secret`]'s: an empty value is refused, and a dry
+/// run reads none of them.
 fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
-    if let Some(b) = &args.body {
+    use support::interact::{Ask, InDryRun, Needed, SecretAsk, SecretSource};
+    let given = if let Some(b) = &args.body {
         support::note(
             term,
             "note: -b puts the secret in your shell history; prefer piping it, or --body-file",
         );
-        return Ok(b.clone());
-    }
-    if let Some(path) = &args.body_file {
-        let bytes = if path == "-" {
-            support::read_stdin_bytes("--body-file -", &mut std::io::stdin())?
-        } else {
-            std::fs::read(path).map_err(|e| support::usage(format!("--body-file {path}: {e}")))?
-        };
-        return String::from_utf8(bytes).map_err(|_| {
-            // The API field is a JSON string, so a non-UTF-8 secret cannot be sent at all —
-            // better to say why than to send replacement characters.
-            support::usage(format!(
-                "--body-file {path} is not valid UTF-8, and Gitea's secret value is a JSON \
-                 string; base64-encode the file first"
-            ))
-        });
-    }
+        Some(SecretSource::Value(b))
+    } else {
+        args.body_file.as_ref().map(|file| SecretSource::File {
+            flag: "--body-file",
+            file,
+            shape: support::Shape::Verbatim,
+        })
+    };
     // The value a dry run would send is withheld with the request, so it is not asked for — as
     // with `admin user create`'s password. The report shows the field masked either way.
-    if crate::session::previews_writes() {
-        return Ok(gitea_core::http::redact::MASK.to_owned());
-    }
-    support::interact::secret_or_stdin(
-        may_prompt,
-        support::interact::Needed::Flag("-b/--body"),
-        &format!("Value for {}", args.name),
-        &format!(
-            "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
-            args.name
-        ),
-        support::interact::Piped::Whole,
+    support::interact::read_secret(
+        given,
+        &SecretAsk {
+            may_prompt,
+            needed: Needed::Flag("-b/--body"),
+            prompt: &format!("Value for {}", args.name),
+            missing: &format!(
+                "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
+                args.name
+            ),
+            piped: support::Shape::TrimNewline,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Mask,
+        },
     )
 }
-
-/// Shared with [`crate::cmd::variable`] so the two commands treat a piped value identically.
-pub(crate) use crate::cmd::support::interact::strip_one_newline;
 
 #[cfg(test)]
 mod tests {
@@ -409,17 +403,6 @@ mod tests {
         assert_eq!(announced, "set TOKEN for o/r");
     }
 
-    /// stdin is the shape a script uses, and `echo` appends a newline that would otherwise become
-    /// part of the token — an invisible byte producing a 401 nobody connects to this command.
-    #[test]
-    fn one_trailing_newline_is_stripped_and_no_more() {
-        assert_eq!(strip_one_newline("hunter2\n"), "hunter2");
-        assert_eq!(strip_one_newline("hunter2\r\n"), "hunter2");
-        assert_eq!(strip_one_newline("hunter2\n\n"), "hunter2\n");
-        assert_eq!(strip_one_newline("multi\nline"), "multi\nline");
-        assert_eq!(strip_one_newline(""), "");
-    }
-
     /// `--body-file` sends bytes verbatim — no trimming — because that is the flag for a PEM key,
     /// whose trailing newline is part of the file. Bug this prevents: applying stdin's
     /// newline-trimming rule to a file and silently truncating a key.
@@ -433,7 +416,7 @@ mod tests {
             name: "KEY".to_owned(),
             scope: ScopeArgs { org: None, user: false },
             body: None,
-            body_file: Some(path.to_str().unwrap().to_owned()),
+            body_file: Some(support::FileArg::Path(path)),
         };
         assert_eq!(read_value(&Term::piped(), false, &args).unwrap(), PEM);
     }
