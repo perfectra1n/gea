@@ -29,30 +29,38 @@ pub struct AgentSigner {
     blob: Vec<u8>,
     id: KeyId,
     algorithm: SigAlgorithm,
+    /// The instance the signatures are for, named in a signing failure.
+    host: String,
 }
 
 impl AgentSigner {
     /// Connect to the agent at `$SSH_AUTH_SOCK` and pick the key `fingerprint` names, or the
-    /// only usable one (ed25519 or RSA) when it names none.
+    /// only usable one (ed25519 or RSA) when it names none. A named key of a type Gitea cannot
+    /// verify is reported as such, not as missing. `host` is the instance, for later errors.
     pub fn connect(
         env: &dyn Env,
         fingerprint: Option<&KeyId>,
+        host: &str,
     ) -> std::result::Result<Self, SignFailure> {
         let socket =
             env.get_os("SSH_AUTH_SOCK").map(PathBuf::from).ok_or(SignFailure::AgentUnavailable)?;
         let keys = identities(&socket)?;
-        let usable: Vec<(Vec<u8>, KeyId, SigAlgorithm)> = keys
-            .into_iter()
-            .filter_map(|blob| {
-                let public = PublicKey::from_bytes(&blob).ok()?;
-                let algorithm = match public.algorithm() {
-                    Algorithm::Ed25519 => SigAlgorithm::Ed25519,
-                    Algorithm::Rsa { .. } => SigAlgorithm::RsaSha512,
-                    _ => return None,
-                };
-                Some((blob, KeyId::of(&public), algorithm))
-            })
-            .collect();
+        let mut usable: Vec<(Vec<u8>, KeyId, SigAlgorithm)> = Vec::new();
+        for blob in keys {
+            let Ok(public) = PublicKey::from_bytes(&blob) else { continue };
+            let id = KeyId::of(&public);
+            let algorithm = match public.algorithm() {
+                Algorithm::Ed25519 => SigAlgorithm::Ed25519,
+                Algorithm::Rsa { .. } => SigAlgorithm::RsaSha512,
+                other => {
+                    if fingerprint == Some(&id) {
+                        return Err(SignFailure::UnsupportedKeyType(other.as_str().to_owned()));
+                    }
+                    continue;
+                }
+            };
+            usable.push((blob, id, algorithm));
+        }
         let chosen = match fingerprint {
             Some(want) => usable.into_iter().find(|(_, id, _)| id == want),
             None => match usable.len() {
@@ -65,7 +73,7 @@ impl AgentSigner {
             },
         };
         let (blob, id, algorithm) = chosen.ok_or(SignFailure::KeyNotInAgent)?;
-        Ok(Self { socket, blob, id, algorithm })
+        Ok(Self { socket, blob, id, algorithm, host: host.to_owned() })
     }
 }
 
@@ -89,7 +97,7 @@ impl SshSigner for AgentSigner {
         payload.extend_from_slice(&flags.to_be_bytes());
         let failed = |failure: SignFailure| {
             Error::new(ErrorKind::SshSigning {
-                host: String::new(),
+                host: self.host.clone(),
                 key: self.id.to_string(),
                 failure,
             })
@@ -231,10 +239,15 @@ mod tests {
                 match msg[0] {
                     REQUEST_IDENTITIES => {
                         body.push(IDENTITIES_ANSWER);
-                        body.extend_from_slice(&(signers.len() as u32).to_be_bytes());
+                        let extra = usize::from(seeds.contains(&77));
+                        body.extend_from_slice(&((signers.len() + extra) as u32).to_be_bytes());
                         for s in &signers {
                             put_string(&mut body, &s.public().to_bytes().unwrap());
                             put_string(&mut body, b"comment");
+                        }
+                        if extra == 1 {
+                            put_string(&mut body, &security_key_blob());
+                            put_string(&mut body, b"a security key");
                         }
                     }
                     SIGN_REQUEST => {
@@ -269,7 +282,7 @@ mod tests {
     #[test]
     fn agent_protocol_round_trip() {
         let (_dir, env) = fake_agent(&[9]);
-        let agent = AgentSigner::connect(&env, None).unwrap();
+        let agent = AgentSigner::connect(&env, None, "h").unwrap();
         let file = FileSigner::from_keypair(Ed25519Keypair::from_seed(&[9; 32]));
         assert_eq!(agent.key_id(), file.key_id());
         assert_eq!(agent.algorithm(), SigAlgorithm::Ed25519);
@@ -279,16 +292,16 @@ mod tests {
     #[test]
     fn agent_choice_with_two_keys_and_no_fingerprint_lists_them() {
         let (_dir, env) = fake_agent(&[1, 2]);
-        match AgentSigner::connect(&env, None) {
+        match AgentSigner::connect(&env, None, "h") {
             Err(SignFailure::AgentKeyAmbiguous(ids)) => assert_eq!(ids.len(), 2),
             other => panic!("{other:?}"),
         }
         let second = FileSigner::from_keypair(Ed25519Keypair::from_seed(&[2; 32]));
-        let chosen = AgentSigner::connect(&env, Some(second.key_id())).unwrap();
+        let chosen = AgentSigner::connect(&env, Some(second.key_id()), "h").unwrap();
         assert_eq!(chosen.key_id(), second.key_id());
         let absent = KeyId::parse("SHA256:nothere").unwrap();
         assert!(matches!(
-            AgentSigner::connect(&env, Some(&absent)),
+            AgentSigner::connect(&env, Some(&absent), "h"),
             Err(SignFailure::KeyNotInAgent)
         ));
     }
@@ -296,7 +309,7 @@ mod tests {
     #[test]
     fn no_agent_is_said_plainly() {
         assert!(matches!(
-            AgentSigner::connect(&MapEnv::new(), None),
+            AgentSigner::connect(&MapEnv::new(), None, "h"),
             Err(SignFailure::AgentUnavailable)
         ));
     }
@@ -306,10 +319,44 @@ mod tests {
     #[test]
     fn a_signature_in_the_wrong_format_is_refused() {
         let (_dir, env) = fake_agent(&[99]);
-        let agent = AgentSigner::connect(&env, None).unwrap();
+        let agent = AgentSigner::connect(&env, None, "h").unwrap();
         let e = agent.sign(b"data").unwrap_err();
         assert!(
             matches!(e.kind(), ErrorKind::SshSigning { failure: SignFailure::AgentRefused, .. }),
+            "{e:?}"
+        );
+    }
+
+    /// A security-key (`sk-ssh-ed25519@openssh.com`) public key blob: a type Gitea cannot verify.
+    fn security_key_blob() -> Vec<u8> {
+        let mut blob = Vec::new();
+        put_string(&mut blob, b"sk-ssh-ed25519@openssh.com");
+        put_string(&mut blob, &[5u8; 32]);
+        put_string(&mut blob, b"ssh:");
+        blob
+    }
+
+    /// Bug this prevents: naming a key the agent holds, of a type Gitea cannot verify, and
+    /// being told the agent does not hold it.
+    #[test]
+    fn a_named_key_of_an_unsupported_type_says_so() {
+        let (_dir, env) = fake_agent(&[77]);
+        let id = KeyId::of(&PublicKey::from_bytes(&security_key_blob()).unwrap());
+        match AgentSigner::connect(&env, Some(&id), "h") {
+            Err(SignFailure::UnsupportedKeyType(t)) => assert!(t.contains("sk-"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+        // The usable key is still found.
+        assert!(AgentSigner::connect(&env, None, "h").is_ok());
+    }
+
+    #[test]
+    fn a_signing_failure_names_the_host() {
+        let (_dir, env) = fake_agent(&[99]);
+        let agent = AgentSigner::connect(&env, None, "git.example.org").unwrap();
+        let e = agent.sign(b"data").unwrap_err();
+        assert!(
+            matches!(e.kind(), ErrorKind::SshSigning { host, .. } if host == "git.example.org"),
             "{e:?}"
         );
     }

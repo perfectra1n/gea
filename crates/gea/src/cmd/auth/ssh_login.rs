@@ -86,8 +86,8 @@ pub(super) fn run(
                 AgentChoice::Only => None,
                 AgentChoice::Fingerprint(id) => Some(id),
             };
-            let signer =
-                AgentSigner::connect(common::env(), want).map_err(|f| fail("ssh-agent", f))?;
+            let signer = AgentSigner::connect(common::env(), want, host)
+                .map_err(|f| fail("ssh-agent", f))?;
             let add = format!("ssh-add -L | gea user key add - --host {host}");
             (Arc::new(signer), SignerKey::Agent, add)
         }

@@ -32,8 +32,13 @@
 //!   past, so a captured signature works for at most about twenty seconds, for the same method,
 //!   path, query and host, with any body.
 //!
+//! * `sudo` and `x-gitea-otp` are covered whenever they are sent, since they change who the
+//!   request acts as.
+//!
 //! The signature is made per attempt, after the URL and body are final, so a retry carries a
-//! fresh `(created)`.
+//! fresh `(created)`. A signing client's transport follows no redirect: the client follows each
+//! one itself and signs the new request for itself (see `Client::follow_signed`), and a hop to
+//! another host goes unsigned.
 //!
 //! SSH certificates (`x-ssh-certificate`, which needs `SSH_TRUSTED_USER_CA_KEYS` on the server)
 //! are not supported yet.
@@ -200,25 +205,30 @@ pub fn sign_request(
 ) -> Result<()> {
     let created = now.as_second();
     let expires = created + EXPIRES_IN_SECS;
-    let digest = match target.body {
-        BodyForDigest::Buffered(bytes) => {
-            Some(format!("SHA-512={}", base64::encode(Sha512::digest(bytes))))
+    // Besides the request line and the host: the headers that change what a request does or
+    // who it acts as, whenever they are present (`Sudo`, `X-Gitea-OTP`), and the digest.
+    let mut covered: Vec<(&'static str, String)> = Vec::new();
+    for name in [SUDO, OTP] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            covered.push((name, v.trim().to_owned()));
         }
-        BodyForDigest::None | BodyForDigest::Streamed => None,
-    };
-    let text = signing_string(target, created, expires, digest.as_deref());
+    }
+    if let BodyForDigest::Buffered(bytes) = target.body {
+        covered.push((DIGEST, format!("SHA-512={}", base64::encode(Sha512::digest(bytes)))));
+    }
+    let text = signing_string(target, created, expires, &covered);
     let signature = base64::encode(signer.sign(text.as_bytes())?);
-    let covered = if digest.is_some() {
-        "(request-target) (created) (expires) host digest"
-    } else {
-        "(request-target) (created) (expires) host"
-    };
+    let mut names = String::from("(request-target) (created) (expires) host");
+    for (name, _) in &covered {
+        names.push(' ');
+        names.push_str(name);
+    }
     let value = format!(
-        "keyId=\"{}\",algorithm=\"hs2019\",created={created},expires={expires},headers=\"{covered}\",signature=\"{signature}\"",
+        "keyId=\"{}\",algorithm=\"hs2019\",created={created},expires={expires},headers=\"{names}\",signature=\"{signature}\"",
         signer.key_id()
     );
-    if let Some(d) = digest {
-        headers.insert(HeaderName::from_static("digest"), header_value(&d)?);
+    if let Some((_, d)) = covered.iter().find(|(n, _)| *n == DIGEST) {
+        headers.insert(HeaderName::from_static(DIGEST), header_value(d)?);
     }
     let mut v = header_value(&value)?;
     v.set_sensitive(true);
@@ -226,17 +236,22 @@ pub fn sign_request(
     Ok(())
 }
 
+const SUDO: &str = "sudo";
+const OTP: &str = "x-gitea-otp";
+const DIGEST: &str = "digest";
+
 fn header_value(text: &str) -> Result<HeaderValue> {
     HeaderValue::from_str(text)
         .map_err(|_| usage("a request path cannot be signed: it is not ASCII"))
 }
 
-/// The signing string, separate so it is testable byte for byte.
+/// The signing string, separate so it is testable byte for byte: the request line, the
+/// timestamps, the host, then each `covered` header as `name: value`.
 fn signing_string(
     target: &SignTarget<'_>,
     created: i64,
     expires: i64,
-    digest: Option<&str>,
+    covered: &[(&str, String)],
 ) -> String {
     let mut lines = vec![
         format!(
@@ -248,9 +263,7 @@ fn signing_string(
         format!("(expires): {expires}"),
         format!("host: {}", target.host),
     ];
-    if let Some(d) = digest {
-        lines.push(format!("digest: {d}"));
-    }
+    lines.extend(covered.iter().map(|(name, value)| format!("{name}: {value}")));
     lines.join("\n")
 }
 
@@ -270,7 +283,12 @@ pub(crate) mod tests {
     #[test]
     fn signing_string_matches_gt_shape() {
         let m = Method::POST;
-        let s = signing_string(&target(&m, BodyForDigest::None), 100, 110, Some("SHA-512=abc"));
+        let s = signing_string(
+            &target(&m, BodyForDigest::None),
+            100,
+            110,
+            &[("digest", "SHA-512=abc".to_owned())],
+        );
         assert_eq!(
             s,
             "(request-target): post /api/v1/user/repos?limit=1\n(created): 100\n(expires): 110\nhost: h:3000\ndigest: SHA-512=abc"
@@ -311,13 +329,9 @@ pub(crate) mod tests {
         let signer = test_signer();
         let m = Method::GET;
         let t = target(&m, BodyForDigest::None);
-        let raw = signer.sign(signing_string(&t, 5, 15, None).as_bytes()).unwrap();
+        let raw = signer.sign(signing_string(&t, 5, 15, &[]).as_bytes()).unwrap();
         let sig = ssh_key::Signature::new(ssh_key::Algorithm::Ed25519, raw).unwrap();
-        signer
-            .public()
-            .key_data()
-            .verify(signing_string(&t, 5, 15, None).as_bytes(), &sig)
-            .unwrap();
+        signer.public().key_data().verify(signing_string(&t, 5, 15, &[]).as_bytes(), &sig).unwrap();
         assert!(signer.public().key_data().verify(b"something else", &sig).is_err());
     }
 
@@ -347,5 +361,29 @@ pub(crate) mod tests {
     fn a_fingerprint_must_be_sha256() {
         assert!(KeyId::parse("SHA256:abc").is_ok());
         assert_eq!(KeyId::parse("MD5:ab:cd").unwrap_err().exit_code(), 2);
+    }
+
+    /// Bug this prevents: `Sudo` (who the request acts as) and `X-Gitea-OTP` sent but not
+    /// signed, so a captured signature could be replayed as another user.
+    #[test]
+    fn sudo_and_the_otp_are_covered_when_present() {
+        let m = Method::GET;
+        let now = jiff::Timestamp::from_second(1_000).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("sudo", HeaderValue::from_static("someone"));
+        h.insert("x-gitea-otp", HeaderValue::from_static("123456"));
+        sign_request(&test_signer(), &target(&m, BodyForDigest::None), now, &mut h).unwrap();
+        let sig = h.get("signature").unwrap().to_str().unwrap();
+        assert!(
+            sig.contains("headers=\"(request-target) (created) (expires) host sudo x-gitea-otp\""),
+            "{sig}"
+        );
+        let text = signing_string(
+            &target(&m, BodyForDigest::None),
+            1_000,
+            1_010,
+            &[("sudo", "someone".to_owned()), ("x-gitea-otp", "123456".to_owned())],
+        );
+        assert!(text.ends_with("host: h:3000\nsudo: someone\nx-gitea-otp: 123456"), "{text}");
     }
 }

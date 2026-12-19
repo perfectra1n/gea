@@ -96,7 +96,7 @@ impl StoredSigner {
                 Err(LoadError::Key(f)) => Err(fail(f)),
                 Err(LoadError::Other(e)) => Err(e),
             },
-            SignerKey::Agent => AgentSigner::connect(env, Some(&self.key_id))
+            SignerKey::Agent => AgentSigner::connect(env, Some(&self.key_id), host)
                 .map(|s| Arc::new(s) as Arc<dyn SshSigner>)
                 .map_err(fail),
         }
