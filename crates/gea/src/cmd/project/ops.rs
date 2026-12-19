@@ -49,29 +49,27 @@ const RESOLVE_CAP: usize = 1000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// A repository's boards; `host` as saved, for the `--host` a suggested command carries.
-    Repo {
-        owner: String,
-        repo: String,
-        host: String,
-    },
-    Org(String),
-    /// The signed-in user, as `--owner` spelled them.
-    Me(String),
-    User(String),
+    Repo { owner: String, repo: String, host: String },
+    /// An organisation's boards.
+    Org { name: String, host: String },
+    /// The signed-in user's boards; `name` as `--owner` spelled it.
+    Me { name: String, host: String },
+    /// Another user's boards, which can only be listed.
+    User { name: String, host: String },
 }
 
 impl Scope {
     /// The words a suggested command needs to act on this scope's boards again, wherever it is
-    /// pasted: ` --owner X` for an organisation or user, ` --host <saved> -R owner/name` for the
-    /// repository.
+    /// pasted: ` --host <saved> --owner X` for an organisation or user, ` --host <saved> -R
+    /// owner/name` for the repository.
     pub fn scope_args(&self) -> String {
         match self {
             Self::Repo { owner, repo, host } => {
                 let slug = gitea_core::types::RepoSlug::new(owner.clone(), repo.clone());
                 format!(" --host {} -R {}", shell_word(host), shell_word(&slug.to_string()))
             }
-            Self::Org(owner) | Self::Me(owner) | Self::User(owner) => {
-                format!(" --owner {}", shell_word(owner))
+            Self::Org { name, host } | Self::Me { name, host } | Self::User { name, host } => {
+                format!(" --host {} --owner {}", shell_word(host), shell_word(name))
             }
         }
     }
@@ -95,24 +93,26 @@ impl Scope {
         api: &Api,
         owner: Option<&str>,
     ) -> Result<Self> {
+        let host = rt.host().to_string();
         let Some(owner) = owner else {
             let repo = rt.repo(globals)?;
             return Ok(Self::Repo {
                 owner: repo.slug.owner.clone(),
                 repo: repo.slug.name.clone(),
-                host: rt.host().to_string(),
+                host,
             });
         };
         match api.org().get(owner).await {
-            Ok(_) => return Ok(Self::Org(owner.to_owned())),
+            Ok(_) => return Ok(Self::Org { name: owner.to_owned(), host }),
             Err(e) if is_not_found(&e) => {}
             Err(e) => return Err(e),
         }
         let me = api.user().get_current().await?;
+        let name = owner.to_owned();
         if same_name_ci(&me.login, owner) {
-            Ok(Self::Me(owner.to_owned()))
+            Ok(Self::Me { name, host })
         } else {
-            Ok(Self::User(owner.to_owned()))
+            Ok(Self::User { name, host })
         }
     }
 }
@@ -126,9 +126,9 @@ macro_rules! at {
     ($api:expr, $scope:expr, $repo_fn:ident / $user_fn:ident ( $($arg:expr),* $(,)? )) => {
         match $scope {
             Scope::Repo { owner, repo, .. } => $api.repo().$repo_fn(owner, repo, $($arg),*).await,
-            Scope::Org(org) => $api.org().$repo_fn(org, $($arg),*).await,
-            Scope::Me(_) => $api.user().$user_fn($($arg),*).await,
-            Scope::User(name) => Err(read_only(name)),
+            Scope::Org { name: org, .. } => $api.org().$repo_fn(org, $($arg),*).await,
+            Scope::Me { .. } => $api.user().$user_fn($($arg),*).await,
+            Scope::User { name, host } => Err(read_only(name, host)),
         }
     };
 }
@@ -141,15 +141,15 @@ macro_rules! all {
                 $api.repo().$repo_fn(owner, repo, $($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
-            Scope::Org(org) => {
+            Scope::Org { name: org, .. } => {
                 $api.org().$repo_fn(org, $($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
-            Scope::Me(_) => {
+            Scope::Me { .. } => {
                 $api.user().$user_fn($($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
-            Scope::User(name) => Err(read_only(name)),
+            Scope::User { name, host } => Err(read_only(name, host)),
         }
     };
 }
@@ -162,16 +162,16 @@ pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<Pr
             let q = gitea_client::query::RepoListProjectsQuery { state, ..Default::default() };
             api.repo().list_projects(owner, repo, &q).take(RESOLVE_CAP).try_collect().await?
         }
-        Scope::Org(org) => {
+        Scope::Org { name: org, .. } => {
             let q = gitea_client::query::OrgListProjectsQuery { state, ..Default::default() };
             api.org().list_projects(org, &q).take(RESOLVE_CAP).try_collect().await?
         }
-        Scope::Me(_) => {
+        Scope::Me { .. } => {
             let q =
                 gitea_client::query::UserCurrentListProjectsQuery { state, ..Default::default() };
             api.user().current_list_projects(&q).take(RESOLVE_CAP).try_collect().await?
         }
-        Scope::User(name) => {
+        Scope::User { name, .. } => {
             let q = gitea_client::query::UserListProjectsQuery { state, ..Default::default() };
             api.user().list_projects(name, &q).take(RESOLVE_CAP).try_collect().await?
         }
@@ -495,10 +495,13 @@ pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
         })
 }
 
-fn read_only(user: &str) -> Error {
+fn read_only(user: &str, host: &str) -> Error {
     usage(format!(
         "{user} is another user, and Gitea lets only a user manage their own boards. Their boards \
-         can be listed (`gea project list --owner {user}`); to change one, sign in as {user}."
+         can be listed (`gea project list --host {} --owner {}`); to change one, sign in as \
+         {user}.",
+        shell_word(host),
+        shell_word(user)
     ))
 }
 

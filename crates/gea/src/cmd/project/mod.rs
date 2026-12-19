@@ -779,7 +779,17 @@ async fn cmd_card(
             let issue = issue_id(rt, globals, api, a.issue).await?;
             // Naming the board is unnecessary when the issue is on exactly one, which is what
             // makes `gea project card move 42 --to Done` a one-liner in CI.
-            let board = locate(api, &scope, a.project.as_deref(), issue, a.issue).await?;
+            // Where `a.issue` is numbered, for a suggested `card add` on an owner's board: the
+            // board's scope does not say, and a pasted number means whatever repository is here.
+            let issue_args = match &scope {
+                Scope::Repo { .. } => String::new(),
+                // The scope's words already carry `--host`, the same host, so `-R` alone.
+                Scope::Org { .. } | Scope::Me { .. } | Scope::User { .. } => {
+                    format!(" -R {}", shell_word(&rt.repo(globals)?.slug.to_string()))
+                }
+            };
+            let number = (a.issue, issue_args.as_str());
+            let board = locate(api, &scope, a.project.as_deref(), issue, number).await?;
             let column = ops::column_of(&board, &a.to)?;
             ops::move_card(api, &scope, board.id, column, issue).await?;
             emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
@@ -803,14 +813,16 @@ async fn cmd_card(
     }
 }
 
-/// The board an issue (`number` to the user) is already on, or the one the user named.
+/// The board an issue is already on, or the one the user named. `number` is the issue as the
+/// user gave it, with the `-R` that numbers it when the board's scope does not.
 async fn locate(
     api: &Api,
     scope: &Scope,
     named: Option<&str>,
     issue: IssueId,
-    number: IssueIndex,
+    number: (IssueIndex, &str),
 ) -> Result<Board> {
+    let (number, issue_args) = number;
     if let Some(title) = named {
         let found = ops::find(api, scope, title, By::Title).await?;
         return ops::view(api, scope, &found).await;
@@ -827,7 +839,7 @@ async fn locate(
     match hits.len() {
         0 => Err(usage(format!(
             "that issue is not on any open board. Put it on one with `gea project card add \
-             {number} --project <BOARD>{}`, or name the board with --project.",
+             {number} --project <BOARD>{}{issue_args}`, or name the board with --project.",
             scope.scope_args()
         ))),
         1 => Ok(hits.remove(0)),
@@ -1242,6 +1254,29 @@ mod tests {
         assert!(writes(&fake).is_empty());
     }
 
+    /// Bug this prevents: `card move 42 --owner acme` on an issue no board holds suggesting
+    /// `card add 42 --owner acme` with no repository, so the pasted number meant whatever
+    /// repository the shell was in.
+    #[tokio::test]
+    async fn an_owner_scoped_card_hint_carries_the_issues_repository() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/projects",
+            testing::one_page("[]"),
+        );
+        let api = testing::api(std::sync::Arc::new(fake));
+        let scope = Scope::Org { name: "acme".into(), host: "h.test".into() };
+        let number = (IssueIndex::new(42), " -R acme/api");
+        let e = locate(&api, &scope, None, IssueId::new(5), number).await.unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "`gea project card add 42 --project <BOARD> --host h.test --owner acme -R acme/api`"
+            ),
+            "{e}"
+        );
+    }
+
     /// Titles match as every lookup does: ignoring case (`roadmap` finds `Roadmap`), an exact
     /// match winning (`b` is `b`, not `B`), ambiguous only with no exact match.
     #[test]
@@ -1292,12 +1327,12 @@ mod tests {
         };
         // Two boards of the very same title are as ambiguous as two that differ in case.
         let twins = [board(7, "Q3 plan"), board(8, "Q3 plan")];
-        let org = Scope::Org("acme".into());
+        let org = Scope::Org { name: "acme".into(), host: "h.test".into() };
         let e = ops::find_in(&twins, &org, "Q3 plan", By::Title).unwrap_err().to_string();
         assert_eq!(
             e,
             "2 boards match \"Q3 plan\" ignoring case (ids 7, 8); rename one of them with \
-             `gea project edit 'Q3 plan' --id <ID> --title <NEW> --owner acme`"
+             `gea project edit 'Q3 plan' --id <ID> --title <NEW> --host h.test --owner acme`"
         );
         // A repository's boards: the command carries the host and the repository.
         let repo = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
