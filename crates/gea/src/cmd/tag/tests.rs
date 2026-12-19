@@ -27,6 +27,12 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
     let fake = t::on(
         fake,
         "GET",
+        "/api/v1/repos/o/r/git/commits/main",
+        Canned::json(200, r#"{"sha":"f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"}"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
         "/api/v1/settings/api",
         Canned::json(200, r#"{"max_response_items":50}"#),
     );
@@ -232,17 +238,19 @@ fn a_tag_message_keeps_its_lines_and_loses_its_escapes() {
     assert!(out.ends_with("\nline one\nline^[ two\n"), "{out:?}");
 }
 
-/// A `--target` nothing has is the ref that is missing, not the tag being made.
+/// A `--target` nothing has is the ref that is missing, not the tag being made; it is looked up
+/// before the tag is.
 #[test]
 fn create_at_a_missing_target_names_the_target() {
     let fake = Arc::new(server_from(t::on(
         t::transport(),
-        "POST",
-        "/api/v1/repos/o/r/tags",
-        Canned::json(404, r#"{"message":"target not found"}"#),
+        "GET",
+        "/api/v1/repos/o/r/git/commits/nope",
+        Canned::json(404, r#"{"message":"object does not exist"}"#),
     )));
     let (result, _) =
-        t::run_captured(&["tag", "create", "v9", "--target", "nope"], fake, t::checkout);
+        t::run_captured(&["tag", "create", "v9", "--target", "nope"], fake.clone(), t::checkout);
+    assert!(t::calls(&fake, "POST", "/api/v1/repos/o/r/tags").is_empty());
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 5);
     assert!(err.to_string().contains("ref nope"), "{err}");

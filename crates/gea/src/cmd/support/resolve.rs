@@ -704,6 +704,24 @@ pub async fn expand_sha(
     expands(&commit.sha).ok_or_else(|| not_found(Resource::Commit, short, slug))
 }
 
+/// The commit `rev` names, asked of the server in the cheap form (no files, stats or signature).
+/// A revision nothing has is `ResourceNotFound` naming it as typed, as a commit when it reads as
+/// one and as a ref otherwise ([`ref_kind`]): the check a command makes before handing a REF to
+/// a route that would answer an unknown one with a 500 or blame something else.
+pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &crate::args::RevArg) -> Result<CommitSha> {
+    let q = gitea_client::query::RepoGetSingleCommitQuery {
+        files: Some(false),
+        stat: Some(false),
+        verification: Some(false),
+    };
+    let commit = api
+        .repo()
+        .get_single_commit(&slug.owner, &slug.name, rev.as_str(), &q)
+        .await
+        .map_err(|e| retarget_missing(e, ref_kind(rev.as_str()), rev, slug))?;
+    commit.sha.parse().map_err(|_| not_found(Resource::Commit, rev, slug))
+}
+
 /// What a REF the server could not find is called in the error: a commit when it reads as a
 /// commit id (`AbbrevSha::looks_like`), else a ref, a branch or a tag, which the error's advice
 /// lists both of.
