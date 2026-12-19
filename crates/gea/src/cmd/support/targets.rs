@@ -152,10 +152,19 @@ impl<T> Plan<T> {
                 }
             })
             .await;
-        if gathered {
-            emit.json(&done)?;
+        if !gathered {
+            return result;
         }
-        result
+        match (emit.json(&done), result) {
+            (Ok(()), result) => result,
+            (Err(write), Ok(())) => Err(write),
+            // The targets that failed are the answer that matters: say what else went wrong,
+            // and return them rather than the write error that would hide them.
+            (Err(write), Err(failed)) => {
+                report(&format!("the results could not be written either: {write}"));
+                Err(failed)
+            }
+        }
     }
 
     /// [`Plan::run`], with the per-target failure lines sent to `report` rather than stderr.
@@ -461,6 +470,21 @@ mod tests {
         assert_eq!(result.unwrap_err().exit_code(), 1);
         assert_eq!(buf.text(), "[{\"number\":1},{\"number\":3}]\n");
         assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
+    /// Bug this prevents: a failed write of the array (a closed pipe) replacing the
+    /// `TargetsFailed` that names the targets which failed. Those are still the error, and the
+    /// write failure is reported beside them.
+    #[tokio::test]
+    async fn failed_targets_outlive_a_failed_write_of_the_results() {
+        let api = testing::api(forge(None, Some(2)));
+        let (emit, _) = testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let mut emit = emit.to(crate::cmd::support::Sink::ClosedPipe);
+        let (result, lines) = delete_emitting(&api, &numbers(&[1, 2, 3]), &mut emit).await;
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::TargetsFailed { .. }), "{e:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("could not be written"), "{lines:?}");
     }
 
     /// For a person, each target's line as it finishes.
