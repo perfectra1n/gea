@@ -208,13 +208,35 @@ pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Erro
         format!("line {line}, column {column}: ")
     });
     let spanned = span.and_then(|s| text.get(s)).unwrap_or_default();
-    let secrets = [spanned, spanned.trim_matches(['"', '\''])];
     crate::error::usage(format!(
         "{} is not valid TOML: {}{}",
         path.display(),
         at.unwrap_or_default(),
-        crate::http::redact::text(e.message(), &secrets)
+        crate::http::redact::text(&unechoed(e.message(), spanned), &[])
     ))
+}
+
+/// The parser's `message` with the `spanned` value nowhere in it, whatever its length: a token
+/// can be short, so this does not wait for one long enough to look like a secret.
+///
+/// Its quoted forms (`"v"`, `'v'`, and the parser's `` `v` ``) are replaced with `<redacted>`,
+/// which keeps the rest of the message (what was expected there). A value still found bare
+/// after that (one so short it is part of other words) leaves nothing of the message that can be printed safely, so the message
+/// says only that the value is not shown.
+fn unechoed(message: &str, spanned: &str) -> String {
+    let bare = spanned.trim().trim_matches(['"', '\'']);
+    if bare.is_empty() {
+        return message.to_owned();
+    }
+    let mask = crate::http::redact::MASK;
+    let mut out = message.to_owned();
+    for form in [format!("\"{bare}\""), format!("'{bare}'"), format!("`{bare}`")] {
+        out = out.replace(&form, mask);
+    }
+    if out.contains(bare) {
+        return "the value here is not one gea can read (not shown: it may be a secret)".to_owned();
+    }
+    out
 }
 
 /// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
@@ -700,6 +722,26 @@ mod tests {
             let want =
                 format!("{} is not valid TOML: line {line}, column {column}: ", path.display());
             assert!(e.starts_with(&want), "{e}");
+        }
+    }
+
+    /// Bug this prevents: a value of the wrong type shorter than eight characters echoed in the
+    /// parser's message (`invalid type: string "abc1234"`), because masking skipped anything
+    /// that short. The spanned value is never printed, whatever its length.
+    #[test]
+    fn a_short_value_in_a_broken_file_is_not_echoed() {
+        let dir = tmp();
+        let path = dir.path().join(HOSTS_FILE);
+        for (value, text) in [
+            ("abc1234", "[[hosts]]\nname = \"h\"\nlogins = \"abc1234\"\n"),
+            ("q9", "[[hosts]]\nname = \"h\"\nlogins = 'q9'\n"),
+            ("7", "[[hosts]]\nname = \"h\"\nlogins = 7\n"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            let message = e.split_once(": line 3, column 10: ").map(|(_, m)| m).expect(&e);
+            assert!(!message.contains(value), "{value}: {e}");
+            assert!(!message.is_empty(), "{e}");
         }
     }
 
