@@ -93,7 +93,10 @@ fn render_comments(comments: &[gitea_model::Comment], term: &crate::output::Term
         let when = support::render::ago(comment.created_at.as_ref(), Blank::Empty);
         out.push('\n');
         out.push_str(&paint(term, bold, &who));
-        out.push_str(&paint(term, dim, &format!(" • {when}\n")));
+        // The id is what `pr comment --edit`/`--delete` and `pr attachment --comment` take.
+        let id = format!("(comment {})", comment.id);
+        let meta = if when.is_empty() { id } else { format!("{when} {id}") };
+        out.push_str(&paint(term, dim, &format!(" • {meta}\n")));
         for line in comment.body.lines() {
             out.push_str(&format!("  {line}\n"));
         }
@@ -187,10 +190,13 @@ mod tests {
         assert_eq!(fake.calls()[0].path, "/api/v1/repos/them/proj/issues/42/comments");
     }
 
+    /// Bug this prevents: `pr comment --edit <id>`, `--delete <id>` and `pr attachment
+    /// --comment <id>` asking for an id `pr view --comments` never showed. Each comment names
+    /// its id, as `issue view --comments` does.
     #[test]
-    fn comments_render_with_author_and_age() {
+    fn comments_render_with_author_age_and_id() {
         let comments = vec![Comment {
-            id: CommentId::new(1),
+            id: CommentId::new(1234),
             body: "Looks right to me.".to_owned(),
             user: Some(User { login: "bob".to_owned(), ..User::default() }),
             ..Comment::default()
@@ -198,6 +204,7 @@ mod tests {
         let out = render_comments(&comments, &Term::tty(80));
         assert!(out.contains("bob"), "{out}");
         assert!(out.contains("  Looks right to me."), "{out}");
+        assert!(out.contains("(comment 1234)"), "{out}");
         assert!(render_comments(&[], &Term::tty(80)).contains("No comments"));
     }
 }

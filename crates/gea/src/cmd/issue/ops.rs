@@ -22,7 +22,7 @@ use gitea_client::{Api, fields};
 use gitea_core::error::ErrorKind;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::{CommentId, IssueIndex, LabelId, ProjectId};
+use gitea_core::types::ids::{IssueIndex, LabelId, ProjectId};
 use gitea_model::{Comment, Issue};
 
 use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
@@ -37,7 +37,7 @@ use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
     ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
 };
-use super::{lock, timeline};
+use super::{comment, lock, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::follow_ups::FollowUps;
@@ -85,7 +85,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::View(a) => view(cx, a).await,
             Cmd::Close(a) => close(cx, a).await,
             Cmd::Reopen(a) => reopen(cx, a).await,
-            Cmd::Comment(a) => comment(cx, a).await,
+            Cmd::Comment(a) => comment(&rt, cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
             Cmd::Delete(a) => delete(cx, a).await,
             Cmd::Pin(a) => pin(cx, a).await,
@@ -793,62 +793,14 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 // -------------------------------------------------------------------------------- comment
 
-async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
+async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
         let issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
-
-    let flags = BodySource {
-        text: a.body.as_deref(),
-        file: a.body_file.as_deref(),
-        names: support::editor::BODY,
-    };
-    let mut body = flags.read(&mut std::io::stdin())?.unwrap_or_default();
-
-    // Editing prefills the editor with what is there now, so `--edit <id> -e` is an amend
-    // rather than a blind overwrite.
-    if a.editor {
-        let seed = match a.edit {
-            Some(id) => existing_comment(cx, id).await?.body,
-            None => body.clone(),
-        };
-        body = cx.interact.edit(&seed, support::Ext::Markdown)?;
-    }
-    if body.trim().is_empty() {
-        if !support::may_prompt() {
-            return Err(support::usage(
-                "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
-            ));
-        }
-        body = support::interact::ask(Needed::Flag("--body"), "Comment", None)?;
-        if body.trim().is_empty() {
-            return Err(support::usage("a comment needs a body"));
-        }
-    }
-
-    let comment = match a.edit {
-        // A comment id, **not** an issue index: this is `/issues/comments/{id}`, a different
-        // route from `/issues/{index}`. Passing one where the other belongs edits a real
-        // comment on some other issue.
-        Some(id) => {
-            let option = gitea_model::EditIssueCommentOption { body };
-            cx.api.issue().edit_comment(cx.owner()?, cx.name()?, id.get(), &option).await?
-        }
-        None => {
-            let option = gitea_model::CreateIssueCommentOption { body };
-            cx.api
-                .issue()
-                .create_comment(cx.owner()?, cx.name()?, a.target.number.get(), &option)
-                .await?
-        }
-    };
-
-    cx.emit.one_text(&comment, |_| format!("{}\n", comment.html_url))
-}
-
-async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
-    cx.api.issue().get_comment(cx.owner()?, cx.name()?, id.get()).await
+    let slug = cx.repo()?.clone();
+    let on = comment::On { slug: &slug, index: a.target.number, thread: comment::Thread::Issue };
+    comment::run(rt, &cx.api, on, &a.mode, &a.body, &mut cx.emit).await
 }
 
 // ----------------------------------------------------------------------------------- edit
@@ -3006,30 +2958,29 @@ mod tests {
     /// Bug this prevents: a comment edit addressed by issue index. `/issues/comments/{id}`
     /// takes a **comment** id; sending 42 there edits comment 42, which belongs to some other
     /// issue entirely.
-    #[tokio::test]
-    async fn editing_a_comment_uses_the_comment_id_route() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/issues/comments/555",
-            Canned::json(
-                200,
-                r#"{"id":555,"body":"fixed","html_url":"https://git.example.org/c/555"}"#,
-            ),
+    #[test]
+    fn editing_a_comment_uses_the_comment_id_route() {
+        let comment = r#"{"id":555,"body":"old","html_url":"https://forge.test/c/555","issue_url":"https://forge.test/o/r/issues/42"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/comments/555",
+            Canned::json(200, comment),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/issues/comments/555",
+            Canned::json(200, r#"{"id":555,"body":"fixed","html_url":"https://forge.test/c/555"}"#),
         ));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        let args = CommentArgs {
-            target: TargetArgs { number: IssueIndex::new(42) },
-            body: Some("fixed".to_owned()),
-            body_file: None,
-            editor: false,
-            edit: Some(CommentId::new(555)),
-            web: false,
-        };
-        comment(&mut cx, &args).await.unwrap();
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/gea/issues/comments/555");
-        assert_eq!(text(&buf), "https://git.example.org/c/555\n");
+        let (result, out) = testing::run_captured(
+            &["issue", "comment", "42", "--edit", "555", "-b", "fixed", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["PATCH /api/v1/repos/o/r/issues/comments/555"]);
+        assert_eq!(out, "https://forge.test/c/555\n");
     }
 
     #[tokio::test]
