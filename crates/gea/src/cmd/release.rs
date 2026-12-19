@@ -34,8 +34,9 @@ use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::{Attachment, Release};
 
 use crate::args::YesArg;
-use crate::cmd::issue::shared::{self, BodyFlags, Cx, Out, ReleasePatch};
+use crate::cmd::issue::shared::{self, BodyFlags, Cx, ReleasePatch};
 use crate::cmd::support;
+use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::{self, Dest, Table, Term};
 use crate::runtime::Runtime;
@@ -284,27 +285,29 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Upload(_) | Cmd::DeleteAsset(_) => gitea_client::fields::FIELDS_ATTACHMENT,
         _ => gitea_client::fields::FIELDS_RELEASE,
     };
-    let Some(out) = Out::prepare(globals, table)? else { return Ok(()) };
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
+        return Ok(());
+    };
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let cx = Cx::in_repo(&rt, globals, out)?;
+        let cx = &mut Cx::in_repo(&rt, globals, emit)?;
         match &args.cmd {
-            Cmd::List(a) => list(&cx, globals, a).await,
-            Cmd::Create(a) => create(&cx, a).await,
-            Cmd::View(a) => view(&cx, a).await,
-            Cmd::Edit(a) => edit(&cx, a).await,
-            Cmd::Delete(a) => delete(&cx, a).await,
-            Cmd::Upload(a) => upload(&cx, a).await,
-            Cmd::Download(a) => download(&cx, globals, a).await,
-            Cmd::DeleteAsset(a) => delete_asset(&cx, a).await,
+            Cmd::List(a) => list(cx, globals, a).await,
+            Cmd::Create(a) => create(cx, a).await,
+            Cmd::View(a) => view(cx, a).await,
+            Cmd::Edit(a) => edit(cx, a).await,
+            Cmd::Delete(a) => delete(cx, a).await,
+            Cmd::Upload(a) => upload(cx, a).await,
+            Cmd::Download(a) => download(cx, globals, a).await,
+            Cmd::DeleteAsset(a) => delete_asset(cx, a).await,
         }
     })
 }
 
 // ---------------------------------------------------------------------------------- list
 
-async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
+async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let mut query = gitea_client::query::RepoListReleasesQuery::default();
     if let Some(v) = a.draft {
         query = query.with_draft(v);
@@ -321,8 +324,8 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         releases.push(item?);
     }
 
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&releases)?, &cx.term);
+    if cx.emit.machine() {
+        return cx.emit.json(&releases);
     }
     // What the capped stream could not say — see `support::total_if_truncated`.
     let total = {
@@ -333,30 +336,29 @@ async fn list(cx: &Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         })
         .await
     };
+    let repo = cx.repo()?.clone();
     if releases.is_empty() {
-        let otherwise = format!("no releases in {}", cx.repo()?);
+        let otherwise = format!("no releases in {repo}");
         support::note(&cx.term, &window.empty_note(total, otherwise));
-        return cx.out.table(&Table::new(&cx.term));
-    }
-
-    let mut table = Table::new(&cx.term);
-    table.headers(["TAG", "TITLE", "KIND", "ASSETS", "PUBLISHED"]);
-    for r in &releases {
-        table.row([
-            r.tag_name.clone(),
-            r.name.clone(),
-            kind(r).to_owned(),
-            r.assets.len().to_string(),
-            shared::timeago(r.published_at),
-        ]);
     }
     let n = total.unwrap_or(releases.len() as u64);
-    table.banner(support::banner(
-        releases.len(),
-        total,
-        &format!("release{} in {}", support::plural_s(n), cx.repo()?),
-    ));
-    cx.out.table(&table)
+    let noun = format!("release{} in {repo}", support::plural_s(n));
+    cx.emit.one(&releases, |table| {
+        if releases.is_empty() {
+            return;
+        }
+        table.headers(["TAG", "TITLE", "KIND", "ASSETS", "PUBLISHED"]);
+        for r in &releases {
+            table.row([
+                r.tag_name.clone(),
+                r.name.clone(),
+                kind(r).to_owned(),
+                r.assets.len().to_string(),
+                shared::timeago(r.published_at),
+            ]);
+        }
+        table.banner(support::banner(releases.len(), total, &noun));
+    })
 }
 
 /// The one word that matters most about a release, and the one the table has room for.
@@ -383,7 +385,7 @@ fn unverified_tag(e: Error, slug: Option<&RepoSlug>, tag: &str) -> Error {
     ))
 }
 
-async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
+async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // Every asset is checked before the release exists. Creating a release and *then* failing on
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
     // by hand — and which a CI job has already announced.
@@ -434,10 +436,10 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         uploaded.push(upload_one(cx, release.id, path, None, false, &[]).await?);
     }
 
-    if cx.out.is_machine() {
+    if cx.emit.machine() {
         // The release as it is *after* the uploads, so `--json assets` is not empty.
         let full = cx.api.repo().get_release(cx.owner()?, cx.name()?, release.id.get()).await?;
-        return cx.out.machine(support::to_value(&full)?, &cx.term);
+        return cx.emit.json(&full);
     }
     let mut text =
         format!("Created {} {}\n{}\n", kind(&release), release.tag_name, release.html_url);
@@ -447,7 +449,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
             uploaded.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ")
         ));
     }
-    cx.out.text(&text)
+    cx.emit.text(&text)
 }
 
 /// Notes from the commits between the previous release's tag and this one.
@@ -496,18 +498,19 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
 
 // ---------------------------------------------------------------------------------- view
 
-async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
+async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     if a.web {
         return cx.browse(&release.html_url);
     }
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&release)?, &cx.term);
-    }
+    cx.emit.one_text(&release, |term| view_text(term, &release))
+}
 
+/// `release view`'s human form: the headline, the notes, the assets and the URL.
+fn view_text(term: &Term, release: &Release) -> String {
     let mut text = String::new();
     text.push_str(&format!("{} — {}\n", release.tag_name, release.name));
-    let mut facts = Vec::from([kind(&release).to_owned()]);
+    let mut facts = Vec::from([kind(release).to_owned()]);
     if let Some(author) = &release.author {
         facts.push(format!("published by {}", author.login));
     }
@@ -519,11 +522,11 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
     if release.body.trim().is_empty() {
         text.push_str("No release notes.\n");
     } else {
-        text.push_str(&shared::markdown(&cx.term, &release.body));
+        text.push_str(&shared::markdown(term, &release.body));
     }
 
     if !release.assets.is_empty() {
-        let mut table = Table::new(&cx.term);
+        let mut table = Table::new(term);
         table.headers(["ASSET", "SIZE", "DOWNLOADS"]);
         for asset in &release.assets {
             table.row([
@@ -536,12 +539,12 @@ async fn view(cx: &Cx, a: &ViewArgs) -> Result<()> {
         text.push_str(&table.render_to_string());
     }
     text.push_str(&format!("\n{}\n", release.html_url));
-    cx.out.text(&text)
+    text
 }
 
 // ---------------------------------------------------------------------------------- edit
 
-async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
+async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     let notes =
         BodyFlags { body: a.notes.as_deref(), body_file: a.notes_file.as_deref(), editor: false }
             .read(&mut std::io::stdin())?;
@@ -565,15 +568,14 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
     let release = shared::patch_release(cx, existing.id, &patch).await?;
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&release)?, &cx.term);
-    }
-    cx.out.text(&format!("Updated {} {}\n{}\n", kind(&release), release.tag_name, release.html_url))
+    cx.emit.one_text(&release, |_| {
+        format!("Updated {} {}\n{}\n", kind(&release), release.tag_name, release.html_url)
+    })
 }
 
 // -------------------------------------------------------------------------------- delete
 
-async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
+async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     cx.confirm(
         &format!(
@@ -589,14 +591,11 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
     if a.cleanup_tag {
         cx.api.repo().delete_tag(cx.owner()?, cx.name()?, &release.tag_name).await?;
     }
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&release)?, &cx.term);
-    }
     let tag = if a.cleanup_tag { " and its git tag" } else { "" };
-    cx.out.text(&format!("Deleted release {}{tag}\n", release.tag_name))
+    cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
 }
 
-async fn delete_asset(cx: &Cx, a: &DeleteAssetArgs) -> Result<()> {
+async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     let asset = shared::asset_by_name(&release, &a.name)
         .ok_or_else(|| unknown_asset(&release, &a.name))?
@@ -606,10 +605,8 @@ async fn delete_asset(cx: &Cx, a: &DeleteAssetArgs) -> Result<()> {
         .repo()
         .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
         .await?;
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&asset)?, &cx.term);
-    }
-    cx.out.text(&format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name))
+    cx.emit
+        .one_text(&asset, |_| format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name))
 }
 
 fn unknown_asset(release: &Release, name: &str) -> Error {
@@ -624,7 +621,7 @@ fn unknown_asset(release: &Release, name: &str) -> Error {
 
 // -------------------------------------------------------------------------------- upload
 
-async fn upload(cx: &Cx, a: &UploadArgs) -> Result<()> {
+async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     if a.name.is_some() && a.assets.len() > 1 {
         return Err(support::usage(
             "--name renames one asset, so it cannot be used with several files",
@@ -642,14 +639,12 @@ async fn upload(cx: &Cx, a: &UploadArgs) -> Result<()> {
         );
     }
 
-    if cx.out.is_machine() {
-        return cx.out.machine(support::to_value(&uploaded)?, &cx.term);
-    }
-    let mut text = String::new();
-    for asset in &uploaded {
-        text.push_str(&format!("Uploaded {} ({})\n", asset.name, human_size(asset.size)));
-    }
-    cx.out.text(&text)
+    cx.emit.one_text(&uploaded, |_| {
+        uploaded
+            .iter()
+            .map(|asset| format!("Uploaded {} ({})\n", asset.name, human_size(asset.size)))
+            .collect()
+    })
 }
 
 /// Upload one file, streaming it, with a progress bar on a terminal.
@@ -774,7 +769,7 @@ impl ProgressBar {
 
 // ------------------------------------------------------------------------------ download
 
-async fn download(cx: &Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result<()> {
+async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result<()> {
     if let Some(format) = a.archive {
         return download_archive(cx, globals, a, format).await;
     }
@@ -842,7 +837,7 @@ async fn download(cx: &Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result<()>
 }
 
 async fn download_archive(
-    cx: &Cx,
+    cx: &mut Cx,
     globals: &GlobalOpts,
     a: &DownloadArgs,
     format: Archive,
@@ -897,7 +892,7 @@ fn existing_path(dest: &Dest) -> Option<PathBuf> {
 }
 
 async fn stream_to(
-    cx: &Cx,
+    cx: &mut Cx,
     url: &str,
     dest: &Dest,
     name: &str,
@@ -937,7 +932,7 @@ async fn write_stream(
     Ok(total)
 }
 
-fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
+fn report_written(cx: &mut Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
     match dest {
         // Nothing on stdout: the bytes *are* the output, and a "wrote N bytes" line would be
         // appended to the file the user is piping into.
@@ -948,11 +943,10 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
             );
             Ok(())
         }
+        // Under machine output there is no document to give, so nothing at all.
+        Dest::File(_) if cx.emit.machine() => Ok(()),
         Dest::File(path) => {
-            if cx.out.is_machine() {
-                return Ok(());
-            }
-            cx.out.text(&format!("Downloaded {} ({})\n", path.display(), human_size(bytes as i64)))
+            cx.emit.text(&format!("Downloaded {} ({})\n", path.display(), human_size(bytes as i64)))
         }
     }
 }
@@ -1034,10 +1028,11 @@ fn human_size(bytes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::capture::Buffer;
     use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     macro_rules! method {
         ($name:literal) => {
@@ -1045,28 +1040,19 @@ mod tests {
         };
     }
 
-    fn cx(
-        fake: Arc<FakeTransport>,
-        buf: &Arc<Mutex<Vec<u8>>>,
-        globals: &GlobalOpts,
-        term: Term,
-    ) -> Cx {
+    fn cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts, term: Term) -> Cx {
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(fake)
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .expect("a well-formed base URL");
-        let out = Out::to_buffer(globals, gitea_client::fields::FIELDS_RELEASE, buf);
-        Cx::for_test(
-            gitea_client::Api::new(client),
-            Some(RepoSlug::new("perf3ct", "gea")),
-            term,
-            out,
-        )
+        let api = gitea_client::Api::new(client);
+        let slug = Some(RepoSlug::new("perf3ct", "gea"));
+        Cx::for_test(api, slug, term, globals, gitea_client::fields::FIELDS_RELEASE, buf)
     }
 
-    fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-        String::from_utf8(buf.lock().unwrap().clone()).expect("utf-8 output")
+    fn text(buf: &Buffer) -> String {
+        buf.text()
     }
 
     const RELEASE: &str = r#"{
@@ -1092,10 +1078,10 @@ mod tests {
     #[tokio::test]
     async fn view_renders_notes_and_an_asset_table() {
         let fake = Arc::new(by_tag());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::tty(80));
-        view(&cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
+        let mut cx = cx(fake, &buf, &globals, Term::tty(80));
+        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
             .await
             .unwrap();
         insta::assert_snapshot!("view_human", text(&buf));
@@ -1120,11 +1106,11 @@ mod tests {
                     ]),
                 ),
         );
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::tty(80));
+        let mut cx = cx(fake, &buf, &globals, Term::tty(80));
         let args = ListArgs { limit: None, draft: None, prerelease: None };
-        list(&cx, &globals, &args).await.unwrap();
+        list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
 
@@ -1142,10 +1128,10 @@ mod tests {
                 )
                 .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
         );
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::piped());
-        let e = view(&cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let e = view(&mut cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
             .await
             .unwrap_err();
         assert_eq!(e.exit_code(), 5);
@@ -1186,13 +1172,13 @@ mod tests {
     #[tokio::test]
     async fn view_json_projects_fields() {
         let fake = Arc::new(by_tag());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts {
             json: Some("tag_name,draft,prerelease".to_owned()),
             ..GlobalOpts::default()
         };
-        let cx = cx(fake, &buf, &globals, Term::piped());
-        view(&cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
             .await
             .unwrap();
         insta::assert_snapshot!("view_json", text(&buf));
@@ -1208,9 +1194,9 @@ mod tests {
             "/api/v1/repos/perf3ct/gea/releases/3",
             Canned::json(200, RELEASE),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = EditArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             title: None,
@@ -1220,7 +1206,7 @@ mod tests {
             prerelease: None,
             new_tag: None,
         };
-        edit(&cx, &args).await.unwrap();
+        edit(&mut cx, &args).await.unwrap();
         let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3");
         assert_eq!(patch[0].body_str(), r#"{"body":"new notes"}"#);
     }
@@ -1230,9 +1216,9 @@ mod tests {
     #[tokio::test]
     async fn uploading_over_an_existing_asset_needs_clobber() {
         let fake = Arc::new(by_tag());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checksums.txt");
         std::fs::write(&path, b"deadbeef").unwrap();
@@ -1243,7 +1229,7 @@ mod tests {
             clobber: false,
             name: None,
         };
-        let e = upload(&cx, &args).await.unwrap_err();
+        let e = upload(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--clobber"), "{e}");
         assert!(e.to_string().contains("checksums.txt"), "{e}");
@@ -1261,9 +1247,9 @@ mod tests {
             "/perf3ct/gea/releases/download/v1.0.0/checksums.txt",
             |_| Canned::new(200).with_header("content-type", "text/plain").with_body("deadbeef"),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
         let args = DownloadArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
@@ -1274,7 +1260,7 @@ mod tests {
             clobber: false,
             skip_existing: false,
         };
-        download(&cx, &globals, &args).await.unwrap();
+        download(&mut cx, &globals, &args).await.unwrap();
 
         let get = fake
             .calls()
@@ -1291,7 +1277,7 @@ mod tests {
     #[tokio::test]
     async fn an_external_attachment_url_is_refused() {
         let fake = Arc::new(FakeTransport::new());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
         // The second shares the instance's name as a prefix: a match on text alone took it for
@@ -1324,9 +1310,9 @@ mod tests {
             "/api/v1/repos/perf3ct/gea/releases/3/assets",
             Canned::json(413, r#"{"message":"quota exceeded"}"#),
         ));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::piped());
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new.tar.gz");
         std::fs::write(&path, b"payload").unwrap();
@@ -1336,7 +1322,7 @@ mod tests {
             clobber: false,
             name: None,
         };
-        let e = upload(&cx, &args).await.unwrap_err();
+        let e = upload(&mut cx, &args).await.unwrap_err();
         assert!(
             matches!(&*e.kind, ErrorKind::QuotaExceeded { .. }),
             "a 413 must stay a quota error, not become a local message: {:?}",
@@ -1347,9 +1333,9 @@ mod tests {
     #[tokio::test]
     async fn a_pattern_that_matches_nothing_is_an_error_naming_the_assets() {
         let fake = Arc::new(by_tag());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake, &buf, &globals, Term::piped());
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
         let args = DownloadArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             pattern: Vec::from(["*.deb".to_owned()]),
@@ -1359,7 +1345,7 @@ mod tests {
             clobber: false,
             skip_existing: false,
         };
-        let e = download(&cx, &globals, &args).await.unwrap_err();
+        let e = download(&mut cx, &globals, &args).await.unwrap_err();
         assert!(e.to_string().contains("checksums.txt"), "{e}");
     }
 
@@ -1370,10 +1356,10 @@ mod tests {
     async fn clobbering_two_assets_replaces_both() {
         let fake =
             Arc::new(by_tag().fallback(Canned::bytes(200, "application/octet-stream", "NEW")));
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
         crate::session::begin(&globals);
-        let cx = cx(fake, &buf, &globals, Term::piped());
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
         for name in ["gea-x86_64.tar.gz", "checksums.txt"] {
             std::fs::write(dir.path().join(name), "OLD CONTENTS").unwrap();
@@ -1387,7 +1373,7 @@ mod tests {
             clobber: true,
             skip_existing: false,
         };
-        download(&cx, &globals, &args).await.unwrap();
+        download(&mut cx, &globals, &args).await.unwrap();
         for name in ["gea-x86_64.tar.gz", "checksums.txt"] {
             let got = std::fs::read_to_string(dir.path().join(name)).unwrap();
             assert_eq!(got, "NEW", "{name}");
@@ -1448,9 +1434,9 @@ mod tests {
     #[tokio::test]
     async fn edit_with_no_flags_is_a_usage_error_before_any_request() {
         let fake = Arc::new(FakeTransport::new());
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Buffer::default();
         let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = EditArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
             title: None,
@@ -1460,7 +1446,7 @@ mod tests {
             prerelease: None,
             new_tag: None,
         };
-        assert_eq!(edit(&cx, &args).await.unwrap_err().exit_code(), 2);
+        assert_eq!(edit(&mut cx, &args).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0);
     }
 }
