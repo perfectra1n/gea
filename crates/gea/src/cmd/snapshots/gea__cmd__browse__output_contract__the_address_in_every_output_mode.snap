@@ -1,0 +1,25 @@
+---
+source: crates/gea/src/cmd/browse.rs
+expression: "t::output_report(&runs, &Arc::new(t::transport()), t::checkout)"
+---
+$ gea browse -n
+https://forge.test/o/r
+-> ok
+
+$ gea browse -n 42
+https://forge.test/o/r/issues/42
+-> ok
+
+$ gea browse -n --releases
+https://forge.test/o/r/releases
+-> ok
+
+$ gea browse -n --json
+-> exit 2: `browse` opens a page or prints its address, so there are no --json fields to select; drop --json to see it
+
+$ gea browse -n --json url
+-> exit 2: `browse` opens a page or prints its address, so there are no --json fields to select; drop --json to see it
+
+$ gea browse -n --jq .
+https://forge.test/o/r
+-> ok
