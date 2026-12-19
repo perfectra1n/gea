@@ -141,6 +141,23 @@ pub fn answered_not_found(e: &Error) -> bool {
     )
 }
 
+/// Record a write a dry run would make but cannot send even to be withheld, because a value it
+/// needs (the id of a release or asset an earlier withheld write would have made) does not
+/// exist: `path` (under the API root) names the missing part in angle brackets. Nothing outside
+/// a dry run.
+pub fn preview_write(
+    api: &gitea_client::Api,
+    method: gitea_core::http::Method,
+    path: &str,
+    body: gitea_core::dry_run::WithheldBody,
+) {
+    use gitea_core::dry_run::{Withheld, WithheldRequest};
+    if let Some(dry_run) = crate::session::dry_run() {
+        let url = format!("{}{path}", api.client().api_base());
+        let _ = dry_run.log().withhold(Withheld::Request(WithheldRequest { method, url, body }));
+    }
+}
+
 /// Build the runtime once, give `emit` its terminal, and run `verb` with both.
 ///
 /// A group's `run` calls it after [`Emit::prepare`] and after any check of the command line that

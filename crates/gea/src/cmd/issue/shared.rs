@@ -80,6 +80,8 @@ pub struct Cx {
     /// The instance's web root, for `-w/--web`.
     pub web: support::WebUrl,
     repo: Option<RepoSlug>,
+    /// The host as `hosts.toml` saves it, for the `--host` a suggested command carries.
+    host: String,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
     pub interact: support::Interact,
@@ -101,6 +103,7 @@ impl Cx {
             emit: emit.bind(rt.term()),
             web: support::WebUrl::root(rt),
             repo: None,
+            host: rt.host().to_string(),
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
@@ -128,6 +131,7 @@ impl Cx {
             term,
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
+            host: "git.example.org".to_owned(),
             interact: support::Interact::for_test("true"),
             debug: false,
         }
@@ -139,6 +143,24 @@ impl Cx {
                 "this command needs a repository; pass -R owner/name or run inside a clone",
             )
         })
+    }
+
+    /// ` --host <saved> -R owner/name`: what a command a hint suggests carries to reach this
+    /// repository wherever it is pasted.
+    pub fn repo_args(&self) -> Result<String> {
+        let word = gitea_core::dry_run::shell_word;
+        Ok(format!(" --host {} -R {}", word(&self.host), word(&self.repo()?.to_string())))
+    }
+
+    /// ` --host <saved>`: for a suggested `gea raw` command, which takes the repository as
+    /// positional words but still needs the host.
+    pub fn host_args(&self) -> String {
+        format!(" --host {}", gitea_core::dry_run::shell_word(&self.host))
+    }
+
+    /// The host as `hosts.toml` saves it.
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     pub fn owner(&self) -> Result<&str> {

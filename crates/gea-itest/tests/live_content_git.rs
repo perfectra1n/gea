@@ -1067,8 +1067,9 @@ fn deleting_a_release_by_tag_leaves_the_git_tag_behind() {
 ///   the command follows `browser_download_url` under the instance's *web* root. That is a
 ///   different host path, a different auth surface, and the only way to know it works is to
 ///   compare the bytes that come back with the bytes that went up.
-/// * **`upload --clobber` is delete-then-upload**, not a replace, so a failure between the two
-///   loses the asset. Asserting the final contents is what distinguishes the two outcomes.
+/// * **`upload --clobber` replaces an asset in three steps** (upload under a temporary name,
+///   delete the old one, rename), asserted end to end in
+///   `release_assets_rename_and_the_latest_release_is_the_default`.
 #[test]
 fn the_release_porcelain_drives_a_whole_lifecycle_including_the_web_download() {
     let inst = instance_or_skip!();
@@ -1225,10 +1226,12 @@ fn release_assets_rename_and_the_latest_release_is_the_default() {
             "release list",
             "release edit",
             "release delete",
-            "release delete-asset"
+            "release delete-asset",
+            "release upload"
         ],
         hits: [
             "repoGetLatestRelease",
+            "repoCreateReleaseAttachment",
             "repoEditReleaseAttachment",
             "repoDeleteReleaseAttachment",
             "repoDeleteRelease"
@@ -1299,6 +1302,46 @@ fn release_assets_rename_and_the_latest_release_is_the_default() {
     ])
     .assert_ok("download the renamed asset");
     assert_eq!(std::fs::read(renamed.join("uno.txt")).expect("uno.txt"), b"first file");
+
+    // `--clobber` uploads the new file under a temporary name, deletes the old asset, then
+    // renames the new one: only a server proves the rename lands and leaves exactly one.
+    let replacement = scratch.join("uno.txt");
+    std::fs::write(&replacement, b"replaced file").expect("write the replacement");
+    inst.gea([
+        "release",
+        "upload",
+        "v2.0.0",
+        "-R",
+        &slug,
+        "--clobber",
+        &replacement.to_string_lossy(),
+    ])
+    .assert_ok("gea release upload --clobber");
+    let viewed = inst.gea(["release", "view", "v2.0.0", "-R", &slug, "--json", "assets"]);
+    viewed.assert_ok("gea release view after --clobber");
+    let mut names: Vec<String> = viewed.json()["assets"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["two.txt", "uno.txt"], "--clobber left the wrong assets: {}", viewed.stdout);
+    let clobbered = scratch.join("clobbered");
+    inst.gea([
+        "release",
+        "download",
+        "v2.0.0",
+        "-R",
+        &slug,
+        "-p",
+        "uno.txt",
+        "-D",
+        &clobbered.to_string_lossy(),
+    ])
+    .assert_ok("download the replaced asset");
+    assert_eq!(std::fs::read(clobbered.join("uno.txt")).expect("uno.txt"), b"replaced file");
 
     let listed = inst.gea([
         "release", "list", "-R", &slug, "--draft", "false", "--order", "asc", "--json", "tag_name",

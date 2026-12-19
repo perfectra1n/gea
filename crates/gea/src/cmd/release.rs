@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
+use gitea_core::dry_run::{WithheldBody, shell_word};
 use gitea_core::error::render::{Command, command_with};
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
+use gitea_core::http::Method;
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
 use gitea_core::types::{CommitSha, RepoSlug};
@@ -482,9 +483,31 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         prerelease: Some(a.prerelease),
         ..gitea_model::CreateReleaseOption::default()
     };
-    let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
+    let release = match cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await {
+        Ok(release) => release,
+        Err(e) if gitea_core::dry_run::withheld(&e) => {
+            // The uploads need the release's id, which a withheld create has not got: they are
+            // previewed by hand, name and size, so the report shows every write the run makes.
+            for (path, name) in a.assets.iter().zip(&names) {
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or_default();
+                let size = support::size::human(i64::try_from(size).unwrap_or(i64::MAX));
+                support::preview_write(
+                    &cx.api,
+                    Method::POST,
+                    &format!(
+                        "/repos/{}/{}/releases/<new release>/assets?name={name}",
+                        cx.owner()?,
+                        cx.name()?
+                    ),
+                    WithheldBody::Described(format!("{name} ({size}) from {}", path.display())),
+                );
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
 
-    let uploaded = upload_all(cx, release.id, &a.assets, &names, false, &[]).await?;
+    let uploaded = upload_all(cx, &release, &a.assets, &names, false, &[]).await?;
 
     if cx.emit.machine() {
         // The release as it is *after* the uploads, so `--json assets` is not empty.
@@ -658,6 +681,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     )
     .await?;
     let repo = cx.repo()?.clone();
+    let home = TagHome { host: cx.host().to_owned(), repo: repo.clone() };
     plan.confirm(a.yes, |release| {
         format!(
             "Delete {} {} and its {} asset(s) from {repo}",
@@ -705,7 +729,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                     if gitea_core::dry_run::withheld(&e) {
                         return Err(e);
                     }
-                    support::warn(&tag_left_behind(&e, &repo, &release.tag_name));
+                    support::warn(&home.warning(&e, &release.tag_name));
                     left.borrow_mut().push((release.tag_name.clone(), StepFailure::from(&e)));
                 }
                 Ok(release)
@@ -724,7 +748,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         )
         .await;
     let outcome = Cleanup {
-        repo: &repo,
+        home: &home,
         deleted: deleted_tags,
         left: left.into_inner(),
         untagged: untagged.into_inner(),
@@ -734,7 +758,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 /// What `release delete --cleanup-tag` did with the git tags, for the run's result.
 struct Cleanup<'a> {
-    repo: &'a RepoSlug,
+    home: &'a TagHome,
     /// Tags whose releases were deleted.
     deleted: Vec<String>,
     /// Tags whose releases were deleted but which were not, with why.
@@ -755,7 +779,7 @@ impl Cleanup<'_> {
         if self.left.is_empty() {
             return result;
         }
-        let Cleanup { repo, deleted, left, untagged } = self;
+        let Cleanup { home, deleted, left, untagged } = self;
         match result {
             Ok(()) => {
                 let kept =
@@ -767,8 +791,7 @@ impl Cleanup<'_> {
                         deleted.iter().filter(|t| !kept(t)).map(|t| format!("delete git tag {t}")),
                     )
                     .collect();
-                let retry =
-                    left.iter().map(|(tag, _)| delete_tag_command(repo, tag).into()).collect();
+                let retry = left.iter().map(|(tag, _)| home.delete_command(tag).into()).collect();
                 let failed = left
                     .into_iter()
                     .map(|(tag, why)| (format!("delete git tag {tag}"), why))
@@ -780,7 +803,7 @@ impl Cleanup<'_> {
             Err(e) => {
                 let left = left
                     .iter()
-                    .map(|(tag, why)| left_behind(&why.reason, repo, tag))
+                    .map(|(tag, why)| home.left_behind(&why.reason, tag))
                     .collect::<Vec<_>>()
                     .join("; ");
                 let hint = match &e.ctx.hint {
@@ -793,24 +816,34 @@ impl Cleanup<'_> {
     }
 }
 
-/// The warning for a `--cleanup-tag` that failed after its release was deleted: the release is
-/// gone, the tag is not, and this is the command that deletes it.
-fn tag_left_behind(e: &Error, repo: &RepoSlug, tag: &str) -> String {
-    format!("warning: {}", left_behind(&e.to_string(), repo, tag))
+/// Where the git tags `--cleanup-tag` deletes live, for the commands it suggests: the host as
+/// saved (`--host`, since `gea raw` takes the repository as positional words) and the repository.
+struct TagHome {
+    /// The host as `hosts.toml` saves it.
+    host: String,
+    repo: RepoSlug,
 }
 
-/// One tag `--cleanup-tag` left behind, why, and the command that deletes it.
-fn left_behind(why: &str, repo: &RepoSlug, tag: &str) -> String {
-    format!(
-        "release {tag} was deleted but its git tag was not ({why}); delete the tag with `{}`",
-        delete_tag_command(repo, tag)
-    )
-}
+impl TagHome {
+    /// The warning for a `--cleanup-tag` that failed after its release was deleted: the release
+    /// is gone, the tag is not, and this is the command that deletes it.
+    fn warning(&self, e: &Error, tag: &str) -> String {
+        format!("warning: {}", self.left_behind(&e.to_string(), tag))
+    }
 
-/// The command that deletes git tag `tag` from `repo`, quoted for pasting.
-fn delete_tag_command(repo: &RepoSlug, tag: &str) -> Command {
-    let operands = [repo.owner.as_str(), repo.name.as_str(), tag];
-    command_with("raw repo delete-tag", &operands, None, None)
+    /// One tag `--cleanup-tag` left behind, why, and the command that deletes it.
+    fn left_behind(&self, why: &str, tag: &str) -> String {
+        format!(
+            "release {tag} was deleted but its git tag was not ({why}); delete the tag with `{}`",
+            self.delete_command(tag)
+        )
+    }
+
+    /// The command that deletes git tag `tag`, quoted for pasting.
+    fn delete_command(&self, tag: &str) -> Command {
+        let operands = [self.repo.owner.as_str(), self.repo.name.as_str(), tag];
+        command_with("raw repo delete-tag", &operands, Some(&self.host), None)
+    }
 }
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
@@ -868,11 +901,12 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     if let Some(clash) = clash {
         return Err(support::usage(format!(
             "{} already has an asset called {:?}; delete it first with `gea release \
-             delete-asset {} {}`",
+             delete-asset {} {}{}`",
             release.tag_name,
             clash.name,
             shell_word(&release.tag_name),
-            shell_word(&clash.name)
+            shell_word(&clash.name),
+            cx.repo_args()?
         )));
     }
     let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.to_string()) };
@@ -919,8 +953,7 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         }
     }
 
-    let uploaded =
-        upload_all(cx, release.id, &a.assets, &names, a.clobber, &release.assets).await?;
+    let uploaded = upload_all(cx, &release, &a.assets, &names, a.clobber, &release.assets).await?;
 
     cx.emit.one_text(&uploaded, |_| {
         uploaded
@@ -980,7 +1013,7 @@ fn asset_taken(name: &str, path: &Path) -> Error {
 /// the first, and the run then ends as that first withheld write.
 async fn upload_all(
     cx: &Cx,
-    release: ReleaseId,
+    release: &Release,
     paths: &[PathBuf],
     names: &[String],
     clobber: bool,
@@ -1005,7 +1038,7 @@ async fn upload_all(
 
 async fn upload_one(
     cx: &Cx,
-    release: ReleaseId,
+    release: &Release,
     path: &Path,
     name: &str,
     clobber: bool,
@@ -1013,25 +1046,124 @@ async fn upload_one(
 ) -> Result<Attachment> {
     let olds: Vec<&Attachment> =
         existing.iter().filter(|a| same_asset_name(&a.name, name)).collect();
-    if !olds.is_empty() && !clobber {
+    if olds.is_empty() {
+        return send(cx, release.id, path, name).await;
+    }
+    if !clobber {
         return Err(asset_taken(name, path));
     }
-    // Deleted first, every one of that name (Gitea accepts twins): a release with two
-    // `gea-x86_64.tar.gz` files is worse than a failed upload. A dry run withheld each, and
-    // goes on to preview the upload that follows.
+    replace(cx, release, path, name, &olds, existing).await
+}
+
+/// `--clobber`: `path` takes the place of `olds` (every asset of that name; Gitea accepts twins)
+/// in the order that never leaves the release without one: the new file is uploaded under a
+/// temporary name, then the old ones are deleted, then the new one is renamed. A failed upload
+/// loses nothing; a failure after it is [`ErrorKind::PartlyDone`], naming the temporary asset
+/// and the commands that finish the job.
+///
+/// A dry run previews all of it: the upload, each delete, and the rename of the asset the upload
+/// would have made.
+async fn replace(
+    cx: &Cx,
+    release: &Release,
+    path: &Path,
+    name: &str,
+    olds: &[&Attachment],
+    existing: &[Attachment],
+) -> Result<Attachment> {
+    let temp = temporary_name(name, existing);
+    // `Err` only for a dry run's withheld upload, which goes on to preview the rest.
+    let new = match send(cx, release.id, path, &temp).await {
+        Ok(new) => Ok(new),
+        Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    let tag = release.tag_name.as_str();
+    let rename_command =
+        hint_command(cx, "release edit-asset", &[tag, &temp])?.flag_value("--name", name);
+    let mut done = vec![format!("upload {} as {temp}", path.display())];
     for old in olds {
         let deleted = cx
             .api
             .repo()
-            .delete_release_attachment(cx.owner()?, cx.name()?, release.get(), old.id.get())
+            .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), old.id.get())
             .await;
-        if let Err(e) = deleted
-            && !gitea_core::dry_run::withheld(&e)
-        {
-            return Err(e);
+        match deleted {
+            Ok(()) => done.push(format!("delete the old {} (asset {})", old.name, old.id)),
+            Err(e) if gitea_core::dry_run::withheld(&e) => {}
+            Err(e) => {
+                return Err(Error::new(ErrorKind::PartlyDone {
+                    what: format!("{} was uploaded as {temp}", path.display()),
+                    done,
+                    failed: vec![(
+                        format!("delete the old {} (asset {})", old.name, old.id),
+                        StepFailure::from(&e),
+                    )],
+                    retry: vec![
+                        hint_command(cx, "release delete-asset", &[tag, &old.name])?.into(),
+                        rename_command.into(),
+                    ],
+                }));
+            }
         }
     }
+    let new = match new {
+        Ok(new) => new,
+        Err(withheld) => {
+            // The asset the withheld upload would have made has no id yet: its rename is previewed
+            // by hand, so the report shows every write the real run makes.
+            let body = WithheldBody::Json(serde_json::json!({ "name": name }));
+            support::preview_write(
+                &cx.api,
+                Method::PATCH,
+                &format!(
+                    "/repos/{}/{}/releases/{}/assets/<new asset>",
+                    cx.owner()?,
+                    cx.name()?,
+                    release.id
+                ),
+                body,
+            );
+            return Err(withheld);
+        }
+    };
+    let body = gitea_model::EditAttachmentOptions { name: Some(name.to_owned()) };
+    cx.api
+        .repo()
+        .edit_release_attachment(cx.owner()?, cx.name()?, release.id.get(), new.id.get(), &body)
+        .await
+        .map_err(|e| {
+            if gitea_core::dry_run::withheld(&e) {
+                return e;
+            }
+            Error::new(ErrorKind::PartlyDone {
+                what: format!("{} was uploaded as {temp}", path.display()),
+                done,
+                failed: vec![(format!("rename {temp} to {name}"), StepFailure::from(&e))],
+                retry: vec![rename_command.into()],
+            })
+        })
+}
 
+/// `gea <words> <operands> --host <saved> -R owner/name`: a command a hint or a retry suggests
+/// for this repository, with `operands` (data the user or the server named) quoted.
+fn hint_command(cx: &Cx, words: &str, operands: &[&str]) -> Result<Command> {
+    Ok(command_with(words, operands, Some(cx.host()), Some(cx.repo()?)))
+}
+
+/// A name for the new asset while the old one of `name` still exists: `name.gea-replacing`,
+/// numbered when even that is taken.
+fn temporary_name(name: &str, existing: &[Attachment]) -> String {
+    let taken = |candidate: &str| existing.iter().any(|a| same_asset_name(&a.name, candidate));
+    let base = format!("{name}.gea-replacing");
+    (1..)
+        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+        .find(|candidate| !taken(candidate))
+        .unwrap_or(base)
+}
+
+/// Upload `path` as `name` to `release`, streaming it from disk.
+async fn send(cx: &Cx, release: ReleaseId, path: &Path, name: &str) -> Result<Attachment> {
     let query = gitea_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(name);
     let (owner, repo) = (cx.owner()?, cx.name()?);
     transfer::upload(&cx.term, path, name, |part, progress| async move {
@@ -1326,6 +1458,167 @@ mod tests {
         );
     }
 
+    /// `upload checksums.txt --clobber` over an existing `checksums.txt`, against `fake`.
+    async fn clobber_checksums(fake: Arc<FakeTransport>) -> Result<()> {
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checksums.txt");
+        std::fs::write(&path, b"deadbeef").unwrap();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: Vec::from([path]),
+            clobber: true,
+            name: None,
+        };
+        upload(&mut cx, &args).await
+    }
+
+    const ASSETS: &str = "/api/v1/repos/perf3ct/gea/releases/3/assets";
+
+    /// Bug this prevents: `--clobber` deleting the old asset before uploading the new one, so a
+    /// failed upload (a 413, a dropped connection) left the release with neither. The new one is
+    /// uploaded under a temporary name first, then the old one deleted, then the new one renamed.
+    #[tokio::test]
+    async fn clobber_uploads_first_then_deletes_then_renames() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("POST"),
+                    ASSETS,
+                    Canned::json(
+                        201,
+                        r#"{"id": 20, "name": "checksums.txt.gea-replacing", "size": 8}"#,
+                    ),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/20",
+                    Canned::json(200, r#"{"id": 20, "name": "checksums.txt", "size": 8}"#),
+                ),
+        );
+        clobber_checksums(fake.clone()).await.unwrap();
+        let writes: Vec<String> = fake
+            .calls()
+            .iter()
+            .filter(|c| c.method.as_str() != "GET")
+            .map(|c| format!("{} {}", c.method, c.path))
+            .collect();
+        assert_eq!(
+            writes,
+            [format!("POST {ASSETS}"), format!("DELETE {ASSETS}/12"), format!("PATCH {ASSETS}/20"),]
+        );
+        let post = &fake.calls_to(&method!("POST"), ASSETS)[0];
+        assert_eq!(post.query_param("name"), Some("checksums.txt.gea-replacing"));
+        let patch = fake.calls_to(&method!("PATCH"), &format!("{ASSETS}/20"));
+        assert_eq!(patch[0].body_str(), r#"{"name":"checksums.txt"}"#);
+    }
+
+    /// A failed upload under `--clobber` leaves the old asset in place: nothing was deleted.
+    #[tokio::test]
+    async fn a_failed_clobbering_upload_keeps_the_old_asset() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::json(413, r#"{"message":"quota exceeded"}"#),
+        ));
+        let e = clobber_checksums(fake.clone()).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
+    }
+
+    /// The new asset is up and the old one gone, but the rename failed: a PartlyDone naming the
+    /// temporary asset, with the command that finishes the job on this repository.
+    #[tokio::test]
+    async fn a_failed_rename_after_clobbering_names_the_temporary_asset() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("POST"),
+                    ASSETS,
+                    Canned::json(
+                        201,
+                        r#"{"id": 20, "name": "checksums.txt.gea-replacing", "size": 8}"#,
+                    ),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/20",
+                    Canned::json(500, r#"{"message":"boom"}"#),
+                ),
+        );
+        let e = clobber_checksums(fake).await.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, retry, .. } = e.kind() else {
+            panic!("expected PartlyDone, got {:?}", e.kind());
+        };
+        assert!(what.contains("checksums.txt.gea-replacing"), "{what}");
+        assert_eq!(failed[0].0, "rename checksums.txt.gea-replacing to checksums.txt");
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            retry,
+            ["gea release edit-asset v1.0.0 checksums.txt.gea-replacing --host git.example.org \
+              -R perf3ct/gea --name checksums.txt"]
+        );
+    }
+
+    /// Bug this prevents: `release create v1 a.tgz --dry-run` previewing the release and none of
+    /// the uploads that would follow it.
+    #[tokio::test]
+    async fn a_dry_run_of_create_previews_every_upload_with_its_size() {
+        use gitea_core::dry_run::{DryRunTransport, Withheld, WithheldBody};
+        let globals = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
+        crate::session::begin(&globals);
+        let log = crate::session::dry_run().unwrap().log();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let buf = Buffer::default();
+        let mut cx = Cx::for_test(
+            gitea_client::Api::new(client),
+            Some(RepoSlug::new("perf3ct", "gea")),
+            Term::piped(),
+            &GlobalOpts::default(),
+            gitea_client::fields::FIELDS_RELEASE,
+            &buf,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tgz");
+        std::fs::write(&path, vec![0u8; 2048]).unwrap();
+        let mut args = create_args("v9.0.0");
+        args.assets = vec![path];
+        let e = create(&mut cx, &args).await.unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e), "{e}");
+        let entries = log.entries();
+        assert_eq!(entries.len(), 2, "the release and its one upload: {entries:?}");
+        let Withheld::Request(upload) = &entries[1] else { panic!("{entries:?}") };
+        assert_eq!(upload.method.as_str(), "POST");
+        assert!(upload.url.contains("/releases/<new release>/assets?name=a.tgz"), "{}", upload.url);
+        let WithheldBody::Described(text) = &upload.body else { panic!("{:?}", upload.body) };
+        assert!(text.contains("2.0 KiB"), "{text}");
+    }
+
+    /// The commands a release error suggests reach this repository wherever they are pasted.
+    #[test]
+    fn suggested_commands_carry_the_host_and_the_repository() {
+        assert_eq!(
+            home().delete_command("v1").to_string(),
+            "gea raw repo delete-tag perf3ct gea v1 --host git.example.org"
+        );
+    }
+
     /// The asset download goes to the **web** root, because no API route serves the bytes.
     #[tokio::test]
     async fn an_asset_is_fetched_from_the_web_root_not_the_api() {
@@ -1436,6 +1729,42 @@ mod tests {
         }
     }
 
+    fn create_args(tag: &str) -> CreateArgs {
+        CreateArgs {
+            tag: tag.to_owned(),
+            assets: Vec::new(),
+            title: None,
+            notes: Some(String::new()),
+            notes_file: None,
+            editor: false,
+            generate_notes: false,
+            draft: false,
+            prerelease: false,
+            target: None,
+            verify_tag: false,
+        }
+    }
+
+    /// Bug this prevents: `-D new-dir` created before anything was known to be written, so a
+    /// download that failed (a 404 for the asset) left an empty directory behind.
+    #[tokio::test]
+    async fn a_failed_download_creates_no_directory() {
+        let fake = Arc::new(by_tag().fallback(Canned::json(404, r#"{"message":"Not Found"}"#)));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dl");
+        let args = DownloadArgs {
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
+            pattern: Vec::from(["checksums*".to_owned()]),
+            archive: None,
+            save: SaveArgs { dir: Some(target.clone()), ..SaveArgs::default() },
+        };
+        download(&mut cx, &globals, &args).await.unwrap_err();
+        assert!(!target.exists(), "-D was created for a download that wrote nothing");
+    }
+
     fn edit_args(tag: &str) -> EditArgs {
         EditArgs {
             target: TagArgs { tag: tag.to_owned() },
@@ -1540,15 +1869,17 @@ mod tests {
         assert_eq!(done.len(), 3, "two releases and v2.0.0's tag: {done:?}");
         assert_eq!(failed[0].0, "delete git tag v1.0.0");
         let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
-        assert_eq!(retry, ["gea raw repo delete-tag perf3ct gea v1.0.0"]);
+        assert_eq!(retry, ["gea raw repo delete-tag perf3ct gea v1.0.0 --host git.example.org"]);
         // Both releases are gone, so both are in the document.
         assert_eq!(text(&buf), "[{\"tag_name\":\"v1.0.0\"},{\"tag_name\":\"v2.0.0\"}]\n");
-        let warning = tag_left_behind(
+        let warning = home().warning(
             &Error::new(ErrorKind::Forbidden { server_message: "protected tag".into() }),
-            &RepoSlug::new("perf3ct", "gea"),
             "v1.0.0",
         );
-        assert!(warning.contains("gea raw repo delete-tag perf3ct gea v1.0.0"), "{warning}");
+        assert!(
+            warning.contains("gea raw repo delete-tag perf3ct gea v1.0.0 --host git.example.org"),
+            "{warning}"
+        );
     }
 
     /// Bug this prevents: `delete <draft> --cleanup-tag` failing because a draft has no git tag
@@ -1762,17 +2093,23 @@ mod tests {
         assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["v1.0.0"]);
         assert_eq!(*total, 2);
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
-        assert!(hint.contains("gea raw repo delete-tag perf3ct gea v2.0.0"), "{hint}");
+        assert!(
+            hint.contains("gea raw repo delete-tag perf3ct gea v2.0.0 --host git.example.org"),
+            "{hint}"
+        );
     }
 
     /// A tag with a character a shell would expand is quoted in the command that deletes it.
     #[test]
     fn the_delete_tag_command_quotes_what_a_shell_would_expand() {
-        let repo = RepoSlug::new("perf3ct", "gea");
         assert_eq!(
-            delete_tag_command(&repo, "v1;$x").to_string(),
-            "gea raw repo delete-tag perf3ct gea 'v1;$x'"
+            home().delete_command("v1;$x").to_string(),
+            "gea raw repo delete-tag perf3ct gea 'v1;$x' --host git.example.org"
         );
+    }
+
+    fn home() -> TagHome {
+        TagHome { host: "git.example.org".to_owned(), repo: RepoSlug::new("perf3ct", "gea") }
     }
 
     /// Bug this prevents: a dry run of `delete --cleanup-tag` previewing the release DELETE and
@@ -1883,7 +2220,7 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "v1.0.0 already has an asset called \"gea-x86_64.tar.gz\"; delete it first with \
-             `gea release delete-asset v1.0.0 gea-x86_64.tar.gz`"
+             `gea release delete-asset v1.0.0 gea-x86_64.tar.gz --host git.example.org -R perf3ct/gea`"
         );
         assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "no write was sent");
     }
