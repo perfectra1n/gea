@@ -179,9 +179,10 @@ fn escape_len(s: &str, start: usize) -> Option<usize> {
             }
             Some(b.len() - start)
         }
-        // A lone ESC, or ESC followed by one intermediate byte (e.g. `ESC \`, the string
-        // terminator). Consume it so it is not mistaken for printable text.
-        Some(_) => Some(2),
+        // A lone ESC, or ESC followed by one intermediate character (e.g. `ESC \`, the string
+        // terminator). Consume it so it is not mistaken for printable text: the whole
+        // character, so the scan never resumes inside a multi-byte one.
+        Some(_) => Some(1 + s[start + 1..].chars().next().map_or(0, char::len_utf8)),
         None => Some(1),
     }
 }
@@ -275,6 +276,19 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::output::tty::MapEnv;
+
+    /// Bug this prevents: an ESC followed by a multi-byte character (a stray escape in a
+    /// server-supplied title) put the scan mid-character, and slicing there panicked.
+    #[test]
+    fn a_lone_escape_before_a_multibyte_char_is_consumed_whole() {
+        for s in ["a\x1b\u{e9}b", "\x1b\u{20ac}", "x\x1b\u{1f600}"] {
+            let plain = strip_ansi(s);
+            assert!(!plain.contains('\x1b'), "{s:?} -> {plain:?}");
+            assert_eq!(display_width(s), display_width(&plain), "{s:?}");
+            assert!(display_width(&truncate_visible(s, 1)) <= 1, "{s:?}");
+        }
+        assert_eq!(strip_ansi("a\x1b\u{e9}b"), "ab");
+    }
 
     fn colored() -> Term {
         Term::detect_with(&MapEnv::new().with("CLICOLOR_FORCE", "1"), true, Some(80))
