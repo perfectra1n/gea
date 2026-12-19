@@ -157,6 +157,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("help"),
     Reads::only("issue depends list"),
     Reads::only("issue list"),
+    Reads::only("issue timeline"),
     Reads::only("issue view"),
     Reads::only("label list"),
     // `man --dir` writes files, and refuses a dry run itself; without it, it only prints.
@@ -285,6 +286,7 @@ pub const PAGED: &[&str] = &[
     "block list",
     "deploy-key list",
     "issue list",
+    "issue timeline",
     "label list",
     "milestone issues",
     "milestone list",

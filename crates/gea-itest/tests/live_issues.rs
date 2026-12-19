@@ -2347,3 +2347,51 @@ fn an_issue_can_be_locked_with_a_reason_and_unlocked() {
         .assert_ok("a reason Gitea does not offer is accepted");
     assert_eq!(locked(a), true);
 }
+
+/// `issue timeline` lists what happened in the order it happened, each as its own event type,
+/// and the human table has a row per event.
+#[test]
+fn an_issue_timeline_lists_what_happened_in_order() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue timeline"], hits: ["issueGetCommentsAndTimeline"]);
+    let repo = TestRepo::create(inst, "timeline");
+    let slug = repo.slug();
+    let n = seed_issue(&repo, "eventful");
+    seed_comment(&repo, n, "first thought");
+    let (code, body) = repo.api("POST", "labels", Some(r#"{"name":"bug","color":"ff0000"}"#));
+    assert!((200..300).contains(&code), "seeding a label failed: {body}");
+    let label: serde_json::Value = serde_json::from_str(&body).expect("a label");
+    let (code, body) = repo.api(
+        "POST",
+        &format!("issues/{n}/labels"),
+        Some(&format!(r#"{{"labels":[{}]}}"#, label["id"])),
+    );
+    assert!((200..300).contains(&code), "labelling failed: {body}");
+    for (method, path, body) in [
+        ("PATCH", format!("issues/{n}"), Some(r#"{"state":"closed"}"#)),
+        ("PATCH", format!("issues/{n}"), Some(r#"{"state":"open"}"#)),
+        ("PUT", format!("issues/{n}/lock"), Some(r#"{"lock_reason":"Resolved"}"#)),
+    ] {
+        let (code, out) = repo.api(method, &path, body);
+        assert!((200..300).contains(&code), "{method} {path} failed: HTTP {code}: {out}");
+    }
+
+    let events = inst
+        .gea(["issue", "timeline", &n.to_string(), "-R", &slug, "--json", "type"])
+        .assert_ok("gea issue timeline --json type")
+        .json();
+    let kinds: Vec<&str> =
+        events.as_array().expect("an array").iter().filter_map(|e| e["type"].as_str()).collect();
+    let wanted = ["comment", "label", "close", "reopen", "lock"];
+    let mut at = 0;
+    for kind in &kinds {
+        if wanted.get(at) == Some(kind) {
+            at += 1;
+        }
+    }
+    assert_eq!(at, wanted.len(), "expected {wanted:?} in that order within {kinds:?}");
+
+    let table = inst.gea(["issue", "timeline", &n.to_string(), "-R", &slug]);
+    table.assert_ok("gea issue timeline").assert_says("added label bug");
+    assert_eq!(table.stdout.lines().count(), kinds.len(), "{}", table.stdout);
+}

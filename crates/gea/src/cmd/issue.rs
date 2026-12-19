@@ -31,6 +31,7 @@
 pub mod lock;
 pub mod ops;
 pub mod shared;
+pub mod timeline;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::Result;
@@ -59,6 +60,7 @@ branches from issues.
   gea issue edit 42 --add-label bug --remove-assignee @me
   gea issue close 42 43 44 -c 'duplicate of #41'
   gea issue lock 42 -r resolved
+  gea issue timeline 42 --since 7d
   gea issue depends add 42 --blocked-by 7";
 
 #[derive(Debug, Subcommand)]
@@ -87,6 +89,8 @@ pub enum Cmd {
     Lock(LockArgs),
     /// Unlock the conversation on one or more issues
     Unlock(TargetsArgs),
+    /// Show what happened on an issue, in order: comments, labels, state changes, references
+    Timeline(TimelineArgs),
     /// Issue dependencies
     #[command(subcommand)]
     Depends(DependsCmd),
@@ -305,6 +309,15 @@ pub struct LockArgs {
 
     #[command(flatten)]
     pub reason: lock::ReasonArg,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct TimelineArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+
+    #[command(flatten)]
+    pub opts: timeline::TimelineOpts,
 }
 
 #[derive(Debug, ClapArgs)]
