@@ -186,26 +186,59 @@ pub async fn run(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let Checked { mut event, mut comments } = checked;
-    if args.in_editor {
-        comments = edit_on_diff(rt, &api, &found).await?;
-        if comments.is_empty() && event.is_none() {
-            support::note(
-                rt.term(),
-                "no comments were written and no verdict given; nothing to send",
-            );
-            return Ok(());
-        }
-        if event.is_none() {
-            event = Some(ask_verdict()?);
-        }
+    if !args.in_editor {
+        return send(rt, globals, args, &api, &found, checked, emit).await;
     }
+    let event = checked.event;
+    let edited = edit_on_diff(rt, &api, &found).await?;
+    if edited.comments.is_empty() && event.is_none() {
+        support::note(rt.term(), "no comments were written and no verdict given; nothing to send");
+        return Ok(());
+    }
+    // Whatever fails from here on (the verdict prompt, a path outside the diff, a refused body,
+    // the server), the comments just written are kept and named in the error.
+    let sent = async {
+        let event = match event {
+            Some(event) => event,
+            None => ask_verdict()?,
+        };
+        let checked = Checked { event: Some(event), comments: edited.comments };
+        send(rt, globals, args, &api, &found, checked, emit).await
+    };
+    sent.await.map_err(|e| keep_draft_on(e, || save_draft(rt, &found, &edited.text)))
+}
+
+/// `err`, naming where the editor session was saved. A dry run's withheld write lost nothing,
+/// and is returned as it is.
+fn keep_draft_on(mut err: Error, keep: impl FnOnce() -> Option<PathBuf>) -> Error {
+    if gitea_core::dry_run::withheld(&err) {
+        return err;
+    }
+    let Some(path) = keep() else { return err };
+    let saved = format!("your review comments are saved in {}", path.display());
+    let hint = match err.ctx.hint.take() {
+        Some(hint) => format!("{hint}; {saved}"),
+        None => saved,
+    };
+    err.with_hint(hint)
+}
+
+/// Resolve the verdict, the commit and the body, and send the review.
+async fn send(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    api: &Api,
+    found: &common::Found,
+    Checked { event, comments }: Checked,
+    emit: &mut Emit,
+) -> Result<()> {
     let event = event.map_or_else(|| Verdict::default().required(), Ok)?;
     let commit_id = match &args.commit {
-        Some(short) => Some(expand(rt, globals, &api, &found.slug, short).await?.to_string()),
+        Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
         None => None,
     };
-    let comments = check_paths(&api, &found, &comments).await?;
+    let comments = check_paths(api, found, &comments).await?;
     let body = body(rt, args, &event, comments.is_empty())?;
 
     let options = CreatePullReviewOptions {
@@ -297,7 +330,7 @@ fn ask_verdict() -> Result<ReviewStateType> {
 /// placed with certainty. What was written is kept in a private file the error names, so it
 /// is not lost (re-opening the editor in a loop is impossible under `--no-input` and a trap
 /// otherwise).
-async fn edit_on_diff(rt: &Runtime, api: &Api, found: &common::Found) -> Result<Vec<LineComment>> {
+async fn edit_on_diff(rt: &Runtime, api: &Api, found: &common::Found) -> Result<Edited> {
     comments_on_diff(api, found, &Interact::of(rt), |text| save_draft(rt, found, text)).await
 }
 
@@ -307,7 +340,7 @@ async fn comments_on_diff(
     found: &common::Found,
     editor: &Interact,
     keep: impl FnOnce(&str) -> Option<PathBuf>,
-) -> Result<Vec<LineComment>> {
+) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
@@ -319,13 +352,23 @@ async fn comments_on_diff(
         .collect();
     let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
     let edited = editor.edit(&seed, Ext::Diff)?;
-    diff_review::parse(&diff, &edited).map_err(|refused| {
-        let kept = match keep(&edited) {
-            Some(path) => format!("; your comments are saved in {}", path.display()),
-            None => String::new(),
-        };
-        usage(format!("{refused}{kept}. Nothing was sent"))
-    })
+    match diff_review::parse(&diff, &edited) {
+        Ok(comments) => Ok(Edited { comments, text: edited }),
+        Err(refused) => {
+            let kept = match keep(&edited) {
+                Some(path) => format!("; your comments are saved in {}", path.display()),
+                None => String::new(),
+            };
+            Err(usage(format!("{refused}{kept}. Nothing was sent")))
+        }
+    }
+}
+
+/// An editor session read back: its comments, and its text to keep if sending fails.
+#[derive(Debug)]
+struct Edited {
+    comments: Vec<LineComment>,
+    text: String,
 }
 
 /// Keep an editor session whose diff was changed, so its comments survive the refusal.
@@ -648,9 +691,9 @@ mod tests {
     #[tokio::test]
     async fn an_editor_comment_lands_on_the_line_above_it() {
         let editor = Interact::for_test(NIT_EDITOR);
-        let comments = comments_on_diff(&diff_api(), &found(), &editor, |_| None).await.unwrap();
+        let edited = comments_on_diff(&diff_api(), &found(), &editor, |_| None).await.unwrap();
         assert_eq!(
-            comments,
+            edited.comments,
             [LineComment {
                 path: "README.md".into(),
                 line: 2,
@@ -677,5 +720,22 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("/kept/here.diff"), "{e}");
         assert!(kept.is_some_and(|t| t.contains("+newer")));
+    }
+
+    /// Every failure after the editor returns names the saved session; a dry run's withheld
+    /// write does not (nothing was lost), and nothing is saved for it.
+    #[test]
+    fn a_failure_after_the_editor_keeps_the_draft() {
+        let e = keep_draft_on(usage("refused by the server"), || Some(PathBuf::from("/kept.diff")));
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("/kept.diff"), "{hint}");
+
+        let withheld = Error::new(ErrorKind::DryRunWithheld { what: "POST x".to_owned() });
+        let mut saved = false;
+        let e = keep_draft_on(withheld, || {
+            saved = true;
+            None
+        });
+        assert!(gitea_core::dry_run::withheld(&e) && !saved);
     }
 }
