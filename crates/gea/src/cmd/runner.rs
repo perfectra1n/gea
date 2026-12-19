@@ -337,7 +337,14 @@ pub(crate) async fn list(
             }
         },
     )?;
-    if items.is_empty() && !window.skips() && matches!(runners.scope, OwnerScope::Repo(_)) {
+    // Only an unfiltered empty listing says nothing is registered: `--status` or `--disabled`
+    // may have filtered out runners that are there.
+    let unfiltered = args.status.is_none() && !args.disabled;
+    if items.is_empty()
+        && unfiltered
+        && !window.skips()
+        && matches!(runners.scope, OwnerScope::Repo(_))
+    {
         support::note(
             term,
             "no runner is registered against this repository. Gitea lists organization and \
