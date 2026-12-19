@@ -620,6 +620,16 @@ impl Headers {
         self.0.is_empty()
     }
 
+    /// Removes the header `spec` names, when `spec` is `NAME:` and a header by that exact name
+    /// is stored: the way out for a name a hand edit made that no spec can say otherwise, one
+    /// holding a `:` (`x:y:` removes `x:y`) or none at all (`:`). `None` when `spec` names no
+    /// stored header that way, for the caller to read it as a [`HeaderSpec`].
+    pub fn remove_stored(&mut self, spec: &str) -> Option<bool> {
+        let name = spec.trim_end().strip_suffix(':')?.trim().to_ascii_lowercase();
+        let key = HeaderKey(name);
+        self.0.contains_key(&key).then(|| self.0.remove(&key).is_some())
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&HeaderKey, &HeaderValueSpec)> {
         self.0.iter()
     }
@@ -640,6 +650,18 @@ mod tests {
             assert!(format!("{name}: v").parse::<HeaderSpec>().is_err(), "{name}");
         }
         assert!(":".parse::<HeaderSpec>().is_err(), "a name is still needed");
+    }
+
+    /// Bug this prevents: a stored header whose name holds a `:`, or is empty, that no
+    /// `NAME:` could remove, leaving only `config unset headers`, which takes the rest too.
+    #[test]
+    fn a_stored_header_with_a_colon_or_no_name_is_removed_by_its_exact_name() {
+        let mut h: Headers = toml::from_str("\"x:y\" = \"1\"\n\"\" = \"2\"\nkeep = \"3\"").unwrap();
+        assert_eq!(h.remove_stored("x:y:"), Some(true));
+        assert_eq!(h.remove_stored(":"), Some(true));
+        assert_eq!(h.remove_stored("other:"), None, "not stored: read as a spec");
+        assert_eq!(h.remove_stored("keep: v"), None, "a value: read as a spec");
+        assert_eq!(h.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>(), ["keep"]);
     }
 
     #[test]

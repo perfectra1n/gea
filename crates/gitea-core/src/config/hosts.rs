@@ -924,7 +924,9 @@ impl Hosts {
                 settings.client_key = Some(path);
             }
             InstanceKey::Headers => {
-                settings.headers.set(value.parse::<HeaderSpec>()?);
+                if settings.headers.remove_stored(value).is_none() {
+                    settings.headers.set(value.parse::<HeaderSpec>()?);
+                }
             }
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
             InstanceKey::SshHost => settings.ssh_host = Some(value.parse()?),
