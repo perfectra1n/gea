@@ -66,6 +66,16 @@ pub fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
     out
 }
 
+/// Whether a diff or patch is printed with its escape sequences as they are: when the user passed
+/// `--allow-escape-sequences`, and for a `--patch` written anywhere but a terminal.
+///
+/// A patch off a terminal is a file for `git am`, and one whose form feeds had become `^L` no
+/// longer applies; there is no terminal for it to reprogram. A diff stays defanged in a pipe too,
+/// because a pipe so often ends in a pager or a log someone reads on a terminal.
+pub fn keeps_escapes(allow: bool, patch: bool, term: &Term) -> bool {
+    allow || (patch && !term.tty)
+}
+
 /// Replace control characters with caret notation, unless `allow` (the user passed
 /// `--allow-escape-sequences`): [`crate::output::table::defang_block`], which says what survives.
 pub fn sanitize(text: &str, allow: bool) -> String {
@@ -110,6 +120,21 @@ mod tests {
     fn del_and_c1_have_a_spelling_too() {
         assert_eq!(sanitize("a\x7fb", false), "a^?b");
         assert_eq!(sanitize("a\u{9b}b", false), "a\\u{9b}b");
+    }
+
+    /// Bug this prevents: `gea commit diff REF --patch > x.patch` writing `^L` for a form feed
+    /// and `^[` for an ESC byte, so `git am x.patch` rejected the hunk whose context no longer
+    /// matched the file. A patch off a terminal keeps its bytes; on one, and a diff anywhere,
+    /// is still defanged unless asked.
+    #[test]
+    fn only_a_patch_off_a_terminal_keeps_its_escapes() {
+        let (pipe, tty) = (Term::piped(), Term::tty(80));
+        assert!(keeps_escapes(false, true, &pipe));
+        assert!(!keeps_escapes(false, true, &tty));
+        assert!(!keeps_escapes(false, false, &pipe));
+        assert!(keeps_escapes(true, false, &tty));
+        let patch = "+\x0cpage\n";
+        assert_eq!(render(patch, &pipe, keeps_escapes(false, true, &pipe)), patch);
     }
 
     /// Bug this prevents: colourising before sanitising, which would strip the SGR codes we just
