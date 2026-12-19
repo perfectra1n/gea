@@ -102,7 +102,7 @@ fn gea(inst: &Instance, dir: &Scratch, extra: &[(&str, &str)], args: &[&str]) ->
 fn an_ssh_key_signs_reads_and_writes() {
     let inst = instance_or_skip!();
     cover!(
-        porcelain: ["auth login", "auth status", "repo create"],
+        porcelain: ["auth login", "auth status", "repo create", "repo view"],
         hits: ["userGetCurrent", "createCurrentUserRepo"],
     );
     let dir = Scratch::new("key");
@@ -142,6 +142,20 @@ fn an_ssh_key_signs_reads_and_writes() {
     let repo = format!("sig-test-{}", std::process::id());
     gea(inst, &dir, &[], &["repo", "create", &repo, "--private"])
         .assert_ok("gea repo create, signed");
+    // A renamed repository answers its old name with a redirect, and the request it leads to
+    // must be signed for its own path.
+    let renamed = format!("{repo}-renamed");
+    let (code, body) = inst.api(
+        "PATCH",
+        &format!("repos/{name}/{repo}"),
+        Some(&format!(r#"{{"name":"{renamed}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "could not rename {repo}: {code}: {body}");
+    let old = format!("{name}/{repo}");
+    let view = gea(inst, &dir, &[], &["repo", "view", &old, "--json", "name"]);
+    view.assert_ok("gea repo view <old name>, signed, through the redirect");
+    assert_eq!(view.json()["name"].as_str(), Some(renamed.as_str()), "{}", view.stdout);
+
     let me = gea(inst, &dir, &[], &["api", "/user"]);
     me.assert_ok("gea api /user, signed");
     assert_eq!(me.json()["login"].as_str(), Some(name.as_str()));

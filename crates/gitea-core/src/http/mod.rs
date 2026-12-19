@@ -821,8 +821,85 @@ impl Client {
         Err(self.error_from(req, status.as_u16(), &headers, &bytes).await)
     }
 
-    /// Send with retry, returning whatever status came back.
+    /// Send with retry, returning whatever status came back. A signing client follows
+    /// redirects here rather than in the transport: see [`Client::follow_signed`].
     async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
+        let resp = self.dispatch_once(req, url).await?;
+        if !self.inner.creds.auth.is_signed() || !resp.status.is_redirection() {
+            return Ok(resp);
+        }
+        self.follow_signed(req, url, resp).await
+    }
+
+    /// Follow redirects for a signing client, whose transport follows none: a signature covers
+    /// one method, path and host, so a hop reqwest followed itself would carry a signature for
+    /// the wrong request (or, across origins, a credential to another host). A hop on the same
+    /// origin (or that host moved to `https`) is prepared afresh — and so signed afresh — with
+    /// the method rewritten as browsers rewrite it (`303`, and `301`/`302` of a `POST`, become a
+    /// body-less `GET`). A `GET` or `HEAD` sent elsewhere goes bare: no signature, no
+    /// configured headers, nothing but `Accept`. Any other redirect elsewhere is returned as it
+    /// is.
+    async fn follow_signed(
+        &self,
+        req: &Request,
+        url: Option<&str>,
+        mut resp: Response,
+    ) -> Result<Response> {
+        let mut current = match url {
+            Some(u) => u.to_owned(),
+            None => self.url_for(req, &self.inner.creds.apply(&mut HeaderMap::new())?),
+        };
+        let mut req = req.clone();
+        let mut bare = false;
+        for _ in 0..transport::MAX_REDIRECTS {
+            let Some(next) = resp.header("location").and_then(|l| {
+                reqwest::Url::parse(&current).ok().and_then(|base| base.join(l).ok())
+            }) else {
+                return Ok(resp);
+            };
+            let status = resp.status.as_u16();
+            if status == 303 || (matches!(status, 301 | 302) && req.method == Method::POST) {
+                if req.method != Method::HEAD {
+                    req.method = Method::GET;
+                }
+                req.body = Body::None;
+            }
+            let same =
+                reqwest::Url::parse(&current).is_ok_and(|from| transport::may_follow(&from, &next));
+            current = next.to_string();
+            resp = if same && !bare {
+                self.dispatch_once(&req, Some(&current)).await?
+            } else if matches!(req.method, Method::GET | Method::HEAD) {
+                bare = true;
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    http::header::ACCEPT,
+                    http::HeaderValue::from_str(req.accept.header())?,
+                );
+                let http = HttpRequest {
+                    method: req.method.clone(),
+                    url: current.clone(),
+                    headers,
+                    body: OutBody::Empty,
+                    timeout: req.timeout,
+                };
+                self.inner
+                    .transport
+                    .execute(http)
+                    .await
+                    .map_err(|e| e.with_ctx(self.ctx(&req, None)))?
+            } else {
+                return Ok(resp);
+            };
+            if !resp.status.is_redirection() {
+                return Ok(resp);
+            }
+        }
+        Err(transport::too_many_redirects(&self.inner.host, &transport_scheme(&current)))
+    }
+
+    /// One request with retries, returning whatever status came back.
+    async fn dispatch_once(&self, req: &Request, url: Option<&str>) -> Result<Response> {
         let mut attempt = 1u32;
         loop {
             let http = self.prepare(req, url)?;
@@ -1231,6 +1308,10 @@ impl ClientBuilder {
         let host = authority_of(&web_base);
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
+            // A signing client follows redirects itself, so each hop is signed for itself.
+            None if self.creds.auth.is_signed() => {
+                Arc::new(ReqwestTransport::without_redirects(&self.user_agent, &self.connection)?)
+            }
             None => {
                 Arc::new(ReqwestTransport::with_connection(&self.user_agent, &self.connection)?)
             }
@@ -1265,6 +1346,11 @@ impl ClientBuilder {
 /// trailing slash, a subpath install (`https://example.org/gitea`), and a URL that already
 /// ends in `/api/v1` — which is what people copy out of API documentation, and which would
 /// otherwise become `/api/v1/api/v1` and 404 every request.
+/// The scheme of `url`, for an error message.
+fn transport_scheme(url: &str) -> String {
+    url.split_once("://").map_or("https", |(s, _)| s).to_ascii_lowercase()
+}
+
 fn normalize_base(base: &str) -> Result<(String, String)> {
     let trimmed = base.trim();
     if trimmed.is_empty() {
@@ -1879,6 +1965,90 @@ mod tests {
         let raw = base64::decode(&param("signature")).unwrap();
         let sig = ssh_key::Signature::new(ssh_key::Algorithm::Ed25519, raw).unwrap();
         public.key_data().verify(string.as_bytes(), &sig).expect("the server's string verifies");
+    }
+
+    /// The `(request-target)` a request's Signature header was made for, checked against the
+    /// test key the way the server checks it.
+    fn signed_target(call: &transport::RecordedCall, public: &ssh_key::PublicKey) -> String {
+        use signature::Verifier as _;
+        let header = call.header("signature").expect("signed").to_owned();
+        let param = |name: &str| {
+            header
+                .split(',')
+                .find_map(|p| p.strip_prefix(&format!("{name}=")))
+                .unwrap()
+                .trim_matches('"')
+                .to_owned()
+        };
+        let url = reqwest::Url::parse(&call.url).unwrap();
+        let target = format!(
+            "{} {}{}",
+            call.method.as_str().to_ascii_lowercase(),
+            url.path(),
+            url.query().map(|q| format!("?{q}")).unwrap_or_default()
+        );
+        let string = format!(
+            "(request-target): {target}\n(created): {}\n(expires): {}\nhost: {}",
+            param("created"),
+            param("expires"),
+            url.host_str().unwrap()
+        );
+        let raw = base64::decode(&param("signature")).unwrap();
+        let sig = ssh_key::Signature::new(ssh_key::Algorithm::Ed25519, raw).unwrap();
+        public.key_data().verify(string.as_bytes(), &sig).expect("signed for this request");
+        target
+    }
+
+    /// Bug this prevents: a redirect (a renamed repository's `301`, a `303` after a write)
+    /// followed with the first request's signature, which Gitea rejects for the new path; or a
+    /// signature carried to another host.
+    #[tokio::test]
+    async fn a_signed_client_signs_each_redirect_hop_for_itself() {
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(
+                    Method::GET,
+                    "/api/v1/repos/o/old",
+                    Canned::new(301)
+                        .with_header("location", "https://git.example.org/api/v1/repos/o/new"),
+                )
+                .on(Method::GET, "/api/v1/repos/o/new", Canned::json(200, r#"{"name":"new"}"#))
+                .on(
+                    Method::POST,
+                    "/api/v1/repos/o/new/x",
+                    Canned::new(303).with_header("location", "/api/v1/repos/o/new/y"),
+                )
+                .on(
+                    Method::GET,
+                    "/api/v1/repos/o/new/y",
+                    Canned::new(302).with_header("location", "https://cdn.example/blob"),
+                )
+                .on(Method::GET, "/blob", Canned::json(200, "{}")),
+        );
+        let signer = sign::tests::test_signer();
+        let public = signer.public().clone();
+        let c = Client::builder("https://git.example.org", Auth::Signed(Arc::new(signer)))
+            .transport(t.clone())
+            .retry(RetryPolicy::none())
+            .probe_404(false)
+            .build()
+            .unwrap();
+        let v = c.value(Request::get("/repos/o/old")).await.unwrap();
+        assert_eq!(v["name"], "new");
+        let calls = t.calls();
+        assert_eq!(signed_target(&calls[0], &public), "get /api/v1/repos/o/old");
+        assert_eq!(signed_target(&calls[1], &public), "get /api/v1/repos/o/new");
+
+        c.value(Request::post("/repos/o/new/x").json_body(&serde_json::json!({})).unwrap())
+            .await
+            .unwrap();
+        let calls = t.calls();
+        assert_eq!(calls[3].method, Method::GET, "a 303 is followed with a GET");
+        assert_eq!(signed_target(&calls[3], &public), "get /api/v1/repos/o/new/y");
+        assert!(calls[3].body.as_ref().is_none_or(|b| b.is_empty()), "and no body");
+        let cdn = &calls[4];
+        assert!(cdn.url.starts_with("https://cdn.example/"), "{}", cdn.url);
+        assert!(cdn.header("signature").is_none() && cdn.header("digest").is_none());
     }
 
     /// Bug this prevents: a signature (a credential for its few seconds) in `--debug` output, a

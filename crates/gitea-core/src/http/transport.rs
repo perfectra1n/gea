@@ -279,6 +279,21 @@ impl ReqwestTransport {
         Ok(Self { inner, strip, has_identity: conn.has_identity() })
     }
 
+    /// As [`ReqwestTransport::with_connection`], following no redirect at all: every `3xx` is
+    /// returned as it is, for a caller that follows them itself (a signing [`super::Client`]).
+    pub fn without_redirects(user_agent: &str, conn: &Connection) -> Result<Self> {
+        let builder = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
+        let inner = conn
+            .configure(builder)
+            .build()
+            .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
+        Ok(Self { inner, strip: Arc::new([]), has_identity: conn.has_identity() })
+    }
+
     pub fn from_client(inner: reqwest::Client) -> Self {
         Self { inner, strip: Arc::new([]), has_identity: false }
     }
@@ -333,7 +348,7 @@ impl ReqwestTransport {
 }
 
 /// The error for a redirect chain longer than [`MAX_REDIRECTS`], wherever it is counted.
-fn too_many_redirects(host: &str, scheme: &str) -> Error {
+pub(crate) fn too_many_redirects(host: &str, scheme: &str) -> Error {
     let (h, port) = split_port(host);
     Error::new(ErrorKind::Connect {
         host: h,
@@ -344,7 +359,7 @@ fn too_many_redirects(host: &str, scheme: &str) -> Error {
 }
 
 /// How many redirects one request follows, the same as reqwest's own default.
-const MAX_REDIRECTS: usize = 10;
+pub(crate) const MAX_REDIRECTS: usize = 10;
 
 /// Where a redirect response points, when that is another origin reached by a scheme the
 /// request may move to (the same one, or `http` to `https`).
@@ -395,7 +410,7 @@ fn redirect_policy(tls: &TlsPolicy) -> reqwest::redirect::Policy {
 /// Whether a redirect from `start` to `next` stays on the instance: the same origin, or the
 /// same host moving from `http` to `https` — on the default https port, or on the port it was
 /// already on. Any other port on that host is another service.
-fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
+pub(crate) fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
     let upgrade = start.scheme() == "http"
         && next.scheme() == "https"
         && start.host_str() == next.host_str()
