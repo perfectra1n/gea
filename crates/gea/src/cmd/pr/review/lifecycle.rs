@@ -46,7 +46,7 @@ pub struct SubmitArgs {
     pub pr: Option<PrSelector>,
 
     /// The pending review to submit (default: yours)
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: Option<ReviewId>,
 
     #[command(flatten)]
@@ -69,7 +69,13 @@ pub struct DeleteArgs {
     pub pr: Option<PrSelector>,
 
     /// A review to delete, from `gea pr review list`. Repeatable
-    #[arg(long, value_name = "ID", required = true, num_args = 1..)]
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = crate::args::refusing::<ReviewId>,
+        required = true,
+        num_args = 1..
+    )]
     pub review: Vec<ReviewId>,
 
     #[command(flatten)]
@@ -91,7 +97,7 @@ pub struct DismissArgs {
     pub pr: Option<PrSelector>,
 
     /// The review to dismiss, from `gea pr review list`
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: ReviewId,
 
     #[command(flatten)]
@@ -109,7 +115,7 @@ pub struct UndismissArgs {
     pub pr: Option<PrSelector>,
 
     /// The dismissed review, from `gea pr review list`
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: ReviewId,
 }
 

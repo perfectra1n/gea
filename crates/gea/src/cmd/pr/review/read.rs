@@ -51,7 +51,7 @@ pub struct ViewArgs {
     pub pr: Option<PrSelector>,
 
     /// The review's id, from `gea pr review list`
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: ReviewId,
 }
 
@@ -177,9 +177,9 @@ fn detail(review: &PullReview, comments: &[PullReviewComment], term: &Term) -> S
         ("Reviewer", reviewer(review)),
         ("State", render::state_cell(term, review.state.as_str())),
         ("Submitted", render::ago(review.submitted_at.as_ref(), Blank::Dash)),
-        ("Commit", render::dash(&review.commit_id)),
+        ("Commit", render::dash(&sanitize(&review.commit_id, false))),
         ("Flags", render::dash(&flags(review))),
-        ("URL", render::dash(&review.html_url)),
+        ("URL", render::dash(&sanitize(&review.html_url, false))),
     ];
     for (label, value) in rows {
         t.row([label.to_owned(), value]);

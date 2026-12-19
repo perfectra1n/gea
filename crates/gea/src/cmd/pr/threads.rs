@@ -77,7 +77,7 @@ pub struct ThreadsArgs {
     pub resolved: bool,
 
     /// Only the threads of this review, from `gea pr review list` (your pending one included)
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = crate::args::refusing::<ReviewId>)]
     pub review: Option<ReviewId>,
 }
 
