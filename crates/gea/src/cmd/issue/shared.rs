@@ -337,6 +337,79 @@ impl Serialize for Outcome {
     }
 }
 
+/// Which of Gitea's two dependency collections a change is to.
+///
+/// `/issues/{i}/dependencies` holds the issues that must be finished **before** `i`;
+/// `/issues/{i}/blocks` holds the ones waiting **on** `i`. Named the way a person says them, so
+/// nobody has to remember which endpoint is which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// The other issue must be finished first.
+    BlockedBy,
+    /// This issue must be finished before the other.
+    Blocks,
+}
+
+/// Whether a dependency is recorded or removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Add,
+    Remove,
+}
+
+/// Record or remove one dependency between `this` and `other`, both issues (or pull requests)
+/// of `slug`, answering with the issue the route returns.
+pub async fn link(
+    api: &Api,
+    slug: &RepoSlug,
+    this: IssueIndex,
+    other: IssueIndex,
+    direction: Direction,
+    change: Change,
+) -> Result<Issue> {
+    let meta = gitea_model::IssueMeta {
+        index: Some(other.get()),
+        owner: Some(slug.owner.clone()),
+        repo: Some(slug.name.clone()),
+    };
+    // Gitea declares `{index}` as a string on the dependency routes, and as an integer
+    // everywhere else.
+    let index = &this.get().to_string();
+    let (owner, name, ops) = (&slug.owner, &slug.name, api.issue());
+    match (direction, change) {
+        (Direction::BlockedBy, Change::Add) => {
+            ops.create_issue_dependencies(owner, name, index, &meta).await
+        }
+        (Direction::BlockedBy, Change::Remove) => {
+            ops.remove_issue_dependencies(owner, name, index, &meta).await
+        }
+        (Direction::Blocks, Change::Add) => {
+            ops.create_issue_blocking(owner, name, index, &meta).await
+        }
+        (Direction::Blocks, Change::Remove) => {
+            ops.remove_issue_blocking(owner, name, index, &meta).await
+        }
+    }
+}
+
+/// The confirmation for one [`link`], spelled out per case rather than assembled from
+/// fragments: "#42 is now blocks #9" is what fragment-joining produces.
+pub fn link_sentence(
+    this: IssueIndex,
+    other: IssueIndex,
+    direction: Direction,
+    change: Change,
+) -> String {
+    match (direction, change) {
+        (Direction::BlockedBy, Change::Add) => format!("#{this} is now blocked by #{other}"),
+        (Direction::BlockedBy, Change::Remove) => {
+            format!("#{this} is no longer blocked by #{other}")
+        }
+        (Direction::Blocks, Change::Add) => format!("#{this} now blocks #{other}"),
+        (Direction::Blocks, Change::Remove) => format!("#{this} no longer blocks #{other}"),
+    }
+}
+
 /// A verb that acts on issues and that `gea pr` has its own spelling of, so a refusal can name
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

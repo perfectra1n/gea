@@ -43,6 +43,12 @@ Options:
   -p, --project <TITLE>
           Put it on this project board, by title: the repository's, or its owner's. Repeatable
 
+      --blocked-by <NUMBER>
+          The issue must wait for this one: its number. Repeatable
+
+      --blocks <NUMBER>
+          This one must wait for the issue: its number. Repeatable
+
       --recover <FILE>
           Restore a draft written by an earlier failed run
 
