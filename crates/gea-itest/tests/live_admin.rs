@@ -1093,7 +1093,7 @@ fn badges_can_be_listed_and_detached_but_only_existing_ones_attached() {
     let refused = inst.gea(["admin", "user", "badge", "add", &user.name, "no-such-badge"]);
     assert!(!refused.ok(), "attaching a badge that does not exist succeeded:\n{}", refused.stdout);
     refused.assert_says("badge does not exist");
-    refused.assert_says("administration");
+    refused.assert_says("/-/admin/badges");
 
     inst.gea(["admin", "user", "badge", "remove", &user.name, "no-such-badge", "--yes"])
         .assert_ok("gea admin user badge remove");

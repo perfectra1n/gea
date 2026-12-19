@@ -189,8 +189,8 @@ pub struct VisibilityArgs {
     /// The organization's name
     #[arg(value_name = "ORG")]
     pub org: String,
-    /// Whose membership; you when omitted. Only the organization's owners and site administrators
-    /// may change someone else's
+    /// Whose membership; you when omitted. Gitea lets only the member change it: a site
+    /// administrator acts for someone else with --sudo USER
     #[arg(value_name = "USER")]
     pub user: Option<UserArg>,
 }
@@ -440,8 +440,8 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
 
 /// Publicize or conceal a membership: whether people outside the organization can see it.
 ///
-/// Gitea lets a member change only their own membership's visibility; an owner of the
-/// organization or a site administrator may change anyone's. A refusal keeps the server's words and says who can do it.
+/// Gitea lets only the member change their own membership's visibility; a site administrator
+/// does it for them by acting as them (`--sudo`). A refusal keeps the server's words and says who can do it.
 async fn member_visibility(
     rt: &Runtime,
     api: &Api,
@@ -472,9 +472,12 @@ fn only_their_own(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gi
     }
     match e.kind() {
         gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
-            "only {user}, an owner of {org} or a site administrator can {verb} {user}'s \
-             membership; ask them to run `gea org member {verb} {}`",
-            shell_word(org)
+            "only {who} can {verb} their own membership; ask them to run `gea org member {verb} \
+             {org_q}`, or, as a site administrator, act as them: `gea org member {verb} {org_q} \
+             --sudo {user_q}`",
+            who = defang_line(user),
+            org_q = shell_word(org),
+            user_q = shell_word(user)
         )),
         _ => e,
     }
@@ -636,7 +639,8 @@ mod tests {
         assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(
-            hint.contains("only bob") && hint.contains("`gea org member publicize acme`"),
+            hint.contains("only bob can publicize")
+                && hint.contains("`gea org member publicize acme --sudo bob`"),
             "{hint}"
         );
     }

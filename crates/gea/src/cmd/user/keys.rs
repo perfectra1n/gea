@@ -26,16 +26,26 @@ use gitea_model::{GpgKey, PublicKey};
 
 use crate::args::Refusal;
 use crate::cmd::support::render::{Blank, YesNo};
-use crate::cmd::support::resolve::{Matching, Noun, pick};
+use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::{self, Emit, FileArg, Shape};
 use crate::output::table::defang_line;
 
 /// A key as typed: its numeric id, as `list` prints it, or its name (an SSH key's title, a GPG
-/// key's key id). All digits is an id.
+/// key's key id). Which one it is, is decided against the keys there are ([`find`]): a title can
+/// be all digits, and a GPG key id can be.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyRef {
-    Id(i64),
-    Name(String),
+pub struct KeyRef(String);
+
+impl KeyRef {
+    /// The value read as a numeric id, when it is all digits.
+    fn id(&self) -> Option<i64> {
+        self.0.bytes().all(|b| b.is_ascii_digit()).then(|| self.0.parse().ok()).flatten()
+    }
+
+    /// Whether the value has a GPG key id's shape: 16 hex digits.
+    fn looks_like_key_id(&self) -> bool {
+        self.0.len() == 16 && self.0.bytes().all(|b| b.is_ascii_hexdigit())
+    }
 }
 
 impl FromStr for KeyRef {
@@ -45,24 +55,19 @@ impl FromStr for KeyRef {
         if s.is_empty() {
             return Err(Refusal::new("a key is named by its id or its title, not an empty value"));
         }
-        Ok(match s.parse::<i64>() {
-            Ok(id) if s.bytes().all(|b| b.is_ascii_digit()) => Self::Id(id),
-            Ok(_) | Err(_) => Self::Name(s.to_owned()),
-        })
+        Ok(Self(s.to_owned()))
     }
 }
 
 impl fmt::Display for KeyRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Id(id) => write!(f, "{id}"),
-            Self::Name(name) => f.write_str(name),
-        }
+        f.write_str(&self.0)
     }
 }
 
-/// A GPG key id as `gpg --list-keys --keyid-format long` prints it: 16 hex digits (or the short
-/// 8), stored upper-case as Gitea reports it.
+/// A GPG key id as `gpg --list-keys --keyid-format long` prints it: 16 hex digits, stored
+/// upper-case as Gitea reports it. A short 8-digit id is refused: it is ambiguous by design, and
+/// Gitea verifies against the long one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpgKeyId(String);
 
@@ -77,7 +82,7 @@ impl FromStr for GpgKeyId {
 
     fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
         let hex = s.strip_prefix("0x").unwrap_or(s);
-        if matches!(hex.len(), 8 | 16) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             Ok(Self(hex.to_ascii_uppercase()))
         } else {
             Err(Refusal::new(format!(
@@ -153,32 +158,39 @@ struct Keys {
 const SSH_KEYS: Keys = Keys { noun: SSH_KEY, list: "gea user ssh-key list" };
 const GPG_KEYS: Keys = Keys { noun: GPG_KEY, list: "gea user gpg-key list" };
 
-/// The one item `key` names in `items`: by id, or by name under the name-matching rule (case
-/// ignored, an exact match wins).
+/// The one item `key` names in `items`. All digits is tried as an id first, then as a name (an
+/// SSH key may be titled `2024`); with `name_first` (a GPG key id's 16 hex digits, which can be
+/// all digits too) the name is tried first. A name matches under the name-matching rule: case
+/// ignored, an exact match wins.
 fn find<'a, T>(
     items: &'a [T],
     key: &KeyRef,
     keys: &Keys,
+    name_first: bool,
     id_of: impl Fn(&T) -> i64,
     name_of: impl Fn(&T) -> &str,
 ) -> Result<&'a T> {
-    let noun = keys.noun;
-    match key {
-        KeyRef::Id(id) => items.iter().find(|k| id_of(k) == *id).ok_or_else(|| {
-            support::usage(format!(
-                "you have no {} with id {id}; list yours with `{}`",
-                noun.one, keys.list
-            ))
-        }),
-        KeyRef::Name(name) => pick(items, name, &name_of, Matching::IgnoreCase).map_err(|miss| {
-            miss.into_error(noun, name, &"your account", "", |k| id_of(k).to_string())
-        }),
+    let by_name = || pick(items, &key.0, &name_of, Matching::IgnoreCase);
+    if name_first && let Ok(hit) = by_name() {
+        return Ok(hit);
     }
+    if let Some(hit) = key.id().and_then(|id| items.iter().find(|k| id_of(k) == id)) {
+        return Ok(hit);
+    }
+    by_name().map_err(|miss| match (key.id(), miss) {
+        (Some(id), Miss::None { .. }) => support::usage(format!(
+            "you have no {} with id or {} {id}; list yours with `{}`",
+            keys.noun.one, keys.noun.called, keys.list
+        )),
+        (_, miss) => {
+            miss.into_error(keys.noun, &key.0, &"your account", "", |k| id_of(k).to_string())
+        }
+    })
 }
 
 pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs) -> Result<()> {
     let keys = my_ssh_keys(api).await?;
-    let key = find(&keys, &args.key, &SSH_KEYS, |k| k.id.get(), |k| k.title.as_str())?;
+    let key = find(&keys, &args.key, &SSH_KEYS, false, |k| k.id.get(), |k| k.title.as_str())?;
     emit.detail(
         support::to_value(key)?,
         vec![
@@ -198,7 +210,14 @@ pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs) -> Result<
 
 pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs) -> Result<()> {
     let keys = my_gpg_keys(api).await?;
-    let key = find(&keys, &args.key, &GPG_KEYS, |k| k.id, |k| k.key_id.as_str())?;
+    let key = find(
+        &keys,
+        &args.key,
+        &GPG_KEYS,
+        args.key.looks_like_key_id(),
+        |k| k.id,
+        |k| k.key_id.as_str(),
+    )?;
     let emails: Vec<String> = key
         .emails
         .iter()
@@ -290,12 +309,45 @@ mod tests {
 
     #[test]
     fn a_key_is_an_id_when_all_digits_and_a_name_otherwise() {
-        assert_eq!("42".parse::<KeyRef>().unwrap(), KeyRef::Id(42));
-        assert_eq!("laptop".parse::<KeyRef>().unwrap(), KeyRef::Name("laptop".into()));
-        assert_eq!("-3".parse::<KeyRef>().unwrap(), KeyRef::Name("-3".into()));
+        assert_eq!("42".parse::<KeyRef>().unwrap().id(), Some(42));
+        assert_eq!("laptop".parse::<KeyRef>().unwrap().id(), None);
+        assert_eq!("-3".parse::<KeyRef>().unwrap().id(), None);
         assert!("".parse::<KeyRef>().is_err());
         assert_eq!("0xabcdef0123456789".parse::<GpgKeyId>().unwrap().as_str(), "ABCDEF0123456789");
         assert!("abc".parse::<GpgKeyId>().is_err());
+        // A short id is refused: ambiguous by design, and not what Gitea verifies against.
+        assert!("ABCDEF01".parse::<GpgKeyId>().is_err());
+    }
+
+    /// An SSH key titled with digits is reached by its title when no key has that id; a GPG key
+    /// id of 16 digits is tried as a key id before as a database id.
+    #[test]
+    fn digits_fall_back_to_a_name_and_a_gpg_key_id_wins_first() {
+        let ssh = r#"[{"id":4,"title":"2024","key":"ssh-ed25519 AAAA a@b"}]"#;
+        let fake = Arc::new(t::on(t::transport(), "GET", "/api/v1/user/keys", t::one_page(ssh)));
+        let (result, out) = t::run_captured(
+            &["user", "ssh-key", "view", "2024", "--json", "id"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("4"), "{out}");
+        let (result, out) =
+            t::run_captured(&["user", "ssh-key", "view", "4", "--json", "id"], fake, t::checkout);
+        result.unwrap();
+        assert!(out.contains("4"), "{out}");
+
+        let gpg = r#"[{"id":1234567890123456,"key_id":"0000000000000007"},
+                      {"id":7,"key_id":"1234567890123456"}]"#;
+        let fake =
+            Arc::new(t::on(t::transport(), "GET", "/api/v1/user/gpg_keys", t::one_page(gpg)));
+        let (result, out) = t::run_captured(
+            &["user", "gpg-key", "view", "1234567890123456", "--json", "id"],
+            fake,
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"id":7}"#, "the key id must win over the database id");
     }
 
     #[test]

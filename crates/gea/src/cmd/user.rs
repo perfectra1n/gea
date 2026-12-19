@@ -43,6 +43,7 @@ use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -397,7 +398,10 @@ async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) ->
     let material = support::value_file::read_value("<FILE>", &args.file, support::Shape::Verbatim)?;
     let key = ssh_key_body(&material, args.title.as_deref())?;
     let created = api.user().current_post_key(&key).await?;
-    support::note(rt.term(), &format!("added SSH key {} ({})", created.id, created.title));
+    support::note(
+        rt.term(),
+        &format!("added SSH key {} ({})", created.id, defang_line(&created.title)),
+    );
     emit.detail(
         support::to_value(&created)?,
         vec![
@@ -526,7 +530,10 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
             armored_signature: Some(signature),
         })
         .await?;
-    support::note(rt.term(), &format!("added GPG key {} ({})", created.id, created.key_id));
+    support::note(
+        rt.term(),
+        &format!("added GPG key {} ({})", created.id, defang_line(&created.key_id)),
+    );
     emit.detail(
         support::to_value(&created)?,
         vec![
