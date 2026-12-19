@@ -74,6 +74,13 @@ impl Triad {
         self.fields.is_some() || self.filter.is_some() || self.template.is_some()
     }
 
+    /// Whether the output can carry the top-level `field`: no `--json`/`--csv` selection (the
+    /// human view, or `--jq`/`--template` over the whole document), or one that names it. For a
+    /// command to skip the request behind a section nobody will see.
+    pub fn selects(&self, field: &str) -> bool {
+        self.fields.as_ref().is_none_or(|fields| fields.iter().any(|f| f == field))
+    }
+
     /// Render one document through the pipeline.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<()> {
         self.pipeline().render(value, term, out)?;

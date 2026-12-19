@@ -253,6 +253,11 @@ impl Emit {
         self.triad.is_explicit()
     }
 
+    /// Whether the output can carry the top-level `field` (see [`Triad::selects`]).
+    pub fn selects(&self, field: &str) -> bool {
+        self.triad.selects(field)
+    }
+
     /// A new [`Table`] carrying this command's terminal description.
     pub fn table(&self) -> Table {
         Table::new(&self.term)
