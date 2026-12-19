@@ -142,7 +142,7 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), or no CI run appeared before `ci watch --appear-timeout` — all mean "no result yet; wait and retry" |
+| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), no CI run appeared before `ci watch --appear-timeout`, or a watch or follow reached its `--timeout` first (`StillPending`) — all mean "no result yet; wait and retry" |
 | 130 | interrupted |
 
 0, 1, 2 and 4 match `gh`, which gives 3 no meaning. An empty list is success: `gea pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if gea pr list ...` tests reachability rather than emptiness.
