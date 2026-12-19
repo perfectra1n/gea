@@ -52,6 +52,20 @@ gitea_model::open_enum! {
 }
 
 gitea_model::open_enum! {
+    /// How `GET /repos/{owner}/{repo}/pulls` orders pull requests.
+    pub enum PrSort {
+        "oldest" => Oldest,
+        "recentupdate" => RecentUpdate,
+        "recentclose" => RecentClose,
+        "leastupdate" => LeastUpdate,
+        "mostcomment" => MostComment,
+        "leastcomment" => LeastComment,
+        "priority" => Priority,
+    }
+    default = RecentUpdate;
+}
+
+gitea_model::open_enum! {
     /// How `GET /admin/users` orders accounts.
     pub enum UserSort {
         "oldest" => Oldest,

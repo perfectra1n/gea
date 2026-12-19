@@ -53,7 +53,9 @@ pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
 pub use url::{CloneUrl, CredentialRisk, credential_risks};
 pub use user::{UserArg, resolve_users};
-pub use vocab::{HookContentType, LockReason, PackageType, RepoSort, RunnerStatus, UserSort};
+pub use vocab::{
+    HookContentType, LockReason, PackageType, PrSort, RepoSort, RunnerStatus, UserSort,
+};
 pub use when::{CalendarDay, Deadline, DueDay, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
