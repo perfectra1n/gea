@@ -54,10 +54,10 @@ Options:
           Clear the issue's branch or tag
 
       --add-project <TITLE>
-          Put it on this project board, by title. Repeatable
+          Put it on this project board, by title (or id). Repeatable
 
       --remove-project <TITLE>
-          Take it off this project board, by title. Repeatable
+          Take it off this project board, by title (or id). Repeatable
 
       --add-blocked-by <NUMBER>
           Record that it must wait for this issue. Repeatable

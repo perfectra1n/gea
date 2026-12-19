@@ -204,14 +204,18 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         None
     };
 
+    // Found before the title and body are assembled (which may open the editor), so a typo is
+    // refused before anyone types a description, and no pull request is opened.
+    let boards = if args.web {
+        Vec::new()
+    } else {
+        meta::find_boards(&api, &slug, &args.projects.projects).await?
+    };
     let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
     if args.web {
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
-
-    // Found before anything is sent, so a typo opens no pull request.
-    let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
@@ -547,8 +551,12 @@ async fn finish(
             meta::apply_projects(api, rt.term(), &issue, boards, &[]).await
         };
         if let Err(e) = placed.await {
-            let titles: Vec<String> =
-                args.projects.projects.iter().map(|t| format!("--add-project '{t}'")).collect();
+            let titles: Vec<String> = args
+                .projects
+                .projects
+                .iter()
+                .map(|t| format!("--add-project {}", support::shell_quote(t)))
+                .collect();
             support::warn(&format!(
                 "pull request #{n} was opened, but not put on every board; finish with `gea pr \
                  edit {n} {}`",

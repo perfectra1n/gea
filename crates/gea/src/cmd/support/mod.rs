@@ -200,6 +200,19 @@ pub fn to_value<T: serde::Serialize + ?Sized>(
     })
 }
 
+/// `s` as one POSIX shell word, for a command a hint asks the user to run: as it is when it is
+/// plainly safe, else in single quotes. A title from the server or the command line (`Q&A`,
+/// `it's done`) must reach the pasted command as one argument, not as shell syntax.
+pub fn shell_quote(s: &str) -> String {
+    let plain =
+        |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '@' | ':' | '=');
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// The error for a value that is required, missing, and cannot be asked for.
 ///
 /// Naming the flag is the whole content of the message: "title is required" sends the reader to
@@ -388,5 +401,18 @@ mod tests {
         let e = read_stdin("", &mut &[0xff][..]).unwrap_err();
         let ErrorKind::Usage(m) = e.kind() else { panic!("{:?}", e.kind()) };
         assert!(m.starts_with("could not read stdin: "), "{m}");
+    }
+}
+
+#[cfg(test)]
+mod shell_quote_tests {
+    /// Bug this prevents: a hint whose pasted command splits a title at a space, or ends its
+    /// quoting at an apostrophe.
+    #[test]
+    fn a_word_is_left_alone_and_anything_else_is_single_quoted() {
+        assert_eq!(super::shell_quote("Roadmap"), "Roadmap");
+        assert_eq!(super::shell_quote("Q&A board"), "'Q&A board'");
+        assert_eq!(super::shell_quote("it's done"), r"'it'\''s done'");
+        assert_eq!(super::shell_quote(""), "''");
     }
 }

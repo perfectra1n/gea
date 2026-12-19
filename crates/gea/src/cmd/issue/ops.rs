@@ -127,12 +127,13 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
         return open_new_issue_page(cx, a);
     }
-    let draft = compose(cx, a).await?;
-    let body = create_option(cx, &draft).await?;
-    // Found before the issue exists, so a typo creates nothing.
+    // Found before anything is composed: a typo is refused before the editor opens, and before
+    // the issue exists.
     let boards = meta::find_boards(&cx.api, cx.repo()?, &a.projects.projects).await?;
     let links = a.depends.links();
     meta::check_links(&cx.api, cx.repo()?, &links).await?;
+    let draft = compose(cx, a).await?;
+    let body = create_option(cx, &draft).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
@@ -165,8 +166,12 @@ async fn finish_create(
 ) -> Result<()> {
     let n = issue.number;
     if let Err(e) = meta::apply_projects(&cx.api, &cx.term, issue, boards, &[]).await {
-        let titles: Vec<String> =
-            a.projects.projects.iter().map(|t| format!("--add-project '{t}'")).collect();
+        let titles: Vec<String> = a
+            .projects
+            .projects
+            .iter()
+            .map(|t| format!("--add-project {}", support::shell_quote(t)))
+            .collect();
         support::warn(&format!(
             "issue #{n} was created, but not put on every board; finish with `gea issue edit {n} \
              {}`",

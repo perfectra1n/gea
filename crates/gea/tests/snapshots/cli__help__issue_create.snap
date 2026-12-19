@@ -41,7 +41,8 @@ Options:
           The branch or tag the issue refers to
 
   -p, --project <TITLE>
-          Put it on this project board, by title: the repository's, or its owner's. Repeatable
+          Put it on this project board, by title (or id): the repository's, or its owner's.
+          Repeatable
 
       --blocked-by <NUMBER>
           The issue must wait for this one: its number. Repeatable

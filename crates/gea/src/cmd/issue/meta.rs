@@ -152,7 +152,8 @@ impl RefEdit {
 /// `-p/--project` on `create`.
 #[derive(Debug, Default, ClapArgs)]
 pub struct ProjectsArg {
-    /// Put it on this project board, by title: the repository's, or its owner's. Repeatable
+    /// Put it on this project board, by title (or id): the repository's, or its owner's.
+    /// Repeatable
     #[arg(short = 'p', long = "project", value_name = "TITLE")]
     pub projects: Vec<String>,
 }
@@ -160,11 +161,11 @@ pub struct ProjectsArg {
 /// `--add-project` and `--remove-project` on `edit`.
 #[derive(Debug, Default, ClapArgs)]
 pub struct ProjectsEdit {
-    /// Put it on this project board, by title. Repeatable
+    /// Put it on this project board, by title (or id). Repeatable
     #[arg(long, value_name = "TITLE")]
     pub add_project: Vec<String>,
 
-    /// Take it off this project board, by title. Repeatable
+    /// Take it off this project board, by title (or id). Repeatable
     #[arg(long, value_name = "TITLE")]
     pub remove_project: Vec<String>,
 }
@@ -408,7 +409,7 @@ mod tests {
         const ORG: &str = "/api/v1/orgs/o/projects";
 
         /// `o` is an organization. The repository has boards `Roadmap` (3) and `Shared` (4), the
-        /// organization `Shared` (8) and `Org` (9). Board 3 has columns 30 (default) and 31, and
+        /// organization `Shared` (8), `Org` (9) and `roadmap` (10). Board 3 has columns 30 (default) and 31, and
         /// issue 1 (database id 101) sits in 31. Pull request 2 is issue id 102, pull id 902.
         fn forge() -> Arc<FakeTransport> {
             let issue = |n: i64, id: i64, pull: &str| {
@@ -435,7 +436,7 @@ mod tests {
                 "GET",
                 ORG,
                 t::one_page(
-                    r#"[{"id":8,"title":"Shared","state":"open"},{"id":9,"title":"Org","state":"open"}]"#,
+                    r#"[{"id":8,"title":"Shared","state":"open"},{"id":9,"title":"Org","state":"open"},{"id":10,"title":"roadmap","state":"open"}]"#,
                 ),
             );
             let fake = t::on(
@@ -520,7 +521,84 @@ mod tests {
             assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
         }
 
-        /// A title on both the repository's boards and the owner's is refused, naming both.
+        /// Bug this prevents: an editor session thrown away by a board typo found only after
+        /// it. Boards are found before the body is composed: the error is the board's, not the
+        /// editor's.
+        #[test]
+        fn a_board_typo_is_refused_before_the_editor_opens() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "create", "-e", "-p", "Nope", "-R", "o/r"],
+                fake,
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("\"Nope\""), "{e}");
+        }
+
+        /// Titles match ignoring case, as `gea project` matches them.
+        #[test]
+        fn a_board_title_matches_ignoring_case() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--add-project", "org", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(writes(&fake), ["POST /api/v1/orgs/o/projects/9/columns/90/issues/101"]);
+        }
+
+        /// The owner's boards answering 403 still finds the repository's; a title found nowhere
+        /// says the owner's boards could not be read.
+        #[test]
+        fn an_unreadable_owner_side_counts_as_no_boards() {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                ORG,
+                Canned::json(403, r#"{"message":"you may not see these"}"#),
+            );
+            let fake =
+                t::on(fake, "GET", "/api/v1/orgs/o", Canned::json(200, r#"{"username":"o"}"#));
+            let fake = Arc::new(t::on(
+                fake,
+                "GET",
+                REPO,
+                t::one_page(r#"[{"id":3,"title":"Roadmap","state":"open"}]"#),
+            ));
+            let known = |title: &str| {
+                let (result, _) = t::run_captured(
+                    &[
+                        "issue",
+                        "create",
+                        "--title",
+                        "x",
+                        "-b",
+                        "",
+                        "-p",
+                        title,
+                        "--dry-run",
+                        "-R",
+                        "o/r",
+                    ],
+                    fake.clone(),
+                    t::checkout,
+                );
+                result
+            };
+            // Found, so the create is reached, and withheld by the dry run.
+            let found = known("Roadmap");
+            assert!(
+                found.as_ref().map_or_else(gitea_core::dry_run::withheld, |()| true),
+                "{found:?}"
+            );
+            let e = known("Nope").unwrap_err().to_string();
+            assert!(e.contains("could not be read"), "{e}");
+        }
+
+        /// A title on both the repository's boards and the owner's is refused, naming both and
+        /// offering the id.
         #[test]
         fn a_title_on_repo_and_owner_boards_is_ambiguous() {
             let fake = forge();
@@ -530,8 +608,40 @@ mod tests {
                 t::checkout,
             );
             let e = result.unwrap_err().to_string();
-            assert!(e.contains("id 4") && e.contains("id 8"), "{e}");
+            assert!(e.contains("id 4") && e.contains("id 8") && e.contains("its id"), "{e}");
             assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
+        }
+
+        /// Bug this prevents: `--add-project Roadmap` refused as ambiguous because the owner has
+        /// a `roadmap`. The exact-case title wins, as it does on one side.
+        #[test]
+        fn an_exact_case_title_wins_over_the_other_sides_case_insensitive_one() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--remove-project", "Roadmap", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            let requests = t::requests(&fake);
+            assert!(
+                requests.iter().any(|r| r.contains(&format!("{REPO}/3/columns"))),
+                "{requests:?}"
+            );
+            assert!(!requests.iter().any(|r| r.contains("/projects/10")), "{requests:?}");
+        }
+
+        /// A board's id picks it whatever its title: the way out of two boards with one title.
+        #[test]
+        fn a_board_id_is_accepted() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--add-project", "9", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(writes(&fake), ["POST /api/v1/orgs/o/projects/9/columns/90/issues/101"]);
         }
 
         /// Adding a board the issue is already on writes nothing; an owner's board gets a card

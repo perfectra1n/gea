@@ -490,49 +490,118 @@ pub fn column_holding(board: &Board, issue: IssueId) -> Option<ColumnId> {
 #[derive(Debug)]
 pub struct IssueBoards {
     slug: RepoSlug,
-    repo: (Scope, Vec<ProjectRef>),
-    owner: (Scope, Vec<ProjectRef>),
+    repo: Side,
+    owner: Side,
+}
+
+/// One side of [`IssueBoards`]: its scope and boards, or why they could not be read.
+#[derive(Debug)]
+enum Side {
+    Read(Scope, Vec<ProjectRef>),
+    /// A 404 or 403 reading this side: the projects unit is off, or the boards are not yours to
+    /// see. Not an error while the title is found on the other side.
+    Unreadable(Error),
+}
+
+impl Side {
+    fn of(listing: Result<(Scope, Vec<ProjectRef>)>) -> Result<Self> {
+        match listing {
+            Ok((scope, boards)) => Ok(Self::Read(scope, boards)),
+            Err(e) if is_not_found(&e) || matches!(e.kind(), ErrorKind::Forbidden { .. }) => {
+                Ok(Self::Unreadable(e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The board titled `title` on this side, matched ignoring case (an exact-case title
+    /// wins), with whether the case matched too. `gea project` itself matches exactly; an
+    /// issue's `--project` is typed in passing, so it forgives case where nothing is ambiguous.
+    fn titled(&self, title: &str) -> Result<Option<(Scope, ProjectRef, bool)>> {
+        let Self::Read(scope, boards) = self else { return Ok(None) };
+        match pick(boards, title, |p| p.title.as_str(), Matching::IgnoreCase) {
+            Ok(hit) => Ok(Some((scope.clone(), hit.clone(), hit.title == title))),
+            Err(Miss::None { .. }) => Ok(None),
+            Err(Miss::Ambiguous { hits }) => Err(usage(format!(
+                "{} boards are called {title:?} (ids {}); pass its id instead",
+                hits.len(),
+                hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
+    /// The board whose id is `id` on this side.
+    fn with_id(&self, id: ProjectId) -> Option<(Scope, ProjectRef)> {
+        let Self::Read(scope, boards) = self else { return None };
+        boards.iter().find(|p| p.id == id).map(|p| (scope.clone(), p.clone()))
+    }
+
+    /// Why this side was not searched, for a title found nowhere.
+    fn unread(&self, whose: &str) -> Option<String> {
+        match self {
+            Self::Read(..) => None,
+            Self::Unreadable(e) => Some(format!("{whose} boards could not be read: {e}")),
+        }
+    }
 }
 
 impl IssueBoards {
-    /// Read both listings, closed boards included.
+    /// Read both listings, closed boards included. A side that answers 404 or 403 counts as
+    /// having no boards, so a repository whose owner's boards you cannot see still finds its own.
     pub async fn of(api: &Api, slug: &RepoSlug) -> Result<Self> {
         // The instance the command talks to, for the `--host` a suggested command carries.
         let host = crate::session::instance().unwrap_or_default();
         let repo = Scope::of_repo(slug, &host);
-        let owner = Scope::of_owner(api, &slug.owner, &host).await?;
-        let (in_repo, in_owner) =
-            futures::join!(list(api, &repo, StateFilter::All), list(api, &owner, StateFilter::All));
-        Ok(Self { slug: slug.clone(), repo: (repo, in_repo?), owner: (owner, in_owner?) })
+        let read_repo = async { Ok((repo.clone(), list(api, &repo, StateFilter::All).await?)) };
+        let read_owner = async {
+            let owner = Scope::of_owner(api, &slug.owner, &host).await?;
+            let boards = list(api, &owner, StateFilter::All).await?;
+            Ok((owner, boards))
+        };
+        let (in_repo, in_owner) = futures::join!(read_repo, read_owner);
+        Ok(Self { slug: slug.clone(), repo: Side::of(in_repo)?, owner: Side::of(in_owner)? })
     }
 
-    /// The board called `title`: the repository's or the owner's. A title on both is ambiguous,
-    /// and refused with both listed, rather than guessed.
+    /// The board called `title`, ignoring case: the repository's or the owner's. On both, the
+    /// one whose case matches too wins; otherwise the title is ambiguous, and refused with both
+    /// listed rather than guessed. A title no board has that is a board's id picks that board,
+    /// which is the way out of two boards with one title.
     pub fn find(&self, title: &str) -> Result<(Scope, ProjectRef)> {
-        let titled = |boards: &[ProjectRef]| -> Result<Option<ProjectRef>> {
-            match pick(boards, title, |p| p.title.as_str(), Matching::Exact) {
-                Ok(hit) => Ok(Some(hit.clone())),
-                Err(Miss::None { .. }) => Ok(None),
-                Err(Miss::Ambiguous { hits }) => Err(usage(format!(
-                    "{} boards are called {title:?} (ids {}); rename one",
-                    hits.len(),
-                    hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
-                ))),
-            }
-        };
         let slug = &self.slug;
-        match (titled(&self.repo.1)?, titled(&self.owner.1)?) {
-            (Some(board), None) => Ok((self.repo.0.clone(), board)),
-            (None, Some(board)) => Ok((self.owner.0.clone(), board)),
-            (Some(here), Some(there)) => Err(usage(format!(
-                "{title:?} is a board of {slug} (id {}) and of {} (id {}); rename one",
+        match (self.repo.titled(title)?, self.owner.titled(title)?) {
+            (Some((scope, hit, _)), None) | (None, Some((scope, hit, _))) => Ok((scope, hit)),
+            (Some((scope, hit, true)), Some((_, _, false)))
+            | (Some((_, _, false)), Some((scope, hit, true))) => Ok((scope, hit)),
+            (Some((_, here, _)), Some((_, there, _))) => Err(usage(format!(
+                "{title:?} is a board of {slug} (id {}) and of {} (id {}); pass its id instead",
                 here.id, slug.owner, there.id
             ))),
-            (None, None) => Err(not_found(&format!(
-                "neither {slug} nor {} has a board called {title:?}; `gea project list` lists \
-                 them",
-                slug.owner
-            ))),
+            (None, None) => {
+                if let Some(hit) = title
+                    .trim()
+                    .parse::<ProjectId>()
+                    .ok()
+                    .and_then(|id| self.repo.with_id(id).or_else(|| self.owner.with_id(id)))
+                {
+                    return Ok(hit);
+                }
+                let unread: Vec<String> = [
+                    self.repo.unread(&format!("{slug}'s")),
+                    self.owner.unread(&format!("{}'s", slug.owner)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let mut message = format!(
+                    "neither {slug} nor {} has a board called {title:?}; `gea project list` \
+                     lists them",
+                    slug.owner
+                );
+                if !unread.is_empty() {
+                    message.push_str(&format!(" ({})", unread.join("; ")));
+                }
+                Err(not_found(&message))
+            }
         }
     }
 }
