@@ -6,7 +6,7 @@
 //! directory: only its base name is used, and a ZIP entry that would land outside the directory
 //! is refused.
 
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
@@ -189,14 +189,21 @@ pub async fn write_stream(
     Ok(total)
 }
 
-/// A whole body in memory, for an archive that has to be read before it can be unpacked.
-pub async fn read_all(body: &mut ByteStream, bar: &ProgressBar) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
+/// A whole body spooled to an anonymous temporary file and rewound, for an archive that has to
+/// be read before it can be unpacked. Never held in memory: an artifact can be gigabytes, and a
+/// run can have several. The file is deleted when it is dropped.
+pub async fn spool(body: &mut ByteStream, bar: &ProgressBar) -> Result<std::fs::File> {
+    let mut file = tempfile::tempfile()?;
+    let mut total = 0u64;
     while let Some(chunk) = body.next().await {
-        buf.extend_from_slice(&chunk?);
-        bar.set(buf.len() as u64, None);
+        let chunk = chunk?;
+        total += chunk.len() as u64;
+        file.write_all(&chunk)?;
+        bar.set(total, None);
     }
-    Ok(buf)
+    file.flush()?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
 }
 
 /// Say what was written: `Downloaded ./x.tgz (1.5 MiB)` on stdout for a file, a note on stderr
@@ -230,27 +237,27 @@ pub fn extract_zip(
     existing: &Destination,
     term: &Term,
 ) -> Result<Vec<PathBuf>> {
-    Unpack::plan(bytes, dir, existing, term)?.write()
+    Unpack::plan(std::io::Cursor::new(bytes), dir, existing, term)?.write()
 }
 
 /// A ZIP archive whose every entry has been placed and checked, and nothing written yet.
-pub struct Unpack<'a> {
-    archive: zip::ZipArchive<std::io::Cursor<&'a [u8]>>,
+pub struct Unpack<R> {
+    archive: zip::ZipArchive<R>,
     dir: PathBuf,
     dirs: Vec<PathBuf>,
     /// The entries to write (by index) and where; entries `--skip-existing` keeps are not here.
     files: Vec<(usize, PathBuf)>,
 }
 
-impl<'a> Unpack<'a> {
-    /// Place every entry of `bytes` under `dir` and settle what to do about each file already
+impl<R: Read + Seek> Unpack<R> {
+    /// Place every entry of the archive `reader` holds under `dir` and settle what to do about each file already
     /// there, writing nothing.
     ///
     /// An entry that is absolute or climbs out with `..` would let whoever produced the archive
     /// write anywhere the user can, so the whole archive is refused. Files already there follow
     /// `existing` (`--clobber`, `--skip-existing`); a refusal of any of them refuses the archive.
-    pub fn plan(bytes: &'a [u8], dir: &Path, existing: &Destination, term: &Term) -> Result<Self> {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+    pub fn plan(reader: R, dir: &Path, existing: &Destination, term: &Term) -> Result<Self> {
+        let mut archive = zip::ZipArchive::new(reader)
             .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
         let mut dirs = Vec::new();
         let mut placed = Vec::new();
@@ -280,7 +287,13 @@ impl<'a> Unpack<'a> {
         Ok(Self { archive, dir: dir.to_owned(), dirs, files })
     }
 
-    /// Write what [`Unpack::plan`] placed; the files written.
+    /// The files [`Unpack::write`] will write, so a caller unpacking several archives can refuse
+    /// two that write the same path.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|(_, path)| path.as_path())
+    }
+
+    /// Write what [`Unpack::plan`] placed, each entry streamed to disk; the files written.
     pub fn write(mut self) -> Result<Vec<PathBuf>> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| usage(format!("{}: {e}", self.dir.display())))?;
@@ -293,10 +306,8 @@ impl<'a> Unpack<'a> {
                 std::fs::create_dir_all(parent)?;
             }
             let mut entry = self.archive.by_index(i).map_err(|e| bad_archive(&e))?;
-            let mut contents = Vec::new();
-            entry.read_to_end(&mut contents).map_err(|e| bad_archive(&e))?;
             let mut sink = output::open_dest(&Dest::File(path.clone()))?;
-            sink.write_all(&contents)?;
+            std::io::copy(&mut entry, &mut sink).map_err(|e| bad_archive(&e))?;
             sink.flush()?;
             written.push(path);
         }

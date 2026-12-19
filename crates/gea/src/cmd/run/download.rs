@@ -11,7 +11,8 @@
 //! * **`--logs`.** The run's log archive, a ZIP of every job's log, written as
 //!   `run-<id>-logs.zip`.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -26,8 +27,8 @@ use crate::cmd::support::download::{self, Destination, Existing, ProgressBar, Un
 use crate::cmd::support::resolve::{Matching, Noun, pick};
 use crate::cmd::support::{self, Emit, Window, usage};
 use crate::global::GlobalOpts;
-use crate::output::Term;
 use crate::output::table::defang_line;
+use crate::output::{Dest, Term};
 use crate::runtime::Runtime;
 
 /// An artifact, called by its name.
@@ -72,24 +73,26 @@ pub(super) async fn download(
     if args.zip {
         return keep_archives(emit, &term, globals, api, slug, &live, &args.dest).await;
     }
-    // Every archive is read and placed before any is unpacked, so a file already there under
-    // the last artifact refuses the download before the first artifact is written.
+    // Every archive is spooled to a temporary file and placed before any is unpacked, so a file
+    // already there under the last artifact, or one two artifacts would both write, refuses the
+    // download before the first artifact is written.
     let one = args.name.len() == 1;
-    let mut fetched = Vec::with_capacity(live.len());
+    let mut planned = Vec::with_capacity(live.len());
+    let mut claimed: BTreeMap<PathBuf, &str> = BTreeMap::new();
     for artifact in &live {
         let (_, mut body) =
             api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
         let size = u64::try_from(artifact.size_in_bytes).ok();
         let bar = ProgressBar::new(&term, &defang_line(&artifact.name), size);
-        let bytes = download::read_all(&mut body, &bar).await?;
+        let spooled = download::spool(&mut body, &bar).await?;
         bar.finish();
         let dir = args.dest.dir()?;
         let into = if one { dir } else { dir.join(base_name(&artifact.name)?) };
-        fetched.push((artifact, into, bytes));
-    }
-    let mut planned = Vec::with_capacity(fetched.len());
-    for (artifact, into, bytes) in &fetched {
-        planned.push((artifact, into, Unpack::plan(bytes, into, &args.dest, &term)?));
+        let unpack = Unpack::plan(spooled, &into, &args.dest, &term)?;
+        for path in unpack.files() {
+            claim(&mut claimed, path, &artifact.name)?;
+        }
+        planned.push((artifact, into, unpack));
     }
     for (artifact, into, unpack) in planned {
         let written = unpack.write()?;
@@ -117,9 +120,13 @@ async fn keep_archives(
     dest: &Destination,
 ) -> Result<()> {
     let mut wanted = Vec::with_capacity(live.len());
+    let mut claimed: BTreeMap<PathBuf, &str> = BTreeMap::new();
     for artifact in live {
         let name = format!("{}.zip", artifact.name);
         let to = dest.file_for(&name)?;
+        if let Dest::File(path) = &to {
+            claim(&mut claimed, path, &artifact.name)?;
+        }
         if dest.check_dest(&to, term)? == Existing::Write {
             wanted.push((artifact, name, to));
         }
@@ -136,6 +143,25 @@ async fn keep_archives(
         download::report_written(emit, term, &to, &name, written)?;
     }
     Ok(())
+}
+
+/// Record that `artifact` writes `path`, refusing a path another artifact of the same download
+/// already writes: the second would silently replace the first, whatever `--clobber` says.
+fn claim<'a>(
+    claimed: &mut BTreeMap<PathBuf, &'a str>,
+    path: &Path,
+    artifact: &'a str,
+) -> Result<()> {
+    match claimed.insert(path.to_owned(), artifact) {
+        Some(other) => Err(usage(format!(
+            "artifacts {} and {} would both write {}; download them one at a time with -n, into \
+             different directories with -D",
+            defang_line(other),
+            defang_line(artifact),
+            defang_line(&path.display().to_string())
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// `-O` names one file: the log archive, or one artifact kept as its archive.
@@ -195,14 +221,18 @@ pub(super) fn choose<'a>(
     }
     let place = format!("run {}", run.id);
     let collection = format!("repos/{slug}/actions/artifacts");
-    names
-        .iter()
-        .map(|name| {
+    let mut chosen: Vec<&ActionArtifact> = Vec::with_capacity(names.len());
+    for name in names {
+        let a =
             pick(&newest, name, |a| a.name.as_str(), Matching::Exact).copied().map_err(|miss| {
                 miss.into_error(ARTIFACT, name, &place, &collection, |a| a.id.to_string())
-            })
-        })
-        .collect()
+            })?;
+        // `-n dist -n dist` asks for one artifact, not for it to be written twice.
+        if !chosen.iter().any(|c| c.id == a.id) {
+            chosen.push(a);
+        }
+    }
+    Ok(chosen)
 }
 
 /// The directory an artifact unpacks into: its name, which the server chose, as one path
@@ -232,6 +262,18 @@ mod tests {
         ActionWorkflowRun { id: RunId::new(7), ..Default::default() }
     }
 
+    /// Bug this prevents: two artifacts of one download writing the same file, the second
+    /// silently replacing the first though nothing said `--clobber`.
+    #[test]
+    fn two_artifacts_writing_one_path_are_refused() {
+        let mut claimed = BTreeMap::new();
+        claim(&mut claimed, Path::new("out/a.txt"), "dist").unwrap();
+        claim(&mut claimed, Path::new("out/b.txt"), "docs").unwrap();
+        let err = claim(&mut claimed, Path::new("out/a.txt"), "docs").unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("dist and docs would both write"), "{err}");
+    }
+
     #[test]
     fn newest_artifact_per_name_wins_after_a_rerun() {
         let all =
@@ -245,6 +287,7 @@ mod tests {
         };
         assert_eq!(ids(&[]), [3, 2]);
         assert_eq!(ids(&["dist".into()]), [3]);
+        assert_eq!(ids(&["dist".into(), "docs".into(), "dist".into()]), [3, 2]);
         let err = choose(&RepoSlug::new("o", "r"), &run(), &all, &["nope".into()]).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("dist, docs"), "{err}");
