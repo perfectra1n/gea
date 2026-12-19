@@ -96,7 +96,7 @@ impl Cx {
     /// For a command that works without one — `gea label list --org acme`.
     pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit) -> Self {
         Self {
-            api: Api::new(rt.client().clone()),
+            api: support::api(rt),
             term: *rt.term(),
             emit: emit.bind(rt.term()),
             web: support::WebUrl::root(rt),

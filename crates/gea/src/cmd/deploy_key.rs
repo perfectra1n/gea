@@ -24,7 +24,6 @@
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
 use gitea_client::gitea_model::{CreateKeyOption, DeployKey};
 use gitea_core::error::Result;
 use gitea_core::types::ids::KeyId;
@@ -109,7 +108,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+        let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
 
