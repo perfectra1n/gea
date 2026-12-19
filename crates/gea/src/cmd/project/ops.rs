@@ -29,7 +29,7 @@ use gitea_model::{
 };
 
 use super::model::{Board, Card, Column, ProjectRef};
-use crate::args::StateFilter;
+use crate::args::{ColorEdit, StateFilter};
 use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -259,11 +259,12 @@ pub async fn edit_column(
     id: ProjectId,
     column: ColumnId,
     title: Option<&str>,
-    color: Option<&HexColor>,
+    color: Option<&ColorEdit>,
 ) -> Result<()> {
     let body = EditProjectColumnOption {
         title: title.map(str::to_owned),
-        color: color.map(HexColor::to_string),
+        // Gitea stores what it is sent, so `""` is how a colour is cleared.
+        color: color.map(|c| c.as_api().to_owned()),
         sorting: None,
     };
     let _: gitea_model::ProjectColumn = at!(
@@ -507,5 +508,36 @@ mod tests {
         assert!(err.to_string().contains("not on this board"), "{err}");
         let err = reordered(&board(), ColumnId::new(1), Move::Before("Nope")).expect_err("refuses");
         assert!(err.to_string().contains("Nope"), "{err}");
+    }
+
+    /// Bug this prevents: no way to take a column's colour off. Gitea stores the `color` it is
+    /// sent as is, so clearing sends `""`; setting sends the API form; and a title-only edit
+    /// sends no `color` at all, leaving the colour alone.
+    #[tokio::test]
+    async fn a_column_colour_is_set_cleared_or_left_alone() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let path = "/api/v1/repos/o/r/projects/3/columns/9";
+        let reply = Canned::json(200, r#"{"id":9,"title":"Done"}"#);
+        let fake = std::sync::Arc::new(testing::on(testing::transport(), "PATCH", path, reply));
+        let api = testing::api(fake.clone());
+        let scope = Scope::Repo { owner: "o".to_owned(), repo: "r".to_owned() };
+        let (id, column) = (ProjectId::new(3), ColumnId::new(9));
+        let red: ColorEdit = "E11D21".parse().expect("a colour");
+        for color in [Some(&ColorEdit::Clear), Some(&red), None] {
+            edit_column(&api, &scope, id, column, Some("Done"), color).await.expect("edited");
+        }
+        let bodies: Vec<String> =
+            testing::calls(&fake, "PATCH", path).iter().map(|c| c.body_str()).collect();
+        assert_eq!(
+            bodies,
+            [
+                r#"{"color":"","title":"Done"}"#,
+                r##"{"color":"#e11d21","title":"Done"}"##,
+                r#"{"title":"Done"}"#,
+            ]
+        );
     }
 }

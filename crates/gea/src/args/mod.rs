@@ -10,6 +10,7 @@
 //! `gitea_core::types` instead; this module holds the grammar of `gea`'s own flags.
 
 pub mod actions;
+pub mod color;
 pub mod duration;
 pub mod open_enum;
 pub mod refusal;
@@ -23,6 +24,7 @@ pub mod when;
 pub mod yes;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
+pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::Refusal;
 pub use repo::{DefaultOwner, RepoArg};

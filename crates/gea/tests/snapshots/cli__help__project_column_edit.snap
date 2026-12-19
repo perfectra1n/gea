@@ -18,7 +18,8 @@ Options:
           New title
 
       --hex <RRGGBB>
-          New colour, as `#rrggbb` (see `column add --hex` for why it is not `--color`)
+          New colour, as `#rrggbb`; an empty value clears it (see `column add --hex` for why it is
+          not `--color`)
 
       --owner <ORG>
           An organisation or user's boards instead of the repository's

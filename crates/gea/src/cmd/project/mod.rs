@@ -23,7 +23,7 @@ use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 pub use model::{Board, Card, Column, ProjectRef};
 
-use crate::args::StateFilter;
+use crate::args::{ColorEdit, StateFilter};
 use crate::global::GlobalOpts;
 use std::io::Write;
 
@@ -191,9 +191,10 @@ pub struct ColumnEditArgs {
     /// New title
     #[arg(long, value_name = "TITLE")]
     pub title: Option<String>,
-    /// New colour, as `#rrggbb` (see `column add --hex` for why it is not `--color`)
+    /// New colour, as `#rrggbb`; an empty value clears it (see `column add --hex` for why it is
+    /// not `--color`)
     #[arg(long = "hex", value_name = "RRGGBB")]
-    pub color: Option<HexColor>,
+    pub color: Option<ColorEdit>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
