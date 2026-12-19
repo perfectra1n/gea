@@ -79,7 +79,8 @@ Manage command shortcuts stored in config.toml.
 
 Aliases can contain commands and flags. $1 through $9 substitute positional
 arguments; unused arguments are appended in order. Aliases cannot replace real
-commands or contain expansion cycles.
+commands or contain expansion cycles. `alias set` refuses to replace an alias
+that expands to something else unless you pass --clobber.
 
 Built-in aliases: pull -> pr, labels -> label, ms -> milestone, login -> auth login,
 whoami -> auth status. They are hidden from `alias list`; user aliases can replace them.
@@ -88,6 +89,7 @@ whoami -> auth status. They are hidden from `alias list`; user aliases can repla
   gea prs                                          # runs the above
   gea alias set co 'pr checkout $1'
   gea co 42 --force                                # -> pr checkout 42 --force
+  gea alias set co 'pr checkout $1 --force' --clobber
   gea alias list
   gea alias delete co
   gea alias import my-aliases.toml
@@ -95,7 +97,7 @@ whoami -> auth status. They are hidden from `alias list`; user aliases can repla
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Create or replace an alias
+    /// Create an alias; --clobber replaces an existing one
     Set(SetArgs),
     /// Print every alias
     List(ListArgs),
@@ -112,6 +114,9 @@ pub struct SetArgs {
     /// The command it expands to, e.g. 'pr list --json number,title'
     #[arg(value_name = "EXPANSION")]
     pub expansion: String,
+    /// Replace an existing alias of the same name
+    #[arg(long)]
+    pub clobber: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -148,22 +153,48 @@ fn set(args: &SetArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let expansion = args.expansion.trim();
-
-    check_name(name)?;
-    check_expansion(name, expansion, &config.aliases())?;
-
-    let replacing = config.alias(name);
-    config.set_alias(name, expansion)?;
-    config.save()?;
-
-    let term = Term::detect();
-    match replacing {
-        Some(old) if old != expansion => {
-            support::note(&term, &format!("{name} was {old:?}, now {expansion:?}"));
-        }
-        _ => support::note(&term, &format!("{name} expands to {expansion:?}")),
+    let outcome = set_in(&mut config, name, expansion, args.clobber)?;
+    if outcome != Set::Unchanged {
+        config.save()?;
     }
+    let note = match outcome {
+        Set::Replaced { old } => format!("{name} was {old:?}, now {expansion:?}"),
+        Set::Added | Set::Unchanged => format!("{name} expands to {expansion:?}"),
+    };
+    support::note(&Term::detect(), &note);
     Ok(())
+}
+
+/// What `alias set` did.
+#[derive(Debug, PartialEq, Eq)]
+enum Set {
+    Added,
+    /// The alias already expanded to exactly this: nothing to write.
+    Unchanged,
+    /// `--clobber` replaced `old`.
+    Replaced {
+        old: String,
+    },
+}
+
+/// `alias set` against `config`, unsaved. Replacing an alias that expands to something else
+/// needs `clobber`: a script that reruns `alias set` must not silently rewrite one the user
+/// changed by hand, and `gh` refuses the same way.
+fn set_in(config: &mut Config, name: &str, expansion: &str, clobber: bool) -> Result<Set> {
+    check_name(name)?;
+    let outcome = match config.alias(name) {
+        None => Set::Added,
+        Some(old) if old == expansion => return Ok(Set::Unchanged),
+        Some(old) if clobber => Set::Replaced { old },
+        Some(old) => {
+            return Err(support::usage(format!(
+                "{name:?} already expands to {old:?}; pass --clobber to replace it"
+            )));
+        }
+    };
+    check_expansion(name, expansion, &config.aliases())?;
+    config.set_alias(name, expansion)?;
+    Ok(outcome)
 }
 
 /// A usable alias name that does not collide with anything `gea` already answers to.
@@ -850,6 +881,49 @@ mod tests {
     }
 
     /// Bug this prevents: `alias list`'s `--json` field table drifting from the object it emits.
+    fn config() -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::empty_at(dir.path());
+        (dir, config)
+    }
+
+    /// Bug this prevents: `alias set` silently overwriting an alias the user had tuned by hand,
+    /// with the old expansion gone and nothing said about it.
+    #[test]
+    fn set_refuses_to_replace_without_clobber_and_names_the_old_expansion() {
+        let (_dir, mut c) = config();
+        assert_eq!(set_in(&mut c, "co", "pr checkout $1", false).unwrap(), Set::Added);
+        let e = set_in(&mut c, "co", "issue view $1", false).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            r#""co" already expands to "pr checkout $1"; pass --clobber to replace it"#
+        );
+        assert_eq!(c.alias("co").as_deref(), Some("pr checkout $1"), "left as it was");
+    }
+
+    /// A provisioning script that sets the same alias twice must not fail the second time.
+    #[test]
+    fn set_same_expansion_is_a_quiet_success() {
+        let (_dir, mut c) = config();
+        set_in(&mut c, "prs", "pr list", false).unwrap();
+        assert_eq!(set_in(&mut c, "prs", "pr list", false).unwrap(), Set::Unchanged);
+    }
+
+    #[test]
+    fn clobber_replaces() {
+        let (_dir, mut c) = config();
+        set_in(&mut c, "prs", "pr list", true).unwrap();
+        assert_eq!(
+            set_in(&mut c, "prs", "issue list", true).unwrap(),
+            Set::Replaced { old: "pr list".to_owned() }
+        );
+        assert_eq!(c.alias("prs").as_deref(), Some("issue list"));
+        // `--clobber` does not waive the other checks.
+        assert_eq!(set_in(&mut c, "prs", "nonsense", true).unwrap_err().exit_code(), 2);
+        assert_eq!(c.alias("prs").as_deref(), Some("issue list"));
+    }
+
     #[test]
     fn the_json_row_emits_exactly_the_declared_fields() {
         let v = json!({ "name": "prs", "expansion": "pr list" });
