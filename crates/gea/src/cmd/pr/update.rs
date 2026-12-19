@@ -105,12 +105,25 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
 
     let base = pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default();
     support::note(rt.term(), &format!("Updated #{n} with {base} ({})", style.as_query()));
-    let head = pr.head.as_ref().map(|h| h.r#ref.as_str());
-    let checked_out = rt.git().current_branch().ok().flatten();
-    if head.is_some() && checked_out.as_deref() == head {
+    if checkout_is_the_head(rt.git(), &found) {
         support::note(rt.term(), &format!("your checkout is behind; run `{}`", style.pull()));
     }
     Ok(())
+}
+
+/// Whether the branch checked out here is the pull request's head: its namesake in this
+/// repository, or any branch whose upstream is the head branch (a fork's head checked out under
+/// another name). A local `patch-1` of your own is not a fork's `patch-1`.
+fn checkout_is_the_head(git: &dyn gitea_core::context::git::GitCtx, found: &common::Found) -> bool {
+    let Some(head) = found.pr.head.as_ref().map(|h| h.r#ref.as_str()) else { return false };
+    let Some(current) = git.current_branch().ok().flatten() else { return false };
+    if common::head_in_repo(&found.slug, &found.pr) && current == head {
+        return true;
+    }
+    git.local_branches()
+        .unwrap_or_default()
+        .iter()
+        .any(|b| b.name == current && b.remote.is_some() && b.upstream.as_deref() == Some(head))
 }
 
 #[cfg(test)]
@@ -173,5 +186,36 @@ mod tests {
             );
             assert!(t::calls(&fake, "POST", UPDATE).is_empty());
         }
+    }
+
+    /// "Your checkout is behind" only for the head itself: its namesake in this repository, or
+    /// a branch tracking the head; a same-named branch of a fork's pull request is not it.
+    #[test]
+    fn behind_is_said_only_for_the_head_branch() {
+        use gitea_core::context::git::FakeGit;
+        use gitea_core::types::RepoSlug;
+        use gitea_model::{PrBranchInfo, PullRequest, Repository};
+
+        let found = |head_repo: &str| super::common::Found {
+            slug: RepoSlug::new("o", "r"),
+            pr: PullRequest {
+                head: Some(PrBranchInfo {
+                    r#ref: "patch-1".to_owned(),
+                    repo: Some(Repository {
+                        full_name: head_repo.to_owned(),
+                        ..Repository::default()
+                    }),
+                    ..PrBranchInfo::default()
+                }),
+                ..PullRequest::default()
+            },
+        };
+        let on_patch = FakeGit::repo().with_branch("patch-1");
+        assert!(super::checkout_is_the_head(&on_patch, &found("o/r")));
+        assert!(!super::checkout_is_the_head(&on_patch, &found("alice/r")), "a fork's namesake");
+        let tracking = FakeGit::repo()
+            .with_branch("review")
+            .with_tracking_branch("review", "1", "alice", "patch-1");
+        assert!(super::checkout_is_the_head(&tracking, &found("alice/r")));
     }
 }
