@@ -216,12 +216,14 @@ pub fn warn(message: &str) {
 /// The global flags that picked the instance and the identity a command ran as (`--host`,
 /// `--login`, `--sudo`), as typed and shell-quoted, each after a space. A retry printed in an
 /// error carries them, so pasting it reaches the same instance as the same user rather than the
-/// default one.
+/// default one. A host named only by `-R HOST/OWNER/NAME` is carried as `--host HOST`, since the
+/// retry need not repeat `-R`.
 pub fn reach_args(globals: &crate::global::GlobalOpts) -> String {
-    [("--host", &globals.host), ("--login", &globals.login), ("--sudo", &globals.sudo)]
+    let host = globals.host.as_deref().or_else(|| globals.repo.as_ref()?.host.as_deref());
+    [("--host", host), ("--login", globals.login.as_deref()), ("--sudo", globals.sudo.as_deref())]
         .into_iter()
         .filter_map(|(flag, value)| {
-            value.as_deref().map(|v| format!(" {flag} {}", gitea_core::dry_run::shell_word(v)))
+            value.map(|v| format!(" {flag} {}", gitea_core::dry_run::shell_word(v)))
         })
         .collect()
 }
@@ -237,6 +239,16 @@ mod tests {
         g.host = Some("staging.example".to_owned());
         g.sudo = Some("bob smith".to_owned());
         assert_eq!(super::reach_args(&g), " --host staging.example --sudo 'bob smith'");
+
+        // A host named only by -R is carried as --host.
+        let g = crate::global::GlobalOpts {
+            repo: Some(gitea_core::types::RepoRef {
+                host: Some("git.b.example".to_owned()),
+                slug: "acme/thing".parse().unwrap(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(super::reach_args(&g), " --host git.b.example");
     }
     use super::*;
 
