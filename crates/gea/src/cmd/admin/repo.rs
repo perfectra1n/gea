@@ -136,7 +136,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             }
             // `--limit` reaches the server as the page size, because `/repos/search` is a
             // single-shot search rather than a walked collection.
-            if let Some(cap) = support::item_cap(globals) {
+            if let Some(cap) = support::Window::new(None, globals).bound() {
                 q = q.with_limit(i32::try_from(cap).unwrap_or(i32::MAX));
             }
 

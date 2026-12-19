@@ -270,8 +270,11 @@ async fn list(
     // `--total` has to sum every entry in scope, not the first page of them: a total that
     // silently covers 30 of 400 entries is worse than no total at all. So the default limit of
     // 30 is dropped, and only a `--limit` the user asked for out loud survives.
-    let take =
-        if args.total { globals.limit } else { support::item_cap(globals) }.unwrap_or(usize::MAX);
+    let take = if args.total {
+        globals.limit.unwrap_or(usize::MAX)
+    } else {
+        support::Window::new(None, globals).cap()
+    };
 
     let times = if args.all {
         // `--all` reaches `/user/times`, which needs no repository — so repository resolution is

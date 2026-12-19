@@ -26,11 +26,10 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{EditReactionOption, Reaction};
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 
-use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -130,8 +129,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
         match &args.command {
             Cmd::List(_) => {
-                let (items, total) = list(&api, &slug, on, globals).await?;
-                emit.list(&items, Shown::counted("reactions").total(total), |table| {
+                let listed = list(&api, &slug, on, globals).await?;
+                let shown = listed.counted("reactions");
+                let items = listed.items;
+                emit.list(&items, shown, |table| {
                     table.headers(["REACTION", "USER", "WHEN"]);
                     for r in &items {
                         table.row([
@@ -163,45 +164,31 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-/// `--paginate` only exists for the issue route: the comment route is not paginated in the API,
-/// which is why there is no `get_comment_reactions_page` to call.
+/// The comment route is not paginated in the API (there is no `get_comment_reactions_page`), so
+/// its one answer is the whole collection, narrowed to the window here.
 async fn list(
     api: &Api,
     slug: &RepoSlug,
     on: On,
     globals: &GlobalOpts,
-) -> Result<(Vec<Reaction>, Option<u64>)> {
+) -> Result<support::Fetched<Reaction>> {
     match on {
         On::Issue(index) => {
-            let cap = support::item_cap(globals);
             let q = gitea_client::query::IssueGetIssueReactionsQuery::default();
-            if globals.paginate {
-                let items = support::drain(
-                    api.issue().get_issue_reactions(&slug.owner, &slug.name, index.get(), &q),
-                    cap,
-                )
-                .await?;
-                let n = items.len() as u64;
-                Ok((items, Some(n)))
-            } else {
-                let (items, info) = api
-                    .issue()
-                    .get_issue_reactions_page(
-                        &slug.owner,
-                        &slug.name,
-                        index.get(),
-                        &q,
-                        Paging { limit: cap, per_page: None },
-                    )
-                    .await?;
-                Ok((items, info.total_count))
-            }
+            let ops = api.issue();
+            let (owner, name, index) = (&slug.owner, &slug.name, index.get());
+            support::fetch(globals, None, ops.get_issue_reactions(owner, name, index, &q), |p| {
+                ops.get_issue_reactions_page(owner, name, index, &q, p)
+            })
+            .await
         }
         On::Comment(id) => {
-            let items =
+            let mut items =
                 api.issue().get_comment_reactions(&slug.owner, &slug.name, id.get()).await?;
-            let n = items.len() as u64;
-            Ok((items, Some(n)))
+            let total = Some(items.len() as u64);
+            let window = support::Window::new(None, globals);
+            window.apply_vec(&mut items);
+            Ok(support::Fetched { items, total, window })
         }
     }
 }
@@ -283,7 +270,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/repos/acme/widget/issues/7/reactions",
-            Canned::json(200, "[]"),
+            testing::one_page("[]"),
         );
         let fake = testing::on(
             fake,
@@ -312,9 +299,7 @@ mod tests {
         remove(&api, &slug(), On::Issue(IssueIndex::new(7)), &body).await.unwrap();
         remove(&api, &slug(), On::Comment(CommentId::new(7)), &body).await.unwrap();
 
-        let seen: Vec<String> =
-            fake.calls().into_iter().map(|c| format!("{} {}", c.method.as_str(), c.path)).collect();
-        insta::assert_snapshot!(seen.join("\n"));
+        insta::assert_snapshot!(testing::requests(&fake).join("\n"));
     }
 
     /// Bug this prevents: a bare positional target, or defaulting to one of the two, which would
@@ -358,16 +343,20 @@ mod tests {
             crate::cmd::support::FieldTable::Ignored,
             &crate::output::Term::tty(60),
             |e| {
-                e.list(&items, Shown::counted("reactions").total(Some(2)), |table| {
-                    table.headers(["REACTION", "USER", "WHEN"]);
-                    for r in &items {
-                        table.row([
-                            r.content.clone(),
-                            r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                            r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
-                        ]);
-                    }
-                })
+                e.list(
+                    &items,
+                    crate::cmd::support::Shown::counted("reactions").total(Some(2)),
+                    |table| {
+                        table.headers(["REACTION", "USER", "WHEN"]);
+                        for r in &items {
+                            table.row([
+                                r.content.clone(),
+                                r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                                r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                            ]);
+                        }
+                    },
+                )
             },
         );
         insta::assert_snapshot!(out);
