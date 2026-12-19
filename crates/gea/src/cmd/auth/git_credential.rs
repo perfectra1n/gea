@@ -25,7 +25,6 @@ use std::io::{BufRead, Write};
 use clap::Args as ClapArgs;
 use gitea_core::ErrorKind;
 use gitea_core::Result;
-use gitea_core::config::HostKey;
 use gitea_core::error::TlsProblem;
 use gitea_core::http::TlsPolicy;
 
@@ -133,13 +132,9 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
 
-    let key = match setup.hosts.match_prefix(host, path) {
-        Some((entry, _)) => entry.name.clone(),
-        None => {
-            let parsed = HostKey::parse(host).ok()?;
-            setup.hosts.get(&parsed).map(|e| e.name.clone())?
-        }
-    };
+    // Every saved host on git's `host=` is a candidate, a root install among them, so a host
+    // that matches nothing here is not saved.
+    let key = setup.hosts.match_prefix(host, path).map(|(entry, _)| entry.name.clone())?;
     let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
 
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;

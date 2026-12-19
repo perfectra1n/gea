@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::config::HostKey;
+use crate::config::{HostKey, HostPart};
 use crate::error::{Result, usage};
 use crate::http::redact;
 use crate::types::RepoSlug;
@@ -163,7 +163,7 @@ pub fn refuse_other_host(typed: &str, named: &str, host: &HostKey) -> Result<()>
         ))
     };
     match HostKey::parse(named) {
-        Ok(key) if key == *host => Ok(()),
+        Ok(_) if host.same_host(named, HostPart::Site) => Ok(()),
         Ok(key) => Err(other(key.as_str())),
         Err(_) => Err(other(&redact::typed(named))),
     }

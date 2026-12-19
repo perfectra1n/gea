@@ -861,3 +861,54 @@ fn a_repository_on_another_host_is_refused() {
         assert!(stderr.contains("names host other.example"), "{argv:?}:\n{stderr}");
     }
 }
+
+/// Bug this prevents: git's credential request matched to a saved host by comparing the hosts as
+/// typed, so a subpath install on a host git spells in Unicode, or as another form of an IP
+/// address, found no credential. Both sides are read by the one reading of a host, and a subpath
+/// install matches only when git's `path=` starts with its subpath.
+#[test]
+fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
+    let dir = tmp();
+    let host = |name: &str, user: &str| {
+        format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"https://{name}\"\nactive_login = \"{user}\"\n\
+             [[hosts.logins]]\nuser = \"{user}\"\ntoken = \"{user}-token\"\n\n"
+        )
+    };
+    std::fs::write(
+        dir.path().join("hosts.toml"),
+        [
+            host("xn--bcher-kva.example", "root"),
+            host("xn--bcher-kva.example/gitea", "sub"),
+            host("127.0.0.1:3000/gitea", "ip"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .env("GEA_CREDENTIAL_STORE", "file")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(request)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{request}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for (request, user) in [
+        ("host=bücher.example\n", "root"),
+        ("host=bücher.example\npath=o/r.git\n", "root"),
+        ("host=BÜCHER.example\npath=gitea/o/r.git\n", "sub"),
+        ("host=0x7f.1:3000\npath=gitea/o/r.git\n", "ip"),
+    ] {
+        let said = get(&format!("protocol=https\n{request}\n"));
+        assert!(
+            said.contains(&format!("username={user}\npassword={user}-token\n")),
+            "{request}: {said}"
+        );
+    }
+    for request in ["host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"] {
+        assert_eq!(get(&format!("protocol=https\n{request}\n")), "", "{request}");
+    }
+}

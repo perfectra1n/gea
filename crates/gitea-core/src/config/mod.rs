@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Result, local_failure};
 
-pub use hosts::{HostEntry, HostKey, Hosts, Login, Rekey};
+pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login, Rekey};
 pub use secrets::{CredStore, CredentialStore, Credentials, Slot, Token};
 
 /// The preferences file, relative to the config directory.
@@ -454,10 +454,7 @@ impl Config {
             && let Some(v) = sections
                 .get(k.as_str())
                 .or_else(|| {
-                    sections
-                        .iter()
-                        .find(|(n, _)| HostKey::parse(n).is_ok_and(|n| n == k))
-                        .map(|(_, v)| v)
+                    sections.iter().find(|(n, _)| k.same_host(n, HostPart::Site)).map(|(_, v)| v)
                 })
                 .and_then(toml::Value::as_table)
                 .and_then(|t| t.get(key))

@@ -27,7 +27,7 @@
 //! `Match`, `Include`, and token expansion; shelling out to `ssh -G` costs a process spawn on
 //! every invocation. Neither is worth it before someone asks.
 
-use crate::config::{HostKey, hosts};
+use crate::config::{HostKey, HostPart, hosts};
 use crate::types::RepoSlug;
 use crate::types::TypedUrl;
 
@@ -69,13 +69,13 @@ impl RemoteUrl {
         }
     }
 
+    /// Whether `key` is this remote's host, read as every host is read
+    /// ([`HostKey::same_host`]), so an scp-style remote's Unicode or IP-address spelling matches
+    /// the saved one.
     fn matches(&self, key: &HostKey) -> bool {
-        if self.is_ssh_like() {
-            // Compare hostnames only: neither side's port is meaningful here.
-            key.host() == self.host
-        } else {
-            key.authority() == self.authority()
-        }
+        // Hostnames only over SSH: neither side's port is meaningful there.
+        let part = if self.is_ssh_like() { HostPart::Hostname } else { HostPart::Authority };
+        key.same_host(&self.authority(), part)
     }
 }
 
@@ -463,6 +463,29 @@ mod tests {
         let u = parse("git@[::1]:o/r.git").unwrap();
         assert_eq!(u.host, "[::1]");
         assert_eq!(u.path, "o/r");
+    }
+
+    /// Bug this prevents: an scp-style remote's host compared as typed, so one spelled in Unicode
+    /// or as another form of an IP address matched no saved host, which holds the standard's
+    /// spelling. Both sides are read by the one reading of a host, `HostKey::same_host`.
+    #[test]
+    fn an_scp_remote_host_is_read_as_a_saved_host_is() {
+        for (remote, saved) in [
+            ("git@bücher.example:o/r.git", "xn--bcher-kva.example"),
+            ("git@BÜCHER.example:o/r.git", "bücher.example"),
+            ("git@0x7f.1:o/r.git", "127.0.0.1"),
+            ("git@0x7f.1:2222/o/r.git", "127.0.0.1:3000"),
+            ("ssh://git@bücher.example:2222/o/r.git", "xn--bcher-kva.example"),
+            ("https://0x7f.1/o/r", "127.0.0.1"),
+        ] {
+            let known = [key(saved)];
+            assert!(
+                matches!(resolve(remote, &known), Resolution::Matched { .. }),
+                "{remote} against {saved}"
+            );
+        }
+        let known = [key("127.0.0.2")];
+        assert!(matches!(resolve("git@0x7f.1:o/r.git", &known), Resolution::UnknownHost { .. }));
     }
 
     #[test]

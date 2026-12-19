@@ -128,6 +128,37 @@ impl HostKey {
     pub fn subpath(&self) -> &str {
         self.0.split_once('/').map_or("", |(_, p)| p)
     }
+
+    /// Whether `seen`, a host as some other source spells it (a git remote's, git's `host=`, a
+    /// typed URL's), names this host, compared by `part`.
+    ///
+    /// The one comparison of two hosts. Both sides are read by [`HostKey::parse`], the one
+    /// reading of a host (the WHATWG standard's: case-folded, IDNA-mapped, an IP address in its
+    /// usual form, a default port dropped): `seen` because nothing has read it yet, and `self`
+    /// again because a name kept as `hosts.toml` saves it was never read. So `bücher.example` is
+    /// `xn--bcher-kva.example`, and `0x7f.1` is `127.0.0.1`. `false` when `seen` does not read
+    /// as a host.
+    pub fn same_host(&self, seen: &str, part: HostPart) -> bool {
+        let Ok(seen) = Self::parse(seen) else { return false };
+        let saved = Self::parse(&self.0).unwrap_or_else(|_| self.clone());
+        match part {
+            HostPart::Hostname => saved.host() == seen.host(),
+            HostPart::Authority => saved.authority() == seen.authority(),
+            HostPart::Site => saved == seen,
+        }
+    }
+}
+
+/// What two spellings of a host must share to name the same one, for [`HostKey::same_host`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPart {
+    /// The hostname alone: an ssh remote's port is not the port the API listens on.
+    Hostname,
+    /// `host[:port]`: the server, whatever subpath it serves an instance under. A subpath is
+    /// matched afterwards, by [`longest_subpath_prefix`].
+    Authority,
+    /// `host[:port][/subpath]`: the instance.
+    Site,
 }
 
 impl std::fmt::Display for HostKey {
@@ -913,10 +944,13 @@ impl Hosts {
         authority: &str,
         path: &str,
     ) -> Option<(&'a HostEntry, String)> {
-        let authority = authority.to_ascii_lowercase();
         let segments: Vec<&str> = split_segments(path);
-        let candidates =
-            self.data.hosts.iter().filter(|h| h.name.authority() == authority).map(|h| &h.name);
+        let candidates = self
+            .data
+            .hosts
+            .iter()
+            .filter(|h| h.name.same_host(authority, HostPart::Authority))
+            .map(|h| &h.name);
 
         let (key, skip) = longest_subpath_prefix(candidates, &segments)?;
         Some((self.get(key)?, segments[skip..].join("/")))
@@ -1369,6 +1403,34 @@ mod tests {
         assert_eq!(rest, "owner/repo");
 
         assert!(h.match_prefix("other.example", "/owner/repo").is_none());
+    }
+
+    /// Bug this prevents: git's `host=` compared with a saved host as typed, so a host git names
+    /// in Unicode or as another form of an IP address found no credential. Both are read by the
+    /// one reading of a host; a subpath install still matches only with its path.
+    #[test]
+    fn a_host_is_matched_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        h.add_host("https://xn--bcher-kva.example").unwrap();
+        h.add_host("127.0.0.1:3000").unwrap();
+        h.add_host("h/gitea").unwrap();
+
+        for (authority, saved) in [
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("BÜCHER.example", "xn--bcher-kva.example"),
+            ("0x7f.1:3000", "127.0.0.1:3000"),
+            ("127.0.0.1:3000", "127.0.0.1:3000"),
+        ] {
+            let (host, rest) = h.match_prefix(authority, "o/r.git").expect(authority);
+            assert_eq!((host.name.as_str(), rest.as_str()), (saved, "o/r.git"), "{authority}");
+        }
+        assert!(h.match_prefix("0x7f.1", "o/r").is_none(), "the port is part of the host");
+
+        let (host, rest) = h.match_prefix("h", "gitea/o/r.git").unwrap();
+        assert_eq!((host.name.as_str(), rest.as_str()), ("h/gitea", "o/r.git"));
+        assert!(h.match_prefix("h", "o/r.git").is_none(), "only with the subpath");
+        assert!(h.match_prefix("h", "").is_none(), "only with the subpath");
     }
 
     #[test]
