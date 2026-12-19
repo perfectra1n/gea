@@ -133,7 +133,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = crate::output::stdout();
         let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
 
         match &args.command {

@@ -133,7 +133,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = Api::new(rt.client().clone());
         let host = rt.client().host().to_owned();
         let settings = rt.client().settings_url();
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = crate::output::stdout();
         let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
 
         let outcome = match &args.command {
