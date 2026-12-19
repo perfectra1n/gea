@@ -27,10 +27,12 @@
 //! and a repository and nothing else. Every refusal for an `@` asks for the password's
 //! characters percent-encoded, [`AMBIGUOUS_USERINFO`], as does a value that does not parse
 //! with an `@` that can end a userinfo cut short: one before any further `/`, or, in a URL
-//! (`scheme://` or `//`), one anywhere after an authority `name:rest` whose `rest` is not
-//! digits, which cannot be a port and so is a password cut short (`https://u:ab/cd/ef@h`). A
-//! host or port that fails after a userinfo read whole, or before an `@` that is in a path
-//! (`h:99999/o/r/src/branch/a@b`, whose port is digits), is refused for what is wrong with it.
+//! (`scheme://` or `//`), one in the path (before any `?` or `#`) after an authority
+//! `name:rest` whose `rest` is less than half digits, which cannot be a port and so is a
+//! password cut short (`https://u:ab/cd/ef@h`). A host or port that fails after a userinfo read
+//! whole, or before an `@` that is in a path after what is a port mistyped (at least half
+//! digits: `h:30O0/o/r/src/a@x`, `h:99999/o/r/src/branch/a@b`) or in a query or a fragment, is
+//! refused for what is wrong with it.
 
 use url::{ParseError, Url};
 
@@ -82,17 +84,20 @@ impl<'a> TypedUrl<'a> {
             .get(1..)
             .and_then(|after_cut| after_cut.split_once('@'))
             .is_some_and(|(before, _)| !before.contains('/'));
-        // In a URL, an authority `name:rest` with no `@` whose `rest` is not digits cannot be a
-        // host and a port; with an `@` anywhere after it, it is a userinfo cut short at a `/`,
-        // `?` or `#` in its password, however many path segments the password's rest looks
-        // like. Digits are a port, however wrong, and without a scheme `name:` is a host.
+        // In a URL, an authority `name:rest` with no `@` whose `rest` is mostly not digits
+        // cannot be a host and a port; with an `@` after it in the path, before any `?` or `#`,
+        // it is a userinfo cut short at a `/` in its password, however many path segments the
+        // password's rest looks like. A `rest` at least half digits is a port mistyped
+        // (`h:30O0`), an `@` in a query or a fragment is the query's or the fragment's, and
+        // without a scheme `name:` is a host: each is refused for what the parser finds wrong.
         let password_like = (scheme.is_some() || t.starts_with("//"))
             && !credentials
             && !authority.starts_with('[')
             && authority.split_once(':').is_some_and(|(_, port)| {
-                !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit())
+                let digits = port.bytes().filter(u8::is_ascii_digit).count();
+                !port.is_empty() && digits * 2 < port.len()
             })
-            && rest.contains('@');
+            && rest[..rest.find(['?', '#']).unwrap_or(rest.len())].contains('@');
         let doubtful = |why| if cut_short || password_like { AMBIGUOUS_USERINFO } else { why };
 
         // http or https as written, so a written port that is the other's default is kept;
@@ -265,7 +270,7 @@ mod tests {
             "https://u:ab/cd/ef@h/o/r",
             "//u:ab/cd/ef@h",
             "https://u:p:q/x/y@h/o",
-            "http://u:12ab/c/d@h",
+            "http://u:1abc/c/d@h",
         ] {
             assert_eq!(TypedUrl::parse(value), Err(AMBIGUOUS_USERINFO), "{value}");
         }
@@ -283,6 +288,12 @@ mod tests {
             ("https://h:99999/o/r/src/branch/a@b", "port is not a number"),
             ("u:ab/cd/ef@h/o/r", "port is not a number"),
             ("https://u:ab/cd/ef/o/r", "port is not a number"),
+            // At least half digits is a port mistyped, followed by a path with an `@` in it.
+            ("https://h:30O0/o/r/src/a@x", "port is not a number"),
+            ("http://u:12ab/c/d@h", "port is not a number"),
+            // An `@` in the query or the fragment past a further `/` is no password's end.
+            ("https://u:ab/cd/e?x=a@b", "port is not a number"),
+            ("https://u:ab/cd/e#a@b", "port is not a number"),
         ] {
             assert_eq!(TypedUrl::parse(value), Err(why), "{value}");
         }
