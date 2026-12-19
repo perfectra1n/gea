@@ -25,6 +25,15 @@ Options:
       --private
           Only private repositories you can see
 
+      --fork
+          Only forks
+
+      --source
+          Only repositories that are neither forks nor mirrors
+
+      --mirror
+          Only pull mirrors
+
       --sort <FIELD>
           Sort by `alpha`, `created`, `updated`, `size`, `id`, or `stars`
 

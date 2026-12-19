@@ -136,6 +136,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
+            list::check(a, globals)?;
             in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
         }
         Cmd::Delete(a) => {

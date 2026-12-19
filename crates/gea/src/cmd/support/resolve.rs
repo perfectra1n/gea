@@ -22,7 +22,7 @@ use gitea_core::types::ids::{LabelId, MilestoneId};
 /// `Ärger` is `ärger`.
 pub use gitea_core::types::same_name_ci;
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
-use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
+use gitea_model::{Label, Milestone, Organization, PullRequest, StateType, Team};
 
 use super::set_edit::SetEdit;
 use super::{not_found, usage};
@@ -514,6 +514,27 @@ pub async fn teams(api: &Api, org: &str) -> Result<Vec<Team>> {
     api.org().list_teams(org, &q).take(TEAM_SCAN).try_collect().await
 }
 
+/// The organization `owner` names, or `None` when it names a user (or nothing): one
+/// `GET /orgs/{owner}`, whose 404 is the answer rather than an error. A token that may not read
+/// organizations (403, or a missing scope) is answered `None` too: the caller then takes the
+/// user's route, which such a token can read, and a real organization fails there with its own
+/// not-found.
+pub async fn org_named(api: &Api, owner: &str) -> Result<Option<Organization>> {
+    match api.org().get(owner).await {
+        Ok(org) => Ok(Some(org)),
+        Err(e)
+            if e.is_not_found()
+                || matches!(
+                    e.kind(),
+                    ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The team of `org` called `name`, ignoring case: Gitea's own team names are display-cased
 /// (`Owners`) while people type `owners`. Of two teams differing only in case, the one typed
 /// exactly wins.
@@ -566,6 +587,26 @@ pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
              {instead}"
         ))
     })
+}
+
+/// Whether `slug` has `branch`: asked of the server, which alone knows whether a local branch
+/// was pushed there (and not deleted since). A 404 is the answer `false`, in either shape
+/// `http::classify` gives a missing thing under a repository it did not probe.
+pub async fn branch_exists(api: &Api, slug: &RepoSlug, branch: &str) -> Result<bool> {
+    match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ResourceNotFound { .. }
+                    | ErrorKind::RouteNotFound { .. }
+                    | ErrorKind::RepoNotFound { probed: false, .. }
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The branch checked out in `git`, else the repository's default branch.

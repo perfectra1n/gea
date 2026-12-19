@@ -400,6 +400,44 @@ fn a_repository_is_reachable_by_its_numeric_id_and_by_a_search_for_its_name() {
     assert!(names.contains(&repo.slug()), "search for {:?} did not find it: {names:?}", repo.name);
 }
 
+/// `repo list --starred/--watched` walk the account's other collections, and the kind and
+/// language filters narrow them on the client; `search repos --source` sends the same kind as
+/// the search route's `mode`.
+#[test]
+fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create(inst, "rc-starred");
+    cover!(
+        porcelain: ["repo list", "search repos"],
+        hits: ["userCurrentListStarred", "userCurrentListSubscriptions", "repoSearch"]
+    );
+    let slug = repo.slug();
+    let (code, body) = inst.api("PUT", &format!("user/starred/{slug}"), None);
+    assert!((200..300).contains(&code), "starring {slug}: {code} {body}");
+
+    inst.gea(["repo", "list", "--starred", "-L", "1000"])
+        .assert_ok("gea repo list --starred")
+        .assert_says(&slug);
+    // Whoever creates a repository watches it.
+    inst.gea(["repo", "list", "--watched", "-L", "1000"])
+        .assert_ok("gea repo list --watched")
+        .assert_says(&slug);
+    let mirrors = inst.gea(["repo", "list", "--mirror", "-L", "1000"]);
+    mirrors.assert_ok("gea repo list --mirror");
+    assert!(!mirrors.stdout.contains(&slug), "{slug} is not a mirror:\n{}", mirrors.stdout);
+    // A new, empty repository has no language, so no language filter keeps it.
+    let rusty = inst.gea(["repo", "list", "--starred", "--language", "rust"]);
+    rusty.assert_ok("gea repo list --starred --language rust");
+    assert!(!rusty.stdout.contains(&slug), "{slug} has no language:\n{}", rusty.stdout);
+
+    inst.gea(["search", "repos", &repo.name, "--source", "--owner", &repo.owner])
+        .assert_ok("gea search repos --source")
+        .assert_says(&slug);
+    let forks = inst.gea(["search", "repos", &repo.name, "--fork", "--owner", &repo.owner]);
+    forks.assert_ok("gea search repos --fork");
+    assert!(!forks.stdout.contains(&slug), "{slug} is not a fork:\n{}", forks.stdout);
+}
+
 // ------------------------------------------------------------------------ collaborators
 
 /// The whole collaborator lifecycle, including the four read endpoints that only become

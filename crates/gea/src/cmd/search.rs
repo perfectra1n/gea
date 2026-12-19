@@ -26,7 +26,7 @@ use gitea_core::error::{Error, Result};
 use gitea_core::types::{RepoSlug, same_name_ci};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
-use crate::args::{EndBound, RepoSort, TimeBound, UserArg, open_enum};
+use crate::args::{EndBound, RepoKindArgs, RepoSort, TimeBound, UserArg, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
@@ -93,6 +93,8 @@ pub struct ReposArgs {
     /// Only private repositories you can see
     #[arg(long)]
     pub private: bool,
+    #[command(flatten)]
+    pub kind: RepoKindArgs,
     /// Sort by `alpha`, `created`, `updated`, `size`, `id`, or `stars`
     #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
     pub sort: Option<RepoSort>,
@@ -284,6 +286,7 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
         topic: args.topic.then_some(true),
         archived: args.archived,
         is_private: args.private.then_some(true),
+        mode: args.kind.kind().map(|k| k.as_mode().to_owned()),
         sort: args.sort.as_ref().map(|s| s.as_str().to_owned()),
         order: args.order.map(|o| o.as_query().to_owned()),
         ..Default::default()
@@ -308,7 +311,7 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
             for r in &repos {
                 t.row([
                     r.full_name.clone(),
-                    visibility(r),
+                    crate::cmd::repo::list::access(r).to_owned(),
                     r.stars_count.to_string(),
                     r.description.clone(),
                     support::render::ago(r.updated_at.as_ref(), Blank::Empty),
@@ -535,16 +538,6 @@ fn no_code_api(words: &[String], host: Option<&str>) -> Error {
     ))
 }
 
-fn visibility(r: &Repository) -> String {
-    if r.private {
-        "private".to_owned()
-    } else if r.internal {
-        "internal".to_owned()
-    } else {
-        "public".to_owned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,6 +590,23 @@ mod tests {
         api.repo().search(&q).await.unwrap();
         let search = fake.calls().last().unwrap().query.clone();
         assert!(search.contains("uid=42"), "{search}");
+    }
+
+    /// `--fork/--source/--mirror` is the same trio as `repo list`'s, sent as the route's `mode`.
+    #[test]
+    fn search_repos_sends_mode_for_a_kind() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/search",
+            Canned::json(200, r#"{"ok":true,"data":[]}"#),
+        ));
+        let (r, _) =
+            t::run_captured(&["search", "repos", "--mirror"], Arc::clone(&fake), t::checkout);
+        r.unwrap();
+        let sent = t::calls(&fake, "GET", "/api/v1/repos/search");
+        assert_eq!(sent[0].query_param("mode"), Some("mirror"), "{:?}", sent[0].query);
     }
 
     /// `issues` and `prs` are the same endpoint with `type=`. Bug this prevents: `search prs`
@@ -1014,7 +1024,7 @@ mod tests {
                             for r in &repos {
                                 t.row([
                                     r.full_name.clone(),
-                                    visibility(r),
+                                    crate::cmd::repo::list::access(r).to_owned(),
                                     r.stars_count.to_string(),
                                     r.description.clone(),
                                     String::new(),
