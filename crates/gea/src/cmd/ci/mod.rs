@@ -475,8 +475,10 @@ pub(crate) struct Reruns {
     /// What stopped the loop: a failure no other run would fare better against (a token
     /// refused, a permission missing, the connection gone), after the reruns before it.
     stopped: Option<Error>,
-    /// Each run the server refused to rerun, in order; each was reported as it happened.
-    refused: Vec<Error>,
+    /// How many failed runs were tried.
+    tried: usize,
+    /// Each run the server refused to rerun, named, in order; each was reported as it happened.
+    refused: Vec<(String, Error)>,
     /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
     withheld: Option<Error>,
     /// The failed runs skipped because their conclusion cannot be read, so there is no failed job
@@ -485,9 +487,9 @@ pub(crate) struct Reruns {
 }
 
 impl Reruns {
-    /// How many runs were rerun, or what stopped the loop, or the first refusal once every run
-    /// was tried (its own exit code: 1 for a run the server will not rerun), or the dry run's
-    /// withheld write.
+    /// How many runs were rerun; or what stopped the loop; or, once every run was tried, the one
+    /// refusal as its own error, or several as [`ErrorKind::TargetsFailed`] (exit 1, naming each
+    /// run), as the target executor reports them; or the dry run's withheld write.
     ///
     /// Nothing rerun while a run of `resolved` that cannot be read counts as failed is the
     /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `repo` as [`repo_flag`]): a
@@ -496,10 +498,10 @@ impl Reruns {
         if let Some(stopped) = self.stopped {
             return Err(stopped);
         }
-        match (self.refused.into_iter().next(), self.withheld) {
-            (Some(refused), _) => Err(refused),
-            (None, Some(withheld)) => Err(withheld),
-            (None, None) if self.reran == 0 && !self.unreadable.is_empty() => {
+        let mut refused = self.refused;
+        match (refused.len(), self.withheld) {
+            (0, Some(withheld)) => Err(withheld),
+            (0, None) if self.reran == 0 && !self.unreadable.is_empty() => {
                 Err(Error::new(ErrorKind::CiFailed {
                     repo,
                     target: resolved.selector.clone(),
@@ -507,7 +509,15 @@ impl Reruns {
                     failed: self.unreadable,
                 }))
             }
-            (None, None) => Ok(self.reran),
+            (0, None) => Ok(self.reran),
+            (1, _) => match refused.pop() {
+                Some((_, only)) => Err(only),
+                None => Ok(self.reran),
+            },
+            (_, _) => {
+                let failed = refused.into_iter().map(|(run, e)| (run, e.to_string())).collect();
+                Err(Error::new(ErrorKind::TargetsFailed { failed, total: self.tried }))
+            }
         }
     }
 }
@@ -529,8 +539,14 @@ pub(crate) async fn rerun_failed(
     selected: &[&ActionWorkflowRun],
     mut say: impl FnMut(&str),
 ) -> Reruns {
-    let mut reruns =
-        Reruns { reran: 0, stopped: None, refused: Vec::new(), withheld: None, unreadable: vec![] };
+    let mut reruns = Reruns {
+        reran: 0,
+        stopped: None,
+        tried: 0,
+        refused: Vec::new(),
+        withheld: None,
+        unreadable: vec![],
+    };
     for run in selected.iter().filter(|r| r.verdict().fails()) {
         let workflow = workflow_file(&run.path);
         if run.verdict() == Verdict::Unreadable {
@@ -542,6 +558,7 @@ pub(crate) async fn rerun_failed(
             reruns.unreadable.push(view::failed_run(run, Vec::new()));
             continue;
         }
+        reruns.tried += 1;
         match request_rerun(api, slug, run.id, Rerun::Failed).await {
             Ok(_) => {
                 say(&format!("reran failed jobs of {workflow} (run {})", run.id));
@@ -560,7 +577,7 @@ pub(crate) async fn rerun_failed(
                     run.id,
                     gitea_core::error::render::error_line(&e)
                 ));
-                reruns.refused.push(e);
+                reruns.refused.push((format!("{workflow} (run {})", run.id), e));
             }
         }
     }

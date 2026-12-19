@@ -1347,3 +1347,29 @@ fn rerun_with_nothing_to_rerun_replaces_an_old_output_file() {
         );
     }
 }
+
+/// Two runs refused are reported as the target executor reports several failed targets: exit 1,
+/// naming each run and why, out of how many were tried. One refusal stays its own error.
+#[tokio::test]
+async fn several_refused_reruns_are_targets_failed() {
+    let refuse = || Canned::json(409, r#"{"message":"this run cannot be rerun"}"#);
+    let fake =
+        on(testing::transport(), "POST", &format!("{RUNS}/6442/rerun-failed-jobs"), refuse());
+    let fake = on(fake, "POST", &format!("{RUNS}/6445/rerun-failed-jobs"), refuse());
+    let fake =
+        Arc::new(on(fake, "POST", &format!("{RUNS}/6446/rerun-failed-jobs"), testing::empty()));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "failure"),
+        run(6446, "docs.yml", "completed", "failure"),
+    ];
+    let selected = select(&runs, false, None);
+    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await;
+    assert_eq!(reruns.reran, 1);
+    let err = reruns.into_result(&resolved(None), None).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { failed, total } = err.kind() else { panic!("{err:?}") };
+    assert_eq!(*total, 3);
+    let named: Vec<&str> = failed.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(named, ["ci.yml (run 6442)", "lint.yml (run 6445)"]);
+}
