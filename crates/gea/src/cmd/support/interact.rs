@@ -441,7 +441,7 @@ pub fn edit_text(editor: &super::editor::Editor, seed: &str, ext: &str) -> Resul
     editor_allowed(editor.prompt_disabled())?;
     let stdio = editor_stdio(
         std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
+        crate::output::tty::stdout_is_terminal(),
         controlling_tty,
         editor.source(),
     )?;
