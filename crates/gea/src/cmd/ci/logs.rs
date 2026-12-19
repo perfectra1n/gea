@@ -15,6 +15,7 @@ use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 use super::target::{self, Resolved};
 use super::view::{self, RunView};
 use super::{LogsArgs, advice_slug, no_runs, select};
+use crate::args::actions::unreadable_reason;
 use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
 use crate::cmd::run_ref::{JobRef, pick_job};
@@ -117,19 +118,28 @@ fn describe(p: &Picked<'_>) -> String {
 
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
-fn nothing_to_print(resolved: &Resolved, selected: &[&ActionWorkflowRun], all: bool) -> String {
+pub(super) fn nothing_to_print(
+    resolved: &Resolved,
+    selected: &[&ActionWorkflowRun],
+    all: bool,
+) -> String {
     let sha = resolved.sha.short();
     let count = |s: Verdict| selected.iter().filter(|r| r.verdict() == s).count();
     if all {
         format!("the runs for {sha} have no jobs yet")
     } else if let Some(r) = selected.iter().find(|r| r.verdict().fails()) {
-        format!(
-            "{} (run {}) concluded {} but no job in it failed; `gea run view {}` shows why",
-            workflow_file(&r.path),
-            r.id,
-            r.conclusion,
-            r.id
-        )
+        let (workflow, id) = (workflow_file(&r.path), r.id);
+        match r.verdict() {
+            Verdict::Unreadable => format!(
+                "{workflow} (run {id}) {}, and no job in it failed; `gea run view {id}` shows why",
+                unreadable_reason(&r.conclusion)
+            ),
+            Verdict::Failed | Verdict::Pending | Verdict::Passed => format!(
+                "{workflow} (run {id}) concluded {} but no job in it failed; `gea run view {id}` \
+                 shows why",
+                r.conclusion
+            ),
+        }
     } else if count(Verdict::Pending) > 0 {
         format!(
             "nothing has failed for {sha} yet; {} run(s) still running",

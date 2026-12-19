@@ -942,3 +942,26 @@ fn an_unreadable_conclusion_fails_as_run_exit_status_does() {
         assert_eq!(view::next_verb(&views), Some("logs"), "{conclusion:?}");
     }
 }
+
+/// Bug this prevents: `gea ci logs` wording a run with no readable conclusion as "concluded  but
+/// no job in it failed", an empty conclusion in the middle of the sentence, while `gea ci` notes
+/// the same run in other words. Both now say it in the one wording `unreadable_note` has.
+#[test]
+fn logs_words_an_unreadable_run_as_the_status_note_does() {
+    for conclusion in ["", "stale"] {
+        let runs = [run(7, "odd.yml", "completed", conclusion)];
+        let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
+        let said = logs::nothing_to_print(&resolved(None), &selected, false);
+        let note = crate::args::actions::unreadable_note(7, conclusion);
+        let reason = note.strip_prefix("note: run 7 ").expect("the note names the run");
+        assert!(said.contains(reason), "{conclusion:?}: {said}");
+        assert!(said.contains("`gea run view 7`"), "{conclusion:?}: {said}");
+    }
+    let runs = [run(8, "ci.yml", "completed", "cancelled")];
+    let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
+    let said = logs::nothing_to_print(&resolved(None), &selected, false);
+    assert!(
+        said.starts_with("ci.yml (run 8) concluded cancelled but no job in it failed"),
+        "{said}"
+    );
+}

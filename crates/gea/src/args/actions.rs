@@ -119,13 +119,20 @@ impl Verdict {
 /// The stderr note for a run whose verdict is [`Verdict::Unreadable`], naming the conclusion it
 /// finished with.
 pub fn unreadable_note(run: impl std::fmt::Display, conclusion: &str) -> String {
+    format!("note: run {run} {}", unreadable_reason(conclusion))
+}
+
+/// Why a run that finished with `conclusion` is [`Verdict::Unreadable`], as a predicate: `finished
+/// with no conclusion, which is not a pass …`. The one wording, for [`unreadable_note`] and for
+/// any message that names such a run.
+pub fn unreadable_reason(conclusion: &str) -> String {
     let named = match conclusion.trim() {
         "" => "no conclusion".to_owned(),
         c => format!("the conclusion {c:?}"),
     };
     format!(
-        "note: run {run} finished with {named}, which is not a pass (success, skipped or \
-         neutral), so it counts as failed"
+        "finished with {named}, which is not a pass (success, skipped or neutral), so it counts \
+         as failed"
     )
 }
 
