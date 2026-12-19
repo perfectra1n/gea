@@ -249,7 +249,7 @@ pub struct DownloadArgs {
     pub pattern: Vec<String>,
 
     /// Download the source archive instead of the assets
-    #[arg(short = 'A', long, value_name = "FORMAT", value_enum)]
+    #[arg(short = 'A', long, value_name = "FORMAT", value_enum, conflicts_with = "pattern")]
     pub archive: Option<Archive>,
 
     #[command(flatten)]
@@ -484,10 +484,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     };
     let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
 
-    let mut uploaded = Vec::new();
-    for (path, name) in a.assets.iter().zip(&names) {
-        uploaded.push(upload_one(cx, release.id, path, name, false, &[]).await?);
-    }
+    let uploaded = upload_all(cx, release.id, &a.assets, &names, false, &[]).await?;
 
     if cx.emit.machine() {
         // The release as it is *after* the uploads, so `--json assets` is not empty.
@@ -698,8 +695,9 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                         api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
                 {
                     // No such tag is what was asked for: a draft's tag exists only once it is
-                    // published, so deleting a draft has none to clean up.
-                    if support::answered_not_found(&e) {
+                    // published, so deleting a draft has none to clean up. A published
+                    // release's tag must exist, so a 404 for one is a tag left behind.
+                    if release.draft && support::answered_not_found(&e) {
                         untagged.borrow_mut().push(release.tag_name.clone());
                         return Ok(release);
                     }
@@ -917,10 +915,8 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         }
     }
 
-    let mut uploaded = Vec::new();
-    for (path, name) in a.assets.iter().zip(&names) {
-        uploaded.push(upload_one(cx, release.id, path, name, a.clobber, &release.assets).await?);
-    }
+    let uploaded =
+        upload_all(cx, release.id, &a.assets, &names, a.clobber, &release.assets).await?;
 
     cx.emit.one_text(&uploaded, |_| {
         uploaded
@@ -968,6 +964,35 @@ fn asset_taken(name: &str, path: &Path) -> Error {
     ))
 }
 
+/// Upload each of `paths` as its name in `names`, in order.
+///
+/// A dry run withholds every write: each is previewed in turn rather than the run stopping at
+/// the first, and the run then ends as that first withheld write.
+async fn upload_all(
+    cx: &Cx,
+    release: ReleaseId,
+    paths: &[PathBuf],
+    names: &[String],
+    clobber: bool,
+    existing: &[Attachment],
+) -> Result<Vec<Attachment>> {
+    let mut uploaded = Vec::new();
+    let mut withheld = None;
+    for (path, name) in paths.iter().zip(names) {
+        match upload_one(cx, release, path, name, clobber, existing).await {
+            Ok(asset) => uploaded.push(asset),
+            Err(e) if gitea_core::dry_run::withheld(&e) => {
+                withheld.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match withheld {
+        Some(e) => Err(e),
+        None => Ok(uploaded),
+    }
+}
+
 async fn upload_one(
     cx: &Cx,
     release: ReleaseId,
@@ -981,11 +1006,18 @@ async fn upload_one(
             return Err(asset_taken(name, path));
         }
         // Deleted first: Gitea happily accepts two assets with the same name, and a release
-        // with two `gea-x86_64.tar.gz` files is worse than a failed upload.
-        cx.api
+        // with two `gea-x86_64.tar.gz` files is worse than a failed upload. A dry run withheld
+        // it, and goes on to preview the upload that follows it.
+        let deleted = cx
+            .api
             .repo()
             .delete_release_attachment(cx.owner()?, cx.name()?, release.get(), old.id.get())
-            .await?;
+            .await;
+        if let Err(e) = deleted
+            && !gitea_core::dry_run::withheld(&e)
+        {
+            return Err(e);
+        }
     }
 
     let query = gitea_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(name);
@@ -1015,11 +1047,16 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
     }
     a.save.check_count(&assets_of(&release), wanted.len())?;
 
+    // Every destination is checked before the first is written, so a refusal of one already on
+    // disk (exit 2) means nothing was written.
+    let mut todo = Vec::with_capacity(wanted.len());
     for asset in wanted {
         let dest = a.save.destination(&asset.name)?;
-        if !a.save.proceed(&cx.term, &dest)? {
-            continue;
+        if a.save.proceed(&cx.term, &dest)? {
+            todo.push((asset, dest));
         }
+    }
+    for (asset, dest) in todo {
         let url = &asset.browser_download_url;
         cx.trace(&format!("GET {}", gitea_core::http::redact::url(url)));
         let mut sink = transfer::Sink { emit: &mut cx.emit, term: &cx.term, force: globals.force };
@@ -1507,8 +1544,31 @@ mod tests {
     /// that cannot succeed either.
     #[tokio::test]
     async fn a_draft_with_no_tag_to_clean_up_is_deleted_cleanly() {
+        let (result, out) = delete_with_a_missing_tag(true).await;
+        result.unwrap();
+        assert_eq!(out, "Deleted release v1.0.0, which had no git tag\n");
+    }
+
+    /// Bug this prevents: a 404 for a *published* release's tag (whose tag must exist: a route
+    /// the server or a proxy refuses) read as "it had none", exit 0 with the tag still there.
+    #[tokio::test]
+    async fn a_published_release_whose_tag_delete_404s_left_its_tag_behind() {
+        let (result, out) = delete_with_a_missing_tag(false).await;
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{:?}", e.kind());
+        assert_eq!(out, "Deleted release v1.0.0, but not its git tag\n");
+    }
+
+    /// `delete v1.0.0 --cleanup-tag` where the tag DELETE answers 404, for a draft or not.
+    async fn delete_with_a_missing_tag(draft: bool) -> (Result<()>, String) {
+        let release = RELEASE.replace("\"draft\": false", &format!("\"draft\": {draft}"));
         let fake = Arc::new(
-            by_tag()
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    Canned::json(200, release),
+                )
                 .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
                 .on(
                     method!("DELETE"),
@@ -1524,8 +1584,50 @@ mod tests {
             cleanup_tag: true,
             yes: YesArg { yes: true },
         };
-        delete(&mut cx, &args).await.unwrap();
-        assert_eq!(text(&buf), "Deleted release v1.0.0, which had no git tag\n");
+        let result = delete(&mut cx, &args).await;
+        (result, text(&buf))
+    }
+
+    /// Bug this prevents: `upload a b --dry-run` previewing only `a`'s upload, so the real run
+    /// did more than the preview showed.
+    #[tokio::test]
+    async fn a_dry_run_previews_every_upload() {
+        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
+        let log = DryRunLog::new();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = Cx::for_test(
+            gitea_client::Api::new(client),
+            Some(RepoSlug::new("perf3ct", "gea")),
+            Term::piped(),
+            &globals,
+            gitea_client::fields::FIELDS_RELEASE,
+            &buf,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.tgz", "checksums.txt"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e), "{e}");
+        let writes = log.entries();
+        assert_eq!(writes.len(), 3, "a's upload, checksums.txt's delete and upload: {writes:?}");
     }
 
     /// Bug this prevents: `upload v1 a.tgz checksums.txt` uploading a.tgz and only then
