@@ -97,31 +97,11 @@ pub(crate) fn parse(source: &str) -> Parsed {
     let mut options_at: Option<usize> = None;
     let mut runs_on_at: Option<usize> = None;
     let mut on_child_at: Option<usize> = None;
-    // A key whose value is on its line (`name: CI`, `description: |`, `default: "a`): a line
-    // indented deeper is that value going on (a block scalar's text, a quoted or plain scalar's
-    // continuation), never a key, however much it looks like `default: x` or `runs-on: y`.
-    // The column is the key's (after `- ` on a list item), and the owner is the input field the
-    // text belongs to, if any.
-    let mut text_at: Option<(usize, Option<&str>)> = None;
+    let mut text: Option<TextUnder<'_>> = None;
 
     for line in &lines {
-        if let Some((at, owner)) = text_at {
-            if line.indent > at {
-                let current = out.dispatch.as_mut().and_then(|inputs| inputs.last_mut());
-                if let Some(current) = current {
-                    match owner {
-                        Some("default") => current.default.clear(),
-                        Some("description") => current.description.clear(),
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-            text_at = None;
-        }
-        if line.key.is_some() && !line.value.is_empty() {
-            let column = if line.item.is_some() { line.indent + 2 } else { line.indent };
-            text_at = Some((column, None));
+        if swallowed(&mut text, line, &mut out) {
+            continue;
         }
         // Close every block this line has dedented out of. A single line can close several.
         for block in [
@@ -211,33 +191,7 @@ pub(crate) fn parse(source: &str) -> Parsed {
                 continue;
             }
             if let Some(current) = inputs.last_mut() {
-                if let Some(item) = line.item
-                    && options_at.is_some()
-                {
-                    current.options.push(scalar(item).to_owned());
-                    continue;
-                }
-                match line.key {
-                    Some("type") => current.kind = scalar(line.value).to_owned(),
-                    // Each also owns what is indented under it, which may be its value
-                    // (`default:` with `"prod"` on the next line).
-                    Some(key @ ("description" | "default")) => {
-                        let shown = readable(line.value).unwrap_or_default().to_owned();
-                        if key == "default" {
-                            current.default = shown;
-                            current.default_declared = true;
-                        } else {
-                            current.description = shown;
-                        }
-                        text_at = Some((line.indent, Some(key)));
-                    }
-                    Some("required") => current.required = scalar(line.value) == "true",
-                    Some("options") => {
-                        options_at = Some(line.indent);
-                        current.options.extend(inline_list(line.value));
-                    }
-                    _ => {}
-                }
+                read_field(current, line, &mut options_at, &mut text);
             }
             continue;
         }
@@ -318,6 +272,79 @@ fn strip_comment(s: &str) -> &str {
         }
     }
     s.trim_end()
+}
+
+/// Where the text of a value written on its key's line goes on (`name: CI`, `description: |`,
+/// `default: "a`): a line indented deeper than `column` (the key's, after `- ` on a list item)
+/// is that value continuing — a block scalar's text, a quoted or plain scalar's next line —
+/// never a key, however much it looks like `default: x` or `runs-on: y`. `owner` is the input
+/// field the text belongs to, if any.
+#[derive(Debug, Clone, Copy)]
+struct TextUnder<'a> {
+    column: usize,
+    owner: Option<&'a str>,
+}
+
+/// Whether `line` is the text of the value `text` opened, and so read no further. A field that
+/// owns it is cleared: what its own line held was only the start. Otherwise, `text` is moved on
+/// to the value this line opens, if any.
+fn swallowed<'a>(text: &mut Option<TextUnder<'a>>, line: &Line<'a>, out: &mut Parsed) -> bool {
+    if let Some(open) = *text {
+        if line.indent > open.column {
+            let current = out.dispatch.as_mut().and_then(|inputs| inputs.last_mut());
+            if let Some(current) = current {
+                match open.owner {
+                    Some("default") => current.default.clear(),
+                    Some("description") => current.description.clear(),
+                    _ => {}
+                }
+            }
+            return true;
+        }
+        *text = None;
+    }
+    if line.key.is_some() && !line.value.is_empty() {
+        let column = if line.item.is_some() { line.indent + 2 } else { line.indent };
+        *text = Some(TextUnder { column, owner: None });
+    }
+    false
+}
+
+/// One line describing the input `current`: its type, description, default, whether it is
+/// required, or one of its options.
+fn read_field<'a>(
+    current: &mut Input,
+    line: &Line<'a>,
+    options_at: &mut Option<usize>,
+    text: &mut Option<TextUnder<'a>>,
+) {
+    if let Some(item) = line.item
+        && options_at.is_some()
+    {
+        current.options.push(scalar(item).to_owned());
+        return;
+    }
+    match line.key {
+        Some("type") => current.kind = scalar(line.value).to_owned(),
+        // Each also owns what is indented under it, which may be its value (`default:` with
+        // `"prod"` on the next line).
+        Some(key @ ("description" | "default")) => {
+            let shown = readable(line.value).unwrap_or_default().to_owned();
+            if key == "default" {
+                current.default = shown;
+                current.default_declared = true;
+            } else {
+                current.description = shown;
+            }
+            *text = Some(TextUnder { column: line.indent, owner: Some(key) });
+        }
+        Some("required") => current.required = scalar(line.value) == "true",
+        Some("options") => {
+            *options_at = Some(line.indent);
+            current.options.extend(inline_list(line.value));
+        }
+        _ => {}
+    }
 }
 
 /// Whether `value` opens a block scalar (`|`, `>-`, `|2`, …), whose text is on the lines below.
