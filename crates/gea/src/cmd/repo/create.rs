@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::Result;
 use gitea_core::context::git::{CloneSpec, PushSpec};
 use gitea_core::types::{RepoSlug, same_name};
@@ -24,8 +25,8 @@ use gitea_model::{
 };
 
 use crate::args::known_enum;
-use crate::cmd::support;
 use crate::cmd::support::usage;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -114,16 +115,18 @@ pub struct Args {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so a bad `--json` or `--jq` is a usage error rather than a
     // configuration complaint, and bare `--json` needs neither token nor network.
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_REPOSITORY)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let repo = create(&rt, &api, args).await?;
         after(&rt, args, &repo)?;
-        report(&rt, globals, &wanted, &repo)
+        report(&mut emit, &repo)
     })
 }
 
@@ -323,23 +326,14 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     Ok(())
 }
 
-fn report(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    wanted: &support::machine::Wanted,
-    repo: &Repository,
-) -> Result<()> {
-    match wanted {
-        support::machine::Wanted::Machine(m) => {
-            support::machine::emit(rt, globals, m, support::to_value(repo)?)
-        }
-        // The URL and nothing else, on stdout: it is the one piece of output a script wants to
-        // capture, and `gh repo create` prints the same thing.
-        _ => {
-            writeln!(crate::output::stdout(), "{}", repo.html_url)?;
-            Ok(())
-        }
+fn report(emit: &mut Emit<'_>, repo: &Repository) -> Result<()> {
+    if emit.machine() {
+        return emit.json(repo);
     }
+    // The URL and nothing else, on stdout: it is the one piece of output a script wants to
+    // capture, and `gh repo create` prints the same thing.
+    writeln!(crate::output::stdout(), "{}", repo.html_url)?;
+    Ok(())
 }
 
 #[cfg(test)]

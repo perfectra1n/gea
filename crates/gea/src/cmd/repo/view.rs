@@ -10,12 +10,13 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::types::RepoSlug;
 use gitea_core::{Result, http::Mime};
 use gitea_model::Repository;
 
 use crate::args::RepoArg;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
 use crate::output::{Term, table::Table};
@@ -51,12 +52,14 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_REPOSITORY)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
 
@@ -71,13 +74,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         // exactly one call: forty kilobytes of prose in front of a data pipeline is not a
         // feature, and a README fetch started speculatively and thrown away is worse than the
         // serial one it replaced.
-        let want_readme = rt.term().tty
-            && !args.no_readme
-            && !matches!(wanted, support::machine::Wanted::Machine(_));
+        let want_readme = rt.term().tty && !args.no_readme && !emit.machine();
 
         let (repo, readme) = fetch(&api, &slug, args.r#ref.as_deref(), want_readme).await?;
-        if let support::machine::Wanted::Machine(m) = &wanted {
-            return support::machine::emit(&rt, globals, m, support::to_value(&repo)?);
+        if emit.machine() {
+            return emit.json(&repo);
         }
 
         let mut out = crate::output::stdout();
