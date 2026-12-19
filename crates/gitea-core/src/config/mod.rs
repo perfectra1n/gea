@@ -11,13 +11,6 @@
 //! Keeping them apart means `gea config list` can be pasted into an issue without a
 //! redaction pass, which is the whole reason `gh` splits them too.
 
-// `crate::Error` is 168 bytes: `kind` is boxed, but `RequestCtx` is inline and holds seven
-// owned fields. Clippy's 128-byte threshold therefore fires on every fallible function in
-// the crate. The right fix is to shrink `Error` in `error/mod.rs` (box `RequestCtx`, or move
-// it behind the boxed kind); until then, allowing it here beats sprinkling per-function
-// attributes over a whole module tree.
-#![allow(clippy::result_large_err)]
-
 pub mod hosts;
 pub mod secrets;
 
