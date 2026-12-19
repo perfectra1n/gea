@@ -36,6 +36,7 @@ use std::collections::BTreeMap;
 
 use crate::args::{DefaultOwner, RepoArg, YesArg, known_enum};
 use crate::cmd::support;
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
@@ -269,7 +270,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
                 team.name.clone(),
                 team.permission.as_str().to_owned(),
                 unit_names(team),
-                if team.includes_all_repositories { "yes".to_owned() } else { String::new() },
+                support::render::yes_no(team.includes_all_repositories, YesNo::YesBlank).to_owned(),
                 team.description.clone(),
             ]);
         }
@@ -290,11 +291,11 @@ fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
         ("units".to_owned(), unit_names(team)),
         (
             "all repositories".to_owned(),
-            if team.includes_all_repositories { "yes".to_owned() } else { "no".to_owned() },
+            support::render::yes_no(team.includes_all_repositories, YesNo::YesNo).to_owned(),
         ),
         (
             "can create repos".to_owned(),
-            if team.can_create_org_repo { "yes".to_owned() } else { "no".to_owned() },
+            support::render::yes_no(team.can_create_org_repo, YesNo::YesNo).to_owned(),
         ),
     ];
     // The per-unit access map is the part people actually need when debugging permissions, and it
