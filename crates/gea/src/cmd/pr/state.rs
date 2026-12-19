@@ -23,7 +23,6 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result, http::Request, http::encode};
@@ -33,7 +32,7 @@ use serde_json::{Map, Value};
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
 use crate::cmd::support::resolve::IdFallback;
-use crate::cmd::support::{self, BodyOpts, Compare, Emit, FieldTable, Prepared, SetEdit, usage};
+use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -75,50 +74,41 @@ pub struct ReopenArgs {
     pub pr: Option<PrSelector>,
 }
 
-pub fn run_close(globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        if found.pr.merged {
-            return Err(usage(format!(
-                "#{} is merged, so there is nothing to close",
-                found.pr.number
-            )));
-        }
-        // The comment goes first, so a failure to close does not leave an explanation for something
-        // that is still open — and so the explanation is never lost to a failed close.
-        if let Some(text) = &args.comment {
-            let body = CreateIssueCommentOption { body: text.clone() };
-            api.issue()
-                .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
-                .await?;
-        }
-        patch(&rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await?;
-        support::note(rt.term(), &format!("Closed #{}", found.pr.number));
+pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    if found.pr.merged {
+        return Err(usage(format!("#{} is merged, so there is nothing to close", found.pr.number)));
+    }
+    // The comment goes first, so a failure to close does not leave an explanation for something
+    // that is still open — and so the explanation is never lost to a failed close.
+    if let Some(text) = &args.comment {
+        let body = CreateIssueCommentOption { body: text.clone() };
+        api.issue()
+            .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
+            .await?;
+    }
+    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await?;
+    support::note(rt.term(), &format!("Closed #{}", found.pr.number));
 
-        if args.delete_branch {
-            delete_head_branch(&rt, &api, &found.slug, &found.pr).await;
-        }
-        Ok(())
-    })
+    if args.delete_branch {
+        delete_head_branch(rt, &api, &found.slug, &found.pr).await;
+    }
+    Ok(())
 }
 
-pub fn run_reopen(globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        if found.pr.merged {
-            return Err(usage(format!(
-                "#{} was merged, and a merged pull request cannot be reopened; open a new one",
-                found.pr.number
-            )));
-        }
-        patch(&rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
-        support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
-        Ok(())
-    })
+pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    if found.pr.merged {
+        return Err(usage(format!(
+            "#{} was merged, and a merged pull request cannot be reopened; open a new one",
+            found.pr.number
+        )));
+    }
+    patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
+    support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
+    Ok(())
 }
 
 /// Delete the head branch on the server after closing. Best-effort and quiet.
@@ -161,38 +151,35 @@ pub struct ReadyArgs {
     pub undo: bool,
 }
 
-pub fn run_ready(globals: &GlobalOpts, args: &ReadyArgs) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        let title = if args.undo {
-            common::add_wip(&found.pr.title)
-        } else {
-            common::strip_wip(&found.pr.title)
-        };
-        if title == found.pr.title {
-            support::note(
-                rt.term(),
-                &format!(
-                    "#{} is already {}",
-                    found.pr.number,
-                    if args.undo { "a draft" } else { "ready for review" }
-                ),
-            );
-            return Ok(());
-        }
-        patch(&rt, &found.slug, found.index(), serde_json::json!({ "title": title })).await?;
+pub async fn run_ready(rt: &Runtime, globals: &GlobalOpts, args: &ReadyArgs) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let title = if args.undo {
+        common::add_wip(&found.pr.title)
+    } else {
+        common::strip_wip(&found.pr.title)
+    };
+    if title == found.pr.title {
         support::note(
             rt.term(),
             &format!(
-                "#{} is now {}",
+                "#{} is already {}",
                 found.pr.number,
                 if args.undo { "a draft" } else { "ready for review" }
             ),
         );
-        Ok(())
-    })
+        return Ok(());
+    }
+    patch(rt, &found.slug, found.index(), serde_json::json!({ "title": title })).await?;
+    support::note(
+        rt.term(),
+        &format!(
+            "#{} is now {}",
+            found.pr.number,
+            if args.undo { "a draft" } else { "ready for review" }
+        ),
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------- comment
@@ -215,41 +202,38 @@ pub struct CommentArgs {
     pub body: BodyOpts,
 }
 
-pub fn run_comment(globals: &GlobalOpts, args: &CommentArgs) -> Result<()> {
-    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(fields::FIELDS_COMMENT))?
-    else {
-        return Ok(());
+pub async fn run_comment(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &CommentArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+
+    let supplied = args.body.resolve(rt, "")?;
+    let body = match supplied.body {
+        Some(b) if !b.trim().is_empty() => b,
+        _ if support::can_prompt(rt) => {
+            support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
+        }
+        _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
     };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
+    if body.trim().is_empty() {
+        return Err(Error::new(ErrorKind::Cancelled));
+    }
 
-        let supplied = args.body.resolve(&rt, "")?;
-        let body = match supplied.body {
-            Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => {
-                support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
-            }
-            _ => return Err(support::missing("-b/--body or -F/--body-file", "a comment body")),
-        };
-        if body.trim().is_empty() {
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
+    let option = CreateIssueCommentOption { body };
+    let comment = api
+        .issue()
+        .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
+        .await?;
 
-        let option = CreateIssueCommentOption { body };
-        let comment = api
-            .issue()
-            .create_comment(&found.slug.owner, &found.slug.name, found.index(), &option)
-            .await?;
-
-        if emit.machine() {
-            return emit.json(&comment);
-        }
-        writeln!(crate::output::stdout(), "{}", comment.html_url)?;
-        Ok(())
-    })
+    if emit.machine() {
+        return emit.json(&comment);
+    }
+    writeln!(crate::output::stdout(), "{}", comment.html_url)?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------- edit
@@ -300,111 +284,125 @@ pub struct EditArgs {
     pub milestone: Option<String>,
 }
 
-pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
-    else {
-        return Ok(());
+/// `pr edit`'s label and assignee changes, each checked for a value both added and removed.
+///
+/// Built by [`EditSets::check`] before the runtime exists, so the contradiction is refused with
+/// no credential lookup and no request; [`run_edit`] takes it rather than checking again.
+pub struct EditSets<'a> {
+    labels: SetEdit<'a>,
+    assignees: SetEdit<'a, UserArg>,
+}
+
+impl<'a> EditSets<'a> {
+    /// Refuse `--add-X v --remove-X v`, for labels and for assignees.
+    pub fn check(args: &'a EditArgs) -> Result<Self> {
+        let labels = SetEdit::new(&args.add_label, &args.remove_label);
+        let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
+        labels.validate("label", Compare::IgnoreCase)?;
+        assignees.validate("assignee", Compare::IgnoreCase)?;
+        Ok(Self { labels, assignees })
+    }
+}
+
+pub async fn run_edit(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &EditArgs,
+    sets: EditSets<'_>,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let EditSets { labels, assignees } = sets;
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+
+    // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
+    // an editor that discards the existing description is a trap, not a convenience.
+    let supplied = args.body.resolve(rt, &found.pr.body)?;
+    let mut body = Map::new();
+    if let Some(title) = args.title.clone().or(supplied.title) {
+        body.insert("title".to_owned(), Value::String(title));
+    }
+    if let Some(text) = supplied.body {
+        body.insert("body".to_owned(), Value::String(text));
+    }
+    if let Some(base) = &args.base {
+        body.insert("base".to_owned(), Value::String(base.clone()));
+    }
+    // The milestone title, the label names and the `@me` assignees are three independent
+    // read-only lookups made before the patch is sent, so they run at the same time.
+    //
+    // `join!` with a fixed unwrap order rather than `try_join!`: today a bad milestone title
+    // always beats a bad label name because the milestone was looked up first, and
+    // `try_join!` returns the first error to *occur* — so `-m nope -l nope` would report a
+    // different problem depending on which response arrived first.
+    //
+    // The `--add-assignee @me --remove-assignee @me` pair is joined too: it was two identical
+    // `GET /user` requests, one after the other, for one answer.
+    let resolve_milestone = async {
+        match &args.milestone {
+            None => Ok(None),
+            Some(title) if title.trim().is_empty() => Ok(Some(0)),
+            Some(title) => {
+                support::resolve::milestone_id(&api, &found.slug, title, IdFallback::Accept)
+                    .await
+                    .map(|id| Some(id.get()))
+            }
+        }
     };
-    let labels = SetEdit::new(&args.add_label, &args.remove_label);
-    let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
-    labels.validate("label", Compare::IgnoreCase)?;
-    assignees.validate("assignee", Compare::IgnoreCase)?;
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
+    let resolve_labels = async {
+        if labels.is_empty() {
+            return Ok(None);
+        }
+        support::resolve::label_change(&api, &found.slug, &found.pr.labels, labels)
+            .await
+            .map(|change| Some(change.result))
+    };
+    let resolve_assignees = async {
+        if assignees.is_empty() {
+            return Ok::<_, Error>(None);
+        }
+        let (add, remove) = futures::join!(
+            resolve_users(&api, assignees.add),
+            resolve_users(&api, assignees.remove)
+        );
+        let (add, remove) = (add?, remove?);
+        // Again once `@me` is a login, since `@me` and your own login are one assignee.
+        let resolved = SetEdit::new(&add, &remove);
+        resolved.validate("assignee", Compare::IgnoreCase)?;
+        let names = resolved.apply(
+            found.pr.assignees.iter().map(|u| u.login.clone()).collect(),
+            Compare::IgnoreCase,
+        );
+        Ok(Some(names))
+    };
+    let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
 
-        // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
-        // an editor that discards the existing description is a trap, not a convenience.
-        let supplied = args.body.resolve(&rt, &found.pr.body)?;
-        let mut body = Map::new();
-        if let Some(title) = args.title.clone().or(supplied.title) {
-            body.insert("title".to_owned(), Value::String(title));
-        }
-        if let Some(text) = supplied.body {
-            body.insert("body".to_owned(), Value::String(text));
-        }
-        if let Some(base) = &args.base {
-            body.insert("base".to_owned(), Value::String(base.clone()));
-        }
-        // The milestone title, the label names and the `@me` assignees are three independent
-        // read-only lookups made before the patch is sent, so they run at the same time.
-        //
-        // `join!` with a fixed unwrap order rather than `try_join!`: today a bad milestone title
-        // always beats a bad label name because the milestone was looked up first, and
-        // `try_join!` returns the first error to *occur* — so `-m nope -l nope` would report a
-        // different problem depending on which response arrived first.
-        //
-        // The `--add-assignee @me --remove-assignee @me` pair is joined too: it was two identical
-        // `GET /user` requests, one after the other, for one answer.
-        let resolve_milestone = async {
-            match &args.milestone {
-                None => Ok(None),
-                Some(title) if title.trim().is_empty() => Ok(Some(0)),
-                Some(title) => {
-                    support::resolve::milestone_id(&api, &found.slug, title, IdFallback::Accept)
-                        .await
-                        .map(|id| Some(id.get()))
-                }
-            }
-        };
-        let resolve_labels = async {
-            if labels.is_empty() {
-                return Ok(None);
-            }
-            support::resolve::label_change(&api, &found.slug, &found.pr.labels, labels)
-                .await
-                .map(|change| Some(change.result))
-        };
-        let resolve_assignees = async {
-            if assignees.is_empty() {
-                return Ok::<_, Error>(None);
-            }
-            let (add, remove) = futures::join!(
-                resolve_users(&api, assignees.add),
-                resolve_users(&api, assignees.remove)
-            );
-            let (add, remove) = (add?, remove?);
-            // Again once `@me` is a login, since `@me` and your own login are one assignee.
-            let resolved = SetEdit::new(&add, &remove);
-            resolved.validate("assignee", Compare::IgnoreCase)?;
-            let names = resolved.apply(
-                found.pr.assignees.iter().map(|u| u.login.clone()).collect(),
-                Compare::IgnoreCase,
-            );
-            Ok(Some(names))
-        };
-        let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
+    // Inserted in the order the serial version inserted them, so the patch body is
+    // byte-identical.
+    if let Some(id) = resolved.0? {
+        body.insert("milestone".to_owned(), Value::from(id));
+    }
+    if let Some(ids) = resolved.1? {
+        let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
+        body.insert("labels".to_owned(), Value::from(ids));
+    }
+    if let Some(names) = resolved.2? {
+        body.insert("assignees".to_owned(), Value::from(names));
+    }
 
-        // Inserted in the order the serial version inserted them, so the patch body is
-        // byte-identical.
-        if let Some(id) = resolved.0? {
-            body.insert("milestone".to_owned(), Value::from(id));
-        }
-        if let Some(ids) = resolved.1? {
-            let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
-            body.insert("labels".to_owned(), Value::from(ids));
-        }
-        if let Some(names) = resolved.2? {
-            body.insert("assignees".to_owned(), Value::from(names));
-        }
+    if body.is_empty() {
+        return Err(usage(
+            "no changes specified; see `gea pr edit --help` for settings".to_owned(),
+        ));
+    }
 
-        if body.is_empty() {
-            return Err(usage(
-                "no changes specified; see `gea pr edit --help` for settings".to_owned(),
-            ));
-        }
-
-        let updated = patch(&rt, &found.slug, found.index(), Value::Object(body)).await?;
-        if emit.machine() {
-            return emit.json(&updated);
-        }
-        support::note(rt.term(), &format!("Updated #{}", updated.number));
-        writeln!(crate::output::stdout(), "{}", updated.html_url)?;
-        Ok(())
-    })
+    let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
+    if emit.machine() {
+        return emit.json(&updated);
+    }
+    support::note(rt.term(), &format!("Updated #{}", updated.number));
+    writeln!(crate::output::stdout(), "{}", updated.html_url)?;
+    Ok(())
 }
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.

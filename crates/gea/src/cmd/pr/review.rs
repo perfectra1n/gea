@@ -22,13 +22,12 @@
 
 use clap::Args as ClapArgs;
 use futures::StreamExt;
-use gitea_client::fields;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 
 use super::common;
 use crate::args::{PrSelector, Refusal};
-use crate::cmd::support::{self, BodyOpts, Emit, FieldTable, Prepared, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -108,62 +107,56 @@ fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, Refusal> {
     Ok(LineComment { path: path.to_owned(), line, body: body.to_owned() })
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REVIEW))?
-    else {
-        return Ok(());
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let event = event_of(args)?;
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let comments = inline_comments(&api, &found, args).await?;
+    let needs_body = needs_body(&event) && comments.is_empty();
+
+    let supplied = args.body.resolve(rt, "")?;
+    let body = match supplied.body {
+        Some(b) => b,
+        None if !needs_body => String::new(),
+        None if support::can_prompt(rt) => {
+            support::interact::ask(support::interact::Needed::Flag("--body"), "Review body", None)?
+        }
+        None => {
+            return Err(usage(format!(
+                "Gitea requires a body for a {} review; pass -b/--body, -F/--body-file, or \
+                 -e/--editor",
+                event.as_str()
+            )));
+        }
     };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let event = event_of(args)?;
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        let comments = inline_comments(&api, &found, args).await?;
-        let needs_body = needs_body(&event) && comments.is_empty();
+    if needs_body && body.trim().is_empty() {
+        return Err(Error::new(ErrorKind::Cancelled));
+    }
 
-        let supplied = args.body.resolve(&rt, "")?;
-        let body = match supplied.body {
-            Some(b) => b,
-            None if !needs_body => String::new(),
-            None if support::can_prompt(&rt) => support::interact::ask(
-                support::interact::Needed::Flag("--body"),
-                "Review body",
-                None,
-            )?,
-            None => {
-                return Err(usage(format!(
-                    "Gitea requires a body for a {} review; pass -b/--body, -F/--body-file, or \
-                     -e/--editor",
-                    event.as_str()
-                )));
-            }
-        };
-        if needs_body && body.trim().is_empty() {
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
+    let options = CreatePullReviewOptions {
+        body: Some(body),
+        event: Some(event.clone()),
+        comments: (!comments.is_empty()).then_some(comments),
+        ..CreatePullReviewOptions::default()
+    };
+    let review = api
+        .repo()
+        .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
+        .await?;
 
-        let options = CreatePullReviewOptions {
-            body: Some(body),
-            event: Some(event.clone()),
-            comments: (!comments.is_empty()).then_some(comments),
-            ..CreatePullReviewOptions::default()
-        };
-        let review = api
-            .repo()
-            .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
-            .await?;
-
-        if emit.machine() {
-            return emit.json(&review);
-        }
-        support::note(
-            rt.term(),
-            &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
-        );
-        Ok(())
-    })
+    if emit.machine() {
+        return emit.json(&review);
+    }
+    support::note(
+        rt.term(),
+        &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
+    );
+    Ok(())
 }
 
 /// The `--line` and `--old-line` comments, once every path is known to be in the diff.
