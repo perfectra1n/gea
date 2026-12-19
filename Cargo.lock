@@ -1327,6 +1327,7 @@ dependencies = [
  "libc",
  "open",
  "predicates",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2",

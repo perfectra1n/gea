@@ -24,6 +24,7 @@ pub mod common;
 mod git_credential;
 pub(crate) mod login;
 pub(crate) mod logout;
+pub(crate) mod mint;
 mod setup_git;
 pub(crate) mod status;
 mod switch;

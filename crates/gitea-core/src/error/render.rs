@@ -27,10 +27,10 @@ use anstyle::{AnsiColor, Style};
 
 use super::read_back::{ReadBack, read_back};
 use super::{
-    AgitRemedy, Attempt, CallbackFailure, CheckSubject, CredentialKind, Error, ErrorKind,
-    FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal,
-    RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource,
-    UpgradeProblem, WarningFix,
+    AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
+    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase,
+    RedirectRefusal, RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem,
+    TokenSource, UpgradeProblem, WarningFix,
 };
 use crate::http::InsecureSource;
 use crate::types::{RepoRef, RepoSlug};
@@ -418,6 +418,15 @@ pub fn headline(kind: &ErrorKind) -> String {
         TokenRejected { host, .. } => format!("{host} refused your token (HTTP 401)"),
         InsufficientScope { .. } => "token is missing a required scope (HTTP 403)".to_owned(),
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
+        BasicAuthRefused { host, reason } => match reason {
+            BasicRefusal::WebAuthnEnrolled => {
+                format!("{host} does not accept a password for an account with a security key")
+            }
+            BasicRefusal::TooManyOtpAttempts => {
+                format!("{host} has locked two-factor codes after too many failed attempts")
+            }
+            BasicRefusal::InvalidOtp => format!("{host} did not accept the two-factor code"),
+        },
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
         Warning { problem, .. } => problem.clone(),
@@ -1729,6 +1738,25 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, format!("gea auth login --host {host}")).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
+        BasicAuthRefused { host, reason } => match reason {
+            BasicRefusal::WebAuthnEnrolled => a
+                .fact("host", host)
+                .todo(Line::text("sign in another way:"))
+                .todo(Line::step(1, format!("gea auth login --host {host} --web")).and_text("  (in your browser)"))
+                .todo(
+                    Line::step(2, format!("gea auth login --host {host} --with-token"))
+                        .and_text("  (a token made in the web UI)"),
+                ),
+            BasicRefusal::TooManyOtpAttempts => a
+                .fact("host", host)
+                .todo(Line::text("wait a few minutes, then try again with a fresh code."))
+                .todo(Line::step(1, "gea --otp <CODE> <command>")),
+            BasicRefusal::InvalidOtp => a
+                .fact("host", host)
+                .todo(Line::text("codes change every 30 seconds and each works once; use the current one."))
+                .todo(Line::step(1, "gea --otp <CODE> <command>")),
+        },
+
         KeyringUnavailable { cause } => a
             .fact(
                 "cause",
@@ -3025,6 +3053,7 @@ mod tests {
             OauthEntropyUnavailable { .. } => "OauthEntropyUnavailable",
             InsufficientScope { .. } => "InsufficientScope",
             TwoFactorRequired { .. } => "TwoFactorRequired",
+            BasicAuthRefused { .. } => "BasicAuthRefused",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
@@ -3283,6 +3312,10 @@ mod tests {
                 settings_url: "https://git.example.org/user/settings/applications".into(),
             },
             TwoFactorRequired { host: "git.example.org".into() },
+            BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::WebAuthnEnrolled,
+            },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
             CredFilePermissions {
@@ -5232,6 +5265,17 @@ mod tests {
     fn snapshot_tls_verification_disabled() {
         insta::assert_snapshot!(snap(
             ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_basic_auth_refused_for_a_security_key() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::WebAuthnEnrolled,
+            },
             RequestCtx::default()
         ));
     }

@@ -163,6 +163,7 @@ impl std::error::Error for Error {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | BasicAuthRefused { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
@@ -381,6 +382,17 @@ pub enum Phase {
     Connect,
     Headers,
     Body,
+}
+
+/// Why the server refused a password, as opposed to rejecting it: each has its own way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasicRefusal {
+    /// The account has a security key enrolled, and Gitea then refuses HTTP Basic outright.
+    WebAuthnEnrolled,
+    /// Too many wrong two-factor codes; Gitea has locked the account's codes for a while.
+    TooManyOtpAttempts,
+    /// The two-factor code sent with the password was wrong or already used.
+    InvalidOtp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -900,6 +912,12 @@ pub enum ErrorKind {
     },
     TwoFactorRequired {
         host: String,
+    },
+    /// The server would not take a password for this account (`reason` says why), as opposed
+    /// to the password being wrong.
+    BasicAuthRefused {
+        host: String,
+        reason: BasicRefusal,
     },
     KeyringUnavailable {
         cause: KeyringCause,
@@ -1453,6 +1471,7 @@ impl ErrorKind {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | BasicAuthRefused { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | OauthNotSupported { .. }
@@ -1596,6 +1615,7 @@ impl ErrorKind {
             | WebSessionExpired { .. }
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
+            | BasicAuthRefused { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. } => true,
             // The instance not reached, or reached in a way gea refuses.

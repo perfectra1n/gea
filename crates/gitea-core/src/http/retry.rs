@@ -257,6 +257,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TokenRejected { .. }
         | InsufficientScope { .. }
         | TwoFactorRequired { .. }
+        | BasicAuthRefused { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
         | Warning { .. }

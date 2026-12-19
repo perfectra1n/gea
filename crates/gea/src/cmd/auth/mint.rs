@@ -1,0 +1,291 @@
+//! Minting an API token from a password: the one path shared by `gea user token create` and
+//! `gea auth login --with-password --create-token`.
+//!
+//! Gitea's token routes (`/users/{user}/tokens`) refuse a token by design and want HTTP Basic,
+//! plus `X-Gitea-OTP` on an account with two-factor authentication. The password is held as a
+//! [`SecretString`] from the moment it is read until it is sent, never as a named `String`.
+
+use std::fmt;
+use std::str::FromStr;
+
+use gitea_core::error::{BasicRefusal, Error, ErrorKind, Result};
+use gitea_core::http::{Auth, Client, Connection, Credentials, Request, RetryPolicy};
+use gitea_core::types::Scope;
+use gitea_model::{AccessToken, CreateAccessTokenOption};
+use secrecy::{ExposeSecret, SecretString};
+
+use crate::args::Refusal;
+use crate::cmd::support;
+use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk};
+
+// ---------------------------------------------------------------------------------- names
+
+/// A non-empty token name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenName(String);
+
+impl TokenName {
+    /// `gea-<hostname>-<YYYYMMDD-HHMMSS>` in UTC: unique without listing the account's tokens
+    /// first, which would cost a second password round trip.
+    pub fn generated(now: jiff::Timestamp) -> Self {
+        Self(format!("gea-{}-{}", machine_name(), now.strftime("%Y%m%d-%H%M%S")))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for TokenName {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        let name = s.trim();
+        if name.is_empty() {
+            return Err(Refusal::new("a token name cannot be empty"));
+        }
+        Ok(Self(name.to_owned()))
+    }
+}
+
+impl fmt::Display for TokenName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// This machine's short name for a generated token name: `$HOSTNAME`, `$COMPUTERNAME`, else
+/// `/etc/hostname`, else `host`; letters, digits and `-` only.
+fn machine_name() -> String {
+    let env = super::common::env();
+    let raw = env
+        .get("HOSTNAME")
+        .or_else(|| env.get("COMPUTERNAME"))
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .unwrap_or_default();
+    let short = raw.trim().split('.').next().unwrap_or_default();
+    let name: String = short.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if name.is_empty() { "host".to_owned() } else { name.to_ascii_lowercase() }
+}
+
+// ---------------------------------------------------------------------------------- basic
+
+/// What a password-authenticated client is about to do, which decides whether a dry run needs
+/// the password at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Then {
+    Read,
+    Write,
+}
+
+/// How to ask for a password.
+pub struct PasswordAsk<'a> {
+    /// The account, named in the prompt.
+    pub user: &'a str,
+    pub may_prompt: bool,
+    /// The usage error when the password can be neither asked for nor read from a pipe.
+    pub missing: &'a str,
+}
+
+/// The password for `then`: a hidden prompt, or the first line of a pipe.
+///
+/// A dry run withholds a write this password would authenticate, so it does not ask for one: the
+/// preview must not cost the user a secret it was never going to send. A read is really sent, so
+/// it is asked for even then ([`InDryRun::Read`]).
+pub fn password(ask: &PasswordAsk<'_>, then: Then) -> Result<SecretString> {
+    if then == Then::Write && crate::session::dry_run().is_some() {
+        return Ok(SecretString::default());
+    }
+    support::interact::read_secret(
+        None,
+        &SecretAsk {
+            may_prompt: ask.may_prompt,
+            needed: Needed::Value("the password"),
+            prompt: &format!("Password for {}", ask.user),
+            missing: ask.missing,
+            piped: support::Shape::FirstLine,
+            ask: Ask::Once,
+            in_dry_run: InDryRun::Read,
+        },
+    )
+    .map(SecretString::from)
+}
+
+/// A client authenticated with HTTP Basic, and `X-Gitea-OTP` when `otp` is given, for the
+/// routes that refuse a token. No retries: a password is not something to send twice unasked.
+pub fn basic_client(
+    base_url: &str,
+    conn: &Connection,
+    user: &str,
+    password: &SecretString,
+    otp: Option<&str>,
+) -> Result<Client> {
+    let mut creds = Credentials::new(Auth::basic(user, password.expose_secret()));
+    if let Some(code) = otp {
+        // An account with two-factor authentication must send the code with the password, or
+        // the server answers 401 "two-factor authentication required".
+        creds = creds.with_otp(code);
+    }
+    crate::runtime::client_builder(base_url, creds, conn).retry(RetryPolicy::none()).build()
+}
+
+// ----------------------------------------------------------------------------------- mint
+
+/// `POST /users/{user}/tokens` with `scopes` exactly as given (an empty list is sent as such,
+/// and Gitea's refusal of it reported).
+///
+/// The three refusals that come from the password rather than the request are told apart from
+/// a rejected credential ([`ErrorKind::BasicAuthRefused`]), because each has its own remedy.
+pub async fn mint(
+    client: &Client,
+    user: &str,
+    name: &TokenName,
+    scopes: &[Scope],
+) -> Result<AccessToken> {
+    let body = CreateAccessTokenOption {
+        name: name.as_str().to_owned(),
+        scopes: Some(scopes.iter().map(ToString::to_string).collect()),
+    };
+    let req = Request::post(format!("/users/{}/tokens", gitea_core::http::encode::seg(user)?))
+        .scope("write:user")
+        .json_body(&body)?;
+    let resp = client.raw(req.clone()).await?;
+    if resp.is_success() {
+        return serde_json::from_slice(&resp.body).map_err(|e| {
+            support::usage(format!("the server's reply to the token request did not decode: {e}"))
+        });
+    }
+    if let Some(reason) = refusal(resp.status, &String::from_utf8_lossy(&resp.body)) {
+        return Err(Error::new(ErrorKind::BasicAuthRefused {
+            host: client.host().to_owned(),
+            reason,
+        }));
+    }
+    Err(client.classify_raw(&req, &resp).await.unwrap_or_else(|| {
+        support::usage(format!("the token request failed with HTTP {}", resp.status))
+    }))
+}
+
+/// Which password refusal a reply is, from the message Gitea sends
+/// (`services/auth/basic.go`).
+fn refusal(status: u16, body: &str) -> Option<BasicRefusal> {
+    if !matches!(status, 400 | 401 | 403) {
+        return None;
+    }
+    let text = body.to_ascii_lowercase();
+    if text.contains("not allowed while webauthn enrolled") {
+        Some(BasicRefusal::WebAuthnEnrolled)
+    } else if text.contains("too many failed otp attempts") {
+        Some(BasicRefusal::TooManyOtpAttempts)
+    } else if text.contains("invalid provided otp") {
+        Some(BasicRefusal::InvalidOtp)
+    } else {
+        None
+    }
+}
+
+/// Whether the server refused because it wants HTTP Basic rather than a token.
+///
+/// Gitea's `reqBasicAuth()` answers 403 (and 401 when no credential was sent at all), so both
+/// are treated as "try a password". A 404 is *not*: that means the user or the token is gone, and
+/// prompting for a password would be a confusing way to say so.
+pub fn needs_basic_auth(e: &Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::Forbidden { .. }
+            | ErrorKind::TokenRejected { .. }
+            | ErrorKind::NotAuthenticated { .. }
+            | ErrorKind::InsufficientScope { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::http::FakeTransport;
+    use gitea_core::http::transport::Canned;
+
+    use super::*;
+
+    #[test]
+    fn token_name_generated_is_stable_shape() {
+        let now: jiff::Timestamp = "2026-12-18T09:08:07Z".parse().unwrap();
+        let name = TokenName::generated(now);
+        let text = name.as_str();
+        assert!(text.starts_with("gea-"), "{text}");
+        assert!(text.ends_with("-20261218-090807"), "{text}");
+        let host = &text["gea-".len()..text.len() - "-20261218-090807".len()];
+        assert!(!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        assert!("  ".parse::<TokenName>().is_err());
+        assert_eq!(" ci ".parse::<TokenName>().unwrap().as_str(), "ci");
+    }
+
+    fn client(t: Arc<FakeTransport>, otp: Option<&str>) -> Client {
+        let creds = {
+            let c = Credentials::new(Auth::basic("ada", "pw"));
+            match otp {
+                Some(code) => c.with_otp(code),
+                None => c,
+            }
+        };
+        Client::builder("https://forge.test", creds)
+            .transport(t)
+            .retry(RetryPolicy::none())
+            .probe_404(false)
+            .build()
+            .unwrap()
+    }
+
+    const PATH: &str = "/api/v1/users/ada/tokens";
+
+    #[tokio::test]
+    async fn mint_sends_basic_auth_the_otp_and_the_scopes() {
+        let t = Arc::new(FakeTransport::new().on(
+            gitea_core::http::Method::POST,
+            PATH,
+            Canned::json(201, r#"{"id":3,"name":"n","sha1":"abc","scopes":["read:user"]}"#),
+        ));
+        let name: TokenName = "n".parse().unwrap();
+        let tok =
+            mint(&client(t.clone(), Some("123456")), "ada", &name, &[Scope::from("read:user")])
+                .await
+                .unwrap();
+        assert_eq!(tok.sha1, "abc");
+        let call = &t.calls()[0];
+        assert!(call.header("authorization").is_some_and(|h| h.starts_with("Basic ")));
+        assert_eq!(call.header("x-gitea-otp"), Some("123456"));
+        let body: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
+        assert_eq!(body, serde_json::json!({"name": "n", "scopes": ["read:user"]}));
+    }
+
+    #[tokio::test]
+    async fn password_refusals_are_told_apart() {
+        for (status, message, want) in [
+            (
+                401,
+                "basic authorization is not allowed while WebAuthn enrolled",
+                BasicRefusal::WebAuthnEnrolled,
+            ),
+            (
+                401,
+                "too many failed OTP attempts, try again later",
+                BasicRefusal::TooManyOtpAttempts,
+            ),
+            (401, "invalid provided OTP", BasicRefusal::InvalidOtp),
+        ] {
+            let body = format!(r#"{{"message":"{message}"}}"#);
+            let t = Arc::new(FakeTransport::new().on(
+                gitea_core::http::Method::POST,
+                PATH,
+                Canned::json(status, body),
+            ));
+            let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+            match e.kind() {
+                ErrorKind::BasicAuthRefused { reason, .. } => assert_eq!(*reason, want),
+                other => panic!("{message}: {other:?}"),
+            }
+            assert_eq!(e.exit_code(), 4);
+        }
+    }
+}
