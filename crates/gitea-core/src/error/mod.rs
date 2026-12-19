@@ -245,6 +245,23 @@ pub enum CallbackFailure {
     Timeout(u64),
 }
 
+/// What went wrong in a TLS connection that never got as far as a request. Each has its own
+/// remedy, and none goes differently on a second attempt, so none is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsProblem {
+    /// The certificate is signed by a CA this machine does not trust: the corporate or
+    /// self-hosted case, whose remedy is the trust store.
+    UntrustedIssuer,
+    /// Any other certificate failure: expired, or for another host name.
+    Certificate,
+    /// The server answered the handshake in plain HTTP: the port is right, and `https://` is
+    /// what is wrong.
+    Plaintext,
+    /// The two ends could not agree on a handshake: no common protocol version or cipher, or a
+    /// reply that is not TLS at all.
+    Handshake,
+}
+
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
 /// a network problem, a body timeout usually is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,23 +596,17 @@ pub enum ErrorKind {
         /// matters most: a plain-HTTP instance on a private address whose connection was
         /// refused would be told to try `https://<host>` and to re-login with a bare
         /// `<host>:3000`. A bare host makes `config::hosts::scheme_for` guess https for
-        /// anything non-loopback, so following that advice lands the reader in the
-        /// `looks_like_plaintext` branch below — the renderer walking someone out of one
-        /// connect failure and into the other.
+        /// anything non-loopback, so following that advice lands the reader in
+        /// [`TlsProblem::Plaintext`] — the renderer walking someone out of one failure and
+        /// into another.
         scheme: String,
-        /// The TLS layer read the reply as a handshake and found HTTP.
-        ///
-        /// Set when the failure carries rustls' signature for exactly that. It matters because
-        /// the ordinary advice for a failed connect — check the port — is precisely wrong here:
-        /// the port is right, and it is the scheme that is not. `scheme_for` guesses `https` for
-        /// anything that is not loopback, so a plain-HTTP instance on a private address lands
-        /// here every time.
-        looks_like_plaintext: bool,
     },
     Tls {
+        /// `host[:port]`, as the request named it.
         host: String,
         cause: String,
-        looks_like_private_ca: bool,
+        /// Which TLS failure, for its remedy.
+        problem: TlsProblem,
     },
     Timeout {
         host: String,

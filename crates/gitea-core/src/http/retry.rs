@@ -385,7 +385,6 @@ mod tests {
                 host: "h".into(),
                 port: 443,
                 cause: "refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             };
             assert_eq!(p.on_transport(&m, &kind, 1, true, MID), Decision::Fail, "{m} connect");
@@ -442,7 +441,7 @@ mod tests {
         let kind = ErrorKind::Tls {
             host: "h".into(),
             cause: "invalid peer certificate: UnknownIssuer".into(),
-            looks_like_private_ca: true,
+            problem: crate::error::TlsProblem::UntrustedIssuer,
         };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
     }

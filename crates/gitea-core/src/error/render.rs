@@ -27,7 +27,7 @@ use anstyle::{AnsiColor, Style};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, Resource,
-    TokenSource, UpgradeProblem,
+    TlsProblem, TokenSource, UpgradeProblem,
 };
 use crate::types::RepoSlug;
 
@@ -707,85 +707,96 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             ),
 
-        Connect { host, port, cause, looks_like_plaintext, scheme } => {
+        Connect { host, port, cause, scheme } => {
             let a = a
                 .fact("host", host)
                 .fact("port", if *port == 0 { String::new() } else { port.to_string() })
                 .fact("cause", cause);
             let with_port =
                 if *port == 0 { host.clone() } else { format!("{host}:{port}") };
-            if *looks_like_plaintext {
-                // The port answered — it just answered in HTTP. Telling the reader to check the
-                // port here would send them to change the one thing that is already correct.
-                a.todo(Line::text(
-                    "the server replied with HTTP, but gea used HTTPS.",
-                ))
-                .todo(Line::text("1. use an explicit HTTP address:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!("gea auth login --host http://{with_port}")))
-                .todo(Line::text("2. check the server response:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!(
-                    "curl -sS -o /dev/null -w '%{{http_code}}\\n' http://{with_port}/api/v1/version"
-                )))
-                .todo(Line::note(
-                    "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
-                ))
-            } else {
-                a.todo(Line::text(
-                    "the hostname resolved, but the connection failed.",
-                ))
-                // Both commands repeat the scheme the request used rather than asserting
-                // https. Asserting it was wrong twice over for a plain-HTTP instance: the curl
-                // went to a URL the server does not serve, and the login suggestion dropped the
-                // scheme entirely — and a bare host makes `scheme_for` guess https for anything
-                // non-loopback, so taking the advice moved the reader from this branch into the
-                // plaintext one above.
-                // Step 1 curls the address gea actually used, port and all, rather than a
-                // guessed default. It answers the question the reader has — "is it really
-                // refused, or is this gea?" — with an independent tool, and a definitive
-                // answer about the right address beats a hint about a different one.
-                .todo(Line::text("1. test the same address with curl:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!(
-                    "curl -sS -o /dev/null -w '%{{http_code}}\\n' {scheme}://{with_port}/api/v1/version"
-                )))
-                .todo(
-                    Line::text("2. if the port is wrong, log in with the correct port (example: 3000):")
-                        .hang(3),
-                )
-                .todo(
-                    Line::text("   ")
-                        .and_cmd(format!("gea auth login --host {scheme}://{host}:3000")),
-                )
-                .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
-            }
+            a.todo(Line::text(
+                "the hostname resolved, but the connection failed.",
+            ))
+            // Both commands repeat the scheme the request used rather than asserting
+            // https. Asserting it was wrong twice over for a plain-HTTP instance: the curl
+            // went to a URL the server does not serve, and the login suggestion dropped the
+            // scheme entirely — and a bare host makes `scheme_for` guess https for anything
+            // non-loopback, so taking the advice moved the reader from this failure into the
+            // plaintext one.
+            // Step 1 curls the address gea actually used, port and all, rather than a
+            // guessed default. It answers the question the reader has — "is it really
+            // refused, or is this gea?" — with an independent tool, and a definitive
+            // answer about the right address beats a hint about a different one.
+            .todo(Line::text("1. test the same address with curl:").hang(3))
+            .todo(Line::text("   ").and_cmd(format!(
+                "curl -sS -o /dev/null -w '%{{http_code}}\\n' {scheme}://{with_port}/api/v1/version"
+            )))
+            .todo(
+                Line::text("2. if the port is wrong, log in with the correct port (example: 3000):")
+                    .hang(3),
+            )
+            .todo(
+                Line::text("   ")
+                    .and_cmd(format!("gea auth login --host {scheme}://{host}:3000")),
+            )
+            .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
 
-        Tls { host, cause, looks_like_private_ca } => {
+        Tls { host, cause, problem } => {
             let a = a.fact("host", host).fact("cause", cause);
-            if *looks_like_private_ca {
-                a.todo(Line::text(
-                    "this machine does not trust the server's certificate authority (CA).",
-                ))
-                .todo(Line::text("1. add the CA certificate to the system trust store, then retry"))
-                .todo(
-                    Line::text("2. or set the CA file for one command: ")
-                        .and_cmd("SSL_CERT_FILE=/path/to/ca.pem gea auth status")
-                        .hang(3),
-                )
-                .todo(Line::note(
-                    "use a trusted CA certificate. Disabling verification leaves the connection unverified.",
-                ))
-            } else {
-                a.todo(Line::text(
-                    "check for an expired certificate or a hostname mismatch.",
-                ))
-                .todo(Line::text("1. inspect the server certificate:").hang(3))
-                .todo(Line::text("   ").and_cmd(s_client_command(host)))
-                .todo(
-                    Line::text(
-                        "2. ask the server administrator to renew or correct the certificate",
+            match problem {
+                TlsProblem::UntrustedIssuer => a
+                    .todo(Line::text(
+                        "this machine does not trust the server's certificate authority (CA).",
+                    ))
+                    .todo(Line::text(
+                        "1. add the CA certificate to the system trust store, then retry",
+                    ))
+                    .todo(
+                        Line::text("2. or set the CA file for one command: ")
+                            .and_cmd("SSL_CERT_FILE=/path/to/ca.pem gea auth status")
+                            .hang(3),
                     )
-                    .hang(3),
-                )
+                    .todo(Line::note(
+                        "use a trusted CA certificate. Disabling verification leaves the connection unverified.",
+                    )),
+                TlsProblem::Certificate => a
+                    .todo(Line::text(
+                        "check for an expired certificate or a hostname mismatch.",
+                    ))
+                    .todo(Line::text("1. inspect the server certificate:").hang(3))
+                    .todo(Line::text("   ").and_cmd(s_client_command(host)))
+                    .todo(
+                        Line::text(
+                            "2. ask the server administrator to renew or correct the certificate",
+                        )
+                        .hang(3),
+                    ),
+                // The port answered — it just answered in HTTP. Telling the reader to check the
+                // port here would send them to change the one thing that is already correct.
+                TlsProblem::Plaintext => a
+                    .todo(Line::text("the server replied with HTTP, but gea used HTTPS."))
+                    .todo(Line::text("1. use an explicit HTTP address:").hang(3))
+                    .todo(Line::text("   ").and_cmd(format!("gea auth login --host http://{host}")))
+                    .todo(Line::text("2. check the server response:").hang(3))
+                    .todo(Line::text("   ").and_cmd(format!(
+                        "curl -sS -o /dev/null -w '%{{http_code}}\\n' http://{host}/api/v1/version"
+                    )))
+                    .todo(Line::note(
+                        "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
+                    )),
+                TlsProblem::Handshake => a
+                    .todo(Line::text(
+                        "gea and the server could not agree on a TLS handshake (protocol version or cipher).",
+                    ))
+                    .todo(Line::text("1. see what the server offers:").hang(3))
+                    .todo(Line::text("   ").and_cmd(s_client_command(host)))
+                    .todo(
+                        Line::text(
+                            "2. ask the server administrator to enable TLS 1.2 or 1.3",
+                        )
+                        .hang(3),
+                    ),
             }
         }
 
@@ -2190,17 +2201,15 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "connection refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
-            // Both branches, because they give OPPOSITE advice and the gate below only
-            // guarantees a runnable command for variants it is actually handed.
-            Connect {
-                host: "172.17.0.1".into(),
-                port: 39683,
+            // A refused connection and plain HTTP on a TLS port, because they give OPPOSITE
+            // advice and the gate below only guarantees a runnable command for variants it is
+            // actually handed.
+            Tls {
+                host: "172.17.0.1:39683".into(),
                 cause: "received corrupt message of type InvalidContentType".into(),
-                looks_like_plaintext: true,
-                scheme: "https".into(),
+                problem: TlsProblem::Plaintext,
             },
             // Every other fixture here speaks https, which is exactly why the hardcoded
             // `https://` in the refused-connection advice went unnoticed. This is the case that
@@ -2209,18 +2218,22 @@ mod tests {
                 host: "192.168.1.5".into(),
                 port: 8080,
                 cause: "tcp connect error: Connection refused (os error 111)".into(),
-                looks_like_plaintext: false,
                 scheme: "http".into(),
             },
             Tls {
                 host: "git.example.org".into(),
                 cause: "invalid peer certificate: UnknownIssuer".into(),
-                looks_like_private_ca: true,
+                problem: TlsProblem::UntrustedIssuer,
             },
             Tls {
                 host: "git.example.org".into(),
                 cause: "invalid peer certificate: Expired".into(),
-                looks_like_private_ca: false,
+                problem: TlsProblem::Certificate,
+            },
+            Tls {
+                host: "git.example.org".into(),
+                cause: "received fatal alert: ProtocolVersion".into(),
+                problem: TlsProblem::Handshake,
             },
             Timeout {
                 host: "git.example.org".into(),
@@ -3402,12 +3415,10 @@ mod tests {
     #[test]
     fn snapshot_connect_to_a_plaintext_server() {
         insta::assert_snapshot!(snap(
-            ErrorKind::Connect {
-                host: "172.17.0.1".into(),
-                port: 39683,
+            ErrorKind::Tls {
+                host: "172.17.0.1:39683".into(),
                 cause: "received corrupt message of type InvalidContentType".into(),
-                looks_like_plaintext: true,
-                scheme: "https".into(),
+                problem: TlsProblem::Plaintext,
             },
             RequestCtx {
                 host: Some("172.17.0.1".into()),
@@ -3423,12 +3434,10 @@ mod tests {
     #[test]
     fn a_plaintext_connect_does_not_blame_the_port() {
         let plain = snap(
-            ErrorKind::Connect {
-                host: "172.17.0.1".into(),
-                port: 39683,
+            ErrorKind::Tls {
+                host: "172.17.0.1:39683".into(),
                 cause: "received corrupt message of type InvalidContentType".into(),
-                looks_like_plaintext: true,
-                scheme: "https".into(),
+                problem: TlsProblem::Plaintext,
             },
             RequestCtx::default(),
         );
@@ -3440,7 +3449,6 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "connection refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
             RequestCtx::default(),
@@ -3465,7 +3473,6 @@ mod tests {
                 host: "192.168.1.5".into(),
                 port: 8080,
                 cause: "tcp connect error: Connection refused (os error 111)".into(),
-                looks_like_plaintext: false,
                 scheme: "http".into(),
             },
             RequestCtx::default(),
@@ -3488,7 +3495,6 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "connection refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
             RequestCtx::default(),
@@ -3504,7 +3510,6 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "tcp connect error: Connection refused (os error 111)".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
             RequestCtx {
@@ -3634,7 +3639,7 @@ mod tests {
             ErrorKind::Tls {
                 host: "git.internal.corp".into(),
                 cause: "invalid peer certificate: UnknownIssuer".into(),
-                looks_like_private_ca: true,
+                problem: TlsProblem::UntrustedIssuer,
             },
             RequestCtx {
                 host: Some("git.internal.corp".into()),

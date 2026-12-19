@@ -26,7 +26,7 @@ use http::{HeaderMap, Method, StatusCode};
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
 use crate::config::hosts;
-use crate::error::{Error, ErrorKind, Phase, Result, local_failure};
+use crate::error::{Error, ErrorKind, Phase, Result, TlsProblem, local_failure};
 
 /// A stream of response body chunks.
 ///
@@ -468,21 +468,11 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
         return Error::new(ErrorKind::Dns { host: host.to_owned() });
     }
 
-    // Only a certificate the client refused is `Tls`. Any other handshake failure falls through
-    // to `Connect`, which the retry policy may repeat.
-    if is_trust_failure(&lower) {
-        return Error::new(ErrorKind::Tls {
-            host: host.to_owned(),
-            cause: chain,
-            // `UnknownIssuer` is what rustls reports for a certificate signed by a CA that is
-            // not in the trust store — i.e. the corporate/self-hosted case, which has a
-            // completely different remedy from an expired or mismatched certificate.
-            looks_like_private_ca: lower.contains("unknownissuer")
-                || lower.contains("unknown issuer")
-                || lower.contains("self-signed")
-                || lower.contains("self signed")
-                || lower.contains("unable to get local issuer"),
-        });
+    // A TLS failure that a second attempt would meet again is `Tls`, which is never retried.
+    // A handshake that was only interrupted (cut short, reset, timed out) falls through to
+    // `Connect`, which the retry policy may repeat.
+    if let Some(problem) = tls_problem(&lower) {
+        return Error::new(ErrorKind::Tls { host: host.to_owned(), cause: chain, problem });
     }
 
     if lower.contains("proxy") {
@@ -491,22 +481,18 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
 
     if e.is_connect() || e.is_request() {
         let (h, port) = split_port(host);
-        let looks_like_plaintext = reads_as_plaintext(&chain);
         return Error::new(ErrorKind::Connect {
             host: h,
             port,
             cause: chain,
-            looks_like_plaintext,
             scheme: scheme.to_owned(),
         });
     }
 
-    let looks_like_plaintext = reads_as_plaintext(&chain);
     Error::new(ErrorKind::Connect {
         host: host.to_owned(),
         port: 0,
         cause: chain,
-        looks_like_plaintext,
         scheme: scheme.to_owned(),
     })
 }
@@ -533,10 +519,48 @@ fn is_dns(lower: &str) -> bool {
         || lower.contains("no such host")
 }
 
-/// Whether an error chain (lowercased) is a certificate or trust failure: the one TLS failure
-/// that is the same on every attempt. Any other TLS or handshake failure (a peer that cut the
-/// handshake short, a protocol error, an alert such as `InternalError`) may go differently on the
-/// next attempt, and is a connection failure the retry policy can repeat.
+/// The TLS failure an error chain (lowercased) records, when it is one a second attempt would
+/// meet again: a certificate this machine does not accept, a server answering in plain HTTP, or
+/// two ends that cannot agree on a handshake.
+///
+/// `None` for anything else, including a handshake that was only interrupted (the peer closed
+/// or reset the connection, or it ran out of time) or an alert such as `InternalError`: those
+/// may go differently on the next attempt, and are connection failures the retry policy can
+/// repeat.
+fn tls_problem(lower: &str) -> Option<TlsProblem> {
+    if is_trust_failure(lower) {
+        // `UnknownIssuer` is what rustls reports for a certificate signed by a CA that is not in
+        // the trust store — i.e. the corporate/self-hosted case, which has a completely
+        // different remedy from an expired or mismatched certificate.
+        let private_ca = lower.contains("unknownissuer")
+            || lower.contains("unknown issuer")
+            || lower.contains("self-signed")
+            || lower.contains("self signed")
+            || lower.contains("unable to get local issuer");
+        return Some(if private_ca {
+            TlsProblem::UntrustedIssuer
+        } else {
+            TlsProblem::Certificate
+        });
+    }
+    if reads_as_plaintext(lower) {
+        return Some(TlsProblem::Plaintext);
+    }
+    let refused = [
+        "handshakefailure",
+        "handshake failure",
+        "protocolversion",
+        "protocol version",
+        "peer is incompatible",
+        "peerincompatible",
+        "corrupt message",
+        "no shared cipher",
+        "insufficientsecurity",
+    ];
+    refused.iter().any(|sign| lower.contains(sign)).then_some(TlsProblem::Handshake)
+}
+
+/// Whether an error chain (lowercased) is a certificate or trust failure.
 fn is_trust_failure(lower: &str) -> bool {
     lower.contains("certificate")
         || lower.contains("invalid peer")
@@ -742,17 +766,14 @@ impl FakeTransport {
     }
 }
 
-/// Does this connect failure look like TLS talking to a plain-HTTP server?
+/// Does this error chain (lowercased) look like TLS talking to a plain-HTTP server?
 ///
 /// rustls reports it as `received corrupt message of type InvalidContentType`: it read the first
 /// bytes of an HTTP response where a TLS record should have been. The distinction is worth
 /// drawing because the usual remedy for a failed connect is to check the port, and here the port
 /// is right — it is `https://` that is wrong.
-fn reads_as_plaintext(cause: &str) -> bool {
-    let c = cause.to_ascii_lowercase();
-    c.contains("invalidcontenttype")
-        || c.contains("invalid content type")
-        || (c.contains("corrupt message") && !c.contains("certificate"))
+fn reads_as_plaintext(lower: &str) -> bool {
+    lower.contains("invalidcontenttype") || lower.contains("invalid content type")
 }
 
 impl Transport for FakeTransport {
@@ -915,29 +936,68 @@ mod tests {
     /// server cut short, a protocol error, an alert such as `InternalError`) classified as `Tls`,
     /// which is never retried, so one blip failed an idempotent read a second attempt would have
     /// answered. Only a certificate or trust failure, the same on every attempt, is `Tls`.
+    ///
+    /// And the other way: a handshake the two ends can never agree on (no common protocol
+    /// version, a handshake-failure alert, a reply that is not TLS, plain HTTP on a TLS port)
+    /// was a retried `Connect`, so every attempt met the same refusal and the advice was about
+    /// the network. Those are `Tls`, never retried, with advice about TLS.
     #[test]
-    fn only_a_certificate_failure_is_tls_and_every_other_handshake_failure_is_retried() {
-        let trust = [
-            "invalid peer certificate: unknownissuer",
-            "invalid peer certificate: expired",
-            "tls handshake eof: invalid peer certificate: notvalidforname",
-            "error:0a000086:ssl routines::certificate verify failed: self-signed certificate",
+    fn only_an_interrupted_handshake_is_retried() {
+        use TlsProblem::*;
+        let classes = [
+            ("invalid peer certificate: unknownissuer", Some(UntrustedIssuer)),
+            (
+                "error:0a000086:ssl routines::certificate verify failed: self-signed certificate",
+                Some(UntrustedIssuer),
+            ),
+            ("invalid peer certificate: expired", Some(Certificate)),
+            ("tls handshake eof: invalid peer certificate: notvalidforname", Some(Certificate)),
+            ("received corrupt message of type invalidcontenttype", Some(Plaintext)),
+            ("received fatal alert: handshakefailure", Some(Handshake)),
+            ("received fatal alert: protocolversion", Some(Handshake)),
+            ("tls: peer is incompatible: protocol version", Some(Handshake)),
+            ("peer is incompatible: nocipherSuitesInCommon", Some(Handshake)),
+            ("received corrupt message of type messagetoolarge", Some(Handshake)),
+            ("tls handshake eof", None),
+            (
+                "client error (connect): tls handshake: connection reset by peer (os error 104)",
+                None,
+            ),
+            ("tls: unexpected eof while reading", None),
+            ("connection closed before message completed", None),
+            ("received fatal alert: internalerror", None),
+            ("connection refused (os error 111)", None),
         ];
-        let retried = [
-            "tls handshake eof",
-            "client error (connect): tls handshake: connection reset by peer (os error 104)",
-            "tls: unexpected eof while reading",
-            "received fatal alert: internalerror",
-            "received fatal alert: handshakefailure",
-            "tls: peer is incompatible: protocol version",
-            "connection refused (os error 111)",
-        ];
-        for chain in trust {
-            assert!(is_trust_failure(chain), "{chain}");
+        for (chain, want) in classes {
+            assert_eq!(tls_problem(&chain.to_ascii_lowercase()), want, "{chain}");
         }
-        for chain in retried {
-            assert!(!is_trust_failure(chain), "{chain}");
-        }
+    }
+
+    /// End to end: a server that answers the ClientHello in plain HTTP is a `Tls` failure that
+    /// says so, and the retry policy does not repeat it.
+    #[tokio::test]
+    async fn a_plain_http_server_on_a_tls_port_is_tls_and_not_retried() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut hello = [0u8; 512];
+                let _ = stream.read(&mut hello);
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let t =
+            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("plain");
+        let ErrorKind::Tls { problem, host, .. } = err.kind() else { panic!("{:?}", err.kind()) };
+        assert_eq!(
+            (*problem, host.as_str()),
+            (TlsProblem::Plaintext, &*format!("127.0.0.1:{port}"))
+        );
+        let policy = crate::http::retry::RetryPolicy::default();
+        let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
+        assert!(!decision.is_retry(), "{decision:?}");
     }
 
     /// Bug this prevents: a connection that never finished opening reported as a timeout waiting

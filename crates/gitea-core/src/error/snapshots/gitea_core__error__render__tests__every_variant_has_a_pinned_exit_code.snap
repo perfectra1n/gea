@@ -4,8 +4,9 @@ expression: table
 ---
 Dns                          6
 Connect                      6
+Tls                          6
 Connect                      6
-Connect                      6
+Tls                          6
 Tls                          6
 Tls                          6
 Timeout                      6
