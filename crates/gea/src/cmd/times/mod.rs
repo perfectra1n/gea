@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 use crate::args::duration::{self, WorkDuration};
 use crate::args::{TimeBound, UserArg, YesArg};
-use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::{FieldKind, FieldSpec, Table};
 use crate::runtime::Runtime;
@@ -485,10 +485,12 @@ fn no_results(args: &ListArgs) -> String {
 
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    porcelain::confirm(
-        rt,
-        &format!("Delete tracked-time entry {} on {slug}#{}?", args.id, args.issue),
-        args.yes.given(),
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!(
+            "Delete tracked-time entry {} on {slug}#{}?",
+            args.id, args.issue
+        )),
     )?;
     api.issue()
         .delete_time(&slug.owner, &slug.name, args.issue.get(), args.id.get())
@@ -500,13 +502,12 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
 
 async fn reset(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &ResetArgs) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    porcelain::confirm(
-        rt,
-        &format!(
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!(
             "Delete ALL tracked time on {slug}#{} — every user's entries, not just yours?",
             args.issue
-        ),
-        args.yes.given(),
+        )),
     )?;
     api.issue()
         .reset_time(&slug.owner, &slug.name, args.issue.get())

@@ -165,10 +165,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Delete(a) => {
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("delete deploy key {} from {slug}", a.id),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("delete deploy key {} from {slug}", a.id)),
                 )?;
                 api.repo().delete_key(&slug.owner, &slug.name, a.id.get()).await?;
                 emit.done(&format!("deleted deploy key {}", a.id));

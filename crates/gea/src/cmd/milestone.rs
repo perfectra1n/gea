@@ -276,15 +276,15 @@ async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> 
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
-    cx.confirm(
-        &format!(
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!(
             "Delete milestone {:?} from {} ({} open, {} closed issue(s) lose it)",
             existing.title,
             cx.repo()?,
             existing.open_issues,
             existing.closed_issues
-        ),
-        a.yes.given(),
+        )),
     )?;
     cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
     cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))

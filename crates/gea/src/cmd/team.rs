@@ -417,10 +417,12 @@ fn unit_names(team: &Team) -> String {
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the team {} (id {}) from {}", team.name, team.id, args.org),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "delete the team {} (id {}) from {}",
+            team.name, team.id, args.org
+        )),
     )?;
     api.org().delete_team(team.id.get()).await?;
     support::note(rt.term(), &format!("deleted the team {}", team.name));

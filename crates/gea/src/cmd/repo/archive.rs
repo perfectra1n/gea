@@ -59,7 +59,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, archived: bool
     } else {
         ("Un-archived", format!("Un-archive {slug}?"))
     };
-    support::confirm_question(support::can_prompt(rt), args.yes.given(), &question)?;
+    support::confirm(args.yes, support::Action::Question(&question))?;
 
     // `archived` and nothing else: every other field of `EditRepoOption` stays `None` and is
     // skipped on serialisation, so the two dozen settings nobody mentioned are not rewritten.
@@ -75,7 +75,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, archived: bool
 pub async fn run_delete(rt: &Runtime, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
-    confirm_delete(rt, &slug, args.yes.given())?;
+    confirm_delete(&slug, args.yes)?;
     api.repo().delete(&slug.owner, &slug.name).await?;
     support::note(rt.term(), &format!("Deleted {slug}"));
     Ok(())
@@ -86,15 +86,14 @@ pub async fn run_delete(rt: &Runtime, globals: &GlobalOpts, args: &DeleteArgs) -
 /// A `y/N` prompt is muscle memory and gets a reflexive `y`; typing `owner/name` cannot be done by
 /// reflex, and this is the one command in the group with no undo. `gh repo delete` does the same,
 /// and for the same reason.
-fn confirm_delete(rt: &Runtime, slug: &RepoSlug, yes: bool) -> Result<()> {
+fn confirm_delete(slug: &RepoSlug, yes: YesArg) -> Result<()> {
     support::interact::confirm_typed(
-        support::can_prompt(rt),
         yes,
         &slug.to_string(),
         format!(
             "deleting {slug} cannot be undone, and gea cannot ask you to confirm it ({}); pass \
              --yes",
-            support::interact::why_not_asked_rt(rt)
+            support::interact::why_not_asked(None)
         ),
     )
 }
