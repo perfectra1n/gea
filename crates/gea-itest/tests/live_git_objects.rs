@@ -108,6 +108,21 @@ fn commits_are_listed_viewed_diffed_and_compared() {
     assert_page(inst, &repo, here, &["commit", "list", "-w"]);
     assert_page(inst, &repo, here, &["commit", "view", "feature", "-w"]);
     assert_page(inst, &repo, here, &["commit", "compare", "main...feature", "-w"]);
+
+    // A file in Latin-1: `\xe9` is not UTF-8 on its own. A patch saved with `--output` keeps
+    // that byte, where a decoded one would hold U+FFFD and no longer apply with `git am`.
+    std::fs::write(clone.join("latin1.txt"), b"caf\xe9\n").expect("write a Latin-1 file");
+    git(&clone, &["add", "latin1.txt"]);
+    git(&clone, &["commit", "--quiet", "-m", "Latin-1 file"]);
+    git(&clone, &["push", "--quiet", "origin", "feature"]);
+    let latin1 = git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    let saved = dir.path().join("latin1.patch");
+    let saved_arg = saved.to_string_lossy().into_owned();
+    gea_r(inst, &repo, here, &["commit", "diff", &latin1, "--patch", "--output", &saved_arg])
+        .assert_ok("commit diff --patch --output");
+    let bytes = std::fs::read(&saved).expect("the saved patch");
+    assert!(bytes.windows(5).any(|w| w == b"caf\xe9\n"), "the Latin-1 byte was not kept");
+    assert!(!bytes.windows(3).any(|w| w == "\u{fffd}".as_bytes()), "a byte was replaced");
 }
 
 #[test]
