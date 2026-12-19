@@ -25,6 +25,7 @@ pub mod file;
 pub mod sync;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
@@ -329,9 +330,11 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
         // `join!`, never `try_join!`, and that is the whole point: the owner of a personal
         // repository is a user, and `/orgs/{user}/labels` 404s for one. That is not a failure of
         // `--include-org` — the user asked for organization labels "as well", not "instead" — so
-        // the org arm is *allowed* to fail and is traced and dropped. `try_join!` would abandon
-        // the repository's labels the moment that tolerated 404 arrived and turn a working
-        // command into a hard error.
+        // the org arm is *allowed* to 404, which is traced and dropped. `try_join!` would
+        // abandon the repository's labels the moment that tolerated 404 arrived and turn a
+        // working command into a hard error. Any other failure (a token without the scope, a
+        // 5xx) is the command's: a list silently missing the org's labels would read as an
+        // organization that has none.
         let owner = cx.repo()?.owner.clone();
         let org_scope = LabelScope::Org(owner.clone());
         let (repo, org) =
@@ -342,7 +345,10 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
             repo?.into_iter().map(|l| (scope_word(scope), l)).collect();
         match org {
             Ok(org) => rows.extend(org.into_iter().map(|l| ("org".to_owned(), l))),
-            Err(e) => cx.trace(&format!("--include-org: {owner} has no organization labels ({e})")),
+            Err(e) if e.is_not_found() => {
+                cx.trace(&format!("--include-org: {owner} has no organization labels ({e})"));
+            }
+            Err(e) => return Err(e),
         }
         rows
     } else {
@@ -448,11 +454,12 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
             let names: Vec<String> =
                 hits.iter().map(|l| format!("{:?} (id {})", l.name, l.id)).collect();
             return Err(support::usage(format!(
-                "{scope} already has {} labels called {:?} ignoring case: {}; rename or delete \
-                 one with `gea label edit` or `gea label delete` first",
+                "{scope} already has {} labels matching {:?} ignoring case: {}; rename or \
+                 delete one by id first, with {}",
                 hits.len(),
                 a.name,
-                names.join(", ")
+                names.join(", "),
+                by_id(scope)
             )));
         }
     };
@@ -617,10 +624,19 @@ fn finish(
             let sync::Stopped { report, error } = *stopped;
             // The API error is the answer: a failure to also print what was done (a closed
             // pipe) is said beside it, never in its place.
-            if !report.touched().is_empty()
-                && let Err(write) = emit_report(cx, &report, headline)
-            {
-                support::warn(&format!("the labels written could not be listed either: {write}"));
+            if !report.touched().is_empty() {
+                if let Err(write) = emit_report(cx, &report, headline) {
+                    support::warn(&format!(
+                        "the labels written could not be listed either: {write}"
+                    ));
+                }
+            } else if !cx.emit.machine() {
+                // Nothing written, but what was left alone before the failure is still news:
+                // without it, rows skipped as existing would read as rows never reached.
+                let left = left_alone(&report);
+                if !left.is_empty() {
+                    support::warn(left.trim_end());
+                }
             }
             Err(error)
         }
@@ -644,6 +660,22 @@ fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> Str
         return cx.emit.text(&left);
     }
     cx.emit.one_text(&touched, |_| format!("{}\n{}", headline(touched.len()), left_alone(report)))
+}
+
+/// The `gea raw` commands that rename and delete one of `scope`'s labels by id: the way out
+/// when several labels match one name, since `gea label edit` and `gea label delete` take a name
+/// and so cannot tell two labels of the very same name apart.
+fn by_id(scope: &LabelScope) -> String {
+    let (group, path) = match scope {
+        LabelScope::Repo(slug) => {
+            ("issue", format!("{} {}", shell_word(&slug.owner), shell_word(&slug.name)))
+        }
+        LabelScope::Org(org) => ("org", shell_word(org)),
+    };
+    format!(
+        "`gea raw {group} edit-label {path} <ID> --name <NEW>` or \
+         `gea raw {group} delete-label {path} <ID>`"
+    )
 }
 
 /// The lines naming what a sync left alone, and why.
@@ -854,6 +886,45 @@ mod tests {
             fake.calls().iter().any(|c| c.path == "/api/v1/orgs/perf3ct/labels"),
             "the org scope was never walked: {:?}",
             fake.calls()
+        );
+    }
+
+    /// Bug this prevents: a 403 or 5xx on the organization's labels dropped like the expected
+    /// 404, so the list exited 0 without them and read as an organization with no labels.
+    #[tokio::test]
+    async fn include_org_fails_on_anything_but_a_404() {
+        let fake = Arc::new(label_routes().on(
+            method!("GET"),
+            "/api/v1/orgs/perf3ct/labels",
+            Canned::json(403, r#"{"message":"token does not have the read:organization scope"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::tty(80));
+        let args = ListArgs {
+            scope: ScopeArgs { org: None },
+            limit: None,
+            include_org: true,
+            ..ListArgs::default()
+        };
+        let e = list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 4, "the token lacks the scope: {:?}", e.kind());
+        assert_eq!(text(&buf), "", "no partial list");
+    }
+
+    /// Two labels of the very same name cannot be told apart by `gea label edit` or `delete`, so
+    /// the advice is the by-id commands, for the scope the labels are in.
+    #[test]
+    fn labels_of_one_name_are_renamed_or_deleted_by_id() {
+        assert_eq!(
+            by_id(&LabelScope::Repo(slug())),
+            "`gea raw issue edit-label perf3ct gea <ID> --name <NEW>` or \
+             `gea raw issue delete-label perf3ct gea <ID>`"
+        );
+        assert_eq!(
+            by_id(&LabelScope::Org("my org".to_owned())),
+            "`gea raw org edit-label 'my org' <ID> --name <NEW>` or \
+             `gea raw org delete-label 'my org' <ID>`"
         );
     }
 
