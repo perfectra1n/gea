@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use gitea_core::config::{Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{ErrorKind, Result, TokenSource, WarningFix};
 use gitea_core::http::Connection;
 use gitea_core::types::Scope;
@@ -14,7 +15,7 @@ use super::{web_login, web_password};
 use gitea_model::AccessToken;
 use secrecy::SecretString;
 
-use super::mint::{self, MintScopes, PasswordAsk, Then, TokenName};
+use super::mint::{self, Chosen, MintScopes, PasswordAsk, Then, TokenName};
 use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
@@ -273,20 +274,26 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     let key = &target.key;
     let user = web_password::ask_user(globals.login.as_deref(), target.interactive, "")?;
     let scopes = MintScopes::or_default(&args.scopes);
-    if scopes.defaulted() {
-        // Said even without a terminal: a script that never named scopes should see what its
-        // token can do.
-        support::warn(&format!(
-            "note: no --scope given; the token gets {}",
-            gitea_core::types::scope::join(scopes.as_slice())
-        ));
+    // Said even without a terminal: a script should see what its token can do when that is not
+    // exactly what it named.
+    let shown = gitea_core::types::scope::join(scopes.as_slice());
+    match scopes.how() {
+        Chosen::Defaulted => {
+            support::warn(&format!("note: no --scope given; the token gets {shown}"));
+        }
+        Chosen::WithReadUser => support::warn(&format!(
+            "note: read:user added, which gea needs to check whose token it is; the token gets \
+             {shown}"
+        )),
+        Chosen::AsNamed => {}
     }
     let name =
         args.token_name.clone().unwrap_or_else(|| TokenName::generated(jiff::Timestamp::now()));
     let missing = format!(
         "no password to create a token with: pipe one in (printf '%s' \"$PASS\" | gea auth \
-         login --host {key} --with-password --create-token --login {user}), or run this on a \
-         terminal"
+         login --host {} --with-password --create-token --login {}), or run this on a terminal",
+        shell_word(key.as_str()),
+        shell_word(&user)
     );
     let ask = PasswordAsk { user: &user, may_prompt: target.interactive, missing: &missing };
     let password = mint::password(&ask, Then::Write)?;
@@ -298,7 +305,10 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
         // The token exists on the server whatever happened here; say how to remove it.
         e.with_hint(format!(
             "a token named {name} now exists on {user}'s account; remove it with: gea user \
-             token delete {name} --username {user} --host {key}"
+             token delete {} --username {} --host {}",
+            shell_word(name.as_str()),
+            shell_word(&user),
+            shell_word(key.as_str())
         ))
     })
 }

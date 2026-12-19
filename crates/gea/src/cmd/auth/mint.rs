@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use gitea_core::error::{BasicRefusal, Error, ErrorKind, Result};
 use gitea_core::http::{Auth, Client, Connection, Credentials, Request, RetryPolicy};
-use gitea_core::types::Scope;
+use gitea_core::types::{Access, Scope};
 use gitea_model::{AccessToken, CreateAccessTokenOption};
 use secrecy::{ExposeSecret, SecretString};
 
@@ -83,29 +83,49 @@ pub const DEFAULT_MINT_SCOPES: &[&str] = &[
     "write:user",
 ];
 
-/// The scopes `auth login --create-token` mints: those named, else [`DEFAULT_MINT_SCOPES`].
+/// The scopes `auth login --create-token` mints: those named, else [`DEFAULT_MINT_SCOPES`];
+/// either way with `read:user`, without which the login cannot check whose token it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintScopes {
     scopes: Vec<Scope>,
-    defaulted: bool,
+    how: Chosen,
+}
+
+/// How [`MintScopes`] came to be, which decides what is worth saying about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chosen {
+    /// None were named: [`DEFAULT_MINT_SCOPES`].
+    Defaulted,
+    /// Those named, exactly.
+    AsNamed,
+    /// Those named, plus `read:user`, which none of them grants.
+    WithReadUser,
 }
 
 impl MintScopes {
     pub fn or_default(given: &[Scope]) -> Self {
         if given.is_empty() {
             let scopes = DEFAULT_MINT_SCOPES.iter().copied().map(Scope::from).collect();
-            return Self { scopes, defaulted: true };
+            return Self { scopes, how: Chosen::Defaulted };
         }
-        Self { scopes: given.to_vec(), defaulted: false }
+        // `auth login` checks the token with `GET /user`, which needs `read:user`: a token
+        // without it would be minted, then refused, and left behind on the account.
+        let read_user = Scope::new(Access::Read, "user");
+        if given.iter().any(|s| s.satisfies(&read_user)) {
+            return Self { scopes: given.to_vec(), how: Chosen::AsNamed };
+        }
+        let mut scopes = given.to_vec();
+        scopes.push(read_user);
+        Self { scopes, how: Chosen::WithReadUser }
     }
 
     pub fn as_slice(&self) -> &[Scope] {
         &self.scopes
     }
 
-    /// Whether none were named, so the default applies (and is worth saying).
-    pub fn defaulted(&self) -> bool {
-        self.defaulted
+    /// Whether the scopes are other than those named, so the list is worth saying.
+    pub fn how(&self) -> Chosen {
+        self.how
     }
 }
 
@@ -279,10 +299,21 @@ mod tests {
             DEFAULT_MINT_SCOPES.iter().map(|s| s.trim_start_matches("write:")).collect();
         assert_eq!(defaults, areas);
         assert!(DEFAULT_MINT_SCOPES.iter().all(|s| s.starts_with("write:")));
-        assert!(MintScopes::or_default(&[]).defaulted());
+        assert_eq!(MintScopes::or_default(&[]).how(), Chosen::Defaulted);
         let named = MintScopes::or_default(&[Scope::from("read:user")]);
-        assert!(!named.defaulted());
+        assert_eq!(named.how(), Chosen::AsNamed);
         assert_eq!(named.as_slice(), [Scope::from("read:user")]);
+        let all = MintScopes::or_default(&[Scope::from("write:user"), Scope::from("read:issue")]);
+        assert_eq!(all.how(), Chosen::AsNamed, "write:user grants read:user");
+    }
+
+    /// Bug this prevents: `--create-token --scope write:repository` minting a token, then
+    /// failing to log in with it (`GET /user` needs `read:user`), and leaving it on the account.
+    #[test]
+    fn named_scopes_without_read_user_gain_it() {
+        let scopes = MintScopes::or_default(&[Scope::from("write:repository")]);
+        assert_eq!(scopes.how(), Chosen::WithReadUser);
+        assert_eq!(scopes.as_slice(), [Scope::from("write:repository"), Scope::from("read:user")]);
     }
 
     fn client(t: Arc<FakeTransport>, otp: Option<&str>) -> Client {

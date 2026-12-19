@@ -492,8 +492,9 @@ fn gea_stdin(inst: &gea_itest::Instance, env: &[(&str, &str)], stdin: &str, args
     }
 }
 
-/// `--with-password --create-token`: a password becomes a stored token with exactly the scopes
-/// asked for. The proofs are the server's: the token authenticates as the account (`api /user`),
+/// `--with-password --create-token`: a password becomes a stored token with the scopes asked
+/// for, plus the `read:user` the login needs to check it (asking without it must not leave a
+/// token behind that cannot log in). The proofs are the server's: the token authenticates as the account (`api /user`),
 /// and a write its scopes do not cover is refused with a 403, which no mock could show.
 #[test]
 fn a_password_mints_a_working_scoped_token() {
@@ -530,9 +531,9 @@ fn a_password_mints_a_working_scoped_token() {
         gea_stdin(inst, &env, stdin, &args)
     };
 
-    let first =
-        login(&["--scope", "read:repository", "--scope", "read:user"], &format!("{password}\n"));
+    let first = login(&["--scope", "read:repository"], &format!("{password}\n"));
     first.assert_ok("gea auth login --with-password --create-token");
+    assert!(first.stderr.contains("read:user added"), "{}", first.stderr);
     first.assert_says(&format!("as {name}"));
     first.assert_says("Created token gea-");
     // The token is stored, never printed: no 40-hex-digit word on either stream.
