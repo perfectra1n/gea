@@ -168,6 +168,29 @@ fn auth_status_never_prints_the_token_on_either_stream() {
     assert!(stdout.contains("Token: hidden"), "{stdout}");
 }
 
+/// Bug it prevents: a host saved, by hand, under a name written as a URL with a token in it, that
+/// name printed wherever the host is named, `auth status` first. The name is used without the
+/// credentials, and the one warning about them masks them.
+#[test]
+fn auth_status_never_prints_credentials_saved_in_a_host_name() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let path = dir.path().join("hosts.toml");
+    let named = "http://me:N4m3T0k3n@localhost:1";
+    let text =
+        std::fs::read_to_string(&path).unwrap().replace("\"localhost:1\"", &format!("\"{named}\""));
+    std::fs::write(&path, text).unwrap();
+    for args in [&["auth", "status"][..], &["auth", "status", "--json", "host,login"]] {
+        let out = tty(dir.path()).args(args).output().expect("gea runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains("N4m3T0k3n"), "{args:?}: credentials on stdout:\n{stdout}");
+        assert!(!stderr.contains("N4m3T0k3n"), "{args:?}: credentials on stderr:\n{stderr}");
+        assert!(stdout.contains("localhost:1"), "{args:?}: {stdout}");
+        assert_eq!(stderr.matches("with credentials in its name").count(), 1, "{stderr}");
+    }
+}
+
 /// `--json` must not become a back door around the previous test.
 #[test]
 fn auth_status_json_has_no_token_field_at_all() {

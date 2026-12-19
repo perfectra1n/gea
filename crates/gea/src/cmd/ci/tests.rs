@@ -221,6 +221,29 @@ fn hints_name_the_target_and_carry_an_explicit_repo() {
     assert_eq!(hint("logs", &resolved(Some(url)), &g), format!("gea ci logs {url}"));
 }
 
+/// Bug this prevents: a host saved, by hand, under a name written as a URL with a token in it,
+/// that name pasted into every `--host` a hint carries. The hint names the host without them.
+#[test]
+fn a_hint_never_carries_credentials_saved_in_a_host_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hosts.toml");
+    std::fs::write(
+        &path,
+        "[[hosts]]\nname = \"https://me:N4m3T0k3n@git.example.org\"\n\
+         url = \"https://git.example.org\"\n",
+    )
+    .unwrap();
+    let hosts = gitea_core::config::Hosts::load_at(&path).unwrap();
+    let host = hosts.lookup("git.example.org").unwrap();
+    let r = Resolved { host, ..resolved(Some("main")) };
+    let g = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+    assert_eq!(hint("logs", &r, &g), "gea ci logs main --host git.example.org -R o/r");
+    let runs = [run(1, "ci.yml", "completed", "failure")];
+    let views = red_views(&runs);
+    let out = rendered(&view::verdict(&r, &views, repo_flag(&r, &g, FollowUp::Ci)).unwrap_err());
+    assert!(!out.contains("N4m3T0k3n"), "{out}");
+}
+
 /// Bug this prevents: `gea ci status -R o/r --host other.example` printing `gea ci logs -R o/r`
 /// as its next command and advice, which from anywhere else reaches `o/r` on the default host,
 /// and then `-R other.example/gitea/o/r` for a subpath install, which `-R` reads as the

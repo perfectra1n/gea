@@ -61,6 +61,13 @@ use crate::types::TypedUrl;
 /// first, [`Hosts::resolve`] is how anything typed is matched to a saved host, and
 /// [`Hosts::find`] how anything seen (a remote, git's `host=`) is. Everything kept per host
 /// (credentials, `active`, a `config.toml` section) is kept under the saved name.
+///
+/// **No name holds credentials**, saved or not, so its [`Display`](std::fmt::Display) — what
+/// every message, hint and listing prints a host by — never shows one. A saved name written with
+/// them (`https://me:TOKEN@git.example.org`, by hand: gea never saves one) is used as
+/// [`HostKey::parse`] reads it, `git.example.org` — the name gea used for it, and filed its
+/// credentials under, before saved names were kept as written, so they are still found —
+/// and [`Hosts::load_at`] warns, once, to remove them from the file; any write saves it so.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostKey(String);
 
@@ -104,9 +111,30 @@ impl HostKey {
         Ok(Self(out))
     }
 
-    /// A name as `hosts.toml`, or a `config.toml` section, saves it: kept as written, unread.
+    /// A name as `hosts.toml`, or a `config.toml` section, saves it: kept as written, unread,
+    /// unless it holds credentials ([`HostKey::without_credentials`]).
     pub(crate) fn saved(name: &str) -> Self {
-        Self(name.to_owned())
+        let written = Self(name.to_owned());
+        written.without_credentials().unwrap_or(written)
+    }
+
+    /// The name a saved one written with credentials in it is used under: as [`HostKey::parse`]
+    /// reads it, which leaves them out, or, when it does not read as a host, as written with them
+    /// left out ([`redact::without_credentials`](crate::http::redact::without_credentials),
+    /// masked where no reading can say where they end). `None` for a name without credentials.
+    /// An `@` in a name that does not read as a host counts: no host name has one.
+    fn without_credentials(&self) -> Option<Self> {
+        let has = match TypedUrl::parse(&self.0) {
+            Ok(read) => read.has_credentials(),
+            Err(_) => self.0.contains('@'),
+        };
+        if !has {
+            return None;
+        }
+        Some(
+            Self::parse(&self.0)
+                .unwrap_or_else(|_| Self(crate::http::redact::without_credentials(&self.0))),
+        )
     }
 
     pub fn as_str(&self) -> &str {
@@ -180,6 +208,8 @@ pub enum HostPart {
 }
 
 impl std::fmt::Display for HostKey {
+    /// The one way a host is printed, in a message, a hint or a listing: the name, which never
+    /// holds credentials (see [`HostKey`]).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
@@ -199,14 +229,15 @@ impl Serialize for HostKey {
     }
 }
 
-/// A saved name, read as written: see [`HostKey`]. A hand-edited `name = "https://Git.Example.Org/"`
-/// is still found by `git.example.org`, through [`Hosts::resolve`].
+/// A saved name, as written: see [`HostKey`]. A hand-edited `name = "https://Git.Example.Org/"`
+/// is still found by `git.example.org`, through [`Hosts::resolve`]. Credentials in it are left
+/// out by [`Hosts::load_at`], the one place a name is read from the file, which warns about them.
 fn saved_name<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<HostKey, D::Error> {
-    String::deserialize(d).map(|n| HostKey::saved(&n))
+    String::deserialize(d).map(HostKey)
 }
 
 fn saved_active<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<HostKey>, D::Error> {
-    Option::<String>::deserialize(d).map(|o| o.map(|n| HostKey::saved(&n)))
+    Option::<String>::deserialize(d).map(|o| o.map(HostKey))
 }
 
 /// Splits `host[:port]`, handling bracketed IPv6 literals.
@@ -436,7 +467,7 @@ impl Hosts {
     /// is `gea auth login`, which the [`ErrorKind::NoHostConfigured`] renderer prints.
     pub fn load_at(path: &Path) -> Result<Self> {
         let mut warnings = Vec::new();
-        let data = match std::fs::read_to_string(path) {
+        let mut data = match std::fs::read_to_string(path) {
             Ok(text) => {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
@@ -451,6 +482,25 @@ impl Hosts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
         };
+        // Credentials in a name, saved or `active`: left out, with one warning per name, masked.
+        let mut warned: Vec<HostKey> = Vec::new();
+        let names = data.hosts.iter_mut().map(|h| &mut h.name).chain(data.active.as_mut());
+        for name in names {
+            let Some(clean) = name.without_credentials() else { continue };
+            if !warned.contains(&clean) {
+                warnings.push(
+                    *usage(format!(
+                        "hosts.toml saves the host '{}' with credentials in its name; gea uses it \
+                         as '{clean}'. A token belongs in `gea auth login`: remove them from {}",
+                        crate::http::redact::typed(name.as_str()),
+                        path.display()
+                    ))
+                    .kind,
+                );
+                warned.push(clean.clone());
+            }
+            *name = clean;
+        }
         for h in &data.hosts {
             if let Err(e) = HostKey::parse(h.name.as_str()) {
                 warnings.push(
@@ -926,7 +976,7 @@ impl Hosts {
         match found.next() {
             None => Ok(Some(first)),
             Some(second) => {
-                let named = |h: &HostEntry| crate::http::redact::typed(h.name.as_str());
+                let named = |h: &HostEntry| h.name.to_string();
                 let (a, b) = (named(first), named(second));
                 Err(usage(format!(
                     "hosts.toml has both '{a}' and '{b}' for the same instance; keep either and \
@@ -979,7 +1029,7 @@ impl Hosts {
 /// naming its host and login quoted for a shell, the last login taking the entry with it; for an
 /// entry with no login, the one `gea auth logout --host` that removes it.
 fn logout_every_login(entry: &HostEntry) -> String {
-    let host = shell_word(&crate::http::redact::typed(entry.name.as_str()));
+    let host = shell_word(&entry.name.to_string());
     if entry.logins.is_empty() {
         return format!("`gea auth logout --host {host}`");
     }
@@ -1527,6 +1577,44 @@ mod tests {
             "{said:?}"
         );
         assert!(said[1].ends_with("Remove it with `gea auth logout --host no:host`"), "{said:?}");
+    }
+
+    /// Bug this prevents: a name in `hosts.toml` written as a URL with credentials in it (by
+    /// hand) kept as written, so the token in it was printed wherever the host is named — `auth
+    /// status`, every hint and advice — and filed credentials under a name holding it. Such a name
+    /// is used as the parser reads it, without them (as gea read every saved name before names
+    /// were kept as written, so a credential filed under it then is found), with one warning,
+    /// masked, to remove them from the file; `active` naming it follows it.
+    #[test]
+    fn a_saved_name_with_credentials_in_it_is_used_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = "https://me:s3cr3tT0k@Git.Example.org/";
+        let path = dir.path().join(HOSTS_FILE);
+        let text = format!(
+            "active = \"{named}\"\n\n[[hosts]]\nname = \"{named}\"\n\
+             url = \"https://git.example.org\"\nactive_login = \"me\"\n\
+             [[hosts.logins]]\nuser = \"me\"\n\n\
+             [[hosts]]\nname = \"other.example\"\nurl = \"https://other.example\"\n"
+        );
+        write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let said: Vec<String> =
+            h.take_warnings().into_iter().map(|k| Error::new(k).to_string()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(!said[0].contains("s3cr3tT0k"), "{said:?}");
+        assert!(said[0].contains("as 'git.example.org'"), "{said:?}");
+        assert!(said[0].contains("remove them from"), "{said:?}");
+        assert_eq!(
+            h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(),
+            ["git.example.org", "other.example"]
+        );
+        let env = super::super::MapEnv::new();
+        assert_eq!(h.resolve_host(None, &env).unwrap().as_str(), "git.example.org");
+        assert_eq!(h.lookup("git.example.org").unwrap().as_str(), "git.example.org");
+        assert!(!format!("{h:?}").contains("s3cr3tT0k"));
+        h.save().unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("s3cr3tT0k"), "a write leaves them out: {after}");
     }
 
     /// Bug this prevents: `active` written under another spelling of a saved host (by hand, or
