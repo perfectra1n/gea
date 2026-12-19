@@ -23,7 +23,7 @@ use gitea_core::error::Result;
 use gitea_core::http::encode;
 use gitea_core::types::RepoSlug;
 
-use crate::cmd::support::{self, listing as emit};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -66,9 +66,11 @@ pub struct Args {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `--json` has nothing to select here, and saying so beats printing a URL the user then
     // cannot filter.
-    if emit::discover(globals, emit::Fields::None("`browse` opens a page or prints its address"))? {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Prose("`browse` opens a page or prints its address"))?
+    else {
         return Ok(());
-    }
+    };
     if let Some(t) = &args.target
         && (args.settings
             || args.wiki
@@ -82,12 +84,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         )));
     }
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    support::in_runtime(globals, emit, async |rt, emit| {
         let slug = rt.repo(globals)?.slug.clone();
         let root = format!("{}/{}/{}", rt.client().web_base(), slug.owner, slug.name);
-        let url = build_url(&root, args, &resolve_ref(&rt, args, &slug).await?)?;
-        open_or_print(&rt, &url, args.no_browser)
+        let url = build_url(&root, args, &resolve_ref(rt, args, &slug).await?)?;
+        if args.no_browser {
+            // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
+            return emit.line(&url);
+        }
+        open(rt, &url)
     })
 }
 
@@ -194,20 +199,12 @@ fn looks_like_path(target: Option<&str>) -> bool {
     }
 }
 
-/// Open a URL, or print it.
+/// Open a URL in the browser.
 ///
 /// Shared with `gea run view --web` (and anything else that grows a `-w/--web`) so that the
 /// browser preference — `browser` in the config file, then `$BROWSER`, then the platform's
 /// default handler — is consulted in exactly one place.
-pub(crate) fn open_or_print(rt: &Runtime, url: &str, no_browser: bool) -> Result<()> {
-    use std::io::Write;
-    if no_browser {
-        // stdout, with a newline: this is the command's *result*, meant for `$(…)`.
-        let mut out = crate::output::stdout();
-        writeln!(out, "{url}")?;
-        out.flush()?;
-        return Ok(());
-    }
+pub(crate) fn open(rt: &Runtime, url: &str) -> Result<()> {
     support::note(rt.term(), &format!("opening {url}"));
     let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
     let result = match &browser {
@@ -350,5 +347,15 @@ mod output_contract {
             &["browse", "-n", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(t::transport()), t::checkout));
+    }
+
+    /// Bug this prevents: `-n --output FILE` printing the address on stdout and leaving the file
+    /// alone, unlike every other command's result.
+    #[test]
+    fn the_address_honours_output() {
+        let (printed, saved) =
+            t::printed_and_saved(&["browse", "-n", "42"], &Arc::new(t::transport()), t::checkout);
+        assert_eq!(printed, "https://forge.test/o/r/issues/42\n");
+        assert_eq!(saved, printed);
     }
 }
