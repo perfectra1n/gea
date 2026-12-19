@@ -9,8 +9,11 @@
   // platform states the cross-org dependency instead of leaving it to be inferred.
   // Renovate runs from .github/workflows/renovate.yaml on a schedule, with a token in
   // the RENOVATE_TOKEN secret; see that file for why it is not the hosted Mend app.
-  // Pinned to a release tag, so a change to the shared preset reaches this repo as a
-  // reviewed Renovate PR, not silently on the next run. (This line used to name
+  // Pinned to a release tag, so new preset releases reach this repo as a reviewed
+  // Renovate PR. A tag can still be moved upstream, and a moved tag applies on the
+  // next run unreviewed; this trusts the preset's maintainers not to do that (a
+  // commit SHA would close the gap, but Renovate cannot propose updates to one).
+  // (This line used to name
   // `home-operations/renovate-config`, which does not exist; the preset repo is
   // `renovate-presets`.)
   extends: ["github>home-operations/renovate-presets#12.0.0"],
@@ -32,9 +35,10 @@
   // cut a patch release every week for transitive churn.
   lockFileMaintenance: {
     enabled: true,
-    // Renovate does not apply minimumReleaseAge to lock file maintenance, so a
-    // monthly `cargo update` could pick up a crate published minutes earlier. It is
-    // therefore reviewed by hand (it is left out of the automerge rule below).
+    // Lock file maintenance has no release date, so a release-age wait cannot gate
+    // it: a monthly `cargo update` could pick up a crate published minutes earlier.
+    // It is therefore reviewed by hand (it is left out of the automerge rule below),
+    // and the Cargo release-age rule skips it (see there).
     schedule: ["on the first day of the month"],
     semanticCommitType: "fix",
     semanticCommitScope: "deps",
@@ -85,6 +89,15 @@
       // cannot tell a compromised release from a good one. Three days lets yanks and
       // advisories land before an update can automerge.
       minimumReleaseAge: "3 days",
+    },
+    {
+      // The rule above also matches Cargo lock file maintenance, which has no release
+      // timestamp. Under the default `timestamp-required` behaviour that would hold a
+      // `renovate/stability-days` check pending forever on the monthly PR.
+      description: "Lock file maintenance has no release age to wait for",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["lockFileMaintenance"],
+      minimumReleaseAge: null,
     },
     {
       description: "Cargo minors and patches: one weekly batch",

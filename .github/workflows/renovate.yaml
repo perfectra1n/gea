@@ -83,7 +83,10 @@ jobs:
           # owner, and could not tell a person's commit on a renovate/* branch from
           # its own: it would force-push over a hand-made fix (like the codegen commit
           # a Rust toolchain bump needs) or automerge a person's edit unseen.
-          RENOVATE_GIT_AUTHOR: "Renovate Bot <29139614+renovate[bot]@users.noreply.github.com>"
+          # The address is under the reserved .invalid TLD, so GitHub cannot credit the
+          # commits to any account: not the token's owner, and not Mend's hosted
+          # renovate[bot], which did not make them.
+          RENOVATE_GIT_AUTHOR: "Renovate (gea, self-hosted) <renovate@gea.invalid>"
           RENOVATE_DRY_RUN: ${{ inputs.dry-run && 'lookup' || '' }}
           LOG_LEVEL: ${{ inputs.log-level || 'info' }}
         with:
