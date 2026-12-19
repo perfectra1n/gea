@@ -286,7 +286,12 @@ pub struct DeleteAssetArgs {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
         Cmd::Upload(_) | Cmd::DeleteAsset(_) => gitea_client::fields::FIELDS_ATTACHMENT,
-        _ => gitea_client::fields::FIELDS_RELEASE,
+        Cmd::List(_)
+        | Cmd::Create(_)
+        | Cmd::View(_)
+        | Cmd::Edit(_)
+        | Cmd::Delete(_)
+        | Cmd::Download(_) => gitea_client::fields::FIELDS_RELEASE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());
