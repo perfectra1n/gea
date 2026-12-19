@@ -25,6 +25,7 @@ pub mod auth;
 pub mod block;
 pub mod browse;
 pub mod ci;
+pub mod commit;
 pub mod completion;
 pub mod config;
 pub mod deploy_key;
@@ -118,6 +119,9 @@ pub enum Porcelain {
     /// Gitea Actions runs
     #[command(name = "run")]
     Run(run::Args),
+    /// Commits: list, view, diff, compare, CI status
+    #[command(name = "commit")]
+    Commit(commit::Args),
     /// CI status, logs and reruns for a pull request, branch or commit
     #[command(name = "ci", long_about = ci::LONG_ABOUT)]
     Ci(ci::Args),
@@ -218,6 +222,7 @@ impl Porcelain {
             Self::Project(a) => project::run(globals, a),
             Self::Release(a) => release::run(globals, a),
             Self::Run(a) => run::run(globals, a),
+            Self::Commit(a) => commit::run(globals, a),
             Self::Ci(a) => ci::run(globals, a),
             Self::Workflow(a) => workflow::run(globals, a),
             Self::Secret(a) => secret::run(globals, a),
