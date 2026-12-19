@@ -110,7 +110,10 @@ pub fn write_results(results: &[Value], out: &mut impl Write) -> io::Result<()> 
     for value in results {
         match value {
             Value::String(s) => writeln!(out, "{s}")?,
-            other => writeln!(out, "{}", serde_json::to_string(other).expect("JSON is writable"))?,
+            other => {
+                serde_json::to_writer(&mut *out, other)?;
+                writeln!(out)?;
+            }
         }
     }
     Ok(())
