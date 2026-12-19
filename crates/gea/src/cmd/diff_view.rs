@@ -151,6 +151,54 @@ pub fn sanitize(text: &str, allow: bool) -> String {
     if allow { text.to_owned() } else { crate::output::table::defang_block(text) }
 }
 
+/// A path as git writes it in a diff header, unquoted.
+///
+/// git wraps a path with unusual bytes in double quotes and C-escapes it (`core.quotePath`):
+/// `"caf\303\251.txt"` is `café.txt`, and `\t`, `\n`, `\"`, `\\` are what they say. An unquoted
+/// path is returned as it is. Bytes that do not form UTF-8 are replaced, never dropped.
+pub fn unquote_path(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return raw.to_owned();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('n') => bytes.push(b'\n'),
+            Some('t') => bytes.push(b'\t'),
+            Some('r') => bytes.push(b'\r'),
+            Some('a') => bytes.push(0x07),
+            Some('b') => bytes.push(0x08),
+            Some('f') => bytes.push(0x0c),
+            Some('v') => bytes.push(0x0b),
+            Some(d @ '0'..='7') => {
+                let mut value = d.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    match chars.peek().and_then(|n| n.to_digit(8)) {
+                        Some(next) => {
+                            value = value * 8 + next;
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
+                bytes.push(u8::try_from(value).unwrap_or(u8::MAX));
+            }
+            Some(other) => {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +276,14 @@ mod tests {
         // ...and with colour off there are no escapes at all.
         let plain = render("+added\n", &Term::tty(80), false);
         assert_eq!(plain, "+added\n");
+    }
+
+    /// git's C-quoting, octal UTF-8 bytes included, comes back as the path it names.
+    #[test]
+    fn quoted_paths_are_unquoted() {
+        assert_eq!(unquote_path(r#""caf\303\251.txt""#), "café.txt");
+        assert_eq!(unquote_path(r#""a\tb\"c\\d""#), "a\tb\"c\\d");
+        assert_eq!(unquote_path("plain name.txt"), "plain name.txt");
+        assert_eq!(unquote_path(r#""\377""#), "\u{fffd}", "not UTF-8: replaced, not dropped");
     }
 }

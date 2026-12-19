@@ -136,12 +136,11 @@ fn hunk_start(text: &str) -> Option<(i64, i64)> {
 /// The path of a `---`/`+++` line: `a/src/x.rs` → `src/x.rs`, `/dev/null` → none. git ends a
 /// name containing a space with a tab, and quotes an unusual one.
 fn file_name(raw: &str) -> Option<String> {
-    let raw = raw.trim_end_matches('\t');
-    let raw = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(raw);
+    let raw = crate::cmd::diff_view::unquote_path(raw.trim_end_matches('\t'));
     if raw == "/dev/null" {
         return None;
     }
-    let name = raw.strip_prefix("a/").or_else(|| raw.strip_prefix("b/")).unwrap_or(raw);
+    let name = raw.strip_prefix("a/").or_else(|| raw.strip_prefix("b/")).unwrap_or(&raw);
     Some(name.to_owned())
 }
 
@@ -366,6 +365,14 @@ deleted file mode 100644
         assert_eq!(hunk_start("@@ -1 +0,0 @@"), Some((1, 0)));
         assert_eq!(hunk_start("@@ -12,7 +14,8 @@ fn x"), Some((12, 14)));
         assert_eq!(file_name("b/with space.txt\t").as_deref(), Some("with space.txt"));
+        assert_eq!(file_name("/dev/null"), None);
+    }
+
+    /// A path git C-quoted (octal UTF-8) anchors comments under its real name.
+    #[test]
+    fn c_quoted_paths_are_decoded() {
+        assert_eq!(file_name(r#""b/caf\303\251.txt""#).as_deref(), Some("café.txt"));
+        assert_eq!(file_name("b/plain.txt\t").as_deref(), Some("plain.txt"));
         assert_eq!(file_name("/dev/null"), None);
     }
 }
