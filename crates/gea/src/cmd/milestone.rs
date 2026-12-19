@@ -19,7 +19,7 @@ use gitea_core::types::ids::IssueIndex;
 
 use crate::args::{Deadline, IssueKind, OpenClosed, StateFilter, YesArg};
 use crate::cmd::issue::ops as issue_ops;
-use crate::cmd::issue::shared::{self, Cx, IssuePatch, MilestonePatch};
+use crate::cmd::issue::shared::{self, Cx, IssuePatch, MilestonePatch, Outcome};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
@@ -501,8 +501,8 @@ enum Membership {
 }
 
 /// Put every number in the milestone, or take it out, each checked first. Pull requests are
-/// welcome: a milestone holds both. One already where it was asked to be is a note and no
-/// write. Neither direction asks for `--yes`: each is undone by the other.
+/// welcome: a milestone holds both. One already where it was asked to be is no write, and its
+/// line says so. Neither direction asks for `--yes`: each is undone by the other.
 async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()> {
     let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
     let slug = cx.repo()?.clone();
@@ -520,27 +520,31 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()>
             let inside = issue.milestone.as_ref().is_some_and(|m| m.id == id);
             let n = issue.number;
             let milestone = match (change, inside) {
-                (Membership::Add, true) => {
-                    support::warn(&format!("#{n} is already in milestone {title:?}"));
-                    return Ok(issue);
-                }
-                (Membership::Remove, false) => {
-                    support::warn(&format!("#{n} is not in milestone {title:?}"));
-                    return Ok(issue);
+                (Membership::Add, true) | (Membership::Remove, false) => {
+                    return Ok(Outcome::already(issue));
                 }
                 (Membership::Add, false) => id.get(),
                 // 0 is Gitea's "no milestone".
                 (Membership::Remove, true) => 0,
             };
             let patch = IssuePatch { milestone: Some(milestone), ..IssuePatch::default() };
-            shared::patch_issue(api, &slug, n, &patch).await
+            shared::patch_issue(api, &slug, n, &patch).await.map(Outcome::changed)
         },
-        |issue| match change {
-            Membership::Add => {
-                format!("Added #{} ({}) to milestone {title:?}\n", issue.number, issue.title)
-            }
-            Membership::Remove => {
-                format!("Removed #{} ({}) from milestone {title:?}\n", issue.number, issue.title)
+        |outcome| {
+            let Issue { number, title: name, .. } = &outcome.issue;
+            match (change, outcome.changed) {
+                (Membership::Add, true) => {
+                    format!("Added #{number} ({name}) to milestone {title:?}\n")
+                }
+                (Membership::Add, false) => {
+                    format!("#{number} ({name}) is already in milestone {title:?}\n")
+                }
+                (Membership::Remove, true) => {
+                    format!("Removed #{number} ({name}) from milestone {title:?}\n")
+                }
+                (Membership::Remove, false) => {
+                    format!("#{number} ({name}) is not in milestone {title:?}\n")
+                }
             }
         },
     )
@@ -1020,6 +1024,7 @@ mod output_contract {
                 ]
             );
             assert_eq!(out.lines().count(), 3, "{out}");
+            assert!(out.starts_with("#1 (t1) is already in milestone \"1.0\"\n"), "{out}");
         }
 
         /// Removing sends Gitea's "no milestone" only for an issue that is in this one.
