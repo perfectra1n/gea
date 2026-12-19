@@ -628,11 +628,21 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
     }
     api.package().link_package(&owner, &package.r#type, &package.name, repo).await.map_err(
         |e| {
-            if e.is_not_found() {
+            if gitea_core::dry_run::withheld(&e) {
+                e
+            } else if e.is_not_found() {
                 e.with_hint(format!(
                     "{owner} has no repository {repo:?}, or the package {shown} is gone. List the \
-                     repositories with `gea repo list {}`.",
+                     repositories with `gea{reach} repo list {}`.",
                     word(&owner)
+                ))
+            } else if e.ctx.status == Some(400) {
+                // No version showed a link, yet Gitea refuses a package that has one: it is
+                // linked to a repository the caller cannot see.
+                e.with_hint(format!(
+                    "{shown} is already linked to a repository you cannot see; unlink it first \
+                     with `{}`",
+                    package.command("unlink", &reach, &owner)
                 ))
             } else {
                 e
@@ -657,11 +667,18 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
     )
     .await?;
     // Sent even when no version shows a link: Gitea leaves the repository out of a package it
-    // links to one the caller cannot see, so "no link shown" is not "not linked". Unlinking an
-    // unlinked package is a no-op on the server.
+    // links to one the caller cannot see, so "no link shown" is not "not linked". Gitea refuses
+    // to unlink a package with no link (400), which, when none was shown, is the answer.
     let current = package.linked_to().map(defang_line);
-    api.package().unlink_package(&owner, &package.r#type, &package.name).await?;
     let shown = defang_line(&package.name);
+    match api.package().unlink_package(&owner, &package.r#type, &package.name).await {
+        Ok(()) => {}
+        Err(e) if current.is_none() && e.ctx.status == Some(400) => {
+            support::note(rt.term(), &format!("{shown} is not linked to a repository"));
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
     support::note(
         rt.term(),
         &match current {
@@ -1161,11 +1178,11 @@ async fn upload_failed(
                  write:package scope"
             ))
         }
-        Some(413) => e.with_hint(
+        Some(413) => e.with_hint(format!(
             "the file is larger than the instance allows for the generic registry ([packages] \
-             LIMIT_SIZE_GENERIC in app.ini), or the owner's quota is used up; check `gea quota \
-             status`",
-        ),
+             LIMIT_SIZE_GENERIC in app.ini), or the owner's quota is used up; check `gea{reach} \
+             quota status`"
+        )),
         _ => explain(e, owner),
     }
 }
@@ -2077,7 +2094,8 @@ mod whole_package {
         );
     }
 
-    /// Linking again, or unlinking what has no link, is a note: Gitea would answer 400.
+    /// Linking again is a note with no request; unlinking what shows no link is sent (the link
+    /// may be to a repository the caller cannot see), and Gitea's 400 for "no link" is a note.
     #[test]
     fn a_link_that_is_already_so_sends_nothing() {
         let fake =
@@ -2106,8 +2124,13 @@ mod whole_package {
             t::one_page(VERSIONS),
         );
         // No link shown is not proof of none (Gitea hides a repository the caller cannot see),
-        // so the unlink is sent anyway.
-        let fake = t::on(fake, "POST", "/api/v1/packages/acme/generic/tool/-/unlink", t::empty());
+        // so the unlink is sent anyway; Gitea answers 400 when there is truly none.
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/packages/acme/generic/tool/-/unlink",
+            Canned::json(400, r#"{"message":"invalid argument"}"#),
+        );
         let (result, fake) =
             run(&["package", "unlink", "tool", "--owner", "acme", "--type", "generic"], fake);
         result.unwrap();
@@ -2118,6 +2141,31 @@ mod whole_package {
                 "POST /api/v1/packages/acme/generic/tool/-/unlink"
             ]
         );
+    }
+
+    /// Bug this prevents: a bare 400 when the package is linked to a repository the caller
+    /// cannot see, so no version showed the link.
+    #[test]
+    fn a_hidden_link_is_explained_on_link() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool",
+            t::one_page(VERSIONS),
+        );
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/packages/acme/generic/tool/-/link/thing",
+            Canned::json(400, r#"{"message":"invalid argument"}"#),
+        );
+        let (result, _) = run(
+            &["package", "link", "tool", "thing", "--owner", "acme", "--type", "generic"],
+            fake,
+        );
+        let err = result.unwrap_err();
+        let hint = err.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("cannot see") && hint.contains("gea package unlink tool"), "{hint}");
     }
 
     #[test]
