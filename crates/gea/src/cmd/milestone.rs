@@ -20,6 +20,7 @@ use crate::cmd::issue::shared::{self, Cx, MilestonePatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -251,32 +252,43 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 }
 
 async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
-    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.title).await?;
+    let plan = titled(cx, &a.title).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
     // `title:""`, which Gitea rejects outright.
     let patch = MilestonePatch { state: Some(state), ..MilestonePatch::default() };
-    let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
     let verb = match state {
         OpenClosed::Closed => "Closed",
         OpenClosed::Open => "Reopened",
     };
-    emit(cx, &milestone, verb)
+    plan.run(async |existing| {
+        let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
+        emit(cx, &milestone, verb)
+    })
+    .await
 }
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
-            "Delete milestone {:?} from {} ({} open, {} closed issue(s) lose it)",
-            existing.title,
-            cx.repo()?,
-            existing.open_issues,
-            existing.closed_issues
-        )),
-    )?;
-    cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
-    cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
+    let plan = titled(cx, &a.target.title).await?;
+    let repo = cx.repo()?.to_string();
+    plan.confirm(a.yes, |existing| {
+        format!(
+            "Delete milestone {:?} from {repo} ({} open, {} closed issue(s) lose it)",
+            existing.title, existing.open_issues, existing.closed_issues
+        )
+    })?;
+    plan.run(async |existing| {
+        cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
+        cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
+    })
+    .await
+}
+
+/// Every milestone named, looked up by title before any is changed.
+async fn titled(cx: &Cx, title: &str) -> Result<Plan<Milestone>> {
+    Plan::resolve(&[title], async |title: &&str| {
+        support::resolve::milestone(&cx.api, cx.repo()?, title).await
+    })
+    .await
 }
 
 // -------------------------------------------------------------------------------- issues
