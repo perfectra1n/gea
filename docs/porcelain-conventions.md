@@ -86,7 +86,7 @@ Five global flags change what a command does without the command asking for them
 - **A loop over independent targets may carry on past a withheld write** — check `withheld(&err)`, print nothing for that target, and continue — so the report lists every write the run would have made.
 - **A side effect that is neither HTTP nor `git`** (`config.toml`, the keyring, a file download, a browser) cannot be withheld: add the leaf to `cmd::policy::DRY_RUN_REFUSED` with the reason, and list in its `unless` any flag under which it only reads (`browse -n`, `upgrade --check`). A flag with that kind of effect (`--web`, `--editor`) is refused for every leaf there too, in `cmd::policy::DRY_RUN_REFUSED_FLAGS`; a test requires each entry to name an argument some command really has.
 - Add a `Case` for the leaf in `crates/gea/src/cmd/dry_run_tests/`, or, if it reads, list it in `cmd::policy::READ_ONLY` — which is also what keeps its `--json` its own under `--dry-run`. A read that a flag turns into a write (`notification list --mark-read`) names that flag's id in its entry's `writes_with`, and has a `Case` giving the flag (or refuses a dry run with it). `cmd::policy::Effect::of` is the one classification, `gea api`/`gea web` by method included.
-- Under `--dry-run --json` (or `--jq`) on a write, stdout is the JSON report alone: `main` points stdout at stderr while the command runs. Do not work around it; print as usual.
+- Under `--dry-run --json` (or `--jq`) on a write, stdout is the JSON report alone: `output::stdout()` (and so the output facade) sends the command's own output to stderr while the command runs. Print through the facade or `output::stdout()` as usual; never `println!` or `io::stdout()`, which a source scan refuses.
 
 ## Interaction rules
 
