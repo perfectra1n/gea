@@ -1,0 +1,305 @@
+//! Branch and tag protection rules, named by the pattern they protect.
+//!
+//! Gitea keeps a rule as a glob over branch or tag names: `main`, `release/*`, `v*`. Branch rules
+//! are addressed by that pattern; tag rules only by a database id nobody knows. Both groups let
+//! the user name a rule by what they would type, and this module turns that into the rule:
+//!
+//! * [`RulePattern`] is the pattern a rule is created with. A rule for **one** branch escapes
+//!   the glob metacharacters in its name ([`RulePattern::exactly`]), because Gitea reads every
+//!   rule name as a glob: a rule `feat{a,b}` protects `feata` and `featb`, not `feat{a,b}`.
+//! * [`find`] and [`require`] find an existing rule by the pattern typed, or by the escaped form
+//!   of a branch name, through the one matcher every name lookup uses
+//!   (`support::resolve::pick`), and refuse to guess between two rules with the same pattern.
+//! * [`check_teams`] checks every `ORG/TEAM` of an allow-list before anything is written: only a
+//!   team of the organization that owns the repository can be on one.
+
+use std::fmt;
+use std::str::FromStr;
+
+use gitea_client::Api;
+use gitea_core::error::Result;
+use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::TagProtectionId;
+use gitea_model::{BranchProtection, TagProtection};
+
+use crate::args::{Principal, RefName, Refusal};
+use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
+use crate::cmd::support::usage;
+
+/// The characters Gitea's glob matcher gives a meaning to, which a rule for one exact name has to
+/// escape.
+const GLOB_META: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
+
+/// A protection rule's pattern as Gitea stores it: a glob over branch or tag names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RulePattern(String);
+
+impl RulePattern {
+    /// A glob as typed (`--pattern 'release/*'`, `tag protect 'v*'`), kept verbatim. Empty or
+    /// whitespace-only is refused: it would match nothing, or everything, depending on the server.
+    pub fn glob(raw: &str) -> std::result::Result<Self, Refusal> {
+        if raw.trim().is_empty() {
+            return Err(Refusal::new("the pattern is empty; pass a name or a glob such as 'v*'"));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// The rule for exactly this name: `*?[]{}\` escaped with `\`, so the glob matches the name
+    /// and nothing else.
+    pub fn exactly(name: &RefName) -> Self {
+        Self(escape(name.as_str()))
+    }
+
+    /// The pattern as Gitea stores it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for RulePattern {
+    type Err = Refusal;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Refusal> {
+        Self::glob(raw)
+    }
+}
+
+impl fmt::Display for RulePattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// `name` with every glob metacharacter escaped.
+fn escape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    for c in name.chars() {
+        if GLOB_META.contains(&c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A server-side protection rule, keyed the way its routes address it.
+pub trait Rule {
+    /// What the edit and delete routes take: the rule name (branch) or the id (tag).
+    type Key: Clone + fmt::Display;
+    /// The rule in the words a refusal uses.
+    const NOUN: Noun;
+    /// The pattern the rule protects.
+    fn pattern(&self) -> &str;
+    /// What the edit and delete routes take.
+    fn key(&self) -> Self::Key;
+}
+
+impl Rule for BranchProtection {
+    type Key = String;
+    const NOUN: Noun = Noun {
+        one: "branch protection rule",
+        many: "branch protection rules",
+        called: "for",
+        keys: "patterns",
+    };
+
+    /// `rule_name`. The deprecated `branch_name` is not read: Gitea fills it with the same
+    /// value, and rules made before rule names existed were migrated to one.
+    fn pattern(&self) -> &str {
+        &self.rule_name
+    }
+
+    fn key(&self) -> String {
+        self.pattern().to_owned()
+    }
+}
+
+impl Rule for TagProtection {
+    type Key = TagProtectionId;
+    const NOUN: Noun = Noun {
+        one: "tag protection rule",
+        many: "tag protection rules",
+        called: "for",
+        keys: "patterns",
+    };
+
+    fn pattern(&self) -> &str {
+        &self.name_pattern
+    }
+
+    fn key(&self) -> TagProtectionId {
+        TagProtectionId::new(self.id)
+    }
+}
+
+/// The rule a typed name or pattern means: the rule whose pattern is exactly what was typed,
+/// else the one for exactly that name ([`RulePattern::exactly`]'s escaped form), so `unprotect
+/// 'feat{a,b}'` finds the rule `feat\{a,b\}` that `protect 'feat{a,b}'` made. `None` when there
+/// is neither. Two rules with the same pattern are refused, listing their keys.
+pub fn find<'a, R: Rule>(rules: &'a [R], typed: &str) -> Result<Option<&'a R>> {
+    let escaped = escape(typed);
+    let mut tries = vec![typed];
+    if escaped != typed {
+        tries.push(&escaped);
+    }
+    for name in tries {
+        match resolve::pick(rules, name, |r| r.pattern(), Matching::Exact) {
+            Ok(rule) => return Ok(Some(rule)),
+            Err(Miss::None { .. }) => {}
+            Err(miss @ Miss::Ambiguous { .. }) => {
+                return Err(
+                    miss.into_error(R::NOUN, name, &"this repository", |r| r.key().to_string())
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`find`], with no rule a usage error that names `slug` and lists every pattern it has.
+pub fn require<'a, R: Rule>(rules: &'a [R], typed: &str, slug: &RepoSlug) -> Result<&'a R> {
+    find(rules, typed)?.ok_or_else(|| {
+        Miss::<R>::None { known: rules.iter().map(Rule::pattern).collect() }.into_error(
+            R::NOUN,
+            typed,
+            slug,
+            |r| r.key().to_string(),
+        )
+    })
+}
+
+/// Refuse, before any write, an `ORG/TEAM` that cannot be on an allow-list of `slug`: one of an
+/// organization other than the owner, any team at all when a user owns the repository, or a team
+/// that does not exist. Users are left to the server. No request is made when no team is named.
+pub async fn check_teams(api: &Api, slug: &RepoSlug, principals: &[&Principal]) -> Result<()> {
+    let teams: Vec<_> = principals
+        .iter()
+        .filter_map(|p| match p {
+            Principal::Team(t) => Some(t),
+            Principal::User(_) => None,
+        })
+        .collect();
+    if teams.is_empty() {
+        return Ok(());
+    }
+    if let Some(foreign) = teams.iter().find(|t| !t.org().eq_ignore_ascii_case(&slug.owner)) {
+        return Err(usage(format!(
+            "{foreign} is a team of {}, and only a team of {} can be on {slug}'s allow-lists",
+            foreign.org(),
+            slug.owner
+        )));
+    }
+    if let Err(e) = api.org().get(&slug.owner).await {
+        return Err(if resolve::is_missing(&e) {
+            usage(format!(
+                "{slug} belongs to the user {}, which has no teams; name users instead of \
+                 ORG/TEAM",
+                slug.owner
+            ))
+        } else {
+            e
+        });
+    }
+    for t in teams {
+        resolve::team(api, t.org(), t.team()).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use super::*;
+    use crate::cmd::support::testing;
+
+    fn branch_rule(rule_name: &str) -> BranchProtection {
+        BranchProtection { rule_name: rule_name.to_owned(), ..BranchProtection::default() }
+    }
+
+    fn tag_rule(id: i64, pattern: &str) -> TagProtection {
+        TagProtection { id, name_pattern: pattern.to_owned(), ..TagProtection::default() }
+    }
+
+    fn name(s: &str) -> RefName {
+        s.parse().expect("a valid name")
+    }
+
+    #[test]
+    fn exactly_escapes_glob_metacharacters() {
+        assert_eq!(RulePattern::exactly(&name("feat{a,b}")).as_str(), r"feat\{a,b\}");
+        assert_eq!(escape("feat[1]"), r"feat\[1\]");
+        assert_eq!(escape("a*b?"), r"a\*b\?");
+        assert_eq!(RulePattern::exactly(&name("main")).as_str(), "main");
+        assert!(RulePattern::glob("  ").is_err());
+        assert_eq!(
+            RulePattern::glob("release/*").map(|p| p.to_string()).ok().as_deref(),
+            Some("release/*")
+        );
+    }
+
+    #[test]
+    fn find_prefers_the_exact_pattern_then_the_escaped_form() {
+        let rules = [branch_rule("feat{a,b}"), branch_rule(r"feat\{a,b\}")];
+        // Typed as stored, the glob rule is the one meant.
+        assert_eq!(find(&rules, "feat{a,b}").unwrap().map(Rule::pattern), Some("feat{a,b}"));
+        let only_escaped = [branch_rule(r"feat\{a,b\}")];
+        assert_eq!(
+            find(&only_escaped, "feat{a,b}").unwrap().map(Rule::pattern),
+            Some(r"feat\{a,b\}")
+        );
+        assert!(find(&only_escaped, "main").unwrap().is_none());
+    }
+
+    #[test]
+    fn find_reports_ambiguity_with_every_key() {
+        let rules = [tag_rule(3, "v*"), tag_rule(9, "v*")];
+        let err = find(&rules, "v*").expect_err("two rules for one pattern");
+        assert_eq!(err.exit_code(), 2);
+        let text = err.to_string();
+        assert!(text.contains('3') && text.contains('9'), "{text}");
+    }
+
+    #[test]
+    fn require_misses_list_the_patterns_there_are() {
+        let rules = [tag_rule(3, "v*"), tag_rule(4, "release-*")];
+        let err = require(&rules, "x*", &RepoSlug::new("o", "r")).expect_err("no such rule");
+        assert_eq!(err.exit_code(), 2);
+        insta::assert_snapshot!(err.to_string(), @r#"o/r has no tag protection rule for "x*"; it has: release-*, v*"#);
+    }
+
+    fn principals(list: &[&str]) -> Vec<Principal> {
+        list.iter().map(|s| s.parse().expect(s)).collect()
+    }
+
+    #[tokio::test]
+    async fn check_teams_refuses_another_orgs_team_and_a_user_owned_repo_before_any_write() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/alice",
+            Canned::json(404, r#"{"message":"org does not exist"}"#),
+        ));
+        let api = testing::api(fake.clone());
+        let slug = RepoSlug::new("alice", "r");
+
+        // No team named: nothing to ask.
+        let users = principals(&["bob", "@me"]);
+        check_teams(&api, &slug, &users.iter().collect::<Vec<_>>()).await.unwrap();
+        assert_eq!(fake.call_count(), 0);
+
+        let other = principals(&["acme/release"]);
+        let err = check_teams(&api, &slug, &other.iter().collect::<Vec<_>>()).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("acme"), "{err}");
+        assert_eq!(fake.call_count(), 0, "another org's team is refused without asking");
+
+        let own = principals(&["alice/release"]);
+        let err = check_teams(&api, &slug, &own.iter().collect::<Vec<_>>()).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("belongs to the user alice"), "{err}");
+        assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+    }
+}
