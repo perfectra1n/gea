@@ -45,7 +45,7 @@
       // shipped binary should cut a release; everything else (CI actions, mise tools,
       // the Renovate runner) is a chore.
       description: "Only bumps that change the shipped binary are releasable",
-      matchManagers: ["github-actions", "mise", "regex", "custom.regex"],
+      matchManagers: ["github-actions", "mise", "custom.regex"],
       semanticCommitType: "chore",
     },
     {
