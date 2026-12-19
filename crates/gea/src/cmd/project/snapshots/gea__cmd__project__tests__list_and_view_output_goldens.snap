@@ -7,7 +7,7 @@ TITLE    STATE   ID
 Roadmap  open    3
 Old      closed  4
 == view / human/tty
-Roadmap — 2 columns
+Roadmap — 2 columns, images and text cards
 
 COLUMN  ISSUE  TITLE
 To Do   #42    add the thing
@@ -25,6 +25,6 @@ Done	-	(empty)
 == view / json id,title
 {"id":3,"title":"Roadmap"}
 == list / jq .
-[{"id":3,"title":"Roadmap","closed":false},{"id":4,"title":"Old","closed":true}]
+[{"id":3,"title":"Roadmap","closed":false,"card_type":"images_and_text"},{"id":4,"title":"Old","closed":true,"card_type":"text_only"}]
 == view / jq .
-{"id":3,"title":"Roadmap","columns":[{"id":11,"title":"To Do","color":null,"sorting":11,"default":true,"cards":[{"number":42,"id":942,"title":"add the thing"},{"number":7,"id":907,"title":"x"}]},{"id":12,"title":"Done","color":null,"sorting":12,"default":false,"cards":[]}]}
+{"id":3,"title":"Roadmap","card_type":"images_and_text","columns":[{"id":11,"title":"To Do","color":null,"sorting":11,"default":true,"cards":[{"number":42,"id":942,"title":"add the thing"},{"number":7,"id":907,"title":"x"}]},{"id":12,"title":"Done","color":null,"sorting":12,"default":false,"cards":[]}]}
