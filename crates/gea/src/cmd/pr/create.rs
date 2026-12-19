@@ -244,8 +244,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
     let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
-    // A team that cannot review here is refused before the pull request is opened, and the users
-    // are looked up (`@me` is a request), so a failed lookup opens no pull request.
+    // A team that cannot review here is refused before the editor opens and before anything is
+    // sent, and the users are looked up (`@me` is a request), so a failed lookup opens no pull
+    // request and loses no typed description.
     super::reviewers::check(&api, &slug, &args.reviewer.iter().collect::<Vec<_>>()).await?;
     let reviewers = super::reviewers::options(&api, &args.reviewer).await?;
     let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;

@@ -223,4 +223,15 @@ mod tests {
         assert_eq!(err.exit_code(), 2, "{err}");
         assert_eq!(fake.call_count(), 0, "refused before any request");
     }
+
+    /// Validate first: a team that cannot review is refused before the editor would open, so
+    /// nobody writes a description only to lose it to a usage error.
+    #[test]
+    fn a_bad_team_is_refused_before_the_editor_opens() {
+        let fake = org_repo();
+        let argv = ["pr", "create", "-R", "acme/r", "-e", "-B", "main", "-r", "other/core"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).expect_err("refused");
+        assert!(err.to_string().contains("review pull requests in acme/r"), "{err}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/acme/r/pulls").is_empty());
+    }
 }
