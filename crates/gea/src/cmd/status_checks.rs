@@ -61,7 +61,7 @@ use crate::cmd::run_ref::parse_run_url;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::output::Term;
-use crate::output::table::{Table, defang};
+use crate::output::table::{Table, defang_line};
 use crate::runtime::Runtime;
 
 /// `gh`'s exit code for "the checks have not finished yet".
@@ -246,7 +246,7 @@ fn failed_checks(status: &CombinedStatus) -> Vec<FailedCheck> {
         .statuses
         .iter()
         .filter(|c| tally(c) == Tally::Failed)
-        .map(|c| FailedCheck::new(defang(&display_name(c)), Some(defang(&c.target_url))))
+        .map(|c| FailedCheck::new(defang_line(&display_name(c)), Some(defang_line(&c.target_url))))
         .collect()
 }
 
@@ -256,7 +256,7 @@ fn pending_names(status: &CombinedStatus) -> Vec<String> {
         .statuses
         .iter()
         .filter(|c| tally(c) == Tally::Pending)
-        .map(|c| defang(&display_name(c)))
+        .map(|c| defang_line(&display_name(c)))
         .collect()
 }
 
@@ -272,10 +272,10 @@ pub fn table(status: &CombinedStatus, term: &Term) -> String {
         // Anything holding a token can post a status, so its name and URL are defanged; the
         // state cell is coloured on purpose and is a word this module chose.
         t.row([
-            defang(&display_name(check)),
-            support::render::state_cell(term, defang(&state_word(check))),
+            defang_line(&display_name(check)),
+            support::render::state_cell(term, defang_line(&state_word(check))),
             support::render::ago(check.updated_at.as_ref(), Blank::Empty),
-            defang(&check.target_url),
+            defang_line(&check.target_url),
         ]);
     }
     t.render_to_string()

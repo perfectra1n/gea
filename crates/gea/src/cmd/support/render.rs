@@ -58,7 +58,7 @@ pub const fn yes_no(b: bool, style: YesNo) -> &'static str {
 /// [`crate::output::Table::text_row`] defangs a table row: the detail-view constructor for
 /// untrusted text.
 pub fn fact(key: &str, value: impl AsRef<str>) -> (String, String) {
-    (key.to_owned(), crate::output::table::defang(value.as_ref()))
+    (key.to_owned(), crate::output::table::defang_line(value.as_ref()))
 }
 
 /// `-` for an absent value, so a column never collapses.

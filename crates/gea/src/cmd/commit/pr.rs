@@ -31,19 +31,20 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     // The checkout's objects only say anything about the checkout's repository.
     let local = resolve::from_checkout(&ctx.source).then(|| rt.git());
     let sha = resolve::expand_sha(local, &api, &slug, &a.sha).await?;
-    let pr = api
-        .repo()
-        .get_commit_pull_request(&slug.owner, &slug.name, sha.as_str())
-        .await
-        .map_err(|e| {
-            if resolve::is_missing(&e) {
-                e.retarget_not_found(Resource::PullRequest, &a.sha, Some(&slug)).with_hint(format!(
-                    "no pull request merged this commit; `gea commit view {}` shows it",
-                    a.sha
-                ))
-            } else {
-                e
-            }
-        })?;
+    let pr =
+        api.repo().get_commit_pull_request(&slug.owner, &slug.name, sha.as_str()).await.map_err(
+            |e| {
+                if resolve::is_missing(&e) {
+                    resolve::retarget_missing(e, Resource::PullRequest, &a.sha, &slug).with_hint(
+                        format!(
+                            "no pull request merged this commit; `gea commit view {}` shows it",
+                            a.sha
+                        ),
+                    )
+                } else {
+                    e
+                }
+            },
+        )?;
     emit.one_text(&pr, |term| common::detail(&pr, term, true))
 }
