@@ -14,10 +14,11 @@
 //! | `owner/name` or `host/owner/name` | the repository, named directly — no URL parsing at all |
 //! | `NONE` | stop asking: this checkout has no Gitea repository |
 //!
-//! The middle form is the escape hatch that matters. A remote written through an SSH alias
-//! (`git@work-forge:whatever/thing.git`) cannot be parsed into a host and a slug by anything, and
-//! `set-default` is how such a checkout is made to work at all — which is why the resolver reads
-//! that value *verbatim* rather than looking at the URL again.
+//! The middle form is the escape hatch that matters. A remote whose URL gea cannot place, such as
+//! one written through an SSH alias no `ssh_host` names (`git@work-forge:whatever/thing.git`),
+//! cannot be parsed into a host and a slug, and `set-default` is how such a checkout is made to
+//! work without one — which is why the resolver reads that value *verbatim* rather than looking at
+//! the URL again.
 
 use clap::Args as ClapArgs;
 use gitea_core::Result;
@@ -125,7 +126,7 @@ fn unset(rt: &Runtime) -> Result<()> {
 /// Every remote, with the repository its URL names, best-scoring first.
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
     use gitea_core::context::remote_url;
-    let keys = [rt.host().clone()];
+    let keys = [rt.remote_target()];
     let mut out: Vec<Candidate> = Vec::new();
     for remote in rt.git().remotes()? {
         let url = remote.fetch.clone().or_else(|| remote.push.clone()).unwrap_or_default();

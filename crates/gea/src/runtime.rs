@@ -41,6 +41,7 @@ use std::time::Duration;
 use gitea_core::config::secrets::{CredStore, EnvStore, Grant, Slot};
 use gitea_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use gitea_core::context::git::TrustedRoots;
+use gitea_core::context::remote_url::RemoteTarget;
 use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
 use gitea_core::dry_run::DryRunGit;
 use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
@@ -275,6 +276,14 @@ impl Runtime {
 
     pub fn host(&self) -> &HostKey {
         &self.host
+    }
+
+    /// What a remote URL must match to be on this runtime's host: its key, and its `ssh_host`
+    /// when `hosts.toml` has one. A host reached only through the environment has no alias.
+    pub fn remote_target(&self) -> RemoteTarget<'_> {
+        self.hosts
+            .remote_target(&self.host)
+            .unwrap_or(RemoteTarget { key: &self.host, ssh_host: None })
     }
 
     pub fn term(&self) -> &Term {

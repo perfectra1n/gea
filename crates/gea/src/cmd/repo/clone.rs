@@ -70,7 +70,8 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     // guessed: `-- --bare` and `-- --separate-git-dir` move where a clone lands, and wiring
     // remotes into the wrong directory would be worse than not wiring them at all.
     let protocol = args.protocol.resolve(rt);
-    let url = remote_url(repo, protocol);
+    let ssh_host = rt.remote_target().ssh_host;
+    let url = remote_url(repo, protocol, ssh_host);
     let spec = CloneSpec::new(&url)
         .into_dir(args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name)))
         .with_extra(args.git_args.iter().cloned());
@@ -92,7 +93,7 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     if git.remote_exists(upstream)? {
         support::note(rt.term(), &format!("remote {upstream} already exists; leaving it alone"));
     } else {
-        git.remote_add(upstream, &remote_url(parent, protocol))?;
+        git.remote_add(upstream, &remote_url(parent, protocol, ssh_host))?;
         // `--filter=blob:none` style clones do not want a full upstream fetch, and a `git fetch`
         // that fails must not fail the clone: the remote is configured either way, and the next
         // `git fetch upstream` will report the problem in context. Captured rather than shown,

@@ -39,12 +39,21 @@ pub enum InstanceKey {
     Headers,
     /// Skip certificate verification for this instance.
     Insecure,
+    /// The name the instance goes by in SSH remotes: an `~/.ssh/config` alias, or the SSH host
+    /// when it differs from the web host.
+    SshHost,
 }
 
 impl InstanceKey {
     /// Every instance key, in the order `config list` shows them.
-    pub const ALL: &'static [Self] =
-        &[Self::CaFile, Self::ClientCert, Self::ClientKey, Self::Headers, Self::Insecure];
+    pub const ALL: &'static [Self] = &[
+        Self::CaFile,
+        Self::ClientCert,
+        Self::ClientKey,
+        Self::Headers,
+        Self::Insecure,
+        Self::SshHost,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -53,6 +62,7 @@ impl InstanceKey {
             Self::ClientKey => "client_key",
             Self::Headers => "headers",
             Self::Insecure => "insecure",
+            Self::SshHost => "ssh_host",
         }
     }
 
@@ -93,6 +103,8 @@ pub struct InstanceSettings {
     pub insecure: Insecure,
     #[serde(default, skip_serializing_if = "Headers::is_empty")]
     pub headers: Headers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<SshHost>,
 }
 
 impl InstanceSettings {
@@ -115,6 +127,7 @@ impl InstanceSettings {
             InstanceKey::Headers => (!self.headers.is_empty()).then(|| {
                 self.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
             }),
+            InstanceKey::SshHost => self.ssh_host.as_ref().map(ToString::to_string),
         }
     }
 }
@@ -202,6 +215,117 @@ impl PemPath {
 
     pub fn as_path(&self) -> &Path {
         &self.0
+    }
+}
+
+// ---------------------------------------------------------------------------- SshHost
+
+/// How the instance appears in SSH remotes: `host[:port]`, where `host` may be an
+/// `~/.ssh/config` alias (`work-forge`) that only ssh resolves. Lowercased; no `user@`, no
+/// scheme, no path.
+///
+/// A remote `git@work-forge:o/r.git` then resolves to the host this is set on, and the remotes
+/// gea creates over SSH use it, so they go through the user's ssh_config too. With a port, only
+/// a remote on that port matches; without one, any port does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct SshHost {
+    host: String,
+    port: Option<u16>,
+}
+
+impl SshHost {
+    /// The hostname or alias, lowercased. Bracketed for an IPv6 literal.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// Splits `host[:port]`, keeping an IPv6 literal's brackets. `None` when the port is not a
+    /// number.
+    fn split(s: &str) -> Option<(&str, Option<u16>)> {
+        let (host, port) = match s.strip_prefix('[') {
+            Some(rest) => {
+                let end = rest.find(']')? + 2;
+                let after = &s[end..];
+                let port = match after.strip_prefix(':') {
+                    Some(p) => Some(p),
+                    None if after.is_empty() => None,
+                    None => return None,
+                };
+                (&s[..end], port)
+            }
+            None => match s.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (s, None),
+            },
+        };
+        let port = match port {
+            Some(p) => Some(p.parse().ok()?),
+            None => None,
+        };
+        Some((host, port))
+    }
+}
+
+impl fmt::Display for SshHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.port {
+            Some(p) => write!(f, "{}:{p}", self.host),
+            None => f.write_str(&self.host),
+        }
+    }
+}
+
+impl FromStr for SshHost {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let text = s.trim();
+        let refuse = |why: &str| {
+            usage(format!(
+                "{text:?} is not a valid value for ssh_host: {why}; give the host (or \
+                 ~/.ssh/config alias) as it appears in your SSH remotes, e.g. work-forge or \
+                 ssh.example.org:2222"
+            ))
+        };
+        if text.is_empty() {
+            return Err(refuse("it is empty"));
+        }
+        if text.contains("://") {
+            return Err(refuse("it has a scheme"));
+        }
+        if text.contains('@') {
+            return Err(refuse("it has a user"));
+        }
+        if text.contains('/') || text.chars().any(char::is_whitespace) {
+            return Err(refuse("it has a path or a space"));
+        }
+        match Self::split(text) {
+            Some((host, port)) if !host.is_empty() && host != "[]" => {
+                Ok(Self { host: host.to_ascii_lowercase(), port })
+            }
+            Some(_) => Err(refuse("it has no host")),
+            None => Err(refuse("the port is not a number from 1 to 65535")),
+        }
+    }
+}
+
+/// Lenient, for a value read from `hosts.toml`: what does not parse is kept whole as the host,
+/// so a hand edit cannot stop the file loading (see the module docs). It then matches only a
+/// remote whose host is exactly that text.
+impl From<String> for SshHost {
+    fn from(s: String) -> Self {
+        s.parse().unwrap_or_else(|_| Self { host: s.trim().to_ascii_lowercase(), port: None })
+    }
+}
+
+impl From<SshHost> for String {
+    fn from(h: SshHost) -> Self {
+        h.to_string()
     }
 }
 
@@ -528,6 +652,33 @@ mod tests {
         assert_eq!("true".parse::<Insecure>().unwrap(), Insecure::SkipVerification);
         assert_eq!("FALSE".parse::<Insecure>().unwrap(), Insecure::Verify);
         assert_eq!("yes".parse::<Insecure>().unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn ssh_host_takes_a_host_or_alias_with_an_optional_port() {
+        let h: SshHost = " Work-Forge ".parse().unwrap();
+        assert_eq!((h.host(), h.port()), ("work-forge", None));
+        let h: SshHost = "ssh.example.org:2222".parse().unwrap();
+        assert_eq!((h.host(), h.port()), ("ssh.example.org", Some(2222)));
+        assert_eq!(h.to_string(), "ssh.example.org:2222");
+        let h: SshHost = "[::1]:22".parse().unwrap();
+        assert_eq!((h.host(), h.port()), ("[::1]", Some(22)));
+        for bad in ["", "git@forge", "ssh://forge", "forge/o", "forge:x", "forge:70000", ":22"] {
+            let e = bad.parse::<SshHost>().unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{bad:?}");
+            assert!(e.to_string().contains("ssh_host"), "{bad:?}: {e}");
+        }
+    }
+
+    /// Bug this prevents: a hand-edited `ssh_host` that does not parse making `hosts.toml`
+    /// unloadable, which would lock the user out of the `config unset` that fixes it.
+    #[test]
+    fn a_stored_ssh_host_loads_even_when_it_would_be_refused() {
+        let s: InstanceSettings = toml::from_str("ssh_host = \"git@Forge\"").unwrap();
+        assert_eq!(s.display(InstanceKey::SshHost).as_deref(), Some("git@forge"));
+        let s: InstanceSettings = toml::from_str("ssh_host = \"forge:2222\"").unwrap();
+        assert_eq!(s.ssh_host.as_ref().and_then(SshHost::port), Some(2222));
+        assert_eq!(toml::to_string(&s).unwrap().trim(), "ssh_host = \"forge:2222\"");
     }
 
     #[test]

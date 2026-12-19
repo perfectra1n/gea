@@ -107,7 +107,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     }
     let mut remotes = git.remotes()?;
     remotes.sort_by(by_preference);
-    let keys = hosts.keys();
+    let keys = hosts.remote_targets();
 
     // `gea repo set-default` is the documented escape hatch, so it has to be able to move the
     // host as well as the repository.
@@ -357,8 +357,8 @@ pub fn resolve_repo(
 
         if value == RESOLVED_BASE {
             // This remote *is* the repository, so its URL is authoritative.
-            let keys = hosts.keys();
-            let mut seen_host: Option<String> = None;
+            let keys = hosts.remote_targets();
+            let mut seen_host: Option<RemoteUrl> = None;
             for url in remote.urls() {
                 match remote_url::resolve(url, &keys) {
                     Resolution::Matched { host, slug } => {
@@ -375,17 +375,14 @@ pub fn resolve_repo(
                             },
                         );
                     }
-                    Resolution::UnknownHost { host } => {
-                        seen_host.get_or_insert(host);
+                    Resolution::UnknownHost { url } => {
+                        seen_host.get_or_insert(url);
                     }
                     Resolution::NotARepoPath { .. } | Resolution::Unparseable => continue,
                 }
             }
-            if let Some(host) = seen_host {
-                return Err(Error::new(ErrorKind::RemoteHostUnknown {
-                    remote: remote.name.clone(),
-                    host,
-                }));
+            if let Some(url) = seen_host {
+                return Err(remote_host_unknown(hosts, &remote.name, &url));
             }
             tried.push(Attempt::new(
                 "git config gea-resolved",
@@ -421,9 +418,9 @@ pub fn resolve_repo(
     tried.push(Attempt::new("git config gea-resolved", "not set on any remote"));
 
     // ------------------------------------------------------ 5. and 6. remote-name scoring
-    let keys = hosts.keys();
+    let keys = hosts.remote_targets();
     let mut matched: Vec<(u8, &Remote, &HostKey, RepoSlug)> = Vec::new();
-    let mut unknown: Option<(String, String)> = None;
+    let mut unknown: Option<(&str, RemoteUrl)> = None;
 
     for remote in &ordered {
         for url in remote.urls() {
@@ -432,11 +429,11 @@ pub fn resolve_repo(
                     matched.push((remote_score(&remote.name), remote, host, slug));
                     break;
                 }
-                Resolution::UnknownHost { host } => {
+                Resolution::UnknownHost { url } => {
                     // Remember the first (highest-scoring) unconfigured host, so the error
                     // names the remote the user most likely meant.
                     if unknown.is_none() {
-                        unknown = Some((remote.name.clone(), host));
+                        unknown = Some((&remote.name, url));
                     }
                 }
                 // Skip rather than fail: a local-path remote, or a `file://` mirror, is not
@@ -447,8 +444,8 @@ pub fn resolve_repo(
     }
 
     if matched.is_empty() {
-        if let Some((remote, host)) = unknown {
-            return Err(Error::new(ErrorKind::RemoteHostUnknown { remote, host }));
+        if let Some((remote, url)) = unknown {
+            return Err(remote_host_unknown(hosts, remote, &url));
         }
         tried.push(Attempt::new(
             "git remotes",
@@ -491,6 +488,21 @@ pub fn resolve_repo(
         slug.clone(),
         RepoSource::Remote { remote: remote.name.clone(), score: *score },
     )
+}
+
+/// [`ErrorKind::RemoteHostUnknown`] for `remote`, whose `url` matched no configured host. An
+/// SSH remote with exactly one host configured is most likely an `~/.ssh/config` alias for it,
+/// so the error names that host for the `ssh_host` remedy.
+fn remote_host_unknown(hosts: &Hosts, remote: &str, url: &RemoteUrl) -> Error {
+    let ssh_alias_for = match hosts.hosts() {
+        [only] if url.is_ssh_like() => Some(only.name.to_string()),
+        _ => None,
+    };
+    Error::new(ErrorKind::RemoteHostUnknown {
+        remote: remote.to_owned(),
+        host: url.authority(),
+        ssh_alias_for,
+    })
 }
 
 /// An explicit `--host`/env preference if there is one, otherwise the host a remote's URL named.
@@ -555,7 +567,7 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MapEnv;
+    use crate::config::{InstanceKey, MapEnv};
 
     fn hosts_with(inputs: &[&str]) -> Hosts {
         let mut h = Hosts::empty_at(std::path::Path::new("/nonexistent/hosts.toml"));
@@ -702,9 +714,10 @@ mod tests {
         let hosts = hosts_with(&["git.example.org"]);
         let err = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
         match &*err.kind {
-            ErrorKind::RemoteHostUnknown { remote, host } => {
+            ErrorKind::RemoteHostUnknown { remote, host, ssh_alias_for } => {
                 assert_eq!(remote, "origin");
                 assert_eq!(host, "other.example");
+                assert_eq!(ssh_alias_for, &None, "an HTTPS remote is no SSH alias");
             }
             other => panic!("wrong kind: {other:?}"),
         }
@@ -1088,6 +1101,44 @@ mod tests {
         assert_eq!(
             host_from_remotes(&hosts, &git).unwrap().map(|h| h.to_string()),
             Some("code.example".to_owned())
+        );
+    }
+
+    /// An SSH remote on an `~/.ssh/config` alias picks the host whose `ssh_host` names it, and
+    /// the whole resolution agrees.
+    #[test]
+    fn host_from_remotes_uses_ssh_host() {
+        let mut hosts = hosts_with(&["code.example", "other.example"]);
+        let git = FakeGit::repo().with_remote("origin", "git@work-forge:them/proj.git");
+        assert_eq!(host_from_remotes(&hosts, &git).unwrap(), None, "unnamed, no opinion");
+
+        let other = HostKey::parse("other.example").unwrap();
+        let cwd = std::path::Path::new("/");
+        hosts.instance_set(&other, InstanceKey::SshHost, "work-forge", cwd).unwrap();
+        assert_eq!(host_from_remotes(&hosts, &git).unwrap(), Some(other.clone()));
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+        assert_eq!((ctx.host, ctx.slug.to_string()), (other, "them/proj".to_owned()));
+    }
+
+    /// With one host configured, an SSH remote nobody named is most likely an alias for it, and
+    /// the error says which host to name it on. An HTTPS remote is not.
+    #[test]
+    fn an_unknown_ssh_host_with_one_configured_host_names_it() {
+        let hosts = hosts_with(&["code.example"]);
+        let git = FakeGit::repo().with_remote("origin", "git@work-forge:them/proj.git");
+        let err = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        match &*err.kind {
+            ErrorKind::RemoteHostUnknown { host, ssh_alias_for, .. } => {
+                assert_eq!(host, "work-forge");
+                assert_eq!(ssh_alias_for.as_deref(), Some("code.example"));
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+        let two = hosts_with(&["code.example", "other.example"]);
+        let err = resolve(&git, &two, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        assert!(
+            matches!(&*err.kind, ErrorKind::RemoteHostUnknown { ssh_alias_for: None, .. }),
+            "{err:?}"
         );
     }
 

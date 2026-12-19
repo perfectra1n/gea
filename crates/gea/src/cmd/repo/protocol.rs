@@ -6,7 +6,8 @@
 //! can forget the preference — `repo create --clone` once did.
 
 use clap::Args as ClapArgs;
-use gitea_core::config::GitProtocol;
+use gitea_core::config::{GitProtocol, SshHost};
+use gitea_core::context::remote_url::with_ssh_host;
 use gitea_model::Repository;
 
 use crate::runtime::Runtime;
@@ -42,14 +43,22 @@ impl ProtocolArgs {
 /// The URL a remote for `repo` should carry.
 ///
 /// SSH falls back to HTTPS when the instance advertises no `ssh_url` (SSH disabled): cloning ""
-/// would fail with a baffling message instead.
+/// would fail with a baffling message instead. With the host's `ssh_host` set, the SSH URL goes
+/// by that name (`git@work-forge:o/r.git`), so it reaches the instance through the user's
+/// `~/.ssh/config` and resolves back to the host.
 ///
 /// Whatever this returns is still subject to the user's `url.<base>.insteadOf` rules, because gea
 /// shells out to `git`; so an instance whose API advertises an unreachable URL still works for
 /// anyone who has the rewrite rule their colleagues have.
-pub(crate) fn remote_url(repo: &Repository, protocol: GitProtocol) -> String {
+pub(crate) fn remote_url(
+    repo: &Repository,
+    protocol: GitProtocol,
+    ssh_host: Option<&SshHost>,
+) -> String {
     match protocol {
-        GitProtocol::Ssh if !repo.ssh_url.is_empty() => repo.ssh_url.clone(),
+        GitProtocol::Ssh if !repo.ssh_url.is_empty() => ssh_host
+            .and_then(|alias| with_ssh_host(&repo.ssh_url, alias))
+            .unwrap_or_else(|| repo.ssh_url.clone()),
         GitProtocol::Ssh | GitProtocol::Https => repo.clone_url.clone(),
     }
 }
@@ -84,13 +93,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = gitea_core::config::Config::empty_at(dir.path());
         config.set(None, "git_protocol", "ssh").unwrap();
-        config
-            .set(
-                Some(&gitea_core::config::HostKey::parse("git.example.org").unwrap()),
-                "git_protocol",
-                "https",
-            )
-            .unwrap();
+        let host = gitea_core::config::HostKey::parse("git.example.org").unwrap();
+        config.set(Some(&host), "git_protocol", "https").unwrap();
         let pref = |host: &str| config.git_protocol(Some(host));
 
         let none = flags(&[]).unwrap();
@@ -107,12 +111,33 @@ mod tests {
     #[test]
     fn ssh_without_ssh_url_falls_back() {
         assert_eq!(
-            remote_url(&repo(), GitProtocol::Https),
+            remote_url(&repo(), GitProtocol::Https, None),
             "https://git.example.org/them/proj.git"
         );
-        assert_eq!(remote_url(&repo(), GitProtocol::Ssh), "git@git.example.org:them/proj.git");
+        assert_eq!(
+            remote_url(&repo(), GitProtocol::Ssh, None),
+            "git@git.example.org:them/proj.git"
+        );
         // An instance with SSH disabled sends an empty `ssh_url`.
         let no_ssh = Repository { ssh_url: String::new(), ..repo() };
-        assert_eq!(remote_url(&no_ssh, GitProtocol::Ssh), "https://git.example.org/them/proj.git");
+        let alias: SshHost = "work-forge".parse().unwrap();
+        assert_eq!(
+            remote_url(&no_ssh, GitProtocol::Ssh, Some(&alias)),
+            "https://git.example.org/them/proj.git"
+        );
+    }
+
+    #[test]
+    fn ssh_host_rewrites_the_ssh_url_authority() {
+        let alias: SshHost = "work-forge".parse().unwrap();
+        assert_eq!(
+            remote_url(&repo(), GitProtocol::Ssh, Some(&alias)),
+            "git@work-forge:them/proj.git"
+        );
+        // HTTPS is untouched: ssh_host names the instance in SSH remotes only.
+        assert_eq!(
+            remote_url(&repo(), GitProtocol::Https, Some(&alias)),
+            "https://git.example.org/them/proj.git"
+        );
     }
 }

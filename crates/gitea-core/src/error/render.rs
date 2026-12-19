@@ -469,7 +469,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         NotAGitRepo => "not in a Git checkout; specify a repository with -R".to_owned(),
         RepoNotResolved { .. } => "could not determine the repository".to_owned(),
         AmbiguousRemote { .. } => "multiple Git remotes match; select a repository".to_owned(),
-        RemoteHostUnknown { remote, host } => {
+        RemoteHostUnknown { remote, host, .. } => {
             format!("remote {remote} uses unconfigured host {host}")
         }
 
@@ -1994,14 +1994,25 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (choose for one command)"))
         }
 
-        RemoteHostUnknown { remote, host } => a
+        RemoteHostUnknown { remote, host, ssh_alias_for: Some(configured) } => a
+            .fact("remote", remote)
+            .fact("host", host)
+            .todo(Line::text("name the SSH alias, log in to the remote host, or select another repository."))
+            .todo(
+                Line::step(1, format!("gea config set ssh_host {host} --host {configured}"))
+                    .and_text(format!("  (if {host} is an SSH alias for {configured})")),
+            )
+            .todo(Line::step(2, format!("gea auth login --host {host}")))
+            .todo(Line::step(3, "gea repo set-default").and_text("  (select a repository explicitly)"))
+            .todo(Line::note("~/.ssh/config is not read; ssh_host names an alias for gea.")),
+        RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
             .fact("remote", remote)
             .fact("host", host)
             .todo(Line::text("log in to the remote host, or select another repository."))
             .todo(Line::step(1, format!("gea auth login --host {host}")))
             .todo(Line::step(2, "gea repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note(
-                "SSH Host aliases are not supported. Use gea repo set-default instead.",
+                "An SSH Host alias resolves once named: gea config set ssh_host ALIAS --host HOST.",
             )),
 
         // --------------------------------------------------------------- API semantics
@@ -3368,7 +3379,16 @@ mod tests {
                     },
                 ],
             },
-            RemoteHostUnknown { remote: "origin".into(), host: "work-forge".into() },
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: None,
+            },
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
             RepoNotFound {
                 slug: "perf3ct/gea".into(),
                 host: "git.example.org".into(),
@@ -3775,6 +3795,24 @@ mod tests {
         assert_eq!(installer_command(None, None, false), format!("curl -fsSL {INSTALL_SH} | sh"));
         let win = installer_command(Some("v0.3.4"), None, true);
         assert_eq!(win, format!("$env:GEA_VERSION='v0.3.4'; irm {INSTALL_PS1} | iex"));
+    }
+
+    /// With one host configured, an unknown SSH host is most likely an alias for it, and the
+    /// first remedy is the line that names it.
+    #[test]
+    fn remote_host_unknown_suggests_ssh_host_with_one_host() {
+        let text = snap(
+            ErrorKind::RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
+            RequestCtx::default(),
+        );
+        let ssh_host = text.find("gea config set ssh_host work-forge --host git.example.org");
+        let set_default = text.find("gea repo set-default");
+        assert!(ssh_host.is_some() && ssh_host < set_default, "{text}");
+        insta::assert_snapshot!(text);
     }
 
     #[test]

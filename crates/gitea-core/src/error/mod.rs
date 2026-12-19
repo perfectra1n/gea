@@ -1017,6 +1017,9 @@ pub enum ErrorKind {
     RemoteHostUnknown {
         remote: String,
         host: String,
+        /// The one configured host, when the remote is SSH and only one host is configured:
+        /// `host` is then likely an `~/.ssh/config` alias for it, which `ssh_host` can name.
+        ssh_alias_for: Option<String>,
     },
 
     // ------------------------------------------------------------ API semantics

@@ -246,7 +246,7 @@ For repository-related 404 responses, `gea` checks whether the repository is acc
 
 ## Limitations
 
-- SSH `Host` aliases from `~/.ssh/config` are not resolved. Use `gea repo set-default` to select the repository instead.
+- `~/.ssh/config` is not read, so an SSH `Host` alias in a remote (`git@work-forge:o/r.git`) resolves only once the instance's `ssh_host` names it: `gea config set ssh_host work-forge --host git.example.org`. `gea repo set-default` also selects the repository without parsing the remote.
 - No third-party extension commands or TUI.
 - No translated messages.
 - No persistent cache of GET responses. Instance capabilities are cached for the current process.
