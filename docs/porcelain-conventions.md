@@ -95,6 +95,9 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Any revision (`HEAD~2`, a branch, a short or whole SHA) as a whole commit id | `commit::target::revision(git, api, slug, &RevArg)` (local `git` only when `from_checkout`) |
 | An Actions run positional | `run::run_ref::RunRef` (id, `#number`, URL), optional where a picker makes sense: `run::pick::run_or_pick(rt, api, slug, given, Pickable::…)` |
 | Job logs | flatten `run::LogShape` (`--timestamps`, `--tail`); `log_shape::shape(log, &how, &steps)`, `log_shape::for_terminal(term, text)` before printing; tail a running job with `run::follow::follow_jobs` (the one log-polling loop) |
+| An Actions runner by id or name, at a scope | flatten `runner::ScopeArgs` (`--org`, `--user`, `--admin`); `runner::Runners { api, scope }` for every route, `Runners::resolve(&RunnerRef)` |
+| A workflow by file, path or display name | `workflow::resolve_file(api, slug, given, ref)`; `workflow::looks_like_file` to pass a file through unresolved |
+| Secrets or variables from a dotenv file | `args::parse_dotenv`; `secret::read_env_file(file)` (every name checked first) and `secret::set_each(pairs, set)` |
 | Files written to disk | flatten `support::download::Destination` (`-D`, `-O`, `--clobber`, `--skip-existing`); `file_for(name)` + `check_dest`, `write_stream`, `extract_zip`, `report_written`; refuse the leaf under `--dry-run` in `cmd::policy::DRY_RUN_REFUSED` |
 | A branch, tag or commit to resolve on the server | `args::RevArg` (not classified locally); a new branch or tag name: `args::RefName` (`git check-ref-format`) |
 | A user or a team in an allow-list or a review request | `args::Principal` (`USER` \| `ORG/TEAM`, `@me` included); `Principal::split`; `protection::check_teams` before any write; `protection::AllowListEdit::resolve(api, set_edit)` then `.apply(users, teams)` |

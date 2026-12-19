@@ -725,3 +725,57 @@ fn run_list_filters_are_applied_by_the_server_rather_than_by_the_client() {
     assert_eq!(hit, serde_json::json!([{ "id": id }]), "--commit did not select its own run");
     // The run is left queued: the API cannot cancel it, and an unfinished run cannot be deleted.
 }
+
+/// Bug this prevents: `--env-file` setting some names and not others, a value reaching the
+/// terminal, and `secret set`/`variable set` without `-d` clearing the description Gitea had
+/// (Gitea replaces it with whatever the request carries, nothing included).
+#[test]
+fn secrets_and_variables_take_descriptions_and_env_files() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create_initialized(inst, "env-file");
+    if !actions_or_skip(inst, &repo, "secret and variable env files") {
+        return;
+    }
+    cover!(
+        porcelain: ["secret set", "secret list", "variable set", "variable view"],
+        hits: ["updateRepoSecret", "repoListActionsSecrets", "getRepoVariable", "updateRepoVariable"],
+    );
+    let slug = repo.slug();
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let env = dir.path().join("ci.env");
+    std::fs::write(&env, "# for CI\nDEPLOY_KEY=k-123\nexport REGION=\"eu west\"\n")
+        .expect("write the env file");
+    let env = env.display().to_string();
+
+    let set = inst.gea(["secret", "set", "--env-file", &env, "-d", "from a file", "-R", &slug]);
+    set.assert_ok("secret set --env-file");
+    assert!(!set.stdout.contains("k-123") && !set.stderr.contains("k-123"), "a value was echoed");
+    let listed = inst
+        .gea(["secret", "list", "--json", "name,description", "-R", &slug])
+        .assert_ok("secret list")
+        .json();
+    for name in ["DEPLOY_KEY", "REGION"] {
+        let found = listed.as_array().and_then(|a| a.iter().find(|s| s["name"] == name));
+        assert_eq!(found.map(|s| &s["description"]), Some(&"from a file".into()), "{listed}");
+    }
+    inst.gea(["secret", "set", "DEPLOY_KEY", "-b", "k-456", "-R", &slug]).assert_ok("set again");
+    let listed = inst
+        .gea(["secret", "list", "--json", "name,description", "-R", &slug])
+        .assert_ok("secret list")
+        .json();
+    let kept = listed.as_array().and_then(|a| a.iter().find(|s| s["name"] == "DEPLOY_KEY"));
+    assert_eq!(kept.map(|s| &s["description"]), Some(&"from a file".into()), "{listed}");
+
+    inst.gea(["variable", "set", "STAGE", "one", "-d", "the stage", "-R", &slug])
+        .assert_ok("variable set -d");
+    inst.gea(["variable", "set", "STAGE", "two", "-R", &slug]).assert_ok("variable set again");
+    let viewed = inst.gea(["variable", "view", "STAGE", "--json", "data,description", "-R", &slug]);
+    let viewed = viewed.assert_ok("variable view").json();
+    assert_eq!(viewed, serde_json::json!({"data": "two", "description": "the stage"}));
+
+    let reserved = dir.path().join("bad.env");
+    std::fs::write(&reserved, "GITEA_TOKEN=x\n").expect("write");
+    inst.gea(["variable", "set", "--env-file", &reserved.display().to_string(), "-R", &slug])
+        .assert_code(USAGE, "a reserved name in --env-file")
+        .assert_says("reserved");
+}
