@@ -109,12 +109,19 @@ impl Scope {
         let host = rt.host().to_string();
         let Some(owner) = owner else {
             let repo = rt.repo(globals)?;
-            return Ok(Self::Repo {
-                owner: repo.slug.owner.clone(),
-                repo: repo.slug.name.clone(),
-                host,
-            });
+            return Ok(Self::of_repo(&repo.slug, &host));
         };
+        Self::of_owner(api, owner, &host).await
+    }
+
+    /// A repository's own boards, on `host` as saved.
+    pub fn of_repo(slug: &RepoSlug, host: &str) -> Self {
+        Self::Repo { owner: slug.owner.clone(), repo: slug.name.clone(), host: host.to_owned() }
+    }
+
+    /// The boards of `owner`: an organization's, yours, or another user's (read-only).
+    pub async fn of_owner(api: &Api, owner: &str, host: &str) -> Result<Self> {
+        let host = host.to_owned();
         match api.org().get(owner).await {
             Ok(_) => return Ok(Self::Org { name: owner.to_owned(), host }),
             Err(e) if is_not_found(&e) => {}
@@ -456,19 +463,7 @@ pub async fn add_card(
     )
 }
 
-/// Move an issue that is already on a board into another of its columns.
-pub async fn move_card(
-    api: &Api,
-    scope: &Scope,
-    id: ProjectId,
-    column: ColumnId,
-    issue: IssueId,
-) -> Result<()> {
-    let body = MoveProjectIssueOption { column_id: column.get(), sorting: None };
-    at!(api, scope, move_project_issue / current_move_project_issue(id.get(), issue.get(), &body))
-}
-
-/// Take an issue off a board: out of `column`, which must be the one holding it.
+/// Take an issue off a board: out of `column`, the one holding it.
 pub async fn remove_card(
     api: &Api,
     scope: &Scope,
@@ -485,9 +480,73 @@ pub async fn remove_card(
     )
 }
 
-/// The column of `board` that holds `issue`, if it is on the board.
+/// The column of `board` that holds `issue`, if any.
 pub fn column_holding(board: &Board, issue: IssueId) -> Option<ColumnId> {
     board.columns.iter().find(|c| c.cards.iter().any(|card| card.id == issue)).map(|c| c.id)
+}
+
+/// The boards an issue in a repository can join: the repository's own, and its owner's (an
+/// organization's or a user's), read once for any number of titles.
+#[derive(Debug)]
+pub struct IssueBoards {
+    slug: RepoSlug,
+    repo: (Scope, Vec<ProjectRef>),
+    owner: (Scope, Vec<ProjectRef>),
+}
+
+impl IssueBoards {
+    /// Read both listings, closed boards included.
+    pub async fn of(api: &Api, slug: &RepoSlug) -> Result<Self> {
+        // The instance the command talks to, for the `--host` a suggested command carries.
+        let host = crate::session::instance().unwrap_or_default();
+        let repo = Scope::of_repo(slug, &host);
+        let owner = Scope::of_owner(api, &slug.owner, &host).await?;
+        let (in_repo, in_owner) =
+            futures::join!(list(api, &repo, StateFilter::All), list(api, &owner, StateFilter::All));
+        Ok(Self { slug: slug.clone(), repo: (repo, in_repo?), owner: (owner, in_owner?) })
+    }
+
+    /// The board called `title`: the repository's or the owner's. A title on both is ambiguous,
+    /// and refused with both listed, rather than guessed.
+    pub fn find(&self, title: &str) -> Result<(Scope, ProjectRef)> {
+        let titled = |boards: &[ProjectRef]| -> Result<Option<ProjectRef>> {
+            match pick(boards, title, |p| p.title.as_str(), Matching::Exact) {
+                Ok(hit) => Ok(Some(hit.clone())),
+                Err(Miss::None { .. }) => Ok(None),
+                Err(Miss::Ambiguous { hits }) => Err(usage(format!(
+                    "{} boards are called {title:?} (ids {}); rename one",
+                    hits.len(),
+                    hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+                ))),
+            }
+        };
+        let slug = &self.slug;
+        match (titled(&self.repo.1)?, titled(&self.owner.1)?) {
+            (Some(board), None) => Ok((self.repo.0.clone(), board)),
+            (None, Some(board)) => Ok((self.owner.0.clone(), board)),
+            (Some(here), Some(there)) => Err(usage(format!(
+                "{title:?} is a board of {slug} (id {}) and of {} (id {}); rename one",
+                here.id, slug.owner, there.id
+            ))),
+            (None, None) => Err(not_found(&format!(
+                "neither {slug} nor {} has a board called {title:?}; `gea project list` lists \
+                 them",
+                slug.owner
+            ))),
+        }
+    }
+}
+
+/// Move an issue that is already on a board into another of its columns.
+pub async fn move_card(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    column: ColumnId,
+    issue: IssueId,
+) -> Result<()> {
+    let body = MoveProjectIssueOption { column_id: column.get(), sorting: None };
+    at!(api, scope, move_project_issue / current_move_project_issue(id.get(), issue.get(), &body))
 }
 
 /// The column an issue lands in when none is named: the board's default, as in the web UI.

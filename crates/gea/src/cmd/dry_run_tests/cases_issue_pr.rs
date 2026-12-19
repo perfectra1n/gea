@@ -68,6 +68,21 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["issue", "edit", "4", "-R", "o/r", "--add-project", "Roadmap"],
+        reads: &[
+            ("/api/v1/repos/o/r/issues/4", ISSUE),
+            ("/api/v1/orgs/o", r#"{"username":"o"}"#),
+            ("/api/v1/repos/o/r/projects", r#"[{"id":3,"title":"Roadmap","state":"open"}]"#),
+            ("/api/v1/orgs/o/projects", "[]"),
+            (
+                "/api/v1/repos/o/r/projects/3/columns",
+                r#"[{"id":30,"title":"Todo","default":true}]"#,
+            ),
+            ("/api/v1/repos/o/r/projects/3/columns/30/issues", "[]"),
+        ],
+        git: checkout,
+    },
+    Case {
         argv: &["issue", "edit", "4", "-R", "o/r", "--deadline", "2026-12-31"],
         reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
         git: checkout,
