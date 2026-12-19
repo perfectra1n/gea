@@ -45,8 +45,8 @@ use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_r
 use gitea_core::dry_run::DryRunGit;
 use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use gitea_core::http::{
-    Auth, Client, ClientBuilder, Connection, ConnectionSpec, Credentials as HttpCredentials,
-    InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
+    Auth, Client, ClientBuilder, Connection, ConnectionSpec, ConnectionWarning,
+    Credentials as HttpCredentials, InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use gitea_core::oauth::StoredOauth;
 use gitea_core::web::{WebClient, WebCredential};
@@ -706,14 +706,7 @@ pub fn connection(
     config: &Config,
     entry: Option<&HostEntry>,
 ) -> Result<Connection> {
-    let host = entry.map(|e| &e.name);
-    let spec = ConnectionSpec {
-        host,
-        flag_insecure: globals.insecure_skip_tls_verify,
-        settings: entry.map(|e| &e.settings),
-        timeout: config.http_timeout(host.map(HostKey::as_str)),
-    };
-    let (conn, warnings) = Connection::resolve(spec, SYS_ENV)?;
+    let (conn, warnings) = connection_unsaid(globals, config, entry)?;
     for w in warnings {
         exit::warn(&Error::new(ErrorKind::from(w)), exit::color());
     }
@@ -721,6 +714,24 @@ pub fn connection(
         warn_insecure_once(source);
     }
     Ok(conn)
+}
+
+/// [`connection`], handing back what it would warn about instead of saying it: for the git
+/// credential helper, whose stderr lands in the middle of git's output and so says each thing on
+/// one line. Certificate checks being off is not among the warnings: [`Connection::tls`] says so.
+pub fn connection_unsaid(
+    globals: &GlobalOpts,
+    config: &Config,
+    entry: Option<&HostEntry>,
+) -> Result<(Connection, Vec<ConnectionWarning>)> {
+    let host = entry.map(|e| &e.name);
+    let spec = ConnectionSpec {
+        host,
+        flag_insecure: globals.insecure_skip_tls_verify,
+        settings: entry.map(|e| &e.settings),
+        timeout: config.http_timeout(host.map(HostKey::as_str)),
+    };
+    Connection::resolve(spec, SYS_ENV)
 }
 
 /// The certificate-checks-off warning, once per process per [`InsecureSource`].

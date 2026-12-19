@@ -158,11 +158,23 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         {
             // The host's own settings (its CA, client certificate, headers) apply; the global
             // `--insecure-skip-tls-verify` cannot reach here: see `CERTIFICATE_LIMIT`.
-            let conn = crate::runtime::connection(
+            let conn = crate::runtime::connection_unsaid(
                 &GlobalOpts { insecure_skip_tls_verify: false, ..globals.clone() },
                 &setup.config,
                 setup.hosts.get(&key),
-            );
+            )
+            .map(|(conn, warnings)| {
+                // One line each, like everything this helper says (see the module docs).
+                let insecure = conn.tls().accepts_invalid_certs().then(|| {
+                    ErrorKind::TlsVerificationDisabled {
+                        source: gitea_core::http::InsecureSource::Setting { host: key.clone() },
+                    }
+                });
+                for kind in warnings.into_iter().map(ErrorKind::from).chain(insecure) {
+                    crate::cmd::support::warn(&one_line(&kind));
+                }
+                conn
+            });
             let refreshed = conn.and_then(|conn| {
                 crate::oauth_refresh::refresh_blocking(
                     s,
@@ -211,6 +223,11 @@ fn warn_refresh_failed(e: &gitea_core::Error) {
     SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e)));
 }
 
+/// `kind` as the helper says a warning: its headline, on one line.
+fn one_line(kind: &ErrorKind) -> String {
+    format!("warning: {}", gitea_core::error::render::headline(kind))
+}
+
 fn refresh_failed_line(e: &gitea_core::Error) -> String {
     match e.kind() {
         ErrorKind::Tls {
@@ -246,6 +263,27 @@ mod tests {
         };
         assert!(!refresh_failed_line(&handshake.into()).contains("certificate"));
         assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
+    }
+
+    /// Bug this prevents: the helper printing a connection's multi-line warning blocks (checks
+    /// off, a header's unset variable) in the middle of git's progress output.
+    #[test]
+    fn connection_warnings_are_one_line_each() {
+        let host = gitea_core::config::HostKey::parse("git.example.org").unwrap();
+        let kinds = [
+            ErrorKind::TlsVerificationDisabled {
+                source: gitea_core::http::InsecureSource::Setting { host: host.clone() },
+            },
+            ErrorKind::from(gitea_core::http::ConnectionWarning::EnvHeaderUnset {
+                host: host.to_string(),
+                header: "x-proxy".into(),
+                var: "PROXY_TOKEN".into(),
+            }),
+        ];
+        for kind in &kinds {
+            let line = one_line(kind);
+            assert!(line.starts_with("warning: ") && !line.contains('\n'), "{line}");
+        }
     }
 
     /// Any other failure is one line too, naming the cause.
