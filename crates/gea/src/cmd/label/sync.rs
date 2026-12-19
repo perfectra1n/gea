@@ -1,5 +1,5 @@
-//! Make a scope's labels match a list: what `label clone`, `label import` and
-//! `label create --update-existing` all do, so the three cannot drift apart.
+//! Make a scope's labels match a list: what `label clone` and `label import` both do, so the two
+//! cannot drift apart. `label create` makes its label through [`create`] too.
 
 use gitea_core::error::Result;
 use gitea_model::Label;

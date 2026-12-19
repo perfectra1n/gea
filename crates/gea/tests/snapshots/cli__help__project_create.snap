@@ -11,10 +11,8 @@ Arguments:
           Board title
 
 Options:
-      --description <DESCRIPTION>
+      --description <TEXT>
           Description
-          
-          [default: ""]
 
       --from-template <TEMPLATE>
           Starter columns
@@ -33,18 +31,16 @@ Options:
           [default: none]
 
       --card-type <TYPE>
-          How the board draws its cards
+          How the board draws its cards; images-and-text, as the web UI does, when omitted
 
           Possible values:
           - text-only:       The issue's title only
           - images-and-text: The title, and the first image attached to the issue (the web UI's
             default)
-          
-          [default: images-and-text]
 
       --update-existing
-          Update the board of this title if there is one (its description and card type), instead of
-          refusing
+          Update the board of this title if there is one (only the description and card type given
+          here), instead of refusing
 
       --owner <ORG>
           An organisation or user's boards instead of the repository's

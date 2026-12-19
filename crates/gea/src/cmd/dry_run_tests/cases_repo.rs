@@ -164,7 +164,7 @@ pub const CASES: &[Case] = &[
     // ------------------------------------------------------------------------- project
     Case { argv: &["project", "create", "N", "-R", "o/r"], reads: BOARD, git: checkout },
     Case {
-        argv: &["project", "create", "B", "--update-existing", "-R", "o/r"],
+        argv: &["project", "create", "B", "--update-existing", "--description", "d", "-R", "o/r"],
         reads: BOARD,
         git: checkout,
     },
