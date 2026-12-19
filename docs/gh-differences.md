@@ -25,6 +25,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | accounts, teams, keys | none | `admin user`, `team`, `user gpg-key verify` | Edits merge, the owners team is guarded, passwords come from files; see 12 below |
 | package upload | none | `gea package upload`, generic registry only | Other registries have their own clients; see 13 below |
 | webhook URLs | none | redacted for humans, `--reveal-url` shows them | A receiver's URL is often its credential; see 13 below |
+| `ssh_host`, `config path`, `--show-source` | not in `gh` | instance setting, `config` leaf, `config get` flag | Where settings live and come from, and SSH host aliases; see 16 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -239,3 +240,10 @@ Per-host connection settings have no `gh` counterpart either. `gea auth login --
 - **`gea label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort on the client, because Gitea's label routes take neither. `gh label list` has `--search`, `--sort` and `--order` as well.
 - **`gea label delete a b`, `gea project close|reopen|delete A B`** take several targets. All of them are checked before anything changes, as `release delete` does (see 14).
 - **`gea project edit`, `gea project card remove`, `--card-type`** cover Gitea's kanban boards, which have no `gh` counterpart (`gh project` is GitHub's Projects v2, a different model).
+
+## 16. `config` and `alias` next to `gh`'s
+
+- **`git_protocol`** is `gh`'s key with `gh`'s values (`https`, `ssh`; per host with `--host`). It chooses the URL of the remotes `repo clone`, `repo fork` and `repo create` add, and `--ssh` or `--https` on those commands overrides it for one run. `gh` has no `--https`; `gea` keeps its older `--ssh` and adds the way back.
+- **`ssh_host`** has no `gh` counterpart, because GitHub's SSH host is fixed. A Gitea instance is often reached over SSH through an `~/.ssh/config` alias (`git@work-forge:o/r.git`), which no URL parser can map to an instance. `gea config set ssh_host work-forge --host git.example.org` names it: such remotes then resolve to that host, and the SSH remotes gea writes use the alias too. `~/.ssh/config` itself is not read.
+- **`gea config path`** prints where `config.toml` and `hosts.toml` live, and **`gea config get KEY --show-source`** prints the value in effect and where it came from (`host`, `config`, `instance` or `default`). `gh` has neither. Bare `config get` still prints the stored value only, so an unset key is an empty line.
+- **`gea alias set`** refuses to replace an alias that expands to something else unless `--clobber` is given, as `gh alias set` does. Setting the same expansion again succeeds quietly. **`gea alias delete`** takes several names, checking all of them before deleting any, or `--all` (with `--yes` when there is no terminal to ask), as `gh alias delete --all` does.

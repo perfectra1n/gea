@@ -76,25 +76,31 @@ http_timeout is how long a connection may stall, waiting for the next byte,
 before a request fails: 30s, 2m, or 0 for no limit (the default). A transfer
 that keeps moving is never cut off.
 
-`config get` prints the stored value, or nothing if unset. `config list`
-includes defaults, and with --host the instance settings too.
+`config get` prints the stored value, or nothing if unset; --show-source
+prints the value in effect (default included) and where it comes from: host,
+config, instance or default. `config list` includes defaults, and with --host
+the instance settings too. `config path` prints where config.toml and
+hosts.toml live.
 
 Manage aliases with `gea alias`. Tokens are stored separately in the keyring
 or hosts.toml, not config.toml.
 
   gea config list
   gea config get editor
+  gea config get pager --show-source --host git.example.org
+  gea config path
   gea config set editor 'code --wait'
   gea config set pager cat --host git.example.org     # only for that host
   gea config unset pager --host git.example.org
   gea config set ca_file ./corp-ca.pem --host git.internal
   gea config set ssh_host work-forge --host git.example.org
   gea config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
-  gea config set http_timeout 2m";
+  gea config set http_timeout 2m
+  gea config set git_protocol ssh";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Print one key's stored value (--json adds where it comes from)
+    /// Print one key's stored value (--show-source adds where it comes from)
     Get(GetArgs),
     /// Set one key
     Set(SetArgs),
