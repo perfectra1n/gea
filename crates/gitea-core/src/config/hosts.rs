@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
 use crate::dry_run::shell_word;
-use crate::error::{Error, ErrorKind, Result, local_failure, usage};
+use crate::error::{Error, ErrorKind, Result, SavedNameFix, local_failure, usage};
 use crate::types::Scope;
 use crate::types::TypedUrl;
 
@@ -488,29 +488,31 @@ impl Hosts {
         for name in names {
             let Some(clean) = name.without_credentials() else { continue };
             if !warned.contains(&clean) {
-                warnings.push(
-                    *usage(format!(
-                        "hosts.toml saves the host '{}' with credentials in its name; gea uses it \
-                         as '{clean}'. A token belongs in `gea auth login`: remove them from {}",
-                        crate::http::redact::typed(name.as_str()),
-                        path.display()
-                    ))
-                    .kind,
-                );
+                let masked = crate::http::redact::typed(name.as_str());
+                warnings.push(ErrorKind::SavedHostName {
+                    problem: format!(
+                        "hosts.toml saves the host '{masked}' with credentials in its name; gea \
+                         uses it as '{clean}'"
+                    ),
+                    fix: SavedNameFix::RemoveCredentials {
+                        masked,
+                        host: clean.to_string(),
+                        path: path.to_owned(),
+                    },
+                });
                 warned.push(clean.clone());
             }
             *name = clean;
         }
         for h in &data.hosts {
             if let Err(e) = HostKey::parse(h.name.as_str()) {
-                warnings.push(
-                    *usage(format!(
+                warnings.push(ErrorKind::SavedHostName {
+                    problem: format!(
                         "{e}; hosts.toml saves a host by that name, which only that exact name \
-                         selects. Remove it with {}",
-                        logout_every_login(h)
-                    ))
-                    .kind,
-                );
+                         selects"
+                    ),
+                    fix: SavedNameFix::LogOut(logout_commands(h)),
+                });
             }
         }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
@@ -530,8 +532,8 @@ impl Hosts {
         &self.path
     }
 
-    /// Non-fatal problems found while loading — currently only
-    /// [`ErrorKind::CredFilePermissions`]. The caller renders these as warnings; failing
+    /// Non-fatal problems found while loading: [`ErrorKind::CredFilePermissions`], and an
+    /// [`ErrorKind::SavedHostName`] for each saved name gea can use only in part. The caller renders these as warnings; failing
     /// would lock a user out of their own tool over a file mode they can fix in one command.
     pub fn warnings(&self) -> &[ErrorKind] {
         &self.warnings
@@ -1025,20 +1027,24 @@ impl Hosts {
     }
 }
 
-/// The commands that remove `entry`: one `gea auth logout` per login, `` and ``-joined, each
-/// naming its host and login quoted for a shell, the last login taking the entry with it; for an
-/// entry with no login, the one `gea auth logout --host` that removes it.
+/// [`logout_commands`] in a sentence: each in backticks, `` and ``-joined.
 fn logout_every_login(entry: &HostEntry) -> String {
+    logout_commands(entry).iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" and ")
+}
+
+/// The commands that remove `entry`: one `gea auth logout` per login, each naming its host and
+/// login quoted for a shell, the last login taking the entry with it; for an entry with no login,
+/// the one `gea auth logout --host` that removes it. Never empty.
+fn logout_commands(entry: &HostEntry) -> Vec<String> {
     let host = shell_word(&entry.name.to_string());
     if entry.logins.is_empty() {
-        return format!("`gea auth logout --host {host}`");
+        return vec![format!("gea auth logout --host {host}")];
     }
     entry
         .logins
         .iter()
-        .map(|l| format!("`gea auth logout --host {host} --login {}`", shell_word(&l.user)))
-        .collect::<Vec<_>>()
-        .join(" and ")
+        .map(|l| format!("gea auth logout --host {host} --login {}", shell_word(&l.user)))
+        .collect()
 }
 
 /// Splits a URL path into non-empty segments.
@@ -1454,8 +1460,16 @@ mod tests {
         let mut h = Hosts::load_at(&path).unwrap();
         let warnings = h.take_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let ErrorKind::Usage(warning) = &warnings[0] else { panic!("{warnings:?}") };
-        assert!(warning.contains("gea auth logout --host 'not a host'"), "{warning}");
+        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else {
+            panic!("{warnings:?}")
+        };
+        assert!(problem.contains("not a host"), "{problem}");
+        assert_eq!(
+            fix,
+            &SavedNameFix::LogOut(vec![
+                "gea auth logout --host 'not a host' --login me".to_owned()
+            ])
+        );
         assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
 
         let env = super::super::MapEnv::new();
@@ -1562,21 +1576,25 @@ mod tests {
                     [[hosts.logins]]\nuser = \"ci bot\"\n[[hosts.logins]]\nuser = \"me\"\n\n\
                     [[hosts]]\nname = \"no:host\"\nurl = \"https://g\"\n";
         write_atomic(&path, text, Some(0o600)).unwrap();
-        let said: Vec<String> = Hosts::load_at(&path)
+        let fixes: Vec<SavedNameFix> = Hosts::load_at(&path)
             .unwrap()
             .take_warnings()
             .into_iter()
-            .map(|k| Error::new(k).to_string())
+            .filter_map(|k| match k {
+                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                _ => None,
+            })
             .collect();
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert!(
-            said[0].ends_with(
-                "Remove it with `gea auth logout --host 'not a host' --login 'ci bot'` and \
-                 `gea auth logout --host 'not a host' --login me`"
-            ),
-            "{said:?}"
+        assert_eq!(
+            fixes,
+            [
+                SavedNameFix::LogOut(vec![
+                    "gea auth logout --host 'not a host' --login 'ci bot'".to_owned(),
+                    "gea auth logout --host 'not a host' --login me".to_owned(),
+                ]),
+                SavedNameFix::LogOut(vec!["gea auth logout --host no:host".to_owned()]),
+            ]
         );
-        assert!(said[1].ends_with("Remove it with `gea auth logout --host no:host`"), "{said:?}");
     }
 
     /// Bug this prevents: a name in `hosts.toml` written as a URL with credentials in it (by
@@ -1598,12 +1616,20 @@ mod tests {
         );
         write_atomic(&path, &text, Some(0o600)).unwrap();
         let mut h = Hosts::load_at(&path).unwrap();
-        let said: Vec<String> =
-            h.take_warnings().into_iter().map(|k| Error::new(k).to_string()).collect();
+        let warnings = h.take_warnings();
+        let said: Vec<String> = warnings.iter().map(|k| format!("{k:?}")).collect();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(!said[0].contains("s3cr3tT0k"), "{said:?}");
-        assert!(said[0].contains("as 'git.example.org'"), "{said:?}");
-        assert!(said[0].contains("remove them from"), "{said:?}");
+        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else { panic!("{said:?}") };
+        assert!(problem.contains("as 'git.example.org'"), "{problem}");
+        assert_eq!(
+            fix,
+            &SavedNameFix::RemoveCredentials {
+                masked: "https://<redacted>@Git.Example.org/".to_owned(),
+                host: "git.example.org".to_owned(),
+                path: path.clone(),
+            }
+        );
         assert_eq!(
             h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(),
             ["git.example.org", "other.example"]

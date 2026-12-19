@@ -145,6 +145,7 @@ impl std::error::Error for Error {
             | TwoFactorRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
+            | SavedHostName { .. }
             | TlsVerificationDisabled
             | InsecureRedirectRefused { .. }
             | OauthNotSupported { .. }
@@ -284,6 +285,22 @@ pub enum KeyringCause {
     Denied,
     Timeout,
     Other(String),
+}
+
+/// What clears an [`ErrorKind::SavedHostName`] warning.
+///
+/// The warning carries its own remedy, rendered as its `what to do`, because the generic one
+/// (`gea --help`) cannot clear a problem in a file: only editing that file, or the command that
+/// rewrites the entry, does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedNameFix {
+    /// The name carries credentials: remove them from the name, shown `masked`, in the file at
+    /// `path`. A token for `host`, the name as gea uses it, is saved by `gea auth login`.
+    RemoveCredentials { masked: String, host: String, path: PathBuf },
+    /// The name does not read as a host: the `gea auth logout` commands that remove the entry,
+    /// one per login and the last taking the entry with it, or the one that removes an entry
+    /// with no login.
+    LogOut(Vec<String>),
 }
 
 /// A single field-level complaint from a 422 response.
@@ -696,6 +713,13 @@ pub enum ErrorKind {
     CredFilePermissions {
         path: PathBuf,
         mode: u32,
+    },
+    /// A warning, never a failure: a name `hosts.toml` saves a host under that gea can use only
+    /// in part. Every other saved host still works, so the file loads and says so. `problem` is
+    /// the headline; `fix` is what clears it.
+    SavedHostName {
+        problem: String,
+        fix: SavedNameFix,
     },
     /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
     /// off for this invocation, so the token travels over a connection nothing authenticates.
@@ -1205,7 +1229,8 @@ impl ErrorKind {
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
-            | CredFilePermissions { .. } => 1,
+            | CredFilePermissions { .. }
+            | SavedHostName { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
             TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,

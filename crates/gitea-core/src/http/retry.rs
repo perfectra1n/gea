@@ -256,6 +256,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TwoFactorRequired { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
+        | SavedHostName { .. }
         | OauthNotSupported { .. }
         | OauthAuthorizationDenied { .. }
         | OauthStateMismatch { .. }

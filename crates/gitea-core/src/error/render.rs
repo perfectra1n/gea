@@ -27,7 +27,7 @@ use anstyle::{AnsiColor, Style};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, Resource,
-    TlsProblem, TokenSource, UpgradeProblem,
+    SavedNameFix, TlsProblem, TokenSource, UpgradeProblem,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -91,6 +91,9 @@ enum Frag {
     Cmd(String),
     /// Rendered underlined.
     Url(String),
+    /// Something to find or copy as written, such as a file's path. Rendered plain, and never
+    /// wrapped, so a long one is not broken across lines.
+    Literal(String),
 }
 
 /// One line of the "what to do" section.
@@ -129,6 +132,11 @@ impl Line {
         self
     }
 
+    fn and_literal(mut self, s: impl Into<String>) -> Self {
+        self.frags.push(Frag::Literal(s.into()));
+        self
+    }
+
     fn hang(mut self, n: usize) -> Self {
         self.hang = n;
         self
@@ -145,7 +153,7 @@ impl Line {
         let mut out = String::new();
         for frag in &self.frags {
             match frag {
-                Frag::Plain(s) => out.push_str(s),
+                Frag::Plain(s) | Frag::Literal(s) => out.push_str(s),
                 Frag::Cmd(s) => out.push_str(&color.paint(s, command_style())),
                 Frag::Url(s) => out.push_str(&color.paint(s, url_style())),
             }
@@ -261,6 +269,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
+        SavedHostName { problem, .. } => problem.clone(),
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
@@ -1166,6 +1175,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("restrict the token file to your account:"))
             .todo(Line::step(1, format!("chmod 600 {}", path.display())))
             .todo(Line::note("gea will not read the file until its permissions are restricted.")),
+
+        // The headline says what is wrong with the name; the remedy is specific to it, never
+        // the generic `gea --help`, which cannot change a file.
+        SavedHostName { fix: SavedNameFix::RemoveCredentials { masked, host, path }, .. } => a
+            .todo(
+                Line::text(format!("remove the credentials from `{masked}` in "))
+                    .and_literal(path.display().to_string()),
+            )
+            .todo(Line::text("a token belongs in ").and_cmd(format!("gea auth login --host {host}"))),
+        SavedHostName { fix: SavedNameFix::LogOut(commands), .. } => {
+            commands.iter().enumerate().fold(a, |a, (i, command)| {
+                let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
+                a.todo(Line::text(lead).and_cmd(command.clone()))
+            })
+        }
 
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
@@ -2147,6 +2171,7 @@ mod tests {
             TwoFactorRequired { .. } => "TwoFactorRequired",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
+            SavedHostName { .. } => "SavedHostName",
             TlsVerificationDisabled => "TlsVerificationDisabled",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             NotAGitRepo => "NotAGitRepo",
@@ -2402,6 +2427,25 @@ mod tests {
             CredFilePermissions {
                 path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
                 mode: 0o644,
+            },
+            SavedHostName {
+                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
+                          credentials in its name; gea uses it as 'git.example.org'"
+                    .into(),
+                fix: SavedNameFix::RemoveCredentials {
+                    masked: "https://<redacted>@git.example.org".into(),
+                    host: "git.example.org".into(),
+                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+                },
+            },
+            SavedHostName {
+                problem: "\"not a host\" is not a usable host: contains a space; hosts.toml \
+                          saves a host by that name, which only that exact name selects"
+                    .into(),
+                fix: SavedNameFix::LogOut(vec![
+                    "gea auth logout --host 'not a host' --login alice".into(),
+                    "gea auth logout --host 'not a host' --login bob".into(),
+                ]),
             },
             TlsVerificationDisabled,
             InsecureRedirectRefused {
@@ -2825,6 +2869,46 @@ mod tests {
             assert!(text.starts_with("error: "), "{name}: {text}");
             assert!(text.contains("what to do:"), "{name}: {text}");
         }
+    }
+
+    /// Bug this prevents: a `hosts.toml` warning about a saved name ending in the generic
+    /// `gea --help`, which cannot change a file. Each names its own fix: the file to remove the
+    /// credentials from, or every logout that removes the entry.
+    #[test]
+    fn a_saved_host_name_renders_its_own_fix() {
+        let render_fix = |fix: SavedNameFix| {
+            let kind = ErrorKind::SavedHostName { problem: "p".into(), fix };
+            render(&Error::new(kind), Color::Never)
+        };
+        let text = render_fix(SavedNameFix::RemoveCredentials {
+            masked: "https://<redacted>@git.example.org".into(),
+            host: "git.example.org".into(),
+            path: PathBuf::from(
+                "/a/long/enough/path/to/push/this/line/past/eighty/columns/hosts.toml",
+            ),
+        });
+        assert!(!text.contains("gea --help"), "{text}");
+        assert!(
+            text.ends_with(
+                "what to do:\n  remove the credentials from `https://<redacted>@git.example.org` \
+                 in /a/long/enough/path/to/push/this/line/past/eighty/columns/hosts.toml\n  \
+                 a token belongs in gea auth login --host git.example.org"
+            ),
+            "{text}"
+        );
+        let text = render_fix(SavedNameFix::LogOut(vec![
+            "gea auth logout --host 'not a host' --login alice".into(),
+            "gea auth logout --host 'not a host' --login bob".into(),
+        ]));
+        assert!(!text.contains("gea --help"), "{text}");
+        assert!(
+            text.ends_with(
+                "what to do:\n  rename or remove the entry with \
+                 gea auth logout --host 'not a host' --login alice\n  \
+                 and gea auth logout --host 'not a host' --login bob"
+            ),
+            "{text}"
+        );
     }
 
     /// Bug this prevents: an expired OAuth session rendering the personal-access-token advice,

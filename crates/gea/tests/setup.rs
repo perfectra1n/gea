@@ -212,6 +212,47 @@ fn auth_status_json_has_no_token_field_at_all() {
     assert!(!json.contains(PLANTED_TOKEN), "{json}");
 }
 
+/// Bug this prevents: a `hosts.toml` warning ending in the generic `gea --help` remedy, which
+/// cannot clear it. Each says what does: the file to remove a saved name's credentials from, and
+/// the logouts that remove an entry whose name no longer reads as a host. A warning is never a
+/// JSON error report, so `GEA_ERROR_FORMAT=json` leaves both as they are.
+#[test]
+fn each_hosts_toml_warning_names_its_own_fix() {
+    let dir = tmp();
+    with_saved_hosts(
+        dir.path(),
+        &[
+            ("http://me:N4m3T0k3n@localhost:1", "http://localhost:1"),
+            ("not a host", "https://h.example"),
+        ],
+        None,
+    );
+    let path = dir.path().join("hosts.toml");
+    let mut seen = Vec::new();
+    for format in ["text", "json"] {
+        let out = cmd(dir.path())
+            .env("GEA_ERROR_FORMAT", format)
+            .args(["config", "get", "pager", "--host", "localhost:1"])
+            .output()
+            .expect("gea runs");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{format}: {stderr}");
+        assert!(!stderr.contains("gea --help"), "{format}: {stderr}");
+        assert!(!stderr.contains("N4m3T0k3n"), "{format}: {stderr}");
+        let credentials = format!(
+            "what to do:\n  remove the credentials from `http://<redacted>@localhost:1` in {}\n  \
+             a token belongs in gea auth login --host localhost:1\n",
+            path.display()
+        );
+        assert!(stderr.contains(&credentials), "{format}: {stderr}");
+        let unreadable = "what to do:\n  rename or remove the entry with \
+                          gea auth logout --host 'not a host' --login perf3ct\n";
+        assert!(stderr.contains(unreadable), "{format}: {stderr}");
+        seen.push(stderr);
+    }
+    assert_eq!(seen[0], seen[1], "a warning reads the same under GEA_ERROR_FORMAT=json");
+}
+
 /// Bug this prevents: a token in a file every local account can read.
 ///
 /// Also covers the repair path: `Hosts::save` writes through a fresh 0600 temporary file plus
