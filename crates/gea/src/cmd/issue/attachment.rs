@@ -17,6 +17,7 @@ use gitea_client::query::{
     IssueCreateIssueAttachmentQuery, IssueCreateIssueCommentAttachmentQuery,
 };
 use gitea_core::error::Result;
+use gitea_core::error::render::{Command, command_with};
 use gitea_core::http::{Part, Progress};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{AttachmentId, CommentId, IssueIndex};
@@ -24,6 +25,7 @@ use gitea_model::{Attachment, EditAttachmentOptions};
 
 use super::comment::{self, On};
 use crate::args::YesArg;
+use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::targets::Plan;
@@ -250,6 +252,29 @@ impl Host {
         }
     }
 
+    /// `{group} attachment {verb} {n}`: the words after `gea` of a command acting here, before
+    /// its operands. `group` is `issue` or `pr`.
+    fn words(self, group: &str, verb: &str) -> String {
+        let n = match self {
+            Self::Issue(n) | Self::Comment { issue: n, .. } => n,
+        };
+        format!("{group} attachment {verb} {n}")
+    }
+
+    /// `cmd` acting here: with `--comment <id>` for a comment's files.
+    fn on(self, cmd: Command) -> Command {
+        match self {
+            Self::Issue(_) => cmd,
+            Self::Comment { comment, .. } => cmd.flag(&format!("--comment {comment}")),
+        }
+    }
+
+    /// The command that uploads `file` here, for a hint: `gea pr attachment upload 5 a.txt
+    /// --comment 77`. `group` is `issue` or `pr`.
+    pub fn upload_command(self, group: &str, file: &str) -> Command {
+        self.on(command_with(&self.words(group, "upload"), &[file], None, None))
+    }
+
     pub async fn list(self, api: &Api, slug: &RepoSlug) -> Result<Vec<Attachment>> {
         let (o, r) = (&slug.owner, &slug.name);
         match self {
@@ -338,12 +363,8 @@ pub async fn run(
     };
     let label = host.label();
     let collection = host.collection(on.slug);
-    let here = Here {
-        api,
-        slug: on.slug,
-        host,
-        holder: Holder { noun: ATTACHMENT, name: &label, collection: &collection },
-    };
+    let holder = Holder { noun: ATTACHMENT, name: &label, collection: &collection };
+    let here = Here { api, slug: on.slug, host, holder, group: on.thread.group() };
     match action {
         Action::List(_) => list(&here, emit).await,
         Action::Upload(a) => upload(rt, &here, a, emit).await,
@@ -359,6 +380,8 @@ struct Here<'a> {
     slug: &'a RepoSlug,
     host: Host,
     holder: Holder<'a>,
+    /// `issue` or `pr`, for the commands messages name.
+    group: &'static str,
 }
 
 impl Here<'_> {
@@ -393,7 +416,7 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
     let names = upload_names(&a.files, a.name.as_deref())?;
     let mut existing = here.items().await?;
     if !a.clobber {
-        refuse_taken(host, &existing, &names)?;
+        refuse_taken(host, &existing, &names, "pass --clobber to replace it, or rename the file")?;
     }
     let mut uploaded = Vec::with_capacity(names.len());
     for (path, name) in a.files.iter().zip(&names) {
@@ -433,11 +456,11 @@ fn upload_names(files: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> 
 
 /// Refuse a name `host` already has an attachment under. Gitea would accept a second one, and two
 /// `log.txt` on an issue is worse than a refused upload.
-fn refuse_taken(host: Host, existing: &[Attachment], names: &[String]) -> Result<()> {
+/// `remedy` says what to do instead: `pass --clobber to replace it`.
+fn refuse_taken(host: Host, existing: &[Attachment], names: &[String], remedy: &str) -> Result<()> {
     match names.iter().find(|name| existing.iter().any(|a| a.name == **name)) {
         Some(name) => Err(support::usage(format!(
-            "{} already has an attachment called {name:?}; pass --clobber to `gea issue \
-             attachment upload` to replace it, or rename the file",
+            "{} already has an attachment called {name:?}; {remedy}",
             host.label()
         ))),
         None => Ok(()),
@@ -469,11 +492,11 @@ async fn download(
     let (api, holder) = (here.api, &here.holder);
     let items = here.items().await?;
     let wanted = match (a.id, a.names.as_slice()) {
-        (Some(id), [name]) => vec![named(holder, &items, name, Some(id))?],
+        (Some(id), [name]) => vec![named(holder, here.group, &items, name, Some(id))?],
         (Some(id), _) => vec![items.iter().find(|i| i.id == id).ok_or_else(|| {
             support::usage(format!(
-                "{} has no attachment with id {id}; `gea issue attachment list` lists them",
-                holder.name
+                "{} has no attachment with id {id}; `gea {} attachment list` lists them",
+                holder.name, here.group
             ))
         })?],
         (None, _) => {
@@ -505,7 +528,10 @@ async fn download(
 async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
     let holder = &here.holder;
     let items = here.items().await?;
-    let old = named(holder, &items, &a.current, a.id)?.clone();
+    let old = named(holder, here.group, &items, &a.current, a.id)?.clone();
+    // The same rule as an upload: a second attachment under one name is refused.
+    let others: Vec<Attachment> = items.iter().filter(|i| i.id != old.id).cloned().collect();
+    refuse_taken(here.host, &others, std::slice::from_ref(&a.name), "pick another name")?;
     let renamed = here.host.rename(here.api, here.slug, old.id, &a.name).await?;
     emit.one_text(&renamed, |_| {
         format!("Renamed {:?} to {:?} on {}\n", old.name, renamed.name, holder.name)
@@ -513,11 +539,11 @@ async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
 }
 
 async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> {
-    let Here { api, slug, host, ref holder } = *here;
+    let Here { api, slug, host, ref holder, group } = *here;
     let items = here.items().await?;
     let plan = Plan::resolve(
         &a.names,
-        async |name: &String| named(holder, &items, name, a.id).cloned(),
+        async |name: &String| named(holder, group, &items, name, a.id).cloned(),
         |attachment| attachment.id,
     )
     .await?;
@@ -537,6 +563,7 @@ async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> 
 /// their ids, so `--id` can pick one.
 fn named<'a>(
     holder: &Holder<'_>,
+    group: &str,
     items: &'a [Attachment],
     name: &str,
     id: Option<AttachmentId>,
@@ -544,8 +571,8 @@ fn named<'a>(
     if let Some(id) = id {
         return items.iter().find(|a| a.id == id && a.name == name).ok_or_else(|| {
             support::usage(format!(
-                "{} has no attachment {name:?} with id {id}; `gea issue attachment list` lists \
-                 them",
+                "{} has no attachment {name:?} with id {id}; `gea {group} attachment list` \
+                 lists them",
                 holder.name
             ))
         });
@@ -579,32 +606,32 @@ impl AttachArg {
     /// Refuse a name `host` already has an attachment under, for a host that exists before the
     /// command writes (an edited comment): checked before the edit, as `upload` checks.
     pub fn refuse_taken(&self, host: Host, existing: &[Attachment]) -> Result<()> {
-        refuse_taken(host, existing, &upload_names(&self.files, None)?)
+        let names = upload_names(&self.files, None)?;
+        refuse_taken(host, existing, &names, "rename the file, or delete the one there first")
     }
 
-    /// Upload every file to `host`. A failure names the command that finishes the job, then
-    /// returns the route's error.
+    /// Upload every file to `host`, each a step in `steps`, retried by its own `gea {group}
+    /// attachment upload` command. A failed upload does not stop the next.
     pub async fn upload(
         &self,
+        steps: &mut FollowUps,
         rt: &Runtime,
         api: &Api,
         slug: &RepoSlug,
         host: Host,
-        finish: &str,
+        group: &str,
     ) -> Result<()> {
         for path in &self.files {
-            let name = transfer::upload_name(path, None)?;
-            if let Err(e) = upload_one(rt, api, slug, host, path, &name).await {
-                if !gitea_core::dry_run::withheld(&e) {
-                    let shown = path.display().to_string();
-                    support::warn(&format!(
-                        "{} was written, but {shown} was not attached; finish with `{finish} {}`",
-                        host.label(),
-                        gitea_core::dry_run::shell_word(&shown)
-                    ));
-                }
-                return Err(e);
-            }
+            let shown = path.display().to_string();
+            let uploaded = match transfer::upload_name(path, None) {
+                Ok(name) => upload_one(rt, api, slug, host, path, &name).await.map(drop),
+                Err(e) => Err(e),
+            };
+            steps.record(
+                format!("attach {shown}"),
+                host.upload_command(group, &shown),
+                uploaded,
+            )?;
         }
         Ok(())
     }
@@ -849,6 +876,79 @@ mod tests {
             assert_eq!(result.unwrap_err().exit_code(), 2, "{argv:?}");
             assert!(writes(&fake).is_empty(), "{argv:?}: {:?}", t::requests(&fake));
         }
+    }
+
+    /// A rename onto a name another attachment has is refused, as an upload would be.
+    #[test]
+    fn a_rename_onto_a_taken_name_is_refused() {
+        let fake = forge();
+        let (result, _) = t::run_captured(
+            &["issue", "attachment", "edit", "4", "a.txt", "--name", "ext.bin", "-R", "o/r"],
+            fake.clone(),
+            t::checkout,
+        );
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("ext.bin"), "{e}");
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// The retry for a file names the group it came from, quoted, with its comment.
+    #[test]
+    fn an_upload_command_names_its_group_and_comment() {
+        let host = super::Host::Comment {
+            issue: gitea_core::types::ids::IssueIndex::new(5),
+            comment: gitea_core::types::ids::CommentId::new(77),
+        };
+        assert_eq!(
+            host.upload_command("pr", "my notes.txt").to_string(),
+            "gea pr attachment upload 5 'my notes.txt' --comment 77"
+        );
+    }
+
+    /// Bug this prevents: the first failed attachment stopping the rest, and a hint that names
+    /// files that were attached. Each file is tried; exit 1 retries only the failed one.
+    #[test]
+    fn a_failed_attachment_after_create_names_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (file(&dir, "one.txt"), file(&dir, "two.txt"));
+        let fake = t::on_fn(t::transport(), "POST", ISSUE, |call| match call.query_param("name") {
+            Some("one.txt") => Canned::json(413, r#"{"message":"quota"}"#),
+            _ => Canned::json(201, r#"{"id":11,"name":"two.txt","size":3}"#),
+        });
+        let fake = Arc::new(t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues",
+            Canned::json(201, r#"{"number":4,"title":"t","state":"open"}"#),
+        ));
+        let (result, out) = t::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "t",
+                "-b",
+                "",
+                "--attachment",
+                &one,
+                "--attachment",
+                &two,
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 1);
+        let gitea_core::error::ErrorKind::PartlyDone { retry, done, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        let retry = retry[0].to_string();
+        assert!(retry.starts_with("gea issue attachment upload 4 ") && retry.contains("one.txt"));
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(out.starts_with("Created issue #4"), "{out}");
     }
 
     /// `comment --edit-last --attachment` with a name the comment already has is refused before

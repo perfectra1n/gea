@@ -3022,6 +3022,27 @@ fn issue_attachments_round_trip_by_name() {
         .json();
     let comment = posted["id"].as_i64().expect("a comment id").to_string();
     assert_eq!(listed(&["--comment", &comment]), ["one.txt"]);
+    // Measured: a comment's own document comes back with `assets: []` even with a file
+    // attached, so an edit with `--attachment` reads the comment's attachment route instead.
+    let (code, body) = repo.api("GET", &format!("issues/comments/{comment}"), None);
+    assert_eq!(code, 200, "{body}");
+    let doc: serde_json::Value = serde_json::from_str(&body).expect("a comment");
+    assert_eq!(count(&doc["assets"]), 0, "Gitea now fills a comment's assets: {body}");
+    inst.gea([
+        "issue",
+        "comment",
+        &idx,
+        "--edit",
+        &comment,
+        "-b",
+        "again",
+        "--attachment",
+        &one.to_string_lossy(),
+        "-R",
+        &slug,
+    ])
+    .assert_code(2, "an edit attaching a name the comment already has")
+    .assert_says("already has an attachment");
     assert!(listed(&[]).is_empty(), "a comment's attachment landed on the issue");
 
     // On a new issue.

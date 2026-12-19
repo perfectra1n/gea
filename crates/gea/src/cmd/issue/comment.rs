@@ -23,6 +23,7 @@ use gitea_model::{Comment, CreateIssueCommentOption, EditIssueCommentOption};
 
 use super::attachment::{AttachArg, Host};
 use crate::args::YesArg;
+use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::interact::{Action, Needed};
 use crate::cmd::support::{self, BodyOpts, Emit, Ext};
 use crate::runtime::Runtime;
@@ -152,13 +153,12 @@ pub async fn run(
         }
         CommentAction::Edit(id) => {
             let comment = on_thread(api, on, id).await?;
-            attach.refuse_taken(Host::Comment { issue: on.index, comment: id }, &comment.assets)?;
+            refuse_taken(api, on, attach, comment.id).await?;
             edit(rt, api, on, comment, body).await?
         }
         CommentAction::EditLast => {
             let comment = last_own(api, on).await?;
-            let host = Host::Comment { issue: on.index, comment: comment.id };
-            attach.refuse_taken(host, &comment.assets)?;
+            refuse_taken(api, on, attach, comment.id).await?;
             edit(rt, api, on, comment, body).await?
         }
         CommentAction::Delete(id) => {
@@ -169,14 +169,23 @@ pub async fn run(
         }
     };
     let host = Host::Comment { issue: on.index, comment: written.id };
-    let finish = format!(
-        "gea {} attachment upload {} --comment {}",
-        on.thread.group(),
-        on.index,
-        written.id
-    );
-    attach.upload(rt, api, on.slug, host, &finish).await?;
-    emit.one_text(&written, |_| format!("{}\n", written.html_url))
+    let what = format!("comment {} on #{} was written", written.id, on.index);
+    let mut steps = FollowUps::new(what, None);
+    attach.upload(&mut steps, rt, api, on.slug, host, on.thread.group()).await?;
+    emit.one_text(&written, |_| format!("{}\n", written.html_url))?;
+    steps.finish()
+}
+
+/// Refuse an `--attachment` name the edited comment already has, before the edit.
+///
+/// Read from the comment's attachment route: the comment document's own `assets` comes back
+/// empty even when files are attached (measured, `live_issues::issue_attachments_round_trip_by_name`).
+async fn refuse_taken(api: &Api, on: On<'_>, attach: &AttachArg, comment: CommentId) -> Result<()> {
+    if attach.files.is_empty() {
+        return Ok(());
+    }
+    let host = Host::Comment { issue: on.index, comment };
+    attach.refuse_taken(host, &host.list(api, on.slug).await?)
 }
 
 /// The text of a new comment: the flags, then a prompt where one may be asked. Every comment
