@@ -253,21 +253,25 @@ impl ReqwestTransport {
     /// As [`ReqwestTransport::new`], reaching the instance as `conn` says: its certificate
     /// checks, extra roots, client certificate and stall timeout.
     ///
-    /// # Redirects and configured headers
+    /// # Redirects and what may follow them
     ///
     /// reqwest drops `Authorization` and `Cookie` when a redirect leaves the origin, but forwards
-    /// every other header — so a release asset redirected to object storage would carry an
-    /// access proxy's `CF-Access-Client-Secret` there. With headers configured, the policy
-    /// therefore stops at a redirect to another origin, and [`Transport::execute`] re-issues a
-    /// `GET` or `HEAD` itself, without those headers and without `Authorization`. With none,
-    /// redirects are reqwest's default.
+    /// every other header — so a release asset redirected to object storage would carry `Sudo`,
+    /// `X-Gitea-OTP`, a request signature, or an access proxy's `CF-Access-Client-Secret` there.
+    /// The policy therefore stops at a redirect to another origin, and [`Transport::execute`]
+    /// re-issues a `GET` or `HEAD` itself without any header [`redact::SENSITIVE_HEADERS`] names
+    /// and without the configured headers.
     pub fn with_connection(user_agent: &str, conn: &Connection) -> Result<Self> {
-        let strip: Arc<[HeaderName]> = conn.header_names().cloned().collect();
+        let strip: Arc<[HeaderName]> = redact::SENSITIVE_HEADERS
+            .iter()
+            .filter_map(|n| HeaderName::from_bytes(n.as_bytes()).ok())
+            .chain(conn.header_names().cloned())
+            .collect();
         let builder = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(30))
-            .redirect(redirect_policy(conn.tls(), !strip.is_empty()));
+            .redirect(redirect_policy(conn.tls()));
         let inner = conn
             .configure(builder)
             .build()
@@ -279,8 +283,8 @@ impl ReqwestTransport {
         Self { inner, strip: Arc::new([]), has_identity: false }
     }
 
-    /// Follow a redirect to another origin that the policy stopped at, without the configured
-    /// headers and `Authorization`: see [`ReqwestTransport::with_connection`]. Anything but a
+    /// Follow a redirect to another origin that the policy stopped at, without the sensitive and
+    /// configured headers: see [`ReqwestTransport::with_connection`]. Anything but a
     /// `GET`/`HEAD`, a downgrade to `http`, or a missing `Location` returns the redirect as it is.
     async fn follow_across_origins(
         &self,
@@ -297,8 +301,6 @@ impl ReqwestTransport {
         for name in self.strip.iter() {
             headers.remove(name);
         }
-        headers.remove(http::header::AUTHORIZATION);
-        headers.remove(http::header::COOKIE);
         for _ in 0..MAX_REDIRECTS {
             let Some(next) = cross_origin_location(&resp) else { return Ok(resp) };
             let mut rb = self.inner.request(method.clone(), next).headers(headers.clone());
@@ -332,26 +334,15 @@ fn cross_origin_location(resp: &reqwest::Response) -> Option<reqwest::Url> {
     (scheme_ok && !may_follow(from, &next)).then_some(next)
 }
 
-/// Redirects under `tls`, for a client that does or does not carry configured headers.
+/// Redirects under `tls`: up to [`MAX_REDIRECTS`] within the origin (or that host upgraded to
+/// `https`, see [`may_follow`]).
 ///
-/// With verification on and no headers, reqwest's default: up to [`MAX_REDIRECTS`], anywhere.
-/// With verification off, a redirect is followed only where [`may_follow`] allows: the origin the
-/// request started at, or that host upgraded from `http` to `https`; anything else is refused.
-/// Certificate checks off is a statement about one instance's certificate; following a redirect
-/// elsewhere with them still off would extend it — and the token sent with the request — to a
-/// host nobody vouched for. With headers and verification on, the same test decides, but a
-/// redirect elsewhere stops rather than fails, for [`ReqwestTransport::follow_across_origins`].
-fn redirect_policy(tls: &TlsPolicy, headers: bool) -> reqwest::redirect::Policy {
-    #[derive(Clone, Copy)]
-    enum Elsewhere {
-        Refuse,
-        Stop,
-    }
-    let elsewhere = match tls {
-        TlsPolicy::AcceptInvalidCerts(_) => Elsewhere::Refuse,
-        TlsPolicy::Verify if headers => Elsewhere::Stop,
-        TlsPolicy::Verify => return reqwest::redirect::Policy::limited(MAX_REDIRECTS),
-    };
+/// A redirect elsewhere stops, for [`ReqwestTransport::follow_across_origins`] to re-issue
+/// without the credentials and configured headers. With verification off it is refused instead:
+/// certificate checks off is a statement about one instance's certificate, and following a
+/// redirect elsewhere with them still off would extend it to a host nobody vouched for.
+fn redirect_policy(tls: &TlsPolicy) -> reqwest::redirect::Policy {
+    let refuse = tls.accepts_invalid_certs();
     reqwest::redirect::Policy::custom(move |attempt| {
         // Exactly `Policy::limited`'s test (reqwest 0.13.1, `redirect.rs`): `previous` starts
         // with the original URL, which is not a redirect, so the limit is `> max`.
@@ -359,16 +350,17 @@ fn redirect_policy(tls: &TlsPolicy, headers: bool) -> reqwest::redirect::Policy 
             return attempt.error(format!("more than {MAX_REDIRECTS} redirects"));
         }
         match attempt.previous().first() {
-            Some(start) if !may_follow(start, attempt.url()) => match elsewhere {
-                Elsewhere::Refuse => {
+            Some(start) if !may_follow(start, attempt.url()) => {
+                if refuse {
                     let refused = CrossOriginRedirect {
                         from: origin_of(start),
                         to: origin_of(attempt.url()),
                     };
                     attempt.error(refused)
+                } else {
+                    attempt.stop()
                 }
-                Elsewhere::Stop => attempt.stop(),
-            },
+            }
             _ => attempt.follow(),
         }
     })
@@ -1256,6 +1248,9 @@ mod tests {
     fn get_with(url: &str, conn: &Connection) -> HttpRequest {
         let mut req = get(url);
         req.headers.insert(http::header::AUTHORIZATION, "token t0k".parse().expect("value"));
+        req.headers.insert("sudo", "someone".parse().expect("value"));
+        req.headers.insert("x-gitea-otp", "123456".parse().expect("value"));
+        req.headers.insert("x-keep", "plain".parse().expect("value"));
         conn.apply_headers(&mut req.headers);
         req
     }
@@ -1279,7 +1274,29 @@ mod tests {
         let b_head = b_seen.lock().unwrap().join("");
         assert!(b_head.starts_with("get /x"), "{b_head}");
         assert!(!b_head.contains("cf-access-client-secret"), "{b_head}");
-        assert!(!b_head.contains("authorization"), "{b_head}");
+        for name in redact::SENSITIVE_HEADERS {
+            assert!(!b_head.contains(&format!("\n{name}:")), "{name} followed: {b_head}");
+        }
+        assert!(b_head.contains("x-keep: plain"), "an ordinary header still goes: {b_head}");
+    }
+
+    /// Bug this prevents: `Sudo` and `X-Gitea-OTP` following a redirect to another host on a
+    /// client with no configured headers, because reqwest strips only `Authorization`.
+    #[tokio::test]
+    async fn a_cross_origin_redirect_drops_credentials_with_no_configured_headers() {
+        let (b, b_seen) = recording_server(ok_reply);
+        let (a, _) = recording_server(redirect_reply(format!("http://localhost:{b}/x")));
+        let conn = Connection::default();
+        let t = ReqwestTransport::with_connection("gitea-core/test", &conn).expect("transport");
+        let resp = t
+            .execute(get_with(&format!("http://127.0.0.1:{a}/start"), &conn))
+            .await
+            .expect("followed");
+        assert_eq!(resp.status, 200);
+        let b_head = b_seen.lock().unwrap().join("");
+        for name in ["authorization", "sudo", "x-gitea-otp"] {
+            assert!(!b_head.contains(name), "{name} followed: {b_head}");
+        }
     }
 
     #[tokio::test]
