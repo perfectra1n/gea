@@ -345,7 +345,7 @@ async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
             current.id
         ))
     })?;
-    let team = api.org().edit_team(id, &merge_edit(args, &current)?).await?;
+    let team = api.org().edit_team(id, &merge_edit(args, current)?).await?;
     detail(emit, &team)
 }
 
@@ -359,7 +359,7 @@ async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
 /// `permission` whenever a map is present, so `--permission` without `--unit` is applied by
 /// re-levelling the units the team can already reach. Units at `none` stay at `none`: changing a
 /// level must not quietly grant access to a unit the team was kept out of.
-fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
+fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
     let team_level =
         Some(&current.permission).filter(|p| **p != AccessMode::None).map(AccessMode::as_str);
     let level = args.permission.as_ref().map(PermissionLevel::as_str).or(team_level);
@@ -386,11 +386,11 @@ fn merge_edit(args: &EditArgs, current: &Team) -> Result<EditTeamOption> {
                 .collect(),
         )
     } else {
-        Some(current.units_map.clone())
+        Some(current.units_map)
     };
     Ok(EditTeamOption {
-        name: args.name.clone().unwrap_or_else(|| current.name.clone()),
-        description: Some(args.description.clone().unwrap_or_else(|| current.description.clone())),
+        name: args.name.clone().unwrap_or(current.name),
+        description: Some(args.description.clone().unwrap_or(current.description)),
         // `none` is what Gitea reports for a team whose access is set per unit, and it rejects
         // `none` as a requested level, so it is never echoed back.
         permission: level.map(PermissionLevel::from),
@@ -622,7 +622,7 @@ mod tests {
             all_repositories: false,
             no_all_repositories: false,
         };
-        let body = merge_edit(&args, &current).unwrap();
+        let body = merge_edit(&args, current.clone()).unwrap();
         assert_eq!(body.name, "Dev", "an omitted --name must not rename the team to \"\"");
         assert_eq!(body.description.as_deref(), Some("new"));
         assert_eq!(body.permission, Some(PermissionLevel::Write));
@@ -630,7 +630,10 @@ mod tests {
         assert_eq!(body.includes_all_repositories, Some(true), "an omitted flag is not `false`");
         // And the explicit negative form does change it.
         let args = EditArgs { no_all_repositories: true, ..args };
-        assert_eq!(merge_edit(&args, &current).unwrap().includes_all_repositories, Some(false));
+        assert_eq!(
+            merge_edit(&args, current.clone()).unwrap().includes_all_repositories,
+            Some(false)
+        );
     }
 
     /// Bug this prevents: every `team edit` failing against Gitea 28, which answers a body with
@@ -657,23 +660,23 @@ mod tests {
             all_repositories: false,
             no_all_repositories: false,
         };
-        let wire = serde_json::to_value(merge_edit(&args, &current).unwrap()).unwrap();
+        let wire = serde_json::to_value(merge_edit(&args, current.clone()).unwrap()).unwrap();
         assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
         // `none` is how Gitea reports a per-unit team, and it refuses `none` as a level.
         assert!(wire.get("permission").is_none(), "{wire}");
 
         // --permission re-levels the reachable units and leaves the excluded one excluded.
         let relevel = EditArgs { permission: Some(PermissionLevel::Read), ..args };
-        let body = merge_edit(&relevel, &current).unwrap();
+        let body = merge_edit(&relevel, current.clone()).unwrap();
         assert_eq!(body.units_map.unwrap()["repo.code"], "read");
-        let body = merge_edit(&relevel, &current).unwrap();
+        let body = merge_edit(&relevel, current.clone()).unwrap();
         assert_eq!(body.units_map.unwrap()["repo.wiki"], "none", "a level change granted access");
 
         // --unit replaces the set; with no level anywhere to take it from, it is a usage error.
         let replace = EditArgs { permission: None, units: vec!["repo.issues".into()], ..relevel };
-        assert_eq!(merge_edit(&replace, &current).unwrap_err().exit_code(), 2);
+        assert_eq!(merge_edit(&replace, current.clone()).unwrap_err().exit_code(), 2);
         let replace = EditArgs { permission: Some(PermissionLevel::Write), ..replace };
-        let body = merge_edit(&replace, &current).unwrap();
+        let body = merge_edit(&replace, current.clone()).unwrap();
         assert_eq!(body.units_map, Some(units_at(&["repo.issues".into()], "write")));
     }
 

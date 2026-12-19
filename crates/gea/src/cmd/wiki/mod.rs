@@ -447,16 +447,15 @@ async fn edit(
     let current = fetch(api, slug, &args.page).await?;
     let existing = base64::decode_lossy(&current.content_base64);
     let content = args.body.read(rt, &existing, support::Ext::Markdown)?.unwrap_or(existing);
+    let title = args.title.as_deref().unwrap_or(&current.title);
 
     let body = CreateWikiPageOptions {
         content_base64: Some(base64::encode(&content)),
-        message: Some(args.message.clone().unwrap_or_else(|| {
-            format!("Update {}", args.title.as_deref().unwrap_or(&current.title))
-        })),
+        message: Some(args.message.clone().unwrap_or_else(|| format!("Update {title}"))),
         // Never omitted, though the spec marks it optional: an absent title renamed the page to
         // `unnamed` on Gitea 1.27, and Gitea 28 rejects it with `422 [Title]: Required`. Not
         // renaming means resending the title the page already has.
-        title: Some(args.title.clone().unwrap_or_else(|| current.title.clone())),
+        title: Some(title.to_owned()),
     };
     let page = api
         .repo()
