@@ -2744,3 +2744,188 @@ fn milestone_view_and_bulk_membership() {
         .json();
     assert_eq!(numbers_in(&left), [issue]);
 }
+
+// --------------------------------------------------------------- comments and attachments
+
+/// The bodies of an issue's comments, in order.
+fn comment_bodies(repo: &TestRepo<'_>, n: i64) -> Vec<String> {
+    let (code, body) = repo.api("GET", &format!("issues/{n}/comments"), None);
+    assert_eq!(code, 200, "{body}");
+    let comments: serde_json::Value = serde_json::from_str(&body).expect("a comment list");
+    comments
+        .as_array()
+        .map(|cs| cs.iter().filter_map(|c| c["body"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+/// `--edit-last` amends your newest comment, `--delete` takes a comment id and refuses one from
+/// another issue, and `--delete-last` removes your newest.
+#[test]
+fn comments_can_be_edited_and_deleted_by_last_or_id() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue comment"],
+        hits: ["issueCreateComment", "issueEditComment", "issueDeleteComment", "issueGetComments"]
+    );
+    let repo = TestRepo::create(inst, "commentmodes");
+    let slug = repo.slug();
+    let (n, other) = (seed_issue(&repo, "talked about"), seed_issue(&repo, "elsewhere"));
+    let elsewhere = seed_comment(&repo, other, "on the other issue");
+    let first = seed_comment(&repo, n, "first");
+    seed_comment(&repo, n, "second");
+    let idx = n.to_string();
+
+    inst.gea(["issue", "comment", &idx, "--edit-last", "-b", "second, amended", "-R", &slug])
+        .assert_ok("gea issue comment --edit-last");
+    assert_eq!(comment_bodies(&repo, n), ["first", "second, amended"]);
+
+    inst.gea(["issue", "comment", &idx, "--delete", &elsewhere.to_string(), "--yes", "-R", &slug])
+        .assert_code(2, "--delete with a comment from another issue")
+        .assert_says("not on #");
+    assert_eq!(comment_bodies(&repo, other), ["on the other issue"], "the other issue's comment");
+
+    inst.gea(["issue", "comment", &idx, "--delete", &first.to_string(), "--yes", "-R", &slug])
+        .assert_ok("gea issue comment --delete");
+    inst.gea(["issue", "comment", &idx, "--delete-last", "--yes", "-R", &slug])
+        .assert_ok("gea issue comment --delete-last");
+    assert!(comment_bodies(&repo, n).is_empty(), "{:?}", comment_bodies(&repo, n));
+    inst.gea(["issue", "comment", &idx, "--delete-last", "--yes", "-R", &slug])
+        .assert_code(5, "--delete-last with no comment of yours")
+        .assert_says("you have not commented on");
+}
+
+/// Attachments by name on an issue and on one of its comments, and `issue create
+/// --attachment`: the bytes are compared after the round trip. The binary file is a `.log`
+/// because Gitea refuses attachment types outside its allow-list (`.bin` is a 422).
+#[test]
+fn issue_attachments_round_trip_by_name() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "issue attachment list", "issue attachment upload", "issue attachment download",
+            "issue attachment edit", "issue attachment delete", "issue create", "issue comment"
+        ],
+        hits: [
+            "issueCreateIssueAttachment", "issueListIssueAttachments", "issueEditIssueAttachment",
+            "issueDeleteIssueAttachment", "issueCreateIssueCommentAttachment",
+            "issueListIssueCommentAttachments"
+        ]
+    );
+    let repo = TestRepo::create(inst, "attach");
+    let slug = repo.slug();
+    let scratch = Scratch::new("attach");
+    let one = scratch.file("one.txt", b"first file\n");
+    let two = scratch.file("two.log", &[0u8, 159, 146, 150, 255]);
+    let n = seed_issue(&repo, "with files");
+    let idx = n.to_string();
+    let listed = |extra: &[&str]| {
+        let mut argv = vec![
+            "issue",
+            "attachment",
+            "list",
+            idx.as_str(),
+            "-R",
+            slug.as_str(),
+            "--json",
+            "name",
+        ];
+        argv.extend_from_slice(extra);
+        let out = inst.gea(argv);
+        out.assert_ok("gea issue attachment list");
+        let mut got: Vec<String> = names(&out.json(), "name");
+        got.sort();
+        got
+    };
+
+    inst.gea([
+        "issue",
+        "attachment",
+        "upload",
+        &idx,
+        &one.to_string_lossy(),
+        &two.to_string_lossy(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue attachment upload two files");
+    assert_eq!(listed(&[]), ["one.txt", "two.log"]);
+    inst.gea([
+        "issue",
+        "attachment",
+        "edit",
+        &idx,
+        "one.txt",
+        "--name",
+        "renamed.txt",
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue attachment edit --name");
+    assert_eq!(listed(&[]), ["renamed.txt", "two.log"]);
+
+    let out = scratch.path().join("out");
+    inst.gea(["issue", "attachment", "download", &idx, "-D", &out.to_string_lossy(), "-R", &slug])
+        .assert_ok("gea issue attachment download");
+    assert_eq!(std::fs::read(out.join("renamed.txt")).expect("downloaded"), b"first file\n");
+    assert_eq!(std::fs::read(out.join("two.log")).expect("downloaded"), [0u8, 159, 146, 150, 255]);
+
+    inst.gea([
+        "issue",
+        "attachment",
+        "delete",
+        &idx,
+        "renamed.txt",
+        "two.log",
+        "--yes",
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue attachment delete");
+    assert!(listed(&[]).is_empty());
+
+    // On a comment, through `issue comment --attachment` and `--comment`.
+    let posted = inst
+        .gea([
+            "issue",
+            "comment",
+            &idx,
+            "-b",
+            "see attached",
+            "--attachment",
+            &one.to_string_lossy(),
+            "-R",
+            &slug,
+            "--json",
+            "id",
+        ])
+        .assert_ok("gea issue comment --attachment")
+        .json();
+    let comment = posted["id"].as_i64().expect("a comment id").to_string();
+    assert_eq!(listed(&["--comment", &comment]), ["one.txt"]);
+    assert!(listed(&[]).is_empty(), "a comment's attachment landed on the issue");
+
+    // On a new issue.
+    let created = inst
+        .gea([
+            "issue",
+            "create",
+            "--title",
+            "born with a file",
+            "-b",
+            "",
+            "--attachment",
+            &two.to_string_lossy(),
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea issue create --attachment")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    let (code, body) = repo.api("GET", &format!("issues/{created}/assets"), None);
+    assert_eq!(code, 200, "{body}");
+    let assets: serde_json::Value = serde_json::from_str(&body).expect("assets");
+    assert_eq!(names(&assets, "name"), ["two.log"]);
+}

@@ -20,7 +20,40 @@ const REVIEWS: &str = r#"[{"id":9,"state":"COMMENT","comments_count":1}]"#;
 const REVIEW_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 const RESOLVED_COMMENTS: &str = r#"[{"id":123,"pull_request_review_id":9,"path":"a.rs","position":1,"original_position":0,"body":"x","resolver":{"login":"o"},"html_url":"https://forge.test/o/r/pulls/5#issuecomment-123"}]"#;
 
+const ASSETS: &str = r#"[{"id":3,"name":"a.txt","size":1,"browser_download_url":"https://forge.test/attachments/x"}]"#;
+
 pub const CASES: &[Case] = &[
+    // -------------------------------------------------------------------------- attachments
+    Case {
+        argv: &["issue", "attachment", "upload", "4", "Cargo.toml", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4/assets", ASSETS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["issue", "attachment", "edit", "4", "a.txt", "--name", "b.txt", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4/assets", ASSETS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["issue", "attachment", "delete", "4", "a.txt", "--yes", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4/assets", ASSETS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "attachment", "upload", "5", "Cargo.toml", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR), ("/api/v1/repos/o/r/issues/5/assets", ASSETS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "attachment", "edit", "5", "a.txt", "--name", "b.txt", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR), ("/api/v1/repos/o/r/issues/5/assets", ASSETS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["pr", "attachment", "delete", "5", "a.txt", "--yes", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/pulls/5", PR), ("/api/v1/repos/o/r/issues/5/assets", ASSETS)],
+        git: checkout,
+    },
     // ------------------------------------------------------------------------------------ issue
     Case {
         argv: &["issue", "close", "4", "-R", "o/r"],

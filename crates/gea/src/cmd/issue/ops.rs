@@ -37,7 +37,7 @@ use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
     ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
 };
-use super::{comment, lock, timeline};
+use super::{attachment, comment, lock, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::follow_ups::FollowUps;
@@ -53,6 +53,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
         Cmd::Comment(_) => fields::FIELDS_COMMENT,
         Cmd::Timeline(_) => fields::FIELDS_TIMELINE_COMMENT,
+        Cmd::Attachment(_) => fields::FIELDS_ATTACHMENT,
         Cmd::Create(_)
         | Cmd::List(_)
         | Cmd::View(_)
@@ -80,7 +81,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
         match &args.command {
-            Cmd::Create(a) => create(cx, a).await,
+            Cmd::Create(a) => create(&rt, cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
             Cmd::Close(a) => close(cx, a).await,
@@ -94,6 +95,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 lock(cx, &a.targets, lock::Change::Lock(a.reason.reason.as_ref())).await
             }
             Cmd::Unlock(a) => lock(cx, a, lock::Change::Unlock).await,
+            Cmd::Attachment(a) => {
+                let slug = cx.repo()?.clone();
+                let on = comment::On {
+                    slug: &slug,
+                    index: a.target().number,
+                    thread: comment::Thread::Issue,
+                };
+                attachment::run(&rt, &cx.api, on, a.action(), &mut cx.emit, globals).await
+            }
             Cmd::Timeline(a) => {
                 let slug = cx.repo()?.clone();
                 timeline::run(&cx.api, &slug, a.target.number, &a.opts, globals, &mut cx.emit).await
@@ -129,7 +139,7 @@ struct Draft {
     issue_ref: Option<IssueRef>,
 }
 
-async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
+async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
         return open_new_issue_page(cx, a);
     }
@@ -139,6 +149,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     a.depends.validate()?;
     let links = a.depends.links();
     meta::check_links(&cx.api, cx.repo()?, &links).await?;
+    a.attach.check()?;
     let draft = compose(cx, a).await?;
     let body = create_option(cx, &draft).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
@@ -165,6 +176,9 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
     meta::after_create(&mut steps, at, &issue, meta::Extras { boards: &boards, links: &links })
         .await?;
+    let finish = format!("gea issue attachment upload {}", issue.number);
+    let host = attachment::Host::Issue(issue.number);
+    a.attach.upload(rt, &cx.api, cx.repo()?, host, &finish).await?;
     emit_issue(cx, &issue, "Created")?;
     steps.finish()
 }
@@ -764,7 +778,7 @@ async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     }
     let slug = cx.repo()?.clone();
     let on = comment::On { slug: &slug, index: a.target.number, thread: comment::Thread::Issue };
-    comment::run(rt, &cx.api, on, &a.mode, &a.body, &mut cx.emit).await
+    comment::run(rt, &cx.api, on, &a.mode, &a.body, &a.attach, &mut cx.emit).await
 }
 
 // ----------------------------------------------------------------------------------- edit

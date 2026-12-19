@@ -1798,3 +1798,76 @@ fn a_pull_request_takes_and_clears_a_deadline() {
         .assert_ok("gea pr edit --remove-deadline");
     assert_eq!(due(&pull(&repo, n)), None, "{}", pull(&repo, n));
 }
+
+/// `pr comment --edit-last` and `--delete`, and the five `pr attachment` leaves, on a pull
+/// request's own comments and files.
+#[test]
+fn a_pr_comment_and_attachments_round_trip() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "pr comment", "pr attachment list", "pr attachment upload", "pr attachment download",
+            "pr attachment edit", "pr attachment delete"
+        ]
+    );
+    let repo = TestRepo::create_initialized(inst, "prattach");
+    let slug = repo.slug();
+    branch_with_a_commit(&repo, "attach");
+    let (code, body) =
+        repo.api("POST", "pulls", Some(r#"{"title":"files","head":"attach","base":"main"}"#));
+    assert_eq!(code, 201, "{body}");
+    let n = serde_json::from_str::<serde_json::Value>(&body).expect("a pull request")["number"]
+        .as_i64()
+        .expect("a number")
+        .to_string();
+
+    let posted = inst
+        .gea(["pr", "comment", &n, "-b", "first take", "-R", &slug, "--json", "id"])
+        .assert_ok("gea pr comment")
+        .json();
+    let id = posted["id"].as_i64().expect("an id").to_string();
+    inst.gea(["pr", "comment", &n, "--edit-last", "-b", "second take", "-R", &slug])
+        .assert_ok("gea pr comment --edit-last");
+    let (code, body) = repo.api("GET", &format!("issues/comments/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("second take"), "{body}");
+    inst.gea(["pr", "comment", &n, "--delete", &id, "--yes", "-R", &slug])
+        .assert_ok("gea pr comment --delete");
+    let (code, _) = repo.api("GET", &format!("issues/comments/{id}"), None);
+    assert_eq!(code, 404, "the comment survived --delete");
+
+    let dir = std::env::temp_dir().join(format!("gea-itest-prattach-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "pull request notes\n").expect("a scratch file");
+    let list = || {
+        let out = inst.gea(["pr", "attachment", "list", &n, "-R", &slug, "--json", "name"]);
+        out.assert_ok("gea pr attachment list");
+        out.json().as_array().map_or_else(Vec::new, |a| {
+            a.iter().filter_map(|x| x["name"].as_str().map(str::to_owned)).collect::<Vec<_>>()
+        })
+    };
+    inst.gea(["pr", "attachment", "upload", &n, &file.to_string_lossy(), "-R", &slug])
+        .assert_ok("gea pr attachment upload");
+    inst.gea(["pr", "attachment", "edit", &n, "notes.txt", "--name", "kept.txt", "-R", &slug])
+        .assert_ok("gea pr attachment edit");
+    assert_eq!(list(), ["kept.txt"]);
+    let out = dir.join("out");
+    inst.gea([
+        "pr",
+        "attachment",
+        "download",
+        &n,
+        "kept.txt",
+        "-D",
+        &out.to_string_lossy(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea pr attachment download");
+    assert_eq!(std::fs::read(out.join("kept.txt")).expect("downloaded"), b"pull request notes\n");
+    inst.gea(["pr", "attachment", "delete", &n, "kept.txt", "--yes", "-R", &slug])
+        .assert_ok("gea pr attachment delete");
+    assert!(list().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

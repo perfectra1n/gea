@@ -347,10 +347,14 @@ fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
     }
     let mut out = Vec::new();
     for arg in cmd.get_arguments().filter(|a| a.is_required_set()) {
-        let value = arg
-            .get_possible_values()
-            .first()
-            .map_or_else(|| "x".to_owned(), |v| v.get_name().to_owned());
+        // A number where the argument takes one (`issue attachment download <NUMBER>`), as a
+        // typed parser refuses `x`.
+        let numeric =
+            arg.get_value_names().is_some_and(|names| names.iter().any(|n| n == "NUMBER"));
+        let value = arg.get_possible_values().first().map_or_else(
+            || if numeric { "1".to_owned() } else { "x".to_owned() },
+            |v| v.get_name().to_owned(),
+        );
         match arg.get_long() {
             Some(long) => out.extend([format!("--{long}").into(), value.into()]),
             None => out.push(value.into()),
