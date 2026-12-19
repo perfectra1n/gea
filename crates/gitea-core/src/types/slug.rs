@@ -34,18 +34,27 @@ impl RepoSlug {
         })
     }
 
-    /// The repository a web page belongs to, and the path after the page's marker segment.
+    /// The repository a web page belongs to, and what `read` makes of the path after the page's
+    /// marker segment.
     ///
     /// `url` is `https://host[/subpath]/owner/name/<marker>/<rest>`, or the same path without
     /// scheme and host (`/owner/name/<marker>/<rest>`, which is what Gitea puts in an Actions
     /// commit status's `target_url`). A `?query` and a `#fragment` are not part of the path and
-    /// are dropped. Each of `markers` is one or more path segments (`"pulls"`,
-    /// `"actions/runs"`); the earliest that appears wins, and the two segments in front of it
-    /// are the slug. `rest` has no leading `/`, and is empty when nothing follows the marker.
+    /// are dropped. Each of `markers` is one or more path segments (`"pulls"`, `"actions/runs"`),
+    /// and the two segments in front of a marker are the slug. `rest`, handed to `read`, has no
+    /// leading `/` and is empty when nothing follows the marker.
+    ///
+    /// A marker's text can also be an owner's or a repository's name (`/pull/pulls/pulls/3` is
+    /// pull request 3 of `pull/pulls`), so every occurrence is tried, earliest first, and the
+    /// first whose `rest` `read` accepts wins.
     ///
     /// Parsed here rather than through [`RepoRef`] because the slug sits in front of more
     /// segments, which `RepoRef` would read as the repository's name.
-    pub fn from_web_path<'a>(url: &'a str, markers: &[&str]) -> Option<(RepoSlug, &'a str)> {
+    pub fn from_web_path<'a, T>(
+        url: &'a str,
+        markers: &[&str],
+        mut read: impl FnMut(&'a str) -> Option<T>,
+    ) -> Option<(RepoSlug, T)> {
         let url = url.trim();
         let path = match url.split_once("://") {
             Some((_scheme, rest)) => rest.split_once('/')?.1,
@@ -64,24 +73,22 @@ impl RepoSlug {
             start += seg.len() + 1;
         }
 
-        let (at, len) = (0..segments.len()).find_map(|at| {
-            markers
-                .iter()
-                .find_map(|marker| {
-                    let parts: Vec<&str> = marker.split('/').collect();
-                    let here = segments.get(at..at + parts.len())?;
-                    here.iter()
-                        .map(|(seg, _)| *seg)
-                        .eq(parts.iter().copied())
-                        .then_some(parts.len())
-                })
-                .map(|len| (at, len))
-        })?;
-        let (owner, _) = segments.get(at.checked_sub(2)?)?;
-        let (name, _) = segments.get(at - 1)?;
-        let (_, end) = segments.get(at + len - 1)?;
-        let rest = path.get(*end..)?.trim_start_matches('/');
-        Some((RepoSlug::new(*owner, *name), rest))
+        let marker_len = |at: usize| {
+            markers.iter().find_map(|marker| {
+                let parts: Vec<&str> = marker.split('/').collect();
+                let here = segments.get(at..at + parts.len())?;
+                here.iter().map(|(seg, _)| *seg).eq(parts.iter().copied()).then_some(parts.len())
+            })
+        };
+        // An owner and a name in front of the marker, so the earliest candidate is the third.
+        (2..segments.len()).find_map(|at| {
+            let len = marker_len(at)?;
+            let (owner, _) = segments.get(at - 2)?;
+            let (name, _) = segments.get(at - 1)?;
+            let (_, end) = segments.get(at + len - 1)?;
+            let rest = path.get(*end..)?.trim_start_matches('/');
+            Some((RepoSlug::new(*owner, *name), read(rest)?))
+        })
     }
 }
 
@@ -243,7 +250,7 @@ mod tests {
         let pulls = &["pulls", "pull"][..];
         let runs = &["actions/runs"][..];
         let parse = |url, markers| {
-            RepoSlug::from_web_path(url, markers).map(|(slug, rest)| (slug.to_string(), rest))
+            RepoSlug::from_web_path(url, markers, Some).map(|(slug, rest)| (slug.to_string(), rest))
         };
         let hit = |slug: &str, rest: &'static str| Some((slug.to_owned(), rest));
         assert_eq!(parse("https://h/o/r/pulls/42", pulls), hit("o/r", "42"));
@@ -260,6 +267,25 @@ mod tests {
         // The marker needs an owner and a name in front of it.
         assert_eq!(parse("https://h/r/pulls/42", pulls), None);
         assert_eq!(parse("https://h", pulls), None);
+    }
+
+    /// Bug this prevents: a marker word that is also an owner's or a repository's name read as
+    /// the marker. `/pull/pulls/pulls/3` is pull request 3 of `pull/pulls`, and was no pull
+    /// request at all; under a subpath, the first `pulls` after `/gitea/o` is the repository.
+    #[test]
+    fn a_marker_that_is_also_a_name_is_passed_over_for_a_later_one() {
+        let pulls = &["pulls", "pull"][..];
+        let number = |rest: &str| rest.split('/').next()?.parse::<u32>().ok();
+        let parse = |url| {
+            RepoSlug::from_web_path(url, pulls, number).map(|(slug, n)| (slug.to_string(), n))
+        };
+        let hit = |slug: &str, n| Some((slug.to_owned(), n));
+        assert_eq!(parse("https://h/pull/pulls/pulls/3"), hit("pull/pulls", 3));
+        assert_eq!(parse("/pull/pulls/pulls/3"), hit("pull/pulls", 3));
+        assert_eq!(parse("https://h/o/pulls/pulls/3/files"), hit("o/pulls", 3));
+        assert_eq!(parse("https://h/gitea/o/pulls/pulls/3"), hit("o/pulls", 3));
+        assert_eq!(parse("https://h/pulls/pull/pull/3"), hit("pulls/pull", 3));
+        assert_eq!(parse("https://h/o/pulls/pulls"), None);
     }
 
     #[test]

@@ -46,9 +46,9 @@ impl PrSelector {
     /// install, with `/files` or `/commits` on the end, with a `?query` or a `#comment` anchor, or
     /// GitHub's `/pull/` out of habit.
     pub fn parse_url(raw: &str) -> Option<(RepoSlug, IssueIndex)> {
-        let (slug, rest) = RepoSlug::from_web_path(raw, &["pulls", "pull"])?;
-        let index = rest.split('/').next()?.parse().ok()?;
-        Some((slug, index))
+        RepoSlug::from_web_path(raw, &["pulls", "pull"], |rest| {
+            rest.split('/').next()?.parse().ok()
+        })
     }
 }
 
@@ -117,6 +117,10 @@ mod tests {
             assert_eq!(slug.to_string(), "them/proj", "{raw}");
             assert_eq!(index.get(), 42, "{raw}");
         }
+        // An owner `pull` with a repository `pulls`: the marker words are names here.
+        let (slug, index) =
+            PrSelector::parse_url("https://h/pull/pulls/pulls/3").expect("pull request 3");
+        assert_eq!((slug.to_string().as_str(), index.get()), ("pull/pulls", 3));
         assert_eq!(PrSelector::parse_url("them/proj"), None);
         assert_eq!(PrSelector::parse_url("https://git.example.org/them/proj"), None);
     }
