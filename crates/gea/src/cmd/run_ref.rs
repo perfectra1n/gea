@@ -49,6 +49,7 @@ use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use crate::cmd::run::int;
 use crate::cmd::support;
+use crate::cmd::support::resolve::{Matching, Miss, pick};
 
 /// The accepted forms, as one clause. Shared by the parse error and the not-found hint, so the
 /// two cannot come to describe different syntaxes.
@@ -359,9 +360,10 @@ pub(crate) fn resolve_job<'a>(
 /// without a second copy of the matching:
 ///
 /// * [`JobRef::Id`]: the job with that id.
-/// * [`JobRef::Name`]: a case-insensitive **exact** name match wins; otherwise a unique
-///   case-insensitive **substring** match. More than one match at either stage is a usage error
-///   listing every candidate, because picking one would be a guess.
+/// * [`JobRef::Name`]: [`Matching::IgnoreCaseThenUniqueSubstring`] — a case-insensitive
+///   **exact** name match wins; otherwise a unique case-insensitive **substring** match. More
+///   than one match at either stage is a usage error listing every candidate, because picking
+///   one would be a guess.
 ///
 /// Not found is `ResourceNotFound` (exit 5), listing what *is* there so the next attempt does not
 /// need a separate `gea run jobs`.
@@ -371,31 +373,26 @@ pub(crate) fn pick_job<'a, T>(
     describe: impl Fn(&T) -> String,
     r: &JobRef,
 ) -> Result<&'a T> {
-    let matches: Vec<&T> = match r {
-        JobRef::Id(id) => candidates.iter().filter(|c| job_of(c).id == *id).collect(),
-        JobRef::Name(name) => {
-            let want = name.to_lowercase();
-            let exact: Vec<&T> =
-                candidates.iter().filter(|c| job_of(c).name.to_lowercase() == want).collect();
-            if exact.is_empty() {
-                candidates
-                    .iter()
-                    .filter(|c| job_of(c).name.to_lowercase().contains(&want))
-                    .collect()
-            } else {
-                exact
-            }
+    let name = match r {
+        // Job ids are global, so at most one candidate carries it.
+        JobRef::Id(id) => {
+            return candidates.iter().find(|c| job_of(c).id == *id).ok_or_else(|| {
+                job_not_found(&r.to_string(), candidates.iter().map(&describe).collect())
+            });
         }
+        JobRef::Name(name) => name,
     };
-    match matches.as_slice() {
-        [one] => Ok(one),
-        [] => Err(job_not_found(&r.to_string(), candidates.iter().map(&describe).collect())),
-        many => Err(support::usage(format!(
+    let rule = Matching::IgnoreCaseThenUniqueSubstring;
+    pick(candidates, name, |c| job_of(c).name.as_str(), rule).map_err(|miss| match miss {
+        Miss::None { .. } => {
+            job_not_found(&r.to_string(), candidates.iter().map(&describe).collect())
+        }
+        Miss::Ambiguous { hits } => support::usage(format!(
             "job name {r} matches {} jobs: {}; pass the id to choose one",
-            many.len(),
-            many.iter().map(|c| describe(c)).collect::<Vec<_>>().join(", ")
-        ))),
-    }
+            hits.len(),
+            hits.iter().map(|c| describe(c)).collect::<Vec<_>>().join(", ")
+        )),
+    })
 }
 
 fn job_not_found(what: &str, have: Vec<String>) -> Error {
