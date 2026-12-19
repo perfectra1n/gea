@@ -15,6 +15,98 @@ At least one of:
 
 If a command does none of these, leave it to `gea raw` and say so in the group's `--help`.
 
+## Building a command
+
+Every leaf is the same handful of steps on the same shared modules. Write it this way and `--json`, `--csv`, `--output`, `--dry-run`, `--no-input`, `--page` and `GEA_ERROR_FORMAT` work without the leaf mentioning them.
+
+### The skeleton
+
+```rust
+pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // 1. Output flags, before anything else: a bare `--json` lists the fields here and the
+    //    command stops, with no host, no token and no request. A bad `--jq` is exit 2 here.
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
+        return Ok(());
+    };
+    // 2. Checks that need no runtime (a `SetEdit` pair, a parsed `-f key=value`), so a
+    //    contradiction is a usage error before any credential lookup.
+    // 3. One runtime, one `Api`, one bound `Emit`. `support::in_runtime(globals, emit, ..)` is
+    //    exactly these lines, for a group with nothing to capture between 1 and 3.
+    crate::runtime::block_on(async move {
+        let rt = Runtime::new(globals)?;
+        let api = support::api(&rt);
+        let mut emit = emit.bind(rt.term());
+        match &args.command {
+            Cmd::Close(a) => close(&rt, &api, &mut emit, globals, a).await,
+            // … one arm per subcommand, no `_ =>`
+        }
+    })
+}
+
+async fn close(rt: &Runtime, api: &Api, emit: &mut Emit, globals: &GlobalOpts, a: &CloseArgs) -> Result<()> {
+    let slug = &rt.repo(globals)?.slug;
+    // 4. Resolve. Flags arrive typed (`IssueIndex`, `StateFilter`, `UserArg`, …); names become
+    //    ids through `support::resolve`. Close, reopen and delete check every target first.
+    let plan = Plan::resolve(&a.numbers, async |n: &IssueIndex| {
+        api.issue().get_issue(&slug.owner, &slug.name, n.get()).await
+    })
+    .await?;
+    // 5. Ask: one confirmation for every target, refused naming `--yes` when nobody can answer.
+    plan.confirm(a.yes, |issue| format!("close issue #{}", issue.number))?;
+    // 6. Act, and print each result through the one `Emit`. A failure is an `Error`, returned.
+    plan.run(async |issue| {
+        let closed = api.issue().edit_issue(&slug.owner, &slug.name, issue.number, &CLOSE).await?;
+        emit.one_text(&closed, |_| format!("Closed issue #{}\n", closed.number))
+    })
+    .await
+}
+```
+
+A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or `Interact::of(rt).edit(seed, Ext::Markdown)`); a `-w/--web` leaf builds a `WebUrl` and hands it to `Interact::open` instead of acting. A list replaces 4–6 with `support::fetch` and `emit.list`.
+
+### Need X, use Y
+
+| Need | Use |
+| --- | --- |
+| `--json` fields | `FieldTable::Op("opId")` or `Model(FIELDS_…)`; `Local` only for a document `gea` computes; `None`/`Prose`/`Ignored` to refuse or skip |
+| Print a result | `Emit::one` / `one_text` / `detail` (one object), `list` / `list_value` (a collection, with `Shown::counted` or `Shown::truncated`), `line` (one line of prose), `text` (verbatim text), `done` (stderr confirmation) |
+| A note or warning | `support::note(term, ..)` (stderr, terminal only), `support::warn(..)` (stderr, always) |
+| A list under `-L`, `--limit`, `--paginate`, `--page` | `support::fetch(globals, a.limit, stream, \|p\| ops.x_page(.., p))` → `Fetched::counted(noun)`; `Window::new(..).drain(stream)` with no `_page` twin; `support::pages` for `{data}` / `{total_count}` routes |
+| A state flag | `args::StateFilter` (`open`/`closed`/`all`), `OpenClosed`, `PrStateFilter` + `PrState`, `ThreadState` |
+| An Actions status | `args::ActionsOutcome` → `RunStatus` / `Conclusion`; `RunStatusFilter` for `--status` |
+| A flag whose values the spec enumerates | `value_parser = args::open_enum::<E>()` (passes unknown values through) or `known_enum::<E>()` (rejects them, as `value_parser = [..]` did) |
+| A pull request positional | `args::PrSelector` (`PrRef::{Number, Url, Branch}`) |
+| A user flag that takes `@me` | `args::UserArg`; `UserArg::resolve` / `resolve_or_me`, or `args::resolve_users` for a list (one `GET /user`) |
+| A repository argument | `args::RepoArg` + `RepoArg::complete(host, api, DefaultOwner::Me \| Org(..))` |
+| Repo, org, user or instance scope | `args::OwnerScope::from_flags(org, mine, global, \|\| repo)` |
+| A deadline or a time window | `args::Deadline` (bare date = UTC midnight), `args::TimeBound` (bare date = local midnight) |
+| A tracked-time duration | `args::WorkDuration` (`1h25m`); `args::duration::format` to print one |
+| A value parser's refusal | `args::Refusal` as the `FromStr::Err`, so clap reports it as a `gea` usage error |
+| `--yes` | flatten `args::YesArg`; `support::confirm(a.yes, Action::Fragment("delete webhook 4"))`, or `confirm_typed` for the one action with no undo |
+| Close, reopen, delete | `support::targets::Plan::resolve` → `plan.confirm` → `plan.run` |
+| A commit id, a colour, an id | `gitea_core::types::{CommitSha, AbbrevSha, HexColor}` and `types::ids::{IssueIndex, IssueId, LabelId, …}` as clap value types |
+| Compare two repositories | `RepoSlug::same_repo` (Gitea ignores case); a slug inside a web URL: `RepoSlug::from_web_path` |
+| A label, milestone or team by name | `support::resolve::{label, label_ids, milestone, milestone_id(.., IdFallback::Refuse), team}`; any other name: `resolve::pick(items, name, key, Matching::…)` and `Miss::into_error` |
+| The branch to act on | `resolve::current_branch(git, "-H/--head")`, `current_or_default_branch`, `default_branch`; its pull request: `resolve::pr_for_branch` |
+| `--add-X` / `--remove-X` | `support::SetEdit::new(&add, &remove)`, `.validate(flag, Compare::…)` before the runtime, `.apply(current, ..)` for a replace-only route |
+| A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
+| Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown)` (the editor is `interact::EditorCmd`'s choice) |
+| `-w/--web` | `Interact::of(rt).open(&WebUrl::root(rt).repo(&slug).segment("issues").segment(&n.to_string()))`; prints the URL in a pipe |
+| Ask a question | `support::interact::{ask, ask_with_help, select, ask_yes_no, secret, secret_or_stdin}`, each with a `Needed::Flag("--x")` |
+| Table cells | `support::render::{ago, date, local_time, rfc3339, yes_no, state_cell, label_chip, markdown, dash}` |
+| A usage error | `support::usage(..)`; a missing value that cannot be asked for: `support::missing(flag, what)` |
+| A 404 that names what the user typed | `err.retarget_not_found(Resource::…, id, Some(slug))`; extra advice: `err.with_hint(..)`; a local miss: `support::not_found(Resource::…, id, slug)`; test with `err.is_not_found()` |
+| A unit test of a whole command line | `testing::run_captured(argv, fake, testing::checkout)`; the group's whole output contract in one snapshot: `testing::output_report`; a fake server: `testing::{transport, on, one_page, calls, body}` |
+
+### What a reviewer checks
+
+- **No output or interaction outside its owner.** No `println!`, `print!` or `io::stdout()` outside `output/` (use `Emit`, or `output::stdout()` in the rare leaf that streams); no `inquire::` or `open::` outside `support::interact`; no `eprintln!` (use `support::note`/`warn`). `plumbing-check` and the source scan in `output/` fail the build on each, at a budget of zero (see [ratchets.md](ratchets.md)). The panic ratchet means no new `unwrap`/`expect`/`panic!` either.
+- **Typed at the clap boundary.** A flag with a known set of values, or a structure, is a type from `gea::args` or `gitea_core::types`, never a `String` compared later. No `value_parser = [..]`, no `.as_str() == "open"` on a state.
+- **One `Emit` per run**, prepared before the runtime and bound once. A verb takes `&mut Emit`; it does not build a second one or a `Pipeline`.
+- **Dry runs need nothing new.** Do not check `--dry-run` to print "would …" yourself; the report is written for you. The only dry-run code a leaf may hold is what [Writing a command that honours `--dry-run`](#writing-a-command-that-honours---dry-run) lists.
+- **`--page` only through `Window`.** A list that honours it is added to `cmd::policy::PAGED`; every other leaf refuses it for you.
+- **Every new leaf comes with:** a live itest in `crates/gea-itest/tests/live_*.rs` carrying `cover!(porcelain: ["group verb"])` (the porcelain coverage budget is zero); a dry-run `Case` in `cmd/dry_run_tests/`, or a `cmd::policy::READ_ONLY` entry for a read; and, if it takes `--json`, a `cmd::schema::SCHEMA` row naming the same `FieldTable`.
+
 ## Naming
 
 - **Verbs match `gh`**: `list`, `view`, `create`, `edit`, `close`, `reopen`, `delete`, `comment`, `checkout`, `merge`, `diff`, `status`. Not `get`/`update`/`remove`.
@@ -55,7 +147,7 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 | `-s/--state` | `open` \| `closed` \| `all`, default `open` for list commands |
 | `--owner <ORG>` | Organisation or user board instead of the repository board |
 | `-L <n>` | Maximum items, default 30. **Short only** — the long form is the global `--limit`, which means the same thing |
-| `--yes` | Skip a destructive confirmation |
+| `--yes` | Skip a destructive confirmation. Flatten `args::YesArg`, whose help is the same on every leaf |
 | `--add-X` / `--remove-X` | Edit commands mutate; they never replace a whole set |
 
 `--owner` exists because Gitea exposes the same project routes twice: once under `/{owner}/{repo}/projects/...` for a repository board, and once under `/{owner}/-/projects/...` for an organisation or user board. Same verbs, one flag picks which. It does not collide with any global flag — `--owner` is not among `GlobalOpts`'s names.
@@ -71,7 +163,7 @@ Several global flags change what a command does without the command asking for t
 | Behaviour | What a new command does | Enforced by |
 | --- | --- | --- |
 | `--dry-run` | **Nothing**, if every change it makes is an API request through `Runtime` (or `runtime::client_builder`) or a `git` command through `rt.git()` / `rt.git_in(dir)`. Both seams withhold writes and the command stops at its first one. | `cmd/dry_run_tests`: every porcelain leaf must be a write with a `Case`, listed in `cmd::policy::READ_ONLY`, or refused |
-| `--csv` | **Nothing**, if its JSON output goes through the shared triad (`support::machine::Triad`, `Emit`, `listing`). CSV is an encoding of the `--json` pipeline over the same field table. | `tests/globals.rs`, `output::csv` |
+| `--csv`, `--output` | **Nothing**, if its output goes through `Emit`. CSV is an encoding of the `--json` pipeline over the same field table, and `--output`'s file receives whatever stdout would have, opened once per run. | `tests/globals.rs`, `output::csv` |
 | `--limit`, `--paginate`, `--page` | A list fetches through `support::fetch` (an `ItemStream` plus its `_page` twin, asked for the banner's total only when the list came back full) or drains through `support::Window`; a route that wraps its pages in an object (`{data}`, `{total_count, …}`) goes through `support::pages`. All three honour `-L`/`--limit` and `--paginate`. A list that takes `--page` is added to `cmd::policy::PAGED`. | `cmd::policy::check` refuses `--page` on every other leaf |
 | `--output` | Print through the command's `Emit` and draw with `emit.term()` (the terminal, or a pipe when `--output` names a file), never with `rt.term()`, which is the terminal the command runs on and is for stderr notes, prompts and the browser. | `support::testing::printed_and_saved` (a leaf's output, saved from a colour terminal, equals what it pipes) |
 | `--no-input` | Ask whether it may prompt through `support::can_prompt(rt)` / `support::may_prompt()` (both go through `interact::prompting`, which returns a typed `Prompting` with the reason). Never test a TTY yourself. | `interact::prompting`; an explicit `--editor` is refused by `cmd::policy` |
@@ -92,7 +184,7 @@ Several global flags change what a command does without the command asking for t
 ## Interaction rules
 
 - **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`--no-input`, `--dry-run`, `GEA_PROMPT_DISABLED`, or `prompt = "disabled"` in config). `support::interact::prompting` is the one place that decides.
-- An editor (`-e`, and every editor fallback) is opened only through `support::Interact::edit`, which applies one rule. If stdin and stdout are both terminals, the editor inherits them. Otherwise, on Unix, it runs on `/dev/tty` when that opens, so `-e --json | jq` works. Otherwise, if stdin is a terminal or the editor was chosen for gea or git (`GEA_EDITOR`, `editor` in config.toml, `GIT_EDITOR` or `core.editor`; `interact::EditorSource` records which), it inherits gea's streams and runs, because a chosen editor may be a GUI one (`code --wait`) that needs no terminal. With no terminal at all and only `VISUAL`, `EDITOR` or the platform default (`vi`, or `notepad`) to run, it is a usage error naming `-b/--body` and `-F/--body-file`: CI images export `VISUAL` and `EDITOR` without meaning anything by them. Apart from that, it is refused for exactly what refuses a prompt: a dry run of a write, `--no-input`, `GEA_PROMPT_DISABLED`, or the host's `prompt = "disabled"` (`interact::refusal` decides both). The editor value runs as git runs `core.editor`: through `sh -c '<editor> "$@"'` on Unix, and on Windows split on whitespace with double quotes honoured and backslashes left alone.
+- An editor (`-e`, and every editor fallback) is opened only through `support::Interact::edit` (or `BodyOpts`, which calls it), which applies one rule. If stdin and stdout are both terminals, the editor inherits them. Otherwise, on Unix, it runs on `/dev/tty` when that opens, so `-e --json | jq` works. Otherwise, if stdin is a terminal or the editor was chosen for gea or git (`GEA_EDITOR`, `editor` in config.toml, `GIT_EDITOR` or `core.editor`; `interact::EditorSource` records which), it inherits gea's streams and runs, because a chosen editor may be a GUI one (`code --wait`) that needs no terminal. With no terminal at all and only `VISUAL`, `EDITOR` or the platform default (`vi`, or `notepad`) to run, it is a usage error naming `-b/--body` and `-F/--body-file`: CI images export `VISUAL` and `EDITOR` without meaning anything by them. Apart from that, it is refused for exactly what refuses a prompt: a dry run of a write, `--no-input`, `GEA_PROMPT_DISABLED`, or the host's `prompt = "disabled"` (`interact::refusal` decides both). The editor value runs as git runs `core.editor`: through `sh -c '<editor> "$@"'` on Unix, and on Windows split on whitespace with double quotes honoured and backslashes left alone.
 - When a required value is missing and prompting is unavailable, **error naming the flag** — never hang, never guess. Every `support::interact` question takes a `Needed` (`Needed::Flag("--host")`, or `Needed::Value("the redirect URL")` where no flag exists), and both the refusal and a failed prompt name that, not the prompt's wording.
 - Destructive actions confirm on a terminal and require `--yes` otherwise, through `support::confirm(args.yes, Action::Fragment("delete webhook 4"))` (or `Action::Question` for a whole sentence): the leaf flattens `args::YesArg`, "no" is exit 130, and with nobody to ask the refusal names `--yes`.
 - `close`, `reopen` and `delete` go through `support::targets::Plan`: `Plan::resolve` checks every target before any is changed (one target's failure is its own error; several failures are one `TargetsFailed`, exit 1, and nothing is written), `plan.confirm(args.yes, |t| fragment)` asks once, and `plan.run(async |t| ..)` acts on each and prints what the leaf prints for it, reporting a failure on stderr and carrying on, so the command exits 1 if any target failed. With one target, the output, the confirmation and the exit code are what the leaf printed before it took several.
@@ -101,9 +193,9 @@ Several global flags change what a command does without the command asking for t
 
 ## Output
 
-Every command routes through `gea::output`. Never `println!` a result directly.
+Every command routes through `support::Emit`. Never `println!` a result directly.
 
-- Provide a human renderer using the shared `Table` (`output::table`), and pass the field table from `gitea_client::fields` so `--json` works and bare `--json` can list names.
+- Give `Emit` the command's `FieldTable` (an operation id or a `gitea_client::fields` table) so `--json` works and bare `--json` can list names, and fill the shared `Table` it hands the human view.
 - Render cells with `cmd::support::render`: `ago`, `date`, `local_time`/`when` and `rfc3339` for timestamps (an unset Gitea timestamp becomes the `Blank` you pass, never `1970-01-01` or `55 years ago`), `yes_no` for booleans, `state_cell` for state words, `label_chip` and `markdown`. Keep the `Blank` and `YesNo` form the command already prints; a column's blank and yes/no wording is part of its output.
 - **Human output goes to stdout; progress and warnings go to stderr.** A `Showing N of M` banner is terminal-only.
 - An empty list is **exit 0** with an empty table (or `[]` under `--json`), plus a one-line "no results" note on stderr for a terminal. Emptiness is not an error.
@@ -112,6 +204,7 @@ Every command routes through `gea::output`. Never `println!` a result directly.
 ## Errors
 
 - Report through `gitea_core::Error`. Do not build strings and do not print your own diagnostics: `error::render` owns presentation, and it guarantees every error carries a "what to do" section.
+- A refusal made before any request is `support::usage`, exit 2. A 404 for something the user named keeps its kind, exit code, request and server message: re-point it with `retarget_not_found`, and add the command's own explanation with `with_hint` rather than rewriting the error.
 - If a call fails in a way the taxonomy cannot express, **add a variant** rather than degrading to `Usage` or a bare message. The taxonomy is the product here.
 - Never swallow a server message. `tea`'s worst UX bug is printing `failed to merge PR, is it still open?` for every refusal while discarding the actual reason.
 
@@ -133,9 +226,10 @@ A flag or positional typed as a `gitea_core` type (an id, `HexColor`, `AbbrevSha
 
 Per command, at minimum:
 
-- A `FakeTransport` unit test for the request it builds — method, path, query, body.
-- An `insta` snapshot of human output, and one of `--json` output.
-- An integration test in `crates/gea-itest` for anything with more than one API call.
+- A `FakeTransport` unit test for the request it builds — method, path, query, body (`support::testing`: `transport`, `on`, `calls`, `body`).
+- An `insta` snapshot of human output, and one of `--json` output: `testing::output_report` runs a list of command lines through `run_captured` into one reviewable snapshot.
+- A live test in `crates/gea-itest/tests/live_*.rs` with `cover!(porcelain: [..])`, for every leaf.
+- A dry-run `Case` (or a `READ_ONLY` entry), and a `SCHEMA` row for a leaf with `--json`.
 - A test naming any bug the command's logic exists to prevent.
 
 Golden rule for test names: `merges_with_squash_when_asked`, not `test_merge_2`.
