@@ -2,7 +2,7 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-Change an issue's title, body, labels, assignees or milestone
+Change an issue's title, body, labels, assignees, milestone, due date, boards or dependencies
 
 Usage: gea issue edit [OPTIONS] <NUMBER>
 

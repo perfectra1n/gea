@@ -77,7 +77,9 @@ pub enum Cmd {
     /// Comment on a pull request
     Comment(state::CommentArgs),
     /// Change a pull request's title, body, base or metadata
-    Edit(state::EditArgs),
+    // Boxed: the edit fields it shares with `issue edit` make it one of the largest leaves, and
+    // clippy's `large_enum_variant` measures the whole command tree by its largest one.
+    Edit(Box<state::EditArgs>),
     /// State, mergeability and checks, at a glance
     Status(checks::StatusArgs),
     /// CI checks (exit code 8 while pending)

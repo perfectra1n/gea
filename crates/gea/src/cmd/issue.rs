@@ -68,7 +68,8 @@ branches from issues.
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Create an issue
-    Create(CreateArgs),
+    // Boxed with `edit`: see there.
+    Create(Box<CreateArgs>),
     /// List issues in a repository
     List(ListArgs),
     /// Show one issue
@@ -79,8 +80,10 @@ pub enum Cmd {
     Reopen(TargetsArgs),
     /// Add a comment to an issue
     Comment(CommentArgs),
-    /// Change an issue's title, body, labels, assignees or milestone
-    Edit(EditArgs),
+    /// Change an issue's title, body, labels, assignees, milestone, due date, boards or dependencies
+    // Boxed, as `create` is: the fields they share with `pr` make these the largest leaves,
+    // and clippy's `large_enum_variant` measures the whole command tree by its largest one.
+    Edit(Box<EditArgs>),
     /// Delete one or more issues permanently
     Delete(DeleteArgs),
     /// Pin an issue, optionally at a position
