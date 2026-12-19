@@ -27,25 +27,33 @@ pub struct PathGlob {
 enum Shape {
     Name(String),
     Dir(String),
-    Glob { glob: Glob, file_name_only: bool },
+    /// `literal` is the pattern as written, which also matches as a name: a path such as
+    /// `app/[id]/page.tsx` contains glob characters and is still somebody's file.
+    Glob {
+        glob: Glob,
+        literal: String,
+        file_name_only: bool,
+    },
 }
 
 impl PathGlob {
     /// Whether `path` (repository-relative, `/`-separated) matches.
     pub fn matches(&self, path: &str) -> bool {
         match &self.shape {
-            Shape::Name(name) => {
-                path == name
-                    || path.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'))
-            }
+            Shape::Name(name) => named(path, name),
             Shape::Dir(dir) => path.starts_with(dir.as_str()),
-            Shape::Glob { glob, file_name_only } => {
+            Shape::Glob { glob, literal, file_name_only } => {
                 let subject =
                     if *file_name_only { path.rsplit('/').next().unwrap_or(path) } else { path };
-                glob.matches(subject, Separator::Slash)
+                named(path, literal) || glob.matches(subject, Separator::Slash)
             }
         }
     }
+}
+
+/// `path` is `name`, or under the directory `name`.
+fn named(path: &str, name: &str) -> bool {
+    path == name || path.strip_prefix(name).is_some_and(|rest| rest.starts_with('/'))
 }
 
 impl FromStr for PathGlob {
@@ -62,7 +70,11 @@ impl FromStr for PathGlob {
         let shape = if pattern.contains(GLOB_META) {
             let glob = Glob::new(pattern)
                 .map_err(|why| Refusal::new(format!("{raw:?} is not a glob: {why}")))?;
-            Shape::Glob { glob, file_name_only: !pattern.contains('/') }
+            Shape::Glob {
+                glob,
+                literal: pattern.to_owned(),
+                file_name_only: !pattern.contains('/'),
+            }
         } else if pattern.ends_with('/') {
             Shape::Dir(pattern.to_owned())
         } else {
@@ -115,5 +127,17 @@ mod tests {
         assert!("".parse::<PathGlob>().is_err());
         assert!("/".parse::<PathGlob>().is_err());
         assert!("[a".parse::<PathGlob>().is_err());
+    }
+
+    /// A path with glob characters in its name (Next.js routes) still matches itself, and
+    /// everything under it, as well as what the glob reads.
+    #[test]
+    fn a_glob_also_matches_literally() {
+        let route: PathGlob = "app/[id]/page.tsx".parse().unwrap();
+        assert!(route.matches("app/[id]/page.tsx"));
+        assert!(route.matches("app/i/page.tsx"), "the class still reads as one");
+        assert!(!route.matches("app/x/page.tsx"));
+        let dir: PathGlob = "app/[id]".parse().unwrap();
+        assert!(dir.matches("app/[id]/page.tsx"));
     }
 }
