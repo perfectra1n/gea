@@ -129,12 +129,9 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
             // `HostEntry::from_input` owns the "did they mean http or https" decision, and it has
             // a test table behind it. Re-deriving the scheme here would be a second, worse copy.
             let entry = HostEntry::from_input(given)?;
-            let client = crate::runtime::client_builder(
-                &entry.url,
-                Auth::None,
-                crate::runtime::tls_policy(globals),
-            )
-            .build()?;
+            let config = gitea_core::config::Config::load(crate::cmd::auth::common::env())?;
+            let conn = crate::runtime::connection(globals, &config, None)?;
+            let client = crate::runtime::client_builder(&entry.url, Auth::None, &conn).build()?;
             Ok((client, Term::detect(), entry.name.to_string()))
         }
     }

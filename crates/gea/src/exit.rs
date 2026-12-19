@@ -336,7 +336,9 @@ fn clone_kindless(kind: &ErrorKind) -> Error {
         ErrorKind::UnknownHost { given, known } => {
             Error::new(ErrorKind::UnknownHost { given: given.clone(), known: known.clone() })
         }
-        ErrorKind::TlsVerificationDisabled => Error::new(ErrorKind::TlsVerificationDisabled),
+        ErrorKind::TlsVerificationDisabled { source } => {
+            Error::new(ErrorKind::TlsVerificationDisabled { source: source.clone() })
+        }
         other => usage(render::headline(other)),
     }
 }

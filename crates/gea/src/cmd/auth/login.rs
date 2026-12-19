@@ -5,6 +5,7 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use gitea_core::config::{Grant, HostEntry, HostKey};
 use gitea_core::error::{Result, TokenSource};
+use gitea_core::http::Connection;
 use gitea_core::types::Scope;
 
 use super::common::{self, Setup};
@@ -105,6 +106,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let entry = setup.hosts.add_host(&host_input)?;
         (entry.url.clone(), entry.token_settings_url())
     };
+    let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
 
     if args.with_password {
         if !args.scopes.is_empty() {
@@ -121,7 +123,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 interactive,
                 otp: globals.otp.as_deref(),
                 login: globals.login.as_deref(),
-                tls: crate::runtime::tls_policy(globals),
+                connection,
             },
         );
     }
@@ -148,12 +150,13 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 no_browser: args.no_browser,
                 timeout: std::time::Duration::from_secs(args.timeout),
                 insecure_storage: args.insecure_storage,
+                connection,
             },
         );
     }
 
     let token = read_token(args, &settings_url, interactive, &term)?;
-    store_token(globals, args, setup, &key, &url, &token)
+    store_token(globals, args, setup, &key, &url, &token, &connection)
 }
 
 /// `--host`, or the question when one may be asked.
@@ -176,16 +179,12 @@ fn store_token(
     key: &HostKey,
     url: &str,
     token: &str,
+    connection: &Connection,
 ) -> Result<()> {
     let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
     crate::runtime::block_on(async move {
         let entry = HostEntry::from_input(url)?;
-        let client = common::client_for(
-            &entry,
-            token,
-            TokenSource::Flag,
-            crate::runtime::tls_policy(globals),
-        )?;
+        let client = common::client_for(&entry, token, TokenSource::Flag, connection)?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 

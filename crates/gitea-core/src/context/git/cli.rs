@@ -16,8 +16,8 @@ use super::{GitCtx, Remote};
 pub struct GitCli {
     /// Directory to run in. `None` means the process's current directory.
     cwd: Option<PathBuf>,
-    /// The instance roots git skips certificate checks for under `--insecure-skip-tls-verify`;
-    /// empty verifies everything. See [`TrustedRoots`].
+    /// The instance roots git applies the instance's TLS settings to; empty is git's defaults.
+    /// See [`TrustedRoots`].
     trusted: TrustedRoots,
 }
 
@@ -31,10 +31,10 @@ impl GitCli {
         Self { cwd: Some(dir.into()), trusted: TrustedRoots::default() }
     }
 
-    /// Run every command under `trusted`: each git process carries
-    /// `-c http.<root>.sslVerify=false` for each root in it, and nothing else is relaxed. The
-    /// setting lives on that one process's command line and is never written to a configuration
-    /// file.
+    /// Run every command under `trusted`: each git process carries `-c http.<root>.…` for each
+    /// root in it (`sslVerify=false`, `sslCAInfo`, `sslCert`, `sslKey`), and nothing else changes.
+    /// The settings live on that one process's command line and are never written to a
+    /// configuration file.
     pub fn with_trusted_roots(mut self, trusted: TrustedRoots) -> Self {
         self.trusted = trusted;
         self
@@ -250,7 +250,13 @@ mod tests {
     #[test]
     fn trusted_roots_reach_every_git_invocation_before_the_subcommand() {
         assert_eq!(args_of(&GitCli::new()), ["fetch", "origin"]);
-        let roots = TrustedRoots::for_instance("https://git.example.org/gitea/api/v1");
+        let roots = TrustedRoots::for_instance(
+            "https://git.example.org/gitea/api/v1",
+            super::super::trust::GitTls {
+                insecure: crate::config::Insecure::SkipVerification,
+                ..Default::default()
+            },
+        );
         assert_eq!(
             args_of(&GitCli::in_dir("/tmp").with_trusted_roots(roots)),
             ["-c", "http.https://git.example.org/gitea/.sslVerify=false", "fetch", "origin"]

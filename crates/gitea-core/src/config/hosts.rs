@@ -27,9 +27,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::instance::{HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath};
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
 use crate::error::{Error, ErrorKind, Result, local_failure, usage};
+use crate::http::connection::{load_identity, load_roots};
 use crate::types::Scope;
 
 // ------------------------------------------------------------------------------ HostKey
@@ -210,10 +212,8 @@ pub struct Login {
     /// "OAuth session" while the keyring is locked, and so someone reading this file can see why
     /// a login has no token line.
     ///
-    /// Nothing may depend on it, because an older `gea` will silently drop it. `Login` is a
-    /// typed struct with no catch-all, unlike `Config`, which keeps a `toml::Table` precisely so
-    /// unknown keys survive a round trip — so any field added here is lost the next time an
-    /// older build saves the file.
+    /// Nothing may depend on it, because a `gea` older than the catch-all on `Login` (0.2.x)
+    /// silently drops it when it saves the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The web-session credential document, when the file store holds it.
@@ -223,16 +223,20 @@ pub struct Login {
     /// cookie sent to the web root, which is the only way to reach a route Gitea never gave an
     /// API (see `gitea_core::web`). A login may hold one, both, or neither.
     ///
-    /// Carries the same caveat as `kind`: `Login` is a typed struct with no catch-all, so an
-    /// older `gea` that saves this file **drops this field**. The consequence is one re-login,
-    /// not a corrupt file, and `auth status` reports the slot as empty rather than broken.
+    /// Carries the same caveat as `kind`: a `gea` older than the catch-all on `Login` **drops
+    /// this field** when it saves the file. The consequence is one re-login, not a corrupt file,
+    /// and `auth status` reports the slot as empty rather than broken.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_secret")]
     pub web_session: Option<SecretString>,
+    /// Keys this build does not know, written by a newer gea, kept so a save does not drop
+    /// them. See [`HostEntry::unknown_keys`].
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 impl Login {
     pub fn new(user: impl Into<String>) -> Self {
-        Self { user: user.into(), token: None, scopes: Vec::new(), kind: None, web_session: None }
+        Self { user: user.into(), ..Self::default() }
     }
 }
 
@@ -299,6 +303,14 @@ pub struct HostEntry {
     /// preference. See [`super::secrets`] for why caching it matters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_store: Option<CredentialStore>,
+    /// How to reach the instance: CA, client certificate, headers, certificate checks. See
+    /// [`super::instance`].
+    #[serde(flatten)]
+    pub settings: InstanceSettings,
+    /// Keys this build does not know, written by a newer gea, kept so a save does not drop
+    /// them. Declared after `settings` so serde hands this only what nothing else claimed.
+    #[serde(flatten)]
+    extra: toml::Table,
     /// Serialized last so the TOML emitter puts the `[[hosts.logins]]` sub-tables after
     /// this host's scalar keys; TOML has no way to express a value after a sub-table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -312,7 +324,21 @@ impl HostEntry {
         let name = HostKey::parse(input)?;
         let scheme = scheme_for(input, &name);
         let url = format!("{scheme}://{name}");
-        Ok(Self { name, url, active_login: None, credential_store: None, logins: Vec::new() })
+        Ok(Self {
+            name,
+            url,
+            active_login: None,
+            credential_store: None,
+            settings: InstanceSettings::default(),
+            extra: toml::Table::new(),
+            logins: Vec::new(),
+        })
+    }
+
+    /// Keys in this host's table, and its logins', that this build does not recognise. They
+    /// are kept on save; the caller may warn about them.
+    pub fn unknown_keys(&self) -> impl Iterator<Item = &str> {
+        self.extra.keys().chain(self.logins.iter().flat_map(|l| l.extra.keys())).map(String::as_str)
     }
 
     /// The REST base, e.g. `https://example.org/gitea/api/v1`.
@@ -549,6 +575,108 @@ impl Hosts {
         self.get(key).and_then(|h| h.credential_store)
     }
 
+    // ------------------------------------------------------------------ instance settings
+
+    /// `k`'s value on `key` as `config get` prints it (header values masked), or `None`.
+    pub fn instance_get(&self, key: &HostKey, k: InstanceKey) -> Option<String> {
+        self.get(key)?.settings.display(k)
+    }
+
+    /// Set `k` on `key` from `value` as typed. A path is resolved against `cwd` (the shell's
+    /// directory) and stored absolute, after checking that it reads and parses, so a bad file
+    /// is refused now rather than at the next request. `headers` takes `"Name: value"`, and
+    /// `"Name:"` removes one.
+    pub fn instance_set(
+        &mut self,
+        key: &HostKey,
+        k: InstanceKey,
+        value: &str,
+        cwd: &Path,
+    ) -> Result<()> {
+        let entry = self.get(key).ok_or_else(|| self.unknown_host(key.as_str()))?;
+        let mut settings = entry.settings.clone();
+        let pem = || PemPath::resolve(Path::new(value.trim()), cwd);
+        let refuse = |k: InstanceKey, path: &PemPath, reason: String| {
+            usage(format!("{} for {k} cannot be used: {reason}", path.as_path().display()))
+        };
+        match k {
+            InstanceKey::CaFile => {
+                let path = pem()?;
+                load_roots(path.as_path()).map_err(|why| refuse(k, &path, why))?;
+                settings.ca_file = Some(path);
+            }
+            InstanceKey::ClientCert => {
+                let path = pem()?;
+                // A file holding the key too must hold a usable pair; one holding only the
+                // certificate waits for `client_key`, which checks the pair.
+                let with_key = std::fs::read(path.as_path())
+                    .is_ok_and(|b| b.windows(11).any(|w| w == b"PRIVATE KEY"));
+                if with_key || settings.client_key.is_some() {
+                    let key_path = settings.client_key.as_ref().map(PemPath::as_path);
+                    load_identity(path.as_path(), key_path)
+                        .map_err(|(_, why)| refuse(k, &path, why))?;
+                } else {
+                    load_roots(path.as_path()).map_err(|why| refuse(k, &path, why))?;
+                }
+                settings.client_cert = Some(path);
+            }
+            InstanceKey::ClientKey => {
+                let Some(cert) = settings.client_cert.clone() else {
+                    return Err(usage(format!(
+                        "client_key needs client_cert: set it first with gea config set \
+                         client_cert /path/to/cert.pem --host {key}"
+                    )));
+                };
+                let path = pem()?;
+                load_identity(cert.as_path(), Some(path.as_path()))
+                    .map_err(|(_, why)| refuse(k, &path, why))?;
+                settings.client_key = Some(path);
+            }
+            InstanceKey::Headers => {
+                settings.headers.set(value.parse::<HeaderSpec>()?);
+            }
+            InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
+        }
+        if let Some(entry) = self.get_mut(key) {
+            entry.settings = settings;
+        }
+        Ok(())
+    }
+
+    /// Remove `k` from `key`, returning every key that was removed: unsetting `client_cert`
+    /// also removes `client_key`, which means nothing without it. Empty when nothing was set.
+    pub fn instance_unset(&mut self, key: &HostKey, k: InstanceKey) -> Result<Vec<InstanceKey>> {
+        let known = self.known();
+        let Some(entry) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
+            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+        };
+        let settings = &mut entry.settings;
+        let mut removed = Vec::new();
+        let mut take = |k: InstanceKey, had: bool| {
+            if had {
+                removed.push(k);
+            }
+        };
+        match k {
+            InstanceKey::CaFile => take(k, settings.ca_file.take().is_some()),
+            InstanceKey::ClientCert => {
+                take(k, settings.client_cert.take().is_some());
+                take(InstanceKey::ClientKey, settings.client_key.take().is_some());
+            }
+            InstanceKey::ClientKey => take(k, settings.client_key.take().is_some()),
+            InstanceKey::Headers => {
+                take(k, !std::mem::take(&mut settings.headers).is_empty());
+            }
+            InstanceKey::Insecure => {
+                take(k, !std::mem::take(&mut settings.insecure).is_verify());
+            }
+        }
+        if !removed.is_empty() {
+            self.dirty = true;
+        }
+        Ok(removed)
+    }
+
     // --------------------------------------------------------------------------- logins
 
     /// Adds or updates a login. The first login on a host becomes its active one.
@@ -603,11 +731,10 @@ impl Hosts {
             }
             None => {
                 host.logins.push(Login {
-                    user: user.to_owned(),
                     token,
                     scopes,
                     kind: kind.map(str::to_owned),
-                    web_session: None,
+                    ..Login::new(user)
                 });
                 host.logins.sort_by(|a, b| a.user.cmp(&b.user));
             }
@@ -863,6 +990,7 @@ fn permission_warning(path: &Path) -> Option<ErrorKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PemPath;
 
     #[test]
     fn host_key_normalization() {
@@ -1132,6 +1260,167 @@ mod tests {
         assert!(h.active().is_some());
     }
 
+    /// The shape 0.2.6 writes: no instance settings, nothing unknown.
+    const V026: &str = r#"active = "git.example.org"
+
+[[hosts]]
+name = "git.example.org"
+url = "https://git.example.org"
+active_login = "perf3ct"
+credential_store = "file"
+
+[[hosts.logins]]
+user = "perf3ct"
+token = "abc"
+scopes = ["read:repository"]
+kind = "pat"
+"#;
+
+    fn save_text(h: &mut Hosts) -> String {
+        h.save().unwrap();
+        std::fs::read_to_string(h.path()).unwrap()
+    }
+
+    fn load_text(dir: &tempfile::TempDir, text: &str) -> Hosts {
+        let path = dir.path().join(HOSTS_FILE);
+        std::fs::write(&path, text).unwrap();
+        Hosts::load_at(&path).unwrap()
+    }
+
+    /// Bug this prevents: the new instance-settings fields changing how an existing file
+    /// round-trips, so the first save after an upgrade rewrites every user's hosts.toml.
+    #[test]
+    fn a_0_2_6_hosts_file_loads_and_saves_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = load_text(&dir, V026);
+        assert_eq!(save_text(&mut h), V026);
+    }
+
+    #[test]
+    fn instance_settings_round_trip_with_logins_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = load_text(&dir, V026);
+        let key = HostKey::parse("git.example.org").unwrap();
+        let entry = h.get_mut(&key).unwrap();
+        entry.settings.ca_file =
+            Some(PemPath::resolve(Path::new("hosts.toml"), dir.path()).unwrap());
+        entry.settings.insecure = super::super::Insecure::SkipVerification;
+        entry.settings.headers.set("X-A: $VAR_A".parse().unwrap());
+        let text = save_text(&mut h);
+        let ca = text.find("ca_file").unwrap();
+        let headers = text.find("headers").unwrap();
+        let logins = text.find("[[hosts.logins]]").unwrap();
+        assert!(ca < headers && headers < logins, "{text}");
+        let reread = Hosts::load_at(h.path()).unwrap();
+        assert_eq!(reread.get(&key).unwrap().settings, h.get(&key).unwrap().settings);
+        assert_eq!(reread.get(&key).unwrap().logins.len(), 1);
+    }
+
+    /// Bug this prevents: a newer gea's settings vanishing the first time an older one saves.
+    #[test]
+    fn an_unknown_host_key_and_login_key_survive_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026
+            .replace(
+                "credential_store = \"file\"\n",
+                "credential_store = \"file\"\nfuture_host = 7\n",
+            )
+            .replace("kind = \"pat\"\n", "kind = \"pat\"\nfuture_login = \"x\"\n");
+        let mut h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        let unknown: Vec<&str> = h.get(&key).unwrap().unknown_keys().collect();
+        assert_eq!(unknown, ["future_host", "future_login"]);
+        h.set_active(&key).unwrap();
+        let saved = save_text(&mut h);
+        assert!(saved.contains("future_host = 7"), "{saved}");
+        assert!(saved.contains("future_login = \"x\""), "{saved}");
+    }
+
+    /// Bug this prevents: `auth login` against a known host wiping the CA it was told to trust.
+    #[test]
+    fn add_host_keeps_existing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        h.add_host("https://git.example.org")
+            .unwrap()
+            .settings
+            .headers
+            .set("X-A: 1".parse().unwrap());
+        let again = h.add_host("git.example.org").unwrap();
+        assert!(!again.settings.headers.is_empty());
+    }
+
+    fn tls_fixtures() -> &'static Path {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls"))
+    }
+
+    fn one_host(dir: &tempfile::TempDir) -> (Hosts, HostKey) {
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        let key = h.add_host("git.example.org").unwrap().name.clone();
+        (h, key)
+    }
+
+    #[test]
+    fn set_ca_file_stores_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::CaFile, "ca.pem", tls_fixtures()).unwrap();
+        let shown = h.instance_get(&key, InstanceKey::CaFile).unwrap();
+        assert_eq!(Path::new(&shown), tls_fixtures().join("ca.pem"));
+        assert!(Path::new(&shown).is_absolute());
+    }
+
+    #[test]
+    fn a_non_pem_ca_file_is_refused_at_set_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+        let e = h.instance_set(&key, InstanceKey::CaFile, "junk.pem", dir.path()).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("ca_file"), "{e}");
+        let e = h.instance_set(&key, InstanceKey::CaFile, "missing.pem", dir.path()).unwrap_err();
+        assert!(e.to_string().contains("missing.pem"), "{e}");
+        assert_eq!(h.instance_get(&key, InstanceKey::CaFile), None);
+    }
+
+    #[test]
+    fn client_key_without_client_cert_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let e =
+            h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap_err();
+        assert!(e.to_string().contains("client_cert"), "{e}");
+    }
+
+    #[test]
+    fn unsetting_client_cert_clears_client_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap();
+        // A key that does not belong with the certificate is refused.
+        let e = h.instance_set(&key, InstanceKey::ClientKey, "server.key", tls_fixtures());
+        assert!(e.is_err(), "a mismatched pair must not be stored");
+        assert_eq!(
+            h.instance_unset(&key, InstanceKey::ClientCert).unwrap(),
+            [InstanceKey::ClientCert, InstanceKey::ClientKey]
+        );
+        assert!(h.instance_unset(&key, InstanceKey::ClientKey).unwrap().is_empty());
+    }
+
+    #[test]
+    fn headers_are_set_and_removed_one_at_a_time_and_print_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::Headers, "X-A: secret", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "X-B: $B_VAR", dir.path()).unwrap();
+        assert_eq!(h.instance_get(&key, InstanceKey::Headers).unwrap(), "x-a: <set>\nx-b: $B_VAR");
+        h.instance_set(&key, InstanceKey::Headers, "X-A:", dir.path()).unwrap();
+        assert_eq!(h.instance_get(&key, InstanceKey::Headers).unwrap(), "x-b: $B_VAR");
+        let e = h.instance_set(&key, InstanceKey::Headers, "Authorization: x", dir.path());
+        assert!(e.is_err());
+    }
+
     #[test]
     fn login_debug_never_prints_the_token() {
         let l = Login {
@@ -1140,6 +1429,7 @@ mod tests {
             scopes: vec![],
             kind: None,
             web_session: Some("c00k1e".into()),
+            extra: toml::Table::new(),
         };
         let s = format!("{l:?}");
         assert!(!s.contains("s3cr3t"), "{s}");

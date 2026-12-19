@@ -12,14 +12,20 @@
 //! redaction pass, which is the whole reason `gh` splits them too.
 
 pub mod hosts;
+pub mod instance;
 pub mod secrets;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, local_failure, usage};
+use crate::types::HttpTimeout;
 
 pub use hosts::{HostEntry, HostKey, Hosts, Login};
+pub use instance::{
+    HeaderKey, HeaderSpec, HeaderValueSpec, Headers, Insecure, InstanceKey, InstanceSettings,
+    PemPath,
+};
 pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Token};
 
 /// The preferences file, relative to the config directory.
@@ -271,12 +277,118 @@ macro_rules! str_enum {
 str_enum!(Prompt, Enabled => "enabled", Disabled => "disabled");
 str_enum!(ColorPref, Auto => "auto", Always => "always", Never => "never");
 
-/// Recognized preference keys, following `gh`'s vocabulary wherever `gh` has one.
+/// A preference in `config.toml`, settable globally or per host (`[hosts."<h>"]`).
 ///
 /// `aliases` is deliberately absent: it is a table, not a scalar, and is reached through
 /// [`Config::aliases`] / [`Config::set_alias`] instead of `config set`.
-pub const KEYS: &[&str] =
-    &["browser", "color", "credential_store", "editor", "oauth_client_id", "pager", "prompt"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrefKey {
+    Browser,
+    Color,
+    CredentialStore,
+    Editor,
+    HttpTimeout,
+    OauthClientId,
+    Pager,
+    Prompt,
+}
+
+impl PrefKey {
+    /// Every preference, in the order `config list` shows them.
+    pub const ALL: &'static [Self] = &[
+        Self::Browser,
+        Self::Color,
+        Self::CredentialStore,
+        Self::Editor,
+        Self::HttpTimeout,
+        Self::OauthClientId,
+        Self::Pager,
+        Self::Prompt,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Color => "color",
+            Self::CredentialStore => "credential_store",
+            Self::Editor => "editor",
+            Self::HttpTimeout => "http_timeout",
+            Self::OauthClientId => "oauth_client_id",
+            Self::Pager => "pager",
+            Self::Prompt => "prompt",
+        }
+    }
+}
+
+impl std::fmt::Display for PrefKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Recognized preference keys, following `gh`'s vocabulary wherever `gh` has one: the names of
+/// [`PrefKey::ALL`], for callers that want strings.
+pub const KEYS: &[&str] = &[
+    "browser",
+    "color",
+    "credential_store",
+    "editor",
+    "http_timeout",
+    "oauth_client_id",
+    "pager",
+    "prompt",
+];
+
+/// Any key `gea config` reads or writes: a preference in `config.toml`, or an instance setting
+/// on a host in `hosts.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    Pref(PrefKey),
+    Instance(InstanceKey),
+}
+
+impl Key {
+    /// Every key: preferences, then instance settings.
+    pub fn all() -> impl Iterator<Item = Self> {
+        PrefKey::ALL
+            .iter()
+            .copied()
+            .map(Self::Pref)
+            .chain(InstanceKey::ALL.iter().copied().map(Self::Instance))
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pref(k) => k.as_str(),
+            Self::Instance(k) => k.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Key {
+    type Err = crate::error::Error;
+
+    /// An unknown key is a usage error listing every key, preferences and instance settings
+    /// apart: a user who mistyped `credentials_store` needs to see `credential_store`.
+    fn from_str(s: &str) -> Result<Self> {
+        let name = s.trim();
+        Self::all().find(|k| k.as_str() == name).ok_or_else(|| {
+            let names =
+                |keys: &mut dyn Iterator<Item = &'static str>| keys.collect::<Vec<_>>().join(", ");
+            usage(format!(
+                "unknown config key {name:?}; preferences: {}; instance settings (with --host): {}",
+                names(&mut PrefKey::ALL.iter().map(|k| k.as_str())),
+                names(&mut InstanceKey::ALL.iter().map(|k| k.as_str())),
+            ))
+        })
+    }
+}
 
 // ------------------------------------------------------------------------------- Config
 
@@ -497,6 +609,12 @@ impl Config {
         self.parsed(host, "color")
     }
 
+    /// How long a connection to the host may stall before a request fails. Default: no limit.
+    /// An unparsable stored value is no limit too, like the other typed getters.
+    pub fn http_timeout(&self, host: Option<&str>) -> HttpTimeout {
+        self.string(host, "http_timeout").and_then(|s| s.parse().ok()).unwrap_or_default()
+    }
+
     fn string(&self, host: Option<&str>, key: &str) -> Option<String> {
         self.lookup(host, key)?.as_str().map(str::to_owned).filter(|s| !s.is_empty())
     }
@@ -551,9 +669,12 @@ impl Config {
 }
 
 fn check_key(key: &str) -> Result<&'static str> {
-    KEYS.iter().find(|&&k| k == key).copied().ok_or_else(|| {
-        usage(format!("unknown config key {key:?}; known keys: {}", KEYS.join(", ")))
-    })
+    match key.parse::<Key>()? {
+        Key::Pref(k) => Ok(k.as_str()),
+        Key::Instance(k) => Err(usage(format!(
+            "{k} is an instance setting, stored in hosts.toml; name the instance with --host"
+        ))),
+    }
 }
 
 fn check_value(key: &'static str, value: &str) -> Result<String> {
@@ -575,6 +696,7 @@ fn check_value(key: &'static str, value: &str) -> Result<String> {
             .parse::<CredentialStore>()
             .map(|v| v.as_str().to_owned())
             .map_err(|()| bad(CredentialStore::VALUES)),
+        "http_timeout" => value.parse::<HttpTimeout>().map(|_| value.trim().to_owned()),
         _ => Ok(value.to_owned()),
     }
 }
@@ -586,6 +708,7 @@ fn default_for(key: &str) -> String {
         "prompt" => Prompt::default().as_str().to_owned(),
         "color" => ColorPref::default().as_str().to_owned(),
         "credential_store" => CredentialStore::default().as_str().to_owned(),
+        "http_timeout" => "none".to_owned(),
         _ => String::new(),
     }
 }
@@ -709,6 +832,42 @@ mod tests {
         assert_eq!(e.get("GEA_TOKEN"), None, "not a lossy token");
         assert_eq!(config_dir(&e).unwrap(), PathBuf::from(raw), "the path, byte for byte");
         assert_eq!(MapEnv::new().with("X", "").get_os("X"), None, "empty is still unset");
+    }
+
+    #[test]
+    fn keys_are_the_preference_names() {
+        let names: Vec<&str> = PrefKey::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names, KEYS);
+    }
+
+    #[test]
+    fn unknown_key_lists_preferences_and_instance_settings_separately() {
+        let e = "credentials_store".parse::<Key>().unwrap_err();
+        let msg = e.to_string();
+        let prefs = msg.find("preferences:").unwrap();
+        let inst = msg.find("instance settings").unwrap();
+        assert!(prefs < msg.find("credential_store").unwrap());
+        assert!(inst < msg.find("ca_file").unwrap(), "{msg}");
+        assert_eq!("ca_file".parse::<Key>().unwrap(), Key::Instance(InstanceKey::CaFile));
+        // `Config::set` says where an instance key belongs instead of calling it unknown.
+        let dir = tmp();
+        let e = Config::empty_at(dir.path()).set(None, "ca_file", "/x").unwrap_err();
+        assert!(e.to_string().contains("--host"), "{e}");
+    }
+
+    #[test]
+    fn http_timeout_rejects_a_bare_number() {
+        let dir = tmp();
+        let mut c = Config::empty_at(dir.path());
+        assert_eq!(c.set(None, "http_timeout", "30").unwrap_err().exit_code(), 2);
+        c.set(Some("git.example.org"), "http_timeout", "30s").unwrap();
+        assert_eq!(
+            c.http_timeout(Some("git.example.org")).get(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(c.http_timeout(None), HttpTimeout::NONE);
+        let listed: BTreeMap<_, _> = c.list(None).into_iter().collect();
+        assert_eq!(listed["http_timeout"], "none");
     }
 
     #[test]

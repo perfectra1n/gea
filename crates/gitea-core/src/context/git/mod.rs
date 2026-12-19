@@ -74,7 +74,7 @@ impl GitVersion {
 pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
-pub use trust::{InstanceRoot, TrustedRoots};
+pub use trust::{GitTls, InstanceRoot, TrustedRoots};
 
 /// One git remote. `fetch` and `push` URLs differ whenever `pushInsteadOf` or an explicit
 /// `remote.<name>.pushurl` is configured, and the fetch URL is the one that names the forge

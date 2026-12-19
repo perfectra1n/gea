@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod base64;
+pub mod connection;
 pub mod encode;
 pub mod multipart;
 pub mod paginate;
@@ -64,12 +65,12 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use connection::{Connection, ConnectionSpec, ConnectionWarning, InsecureSource, TlsPolicy};
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
 pub use transport::{
-    ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, TlsPolicy,
-    Transport,
+    ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, Transport,
 };
 
 /// A media type. A newtype rather than a `String` so that `essence()` — the type without its
@@ -399,6 +400,8 @@ struct Inner {
     token_source: Option<TokenSource>,
     /// Whether a 404 under `/repos/{owner}/{repo}/…` triggers the disambiguating probe.
     probe_404: bool,
+    /// Its headers are added to every request; see [`Client::prepare`].
+    connection: Connection,
     caps: Mutex<Option<(Arc<Capabilities>, Instant)>>,
     /// Single-flight gate for [`Client::capabilities`], held **across** the probe — which is
     /// exactly why it is a second lock rather than `caps` promoted to a `tokio::sync::Mutex`.
@@ -434,7 +437,7 @@ pub struct ClientBuilder {
     login: Option<String>,
     probe_404: bool,
     on_wait: Option<WaitSink>,
-    tls: TlsPolicy,
+    connection: Connection,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
 
@@ -459,7 +462,7 @@ impl Client {
             login: None,
             probe_404: true,
             on_wait: None,
-            tls: TlsPolicy::Verify,
+            connection: Connection::default(),
             dry_run: None,
         }
     }
@@ -681,6 +684,9 @@ impl Client {
                 retry: self.inner.retry,
                 token_source: None,
                 probe_404: self.inner.probe_404,
+                // The headers describe the instance, not the credential: an access proxy in front
+                // of it wants them on the token exchange too.
+                connection: self.inner.connection.clone(),
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
@@ -888,6 +894,10 @@ impl Client {
         // Auth first, so a caller-supplied `-H 'Authorization: …'` (layer 1 allows it) wins by
         // overwriting rather than being silently ignored.
         let extra_query = self.inner.creds.apply(&mut headers)?;
+        // The instance's configured headers after the credential (they cannot name it: the
+        // reserved names are refused when set) and before the request's own, so `gea api -H`
+        // still overrides one for a single call.
+        self.inner.connection.apply_headers(&mut headers);
 
         for (name, value) in &req.extra_headers {
             let name = http::HeaderName::from_bytes(name.as_bytes())
@@ -1159,20 +1169,14 @@ impl ClientBuilder {
         self
     }
 
-    /// Accept invalid TLS certificates — self-signed, expired, or issued for another host.
+    /// How to reach the instance: certificate checks, extra roots, a client certificate, extra
+    /// headers and a stall timeout. See [`Connection`].
     ///
-    /// **This turns off the only thing protecting the token in transit.** Anything on the
-    /// network path can read it and impersonate the instance. It exists because a freshly
-    /// stood-up self-hosted Gitea behind a self-signed certificate is a real situation and
-    /// the alternative is people reaching for a worse tool; it is not a convenience.
-    ///
-    /// The better fix is to add the instance's CA certificate to the operating system trust
-    /// store, which the production transport reads. Say so wherever this is offered to a user.
-    ///
-    /// Ignored when a transport is supplied with [`ClientBuilder::transport`]: that transport is
-    /// the caller's, TLS policy included.
-    pub fn danger_accept_invalid_certs(mut self, yes: bool) -> Self {
-        self.tls = if yes { TlsPolicy::AcceptInvalidCerts } else { TlsPolicy::Verify };
+    /// The headers are added to every request this client sends, transport supplied or not; the
+    /// rest applies to the default transport only — a transport supplied with
+    /// [`ClientBuilder::transport`] is the caller's, TLS included.
+    pub fn connection(mut self, conn: Connection) -> Self {
+        self.connection = conn;
         self
     }
 
@@ -1198,7 +1202,9 @@ impl ClientBuilder {
         let host = authority_of(&web_base);
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
-            None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
+            None => {
+                Arc::new(ReqwestTransport::with_connection(&self.user_agent, &self.connection)?)
+            }
         };
         let transport: Arc<dyn Transport> = match self.dry_run {
             Some(log) => Arc::new(crate::dry_run::DryRunTransport::new(transport, log)),
@@ -1215,6 +1221,7 @@ impl ClientBuilder {
                 retry: self.retry,
                 token_source: self.token_source,
                 probe_404: self.probe_404,
+                connection: self.connection,
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
@@ -2082,35 +2089,60 @@ mod tests {
 
     // -------------------------------------------------------------------------- TLS policy
 
-    /// Verification stays on unless it is asked for, by name, in the builder chain.
+    /// Verification stays on unless a connection that turns it off is given.
     #[test]
-    fn tls_verification_is_on_by_default_and_off_only_when_asked() {
+    fn tls_verification_is_on_by_default() {
         assert_eq!(TlsPolicy::default(), TlsPolicy::Verify);
-
         let b = Client::builder("https://git.example.org", Auth::None);
-        assert_eq!(b.tls, TlsPolicy::Verify);
-        assert_eq!(b.danger_accept_invalid_certs(true).tls, TlsPolicy::AcceptInvalidCerts);
+        assert_eq!(b.connection.tls(), &TlsPolicy::Verify);
+    }
 
-        // Reversible, so a caller assembling a builder from config need not branch.
-        let b = Client::builder("https://git.example.org", Auth::None)
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_certs(false);
-        assert_eq!(b.tls, TlsPolicy::Verify);
+    fn connection_with(settings: &crate::config::InstanceSettings, flag: bool) -> Connection {
+        let host = crate::config::HostKey::parse("git.example.org").unwrap();
+        let spec = ConnectionSpec {
+            host: Some(&host),
+            flag_insecure: flag,
+            settings: Some(settings),
+            timeout: crate::types::HttpTimeout::NONE,
+        };
+        Connection::resolve(spec, &crate::config::MapEnv::new()).unwrap().0
     }
 
     /// Both policies must actually build a transport; a `rustls` feature set that cannot express
     /// one of them should fail here rather than the first time a user passes the flag.
     #[test]
     fn both_tls_policies_produce_a_working_transport() {
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
-            ReqwestTransport::with_tls("gitea-core/test", tls)
-                .unwrap_or_else(|e| panic!("{tls:?} did not build: {e}"));
+        let settings = crate::config::InstanceSettings::default();
+        for flag in [false, true] {
+            ReqwestTransport::with_connection("gitea-core/test", &connection_with(&settings, flag))
+                .unwrap_or_else(|e| panic!("insecure={flag} did not build: {e}"));
         }
     }
 
-    /// Bug this prevents: a dry run's withheld write being retried, or a write slipping past the
-    /// wrapper because a test supplied its own transport. The fake underneath must see the read
-    /// and nothing else, and the error must name the request as the API sees it.
+    /// Bug this prevents: a configured header replacing the token, or overriding a `-H` the user
+    /// typed for one call.
+    #[tokio::test]
+    async fn configured_headers_are_sent_after_auth_and_before_caller_headers() {
+        let mut settings = crate::config::InstanceSettings::default();
+        settings.headers.set("X-A: 1".parse().unwrap());
+        settings.headers.set("X-B: kept".parse().unwrap());
+        let t =
+            Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/user", Canned::json(200, "{}")));
+        let client = Client::builder("https://git.example.org", Auth::token("tok"))
+            .transport(t.clone())
+            .connection(connection_with(&settings, false))
+            .build()
+            .unwrap();
+        client.value(Request::get("/user").header("X-A", "2")).await.unwrap();
+        client.anonymous().value(Request::get("/user")).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls[0].header("x-a"), Some("2"), "the request's own header wins");
+        assert_eq!(calls[0].header("x-b"), Some("kept"));
+        assert_eq!(calls[0].header("authorization"), Some("token tok"));
+        assert_eq!(calls[1].header("x-a"), Some("1"), "anonymous keeps the instance's headers");
+        assert_eq!(calls[1].header("authorization"), None);
+    }
+
     #[tokio::test]
     async fn a_dry_run_client_reads_and_withholds_writes_without_retrying() {
         let fake = Arc::new(FakeTransport::new().on(

@@ -145,7 +145,8 @@ impl std::error::Error for Error {
             | TwoFactorRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
-            | TlsVerificationDisabled
+            | TlsVerificationDisabled { .. }
+            | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
             | OauthNotSupported { .. }
             | OauthAuthorizationDenied { .. }
@@ -263,6 +264,8 @@ pub enum TlsProblem {
     /// The two ends could not agree on a handshake: no common protocol version or cipher, or a
     /// reply that is not TLS at all.
     Handshake,
+    /// The server asks for a client certificate, and none is configured for the host.
+    ClientCertificateRequired,
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
@@ -681,9 +684,20 @@ pub enum ErrorKind {
         path: PathBuf,
         mode: u32,
     },
-    /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
-    /// off for this invocation, so the token travels over a connection nothing authenticates.
-    TlsVerificationDisabled,
+    /// A warning, never a failure: `--insecure-skip-tls-verify` or the host's `insecure` setting
+    /// turned certificate verification off, so the token travels over a connection nothing
+    /// authenticates. `source` says which, so the advice names what to undo.
+    TlsVerificationDisabled {
+        source: crate::http::InsecureSource,
+    },
+    /// An instance setting in `hosts.toml` cannot be used: a PEM file that will not read or
+    /// parse, or a header the configuration may not carry. Raised before any request.
+    ConnectionSetting {
+        host: String,
+        key: crate::config::InstanceKey,
+        path: Option<PathBuf>,
+        reason: String,
+    },
     /// With certificate verification off, the server redirected to a different origin, and the
     /// redirect was not followed: the relaxation covers the instance, not wherever it points.
     InsecureRedirectRefused {
@@ -1163,7 +1177,11 @@ impl ErrorKind {
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
-            Usage(_) | UnknownJsonField { .. } | JqCompile { .. } | Template { .. } => 2,
+            Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | ConnectionSetting { .. } => 2,
 
             NotAuthenticated { .. }
             | TokenRejected { .. }
@@ -1237,7 +1255,7 @@ impl ErrorKind {
             | CredFilePermissions { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
-            TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
+            TlsVerificationDisabled { .. } | InsecureRedirectRefused { .. } => 1,
             // The repository context could not be settled from the checkout.
             NotAGitRepo
             | RepoNotResolved { .. }
