@@ -95,7 +95,7 @@ async fn tidy(
             }
         }
         Inspected::Stays(stays) => {
-            if let Some(refused) = refusal(&stays) {
+            if let Some(refused) = refusal(&stays, host) {
                 return Err(refused);
             }
         }
@@ -120,7 +120,7 @@ async fn tidy(
     }
 
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
-    if let Some(refused) = refusal(&done) {
+    if let Some(refused) = refusal(&done, host) {
         // It changed since the first look, while the local steps above ran; those stand.
         if matches!(pruned, Pruned::Deleted { .. }) {
             support::note(term, "the server branch changed while the local branch was cleaned up");
@@ -150,13 +150,13 @@ async fn tidy(
 /// The error for a head branch on the server that has to stay, which `pr clean` exits with;
 /// `None` for the reasons that are only a note (a fork's head, an AGit one, the base branch, a
 /// protected one: none of them will change, so the local branch is still cleaned up).
-fn refusal(stays: &RemoteHead) -> Option<Error> {
+fn refusal(stays: &RemoteHead, host: &HostKey) -> Option<Error> {
     let (branch, state, message) = match stays {
         RemoteHead::Moved { branch, now, commits } => {
             (branch, "moved past the pull request", cleanup::moved(branch, now, commits))
         }
-        RemoteHead::InUse { branch, by } => {
-            (branch, "in use by open pull requests", cleanup::in_use(branch, by))
+        RemoteHead::InUse { branch, slug, by, rule } => {
+            (branch, "in use by open pull requests", cleanup::in_use(branch, host, slug, by, *rule))
         }
         RemoteHead::Deleted(_)
         | RemoteHead::AlreadyGone(_)
@@ -450,7 +450,10 @@ mod tests {
         assert_eq!(err.exit_code(), 1);
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(said.contains("#8 (based on it), #10 (its head) use it"), "{said}");
-        assert!(said.contains("retarget the ones based on it"), "{said}");
+        assert!(
+            said.contains("--base <branch> --host git.example.com -R o/r`"),
+            "the retarget command reaches this repository: {said}"
+        );
         assert!(said.contains("merge or close the ones whose head it is"), "{said}");
         for other in ["#9", "#11", "#7"] {
             assert!(!said.contains(other), "{other} does not use it: {said}");
@@ -504,7 +507,6 @@ mod tests {
             .unwrap_err();
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(said.contains("up/r#30 (its head) uses it"), "{said}");
-        assert!(said.contains("-R owner/name"), "{said}");
         assert!(!said.contains("retarget"), "a head use is not retargeted: {said}");
         assert!(!said.contains("#31"), "up/r's own topic is another branch: {said}");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
@@ -528,10 +530,7 @@ mod tests {
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
         let host = HostKey::parse("git.example.com").unwrap();
         let said = cleanup::rule_protected("topic", &host, &RepoSlug::new("o", "r"));
-        assert!(
-            said.contains("gea branch protection list --host git.example.com -R o/r"),
-            "{said}"
-        );
+        assert!(said.contains("gea branch view topic --host git.example.com -R o/r"), "{said}");
     }
 
     /// git-flow: a protected `develop` that open pull requests are based on is still refused
@@ -551,6 +550,9 @@ mod tests {
         let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
         assert_eq!(err.exit_code(), 1);
         assert!(!deleted(&git, "topic"), "{:?}", git.command_lines());
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("protection rule"), "{said}");
+        assert!(!said.contains("retarget"), "retargeting would not free it: {said}");
     }
 
     /// Two pull requests from one fork branch: cleaning the closed one leaves the local branch

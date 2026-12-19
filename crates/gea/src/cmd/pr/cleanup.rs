@@ -220,7 +220,8 @@ pub enum RemoteHead {
     /// Other open pull requests use the branch, as their base (stacked on it) or as their head:
     /// deleting it would close them (only Gitea's own post-merge deletion retargets a stacked
     /// one), so it was kept.
-    InUse { branch: String, by: Vec<UsedBy> },
+    /// `rule`: a protection rule covers it as well, so freeing it would not let it be deleted.
+    InUse { branch: String, slug: RepoSlug, by: Vec<UsedBy>, rule: bool },
 }
 
 /// An open pull request that uses a branch: in the same repository (`repo` is `None`), or in
@@ -323,7 +324,7 @@ pub async fn inspect_remote_head(
     }
     let by = in_use_by(api, slug, pr, &branch).await?;
     if !by.is_empty() {
-        return Ok(Stays(RemoteHead::InUse { branch, by }));
+        return Ok(Stays(RemoteHead::InUse { branch, slug: slug.clone(), by, rule }));
     }
     // Last: a moved or used branch is a reason to keep the local one too, which a protection
     // rule (a reason to keep only the server's) must not hide.
@@ -423,28 +424,32 @@ async fn open_pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullReques
     api.repo().list_pull_requests(&slug.owner, &slug.name, &query).try_collect().await
 }
 
-/// The sentence for a [`RemoteHead::InUse`] branch, saying what frees it: retargeting the ones
-/// based on it, merging or closing the ones whose head it is (`-R` names another repository's).
-pub fn in_use(branch: &str, by: &[UsedBy]) -> String {
+/// The sentence for a [`RemoteHead::InUse`] branch of `slug` on `host`, saying what frees it:
+/// retargeting the ones based on it, merging or closing the ones whose head it is. Under a
+/// protection rule (`rule`) nothing frees it for deletion, so it says only why it was kept.
+pub fn in_use(branch: &str, host: &HostKey, slug: &RepoSlug, by: &[UsedBy], rule: bool) -> String {
     let list: Vec<String> = by.iter().map(UsedBy::to_string).collect();
-    let (s, them) = if by.len() == 1 { ("", "it") } else { ("s", "them") };
+    let (s, verb, them) = if by.len() == 1 { ("", "uses", "it") } else { ("s", "use", "them") };
+    let used = format!("open pull request{s} {} {verb} it", list.join(", "));
+    if rule {
+        return crate::output::table::defang_line(&format!(
+            "kept branch {branch} on the server, which a branch protection rule covers, and \
+             {used}"
+        ));
+    }
+    let scope = crate::cmd::status_checks::scope_args(host, slug);
     let mut steps = Vec::new();
     if by.iter().any(|u| u.how == Use::Base) {
-        steps.push("retarget the ones based on it with `gea pr edit <number> --base <branch>`");
+        steps.push(format!(
+            "retarget the ones based on it with `gea pr edit <number> --base <branch>{scope}`"
+        ));
     }
     if by.iter().any(|u| u.how == Use::Head) {
-        steps.push("merge or close the ones whose head it is");
+        steps.push("merge or close the ones whose head it is".to_owned());
     }
-    let elsewhere = if by.iter().any(|u| u.repo.is_some()) {
-        " (`-R owner/name` for one in another repository)"
-    } else {
-        ""
-    };
     crate::output::table::defang_line(&format!(
-        "kept branch {branch} on the server: open pull request{s} {} use{} it, and deleting it \
-         would close {them}; {}{elsewhere} first",
-        list.join(", "),
-        if by.len() == 1 { "s" } else { "" },
+        "kept branch {branch} on the server: {used}, and deleting it would close {them}; {} \
+         first",
         steps.join(", and "),
     ))
 }
@@ -475,7 +480,8 @@ pub fn rule_protected(branch: &str, host: &HostKey, slug: &RepoSlug) -> String {
     let scope = crate::cmd::status_checks::scope_args(host, slug);
     crate::output::table::defang_line(&format!(
         "kept branch {branch} on the server: a branch protection rule covers it, and Gitea will \
-         not delete it; `gea branch protection list{scope}` shows the rule"
+         not delete it; `gea branch view {}{scope}` shows the rule",
+        support::shell_quote(branch)
     ))
 }
 
@@ -507,7 +513,7 @@ pub fn note_remote_head(term: &Term, host: &HostKey, done: &RemoteHead) {
         }
         RemoteHead::RuleProtected { branch, slug } => rule_protected(branch, host, slug),
         RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
-        RemoteHead::InUse { branch, by } => in_use(branch, by),
+        RemoteHead::InUse { branch, slug, by, rule } => in_use(branch, host, slug, by, *rule),
     };
     support::note(term, &said);
 }
