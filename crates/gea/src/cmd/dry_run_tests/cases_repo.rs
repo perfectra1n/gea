@@ -193,6 +193,38 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case { argv: &["webhook", "test", "3", "-R", "o/r"], reads: &[], git: checkout },
+    // Neither file exists: a dry run reads no secret, so reaching the write proves it.
+    Case {
+        argv: &[
+            "webhook",
+            "create",
+            "--url",
+            "https://hook.test",
+            "--name",
+            "ci",
+            "--secret-file",
+            "/nonexistent/gea/secret",
+            "--authorization-header-file",
+            "/nonexistent/gea/header",
+            "-R",
+            "o/r",
+        ],
+        reads: &[],
+        git: checkout,
+    },
+    Case {
+        argv: &[
+            "webhook",
+            "edit",
+            "3",
+            "--authorization-header-file",
+            "/nonexistent/gea/header",
+            "-R",
+            "o/r",
+        ],
+        reads: &[],
+        git: checkout,
+    },
     // ------------------------------------------------------------------------ git-hook
     Case {
         argv: &["git-hook", "disable", "pre-receive", "--yes", "-R", "o/r"],
