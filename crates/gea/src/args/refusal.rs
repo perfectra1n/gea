@@ -7,6 +7,7 @@
 //! clap's own parsers refuses (a number, a path, a boolean, one of a closed set) is reworded as a
 //! refusal too, by [`Refusal::of_clap`], naming the argument and what it takes.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::num::{IntErrorKind, ParseFloatError, ParseIntError};
 use std::str::FromStr;
@@ -14,6 +15,7 @@ use std::str::FromStr;
 use clap::error::{ContextKind, ContextValue, ErrorKind as ClapKind};
 
 use gitea_core::error::usage;
+use gitea_core::http::redact;
 use gitea_core::{Error, ErrorKind};
 
 /// Why a value parser refused a value: a usage error's message, naming what to write instead.
@@ -21,9 +23,14 @@ use gitea_core::{Error, ErrorKind};
 pub struct Refusal(String);
 
 impl Refusal {
-    /// A refusal with this message.
+    /// A refusal with this message, with the credentials of any URL it quotes masked: the one
+    /// way a refusal is made, so none can echo a password back.
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        let message = message.into();
+        match redact::urls_in_text(&message) {
+            Cow::Borrowed(_) => Self(message),
+            Cow::Owned(masked) => Self(masked),
+        }
     }
 
     /// The refusal behind a clap error, when a value parser of ours is what clap is reporting.
@@ -48,8 +55,11 @@ impl Refusal {
             }
             ClapKind::ValueValidation | ClapKind::InvalidValue => {
                 let arg = context_str(e, ContextKind::InvalidArg)?;
-                let value = context_str(e, ContextKind::InvalidValue).unwrap_or_default();
-                Some(Self::new(refused(e, arg, value)))
+                // Masked in every shape a value is typed, a bare `user:pass@host/…` included,
+                // which the message's own masking cannot tell from prose.
+                let value =
+                    redact::typed(context_str(e, ContextKind::InvalidValue).unwrap_or_default());
+                Some(Self::new(refused(e, arg, &value)))
             }
             _ => None,
         }
@@ -155,8 +165,8 @@ impl From<Error> for Refusal {
     /// A usage error keeps its message; anything else is described as it would be printed.
     fn from(e: Error) -> Self {
         match *e.kind {
-            ErrorKind::Usage(message) => Self(message),
-            ref other => Self(gitea_core::error::render::headline(other)),
+            ErrorKind::Usage(message) => Self::new(message),
+            ref other => Self::new(gitea_core::error::render::headline(other)),
         }
     }
 }
@@ -242,6 +252,36 @@ mod tests {
             reworded(n().value_parser(clap::value_parser!(std::path::PathBuf)), "").as_deref(),
             Some("--v <N> takes a value, not an empty one")
         );
+    }
+
+    /// Bug this prevents: a refused value that is a URL with a password in it echoed back whole,
+    /// by clap's own parsers' rewording or by a message of ours that quotes it. Every way a
+    /// refusal is made — [`Refusal::new`], [`Refusal::of_clap`] over one of clap's parsers and
+    /// over one of ours ([`Refusal::in_clap`]), and from an [`Error`] — masks it.
+    #[test]
+    fn every_refusal_masks_a_password_it_quotes() {
+        const SECRET: &str = "S3cr?tZq9";
+        let typed = format!("https://user:{SECRET}@h/o/r");
+        let quoting =
+            |s: &str| -> Result<String, Refusal> { Err(Refusal::new(format!("{s:?} is no good"))) };
+        let refused_by = |parser: clap::Arg| {
+            let err = clap::Command::new("t")
+                .arg(parser.long("v"))
+                .try_get_matches_from(["t", "--v", &typed])
+                .expect_err("the parser refuses");
+            Refusal::of_clap(&err).expect("a value refusal").to_string()
+        };
+        let said = [
+            Refusal::new(format!("{typed:?} is no good")).to_string(),
+            refused_by(clap::Arg::new("v").value_parser(clap::value_parser!(u32))),
+            refused_by(clap::Arg::new("v").value_parser(["open", "closed"])),
+            refused_by(clap::Arg::new("v").value_parser(quoting)),
+            Refusal::from(usage(format!("{typed:?} is no good"))).to_string(),
+        ];
+        for s in said {
+            assert!(!s.contains("S3cr") && !s.contains("tZq9"), "{s}");
+            assert!(s.contains("<redacted>@h/o/r"), "{s}");
+        }
     }
 
     #[test]
