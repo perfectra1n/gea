@@ -29,7 +29,7 @@ use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, SavedNameFix, TlsProblem, TokenSource, UpgradeProblem,
+    Resource, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -416,7 +416,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
-        SavedHostName { problem, .. } => problem.clone(),
+        Warning { problem, .. } => problem.clone(),
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
@@ -1609,9 +1609,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, format!("chmod 600 {}", path.display())))
             .todo(Line::note("gea will not read the file until its permissions are restricted.")),
 
-        // The headline says what is wrong with the name; the remedy is specific to it, never
-        // the generic `gea --help`, which cannot change a file.
-        SavedHostName { fix: SavedNameFix::RemoveCredentials { masked, host, path }, .. } => a
+        // The headline says what is wrong; the remedy is specific to it, never the generic
+        // `gea --help`, which clears no warning.
+        Warning { fix: WarningFix::RemoveCredentials { masked, host, path }, .. } => a
             .todo(
                 Line::text(format!("remove the credentials from `{masked}` in "))
                     .and_literal(path.display().to_string()),
@@ -1620,8 +1620,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("a token belongs in ")
                     .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
             ),
-        SavedHostName {
-            fix: SavedNameFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
+        Warning {
+            fix: WarningFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
         } => {
             let a = a.todo(
                 Line::text(format!("remove the credentials from `{masked}` in "))
@@ -1632,12 +1632,35 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 a.todo(Line::text(lead).and_cmd(command.clone()))
             })
         }
-        SavedHostName { fix: SavedNameFix::LogOut(commands), .. } => {
+        Warning { fix: WarningFix::LogOut(commands), .. } => {
             commands.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
                 a.todo(Line::text(lead).and_cmd(command.clone()))
             })
         }
+        Warning { fix: WarningFix::ReplaceAlias { file }, .. } => a.todo(
+            Line::text("replace it with ")
+                .and_cmd(format!("gea alias import {} --clobber", crate::dry_run::shell_word(file))),
+        ),
+        Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
+            let source = if file == "-" { "what was read from stdin".to_owned() } else { file.clone() };
+            a.todo(
+                Line::text(format!("correct {name} in "))
+                    .and_literal(source)
+                    .and_text(", then ")
+                    .and_cmd(format!("gea alias import {}", crate::dry_run::shell_word(file))),
+            )
+        }
+        Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
+            .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
+            .todo(Line::text("").and_cmd(format!("gea auth login --host {host}"))),
+        Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
+            Line::text("only the shell that set it can clear it: ")
+                .and_cmd(format!("unset {}", vars.join(" "))),
+        ),
+        Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
+            .todo(Line::text("a newer gea applies them: ").and_cmd("gea upgrade"))
+            .todo(Line::text("or delete them from ").and_literal(path.display().to_string())),
 
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
@@ -2796,7 +2819,7 @@ mod tests {
             TwoFactorRequired { .. } => "TwoFactorRequired",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
-            SavedHostName { .. } => "SavedHostName",
+            Warning { .. } => "Warning",
             TlsVerificationDisabled => "TlsVerificationDisabled",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             RedirectRefused { .. } => "RedirectRefused",
@@ -3056,39 +3079,6 @@ mod tests {
             CredFilePermissions {
                 path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
                 mode: 0o644,
-            },
-            SavedHostName {
-                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
-                          credentials in its name; gea uses it as 'git.example.org'"
-                    .into(),
-                fix: SavedNameFix::RemoveCredentials {
-                    masked: "https://<redacted>@git.example.org".into(),
-                    host: "git.example.org".into(),
-                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
-                },
-            },
-            SavedHostName {
-                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
-                          credentials in its name, and without them it names the instance \
-                          'git.example.org' is saved for; gea keeps it as written"
-                    .into(),
-                fix: SavedNameFix::RemoveCredentialsOrEntry {
-                    masked: "https://<redacted>@git.example.org".into(),
-                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
-                    logout: vec![
-                        "gea auth logout --host 'https://<redacted>@git.example.org' --login a"
-                            .into(),
-                    ],
-                },
-            },
-            SavedHostName {
-                problem: "\"not a host\" is not a usable host: contains a space; hosts.toml \
-                          saves a host by that name, which only that exact name selects"
-                    .into(),
-                fix: SavedNameFix::LogOut(vec![
-                    "gea auth logout --host 'not a host' --login alice".into(),
-                    "gea auth logout --host 'not a host' --login bob".into(),
-                ]),
             },
             TlsVerificationDisabled,
             InsecureRedirectRefused {
@@ -3384,7 +3374,78 @@ mod tests {
         ]
         .into_iter()
         .chain(all_upgrade_problems().into_iter().map(Upgrade))
+        .chain(
+            all_warning_fixes()
+                .into_iter()
+                .map(|fix| Warning { problem: format!("{} needs fixing", fix_name(&fix)), fix }),
+        )
         .collect()
+    }
+
+    /// One of every [`WarningFix`], named. Exhaustive on purpose, for the reason `variant_name`
+    /// is: a new fix fails to compile here until it is added to `all_warning_fixes`, which is
+    /// what puts it in front of the remedy test and the generic-help test.
+    fn fix_name(f: &WarningFix) -> &'static str {
+        use WarningFix::*;
+        match f {
+            RemoveCredentials { .. } => "RemoveCredentials",
+            LogOut(_) => "LogOut",
+            RemoveCredentialsOrEntry { .. } => "RemoveCredentialsOrEntry",
+            ReplaceAlias { .. } => "ReplaceAlias",
+            CorrectAlias { .. } => "CorrectAlias",
+            LogInAs { .. } => "LogInAs",
+            Unset(_) => "Unset",
+            UpgradeOrDelete { .. } => "UpgradeOrDelete",
+        }
+    }
+
+    fn all_warning_fixes() -> Vec<WarningFix> {
+        use WarningFix::*;
+        vec![
+            RemoveCredentials {
+                masked: "https://<redacted>@git.example.org".into(),
+                host: "git.example.org".into(),
+                path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+            },
+            LogOut(vec![
+                "gea auth logout --host 'not a host' --login alice".into(),
+                "gea auth logout --host 'not a host' --login bob".into(),
+            ]),
+            RemoveCredentialsOrEntry {
+                masked: "https://<redacted>@git.example.org".into(),
+                path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+                logout: vec![
+                    "gea auth logout --host 'https://<redacted>@git.example.org' --login a".into(),
+                ],
+            },
+            ReplaceAlias { file: "my aliases.toml".into() },
+            CorrectAlias { name: "co".into(), file: "-".into() },
+            LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
+            UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
+        ]
+    }
+
+    /// Bug this prevents: a [`WarningFix`] added without a fixture, which the remedy test would
+    /// then never render.
+    #[test]
+    fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
+        let named: std::collections::BTreeSet<&str> =
+            all_warning_fixes().iter().map(fix_name).collect();
+        assert_eq!(named.len(), 8, "a fix has no fixture in all_warning_fixes: {named:?}");
+    }
+
+    /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
+    /// Only a usage error, the one variant about how gea was invoked, may offer it; a warning
+    /// built as one is rendered without it (see the warning writer in the binary).
+    #[test]
+    fn only_a_usage_error_offers_the_generic_help() {
+        for kind in all_variants() {
+            let name = variant_name(&kind);
+            let usage = matches!(kind, ErrorKind::Usage(_));
+            let text = render(&Error::new(kind), Color::Never);
+            assert_eq!(text.contains("gea --help"), usage, "{name}: {text}");
+        }
     }
 
     /// Bug this prevents: an [`UpgradeProblem`] added without a fixture. `Upgrade(_)` is one
@@ -3565,16 +3626,19 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: a `hosts.toml` warning about a saved name ending in the generic
-    /// `gea --help`, which cannot change a file. Each names its own fix: the file to remove the
-    /// credentials from, or every logout that removes the entry.
+    /// Bug this prevents: a warning ending in the generic `gea --help`, which clears none of
+    /// them. Each names its own fix: the file to remove a saved name's credentials from, every
+    /// logout that removes an entry, the import to run again, the login to make, the variables
+    /// to unset, the upgrade that applies unknown keys.
     #[test]
-    fn a_saved_host_name_renders_its_own_fix() {
-        let render_fix = |fix: SavedNameFix| {
-            let kind = ErrorKind::SavedHostName { problem: "p".into(), fix };
-            render(&Error::new(kind), Color::Never)
+    fn a_warning_renders_its_own_fix() {
+        let render_fix = |fix: WarningFix| {
+            let kind = ErrorKind::Warning { problem: "p".into(), fix };
+            let text = render(&Error::new(kind), Color::Never);
+            assert!(!text.contains("gea --help"), "{text}");
+            text
         };
-        let text = render_fix(SavedNameFix::RemoveCredentials {
+        let text = render_fix(WarningFix::RemoveCredentials {
             masked: "https://<redacted>@git.example.org".into(),
             host: "git.example.org".into(),
             path: PathBuf::from(
@@ -3591,13 +3655,13 @@ mod tests {
             "{text}"
         );
         // The host is a word of a command, quoted as one: an IPv6 literal's brackets are a glob.
-        let text = render_fix(SavedNameFix::RemoveCredentials {
+        let text = render_fix(WarningFix::RemoveCredentials {
             masked: "https://<redacted>@[::1]:3000".into(),
             host: "[::1]:3000".into(),
             path: PathBuf::from("/h/hosts.toml"),
         });
         assert!(text.ends_with("gea auth login --host '[::1]:3000'"), "{text}");
-        let text = render_fix(SavedNameFix::RemoveCredentialsOrEntry {
+        let text = render_fix(WarningFix::RemoveCredentialsOrEntry {
             masked: "https://<redacted>@git.example.org".into(),
             path: PathBuf::from("/h/hosts.toml"),
             logout: vec![
@@ -3615,7 +3679,7 @@ mod tests {
             ),
             "{text}"
         );
-        let text = render_fix(SavedNameFix::LogOut(vec![
+        let text = render_fix(WarningFix::LogOut(vec![
             "gea auth logout --host 'not a host' --login alice".into(),
             "gea auth logout --host 'not a host' --login bob".into(),
         ]));
@@ -3627,6 +3691,35 @@ mod tests {
                  and gea auth logout --host 'not a host' --login bob"
             ),
             "{text}"
+        );
+        let ends = |fix: WarningFix, todo: &str| {
+            let text = render_fix(fix);
+            assert!(text.ends_with(&format!("what to do:\n{todo}")), "{text}");
+        };
+        ends(
+            WarningFix::ReplaceAlias { file: "my aliases.toml".into() },
+            "  replace it with gea alias import 'my aliases.toml' --clobber",
+        );
+        ends(
+            WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },
+            "  correct co in aliases.toml, then gea alias import aliases.toml",
+        );
+        ends(
+            WarningFix::CorrectAlias { name: "co".into(), file: "-".into() },
+            "  correct co in what was read from stdin, then gea alias import -",
+        );
+        ends(
+            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            "  to save a token as alice, log in with one alice created:\n  \
+             gea auth login --host git.example.org",
+        );
+        ends(
+            WarningFix::Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
+            "  only the shell that set it can clear it: unset GEA_TOKEN GITEA_TOKEN",
+        );
+        ends(
+            WarningFix::UpgradeOrDelete { path: PathBuf::from("/home/u/config.toml") },
+            "  a newer gea applies them: gea upgrade\n  or delete them from /home/u/config.toml",
         );
     }
 

@@ -4,7 +4,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_core::config::{Grant, HostEntry, HostKey};
-use gitea_core::error::{Result, TokenSource};
+use gitea_core::error::{ErrorKind, Result, TokenSource, WarningFix};
 use gitea_core::types::Scope;
 
 use super::common::{self, Setup};
@@ -194,11 +194,7 @@ fn store_token(
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn_message(&format!(
-                "--login {asked} was ignored: this token belongs to {}, and a token is always \
-                 filed under the account it actually authenticates as",
-                me.login
-            ));
+            common::warn(&gitea_core::Error::new(login_ignored(asked, &me.login, key)));
         }
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
@@ -294,6 +290,18 @@ fn read_stdin_token() -> Result<String> {
     match buf.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(t) => Ok(t.to_owned()),
         None => Err(support::usage("--with-token: stdin was empty")),
+    }
+}
+
+/// The warning for `--login asked` given a token that authenticates as `actual`: the token is
+/// filed under `actual`, and one filed under `asked` is a token `asked` created.
+pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!(
+            "--login {asked} was ignored: this token belongs to {actual}, and a token is always \
+             filed under the account it actually authenticates as"
+        ),
+        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string() },
     }
 }
 

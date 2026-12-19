@@ -14,7 +14,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
-use gitea_core::error::{compat, render, usage};
+use gitea_core::error::{compat, render};
 use gitea_core::{Error, ErrorKind};
 
 /// A command failed, either while clap was still parsing or after.
@@ -282,42 +282,20 @@ fn write_json_line(v: &serde_json::Value) {
     let _ = writeln!(io::stderr(), "{v}");
 }
 
-/// Report a non-fatal problem: a keyring we could not reach, an unreadable `hosts.toml` entry.
+/// Report a non-fatal problem: a keyring we could not reach, an unreadable `hosts.toml` entry,
+/// an alias an import skipped.
 ///
 /// Routed through the *same* [`render`] as a real error, so the advice a variant carries — the
 /// `what to do` block — is not lost just because the problem was survivable. Only the headline
 /// label differs, and it is replaced by dropping `render`'s first line and writing our own,
 /// rather than by styling a second copy of the message.
 pub fn warn(warning: &Error, color: render::Color) {
-    self::warning(&render::error_headline(warning), &kept(warning), color);
+    let _ = write!(io::stderr().lock(), "{}", warning_text(warning, color));
 }
 
-/// [`clone_kindless`], keeping the command's hint, which the remedy shows as its last note: for
-/// a kind reconstructed only as its headline it may be the one useful detail.
-fn kept(warning: &Error) -> Error {
-    let copy = clone_kindless(warning);
-    match &warning.ctx.hint {
-        Some(hint) => copy.with_hint(hint.clone()),
-        None => copy,
-    }
-}
-
-/// Report a non-fatal problem that is a sentence rather than an [`ErrorKind`]: an alias line
-/// that was skipped, a config key this build does not know.
-///
-/// Rendered exactly as [`warn`] renders a usage problem carrying `message`, generic remedy and
-/// all, without the caller having to dress a warning up as a usage error.
-pub fn warn_message(message: &str, color: render::Color) {
-    warning(message, &usage(message), color);
-}
-
-/// The one warning writer.
-fn warning(headline: &str, rendered: &Error, color: render::Color) {
-    let _ = write!(io::stderr().lock(), "{}", warning_text(headline, rendered, color));
-}
-
-/// `label headline`, then the body [`render`] gives `rendered`, each line newline-terminated.
-fn warning_text(headline: &str, rendered: &Error, color: render::Color) -> String {
+/// `label headline`, then the advice [`render`] gives `warning`, if it has its own, each line
+/// newline-terminated.
+fn warning_text(warning: &Error, color: render::Color) -> String {
     let label = match color {
         render::Color::Never => "warning:".to_owned(),
         render::Color::Always => {
@@ -325,9 +303,18 @@ fn warning_text(headline: &str, rendered: &Error, color: render::Color) -> Strin
             format!("{}warning:{}", s.render(), s.render_reset())
         }
     };
-    let full = render::render(rendered, color);
+    // The command's hint is kept either way: on the headline's line when there is no advice to
+    // carry it, as the advice's last note when there is. It may be the one useful detail.
+    let Some(advised) = with_own_advice(warning.kind()) else {
+        return format!("{label} {}\n", render::error_line(warning));
+    };
+    let advised = match &warning.ctx.hint {
+        Some(hint) => advised.with_hint(hint.clone()),
+        None => advised,
+    };
+    let mut text = format!("{label} {}\n", render::error_headline(warning));
+    let full = render::render(&advised, color);
     let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-    let mut text = format!("{label} {headline}\n");
     if !body.trim().is_empty() {
         text.push_str(body.trim_end());
         text.push('\n');
@@ -335,28 +322,38 @@ fn warning_text(headline: &str, rendered: &Error, color: render::Color) -> Strin
     text
 }
 
+/// `kind` again, for the variants whose advice names their own fix; `None` for the rest, which
+/// a warning then states as its headline alone.
+///
 /// `ErrorKind` is deliberately not `Clone` (it holds an `io::Error`), and [`render::render`]
-/// wants an owned [`Error`]. Rather than widen the published API, re-render through the one
-/// variant that always survives: for everything else we hand the renderer a `Usage` carrying
-/// the headline, which yields the generic remedy, and for the variants that actually appear as
-/// warnings we would rather have the real advice — so those are reconstructed.
-fn clone_kindless(warning: &Error) -> Error {
-    match warning.kind() {
+/// wants an owned [`Error`]. Rather than widen the published API, the variants that appear as
+/// warnings are reconstructed. Everything else, a usage error among them, is told by its
+/// headline: a usage error's remedy is the generic `gea --help`, which clears no warning, and a
+/// failure reported as a warning (a `hosts.toml` that could not be rewritten) has no advice
+/// that fits a command which carried on.
+fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
+    let kind = match kind {
         ErrorKind::KeyringUnavailable { cause } => {
-            Error::new(ErrorKind::KeyringUnavailable { cause: cause.clone() })
+            ErrorKind::KeyringUnavailable { cause: cause.clone() }
         }
         ErrorKind::CredFilePermissions { path, mode } => {
-            Error::new(ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode })
+            ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode }
         }
-        ErrorKind::SavedHostName { problem, fix } => {
-            Error::new(ErrorKind::SavedHostName { problem: problem.clone(), fix: fix.clone() })
+        ErrorKind::Warning { problem, fix } => {
+            ErrorKind::Warning { problem: problem.clone(), fix: fix.clone() }
         }
         ErrorKind::UnknownHost { given, known } => {
-            Error::new(ErrorKind::UnknownHost { given: given.clone(), known: known.clone() })
+            ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
         }
-        ErrorKind::TlsVerificationDisabled => Error::new(ErrorKind::TlsVerificationDisabled),
-        _ => usage(render::error_headline(warning)),
-    }
+        ErrorKind::OauthRefreshFailed { host, login, reason } => ErrorKind::OauthRefreshFailed {
+            host: host.clone(),
+            login: login.clone(),
+            reason: reason.clone(),
+        },
+        ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
+        _ => return None,
+    };
+    Some(Error::new(kind))
 }
 
 /// True when the failure is the reader at the other end of a pipe going away.
@@ -421,11 +418,12 @@ fn notes(color: render::Color) {
 
 #[cfg(test)]
 mod tests {
+    use gitea_core::error::usage;
+
     use super::*;
 
-    /// Bug this prevents: a warning whose kind is re-rendered only as its headline losing the
-    /// command's hint — the remedy that would have shown it is the generic one — when the hint
-    /// held the one useful detail.
+    /// Bug this prevents: a warning whose kind is told by its headline alone losing the
+    /// command's hint, when the hint held the one useful detail.
     #[test]
     fn a_warning_keeps_the_commands_hint() {
         let e = Error::new(ErrorKind::ResourceNotFound {
@@ -436,24 +434,100 @@ mod tests {
             server_message: None,
         })
         .with_hint("the jobs are: build (id 11), lint (id 12)");
-        let text = warning_text(&render::error_headline(&e), &kept(&e), render::Color::Never);
-        assert!(text.starts_with("warning: there is no job deploy\n"), "{text}");
-        assert!(text.contains("the jobs are: build (id 11), lint (id 12)"), "{text}");
+        let text = warning_text(&e, render::Color::Never);
+        assert_eq!(
+            text,
+            "warning: there is no job deploy; the jobs are: build (id 11), lint (id 12)\n"
+        );
     }
 
-    /// A sentence warning reads exactly as the same sentence wrapped in a usage error did, so
-    /// moving a caller from one to the other changes nothing on stderr.
+    /// Bug this prevents: a warning whose remedy is the generic `gea --help`, which clears none
+    /// of them. Every kind a warning is built from, in both colours: the ones that carry their
+    /// own advice keep it, and the rest, a usage error and a failure reported as a warning among
+    /// them, are told by their headline alone.
     #[test]
-    fn a_message_warning_matches_the_usage_warning_it_replaced() {
-        let message = "skipped gl = not an alias line";
-        for color in [render::Color::Never, render::Color::Always] {
-            let warning = Error::new(ErrorKind::Usage(message.to_owned()));
-            let before =
-                warning_text(&render::error_headline(&warning), &clone_kindless(&warning), color);
-            let after = warning_text(message, &usage(message), color);
-            assert_eq!(before, after);
-            assert!(after.contains(message));
+    fn no_warning_offers_the_generic_help() {
+        use gitea_core::config::HostKey;
+        use gitea_core::error::KeyringCause;
+        let host = HostKey::parse("git.example.org").unwrap();
+        let refused = usage("alias names cannot contain spaces");
+        let kinds = [
+            ErrorKind::Usage("hosts.toml has both 'a' and 'b' for the same instance".into()),
+            ErrorKind::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
+            ErrorKind::KeyringUnavailable { cause: KeyringCause::NoBackend },
+            ErrorKind::CredFilePermissions { path: "/h/hosts.toml".into(), mode: 0o644 },
+            ErrorKind::UnknownHost { given: "x".into(), known: vec!["git.example.org".into()] },
+            ErrorKind::OauthRefreshFailed {
+                host: "git.example.org".into(),
+                login: "alice".into(),
+                reason: None,
+            },
+            ErrorKind::TlsVerificationDisabled,
+            crate::cmd::alias::already_set("co", "aliases.toml"),
+            crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
+            crate::cmd::auth::login::login_ignored("alice", "bob", &host),
+            crate::cmd::auth::logout::token_still_exported(vec!["GEA_TOKEN".into()]),
+            crate::cmd::config::unknown_keys(std::path::Path::new("/h/config.toml"), &["x".into()]),
+        ];
+        let warnings = kinds.map(Error::new);
+        for warning in &warnings {
+            for color in [render::Color::Never, render::Color::Always] {
+                let text = warning_text(warning, color);
+                assert!(text.contains(&render::error_headline(warning)), "{text}");
+                assert!(!text.contains("gea --help"), "{text}");
+            }
         }
+        let advised = |w: &Error| warning_text(w, render::Color::Never).contains("what to do:");
+        assert!(!advised(&warnings[0]) && !advised(&warnings[1]));
+        assert!(warnings[2..].iter().all(advised));
+    }
+
+    /// The warnings that are a sentence each say what clears them, under the sentence.
+    #[test]
+    fn each_sentence_warning_names_its_own_fix() {
+        use gitea_core::config::HostKey;
+        let host = HostKey::parse("git.example.org").unwrap();
+        let text = |k: ErrorKind| warning_text(&Error::new(k), render::Color::Never);
+        assert_eq!(
+            text(crate::cmd::alias::already_set("co", "my aliases.toml")),
+            "warning: skipped co: an alias by that name exists\n\nwhat to do:\n  \
+             replace it with gea alias import 'my aliases.toml' --clobber\n"
+        );
+        assert_eq!(
+            text(crate::cmd::alias::refused(
+                "my co",
+                &usage("alias names cannot contain spaces"),
+                "-"
+            )),
+            "warning: skipped my co: alias names cannot contain spaces\n\nwhat to do:\n  \
+             correct my co in what was read from stdin, then gea alias import -\n"
+        );
+        assert_eq!(
+            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host)),
+            "warning: --login alice was ignored: this token belongs to bob, and a token is \
+             always filed under the account it actually authenticates as\n\nwhat to do:\n  \
+             to save a token as alice, log in with one alice created:\n  \
+             gea auth login --host git.example.org\n"
+        );
+        assert_eq!(
+            text(crate::cmd::auth::logout::token_still_exported(vec![
+                "GEA_TOKEN".into(),
+                "GITEA_TOKEN".into()
+            ])),
+            "warning: a token is still exported in your environment (GEA_TOKEN and \
+             GITEA_TOKEN), and gea keeps using it: no process can unset a variable in its \
+             parent shell\n\nwhat to do:\n  \
+             only the shell that set it can clear it: unset GEA_TOKEN GITEA_TOKEN\n"
+        );
+        assert_eq!(
+            text(crate::cmd::config::unknown_keys(
+                std::path::Path::new("/h/config.toml"),
+                &["future".into(), "other".into()]
+            )),
+            "warning: /h/config.toml has 2 key(s) this build does not recognise (future, \
+             other); they are preserved, not applied\n\nwhat to do:\n  \
+             a newer gea applies them: gea upgrade\n  or delete them from /h/config.toml\n"
+        );
     }
 
     /// Bug this prevents: `gea … | head -1` exiting non-zero, which turns every such pipeline
@@ -552,7 +626,7 @@ mod tests {
     fn a_keyring_warning_keeps_its_advice() {
         let kind =
             ErrorKind::KeyringUnavailable { cause: gitea_core::error::KeyringCause::NoBackend };
-        let rendered = render::render(&clone_kindless(&Error::new(kind)), render::Color::Never);
+        let rendered = warning_text(&Error::new(kind), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
         assert!(rendered.contains("GEA_CREDENTIAL_STORE"), "{rendered}");
     }

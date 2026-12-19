@@ -159,7 +159,7 @@ impl std::error::Error for Error {
             | TwoFactorRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
-            | SavedHostName { .. }
+            | Warning { .. }
             | TlsVerificationDisabled
             | InsecureRedirectRefused { .. }
             | RedirectRefused { .. }
@@ -376,26 +376,39 @@ pub enum KeyringCause {
     Other(String),
 }
 
-/// What clears an [`ErrorKind::SavedHostName`] warning.
+/// What clears an [`ErrorKind::Warning`].
 ///
-/// The warning carries its own remedy, rendered as its `what to do`, because the generic one
-/// (`gea --help`) cannot clear a problem in a file: only editing that file, or the command that
-/// rewrites the entry, does.
+/// A warning carries its own remedy, rendered as its `what to do`, because the generic one
+/// (`gea --help`) clears none of them: a problem in a file is cleared by editing that file or by
+/// the command that rewrites it, one in the environment by the shell that set it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SavedNameFix {
-    /// The name carries credentials: remove them from the name, shown `masked`, in the file at
-    /// `path`. A token for `host`, the name as gea uses it, is saved by `gea auth login`.
+pub enum WarningFix {
+    /// A saved host name carries credentials: remove them from the name, shown `masked`, in the
+    /// file at `path`. A token for `host`, the name as gea uses it, is saved by `gea auth login`.
     RemoveCredentials { masked: String, host: String, path: PathBuf },
-    /// The name does not read as a host: the `gea auth logout` commands that remove the entry,
-    /// one per login and the last taking the entry with it, or the one that removes an entry
-    /// with no login.
+    /// A saved host name does not read as a host: the `gea auth logout` commands that remove
+    /// the entry, one per login and the last taking the entry with it, or the one that removes
+    /// an entry with no login.
     LogOut(Vec<String>),
-    /// The name carries credentials and is kept as written (without them it names an instance
+    /// A saved host name carries credentials and is kept as written (without them it names an instance
     /// another entry is saved for, or it does not read as a host): remove them from the name,
     /// shown `masked`, in the file at `path`, or remove the entry with the `gea auth logout`
-    /// commands in `logout` (as [`SavedNameFix::LogOut`]'s). `logout` is empty when another
+    /// commands in `logout` (as [`WarningFix::LogOut`]'s). `logout` is empty when another
     /// entry is printed alike, so no command can select this one.
     RemoveCredentialsOrEntry { masked: String, path: PathBuf, logout: Vec<String> },
+    /// An imported alias was skipped because one by that name exists: importing `file` again
+    /// with `--clobber` replaces it. `file` is as given, `-` for stdin.
+    ReplaceAlias { file: String },
+    /// An imported alias was refused: correct `name` in `file`, then import it again.
+    CorrectAlias { name: String, file: String },
+    /// `gea auth login --login asked` was given a token that authenticates as someone else:
+    /// a token filed under `asked` is one `asked` created, logged in with on `host`.
+    LogInAs { asked: String, host: String },
+    /// Environment variables gea reads that only the shell that set them can clear.
+    Unset(Vec<String>),
+    /// `config.toml` at `path` holds keys this build does not know: a newer gea applies them,
+    /// and deleting them from the file drops them.
+    UpgradeOrDelete { path: PathBuf },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -809,12 +822,12 @@ pub enum ErrorKind {
         path: PathBuf,
         mode: u32,
     },
-    /// A warning, never a failure: a name `hosts.toml` saves a host under that gea can use only
-    /// in part. Every other saved host still works, so the file loads and says so. `problem` is
-    /// the headline; `fix` is what clears it.
-    SavedHostName {
+    /// A warning, never a failure: something gea worked around and carried on past, such as a
+    /// name `hosts.toml` saves a host under that gea can use only in part, or an alias an import
+    /// skipped. `problem` is the headline; `fix` is what clears it.
+    Warning {
         problem: String,
-        fix: SavedNameFix,
+        fix: WarningFix,
     },
     /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
     /// off for this invocation, so the token travels over a connection nothing authenticates.
@@ -1396,7 +1409,7 @@ impl ErrorKind {
             | WebAuthnRequired { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
-            | SavedHostName { .. } => 1,
+            | Warning { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
             TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
