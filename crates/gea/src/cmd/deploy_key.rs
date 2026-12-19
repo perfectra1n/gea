@@ -30,6 +30,7 @@ use gitea_core::error::Result;
 use gitea_core::types::ids::KeyId;
 
 use crate::args::YesArg;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -154,13 +155,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
 
             Cmd::Delete(a) => {
-                support::confirm(
-                    a.yes,
-                    support::Action::Fragment(&format!("delete deploy key {} from {slug}", a.id)),
-                )?;
-                api.repo().delete_key(&slug.owner, &slug.name, a.id.get()).await?;
-                emit.done(&format!("deleted deploy key {}", a.id));
-                Ok(())
+                // An id is acted on as typed: the delete is what finds a missing one.
+                let plan = Plan::resolve(&[a.id], async |id: &KeyId| Ok(*id)).await?;
+                plan.confirm(a.yes, |id| format!("delete deploy key {id} from {slug}"))?;
+                plan.run(async |id| {
+                    api.repo().delete_key(&slug.owner, &slug.name, id.get()).await?;
+                    emit.done(&format!("deleted deploy key {id}"));
+                    Ok(())
+                })
+                .await
             }
         }
     })
