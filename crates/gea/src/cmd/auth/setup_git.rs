@@ -4,7 +4,6 @@
 //! `git push`, and the obvious "fix" is to paste the token into the remote URL — where it ends up
 //! in `.git/config`, in `git remote -v` output, and in every screenshot of the repository.
 
-use std::io::Write;
 use std::process::Command;
 
 use clap::Args as ClapArgs;
@@ -13,6 +12,7 @@ use gitea_core::error::Result;
 
 use super::common::{self, Setup};
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -97,11 +97,9 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     for step in &steps {
         run_git(step)?;
     }
-    let mut out = support::writer(globals)?;
-    writeln!(out, "git will now authenticate to {key} with your gea token")?;
-    writeln!(out, "Helper: {helper}")?;
-    out.flush()?;
-    Ok(())
+    let mut out = Emit::plain(globals);
+    out.line(&format!("git will now authenticate to {key} with your gea token"))?;
+    out.line(&format!("Helper: {helper}"))
 }
 
 /// The value git stores, e.g. `!/usr/local/bin/gea auth git-credential`.

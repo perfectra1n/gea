@@ -6,13 +6,12 @@
 //! makes "where can a token leak from?" answerable, and it lets *this* command warn when the
 //! destination is a terminal, where the secret lands in scrollback and in any recording.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_core::error::{Error, ErrorKind, Result};
 
 use super::common::{self, Setup};
 use crate::cmd::support;
+use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
@@ -66,15 +65,9 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         );
     }
 
-    let mut out = support::writer(globals)?;
+    let mut out = Emit::plain(globals);
     // A newline for a human, none for a pipe. `$(gea auth token)` strips a trailing newline
     // anyway, but `read -r -N` and a `curl --config -` do not, and a stray byte in an
     // `Authorization` header is a 401 nobody can explain.
-    if term.tty {
-        writeln!(out, "{}", credential.expose())?;
-    } else {
-        out.write_all(credential.expose().as_bytes())?;
-    }
-    out.flush()?;
-    Ok(())
+    if term.tty { out.line(credential.expose()) } else { out.text(credential.expose()) }
 }
