@@ -27,19 +27,31 @@
 //! fail would be worse than not having it: the user would spend the round trip and then read a
 //! server error instead of the explanation, which is in `--help` where they will look first.
 //!
-//! Publishing is likewise absent, and is *not* an oversight: each of the 23 registry types has its
-//! own upload protocol (`cargo publish`, `npm publish`, `docker push`, …) and Gitea's REST API
-//! deliberately does not abstract over them. `gea` has nothing better to offer than the native
-//! tool, so it says so rather than wrapping one of them badly.
+//! Publishing is likewise absent for every registry but one, and that is *not* an oversight: each
+//! of the 23 registry types has its own upload protocol (`cargo publish`, `npm publish`,
+//! `docker push`, …) and Gitea's REST API deliberately does not abstract over them. `gea` has
+//! nothing better to offer than the native tool, so it says so rather than wrapping one of them
+//! badly.
+//!
+//! The exception is the **generic** registry: a plain HTTP `PUT` of a file to
+//! `/api/packages/{owner}/generic/{name}/{version}/{file}`, with no native client at all. So
+//! `gea package upload` is that client, and uploads to the generic registry only. The route is
+//! outside `/api/v1`, so it goes through `gitea_core`'s [`RootPath`] and `Client::root_empty`,
+//! which keep the host check, retry policy, error classification and dry-run seam of every other
+//! request.
+
+use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
+use futures::TryStreamExt as _;
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
+use gitea_core::http::{Body, Method, RootPath, Source};
 use gitea_model::Package;
 
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
-use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{shell_quote, usage};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -55,7 +67,8 @@ to a repository does not change its owner. Deleting the linked repository does n
 delete the package.
 
 Published packages cannot be edited. Publish new versions with the registry's own
-tools, such as cargo publish, npm publish, or docker push.
+tools, such as cargo publish, npm publish, or docker push. Files of the generic
+registry, which has no tool of its own, are uploaded with gea package upload.
 
 The owner defaults to the current repository's owner, or your account outside a checkout.
 
@@ -64,7 +77,11 @@ The owner defaults to the current repository's owner, or your account outside a 
   gea package list --linked            # only packages linked to this repository
   gea package view mycrate 1.2.3
   gea package files mycrate 1.2.3
-  gea package delete mycrate 1.2.3";
+  gea package versions mycrate
+  gea package link mycrate thing
+  gea package upload tool 1.0 dist/tool-linux dist/tool-darwin
+  gea package delete mycrate 1.2.3
+  gea package delete mycrate --all";
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -81,7 +98,15 @@ pub enum Cmd {
     View(SelectArgs),
     /// A package version's files
     Files(SelectArgs),
-    /// Delete a package version
+    /// List a package's versions
+    Versions(PackageArgs),
+    /// Link a package to a repository of its owner
+    Link(LinkArgs),
+    /// Unlink a package from its repository
+    Unlink(PackageArgs),
+    /// Upload files to a generic package
+    Upload(UploadArgs),
+    /// Delete a package version, or every version with --all
     Delete(DeleteArgs),
 }
 
@@ -139,9 +164,88 @@ pub struct SelectArgs {
     pub r#type: Option<PackageType>,
 }
 
+/// A package, every version of it: the name, and whose and which registry's it is.
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Delete a package version. This cannot be undone.
+Act on a package as a whole, every version of it.
+
+The type is selected automatically when only one registry has a package of this
+name. If several do, pass --type.")]
+pub struct PackageArgs {
+    /// Package name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// User or organization; inferred as for `list`
+    #[arg(long, value_name = "OWNER")]
+    pub owner: Option<UserArg>,
+
+    /// Registry type; inferred when unambiguous
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Link a package to a repository, so the repository's page lists it.
+
+The repository must belong to the package's owner. Linking changes neither the
+package's owner nor what deleting the repository does to it.
+
+  gea package link mycrate thing
+  gea package link mycrate acme/thing --type cargo")]
+pub struct LinkArgs {
+    /// Package name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// The repository: NAME (under the package's owner) or OWNER/NAME
+    #[arg(value_name = "REPO")]
+    pub repo: String,
+
+    /// User or organization; inferred as for `list`
+    #[arg(long, value_name = "OWNER")]
+    pub owner: Option<UserArg>,
+
+    /// Registry type; inferred when unambiguous
+    #[arg(long, value_name = "TYPE", value_parser = open_enum::<PackageType>(), hide_possible_values = true)]
+    pub r#type: Option<PackageType>,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Upload files to a version of a package in the generic registry.
+
+Each file is stored under its base name. A version cannot change once a file is in
+it: a name the version already holds is refused before anything is sent. Upload
+the change as a new version instead.
+
+Other registry types are published with their own tools (cargo publish, npm
+publish, docker push). The token needs the write:package scope.
+
+  gea package upload tool 1.0 dist/tool-linux dist/tool-darwin
+  gea package upload tool 1.0 tool.tar.gz --owner acme")]
+pub struct UploadArgs {
+    /// Package name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Version
+    #[arg(value_name = "VERSION")]
+    pub version: String,
+
+    /// Files to upload; each is stored under its base name
+    #[arg(required = true, value_name = "FILE")]
+    pub files: Vec<PathBuf>,
+
+    /// User or organization; inferred as for `list`
+    #[arg(long, value_name = "OWNER")]
+    pub owner: Option<UserArg>,
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Delete a package version, or with --all every version of the package. This cannot be undone.
 
 Some registries refuse to reuse deleted version numbers. Check before deleting
 if you intend to publish a replacement. Deletion reduces the owner's storage usage.")]
@@ -153,6 +257,10 @@ pub struct DeleteArgs {
     /// Version; inferred when the package has only one
     #[arg(value_name = "VERSION")]
     pub version: Option<String>,
+
+    /// Delete every version of the package
+    #[arg(long, conflicts_with = "version")]
+    pub all: bool,
 
     /// User or organization; inferred as for `list`
     #[arg(long, value_name = "OWNER")]
@@ -169,9 +277,10 @@ pub struct DeleteArgs {
 impl Cmd {
     fn fields(&self) -> FieldTable {
         match self {
-            Self::List(_) | Self::View(_) => PACKAGE_FIELDS,
+            Self::List(_) | Self::View(_) | Self::Versions(_) => PACKAGE_FIELDS,
             Self::Files(_) => FILE_FIELDS,
-            Self::Delete(_) => FieldTable::Ignored,
+            Self::Upload(_) => FieldTable::Prose("`package upload` prints the version's address"),
+            Self::Link(_) | Self::Unlink(_) | Self::Delete(_) => FieldTable::Ignored,
         }
     }
 }
@@ -179,6 +288,17 @@ impl Cmd {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
+    };
+    // Checked before the runtime, so a typo in a path is a usage error before any credential.
+    let uploads = match &args.command {
+        Cmd::Upload(a) => upload_files(&a.files)?,
+        Cmd::List(_)
+        | Cmd::View(_)
+        | Cmd::Files(_)
+        | Cmd::Versions(_)
+        | Cmd::Link(_)
+        | Cmd::Unlink(_)
+        | Cmd::Delete(_) => Vec::new(),
     };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
@@ -188,6 +308,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List(a) => list(&rt, &api, globals, a, &mut emit).await,
             Cmd::View(a) => view(&rt, &api, globals, a, &mut emit).await,
             Cmd::Files(a) => files(&rt, &api, globals, a, &mut emit).await,
+            Cmd::Versions(a) => versions(&rt, &api, globals, a, &mut emit).await,
+            Cmd::Link(a) => link(&rt, &api, globals, a).await,
+            Cmd::Unlink(a) => unlink(&rt, &api, globals, a).await,
+            Cmd::Upload(a) => upload(&rt, &api, globals, a, &uploads, &mut emit).await,
             Cmd::Delete(a) => delete(&rt, &api, globals, a).await,
         }
     })
@@ -276,7 +400,7 @@ async fn view(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        globals,
+        Verb::View,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -322,8 +446,8 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
          List its files with `gea package files {} {}`.",
-        shell_word(&p.name),
-        shell_word(&p.version)
+        shell_quote(&p.name),
+        shell_quote(&p.version)
     );
     o
 }
@@ -338,7 +462,7 @@ async fn files(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        globals,
+        Verb::Files,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -379,13 +503,126 @@ pub(crate) fn fill_files(t: &mut Table, files: &[gitea_model::PackageFile]) {
     }
 }
 
+// -------------------------------------------------------------------------- versions / links
+
+async fn versions(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &PackageArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let (kind, name) = package_type(api, owner.as_str(), &args.name, args.r#type.as_ref()).await?;
+    let query = gitea_client::query::ListPackageVersionsQuery::default();
+    let ops = api.package();
+    let fetched = support::fetch(
+        globals,
+        None,
+        ops.list_package_versions(&owner, &kind, &name, &query),
+        |p| ops.list_package_versions_page(&owner, &kind, &name, &query, p),
+    )
+    .await
+    .map_err(|e| explain_missing(e, &owner, &name, None, Some(&kind)))?;
+    let shown = fetched.counted("versions");
+    let versions = fetched.items;
+    emit.list(&versions, shown, |t| fill_versions(t, &versions))
+}
+
+/// The `versions` table.
+pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
+    t.headers(["VERSION", "CREATED", "CREATOR"]);
+    for p in versions {
+        t.row([
+            p.version.clone(),
+            support::render::when(p.created_at),
+            support::render::dash(p.creator.as_ref().map(|u| u.login.as_str()).unwrap_or("")),
+        ]);
+    }
+}
+
+async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) -> Result<()> {
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let repo = link_target(&owner, &args.repo)?;
+    let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
+    let wanted = format!("{owner}/{repo}");
+    match package.linked_to() {
+        Some(current) if current.eq_ignore_ascii_case(&wanted) => {
+            support::note(rt.term(), &format!("{} is already linked to {current}", package.name));
+            return Ok(());
+        }
+        Some(current) => {
+            return Err(usage(format!(
+                "{} is already linked to {current}; unlink it first with `{}`",
+                package.name,
+                package.command("unlink", &owner)
+            )));
+        }
+        None => {}
+    }
+    api.package().link_package(&owner, &package.r#type, &package.name, repo).await.map_err(
+        |e| {
+            if e.is_not_found() {
+                e.with_hint(format!(
+                    "{owner} has no repository {repo:?}, or the package {} is gone. List the \
+                     repositories with `gea repo list {}`.",
+                    package.name,
+                    shell_quote(&owner)
+                ))
+            } else {
+                e
+            }
+        },
+    )?;
+    support::note(rt.term(), &format!("Linked {} to {wanted}", package.name));
+    Ok(())
+}
+
+async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArgs) -> Result<()> {
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
+    let Some(current) = package.linked_to() else {
+        support::note(rt.term(), &format!("{} is not linked to a repository", package.name));
+        return Ok(());
+    };
+    let current = current.to_owned();
+    api.package().unlink_package(&owner, &package.r#type, &package.name).await?;
+    support::note(rt.term(), &format!("Unlinked {} from {current}", package.name));
+    Ok(())
+}
+
+/// The repository name `link` sends: `NAME`, or `OWNER/NAME` whose owner is the package's.
+///
+/// Gitea links a package only to a repository of the same owner, and the route carries only the
+/// repository's name, so a different owner would silently be read as the package owner's
+/// repository of that name. Refused before any request instead.
+fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
+    let name = match given.split_once('/') {
+        None => given,
+        Some((repo_owner, name)) if repo_owner.eq_ignore_ascii_case(owner) => name,
+        Some((repo_owner, _)) => {
+            return Err(usage(format!(
+                "a package can only be linked to a repository of its own owner ({owner}), not \
+                 {repo_owner}'s; pass the repository as NAME or {owner}/NAME"
+            )));
+        }
+    };
+    if name.is_empty() || name.contains('/') {
+        return Err(usage(format!("{given:?} is not a repository; pass NAME or OWNER/NAME")));
+    }
+    Ok(name)
+}
+
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    if args.all {
+        return delete_all(rt, api, &owner, args).await;
+    }
     let found = resolve(
         api,
-        globals,
+        Verb::Delete,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -406,6 +643,187 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
         .map_err(|e| explain(e, &owner))?;
     support::note(rt.term(), &format!("Deleted {} {} from {owner}", found.name, found.version));
     Ok(())
+}
+
+/// `delete --all`: one request for every version, confirmed by typing the package's name (D9),
+/// because there is no undo and a `y` is typed by reflex.
+async fn delete_all(rt: &Runtime, api: &Api, owner: &str, args: &DeleteArgs) -> Result<()> {
+    let package = whole(api, owner, &args.name, args.r#type.as_ref()).await?;
+    let count = package.versions.len();
+    support::interact::confirm_typed(
+        args.yes,
+        &package.name,
+        format!(
+            "deleting every version ({count}) of {} ({}) from {owner} cannot be undone, and gea \
+             cannot ask you to type its name to confirm ({}); pass --yes",
+            package.name,
+            package.r#type,
+            support::interact::why_not_asked(None)
+        ),
+    )?;
+    api.package()
+        .delete_package(owner, &package.r#type, &package.name)
+        .await
+        .map_err(|e| explain(e, owner))?;
+    support::note(
+        rt.term(),
+        &format!(
+            "Deleted {} ({}) from {owner}: {count} version{}",
+            package.name,
+            package.r#type,
+            support::page::plural_s(count as u64)
+        ),
+    );
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------ upload
+
+/// One file `upload` sends, checked before the runtime exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Upload {
+    path: PathBuf,
+    /// The name the registry stores it under: the path's last component.
+    name: String,
+    size: u64,
+}
+
+/// The files of `upload`, refused before any request when one is missing, unreadable, not a
+/// file, or would be stored under the same name as another. Gitea compares file names in a
+/// version ignoring case, so two names that differ only in case clash too.
+fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
+    let mut out: Vec<Upload> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err(usage(format!(
+                "{} has no file name gea can upload under; name a file whose name is UTF-8",
+                path.display()
+            )));
+        };
+        let meta =
+            std::fs::metadata(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+        if !meta.is_file() {
+            return Err(usage(format!(
+                "{} is not a file; upload files one by one",
+                path.display()
+            )));
+        }
+        // Opened, not read: an unreadable file is refused now rather than after earlier files
+        // are already in the version, which cannot be undone.
+        std::fs::File::open(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+        if let Some(earlier) = out.iter().find(|u| u.name.to_lowercase() == name.to_lowercase()) {
+            return Err(usage(format!(
+                "{} and {} would both be stored as {name}, ignoring case as Gitea does; rename \
+                 one of them",
+                earlier.path.display(),
+                path.display()
+            )));
+        }
+        out.push(Upload { path: path.clone(), name: name.to_owned(), size: meta.len() });
+    }
+    Ok(out)
+}
+
+async fn upload(
+    rt: &Runtime,
+    api: &Api,
+    globals: &GlobalOpts,
+    args: &UploadArgs,
+    files: &[Upload],
+    emit: &mut Emit,
+) -> Result<()> {
+    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let (name, version) = (args.name.as_str(), args.version.as_str());
+
+    // A version keeps its files: refuse a name it holds before uploading any, rather than stop
+    // halfway with some files in and the rest refused. A 404 is a version that does not exist
+    // yet, which the first upload creates.
+    let existing = match api.package().list_package_files(&owner, GENERIC, name, version).await {
+        Ok(existing) => existing,
+        Err(e) if e.is_not_found() => Vec::new(),
+        Err(e) => return Err(explain(e, &owner)),
+    };
+    if let Some(clash) = files
+        .iter()
+        .find(|u| existing.iter().any(|f| f.name.to_lowercase() == u.name.to_lowercase()))
+    {
+        return Err(immutable(&owner, name, version, &clash.name));
+    }
+
+    for file in files {
+        let path = RootPath::new(["api", "packages", &owner, GENERIC, name, version, &file.name])?;
+        let body = Body::Octets {
+            mime: "application/octet-stream".to_owned(),
+            src: Source::Path(file.path.clone()),
+        };
+        match rt.client().root_empty(Method::PUT, &path, body, WRITE_PACKAGE).await {
+            Ok(()) => emit.done(&format!(
+                "uploaded {} ({}) to {owner}/{GENERIC}/{name} {version}",
+                file.name,
+                crate::cmd::support::size::human(i64::try_from(file.size).unwrap_or(i64::MAX))
+            )),
+            // A dry run withholds each PUT; carry on so the report lists every one.
+            Err(e) if gitea_core::dry_run::withheld(&e) => {}
+            Err(e) => return Err(upload_failed(api, e, &owner, name, version, &file.name).await),
+        }
+    }
+    let address = support::WebUrl::root(rt)
+        .segment(&owner)
+        .segment("-")
+        .segment("packages")
+        .segment(GENERIC)
+        .segment(name)
+        .segment(version);
+    emit.line(address.as_str())
+}
+
+/// What a failed upload means, in the registry's terms.
+///
+/// The registry answers a token without the `write:package` scope, or without write access to
+/// the owner's packages, with a 401 — which would otherwise read as "your token was rejected"
+/// and send the user to replace a token that works. A `GET /user` tells the two apart.
+async fn upload_failed(
+    api: &Api,
+    e: Error,
+    owner: &str,
+    name: &str,
+    version: &str,
+    file: &str,
+) -> Error {
+    match e.ctx.status {
+        Some(409) => immutable(owner, name, version, file),
+        Some(401) if api.user().get_current().await.is_ok() => {
+            let client = api.client();
+            Error::new(ErrorKind::InsufficientScope {
+                host: client.host().to_owned(),
+                needed: vec![WRITE_PACKAGE.to_owned()],
+                have: None,
+                settings_url: client.settings_url(),
+            })
+            .with_ctx(*e.ctx)
+            .with_hint(format!(
+                "uploading to {owner}'s packages needs write access to them and a token with the \
+                 write:package scope"
+            ))
+        }
+        Some(413) => e.with_hint(
+            "the file is larger than the instance allows for the generic registry ([packages] \
+             LIMIT_SIZE_GENERIC in app.ini), or the owner's quota is used up; check `gea quota \
+             status`",
+        ),
+        _ => e,
+    }
+}
+
+/// A file the version already holds: packages are immutable, so the answer is a new version.
+fn immutable(owner: &str, name: &str, version: &str, file: &str) -> Error {
+    usage(format!(
+        "{file} already exists in {name} {version}; packages are immutable — upload a new \
+         version, or delete this one with `gea package delete {} {} --type generic --owner {}`",
+        shell_quote(name),
+        shell_quote(version),
+        shell_quote(owner)
+    ))
 }
 
 // ------------------------------------------------------------------------------------ shared
@@ -467,7 +885,7 @@ async fn fetch(
 /// wrong version the one time it mattered.
 async fn resolve(
     api: &Api,
-    globals: &GlobalOpts,
+    verb: Verb,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -483,32 +901,179 @@ async fn resolve(
             .map_err(|e| explain_missing(e, owner, name, Some(v), Some(t)));
     }
 
-    let candidates: Vec<Package> = fetch(api, globals, owner, r#type, Some(name))
-        .await
-        .map_err(|e| explain(e, owner))?
+    let candidates: Vec<Package> = named_versions(api, owner, r#type, name)
+        .await?
         .into_iter()
-        // `q` is a substring match, so `mycrate` also returns `mycrate-macros`; the exact name is
-        // what was asked for.
-        .filter(|p| p.name == name)
         .filter(|p| version.is_none_or(|v| p.version == v))
         .collect();
 
     match <[Package; 1]>::try_from(candidates) {
         Ok([only]) => Ok(only),
-        Err(candidates) if candidates.is_empty() => Err(explain_missing(
-            Error::new(ErrorKind::ResourceNotFound {
-                kind: Resource::Package,
-                id: name.to_owned(),
-                slug: None,
-                // Discovered locally: there was no server reply to quote.
-                server_message: None,
-            }),
-            owner,
-            name,
-            version,
-            r#type,
-        )),
-        Err(candidates) => Err(ambiguous(name, &candidates)),
+        Err(candidates) if candidates.is_empty() => Err(missing(owner, name, version, r#type)),
+        Err(candidates) => Err(ambiguous(verb, name, &candidates)),
+    }
+}
+
+/// The registry's own path pieces of a package — `generic` is the only type `upload` speaks.
+const GENERIC: &str = "generic";
+/// The scope every registry write needs.
+const WRITE_PACKAGE: &str = "write:package";
+
+/// A package as a whole: every version of one name in one registry, for the verbs that act on
+/// all of them (`link`, `unlink`, `delete --all`).
+#[derive(Debug)]
+struct Whole {
+    /// The server's spelling of the name.
+    name: String,
+    r#type: String,
+    versions: Vec<Package>,
+}
+
+impl Whole {
+    /// The repository the package is linked to. A link belongs to the package, so every version
+    /// reports the same one.
+    fn linked_to(&self) -> Option<&str> {
+        self.versions.iter().find_map(|v| v.repository.as_ref().map(|r| r.full_name.as_str()))
+    }
+
+    /// `gea package <verb>` for this package, ready to paste.
+    fn command(&self, verb: &str, owner: &str) -> String {
+        format!(
+            "gea package {verb} {} --type {} --owner {}",
+            shell_quote(&self.name),
+            shell_quote(&self.r#type),
+            shell_quote(owner)
+        )
+    }
+}
+
+/// Every version of package `name` of `owner`, its registry type inferred when it was not given.
+async fn whole(api: &Api, owner: &str, name: &str, given: Option<&PackageType>) -> Result<Whole> {
+    let (kind, name) = package_type(api, owner, name, given).await?;
+    let query = gitea_client::query::ListPackageVersionsQuery::default();
+    let versions: Vec<Package> = api
+        .package()
+        .list_package_versions(owner, &kind, &name, &query)
+        .try_collect()
+        .await
+        .map_err(|e| explain_missing(e, owner, &name, None, Some(&kind)))?;
+    if versions.is_empty() {
+        return Err(missing(owner, &name, None, Some(&kind)));
+    }
+    Ok(Whole { name, r#type: kind, versions })
+}
+
+/// The registry type of package `name`, and the server's spelling of the name.
+///
+/// Given, it is taken as typed with no request. Otherwise the owner's packages of that name are
+/// listed, and exactly one registry must have one: a name in two registries is two packages, and
+/// acting on the wrong one is not undoable.
+async fn package_type(
+    api: &Api,
+    owner: &str,
+    name: &str,
+    given: Option<&PackageType>,
+) -> Result<(String, String)> {
+    if let Some(t) = given {
+        return Ok((t.as_str().to_owned(), name.to_owned()));
+    }
+    let rows = named_versions(api, owner, None, name).await?;
+    let mut kinds: Vec<(&str, &str)> =
+        rows.iter().map(|p| (p.r#type.as_str(), p.name.as_str())).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    match kinds.as_slice() {
+        [(kind, server_name)] => Ok(((*kind).to_owned(), (*server_name).to_owned())),
+        [] => Err(missing(owner, name, None, None)),
+        several => {
+            let lines: String = several
+                .iter()
+                .map(|(kind, _)| {
+                    format!(
+                        "\n  gea package versions {} --type {} --owner {}",
+                        shell_quote(name),
+                        shell_quote(kind),
+                        shell_quote(owner)
+                    )
+                })
+                .collect();
+            Err(usage(format!(
+                "{name:?} names a package in {} registries of {owner}, so it is not clear which \
+                 you mean; pass --type:{lines}",
+                several.len()
+            )))
+        }
+    }
+}
+
+/// Every package version of `owner` called `name`, in any registry or in `r#type`'s.
+///
+/// The listing's `q` is a substring match (`mycrate` also finds `mycrate-macros`), so the name is
+/// matched here: as typed when some version is spelled exactly so, otherwise ignoring case, which
+/// is how Gitea itself looks a package up. The whole listing is read, not a `--limit`'s worth, so
+/// an owner with many packages cannot make a real package look missing.
+async fn named_versions(
+    api: &Api,
+    owner: &str,
+    r#type: Option<&str>,
+    name: &str,
+) -> Result<Vec<Package>> {
+    let query = gitea_client::query::ListPackagesQuery {
+        r#type: r#type.map(str::to_owned),
+        q: Some(name.to_owned()),
+        ..Default::default()
+    };
+    let rows: Vec<Package> = api
+        .package()
+        .list_packages(owner, &query)
+        .try_collect()
+        .await
+        .map_err(|e| explain(e, owner))?;
+    Ok(named(rows, name))
+}
+
+/// The case rule for package names: an exact spelling wins, otherwise ignoring case.
+fn named(rows: Vec<Package>, name: &str) -> Vec<Package> {
+    if rows.iter().any(|p| p.name == name) {
+        rows.into_iter().filter(|p| p.name == name).collect()
+    } else {
+        let want = name.to_lowercase();
+        rows.into_iter().filter(|p| p.name.to_lowercase() == want).collect()
+    }
+}
+
+/// No package by that name (and version, and type), found locally: there was no server reply to
+/// quote, so it is a not-found with the advice, never a usage error.
+fn missing(owner: &str, name: &str, version: Option<&str>, r#type: Option<&str>) -> Error {
+    explain_missing(
+        Error::new(ErrorKind::ResourceNotFound {
+            kind: Resource::Package,
+            id: name.to_owned(),
+            slug: None,
+            server_message: None,
+        }),
+        owner,
+        name,
+        version,
+        r#type,
+    )
+}
+
+/// The verb whose candidates an ambiguous name lists, so each line is the command to run next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    View,
+    Files,
+    Delete,
+}
+
+impl Verb {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Files => "files",
+            Self::Delete => "delete",
+        }
     }
 }
 
@@ -516,18 +1081,32 @@ async fn resolve(
 ///
 /// Lists them, because the user's next command is one of these lines and retyping the whole
 /// invocation from `--help` is friction they do not need.
-fn ambiguous(name: &str, candidates: &[Package]) -> Error {
+fn ambiguous(verb: Verb, name: &str, candidates: &[Package]) -> Error {
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
         lines.push_str(&format!(
-            "\n  gea package view {} {} --type {}",
-            shell_word(&p.name),
-            shell_word(&p.version),
-            p.r#type
+            "\n  gea package {} {} {} --type {}",
+            verb.as_str(),
+            shell_quote(&p.name),
+            shell_quote(&p.version),
+            shell_quote(&p.r#type)
         ));
     }
     if candidates.len() > 20 {
         lines.push_str(&format!("\n  … and {} more", candidates.len() - 20));
+    }
+    if verb == Verb::Delete {
+        // Every candidate a version of one package: deleting them all is one command.
+        let mut kinds: Vec<&str> = candidates.iter().map(|p| p.r#type.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        if let [kind] = kinds.as_slice() {
+            lines.push_str(&format!(
+                "\nor every version at once:\n  gea package delete {} --all --type {}",
+                shell_quote(name),
+                shell_quote(kind)
+            ));
+        }
     }
     usage(format!(
         "{name:?} matches {} package versions, so it is not clear which one you mean. Name the \
@@ -586,16 +1165,6 @@ fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
     }
 }
 
-fn shell_word(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '@'))
-    {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,8 +1186,13 @@ mod tests {
     fn there_is_no_edit_subcommand_and_the_help_says_why() {
         let cmd = Harness::command();
         let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
-        assert_eq!(names, vec!["list", "view", "files", "delete"]);
-        for forbidden in ["edit", "update", "publish", "upload", "create"] {
+        assert_eq!(
+            names,
+            vec!["list", "view", "files", "versions", "link", "unlink", "upload", "delete"]
+        );
+        // `upload` exists for the generic registry alone, which has no tool of its own; nothing
+        // edits or publishes to the others.
+        for forbidden in ["edit", "update", "publish", "create"] {
             assert!(!names.contains(&forbidden), "`package {forbidden}` must not exist: {names:?}");
         }
         // And the group's own help has to explain it, or the absence is just a gap.
@@ -626,6 +1200,7 @@ mod tests {
         assert!(LONG_ABOUT.contains("Publish new versions"), "{LONG_ABOUT}");
         // Publishing is absent for a different reason, and that one is stated too.
         assert!(LONG_ABOUT.contains("cargo publish"), "{LONG_ABOUT}");
+        assert!(LONG_ABOUT.contains("gea package upload"), "{LONG_ABOUT}");
     }
 
     /// The other misconception, asserted on the help text so it cannot be edited away silently:
@@ -686,8 +1261,7 @@ mod tests {
             testing::one_page(body),
         ));
         let api = testing::api(fake);
-        let found =
-            resolve(&api, &GlobalOpts::default(), "acme", "mycrate", None, None).await.unwrap();
+        let found = resolve(&api, Verb::View, "acme", "mycrate", None, None).await.unwrap();
         assert_eq!(found.name, "mycrate");
         assert_eq!(found.version, "1.2.3");
     }
@@ -702,10 +1276,9 @@ mod tests {
             Canned::json(200, r#"{"id":1,"name":"mycrate","version":"1.2.3","type":"cargo"}"#),
         ));
         let api = testing::api(fake.clone());
-        let found =
-            resolve(&api, &GlobalOpts::default(), "acme", "mycrate", Some("1.2.3"), Some("cargo"))
-                .await
-                .unwrap();
+        let found = resolve(&api, Verb::View, "acme", "mycrate", Some("1.2.3"), Some("cargo"))
+            .await
+            .unwrap();
         assert_eq!(found.version, "1.2.3");
         assert_eq!(fake.call_count(), 1, "no listing request should have been made");
     }
@@ -750,6 +1323,7 @@ mod tests {
     #[test]
     fn an_ambiguous_name_refuses_and_lists_the_candidates() {
         let e = ambiguous(
+            Verb::View,
             "mycrate",
             &[pkg("mycrate", "1.2.3", "cargo"), pkg("mycrate", "1.3.0", "cargo")],
         );
@@ -827,13 +1401,347 @@ mod tests {
         assert_eq!(route.ctx.host.as_deref(), Some("forge.test"));
         assert!(rendered(&route).contains("[packages] ENABLED"), "{}", rendered(&route));
     }
+}
+
+/// `versions`, `link`, `unlink`, `upload` and `delete --all`, run as the binary runs them.
+#[cfg(test)]
+mod whole_package {
+    use std::sync::Arc;
+
+    use gitea_core::ErrorKind;
+    use gitea_core::context::git::FakeGit;
+    use gitea_core::http::FakeTransport;
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const VERSIONS: &str = r#"[
+      {"id":1,"name":"tool","version":"1.1","type":"generic","creator":{"login":"ada"},
+       "repository":null},
+      {"id":2,"name":"tool","version":"1.0","type":"generic","creator":{"login":"ada"},
+       "repository":null}]"#;
+    const LINKED: &str = r#"[{"id":1,"name":"tool","version":"1.0","type":"generic",
+       "repository":{"full_name":"acme/thing","name":"thing"}}]"#;
+
+    fn run(argv: &[&str], fake: FakeTransport) -> (gitea_core::Result<()>, Arc<FakeTransport>) {
+        let fake = Arc::new(fake);
+        let (result, _) = t::run_captured(argv, fake.clone(), FakeGit::not_a_repo);
+        (result, fake)
+    }
+
+    /// Bug this prevents: `versions` needing `--type` when the name is in only one registry.
+    #[test]
+    fn versions_infers_the_type() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(VERSIONS));
+        let fake = t::on(fake, "GET", "/api/v1/packages/acme/generic/tool", t::one_page(VERSIONS));
+        let fake = Arc::new(fake);
+        let (result, out) = t::run_captured(
+            &["package", "versions", "tool", "--owner", "acme", "--json", "version"],
+            fake.clone(),
+            FakeGit::not_a_repo,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::requests(&fake),
+            ["GET /api/v1/packages/acme", "GET /api/v1/packages/acme/generic/tool"]
+        );
+        let got: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(got, serde_json::json!([{"version":"1.1"},{"version":"1.0"}]));
+    }
+
+    /// A name in two registries is two packages: refused, listing the `--type` of each.
+    #[test]
+    fn versions_refuses_a_name_in_two_registries() {
+        let both = r#"[{"id":1,"name":"tool","version":"1.0","type":"generic"},
+                       {"id":2,"name":"tool","version":"1.0","type":"npm"}]"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(both));
+        let (result, _) = run(&["package", "versions", "tool", "--owner", "acme"], fake);
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let text = err.to_string();
+        assert!(text.contains("--type generic") && text.contains("--type npm"), "{text}");
+    }
+
+    /// Bug this prevents: `link acme-other/thing` silently linking the package to its own
+    /// owner's `thing`, since the route carries only the repository's name.
+    #[test]
+    fn link_refuses_another_owners_repository_without_a_request() {
+        let (result, fake) = run(
+            &["package", "link", "tool", "other/thing", "--owner", "acme", "--type", "generic"],
+            t::transport(),
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("its own owner (acme)"), "{err}");
+        assert!(t::requests(&fake).is_empty(), "{:?}", t::requests(&fake));
+    }
 
     #[test]
-    fn a_version_with_shell_metacharacters_is_quoted_in_the_hint() {
-        assert_eq!(shell_word("1.2.3"), "1.2.3");
-        assert_eq!(shell_word("v1.0.0-rc.1+build"), "v1.0.0-rc.1+build");
-        assert_eq!(shell_word("1.0 beta"), "'1.0 beta'");
-        assert_eq!(shell_word(""), "''");
+    fn link_sends_the_repository_name_under_the_packages_owner() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool",
+            t::one_page(VERSIONS),
+        );
+        let fake =
+            t::on(fake, "POST", "/api/v1/packages/acme/generic/tool/-/link/thing", t::empty());
+        let (result, fake) = run(
+            &["package", "link", "tool", "ACME/thing", "--owner", "acme", "--type", "generic"],
+            fake,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::requests(&fake).last().map(String::as_str),
+            Some("POST /api/v1/packages/acme/generic/tool/-/link/thing")
+        );
+    }
+
+    /// Linking again, or unlinking what has no link, is a note: Gitea would answer 400.
+    #[test]
+    fn a_link_that_is_already_so_sends_nothing() {
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/packages/acme/generic/tool", t::one_page(LINKED));
+        let (result, fake) = run(
+            &["package", "link", "tool", "thing", "--owner", "acme", "--type", "generic"],
+            fake,
+        );
+        result.unwrap();
+        assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme/generic/tool"]);
+
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/packages/acme/generic/tool", t::one_page(LINKED));
+        let (result, fake) = run(
+            &["package", "link", "tool", "other", "--owner", "acme", "--type", "generic"],
+            fake,
+        );
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("unlink it first"), "{err}");
+        assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme/generic/tool"]);
+
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool",
+            t::one_page(VERSIONS),
+        );
+        let (result, fake) =
+            run(&["package", "unlink", "tool", "--owner", "acme", "--type", "generic"], fake);
+        result.unwrap();
+        assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme/generic/tool"]);
+    }
+
+    #[test]
+    fn unlink_sends_one_post() {
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/packages/acme/generic/tool", t::one_page(LINKED));
+        let fake = t::on(fake, "POST", "/api/v1/packages/acme/generic/tool/-/unlink", t::empty());
+        let (result, fake) =
+            run(&["package", "unlink", "tool", "--owner", "acme", "--type", "generic"], fake);
+        result.unwrap();
+        assert_eq!(
+            t::requests(&fake).last().map(String::as_str),
+            Some("POST /api/v1/packages/acme/generic/tool/-/unlink")
+        );
+    }
+
+    /// D9: with nobody to type the name, `--all` is refused naming `--yes`; with `--yes`, one
+    /// DELETE of the whole package.
+    #[test]
+    fn delete_all_confirms_by_typed_name_and_sends_one_delete() {
+        let with =
+            |fake| t::on(fake, "GET", "/api/v1/packages/acme/generic/tool", t::one_page(VERSIONS));
+        let (result, fake) = run(
+            &["package", "delete", "tool", "--all", "--owner", "acme", "--type", "generic"],
+            with(t::transport()),
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let text = err.to_string();
+        assert!(text.contains("--yes") && text.contains("every version (2)"), "{text}");
+        assert!(
+            t::requests(&fake).iter().all(|r| r.starts_with("GET ")),
+            "{:?}",
+            t::requests(&fake)
+        );
+
+        let fake =
+            t::on(with(t::transport()), "DELETE", "/api/v1/packages/acme/generic/tool", t::empty());
+        let (result, fake) = run(
+            &[
+                "package", "delete", "tool", "--all", "--owner", "acme", "--type", "generic",
+                "--yes",
+            ],
+            fake,
+        );
+        result.unwrap();
+        let deletes: Vec<String> =
+            t::requests(&fake).into_iter().filter(|r| r.starts_with("DELETE")).collect();
+        assert_eq!(deletes, ["DELETE /api/v1/packages/acme/generic/tool"]);
+    }
+
+    #[test]
+    fn all_and_a_version_conflict() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: super::DeleteArgs,
+        }
+        let err = Harness::try_parse_from(["gea", "tool", "1.0", "--all"]).err().expect("conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// A delete naming no version of a package with several learns about `--all`.
+    #[test]
+    fn a_delete_of_several_versions_names_all() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(VERSIONS));
+        let (result, _) = run(&["package", "delete", "tool", "--owner", "acme", "--yes"], fake);
+        let err = result.unwrap_err();
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(shown.contains("gea package delete tool --all"), "{shown}");
+    }
+
+    fn files_in(dir: &tempfile::TempDir, names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .map(|n| {
+                let p = dir.path().join(n);
+                std::fs::write(&p, format!("{n} payload")).unwrap();
+                p.display().to_string()
+            })
+            .collect()
+    }
+
+    fn upload_argv<'a>(files: &'a [String]) -> Vec<&'a str> {
+        let mut argv = vec!["package", "upload", "tool", "1.0"];
+        argv.extend(files.iter().map(String::as_str));
+        argv.extend(["--owner", "acme"]);
+        argv
+    }
+
+    const NO_VERSION: &str = r#"{"message":"package does not exist"}"#;
+
+    #[test]
+    fn upload_puts_each_file_under_api_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin", Canned::new(201));
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin", Canned::new(201));
+        let fake = Arc::new(fake);
+        let (result, out) =
+            t::run_captured(&upload_argv(&files), fake.clone(), FakeGit::not_a_repo);
+        result.unwrap();
+        let puts: Vec<String> =
+            t::requests(&fake).into_iter().filter(|r| r.starts_with("PUT")).collect();
+        assert_eq!(
+            puts,
+            [
+                "PUT /api/packages/acme/generic/tool/1.0/a.bin",
+                "PUT /api/packages/acme/generic/tool/1.0/b.bin"
+            ]
+        );
+        assert!(out.trim_end().ends_with("/acme/-/packages/generic/tool/1.0"), "{out}");
+    }
+
+    /// Bug this prevents: half a version uploaded and then a refusal, which cannot be undone
+    /// file by file. A name the version holds is refused before the first PUT, ignoring case.
+    #[test]
+    fn an_existing_file_is_refused_before_any_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["new.bin", "A.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(200, r#"[{"id":1,"name":"a.bin","size":3}]"#),
+        );
+        let (result, fake) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let text = err.to_string();
+        assert!(text.contains("A.bin already exists") && text.contains("immutable"), "{text}");
+        assert!(text.contains("gea package delete tool 1.0 --type generic --owner acme"), "{text}");
+        assert!(!t::requests(&fake).iter().any(|r| r.starts_with("PUT")));
+    }
+
+    #[test]
+    fn duplicate_base_names_are_refused() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let mut files = files_in(&one, &["tool.bin"]);
+        files.extend(files_in(&two, &["TOOL.bin"]));
+        let (result, fake) = run(&upload_argv(&files), t::transport());
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("would both be stored as"), "{err}");
+        assert!(fake.calls().is_empty(), "refused before the runtime");
+    }
+
+    #[test]
+    fn a_missing_file_is_refused_before_any_request() {
+        let (result, fake) =
+            run(&upload_argv(&["/nonexistent/gea/tool.bin".to_owned()]), t::transport());
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(fake.calls().is_empty());
+    }
+
+    /// A 409 (a file that arrived between the check and the PUT) reads as the same immutability
+    /// refusal, naming the delete that frees the version.
+    #[test]
+    fn a_409_reads_as_immutable_with_the_delete_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake = t::on(
+            fake,
+            "PUT",
+            "/api/packages/acme/generic/tool/1.0/a.bin",
+            Canned::json(409, r#"{"message":"package file already exists"}"#),
+        );
+        let (result, _) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("immutable"), "{err}");
+        assert!(err.to_string().contains("gea package delete tool 1.0"), "{err}");
+    }
+
+    /// The registry answers a working token without `write:package` with 401; that is a scope
+    /// problem, not a rejected token.
+    #[test]
+    fn a_401_with_a_working_token_names_write_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin", Canned::new(401));
+        let fake =
+            t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"id":1,"login":"ada"}"#));
+        let (result, _) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::InsufficientScope { needed, .. } if needed == &["write:package"]),
+            "{err:?}"
+        );
     }
 }
 
@@ -885,6 +1793,12 @@ mod output_contract {
             "/api/v1/packages/acme/cargo/empty/0.1.0/files",
             Canned::json(200, "[]"),
         );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/packages/acme/cargo/mycrate",
+            t::one_page(&format!("[{ONE}]")),
+        );
         let view: &[&str] = &["mycrate", "1.2.3", "--owner", "acme", "--type", "cargo"];
         let with = |verb: &'static str, extra: &[&'static str]| -> Vec<&'static str> {
             let mut v = vec!["package", verb];
@@ -899,6 +1813,19 @@ mod output_contract {
             vec!["package", "list", "acme", "--json"],
             vec!["package", "list", "nobody"],
             vec!["package", "list", "nobody", "--json", "name"],
+            vec!["package", "versions", "mycrate", "--owner", "acme", "--type", "cargo"],
+            vec![
+                "package",
+                "versions",
+                "mycrate",
+                "--owner",
+                "acme",
+                "--type",
+                "cargo",
+                "--json",
+                "version,creator",
+            ],
+            vec!["package", "versions", "mycrate", "--json"],
             with("view", &[]),
             with("view", &["--json", "name,type"]),
             with("view", &["--jq", ".html_url"]),
