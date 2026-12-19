@@ -69,16 +69,55 @@
       semanticCommitScope: "toolchain",
     },
     {
-      description: "Cargo dependencies change the shipped binary: one weekly release-worthy batch",
+      // The published container image is shipped too (release.yaml pushes it to
+      // GHCR), so a base-image update is a fix to what users run, not a feature.
+      description: "Base-image updates change the shipped container image",
+      matchManagers: ["dockerfile"],
+      semanticCommitType: "fix",
+      semanticCommitScope: "container",
+    },
+    {
+      // Every Cargo update is a fix to the shipped binary, majors included: a
+      // dependency's new major is not a new gea feature.
+      description: "Cargo dependencies change the shipped binary",
+      matchManagers: ["cargo"],
+      semanticCommitType: "fix",
+      semanticCommitScope: "deps",
+    },
+    {
+      description: "Cargo minors and patches: one weekly batch",
       matchManagers: ["cargo"],
       matchUpdateTypes: ["minor", "patch"],
       groupName: "Cargo dependencies",
       groupSlug: "cargo-deps",
-      semanticCommitType: "fix",
-      semanticCommitScope: "deps",
       // The whole day, not the preset's usual early-morning window: the workflow runs
       // every six hours, so a whole day gives four chances instead of one.
       schedule: ["on monday"],
+    },
+    {
+      // The preset routes 0.x minors onto a `major-` branch because they can break.
+      // Name that group apart, so its PR is not mistaken for the routine batch.
+      description: "Cargo 0.x minors: a separate weekly batch, reviewed by hand",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor"],
+      matchCurrentVersion: "/^v?0\\./",
+      groupName: "Cargo 0.x minors",
+      groupSlug: "cargo-zerover-minors",
+    },
+    {
+      // Test-only code never reaches the binary: dev-dependencies, and the xtask and
+      // integration-test crates. (A crate declared once in [workspace.dependencies]
+      // and used only by tests is still counted as shipped: Renovate cannot tell.)
+      description: "Test and build-tool crates are chores",
+      matchManagers: ["cargo"],
+      matchDepTypes: ["dev-dependencies"],
+      semanticCommitType: "chore",
+    },
+    {
+      description: "The xtask and integration-test crates are chores",
+      matchManagers: ["cargo"],
+      matchFileNames: ["crates/xtask/**", "crates/gea-itest/**"],
+      semanticCommitType: "chore",
     },
     {
       // Renovate releases several times a day; pinning its version exactly would
@@ -137,6 +176,21 @@
       ],
       groupName: "CI gate tooling",
       groupSlug: "ci-gate-tooling",
+      automerge: false,
+    },
+    {
+      // The shared preset decides automerge and commit types for everything else, so
+      // a change to it is a policy change: reviewed, never merged on green alone.
+      // Listed last so it overrides the general automerge rule above.
+      description: "Bumps of the shared preset are reviewed by hand",
+      matchManagers: ["renovate-config"],
+      automerge: false,
+    },
+    {
+      // Renovate runs with the write-scoped RENOVATE_TOKEN and CI never exercises it,
+      // so a person reviews every new version before it runs. Last for the same reason.
+      description: "Renovate itself is reviewed by hand",
+      matchPackageNames: ["renovatebot/github-action", "ghcr.io/renovatebot/renovate", "renovate"],
       automerge: false,
     },
   ],
