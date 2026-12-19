@@ -39,6 +39,7 @@ pub mod review;
 pub mod reviewers;
 pub mod state;
 pub mod threads;
+pub mod update;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -98,6 +99,8 @@ pub enum Cmd {
     Resolve(threads::ResolveArgs),
     /// Reopen resolved inline review threads
     Unresolve(threads::UnresolveArgs),
+    /// Bring a pull request's head up to date with its base
+    UpdateBranch(update::Args),
 }
 
 impl Cmd {
@@ -124,7 +127,8 @@ impl Cmd {
             | Self::Reopen(_)
             | Self::Ready(_)
             | Self::Resolve(_)
-            | Self::Unresolve(_) => FieldTable::Ignored,
+            | Self::Unresolve(_)
+            | Self::UpdateBranch(_) => FieldTable::Ignored,
         }
     }
 }
@@ -204,6 +208,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 threads::run_resolve(rt, globals, targets, false).await
             })
         }
+        Cmd::UpdateBranch(a) => {
+            in_runtime(globals, emit, async |rt, _| update::run(rt, globals, a).await)
+        }
     }
 }
 
@@ -273,6 +280,13 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5.diff", Canned::text(200, DIFF));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, PR));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls/comments/123/resolve", t::empty());
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls/5/update", t::empty());
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/branches/main",
+            Canned::json(200, r#"{"name":"main","enable_status_check":true}"#),
+        );
         Arc::new(fake)
     }
 
@@ -300,6 +314,8 @@ mod output_contract {
             &["pr", "checks", "5", "--json", "state,sha"],
             &["pr", "checks", "5", "--jq", ".statuses[].context"],
             &["pr", "checks", "5", "--json"],
+            &["pr", "checks", "5", "--required"],
+            &["pr", "checks", "5", "--required", "--json", "state"],
             &["pr", "files", "5"],
             &["pr", "files", "5", "--json", "filename,additions"],
             &["pr", "files", "5", "--jq", ".[].filename"],
@@ -314,6 +330,9 @@ mod output_contract {
             &["pr", "threads", "6", "--json", "id"],
             &["pr", "diff", "5"],
             &["pr", "diff", "5", "--name-only"],
+            &["pr", "diff", "5", "--name-status"],
+            &["pr", "diff", "5", "--stat"],
+            &["pr", "diff", "5", "--path", "nothing/"],
             &["pr", "diff", "5", "--json"],
             &["pr", "comment", "5", "-b", "hi"],
             &["pr", "comment", "5", "-b", "hi", "--json", "id"],
@@ -339,6 +358,7 @@ mod output_contract {
             &["pr", "close", "5", "--json"],
             &["pr", "ready", "5"],
             &["pr", "resolve", "5", "--comment", "123"],
+            &["pr", "update-branch", "5"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }
