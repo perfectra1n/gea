@@ -493,8 +493,9 @@ async fn resolve(
         .filter(|p| version.is_none_or(|v| p.version == v))
         .collect();
 
-    match candidates.len() {
-        0 => Err(explain_missing(
+    match <[Package; 1]>::try_from(candidates) {
+        Ok([only]) => Ok(only),
+        Err(candidates) if candidates.is_empty() => Err(explain_missing(
             Error::new(ErrorKind::ResourceNotFound {
                 kind: Resource::Package,
                 id: name.to_owned(),
@@ -507,8 +508,7 @@ async fn resolve(
             version,
             r#type,
         )),
-        1 => Ok(candidates.into_iter().next().expect("length checked")),
-        _ => Err(ambiguous(name, &candidates)),
+        Err(candidates) => Err(ambiguous(name, &candidates)),
     }
 }
 
