@@ -1468,23 +1468,34 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(Line::note("check which quota rule applies before removing data.")),
 
-        Archived { slug, host } => a
-            .fact("repository", slug)
-            .todo(Line::text("archived repositories are read-only."))
-            .todo(
-                Line::text("1. unarchive it at ")
-                    .and_url(format!("https://{host}/{slug}/settings"))
-                    .hang(3),
-            )
-            .todo(Line::text("2. then run the command again"))
-            .todo(Line::text("reads still work: ").and_cmd(match slug.parse::<RepoSlug>() {
-                Ok(s) => here(ctx, None, "issue list", Some(&s)),
-                Err(_) => format!(
-                    "{} -R {}",
-                    here(ctx, None, "issue list", None),
-                    crate::dry_run::shell_word(slug)
-                ),
-            })),
+        // The reads go to the archived repository on its instance: the one the command ran
+        // against, or until that is recorded the host the error names. A repository with no
+        // name to give `-R` gets no such step rather than `-R ''`.
+        Archived { slug, host } => {
+            let a = a
+                .fact("repository", slug)
+                .todo(Line::text("archived repositories are read-only."))
+                .todo(
+                    Line::text("1. unarchive it at ")
+                        .and_url(format!("https://{host}/{slug}/settings"))
+                        .hang(3),
+                )
+                .todo(Line::text("2. then run the command again"));
+            let host = Some(host.as_str());
+            match slug.trim() {
+                "" => a,
+                named => a.todo(Line::text("reads still work: ").and_cmd(
+                    match named.parse::<RepoSlug>() {
+                        Ok(s) => here(ctx, host, "issue list", Some(&s)),
+                        Err(_) => format!(
+                            "{} -R {}",
+                            here(ctx, host, "issue list", None),
+                            crate::dry_run::shell_word(named)
+                        ),
+                    },
+                )),
+            }
+        }
 
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
@@ -4089,8 +4100,9 @@ mod tests {
         assert!(text.contains(&format!("gea issue list{scope}")), "{text}");
         let text = out(missing(), None);
         assert!(text.contains("gea pr list --state all -R o/r\n"), "{text}");
+        // Not recorded: the host the error names.
         let text = out(archived(), None);
-        assert!(text.trim_end().ends_with("gea issue list -R o/r"), "{text}");
+        assert!(text.trim_end().ends_with("gea issue list --host h.example -R o/r"), "{text}");
         // An instance already attached is the one that stays.
         let e = Error::new(missing()).on_instance("first.example").on_instance("second.example");
         assert_eq!(e.ctx.instance.as_deref(), Some("first.example"));
@@ -4229,5 +4241,23 @@ mod tests {
                 assert!(!text.contains(" -X "), "{method}: {text}");
             }
         }
+    }
+
+    /// Bug this prevents: an archived repository advising `gea issue list -R o/r` on the
+    /// default host when the instance was not recorded, though the error names its host, and
+    /// `gea issue list -R ''` for a repository it could not name.
+    #[test]
+    fn archived_reads_reach_the_archived_repository() {
+        let out = |slug: &str| {
+            render(
+                &Error::new(ErrorKind::Archived { slug: slug.into(), host: "h.example".into() }),
+                Color::Never,
+            )
+        };
+        let text = out("o/r");
+        assert!(text.trim_end().ends_with("gea issue list --host h.example -R o/r"), "{text}");
+        let text = out("");
+        assert!(!text.contains("reads still work"), "{text}");
+        assert!(!text.contains("-R ''"), "{text}");
     }
 }
