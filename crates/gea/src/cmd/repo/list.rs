@@ -17,6 +17,7 @@ use gitea_client::Api;
 use gitea_core::{ErrorKind, Result};
 use gitea_model::Repository;
 
+use crate::args::RepoKindArgs;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -29,24 +30,23 @@ use crate::runtime::Runtime;
 List repositories.
 
 Without an owner, lists your repositories, including private ones. With a user
-or organization, lists their repositories that you can access.
+or organization, lists their repositories that you can access. --starred and
+--watched list the repositories the owner (or you) starred or watch instead.
 Columns: name, description, visibility, and last update. Piped output is TSV.
 
   gea repo list
   gea repo list gitea --source -L 100
+  gea repo list --mirror --language go
+  gea repo list --starred
   gea repo list | cut -f1")]
+#[group(id = "visibility", multiple = false)]
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]
     pub owner: Option<String>,
 
-    /// Only forks
-    #[arg(long, conflicts_with = "source")]
-    pub fork: bool,
-
-    /// Only repositories that are not forks
-    #[arg(long)]
-    pub source: bool,
+    #[command(flatten)]
+    pub kind: RepoKindArgs,
 
     /// Only archived repositories
     #[arg(long, conflicts_with = "no_archived")]
@@ -57,24 +57,100 @@ pub struct Args {
     pub no_archived: bool,
 
     /// Only private repositories
-    #[arg(long, conflicts_with = "public")]
+    #[arg(long, group = "visibility")]
     pub private: bool,
 
     /// Only public repositories
-    #[arg(long)]
+    #[arg(long, group = "visibility")]
     pub public: bool,
+
+    /// Only internal repositories (visible to every signed-in user)
+    #[arg(long, group = "visibility")]
+    pub internal: bool,
 
     /// Only repositories carrying this topic
     #[arg(long, value_name = "TOPIC")]
     pub topic: Option<String>,
 
+    /// Only repositories whose main language is this (case-insensitive)
+    #[arg(long, value_name = "LANGUAGE")]
+    pub language: Option<String>,
+
+    /// Repositories OWNER (or you) starred, instead of the ones they own
+    #[arg(long, conflicts_with = "watched")]
+    pub starred: bool,
+
+    /// Repositories OWNER (or you) watch, instead of the ones they own
+    #[arg(long)]
+    pub watched: bool,
+
     /// Maximum number of repositories. The long form is the global `--limit`
     #[arg(short = 'L', value_name = "N")]
     pub limit: Option<usize>,
 
-    /// Open the owner's repository list in a browser
+    /// Open the owner's repository list in a browser (their stars with --starred)
     #[arg(short = 'w', long)]
     pub web: bool,
+}
+
+/// Which of an account's collections is walked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The repositories the account owns.
+    Owned,
+    /// The repositories it starred.
+    Starred,
+    /// The repositories it watches.
+    Watched,
+}
+
+/// The visibility a listing keeps, from the `--public | --private | --internal` group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Public,
+    Private,
+    Internal,
+}
+
+impl Visibility {
+    fn matches(self, repo: &Repository) -> bool {
+        match self {
+            Self::Public => !repo.private && !repo.internal,
+            Self::Private => repo.private,
+            Self::Internal => repo.internal && !repo.private,
+        }
+    }
+}
+
+impl Args {
+    fn source(&self) -> Source {
+        match (self.starred, self.watched) {
+            (true, _) => Source::Starred,
+            (_, true) => Source::Watched,
+            (false, false) => Source::Owned,
+        }
+    }
+
+    fn visibility(&self) -> Option<Visibility> {
+        match (self.public, self.private, self.internal) {
+            (true, _, _) => Some(Visibility::Public),
+            (_, true, _) => Some(Visibility::Private),
+            (_, _, true) => Some(Visibility::Internal),
+            (false, false, false) => None,
+        }
+    }
+}
+
+/// Refusals that need no runtime: Gitea has a page for an account's stars, and none for what it
+/// watches.
+pub fn check(args: &Args) -> Result<()> {
+    if args.web && args.watched {
+        return Err(support::usage(
+            "Gitea has no web page listing the repositories someone watches; drop --web to \
+             list them here",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
@@ -86,7 +162,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Some(o) => o.clone(),
             None => crate::args::user::me(&api).await?,
         };
-        let url = support::WebUrl::root(rt).segment(&who).query(&[("tab", "repositories")]);
+        let tab = if args.starred { "stars" } else { "repositories" };
+        let url = support::WebUrl::root(rt).segment(&who).query(&[("tab", tab)]);
         return support::Interact::of(rt).open(&url);
     }
 
@@ -109,12 +186,12 @@ async fn fetch(
     args: &Args,
     window: support::Window,
 ) -> Result<Vec<Repository>> {
-    match owner {
-        None => {
+    match (args.source(), owner) {
+        (Source::Owned, None) => {
             let query = gitea_client::query::UserCurrentListReposQuery::default();
             collect(api.user().current_list_repos(&query), args, window).await
         }
-        Some(owner) => {
+        (Source::Owned, Some(owner)) => {
             // `/users/{name}/repos` answers for organizations too on most instances, because an
             // organization *is* a user row. Where it does not, the fallback is the org endpoint —
             // tried only after a 404, so the ordinary case still costs one request.
@@ -132,6 +209,22 @@ async fn fetch(
                 found => found,
             }
         }
+        (Source::Starred, None) => {
+            let query = gitea_client::query::UserCurrentListStarredQuery::default();
+            collect(api.user().current_list_starred(&query), args, window).await
+        }
+        (Source::Starred, Some(owner)) => {
+            let query = gitea_client::query::UserListStarredQuery::default();
+            collect(api.user().list_starred(owner, &query), args, window).await
+        }
+        (Source::Watched, None) => {
+            let query = gitea_client::query::UserCurrentListSubscriptionsQuery::default();
+            collect(api.user().current_list_subscriptions(&query), args, window).await
+        }
+        (Source::Watched, Some(owner)) => {
+            let query = gitea_client::query::UserListSubscriptionsQuery::default();
+            collect(api.user().list_subscriptions(owner, &query), args, window).await
+        }
     }
 }
 
@@ -146,10 +239,7 @@ async fn collect(
 
 /// The filter predicate, pure so the flag combinations can be tested without a server.
 pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
-    if args.fork && !repo.fork {
-        return false;
-    }
-    if args.source && repo.fork {
+    if args.kind.kind().is_some_and(|kind| !kind.matches(repo)) {
         return false;
     }
     if args.archived && !repo.archived {
@@ -158,14 +248,16 @@ pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
     if args.no_archived && repo.archived {
         return false;
     }
-    if args.private && !repo.private {
-        return false;
-    }
-    if args.public && repo.private {
+    if args.visibility().is_some_and(|v| !v.matches(repo)) {
         return false;
     }
     if let Some(topic) = &args.topic
         && !repo.topics.iter().any(|t| t.eq_ignore_ascii_case(topic))
+    {
+        return false;
+    }
+    if let Some(language) = &args.language
+        && !repo.language.eq_ignore_ascii_case(language)
     {
         return false;
     }
@@ -187,13 +279,16 @@ pub(crate) fn table(repos: &[Repository], term: &Term) -> String {
     t.render_to_string()
 }
 
-fn visibility(repo: &Repository) -> &'static str {
+/// The VISIBILITY cell, shared with `search repos` so both rank the facts the same way.
+pub(crate) fn visibility(repo: &Repository) -> &'static str {
     if repo.archived {
         // Archived is the more important fact: it is why a push will be refused, and it outranks
         // "public" in every list a human scans.
         "archived"
     } else if repo.private {
         "private"
+    } else if repo.internal {
+        "internal"
     } else {
         "public"
     }
@@ -201,6 +296,8 @@ fn visibility(repo: &Repository) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn args(words: &[&str]) -> Args {
@@ -280,6 +377,122 @@ mod tests {
         assert_eq!(visibility(&repo("a", false, true, true)), "archived");
         assert_eq!(visibility(&repo("a", false, true, false)), "private");
         assert_eq!(visibility(&repo("a", false, false, false)), "public");
+    }
+
+    #[test]
+    fn keep_filters_mirror_internal_and_language() {
+        let mirror = Repository { mirror: true, language: "Go".into(), ..Repository::default() };
+        let internal =
+            Repository { internal: true, language: "Rust".into(), ..Repository::default() };
+        let public = Repository { language: "rust".into(), ..Repository::default() };
+        let table: &[(&[&str], &Repository, bool)] = &[
+            (&["gea", "--mirror"], &mirror, true),
+            (&["gea", "--mirror"], &public, false),
+            (&["gea", "--source"], &mirror, false),
+            (&["gea", "--internal"], &internal, true),
+            (&["gea", "--internal"], &public, false),
+            (&["gea", "--public"], &internal, false),
+            (&["gea", "--public"], &public, true),
+            (&["gea", "--language", "RUST"], &internal, true),
+            (&["gea", "--language", "rust"], &public, true),
+            (&["gea", "--language", "go"], &public, false),
+            (&["gea", "--mirror", "--language", "go"], &mirror, true),
+        ];
+        for (words, repo, kept) in table {
+            assert_eq!(keep(repo, &args(words)), *kept, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn visibility_flags_are_one_choice() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        use clap::Parser;
+        assert!(Harness::try_parse_from(["x", "--private", "--internal"]).is_err());
+        assert!(Harness::try_parse_from(["x", "--public", "--private"]).is_err());
+        assert!(Harness::try_parse_from(["x", "--fork", "--mirror"]).is_err());
+        assert!(Harness::try_parse_from(["x", "--starred", "--watched"]).is_err());
+    }
+
+    /// The collection each of `--starred` and `--watched` walks, for you and for another owner.
+    #[test]
+    fn starred_and_watched_walk_their_own_collections() {
+        use crate::cmd::support::testing as t;
+        let repos = r#"[{"full_name":"x/starred","language":"Go"}]"#;
+        let fake = Arc::new(
+            [
+                "/api/v1/user/starred",
+                "/api/v1/users/ann/starred",
+                "/api/v1/user/subscriptions",
+                "/api/v1/users/ann/subscriptions",
+            ]
+            .into_iter()
+            .fold(t::transport(), |fake, path| t::on(fake, "GET", path, t::one_page(repos))),
+        );
+        for (argv, path) in [
+            (&["repo", "list", "--starred"][..], "/api/v1/user/starred"),
+            (&["repo", "list", "ann", "--starred"], "/api/v1/users/ann/starred"),
+            (&["repo", "list", "--watched"], "/api/v1/user/subscriptions"),
+            (&["repo", "list", "ann", "--watched"], "/api/v1/users/ann/subscriptions"),
+        ] {
+            let before = t::calls(&fake, "GET", path).len();
+            let (r, out) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            r.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(out.contains("x/starred"), "{argv:?}: {out}");
+            assert_eq!(t::calls(&fake, "GET", path).len(), before + 1, "{argv:?}");
+        }
+    }
+
+    /// Gitea has a stars tab on a profile, and no page for what someone watches.
+    #[test]
+    fn web_opens_the_stars_tab_and_refuses_watched() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::transport());
+        let (r, out) = t::run_captured(
+            &["repo", "list", "ann", "--starred", "-w"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        r.unwrap();
+        assert_eq!(out.trim(), "https://forge.test/ann?tab=stars");
+        let (r, _) =
+            t::run_captured(&["repo", "list", "--watched", "-w"], Arc::clone(&fake), t::checkout);
+        assert_eq!(r.unwrap_err().exit_code(), 2);
+        assert!(t::requests(&fake).is_empty(), "{:?}", t::requests(&fake));
+    }
+
+    /// `-L 1 --page 2` is the second *matching* repository, however many were read to find it.
+    #[tokio::test]
+    async fn the_window_counts_matching_rows_not_rows_read() {
+        use crate::cmd::support::testing;
+        let body = r#"[{"full_name":"me/a"},{"full_name":"me/m1","mirror":true},{"full_name":"me/b"},{"full_name":"me/c"},{"full_name":"me/m2","mirror":true}]"#;
+        let fake =
+            testing::on(testing::transport(), "GET", "/api/v1/user/repos", testing::one_page(body));
+        let api = testing::api(Arc::new(fake));
+        let args = args(&["x", "--mirror", "-L", "1"]);
+        let g = GlobalOpts { page: "2".parse().ok(), ..GlobalOpts::default() };
+        let window = support::Window::new(args.limit, &g);
+        let repos = fetch(&api, None, &args, window).await.unwrap();
+        let names: Vec<_> = repos.into_iter().map(|r| r.full_name).collect();
+        assert_eq!(names, ["me/m2"]);
+    }
+
+    /// One rule for the VISIBILITY cell: archived beats private beats internal beats public.
+    #[test]
+    fn one_visibility_rule() {
+        let r = |private, internal, archived| Repository {
+            private,
+            internal,
+            archived,
+            ..Repository::default()
+        };
+        assert_eq!(visibility(&r(true, true, true)), "archived");
+        assert_eq!(visibility(&r(true, true, false)), "private");
+        assert_eq!(visibility(&r(false, true, false)), "internal");
+        assert_eq!(visibility(&r(false, false, false)), "public");
     }
 
     #[test]
