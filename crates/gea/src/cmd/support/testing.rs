@@ -248,6 +248,31 @@ pub fn run_captured(
     (result, buf.text())
 }
 
+/// `gea <argv>` run twice: once as typed, and once with `--output` naming a fresh file. Returns
+/// what the first printed and what the second wrote to the file, having checked that the second
+/// printed nothing on stdout and succeeded.
+///
+/// For a test that a leaf's output honours `--output`: the two must be equal.
+pub fn printed_and_saved(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> gitea_core::context::git::FakeGit,
+) -> (String, String) {
+    let (result, printed) = run_captured(argv, Arc::clone(fake), git);
+    result.unwrap_or_else(|e| panic!("`gea {}` failed: {e}", argv.join(" ")));
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("out");
+    let path_arg = path.display().to_string();
+    let mut with = argv.to_vec();
+    with.extend(["--output", path_arg.as_str()]);
+    let (result, stdout) = run_captured(&with, Arc::clone(fake), git);
+    result.unwrap_or_else(|e| panic!("`gea {}` failed: {e}", with.join(" ")));
+    assert_eq!(stdout, "", "`gea {}` printed on stdout despite --output", with.join(" "));
+    let saved = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("`gea {}` wrote no file: {e}", with.join(" ")));
+    (printed, saved)
+}
+
 /// Every line of `runs` through [`run_captured`], as one reviewable report: the command line,
 /// what it printed, and how it ended.
 ///

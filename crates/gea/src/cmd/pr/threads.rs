@@ -29,8 +29,6 @@
 //! `--to` on `reply`, a repeatable `--comment` on `resolve` and `unresolve`. A comment URL pasted
 //! from the web UI (`…/pulls/42#issuecomment-7`) names both, so it works in either place.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
@@ -100,10 +98,7 @@ pub async fn run_threads(
     if threads.is_empty() {
         support::empty_note(rt.term(), "review threads");
     }
-    let mut out = crate::output::stdout();
-    out.write_all(render(&threads, rt.term()).as_bytes())?;
-    out.flush()?;
-    Ok(())
+    emit.text(&render(&threads, rt.term()))
 }
 
 fn keep(thread: &Thread, args: &ThreadsArgs) -> bool {
@@ -202,8 +197,7 @@ pub(crate) async fn run_reply(
     if emit.machine() {
         return emit.json(&reply);
     }
-    writeln!(crate::output::stdout(), "{}", reply.html_url)?;
-    Ok(())
+    emit.line(&reply.html_url)
 }
 
 // ------------------------------------------------------------------------------ resolve/unresolve
