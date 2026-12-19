@@ -277,12 +277,12 @@ async fn send(
 /// One line, once, when the only unrecoverable failure is approaching.
 fn warn_if_expiring(cred: &WebCredential) {
     if cred.is_expiring(EXPIRY_WARNING, jiff::Timestamp::now()) {
-        eprintln!(
+        crate::cmd::support::warn(&format!(
             "warning: the web session for {} lapses on {}; renew it with `gea auth login \
              --with-password`",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
-        );
+        ));
     }
 }
 
