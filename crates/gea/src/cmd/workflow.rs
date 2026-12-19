@@ -390,7 +390,10 @@ async fn dispatch(
     // A disabled workflow answers a dispatch with an error that does not say why; say it first.
     if let WorkflowState::Disabled(why) = WorkflowState::of(&states(api, &slug).await, &filename) {
         return Err(support::usage(format!(
-            "{filename} is {why}; enable it with `gea workflow enable {filename} -R {slug}`"
+            "{} is {}; enable it with `gea workflow enable {} -R {slug}`",
+            defang_line(&filename),
+            defang_line(&why),
+            support::shell_quote(&defang_line(&filename))
         )));
     }
 
@@ -418,11 +421,13 @@ async fn dispatch(
         r#ref: git_ref.clone(),
     };
     let started = send_dispatch(api, &slug, &filename, &body).await?;
+    // The file name and the ref are what was asked for; the URL is the server's: every value
+    // reaches the terminal defanged.
     let rows = vec![
-        ("workflow".to_owned(), filename.clone()),
-        ("ref".to_owned(), git_ref),
+        fact("workflow", &filename),
+        fact("ref", &git_ref),
         ("run".to_owned(), started.workflow_run_id.to_string()),
-        ("url".to_owned(), started.html_url.clone()),
+        fact("url", &started.html_url),
         ("next".to_owned(), format!("gea run watch {}", started.workflow_run_id)),
     ];
     if !args.follow {
@@ -433,9 +438,16 @@ async fn dispatch(
         support::note(rt.term(), &format!("{key}: {value}"));
     }
     if started.workflow_run_id == 0 {
-        return Err(support::usage(format!(
-            "the server did not report the run it started; find it with `gea run list -W {filename} -R {slug}`"
-        )));
+        // The dispatch went through, so this is not a failure of the command: there is only no
+        // run to follow. Said always, since a script waiting on the follow needs to know.
+        let at = Some(defang_line(&started.html_url)).filter(|u| !u.is_empty());
+        support::warn(&format!(
+            "warning: the workflow was started, but the server did not report its run, so it \
+             cannot be followed{}; find it with `gea run list -W {} -R {slug}`",
+            at.map(|u| format!(" ({u})")).unwrap_or_default(),
+            support::shell_quote(&defang_line(&filename))
+        ));
+        return Ok(());
     }
     follow(rt, emit, api, &slug, RunId::new(started.workflow_run_id), args).await
 }
@@ -457,7 +469,10 @@ async fn follow(
         Error::new(ErrorKind::StillPending {
             what: format!("run {id}"),
             waited: ticker.waited(),
-            resume: format!("gea run watch {id} -R {slug} --exit-status"),
+            resume: support::Resume::new(&["run", "watch", &id.to_string()])
+                .opt("-R", slug)
+                .switch("--exit-status", true)
+                .into(),
         })
     };
     let jobs = loop {
@@ -1048,6 +1063,11 @@ mod tests {
     /// One `workflow_dispatch` workflow, `ci.yml`, in the state `state`; dispatching it starts run
     /// 7, whose one job logs `hello` and ends `conclusion`.
     fn dispatchable(state: &str, conclusion: &str) -> Arc<FakeTransport> {
+        dispatched(state, conclusion, 7)
+    }
+
+    /// [`dispatchable`], with the dispatch answering `run_id`.
+    fn dispatched(state: &str, conclusion: &str, run_id: i64) -> Arc<FakeTransport> {
         use crate::cmd::support::testing as t;
         let fake = t::on(
             t::transport(),
@@ -1088,7 +1108,9 @@ mod tests {
             "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches",
             Canned::json(
                 200,
-                r#"{"workflow_run_id":7,"html_url":"https://forge.test/o/r/actions/runs/7"}"#,
+                format!(
+                    r#"{{"workflow_run_id":{run_id},"html_url":"https://forge.test/o/r/actions/runs/{run_id}"}}"#
+                ),
             ),
         );
         let fake = t::on(
@@ -1168,6 +1190,21 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out, "hello\n");
+    }
+
+    /// A dispatch that succeeded is never a usage error: with no run id to follow, the command
+    /// says so on stderr and exits 0.
+    #[test]
+    fn a_started_run_without_an_id_is_a_warning_not_a_failure() {
+        use crate::cmd::support::testing as t;
+        let fake = dispatched("active", "success", 0);
+        let (result, out) = t::run_captured(
+            &["workflow", "run", "ci.yml", "--ref", "main", "--follow", "-R", "o/r"],
+            fake,
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "");
     }
 
     /// Answers every question from a script.

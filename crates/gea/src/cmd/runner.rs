@@ -15,7 +15,7 @@
 //! # The runner routes page, though the specification says they do not
 //!
 //! Gitea reads `page` and `limit` on every runner listing, and its specification declares
-//! neither, so the listing request is built here (see [`Runners::list`]) and walked to the end.
+//! neither, so the listing request is built by hand (`run::list_runners`) and walked to the end.
 
 use std::fmt;
 use std::str::FromStr;
@@ -23,8 +23,7 @@ use std::str::FromStr;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::http::{Request, encode};
-use gitea_model::{ActionRunner, ActionRunnersResponse, EditActionRunnerOption};
+use gitea_model::{ActionRunner, EditActionRunnerOption};
 
 use crate::args::{OwnerScope, Refusal, RunnerStatus, YesArg, open_enum};
 use crate::cmd::support::render::{YesNo, fact};
@@ -203,44 +202,15 @@ pub(crate) struct Runners<'a> {
 }
 
 impl Runners<'_> {
-    /// The runners at the scope that `judge` keeps, through `window`.
-    ///
-    /// The four listing routes page — Gitea reads `page` and `limit` on them
-    /// (`utils.GetListOptions`, 30 by default) — though the specification declares neither
-    /// parameter, so the generated operations cannot send them and a scope with more than one
-    /// page of runners would lose the rest. The request is built here, with the route and scope
-    /// the generated ones use, and walked by [`support::scan`] until `total_count`.
+    /// The runners at the scope that `judge` keeps, through `window`: every page, as
+    /// [`crate::cmd::run::list_runners`] walks them.
     pub(crate) async fn list(
         &self,
         disabled: bool,
         window: Window,
         judge: impl FnMut(&ActionRunner) -> Scan,
     ) -> Result<Scanned<ActionRunner>> {
-        let (path, scope) = match &self.scope {
-            OwnerScope::Repo(slug) => (
-                format!(
-                    "/repos/{}/{}/actions/runners",
-                    encode::seg(&slug.owner),
-                    encode::seg(&slug.name)
-                ),
-                "read:repository",
-            ),
-            OwnerScope::Org(org) => {
-                (format!("/orgs/{}/actions/runners", encode::seg(org)), "read:organization")
-            }
-            OwnerScope::Me => ("/user/actions/runners".to_owned(), "read:user"),
-            OwnerScope::Global => ("/admin/actions/runners".to_owned(), "read:admin"),
-        };
-        support::scan(window, usize::MAX, judge, async |page, size| {
-            let mut req =
-                Request::get(path.clone()).scope(scope).query("page", page).query("limit", size);
-            if disabled {
-                req = req.query("disabled", true);
-            }
-            let got: ActionRunnersResponse = self.api.client().json(req).await?;
-            Ok((got.runners, Some(got.total_count)))
-        })
-        .await
+        crate::cmd::run::list_runners(self.api, &self.scope, disabled, window, judge).await
     }
 
     /// Every runner at the scope.
