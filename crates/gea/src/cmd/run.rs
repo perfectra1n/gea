@@ -76,7 +76,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
-use crate::args::{ActionsOutcome, Conclusion, OwnerScope, RunStatusFilter, RunnerStatus, YesArg};
+use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 
@@ -461,7 +461,8 @@ fn exit_status(
     run: &ActionWorkflowRun,
     jobs: &[ActionWorkflowJob],
 ) -> Result<()> {
-    if !wanted || run.conclusion() == Conclusion::Success {
+    // Passing as `gea ci` counts it: a skipped run blocks nothing, so it is not a failure.
+    if !wanted || (run.run_status().is_finished() && run.conclusion().is_passing()) {
         return Ok(());
     }
     if !run.run_status().is_finished() {
@@ -1413,6 +1414,19 @@ mod tests {
             ..Default::default()
         };
         assert!(exit_status(true, &slug, &ok, &[]).is_ok());
+
+        // Bug this prevents: a skipped run failing `--exit-status` while `gea ci` counts the
+        // same run as passing.
+        let skipped = ActionWorkflowRun {
+            status: "completed".into(),
+            conclusion: "skipped".into(),
+            ..Default::default()
+        };
+        assert!(exit_status(true, &slug, &skipped, &[]).is_ok());
+        assert_eq!(
+            crate::cmd::ci::target::ci_state(&skipped),
+            crate::cmd::ci::target::CiState::Passed
+        );
 
         let running = ActionWorkflowRun { status: "in_progress".into(), ..Default::default() };
         let err = exit_status(true, &slug, &running, &[]).unwrap_err();
