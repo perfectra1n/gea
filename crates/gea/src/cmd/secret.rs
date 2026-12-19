@@ -303,8 +303,8 @@ async fn descriptions(api: &Api, scope: &Scope) -> Vec<(String, String)> {
         Ok(secrets) => secrets.into_iter().map(|s| (s.name, s.description)).collect(),
         Err(e) => {
             support::warn(&format!(
-                "warning: could not read the secrets' descriptions in {scope} ({e}), so a secret \
-                 set without -d loses its description"
+                "warning: could not read the secrets' descriptions in {scope} ({e}), so an \
+                 existing secret set without -d loses its description"
             ));
             Vec::new()
         }
