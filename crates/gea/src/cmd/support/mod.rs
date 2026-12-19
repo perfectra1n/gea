@@ -76,7 +76,7 @@ pub use page::{
     DEFAULT_LIMIT, Fetched, Scan, Scanned, Walked, Window, banner, envelope, fetch, pages,
     plural_s, scan, total_if_truncated, truncation_banner,
 };
-pub use poll::{Interval, Outage, Tick, Ticker, Timeout};
+pub use poll::{Interval, Outage, Resume, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
 pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;
