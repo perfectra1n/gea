@@ -911,7 +911,7 @@ impl Hosts {
     ///
     /// Two saved names for the one instance are refused here, when that instance is looked up,
     /// and not on load: every other host still works, and a usage error naming both says how to
-    /// remove one. Picking one would reach the instance with whichever credentials came
+    /// remove either. Picking one would reach the instance with whichever credentials came
     /// first.
     pub fn find(&self, seen: &str) -> Result<Option<&HostEntry>> {
         let mut found = self.data.hosts.iter().filter(|h| h.name.same_host(seen, HostPart::Site));
@@ -919,14 +919,13 @@ impl Hosts {
         match found.next() {
             None => Ok(Some(first)),
             Some(second) => {
-                let (a, b) = (
-                    crate::http::redact::typed(first.name.as_str()),
-                    crate::http::redact::typed(second.name.as_str()),
-                );
+                let named = |h: &HostEntry| crate::http::redact::typed(h.name.as_str());
+                let (a, b) = (named(first), named(second));
                 Err(usage(format!(
-                    "hosts.toml has both '{a}' and '{b}' for the same instance; remove one with \
-                     `gea auth logout --host {}`",
-                    shell_word(&a)
+                    "hosts.toml has both '{a}' and '{b}' for the same instance; keep either and \
+                     log out every login of the other. To keep '{a}': {}. To keep '{b}': {}",
+                    logout_every_login(second),
+                    logout_every_login(first),
                 )))
             }
         }
@@ -967,6 +966,22 @@ impl Hosts {
     fn unknown_host(&self, given: &str) -> Error {
         Error::new(ErrorKind::UnknownHost { given: given.to_owned(), known: self.known() })
     }
+}
+
+/// The commands that log out every login of `entry`, which removes it with the last: one
+/// `gea auth logout` per login, `` and ``-joined, each naming its host and login quoted for a
+/// shell.
+fn logout_every_login(entry: &HostEntry) -> String {
+    let host = shell_word(&crate::http::redact::typed(entry.name.as_str()));
+    if entry.logins.is_empty() {
+        return format!("`gea auth logout --host {host}`");
+    }
+    entry
+        .logins
+        .iter()
+        .map(|l| format!("`gea auth logout --host {host} --login {}`", shell_word(&l.user)))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// Splits a URL path into non-empty segments.
@@ -1436,7 +1451,10 @@ mod tests {
         assert_eq!(entry.name.as_str(), "other.example");
 
         let want = "hosts.toml has both 'bücher.example' and 'xn--bcher-kva.example' for the same \
-                    instance; remove one with `gea auth logout --host 'bücher.example'`";
+                    instance; keep either and log out every login of the other. To keep \
+                    'bücher.example': `gea auth logout --host xn--bcher-kva.example --login me`. \
+                    To keep 'xn--bcher-kva.example': \
+                    `gea auth logout --host 'bücher.example' --login me`";
         for typed in [Some("BÜCHER.example"), Some("https://bücher.example/"), None] {
             let e = h.resolve_host(typed, &env).expect_err("refused");
             assert!(matches!(*e.kind, ErrorKind::Usage(_)), "{e:?}");
@@ -1451,6 +1469,29 @@ mod tests {
             assert_eq!(h.resolve_host(Some(name), &env).unwrap().as_str(), name);
             assert_eq!(h.add_host(name).unwrap().name.as_str(), name);
         }
+    }
+
+    /// Bug this prevents: the collision advice naming one entry, with a logout that removes only
+    /// the active login of a host that has two, so the entry, and the collision, stay. Either
+    /// entry can go, and every login of it is named.
+    #[test]
+    fn the_collision_advice_logs_out_every_login_of_either_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let text = "[[hosts]]\nname = \"0x7f.1:3000\"\nurl = \"http://0x7f.1:3000\"\n\n\
+                    [[hosts]]\nname = \"127.0.0.1:3000\"\nurl = \"http://127.0.0.1:3000\"\n\
+                    [[hosts.logins]]\nuser = \"ci bot\"\n[[hosts.logins]]\nuser = \"me\"\n";
+        write_atomic(&path, text, Some(0o600)).unwrap();
+        let h = Hosts::load_at(&path).unwrap();
+        let said = h.lookup("http://127.0.0.1:3000/").expect_err("refused").to_string();
+        assert!(
+            said.contains(
+                "To keep '0x7f.1:3000': `gea auth logout --host 127.0.0.1:3000 --login 'ci bot'` \
+                 and `gea auth logout --host 127.0.0.1:3000 --login me`."
+            ),
+            "{said}"
+        );
+        assert!(said.ends_with("To keep '127.0.0.1:3000': `gea auth logout --host 0x7f.1:3000`"));
     }
 
     /// Bug this prevents: `active` written under another spelling of a saved host (by hand, or

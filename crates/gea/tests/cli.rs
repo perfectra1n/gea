@@ -1003,7 +1003,7 @@ fn a_host_saved_under_an_earlier_spelling_is_found_however_it_is_reached() {
 
 /// Bug this prevents: two saved names for one instance resolving to whichever came first, so a
 /// command reached it with the other name's credentials. Any other spelling of it is refused,
-/// naming both and the command that removes one; each saved name, exactly as saved, still
+/// naming both and the commands that remove either; each saved name, exactly as saved, still
 /// selects its own entry, which is how one is logged out; every other host still works.
 #[test]
 fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
@@ -1033,10 +1033,11 @@ fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
     assert!(
         stderr.contains(
             "hosts.toml has both 'bücher.example' and 'xn--bcher-kva.example' for the same \
-             instance; remove one with `gea auth logout --host 'bücher.example'`"
+             instance; keep either and log out every login of the other."
         ),
         "{stderr}"
     );
+    assert!(stderr.contains("`gea auth logout --host 'bücher.example' --login a`"), "{stderr}");
     assert!(out.stdout.is_empty());
     assert_eq!(String::from_utf8_lossy(&token("bücher.example").stdout), "a-token");
 
