@@ -50,6 +50,7 @@
 //! wrappers at the bottom of this file take the newtypes, so every call site in layers above
 //! is type-checked, and `.get()` appears in exactly one place per operation.
 
+use std::cell::RefCell;
 use std::io::{self, Write};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
@@ -107,6 +108,9 @@ impl Write for SharedBuf {
 pub struct Out {
     triad: Triad,
     target: Target,
+    /// `target`, opened on the first write and held for the run: `--output`'s file is created
+    /// (truncated) whenever it is opened, so reopening it per write would keep only the last.
+    opened: RefCell<Option<Box<dyn Write>>>,
 }
 
 impl Out {
@@ -132,6 +136,7 @@ impl Out {
         Ok(Some(Self {
             triad: Triad::compile(globals, fields)?,
             target: Target::Dest(output::dest_for(globals.output.as_deref())),
+            opened: RefCell::new(None),
         }))
     }
 
@@ -154,34 +159,41 @@ impl Out {
         self.triad.is_explicit()
     }
 
-    fn writer(&self) -> Result<Box<dyn Write + '_>> {
-        Ok(match &self.target {
-            Target::Dest(d) => output::open_dest(d)?,
-            #[cfg(test)]
-            Target::Buffer(b) => Box::new(SharedBuf(Arc::clone(b))),
-        })
+    /// Run `write` against the destination, opening it on the first call only.
+    fn write(&self, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+        let mut held = self.opened.borrow_mut();
+        let w = match &mut *held {
+            Some(w) => w,
+            slot @ None => slot.insert(match &self.target {
+                Target::Dest(d) => output::open_dest(d)?,
+                #[cfg(test)]
+                Target::Buffer(b) => Box::new(SharedBuf(Arc::clone(b))),
+            }),
+        };
+        write(w.as_mut())
     }
 
     /// Render a value through `--json`/`--jq`/`--template`.
     pub fn machine(&self, value: Value, term: &Term) -> Result<()> {
-        let mut w = self.writer()?;
-        self.triad.render(value, term, &mut w)
+        self.write(|mut w| self.triad.render(value, term, &mut w))
     }
 
     /// Render a table (padded on a terminal, TSV when piped).
     pub fn table(&self, table: &Table) -> Result<()> {
-        let mut w = self.writer()?;
-        table.render(&mut w)?;
-        w.flush()?;
-        Ok(())
+        self.write(|mut w| {
+            table.render(&mut w)?;
+            w.flush()?;
+            Ok(())
+        })
     }
 
     /// Render pre-formatted human text — a detail view, a created object's URL.
     pub fn text(&self, text: &str) -> Result<()> {
-        let mut w = self.writer()?;
-        w.write_all(text.as_bytes())?;
-        w.flush()?;
-        Ok(())
+        self.write(|w| {
+            w.write_all(text.as_bytes())?;
+            w.flush()?;
+            Ok(())
+        })
     }
 }
 

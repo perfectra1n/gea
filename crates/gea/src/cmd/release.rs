@@ -1610,4 +1610,29 @@ mod output_contract {
         let report = t::output_report(&runs, &Arc::new(fake), t::checkout);
         insta::assert_snapshot!(report.replace(&root, "[tmp]"));
     }
+
+    /// Bug this prevents: `--output` keeping only the last line of a download of several
+    /// assets, because each line reopened (and so truncated) the file.
+    #[test]
+    fn a_download_of_several_assets_keeps_every_line_in_output() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/releases/tags/v1.0.0",
+            Canned::json(200, RELEASE),
+        )
+        .fallback(Canned::bytes(200, "application/octet-stream", "NEW"));
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (assets, report) = (dir.path().join("assets"), dir.path().join("report.txt"));
+        let (assets, report_arg) = (assets.display().to_string(), report.display().to_string());
+        let argv = ["release", "download", "v1.0.0", "-D", &assets, "--output", &report_arg];
+        let (result, stdout) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        result.expect("the download succeeds");
+        assert_eq!(stdout, "", "everything went to --output");
+        let written = std::fs::read_to_string(&report).expect("--output was written");
+        assert_eq!(
+            written.replace(&assets, "[dir]"),
+            "Downloaded [dir]/gea-x86_64.tar.gz (3 B)\nDownloaded [dir]/checksums.txt (3 B)\n"
+        );
+    }
 }
