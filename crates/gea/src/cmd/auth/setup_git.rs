@@ -506,7 +506,11 @@ mod tests {
     fn a_local_dry_run_withholds_local_git_config_in_the_checkout() {
         use crate::runtime::testing::{self, Seam};
         let fake = std::sync::Arc::new(gitea_core::http::FakeTransport::new());
-        testing::install(Seam { transport: fake, git: crate::cmd::support::testing::checkout });
+        testing::install(Seam {
+            transport: fake,
+            git: crate::cmd::support::testing::checkout,
+            prefs: &[],
+        });
         let globals = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
         crate::session::begin(&globals);
         let args = Args { all: false, local: true, keep_helpers: true };

@@ -274,7 +274,17 @@ macro_rules! str_enum {
     };
 }
 
+/// How gea writes the remotes it creates (`repo clone`, `repo fork`, `repo create`): the
+/// `git_protocol` preference. `--ssh` / `--https` on those commands override it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitProtocol {
+    #[default]
+    Https,
+    Ssh,
+}
+
 str_enum!(Prompt, Enabled => "enabled", Disabled => "disabled");
+str_enum!(GitProtocol, Https => "https", Ssh => "ssh");
 str_enum!(ColorPref, Auto => "auto", Always => "always", Never => "never");
 
 /// A preference in `config.toml`, settable globally or per host (`[hosts."<h>"]`).
@@ -287,6 +297,7 @@ pub enum PrefKey {
     Color,
     CredentialStore,
     Editor,
+    GitProtocol,
     HttpTimeout,
     OauthClientId,
     Pager,
@@ -300,6 +311,7 @@ impl PrefKey {
         Self::Color,
         Self::CredentialStore,
         Self::Editor,
+        Self::GitProtocol,
         Self::HttpTimeout,
         Self::OauthClientId,
         Self::Pager,
@@ -312,6 +324,7 @@ impl PrefKey {
             Self::Color => "color",
             Self::CredentialStore => "credential_store",
             Self::Editor => "editor",
+            Self::GitProtocol => "git_protocol",
             Self::HttpTimeout => "http_timeout",
             Self::OauthClientId => "oauth_client_id",
             Self::Pager => "pager",
@@ -333,6 +346,7 @@ pub const KEYS: &[&str] = &[
     "color",
     "credential_store",
     "editor",
+    "git_protocol",
     "http_timeout",
     "oauth_client_id",
     "pager",
@@ -611,6 +625,12 @@ impl Config {
         self.parsed(host, "color")
     }
 
+    /// Whether remotes gea creates use HTTPS or SSH. Default: [`GitProtocol::Https`]. A per-host
+    /// override beats the global value, as for every preference.
+    pub fn git_protocol(&self, host: Option<&str>) -> GitProtocol {
+        self.parsed(host, "git_protocol")
+    }
+
     /// How long a connection to the host may stall before a request fails. Default: no limit.
     /// An unparsable stored value is no limit too, like the other typed getters.
     pub fn http_timeout(&self, host: Option<&str>) -> HttpTimeout {
@@ -698,6 +718,10 @@ fn check_value(key: &'static str, value: &str) -> Result<String> {
             .parse::<CredentialStore>()
             .map(|v| v.as_str().to_owned())
             .map_err(|()| bad(CredentialStore::VALUES)),
+        "git_protocol" => value
+            .parse::<GitProtocol>()
+            .map(|v| v.as_str().to_owned())
+            .map_err(|()| bad(GitProtocol::VALUES)),
         "http_timeout" => value.parse::<HttpTimeout>().map(|_| value.trim().to_owned()),
         _ => Ok(value.to_owned()),
     }
@@ -710,6 +734,7 @@ fn default_for(key: &str) -> String {
         "prompt" => Prompt::default().as_str().to_owned(),
         "color" => ColorPref::default().as_str().to_owned(),
         "credential_store" => CredentialStore::default().as_str().to_owned(),
+        "git_protocol" => GitProtocol::default().as_str().to_owned(),
         "http_timeout" => "none".to_owned(),
         _ => String::new(),
     }
@@ -870,6 +895,20 @@ mod tests {
         assert_eq!(c.http_timeout(None), HttpTimeout::NONE);
         let listed: BTreeMap<_, _> = c.list(None).into_iter().collect();
         assert_eq!(listed["http_timeout"], "none");
+    }
+
+    #[test]
+    fn git_protocol_defaults_to_https_and_a_host_override_wins() {
+        let dir = tmp();
+        let mut c = Config::empty_at(dir.path());
+        assert_eq!(c.git_protocol(None), GitProtocol::Https);
+        assert_eq!(c.set(None, "git_protocol", "git").unwrap_err().exit_code(), 2);
+        c.set(None, "git_protocol", "SSH").unwrap();
+        c.set(Some("git.example.org"), "git_protocol", "https").unwrap();
+        assert_eq!(c.git_protocol(None), GitProtocol::Ssh);
+        assert_eq!(c.git_protocol(Some("codeberg.org")), GitProtocol::Ssh);
+        assert_eq!(c.git_protocol(Some("git.example.org")), GitProtocol::Https);
+        assert_eq!(c.get(None, "git_protocol").as_deref(), Some("ssh"), "stored normalised");
     }
 
     #[test]

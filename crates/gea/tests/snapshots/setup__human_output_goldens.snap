@@ -19,6 +19,7 @@ browser                    default
 color             auto     default
 credential_store  keyring  default
 editor            hx       config
+git_protocol      https    default
 http_timeout      none     default
 oauth_client_id            default
 pager                      default
@@ -30,6 +31,7 @@ browser                    default
 color             auto     default
 credential_store  keyring  default
 editor            hx       config
+git_protocol      https    default
 http_timeout      none     default
 oauth_client_id            default
 pager             cat      host

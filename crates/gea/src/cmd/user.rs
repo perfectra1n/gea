@@ -795,6 +795,7 @@ mod tests {
         testing::install(testing::Seam {
             transport: fake.clone(),
             git: gitea_core::context::git::FakeGit::repo,
+            prefs: &[],
         });
         let globals = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
         crate::session::begin(&globals);

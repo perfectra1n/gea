@@ -249,7 +249,7 @@ pub fn run_argv(
     use crate::cli::{Cmd, Parsed};
     use crate::runtime::testing::{self as seam, Seam};
 
-    seam::install(Seam { transport: fake, git });
+    seam::install(Seam { transport: fake, git, prefs: &[] });
     let mut words: Vec<std::ffi::OsString> = vec!["gea".into()];
     words.extend(argv.iter().map(Into::into));
     let result = match Parsed::from_argv(&words) {

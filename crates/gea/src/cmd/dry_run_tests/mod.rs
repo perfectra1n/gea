@@ -80,8 +80,13 @@ fn transport(reads: &[(&str, &str)]) -> FakeTransport {
 }
 
 fn run(case: &Case) -> Outcome {
+    run_with(case, &[])
+}
+
+/// [`run`], with `prefs` stored in the seam's `config.toml`.
+fn run_with(case: &Case, prefs: &'static [(&'static str, &'static str)]) -> Outcome {
     let fake = Arc::new(transport(case.reads));
-    testing::install(Seam { transport: fake.clone(), git: case.git });
+    testing::install(Seam { transport: fake.clone(), git: case.git, prefs });
     let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
     argv.extend(case.argv.iter().map(Into::into));
     argv.push("--dry-run".into());
@@ -183,6 +188,25 @@ fn the_json_report_mode_through_whole_commands() {
         .collect();
     assert_eq!(patches.len(), 2, "every listed thread's PATCH: {parsed}");
     assert!(patches.iter().all(|u| u.contains("/notifications/threads/")), "{patches:?}");
+}
+
+/// `git_protocol = "ssh"` reaches the `git clone` a dry run reports, and `--https` overrides it.
+#[test]
+fn git_protocol_ssh_makes_a_dry_run_clone_report_the_ssh_url() {
+    const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","ssh_url":"git@forge.test:o/r.git","owner":{"login":"o"}}"#;
+    let reads: &[(&str, &str)] = &[("/api/v1/repos/o/r", REPO)];
+    let clone_of = |argv: &'static [&'static str]| {
+        let o = run_with(&Case { argv, reads, git: no_checkout }, &[("git_protocol", "ssh")]);
+        o.withheld
+            .iter()
+            .map(ToString::to_string)
+            .find(|w| w.contains(" clone "))
+            .unwrap_or_default()
+    };
+    let ssh = clone_of(&["repo", "clone", "o/r"]);
+    assert!(ssh.contains("git@forge.test:o/r.git"), "{ssh}");
+    let https = clone_of(&["repo", "clone", "o/r", "--https"]);
+    assert!(https.contains("https://forge.test/o/r.git"), "{https}");
 }
 
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.

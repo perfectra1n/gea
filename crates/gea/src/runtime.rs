@@ -788,6 +788,8 @@ pub mod testing {
         pub transport: Arc<dyn Transport>,
         /// Called for each runtime, because a command may build more than one.
         pub git: fn() -> FakeGit,
+        /// Preferences `config.toml` holds, as `(key, value)` set globally.
+        pub prefs: &'static [(&'static str, &'static str)],
     }
 
     thread_local! {
@@ -807,8 +809,9 @@ pub mod testing {
         SEAM.with(|s| s.borrow().clone())
     }
 
-    /// The configuration a seam stands for: nothing in `config.toml`, and `hosts.toml` holding
-    /// [`BASE`] as the active host, with the login `tester`. For the commands that read configuration without a
+    /// The configuration a seam stands for: the seam's `prefs` in `config.toml`, and `hosts.toml`
+    /// holding [`BASE`] as the active host, with the login `tester`. For the commands that read
+    /// configuration without a
     /// [`Runtime`] (`auth`'s), so they too run hermetically under a seam.
     pub fn config() -> Result<(Config, Hosts)> {
         // Paths that are never written: nothing saves, and a test that tried would fail loudly
@@ -819,7 +822,11 @@ pub mod testing {
         hosts.set_active(&host)?;
         // The login a seam runtime acts as, with no token on file: nothing here reads one.
         hosts.add_login(&host, "tester", None, Vec::new(), None)?;
-        Ok((Config::empty_at(nowhere), hosts))
+        let mut config = Config::empty_at(nowhere);
+        for (key, value) in installed().map_or(&[][..], |s| s.prefs) {
+            config.set(None, key, value)?;
+        }
+        Ok((config, hosts))
     }
 
     /// Whether a seam is installed on this thread.

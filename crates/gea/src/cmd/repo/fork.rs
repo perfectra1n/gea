@@ -19,13 +19,14 @@ use std::borrow::Cow;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::config::GitProtocol;
 use gitea_core::context::git::{CloneSpec, FetchSpec};
 use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::types::RepoSlug;
 use gitea_core::{ErrorKind, Result};
 use gitea_model::{CreateForkOption, Repository};
 
-use super::clone::clone_url;
+use super::protocol::{ProtocolArgs, remote_url};
 use crate::args::RepoArg;
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit};
@@ -74,9 +75,8 @@ pub struct Args {
     #[arg(long, value_name = "NAME", default_value = "upstream")]
     pub upstream_name: String,
 
-    /// Clone or add remotes over SSH instead of HTTPS
-    #[arg(long)]
-    pub ssh: bool,
+    #[command(flatten)]
+    pub protocol: ProtocolArgs,
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
@@ -162,14 +162,15 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
     // The directory is named explicitly rather than left to git, so that the remotes below are
     // wired into the directory the clone actually landed in — see `repo clone`, which does the
     // same for the same reason.
-    let url = clone_url(fork, args.ssh);
+    let protocol = args.protocol.resolve(rt);
+    let url = remote_url(fork, protocol);
     let spec = CloneSpec::new(&url).into_dir(&fork.name);
     rt.learn_instance_root(fork);
     let dir = rt.git().clone_repo(&spec)?;
     let git = rt.git_in(&dir);
     let upstream = &args.upstream_name;
     if !git.remote_exists(upstream)? {
-        git.remote_add(upstream, &clone_url(source, args.ssh))?;
+        git.remote_add(upstream, &remote_url(source, protocol))?;
         if git.fetch(&FetchSpec::new(upstream).quiet()).is_err() {
             support::note(
                 rt.term(),
@@ -198,6 +199,7 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
     gitea_core::context::require_git_repo(rt.git())?;
     let git = rt.git();
     let upstream = &args.upstream_name;
+    let protocol = args.protocol.resolve(rt);
 
     match super::remote_for(rt, source)? {
         Some(existing) if existing == *upstream => {}
@@ -217,7 +219,7 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
                 rt.term(),
                 &format!("no remote in this checkout points at {source}; adding {upstream}"),
             );
-            git.remote_add(upstream, &source_url(rt, source, args.ssh))?;
+            git.remote_add(upstream, &source_url(rt, source, protocol))?;
         }
     }
 
@@ -225,8 +227,9 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
     if git.remote_exists(name)? {
         support::note(rt.term(), &format!("remote {name} already exists; leaving it alone"));
     } else {
-        git.remote_add(name, &clone_url(fork, args.ssh))?;
-        support::note(rt.term(), &format!("added remote {name} -> {}", clone_url(fork, args.ssh)));
+        let url = remote_url(fork, protocol);
+        git.remote_add(name, &url)?;
+        support::note(rt.term(), &format!("added remote {name} -> {url}"));
     }
     git.config_set_local(&resolved_key(upstream), RESOLVED_BASE)?;
     Ok(())
@@ -234,8 +237,8 @@ fn rewire_here(rt: &Runtime, args: &Args, fork: &Repository, source: &RepoSlug) 
 
 /// A clone URL for the source repository built from the instance's own web base, for the rare
 /// case where this checkout has no remote pointing at it at all.
-fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> String {
-    if ssh {
+fn source_url(rt: &Runtime, source: &RepoSlug, protocol: GitProtocol) -> String {
+    if protocol == GitProtocol::Ssh {
         // No API field to read here, so this is assembled: `git@<host>:<owner>/<name>.git` is the
         // shape Gitea advertises, and `insteadOf` rules still get their say.
         return format!("git@{}:{source}.git", rt.client().host());
