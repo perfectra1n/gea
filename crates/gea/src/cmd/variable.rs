@@ -244,6 +244,9 @@ async fn upsert(
             Ok("updated")
         }
         Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
+        // Only a variable that is not there is created: a failed read (a timeout, a 5xx, a
+        // refused token) says nothing about whether it exists.
+        Err(e) if !support::resolve::is_missing(&e) => Err(e),
         Err(_) => {
             let body = CreateVariableOption { value, description: description.map(str::to_owned) };
             match scope {
