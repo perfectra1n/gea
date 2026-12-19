@@ -224,42 +224,44 @@ pub async fn envelope<T>(
     }
 }
 
-/// A list from a route [`ItemStream`] cannot walk — a search route (`{data: [...]}`) or an
-/// Actions route (`{total_count, <items>}`) — under `-L`/`--limit` and `--paginate`.
+/// The page size every list walked by page number asks for: Gitea's default
+/// `max_response_items`, the most a page holds on an instance nobody configured.
 ///
-/// `fetch(page, size)` makes one request for `size` items, with `?page=` when `page` is given, and
-/// answers the page's items and the collection's size when the route reports one. Without
-/// `--paginate` that is one request for the first `size` items, which is what these lists always
-/// did. With it, the pages are walked through [`envelope`] until one comes back empty, the
-/// reported size is reached, or the limit is met. Returns the items (at most the limit) and the
-/// last size the route reported.
+/// Never `-L`: the limit is where a walk stops, not what a page holds. A server whose maximum is
+/// smaller clamps the size without saying so, which only costs pages, because a walk ends on an
+/// empty page, the collection's reported size, or the limit, and never on a short page.
+pub const PAGE_SIZE: i32 = gitea_core::capabilities::DEFAULT_MAX_RESPONSE_ITEMS as i32;
+
+/// A list from a route [`ItemStream`] cannot walk — a search route (`{data: [...]}`) or an
+/// Actions route (`{total_count, <items>}`) — under `-L`/`--limit`, `--paginate` and `--page`.
+///
+/// `fetch(page, size)` reads one page of [`PAGE_SIZE`] items and answers its items and the
+/// collection's size when the route reports one. The pages are walked through [`envelope`] from
+/// page 1 until one comes back empty, the reported size is reached, or the [`Window`] is full;
+/// the window is then cut out of what was read. Returns the window's items and the last size the
+/// route reported.
 pub async fn pages<T>(
     globals: &GlobalOpts,
-    mut fetch: impl AsyncFnMut(Option<i32>, i32) -> Result<(Vec<T>, Option<i64>)>,
+    mut fetch: impl AsyncFnMut(i32, i32) -> Result<(Vec<T>, Option<i64>)>,
 ) -> Result<(Vec<T>, Option<i64>)> {
-    let cap = Window::new(None, globals).cap();
-    let size = i32::try_from(cap).unwrap_or(i32::MAX);
-    if !globals.paginate {
-        let (mut items, total) = fetch(None, size).await?;
-        items.truncate(cap);
-        return Ok((items, total));
-    }
+    let window = Window::new(None, globals);
+    let reach = window.reach();
     let mut total = None;
     let mut items = Vec::new();
     envelope(
         None,
         async |page| {
-            let (got, reported) = fetch(Some(page), size).await?;
+            let (got, reported) = fetch(page, PAGE_SIZE).await?;
             total = reported.or(total);
             Ok((got, reported.unwrap_or(i64::MAX)))
         },
         |got| {
             items.extend(got);
-            if items.len() >= cap { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            if items.len() >= reach { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         },
     )
     .await?;
-    items.truncate(cap);
+    window.apply_vec(&mut items);
     Ok((items, total))
 }
 
@@ -586,14 +588,15 @@ mod tests {
         );
     }
 
-    /// A search route of `n` items that honours `limit` up to 50 a page, as `pages` sees it.
-    /// Returns what `pages` kept and the `(page, size)` of every request.
-    async fn searched(n: usize, g: GlobalOpts) -> (Vec<usize>, Vec<(Option<i32>, i32)>) {
+    /// A route of `n` items that serves at most `max` a page (a server's `max_response_items`)
+    /// and reports no total, as `pages` sees it. Returns what `pages` kept and the
+    /// `(page, size)` of every request.
+    async fn searched_on(n: usize, max: i32, g: GlobalOpts) -> (Vec<usize>, Vec<(i32, i32)>) {
         let mut asked = Vec::new();
-        let (items, _) = pages(&g, async |page: Option<i32>, size: i32| {
+        let (items, _) = pages(&g, async |page: i32, size: i32| {
             asked.push((page, size));
-            let per = usize::try_from(size.min(50)).unwrap_or(50);
-            let first = usize::try_from(page.unwrap_or(1) - 1).unwrap_or(0) * per;
+            let per = usize::try_from(size.min(max)).unwrap_or(1);
+            let first = usize::try_from(page - 1).unwrap_or(0) * per;
             Ok(((first + 1..=first + per).filter(|i| *i <= n).collect(), None))
         })
         .await
@@ -601,22 +604,56 @@ mod tests {
         (items, asked)
     }
 
-    /// Bug this prevents: `--paginate` stopping at the first page of a search route.
-    #[tokio::test]
-    async fn a_search_is_one_request_unless_paginate_walks_it() {
-        let (items, asked) = searched(120, GlobalOpts::default()).await;
-        assert_eq!((items.len(), asked), (30, vec![(None, 30)]), "one request, as before");
+    async fn searched(n: usize, g: GlobalOpts) -> (Vec<usize>, Vec<(i32, i32)>) {
+        searched_on(n, 50, g).await
+    }
 
+    /// Bug this prevents: `-L N` sent as the page size (`limit=N`), so a server that clamps it
+    /// returned fewer than asked and the list stopped there, and `-L 5` and `-L 500` asked for
+    /// different pages of one collection. Every request asks for [`PAGE_SIZE`]; `-L` only says
+    /// when to stop.
+    #[tokio::test]
+    async fn the_limit_is_where_the_walk_stops_and_never_the_page_size() {
+        let size = PAGE_SIZE;
+        let five = GlobalOpts { limit: Some(5), ..GlobalOpts::default() };
+        let (items, asked) = searched(50, five).await;
+        assert_eq!((items, asked), ((1..=5).collect(), vec![(1, size)]));
+
+        let (items, asked) = searched(120, GlobalOpts::default()).await;
+        assert_eq!((items.len(), asked), (30, vec![(1, size)]), "the default 30, one request");
+
+        let sixty = GlobalOpts { limit: Some(60), ..GlobalOpts::default() };
+        let (items, asked) = searched(120, sixty.clone()).await;
+        assert_eq!((items, asked), ((1..=60).collect(), vec![(1, size), (2, size)]));
+
+        // A server whose `max_response_items` is 20 clamps every page; the walk reads on.
+        let (items, asked) = searched_on(120, 20, sixty).await;
+        assert_eq!(items, (1..=60).collect::<Vec<_>>());
+        assert_eq!(asked, [(1, size), (2, size), (3, size)]);
+
+        // A collection shorter than the limit ends on the empty page after it.
+        let (items, asked) = searched(7, GlobalOpts::default()).await;
+        assert_eq!((items.len(), asked), (7, vec![(1, size), (2, size)]));
+    }
+
+    /// `--paginate` walks to the end, a limit still caps it, and `--page N` is the N-th window of
+    /// `-L` items, as on every other list.
+    #[tokio::test]
+    async fn paginate_walks_a_search_to_the_end_and_page_is_a_window_of_items() {
         let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
         let (items, asked) = searched(120, all).await;
         assert_eq!(items, (1..=120).collect::<Vec<_>>());
-        let pages: Vec<Option<i32>> = asked.iter().map(|(p, _)| *p).collect();
-        assert_eq!(pages, [Some(1), Some(2), Some(3), Some(4)], "until an empty page");
+        let pages: Vec<i32> = asked.iter().map(|(p, _)| *p).collect();
+        assert_eq!(pages, [1, 2, 3, 4], "until an empty page");
 
         let capped = GlobalOpts { paginate: true, limit: Some(60), ..GlobalOpts::default() };
         let (items, asked) = searched(120, capped).await;
         assert_eq!(items, (1..=60).collect::<Vec<_>>());
         assert_eq!(asked.len(), 2, "stops once the limit is met");
+
+        let third = GlobalOpts { limit: Some(5), page: "3".parse().ok(), ..GlobalOpts::default() };
+        let (items, asked) = searched(120, third).await;
+        assert_eq!((items, asked), ((11..=15).collect(), vec![(1, PAGE_SIZE)]));
     }
 
     #[test]

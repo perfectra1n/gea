@@ -134,16 +134,16 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             if let Some(sort) = &a.sort {
                 q = q.with_sort(sort.as_str());
             }
-            // `--limit` reaches the server as the page size, because `/repos/search` is a
-            // single-shot search rather than a walked collection.
-            if let Some(cap) = support::Window::new(None, globals).bound() {
-                q = q.with_limit(i32::try_from(cap).unwrap_or(i32::MAX));
-            }
-
-            let found = api.repo().search(&q).await?;
+            // `/repos/search` wraps its pages in `{data: [...]}`, which `support::pages` walks
+            // until `--limit` is met.
+            let (found, _) = support::pages(globals, async |page, size| {
+                let q = q.clone().with_page(page).with_limit(size);
+                Ok((api.repo().search(&q).await?.data, None))
+            })
+            .await?;
             let repos: Vec<Repository> = match &a.owner {
-                Some(owner) => found.data.into_iter().filter(|r| owned_by(r, owner)).collect(),
-                None => found.data,
+                Some(owner) => found.into_iter().filter(|r| owned_by(r, owner)).collect(),
+                None => found,
             };
             emit.list(&repos, Shown::counted("repositories").total(None), |table| {
                 table.headers(["REPOSITORY", "VISIBILITY", "SIZE (KiB)", "UPDATED"]);
@@ -244,17 +244,16 @@ mod tests {
     /// public repositories and hides exactly the ones an operator is looking for.
     #[tokio::test]
     async fn list_asks_for_private_repositories_too() {
-        let fake = Arc::new(testing::on(
-            FakeTransport::new(),
-            "GET",
-            "/api/v1/repos/search",
-            Canned::json(
-                200,
-                r#"{"ok":true,"data":[
+        let fake =
+            Arc::new(testing::on_fn(FakeTransport::new(), "GET", "/api/v1/repos/search", |c| {
+                testing::numbered(
+                    c,
+                    r#"{"ok":true,"data":[
                     {"full_name":"ada/widget","private":true,"size":42},
                     {"full_name":"acme/public","size":7,"archived":true}]}"#,
-            ),
-        ));
+                    r#"{"ok":true,"data":[]}"#,
+                )
+            }));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let buf = crate::output::capture::Buffer::default();
@@ -268,7 +267,7 @@ mod tests {
             run(&api, &globals, &mut emit, &Cmd::List(list_args())).await.unwrap();
         }
         assert_eq!(fake.calls()[0].query_param("private"), Some("true"));
-        assert_eq!(fake.calls()[0].query_param("limit"), Some("30"));
+        assert_eq!(fake.calls()[0].query_param("limit"), Some("50"), "the page size, not -L");
         insta::assert_snapshot!(buf.text());
     }
 
@@ -277,17 +276,16 @@ mod tests {
     /// silently returning the unfiltered list would be the worst of the three options.
     #[tokio::test]
     async fn the_owner_filter_is_applied_even_though_the_endpoint_has_none() {
-        let fake = Arc::new(testing::on(
-            FakeTransport::new(),
-            "GET",
-            "/api/v1/repos/search",
-            Canned::json(
-                200,
-                r#"{"ok":true,"data":[
+        let fake =
+            Arc::new(testing::on_fn(FakeTransport::new(), "GET", "/api/v1/repos/search", |c| {
+                testing::numbered(
+                    c,
+                    r#"{"ok":true,"data":[
                     {"full_name":"acme/widget","owner":{"login":"acme"}},
                     {"full_name":"ada/acme-tools","owner":{"login":"ada"}}]}"#,
-            ),
-        ));
+                    r#"{"ok":true,"data":[]}"#,
+                )
+            }));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
         let mut args = list_args();
