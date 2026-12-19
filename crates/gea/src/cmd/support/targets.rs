@@ -141,9 +141,14 @@ impl<T> Plan<T> {
     ) -> Result<()> {
         let gathered = emit.machine() && self.targets.len() > 1;
         let mut done = Vec::new();
+        let mut withheld = 0usize;
         let result = self
             .run_reporting(report, async |target| {
-                let r = act(target).await?;
+                let r = act(target).await.inspect_err(|e| {
+                    if gitea_core::dry_run::withheld(e) {
+                        withheld += 1;
+                    }
+                })?;
                 if gathered {
                     done.push(r);
                     Ok(())
@@ -152,7 +157,9 @@ impl<T> Plan<T> {
                 }
             })
             .await;
-        if !gathered {
+        // A dry run withheld every write, so there are no results to give: an empty array would
+        // read as "nothing matched", and the preview report is the answer.
+        if !gathered || (done.is_empty() && withheld > 0) {
             return result;
         }
         match (emit.json(&done), result) {
@@ -365,6 +372,26 @@ mod tests {
         assert_eq!(buf.text(), "", "nothing was deleted, so nothing says it was");
         assert!(deletes(&fake).is_empty(), "a dry run sends no write");
         assert_eq!(log.entries().len(), 3, "every target's write is in the preview");
+    }
+
+    /// Under `--json`, a dry run of several targets writes no `[]`: nothing was done, and an
+    /// empty array would claim nothing matched.
+    #[tokio::test]
+    async fn a_dry_run_of_several_targets_prints_no_empty_array() {
+        let fake = forge(None, None);
+        let api = Api::new(
+            Client::builder(BASE, Auth::token("t"))
+                .transport(Arc::new(DryRunTransport::new(fake.clone(), DryRunLog::new())))
+                .retry(RetryPolicy::none())
+                .probe_404(false)
+                .build()
+                .expect("test client"),
+        );
+        let (mut emit, buf) =
+            testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let (result, _) = delete_emitting(&api, &numbers(&[1, 2]), &mut emit).await;
+        result.unwrap();
+        assert_eq!(buf.text(), "");
     }
 
     /// Bug this prevents: `label delete bug Bug` or `issue delete 1 '#1'` deleting once and then
