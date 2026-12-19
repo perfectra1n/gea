@@ -92,11 +92,17 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
 | Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown)` (the editor is `interact::EditorCmd`'s choice) |
 | `-w/--web` | `Interact::of(rt).open(&WebUrl::root(rt).repo(&slug).segment("issues").segment(&n.to_string()))`; prints the URL in a pipe |
-| Ask a question | `support::interact::{ask, ask_with_help, select, ask_yes_no, secret, secret_or_stdin}`, each with a `Needed::Flag("--x")` |
+| Ask a question | `support::interact::{ask, ask_with_help, select, ask_yes_no, secret, secret_confirmed}`, each with a `Needed::Flag("--x")` |
+| A value from a file, `-` meaning stdin | a `support::FileArg` flag; `value_file::read_value(flag, &file, Shape::…)`; `value_file::one_stdin` when two flags may both be `-`; a value nothing gave, from a pipe: `value_file::read_piped(missing, shape)` |
+| A secret, a password | `interact::read_secret(given, &SecretAsk { .., piped, ask: Ask::Once \| Confirmed, in_dry_run: InDryRun::Mask })`: the flag's value, its file, a hidden prompt, a pipe, in that order |
 | Table cells | `support::render::{ago, date, local_time, rfc3339, yes_no, state_cell, label_chip, markdown, dash}` |
 | A usage error | `support::usage(..)`; a missing value that cannot be asked for: `support::missing(flag, what)` |
 | A 404 that names what the user typed | `err.retarget_not_found(Resource::…, id, Some(slug))`; extra advice: `err.with_hint(..)`; a local miss: `support::not_found(Resource::…, id, slug)`; test with `err.is_not_found()` |
 | A unit test of a whole command line | `testing::run_captured(argv, fake, testing::checkout)`; the group's whole output contract in one snapshot: `testing::output_report`; a fake server: `testing::{transport, on, one_page, calls, body}` |
+
+### Values and secrets from a file or stdin
+
+A flag that names a file takes `support::FileArg` (`-` is stdin) and is read by `value_file::read_value(flag, &file, shape)`. The `Shape` is the flag's documented contract, chosen once: `Verbatim` for a key or signature, `TrimNewline` for a token or value written by `echo`, `FirstLine` for a password (from stdin only that line is read). Stdin is read only from a pipe, so `-` on a terminal is a usage error and never a hang; a value that is not UTF-8, or is empty once shaped, is a usage error naming the flag. A secret goes through `interact::read_secret` instead, which tries the inline value, then the file, then a hidden prompt (`Ask::Confirmed` asks twice and refuses empty), then a pipe, then fails with the caller's `missing` message naming the file flag. Under a dry run of a write it reads nothing and returns the redaction mask, because the request it would travel in is withheld; `InDryRun::Read` is only for a password that authenticates a read the dry run really sends. Nothing else reads `std::io::stdin()` for a value, and a source scan holds the tree to that.
 
 ### What a reviewer checks
 
