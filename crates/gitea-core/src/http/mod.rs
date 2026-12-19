@@ -1642,6 +1642,49 @@ mod tests {
         );
     }
 
+    /// The search endpoints' `{"ok": true, "data": [...]}` wrapper: rows decode as if the array
+    /// were the body, a null row is dropped and reported, and a bad row's pointer names its place
+    /// inside `data`.
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the guard serialises the process-global note store across the request"
+    )]
+    #[tokio::test]
+    async fn a_wrapped_data_page_decodes_its_rows_and_points_into_data() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Item {
+            id: i64,
+        }
+        let _serial = crate::error::compat::test_guard();
+        crate::error::compat::forget();
+        let ok = client(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/repos/search",
+            Canned::json(200, r#"{"ok":true,"data":[{"id":1},null,{"id":3}]}"#),
+        ));
+        let (items, _) = ok.page::<Item>(Request::get("/repos/search")).await.expect("a page");
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 3]);
+        assert!(
+            crate::error::compat::drain().iter().any(|n| matches!(
+                n,
+                crate::error::compat::Note::NullRows { request } if request.contains("/repos/search")
+            )),
+            "the dropped row must be reported"
+        );
+
+        let bad = client(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/repos/search",
+            Canned::json(200, r#"{"ok":true,"data":[{"id":1},null,{"id":"x"}]}"#),
+        ));
+        let e = bad.page::<Item>(Request::get("/repos/search")).await.unwrap_err();
+        let ErrorKind::Decode { pointer, .. } = e.kind() else {
+            panic!("expected Decode, got {:?}", e.kind());
+        };
+        assert_eq!(pointer, "/data/2/id");
+        crate::error::compat::forget();
+    }
+
     /// A body that is neither an array, a `null`, nor a `data` wrapper is still a decode error —
     /// the null case must not have widened into "anything goes".
     #[tokio::test]
