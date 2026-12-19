@@ -221,6 +221,9 @@ gea mirror add https://github.com/example/repo --interval 8h
 gea package list myorg --type cargo
 gea transfer start newowner
 gea admin user list
+gea branch protect main --required-approvals 2 --add-status-check ci/build
+gea tag protect 'v*' --add-allowed myorg/release
+gea commit compare main...feature
 ```
 
 AGit creates a pull request by pushing to `refs/for/<branch>/<topic>`, without a fork or new branch. Push the same topic to update the request. Use `--force-push` after rewriting the commits.
