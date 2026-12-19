@@ -125,7 +125,7 @@ pub(super) fn exit_status(
                 "run {} has not finished yet (status {}); --exit-status reports a conclusion, \
                  so either wait for it with `{}` or drop the flag",
                 run.id,
-                run.status,
+                defang_line(&run.status),
                 here.command_with(&format!("run watch {}", run.id), &[]).flag("--exit-status")
             )));
         }
@@ -137,12 +137,13 @@ pub(super) fn exit_status(
     Err(Error::new(ErrorKind::RunFailed {
         repo: Some(here.repo_ref()),
         run: run.id.to_string(),
-        conclusion: run.conclusion.clone(),
+        // Everything here is the server's text, and the error is printed to a terminal.
+        conclusion: defang_line(&run.conclusion),
         failed_jobs: jobs
             .iter()
             .filter(|j| j.conclusion().is_failure())
-            .map(|j| j.name.clone())
+            .map(|j| defang_line(&j.name))
             .collect(),
-        url: Some(run.html_url.clone()).filter(|u| !u.is_empty()),
+        url: Some(defang_line(&run.html_url)).filter(|u| !u.is_empty()),
     }))
 }

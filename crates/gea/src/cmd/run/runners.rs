@@ -4,13 +4,13 @@ use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_core::http::{Request, encode};
 use gitea_core::types::RepoSlug;
-use gitea_model::{ActionRunner, ActionWorkflowJob};
+use gitea_model::{ActionRunner, ActionRunnersResponse, ActionWorkflowJob};
 
 use super::*;
 use crate::args::{ActionsOutcome, OwnerScope, RunnerStatus};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
-use crate::cmd::support::{Emit, Shown};
+use crate::cmd::support::{Emit, Scan, Scanned, Shown, Window};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
@@ -25,7 +25,8 @@ pub(super) async fn runners(
     let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
         slug(rt, globals).cloned()
     })?;
-    let (items, _) = list_runners(api, globals, &scope, None, |_| true).await?;
+    let window = Window::new(None, globals);
+    let items = list_runners(api, &scope, false, window, |_| Scan::Keep).await?.items;
 
     let drawn = *emit.term();
     emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("runners"), |t| {
@@ -51,47 +52,6 @@ pub(super) async fn runners(
         );
     }
     Ok(())
-}
-
-/// The runners `scope` can use, walked page by page under `-L`/`--paginate`, keeping those
-/// `keep` accepts before the window is cut; `disabled` is the route's own filter. Answers the
-/// runners and the size of the whole (unfiltered) collection.
-pub(crate) async fn list_runners(
-    api: &Api,
-    globals: &GlobalOpts,
-    scope: &OwnerScope,
-    disabled: Option<bool>,
-    keep: impl Fn(&ActionRunner) -> bool,
-) -> Result<(Vec<ActionRunner>, Option<i64>)> {
-    let route = match scope {
-        OwnerScope::Global => query::GetAdminRunnersQuery { disabled }
-            .apply(Request::get("/admin/actions/runners").scope("read:admin")),
-        OwnerScope::Me => query::GetUserRunnersQuery { disabled }
-            .apply(Request::get("/user/actions/runners").scope("read:user")),
-        OwnerScope::Org(org) => query::GetOrgRunnersQuery { disabled }.apply(
-            Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)?))
-                .scope("read:organization"),
-        ),
-        OwnerScope::Repo(slug) => {
-            let path = format!(
-                "/repos/{}/{}/actions/runners",
-                encode::seg(&slug.owner)?,
-                encode::seg(&slug.name)?
-            );
-            query::GetRepoRunnersQuery { disabled }
-                .apply(Request::get(path).scope("read:repository"))
-        }
-    };
-    support::pages_where(
-        globals,
-        async |page, size| {
-            let response: gitea_model::ActionRunnersResponse =
-                api.client().json(paged(route.clone(), page, size)).await?;
-            Ok((response.runners, Some(response.total_count)))
-        },
-        keep,
-    )
-    .await
 }
 
 /// Page `page` of `size` items of an Actions route that wraps its pages in `{total_count,
@@ -120,34 +80,71 @@ pub(super) async fn candidate_runners(
     api: &Api,
     slug: &RepoSlug,
 ) -> (Vec<ActionRunner>, Vec<&'static str>) {
-    // All bound up front: each is borrowed by a future the `join!` below holds across awaits.
-    let (repos, orgs, admin) = (api.repo(), api.org(), api.admin());
-    let (rq, oq, aq) = (
-        query::GetRepoRunnersQuery::default(),
-        query::GetOrgRunnersQuery::default(),
-        query::GetAdminRunnersQuery::default(),
-    );
-    let (repo, org, admin) = futures::join!(
-        repos.get_repo_runners(&slug.owner, &slug.name, &rq),
-        orgs.get_org_runners(&slug.owner, &oq),
-        admin.get_admin_runners(&aq),
-    );
+    let everything = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
+    let scopes = [
+        ("repository", OwnerScope::Repo(slug.clone())),
+        ("organization", OwnerScope::Org(slug.owner.clone())),
+        ("instance", OwnerScope::Global),
+    ];
+    let lists = futures::future::join_all(
+        scopes.iter().map(|(_, scope)| list_runners(api, scope, false, everything, |_| Scan::Keep)),
+    )
+    .await;
     let mut runners: Vec<ActionRunner> = Vec::new();
     let mut unseen = Vec::new();
-    for (scope, got) in [("repository", repo), ("organization", org), ("instance", admin)] {
+    for ((name, _), got) in scopes.iter().zip(lists) {
         match got {
-            Ok(r) => {
-                for runner in r.runners {
+            Ok(found) => {
+                for runner in found.items {
                     // The admin listing repeats every repository and organization runner.
                     if !runners.iter().any(|x| x.id == runner.id) {
                         runners.push(runner);
                     }
                 }
             }
-            Err(_) => unseen.push(scope),
+            Err(_) => unseen.push(*name),
         }
     }
     (runners, unseen)
+}
+
+/// The runners registered at `scope` that `judge` keeps, through `window`.
+///
+/// The four listing routes page (see [`paged`]); each is walked by [`support::scan`] until
+/// `total_count`.
+pub(crate) async fn list_runners(
+    api: &Api,
+    scope: &OwnerScope,
+    disabled: bool,
+    window: Window,
+    judge: impl FnMut(&ActionRunner) -> Scan,
+) -> Result<Scanned<ActionRunner>> {
+    let disabled = disabled.then_some(true);
+    let route = match scope {
+        OwnerScope::Global => query::GetAdminRunnersQuery { disabled }
+            .apply(Request::get("/admin/actions/runners").scope("read:admin")),
+        OwnerScope::Me => query::GetUserRunnersQuery { disabled }
+            .apply(Request::get("/user/actions/runners").scope("read:user")),
+        OwnerScope::Org(org) => query::GetOrgRunnersQuery { disabled }.apply(
+            Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)?))
+                .scope("read:organization"),
+        ),
+        OwnerScope::Repo(slug) => {
+            let path = format!(
+                "/repos/{}/{}/actions/runners",
+                encode::seg(&slug.owner)?,
+                encode::seg(&slug.name)?
+            );
+            query::GetRepoRunnersQuery { disabled }
+                .apply(Request::get(path).scope("read:repository"))
+        }
+    };
+    support::scan(window, usize::MAX, judge, async |page, size| {
+        let got: ActionRunnersResponse =
+            api.client().json(paged(route.clone(), page, size)).await?;
+        Ok((got.runners, Some(got.total_count)))
+    })
+    .await
 }
 
 /// Explain, in words, why each waiting job is waiting.

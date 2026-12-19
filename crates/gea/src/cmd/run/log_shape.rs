@@ -68,8 +68,11 @@ pub(crate) fn failed_steps(job: &ActionWorkflowJob) -> (Vec<StepWindow>, Vec<Str
 /// line does not start with one.
 pub(crate) fn split_stamp(line: &str) -> (Option<Timestamp>, &str) {
     let Some((first, rest)) = line.split_once(' ') else {
-        return match line.trim_end_matches(['\r', '\n']).parse::<Timestamp>() {
-            Ok(at) => (Some(at), &line[line.len()..]),
+        // A line that is only a stamp: what is left of it is its line ending, which is kept so
+        // the next line does not join it.
+        let bare = line.trim_end_matches(['\r', '\n']);
+        return match bare.parse::<Timestamp>() {
+            Ok(at) => (Some(at), &line[bare.len()..]),
             Err(_) => (None, line),
         };
     };
@@ -146,6 +149,16 @@ mod tests {
         assert_eq!(split_stamp("  at foo.rs:12\n"), (None, "  at foo.rs:12\n"));
         assert_eq!(split_stamp("not-a-time and text"), (None, "not-a-time and text"));
         assert_eq!(split_stamp(""), (None, ""));
+        // A stamp with nothing after it keeps its line ending.
+        assert_eq!(split_stamp("2026-09-10T12:00:00Z\n"), (Some(at("2026-09-10T12:00:00Z")), "\n"));
+        assert_eq!(
+            shape(
+                "2026-09-10T12:00:00Z a\n2026-09-10T12:00:01Z\n2026-09-10T12:00:02Z b\n",
+                &keep(false, None),
+                &[]
+            ),
+            "a\n\nb\n"
+        );
     }
 
     #[test]

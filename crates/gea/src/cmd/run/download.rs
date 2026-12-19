@@ -22,7 +22,7 @@ use super::artifacts::list_artifacts;
 use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, resolve_run};
 use super::{DownloadArgs, here, int};
-use crate::cmd::support::download::{self, Destination, Existing, ProgressBar};
+use crate::cmd::support::download::{self, Destination, Existing, ProgressBar, Unpack};
 use crate::cmd::support::resolve::{Matching, Noun, pick};
 use crate::cmd::support::{self, Emit, Window, usage};
 use crate::global::GlobalOpts;
@@ -69,38 +69,71 @@ pub(super) async fn download(
             server_message: String::new(),
         }));
     }
+    if args.zip {
+        return keep_archives(emit, &term, globals, api, slug, &live, &args.dest).await;
+    }
+    // Every archive is read and placed before any is unpacked, so a file already there under
+    // the last artifact refuses the download before the first artifact is written.
     let one = args.name.len() == 1;
-    for artifact in live {
-        let (mime, mut body) =
+    let mut fetched = Vec::with_capacity(live.len());
+    for artifact in &live {
+        let (_, mut body) =
             api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
         let size = u64::try_from(artifact.size_in_bytes).ok();
         let bar = ProgressBar::new(&term, &defang_line(&artifact.name), size);
-        if args.zip {
-            let name = format!("{}.zip", artifact.name);
-            let dest = args.dest.file_for(&name)?;
-            if args.dest.check_dest(&dest, &term)? == Existing::Skip {
-                continue;
-            }
-            let written =
-                download::write_stream(mime.as_str(), &mut body, &dest, &term, globals.force, &bar)
-                    .await?;
-            bar.finish();
-            download::report_written(emit, &term, &dest, &name, written)?;
-            continue;
-        }
         let bytes = download::read_all(&mut body, &bar).await?;
         bar.finish();
         let dir = args.dest.dir()?;
         let into = if one { dir } else { dir.join(base_name(&artifact.name)?) };
-        let written = download::extract_zip(&bytes, &into, &args.dest, &term)?;
+        fetched.push((artifact, into, bytes));
+    }
+    let mut planned = Vec::with_capacity(fetched.len());
+    for (artifact, into, bytes) in &fetched {
+        planned.push((artifact, into, Unpack::plan(bytes, into, &args.dest, &term)?));
+    }
+    for (artifact, into, unpack) in planned {
+        let written = unpack.write()?;
         if !emit.machine() {
             emit.text(&format!(
                 "Downloaded {} into {} ({} files)\n",
                 defang_line(&artifact.name),
-                into.display(),
+                defang_line(&into.display().to_string()),
                 written.len()
             ))?;
         }
+    }
+    Ok(())
+}
+
+/// `--zip`: each artifact's archive as `<name>.zip`, every destination checked before any is
+/// written.
+async fn keep_archives(
+    emit: &mut Emit,
+    term: &Term,
+    globals: &GlobalOpts,
+    api: &Api,
+    slug: &RepoSlug,
+    live: &[&ActionArtifact],
+    dest: &Destination,
+) -> Result<()> {
+    let mut wanted = Vec::with_capacity(live.len());
+    for artifact in live {
+        let name = format!("{}.zip", artifact.name);
+        let to = dest.file_for(&name)?;
+        if dest.check_dest(&to, term)? == Existing::Write {
+            wanted.push((artifact, name, to));
+        }
+    }
+    for (artifact, name, to) in wanted {
+        let (mime, mut body) =
+            api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
+        let size = u64::try_from(artifact.size_in_bytes).ok();
+        let bar = ProgressBar::new(term, &defang_line(&artifact.name), size);
+        let written =
+            download::write_stream(mime.as_str(), &mut body, &to, term, globals.force, &bar)
+                .await?;
+        bar.finish();
+        download::report_written(emit, term, &to, &name, written)?;
     }
     Ok(())
 }
@@ -306,6 +339,38 @@ mod tests {
                 crate::cmd::support::download::tests::zip_of(&[("hello.txt", "hi")]),
             ),
         ))
+    }
+
+    /// Bug this prevents: the first artifact unpacked before a file already there under the
+    /// second refuses the download, leaving half of it on disk.
+    #[test]
+    fn a_conflict_in_any_artifact_writes_none_of_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        std::fs::write(tmp.path().join("docs/hello.txt"), "mine").unwrap();
+        let dir = tmp.path().display().to_string();
+        let fake = Arc::try_unwrap(fake_run(
+            r#"{"total_count":2,"artifacts":[{"id":5,"name":"dist"},{"id":6,"name":"docs"}]}"#,
+        ))
+        .unwrap_or_else(|_| unreachable!());
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/artifacts/6/zip",
+            Canned::bytes(
+                200,
+                "application/zip",
+                crate::cmd::support::download::tests::zip_of(&[("hello.txt", "hi")]),
+            ),
+        ));
+        let (result, _) = testing::run_captured(
+            &["run", "download", "7", "-D", &dir, "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(!tmp.path().join("dist").exists(), "nothing was unpacked");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("docs/hello.txt")).unwrap(), "mine");
     }
 
     #[test]

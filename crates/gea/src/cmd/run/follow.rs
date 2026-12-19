@@ -84,7 +84,9 @@ async fn follow_one(
 ) -> Result<Followed> {
     let mut seen: Vec<u8> = Vec::new();
     let mut announced = false;
-    let mut outage = Outage::default();
+    // One grace per route: a status route that keeps failing must not be excused by log reads
+    // that succeed in between, nor the reverse.
+    let (mut status_outage, mut log_outage) = (Outage::default(), Outage::default());
     // The job as last seen finished. Its log is complete only when read *after* that, so the
     // follow ends on the first whole log read once this is set, however many tries that takes
     // (within the outage grace): the tail is never dropped.
@@ -92,12 +94,12 @@ async fn follow_one(
     let name = defang_line(&job.name);
     loop {
         if finished.is_none()
-            && let Some(now) = outage.record(job_now(tail, job.id).await)?
+            && let Some(now) = status_outage.record(job_now(tail, job.id).await)?
             && now.run_status().is_finished()
         {
             finished = Some(now);
         }
-        if let Some(log) = outage.record(log_so_far(tail, job.id).await)? {
+        if let Some(log) = log_outage.record(log_so_far(tail, job.id).await)? {
             if !log.starts_with(&seen) {
                 return Err(support::usage(format!(
                     "the log of job {} changed while it was followed (was it rerun?); run \

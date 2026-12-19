@@ -16,7 +16,7 @@ use gitea_core::error::Result;
 
 use crate::args::{OwnerScope, RunnerStatus, YesArg, open_enum};
 use crate::cmd::support::render::YesNo;
-use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Scan, Shown};
 use crate::global::GlobalOpts;
 
 /// The item, not `getAdminRunners`'s `{total_count, runners}` envelope: the items are what print.
@@ -71,20 +71,23 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
         Cmd::List(a) => {
             // `--status` is filtered here, because the route has no such parameter, and before
             // `-L` cuts the list: `--status online -L 2` is two online runners.
-            let (runners, total) = crate::cmd::run::list_runners(
+            let found = crate::cmd::run::list_runners(
                 api,
-                globals,
                 &OwnerScope::Global,
-                a.disabled.then_some(true),
-                |r| {
-                    a.status
-                        .as_ref()
-                        .is_none_or(|want| r.status.eq_ignore_ascii_case(want.as_str()))
+                a.disabled,
+                support::Window::new(None, globals),
+                |r| match &a.status {
+                    Some(want) if !r.status.eq_ignore_ascii_case(want.as_str()) => Scan::Skip,
+                    Some(_) | None => Scan::Keep,
                 },
             )
             .await?;
-            let total =
-                if a.status.is_some() { None } else { total.and_then(|t| u64::try_from(t).ok()) };
+            let runners = found.items;
+            let total = if a.status.is_some() {
+                None
+            } else {
+                found.total.and_then(|t| u64::try_from(t).ok())
+            };
             emit.list(&runners, Shown::counted("runners").total(total), |table| {
                 table.headers(["ID", "NAME", "STATUS", "BUSY", "DISABLED", "LABELS"]);
                 for r in &runners {
