@@ -15,7 +15,6 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::Result;
 use gitea_core::context::git::{CloneSpec, PushSpec};
 use gitea_core::types::RepoSlug;
@@ -27,8 +26,7 @@ use gitea_model::{
 use crate::args::known_enum;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
-use crate::global::GlobalOpts;
+use crate::cmd::support::{self, Emit};
 use crate::runtime::Runtime;
 
 /// The visibility values the interactive picker offers, in the order it offers them.
@@ -113,22 +111,11 @@ pub struct Args {
     pub default_branch: Option<String>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // Before the runtime, so a bad `--json` or `--jq` is a usage error rather than a
-    // configuration complaint, and bare `--json` needs neither token nor network.
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let repo = create(&rt, &api, args).await?;
-        after(&rt, args, &repo)?;
-        report(&mut emit, &repo)
-    })
+pub async fn run(rt: &Runtime, args: &Args, emit: &mut Emit<'_>) -> Result<()> {
+    let api = support::api(rt);
+    let repo = create(rt, &api, args).await?;
+    after(rt, args, &repo)?;
+    report(emit, &repo)
 }
 
 /// The one API call, and the interaction that has to happen before it.
