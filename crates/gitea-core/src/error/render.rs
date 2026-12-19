@@ -1941,9 +1941,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             for (i, step) in done.iter().enumerate() {
                 a = if i == 0 { a.fact("done", step.clone()) } else { a.cont(step.clone()) };
             }
-            for (i, (step, reason)) in failed.iter().enumerate() {
-                let line = format!("{step}: {reason}");
+            for (i, (step, why)) in failed.iter().enumerate() {
+                let line = format!("{step}: {}", why.reason);
                 a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
+                if let Some(request) = &why.request {
+                    a = a.cont(format!("  request: {request}"));
+                }
+                if let Some(hint) = &why.hint {
+                    a = a.cont(format!("  note: {hint}"));
+                }
             }
             a = a.todo(Line::text("finish the rest with:"));
             for (i, cmd) in retry.iter().enumerate() {
@@ -3592,7 +3598,15 @@ mod tests {
                 what: "acme/x was created".into(),
                 done: vec!["clone it into x".into()],
                 failed: vec![
-                    ("give team devs access".into(), "the server answered 403: forbidden".into()),
+                    (
+                        "give team devs access".into(),
+                        crate::error::StepFailure {
+                            reason: "the server answered 403: forbidden".into(),
+                            request: Some("PUT /api/v1/teams/7/repos/acme/x".into()),
+                            hint: Some("the team needs an owner to grant it".into()),
+                            exit: 4,
+                        },
+                    ),
                     ("add remote origin in /src/x".into(), "origin points elsewhere".into()),
                 ],
                 retry: vec![
