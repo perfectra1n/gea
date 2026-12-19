@@ -119,7 +119,7 @@ pub fn prompting_disabled() -> bool {
 
 /// Both streams are terminals. See the module docs for why both.
 pub fn streams_are_terminals() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    std::io::stdin().is_terminal() && crate::output::tty::stdout_is_terminal()
 }
 
 /// The gate, for a command that has no [`Config`] to hand (`auth login` runs before one exists
