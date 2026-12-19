@@ -223,7 +223,7 @@ pub trait GitCtx {
     fn local_branches(&self) -> Result<Vec<LocalBranch>> {
         let out = self.stdout_of(&[
             "for-each-ref",
-            "--format=%(refname:short)%00%(objectname)%00%(upstream:remotename)%00%(upstream:lstrip=3)",
+            "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:remotename)%00%(upstream:lstrip=3)",
             "refs/heads",
         ])?;
         Ok(out
