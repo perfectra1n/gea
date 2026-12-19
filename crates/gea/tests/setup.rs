@@ -587,6 +587,141 @@ fn config_set_rejects_a_value_outside_a_keys_vocabulary() {
         .stderr(contains("enabled"));
 }
 
+// ------------------------------------------------------------------------------- saved hosts
+
+/// A `hosts.toml` saving each `(name, url)` as written, each with one login whose token is in the
+/// file store, and `active` as written.
+fn with_saved_hosts(dir: &Path, hosts: &[(&str, &str)], active: Option<&str>) {
+    let mut text = active.map(|a| format!("active = \"{a}\"\n\n")).unwrap_or_default();
+    for (name, url) in hosts {
+        text.push_str(&format!(
+            "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"perf3ct\"\n\
+             credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"perf3ct\"\n\
+             token = \"{PLANTED_TOKEN}\"\n\n"
+        ));
+    }
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, text).expect("write hosts.toml");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn stdout_of(dir: &Path, args: &[&str]) -> String {
+    let out = cmd(dir).args(args).output().expect("gea runs");
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Bug this prevents: `gea config set --host` writing a host saved under an earlier spelling
+/// (`bücher.example`) a second section under the spelling typed, which `unset` then missed, so
+/// one host had two sections and a setting nothing could remove. Every per-host setting is kept
+/// in the saved host's own section, however `--host` spells it.
+#[test]
+fn config_keeps_a_saved_hosts_settings_in_its_own_section() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("bücher.example", "https://bücher.example")], None);
+    cmd(dir.path())
+        .args(["config", "set", "pager", "cat", "--host", "xn--bcher-kva.example"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("[hosts.\"bücher.example\"]"), "{text}");
+    assert_eq!(text.matches("[hosts.").count(), 1, "{text}");
+    for spelling in ["bücher.example", "BÜCHER.example", "https://xn--bcher-kva.example/"] {
+        assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", spelling]), "cat");
+    }
+
+    cmd(dir.path())
+        .args(["config", "unset", "pager", "--host", "BÜCHER.example"])
+        .assert()
+        .success();
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "bücher.example"]), "");
+}
+
+/// Bug this prevents: `gea config set --host` refusing a saved host whose name no longer reads
+/// as a host, which only that exact name selects, so its section could not be written at all.
+#[test]
+fn config_sets_and_unsets_for_a_saved_name_that_is_no_longer_a_host() {
+    let dir = tmp();
+    with_saved_hosts(dir.path(), &[("not a host", "https://h.example")], None);
+    let host = ["--host", "not a host"];
+    cmd(dir.path()).args(["config", "set", "pager", "cat"]).args(host).assert().success();
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(text.contains("[hosts.\"not a host\"]"), "{text}");
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "not a host"]), "cat");
+    cmd(dir.path()).args(["config", "unset", "pager"]).args(host).assert().success();
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "not a host"]), "");
+}
+
+/// A host that is not saved has its section under the parser's spelling, and a hand-written one
+/// under another spelling still applies, key by key.
+#[test]
+fn config_reads_a_hand_written_section_for_a_host_that_is_not_saved() {
+    let dir = tmp();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hosts.\"0x7f.1\"]\npager = \"cat\"\n[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n",
+    )
+    .unwrap();
+    assert_eq!(stdout_of(dir.path(), &["config", "get", "pager", "--host", "127.0.0.1"]), "cat");
+    cmd(dir.path())
+        .args(["config", "set", "browser", "w3m", "--host", "http://0x7f.1/"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let section = |name: &str| {
+        text.split("[hosts.").find(|s| s.starts_with(&format!("\"{name}\"]"))).unwrap_or_default()
+    };
+    assert!(section("127.0.0.1").contains("browser = \"w3m\""), "{text}");
+    assert_eq!(text.matches("browser").count(), 1, "{text}");
+}
+
+/// Bug this prevents: `active` written under another spelling of a saved host compared as
+/// written, so `auth status` marked no host active and logging it out left `active` naming a
+/// host that is gone.
+#[test]
+fn active_under_another_spelling_is_that_saved_host() {
+    let dir = tmp();
+    with_saved_hosts(
+        dir.path(),
+        &[("0x7f.1:1", "http://127.0.0.1:1"), ("localhost:2", "http://localhost:2")],
+        Some("127.0.0.1:1"),
+    );
+    let status = stdout_of(dir.path(), &["auth", "status", "--json", "host,active_host"]);
+    let rows: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            { "host": "0x7f.1:1", "active_host": true },
+            { "host": "localhost:2", "active_host": false },
+        ])
+    );
+
+    cmd(dir.path()).args(["auth", "logout", "--host", "127.0.0.1:1", "--yes"]).assert().success();
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(after.starts_with("active = \"localhost:2\""), "{after}");
+    assert!(!after.contains("0x7f.1"), "{after}");
+}
+
+/// Bug this prevents: `setup-git` taking a saved host's subpath from its name as written, so a
+/// name saved with its scheme (`https://Git.Example.Org/`) read as a subpath install and got
+/// `credential.useHttpPath`, and the helper then matched it by path.
+#[test]
+fn setup_git_reads_a_saved_hosts_subpath_as_the_host_reads() {
+    for (name, typed, subpath) in [
+        ("https://Git.Example.Org/", "git.example.org", false),
+        ("https://Bücher.Example/gitea/", "xn--bcher-kva.example/gitea", true),
+    ] {
+        let dir = tmp();
+        with_saved_hosts(dir.path(), &[(name, "http://localhost:1")], None);
+        let out = stdout_of(dir.path(), &["auth", "setup-git", "--host", typed, "--dry-run"]);
+        assert_eq!(out.contains("useHttpPath"), subpath, "{name}:\n{out}");
+    }
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `gea alias set X '<command>'` then `gea X`.

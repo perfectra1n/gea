@@ -365,12 +365,14 @@ impl Config {
         self.lookup(host, key).map(render_scalar)
     }
 
-    /// Sets a top-level key, or a per-host override when `host` is given.
+    /// Sets a top-level key, or a per-host override in the section named `host` when it is given:
+    /// a saved host's name as saved, else the host as [`HostKey::parse`] spells it, which is
+    /// [`Hosts::config_key`](hosts::Hosts::config_key)'s answer for a typed `--host`.
     ///
     /// Validates against [`KEYS`] and against each key's value vocabulary, so a typo like
     /// `gea config set prompt off` fails immediately instead of being silently ignored
     /// until someone wonders why prompting still happens.
-    pub fn set(&mut self, host: Option<&str>, key: &str, value: &str) -> Result<()> {
+    pub fn set(&mut self, host: Option<&HostKey>, key: &str, value: &str) -> Result<()> {
         let key = check_key(key)?;
         let value = check_value(key, value)?;
         match host {
@@ -388,7 +390,7 @@ impl Config {
                     )));
                 };
                 let entry = hosts
-                    .entry(HostKey::parse(h)?.to_string())
+                    .entry(h.as_str().to_owned())
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let Some(entry) = entry.as_table_mut() else {
                     return Err(Error::new(ErrorKind::Usage(format!(
@@ -401,21 +403,26 @@ impl Config {
         Ok(())
     }
 
-    /// Removes a key. Returns whether anything was there.
-    pub fn unset(&mut self, host: Option<&str>, key: &str) -> Result<bool> {
+    /// Removes a key: the top-level one, or with `host` (named as for [`Config::set`]) the
+    /// per-host overrides for it, from every section a read looks in, so the read finds none.
+    /// Returns whether anything was there.
+    pub fn unset(&mut self, host: Option<&HostKey>, key: &str) -> Result<bool> {
         let key = check_key(key)?;
         let Some(h) = host else {
             return Ok(self.table.remove(key).is_some());
         };
-        let h = HostKey::parse(h)?.to_string();
-        Ok(self
-            .table
-            .get_mut("hosts")
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.get_mut(&h))
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.remove(key))
-            .is_some())
+        let names: Vec<String> =
+            self.host_sections(h.as_str()).into_iter().map(|(name, _)| name.to_owned()).collect();
+        let Some(sections) = self.table.get_mut("hosts").and_then(toml::Value::as_table_mut) else {
+            return Ok(false);
+        };
+        let mut removed = false;
+        for name in names {
+            if let Some(t) = sections.get_mut(&name).and_then(toml::Value::as_table_mut) {
+                removed |= t.remove(key).is_some();
+            }
+        }
+        Ok(removed)
     }
 
     /// Every recognized key with its **effective** value — the stored value if present,
@@ -442,28 +449,34 @@ impl Config {
     }
 
     fn lookup(&self, host: Option<&str>, key: &str) -> Option<&toml::Value> {
-        // Per-host override first, from the section for `host` (a saved host's name as saved, or
-        // one typed): the section spelled as the parser spells that host, else any that reads as
-        // the same host, as `Hosts::find` matches a saved host, so one saved under an earlier
-        // spelling (`bücher.example`, `0x7f.1`) still applies. A name that does not read as a
-        // host has only a section spelled exactly as it is.
         if let Some(h) = host
-            && let Some(sections) = self.table.get("hosts").and_then(toml::Value::as_table)
-            && let Some(v) = HostKey::parse(h)
-                .ok()
-                .and_then(|k| sections.get(k.as_str()))
-                .or_else(|| {
-                    sections
-                        .iter()
-                        .find(|(n, _)| HostKey::saved(n).same_host(h, HostPart::Site))
-                        .map(|(_, v)| v)
-                })
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get(key))
+            && let Some(v) = self.host_sections(h).into_iter().find_map(|(_, t)| t.get(key))
         {
             return Some(v);
         }
         self.table.get(key)
+    }
+
+    /// The per-host sections for `host` (a saved host's name as saved, or a host as typed), in
+    /// the order each key is looked for in them: the section named exactly `host`, then every
+    /// one whose name reads as the same host ([`HostKey::same_host`]), so a section written by
+    /// hand, or by an earlier gea, under another spelling (`bücher.example`, `0x7f.1`) still
+    /// applies to each key the first does not set. A name that does not read as a host has
+    /// only the section spelled exactly as it is.
+    fn host_sections(&self, host: &str) -> Vec<(&str, &toml::Table)> {
+        let exact = host.trim();
+        let Some(sections) = self.table.get("hosts").and_then(toml::Value::as_table) else {
+            return Vec::new();
+        };
+        let named = sections.get_key_value(exact);
+        let same = sections.iter().filter(|(n, _)| {
+            n.as_str() != exact && HostKey::saved(n).same_host(host, HostPart::Site)
+        });
+        named
+            .into_iter()
+            .chain(same)
+            .filter_map(|(n, v)| v.as_table().map(|t| (n.as_str(), t)))
+            .collect()
     }
 
     // ------------------------------------------------------------------- typed getters
@@ -653,7 +666,7 @@ mod tests {
         let mut c = Config::empty_at(dir.path());
         c.set(None, "editor", "hx").unwrap();
         c.set(None, "prompt", "disabled").unwrap();
-        c.set(Some("git.example.org"), "pager", "cat").unwrap();
+        c.set(Some(&HostKey::parse("git.example.org").unwrap()), "pager", "cat").unwrap();
         c.set_alias("co", "pr checkout").unwrap();
         c.save().unwrap();
 
@@ -672,7 +685,7 @@ mod tests {
         let dir = tmp();
         let mut c = Config::empty_at(dir.path());
         c.set(None, "editor", "vim").unwrap();
-        c.set(Some("git.example.org"), "editor", "hx").unwrap();
+        c.set(Some(&HostKey::parse("git.example.org").unwrap()), "editor", "hx").unwrap();
         assert_eq!(c.editor(None).as_deref(), Some("vim"));
         assert_eq!(c.editor(Some("git.example.org")).as_deref(), Some("hx"));
         assert_eq!(c.editor(Some("codeberg.org")).as_deref(), Some("vim"));
@@ -693,11 +706,32 @@ mod tests {
         let c = Config::load_from_dir(dir.path()).unwrap();
         assert_eq!(c.editor(Some("bücher.example")).as_deref(), Some("hx"));
         assert_eq!(c.editor(Some("xn--bcher-kva.example")).as_deref(), Some("hx"));
-        // A section under the name as it is spelled now wins over an earlier spelling.
-        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("ed"));
+        // The section under exactly the name asked for wins: a saved host's, as it is saved.
+        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("nano"));
+        assert_eq!(c.editor(Some("127.0.0.1")).as_deref(), Some("ed"));
+        assert_eq!(c.editor(Some("http://127.0.0.1/")).as_deref(), Some("nano"));
         // A saved name that no longer reads as a host still has its own section.
         assert_eq!(c.editor(Some("not a host")).as_deref(), Some("joe"));
         assert_eq!(c.editor(Some("not  a host")).as_deref(), Some("vim"));
+    }
+
+    /// Bug this prevents: a key read from the first section that names the host, and from none
+    /// after it, so a hand-written section under another spelling stopped applying as soon as a
+    /// section under the host's own name held any other key. Each key is looked for in every
+    /// section that names the host, the one under its own name first.
+    #[test]
+    fn each_key_is_looked_for_in_every_section_for_the_host() {
+        let dir = tmp();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n[hosts.\"0x7f.1\"]\npager = \"cat\"\n\
+             editor = \"nano\"\n",
+        )
+        .unwrap();
+        let c = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(c.pager(Some("127.0.0.1")).as_deref(), Some("cat"));
+        assert_eq!(c.editor(Some("127.0.0.1")).as_deref(), Some("ed"));
+        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("nano"));
     }
 
     #[test]

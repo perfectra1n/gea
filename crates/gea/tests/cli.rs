@@ -1002,9 +1002,9 @@ fn a_host_saved_under_an_earlier_spelling_is_found_however_it_is_reached() {
 }
 
 /// Bug this prevents: two saved names for one instance resolving to whichever came first, so a
-/// command reached it with the other name's credentials. It is refused when it is looked up,
-/// naming both and the command that removes one, which takes the name exactly as saved; every
-/// other host still works.
+/// command reached it with the other name's credentials. Any other spelling of it is refused,
+/// naming both and the command that removes one; each saved name, exactly as saved, still
+/// selects its own entry, which is how one is logged out; every other host still works.
 #[test]
 fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
     let dir = tmp();
@@ -1027,7 +1027,7 @@ fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
     let out = token("other.example");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "c-token");
 
-    let out = token("bücher.example");
+    let out = token("BÜCHER.example");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(
@@ -1038,6 +1038,7 @@ fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
         "{stderr}"
     );
     assert!(out.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&token("bücher.example").stdout), "a-token");
 
     let out = cmd(dir.path())
         .env("GEA_CREDENTIAL_STORE", "file")

@@ -794,7 +794,7 @@ pub mod testing {
     pub(super) fn runtime(_globals: &GlobalOpts, seam: Seam) -> Result<Runtime> {
         let (config, hosts) = config()?;
         let host =
-            hosts.active().cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+            hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
         let client = client_builder(BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
             .transport(seam.transport)
             .retry(RetryPolicy::none())

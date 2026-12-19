@@ -129,7 +129,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             RESOLVED_BASE => {
                 for url in remote.urls() {
                     if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                        return hosts.lookup(host.as_str()).map(Some);
+                        return hosts.lookup_seen(host.as_str()).map(Some);
                     }
                 }
             }
@@ -139,7 +139,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             other => {
                 if let Ok(r) = other.parse::<RepoRef>()
                     && let Some(h) = &r.host
-                    && let Some(saved) = hosts.find(h)?
+                    && let Some(saved) = hosts.resolve(h)?
                 {
                     return Ok(Some(saved.name.clone()));
                 }
@@ -150,7 +150,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     for remote in &remotes {
         for url in remote.urls() {
             if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                return hosts.lookup(host.as_str()).map(Some);
+                return hosts.lookup_seen(host.as_str()).map(Some);
             }
         }
     }
@@ -477,7 +477,8 @@ fn explicit_or(
 ) -> Result<HostKey> {
     match pref {
         Some((h, _)) => hosts.lookup(h),
-        None => Ok(matched.clone()),
+        // Matched from a remote, which names the instance: refused when it is saved twice.
+        None => hosts.lookup_seen(matched.as_str()),
     }
 }
 
