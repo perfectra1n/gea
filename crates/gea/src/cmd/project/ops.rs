@@ -20,6 +20,7 @@
 
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Result, usage};
 use gitea_core::types::HexColor;
 use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
@@ -171,13 +172,31 @@ pub fn find_in<'a>(
     })
 }
 
-/// Several boards a title names, none of them exactly.
+/// Several boards a title names, none of them exactly, when looking one up.
 pub fn ambiguous(name: &str, hits: &[&ProjectRef]) -> Error {
     usage(format!(
         "{} boards are called {name:?} ignoring case (ids {}). Name one with --id <ID>.",
         hits.len(),
-        hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+        ids(hits)
     ))
+}
+
+/// Several boards a new title would clash with, none of them exactly, before creating or
+/// renaming one: `--id` would not help (it names the board being changed, if any), so the way
+/// out is another title or renaming one of them.
+pub fn clash(name: &str, hits: &[&ProjectRef]) -> Error {
+    usage(format!(
+        "{} boards are already called {name:?} ignoring case (ids {}); pick another title, or \
+         rename one of them with `gea project edit {} --id <ID> --title <NEW>`",
+        hits.len(),
+        ids(hits),
+        shell_word(hits.first().map_or(name, |p| p.title.as_str()))
+    ))
+}
+
+/// The ids of `hits`, comma-separated.
+fn ids(hits: &[&ProjectRef]) -> String {
+    hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
 }
 
 /// A board's full contents: its columns in order, and each column's cards.
