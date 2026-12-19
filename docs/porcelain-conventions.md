@@ -97,7 +97,8 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A branch, tag or commit to resolve on the server | `args::RevArg` (not classified locally); a new branch or tag name: `args::RefName` (`git check-ref-format`) |
 | A user or a team in an allow-list or a review request | `args::Principal` (`USER` \| `ORG/TEAM`, `@me` included); `Principal::split`; `protection::check_teams` before any write; `protection::AllowListEdit::resolve(api, set_edit)` then `.apply(users, teams)` |
 | `--x` / `--no-x` | two `bool` fields with `overrides_with` each other, read with `args::Switch::from_flags(on, off).get()` |
-| A branch or tag protection rule by name | `protection::RulePattern` (`glob` / `exactly`), `protection::find` / `require` over the rule list (`Rule` is implemented for `BranchProtection` and `TagProtection`) |
+| A branch or tag protection rule by name | `protection::RulePattern` (`glob` / `exactly`), `protection::find` / `require(rules, RuleLookup::{LiteralBranch(typed), Pattern(&pattern)}, slug)` over the rule list (`Rule` is implemented for `BranchProtection` and `TagProtection`); only a literal branch name falls back to the escaped rule |
+| A table row or detail value the server sent (a name, a message, a check) | `Table::text_row([...])` and `render::fact(key, value)`, which defang every cell; `Table::row` only for a cell styled on purpose |
 | `--add-X` / `--remove-X` | `support::SetEdit::new(&add, &remove)`, `.validate(flag, Compare::…)` before the runtime, `.apply(current, ..)` for a replace-only route |
 | A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
 | Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown)` (the editor is `interact::EditorCmd`'s choice) |

@@ -144,10 +144,9 @@ pub async fn delete(
     plan.confirm(a.yes, |b| format!("delete branch {} of {slug}", b.name))?;
     plan.run(async |b| {
         api.repo().delete_branch(&slug.owner, &slug.name, &b.name).await.map_err(|e| {
-            if matches!(e.kind(), ErrorKind::Forbidden { .. }) && b.protected {
-                e.with_hint(format!("{} is protected: `gea branch unprotect {}`", b.name, b.name))
-            } else {
-                e
+            match super::protection_hint(&b) {
+                Some(hint) if matches!(e.kind(), ErrorKind::Forbidden { .. }) => e.with_hint(hint),
+                Some(_) | None => e,
             }
         })?;
         emit.done(&format!("Deleted branch {} of {slug}", b.name));

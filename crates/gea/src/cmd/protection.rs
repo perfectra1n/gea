@@ -51,6 +51,11 @@ impl RulePattern {
         Self(escape(name.as_str()))
     }
 
+    /// Whether this is the rule [`RulePattern::exactly`] makes for `name`.
+    pub fn is_exactly(pattern: &str, name: &str) -> bool {
+        pattern == escape(name)
+    }
+
     /// The pattern as Gitea stores it.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -140,29 +145,64 @@ impl Rule for TagProtection {
     }
 }
 
+/// What a typed name is looked up as. The two are different questions, so they are different
+/// variants rather than a flag: a glob must never be read as a branch name, or `--pattern
+/// 'feat{a,b}'` would find (and edit) the rule for the one branch called `feat{a,b}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleLookup<'a> {
+    /// What `branch unprotect` and `branch protection view` take, a branch name or a pattern: the
+    /// rule whose pattern is exactly what was typed, else the rule for exactly that branch
+    /// ([`RulePattern::exactly`]'s escaped form), so `unprotect 'feat{a,b}'` finds the rule
+    /// `feat\{a,b\}` that `protect 'feat{a,b}'` made.
+    LiteralBranch(&'a str),
+    /// A pattern (`--pattern`, `branch protect BRANCH`'s escaped rule, every tag rule): only the
+    /// rule with exactly this pattern.
+    Pattern(&'a RulePattern),
+}
+
+impl RuleLookup<'_> {
+    /// The patterns to try, in order.
+    fn tries(self) -> Vec<String> {
+        match self {
+            Self::Pattern(p) => vec![p.as_str().to_owned()],
+            Self::LiteralBranch(typed) => {
+                let escaped = escape(typed);
+                if escaped == typed { vec![escaped] } else { vec![typed.to_owned(), escaped] }
+            }
+        }
+    }
+}
+
+impl fmt::Display for RuleLookup<'_> {
+    /// As typed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LiteralBranch(typed) => f.write_str(typed),
+            Self::Pattern(p) => f.write_str(p.as_str()),
+        }
+    }
+}
+
 /// `repos/{slug}/<route>`, where `slug`'s rules of kind `R` live.
 fn collection<R: Rule>(slug: &RepoSlug) -> String {
     format!("repos/{slug}/{}", R::ROUTE)
 }
 
-/// The rule a typed name or pattern means: the rule whose pattern is exactly what was typed,
-/// else the one for exactly that name ([`RulePattern::exactly`]'s escaped form), so `unprotect
-/// 'feat{a,b}'` finds the rule `feat\{a,b\}` that `protect 'feat{a,b}'` made. `None` when there
-/// is neither. Two rules with the same pattern are refused, listing their keys.
-pub fn find<'a, R: Rule>(rules: &'a [R], typed: &str, slug: &RepoSlug) -> Result<Option<&'a R>> {
-    let escaped = escape(typed);
-    let mut tries = vec![typed];
-    if escaped != typed {
-        tries.push(&escaped);
-    }
-    for name in tries {
-        match resolve::pick(rules, name, |r| r.pattern(), Matching::Exact) {
+/// The rule `lookup` means among `slug`'s `rules`, or `None`. Two rules with the same pattern are
+/// refused, listing their keys, rather than guessed between.
+pub fn find<'a, R: Rule>(
+    rules: &'a [R],
+    lookup: RuleLookup<'_>,
+    slug: &RepoSlug,
+) -> Result<Option<&'a R>> {
+    for name in lookup.tries() {
+        match resolve::pick(rules, &name, |r| r.pattern(), Matching::Exact) {
             Ok(rule) => return Ok(Some(rule)),
             Err(Miss::None { .. }) => {}
             Err(miss @ Miss::Ambiguous { .. }) => {
                 return Err(miss.into_error(
                     R::NOUN,
-                    name,
+                    &name,
                     slug,
                     &collection::<R>(slug),
                     |r: &R| r.key().to_string(),
@@ -174,11 +214,15 @@ pub fn find<'a, R: Rule>(rules: &'a [R], typed: &str, slug: &RepoSlug) -> Result
 }
 
 /// [`find`], with no rule a usage error that names `slug` and lists every pattern it has.
-pub fn require<'a, R: Rule>(rules: &'a [R], typed: &str, slug: &RepoSlug) -> Result<&'a R> {
-    find(rules, typed, slug)?.ok_or_else(|| {
+pub fn require<'a, R: Rule>(
+    rules: &'a [R],
+    lookup: RuleLookup<'_>,
+    slug: &RepoSlug,
+) -> Result<&'a R> {
+    find(rules, lookup, slug)?.ok_or_else(|| {
         Miss::<R>::None { known: rules.iter().map(Rule::pattern).collect() }.into_error(
             R::NOUN,
-            typed,
+            &lookup.to_string(),
             slug,
             &collection::<R>(slug),
             |r: &R| r.key().to_string(),
@@ -208,14 +252,21 @@ pub async fn check_teams(api: &Api, slug: &RepoSlug, principals: &[&Principal]) 
         )));
     }
     if let Err(e) = api.org().get(&slug.owner).await {
-        return Err(if resolve::is_missing(&e) {
+        // Say "a user owns it" only when that is known: a missing organization may also be
+        // one this token cannot see.
+        let owner_is_user = resolve::is_missing(&e) && api.user().get(&slug.owner).await.is_ok();
+        return Err(if owner_is_user {
             usage(format!(
                 "{slug} belongs to the user {}, which has no teams; name users instead of \
                  ORG/TEAM",
                 slug.owner
             ))
         } else {
-            e
+            e.with_hint(format!(
+                "could not read the organization {} to check its teams; name users instead of \
+                 ORG/TEAM, or check that this token can read {}",
+                slug.owner, slug.owner
+            ))
         });
     }
     for t in teams {
@@ -261,6 +312,27 @@ impl AllowListEdit {
             SetEdit::new(&self.add_teams, &self.remove_teams)
                 .apply(teams.to_vec(), Compare::IgnoreCase),
         )
+    }
+
+    /// The values `--remove-X` names that the allow-list `(users, teams)` does not hold: a
+    /// removal that would change nothing, which the caller refuses rather than reporting
+    /// success for.
+    pub fn absent_removals(&self, users: &[String], teams: &[String]) -> Vec<String> {
+        let absent = |wanted: &[String], held: &[String]| -> Vec<String> {
+            wanted
+                .iter()
+                .filter(|w| !held.iter().any(|h| h.eq_ignore_ascii_case(w)))
+                .cloned()
+                .collect()
+        };
+        let mut out = absent(&self.remove_users, users);
+        out.extend(absent(&self.remove_teams, teams).into_iter().map(|t| format!("team {t}")));
+        out
+    }
+
+    /// Whether the edit removes anything.
+    pub fn removes(&self) -> bool {
+        !(self.remove_users.is_empty() && self.remove_teams.is_empty())
     }
 
     /// The logins this edit adds, for checking what the server kept.
@@ -312,22 +384,36 @@ mod tests {
     fn find_prefers_the_exact_pattern_then_the_escaped_form() {
         let rules = [branch_rule("feat{a,b}"), branch_rule(r"feat\{a,b\}")];
         // Typed as stored, the glob rule is the one meant.
+        let lit = RuleLookup::LiteralBranch;
         assert_eq!(
-            find(&rules, "feat{a,b}", &slug()).unwrap().map(Rule::pattern),
+            find(&rules, lit("feat{a,b}"), &slug()).unwrap().map(Rule::pattern),
             Some("feat{a,b}")
         );
         let only_escaped = [branch_rule(r"feat\{a,b\}")];
         assert_eq!(
-            find(&only_escaped, "feat{a,b}", &slug()).unwrap().map(Rule::pattern),
+            find(&only_escaped, lit("feat{a,b}"), &slug()).unwrap().map(Rule::pattern),
             Some(r"feat\{a,b\}")
         );
-        assert!(find(&only_escaped, "main", &slug()).unwrap().is_none());
+        assert!(find(&only_escaped, lit("main"), &slug()).unwrap().is_none());
+    }
+
+    /// Bug this prevents: `--pattern 'feat{a,b}'` (a glob for `feata` and `featb`) finding the
+    /// rule for the one branch called `feat{a,b}` and editing that instead of making its own.
+    #[test]
+    fn a_pattern_matches_only_exactly() {
+        let only_escaped = [branch_rule(r"feat\{a,b\}")];
+        let glob = RulePattern::glob("feat{a,b}").expect("a glob");
+        assert!(find(&only_escaped, RuleLookup::Pattern(&glob), &slug()).unwrap().is_none());
+        let exact = RulePattern::exactly(&name("feat{a,b}"));
+        assert!(find(&only_escaped, RuleLookup::Pattern(&exact), &slug()).unwrap().is_some());
     }
 
     #[test]
     fn find_reports_ambiguity_with_every_key() {
         let rules = [tag_rule(3, "v*"), tag_rule(9, "v*")];
-        let err = find(&rules, "v*", &slug()).expect_err("two rules for one pattern");
+        let v = RulePattern::glob("v*").expect("a glob");
+        let err =
+            find(&rules, RuleLookup::Pattern(&v), &slug()).expect_err("two rules for one pattern");
         assert_eq!(err.exit_code(), 2);
         let text = err.to_string();
         assert!(text.contains('3') && text.contains('9'), "{text}");
@@ -336,7 +422,9 @@ mod tests {
     #[test]
     fn require_misses_list_the_patterns_there_are() {
         let rules = [tag_rule(3, "v*"), tag_rule(4, "release-*")];
-        let err = require(&rules, "x*", &RepoSlug::new("o", "r")).expect_err("no such rule");
+        let x = RulePattern::glob("x*").expect("a glob");
+        let err = require(&rules, RuleLookup::Pattern(&x), &RepoSlug::new("o", "r"))
+            .expect_err("no such rule");
         assert_eq!(err.exit_code(), 2);
         insta::assert_snapshot!(err.to_string(), @r#"o/r has no tag protection rule for "x*"; it has: release-*, v*"#);
     }
@@ -347,11 +435,17 @@ mod tests {
 
     #[tokio::test]
     async fn check_teams_refuses_another_orgs_team_and_a_user_owned_repo_before_any_write() {
-        let fake = Arc::new(testing::on(
+        let fake = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/orgs/alice",
             Canned::json(404, r#"{"message":"org does not exist"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/users/alice",
+            Canned::json(200, r#"{"id":2,"login":"alice"}"#),
         ));
         let api = testing::api(fake.clone());
         let slug = RepoSlug::new("alice", "r");
@@ -372,5 +466,31 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("belongs to the user alice"), "{err}");
         assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+    }
+
+    /// An organization that cannot be read is not called a user: the server's error stays, with
+    /// a hint, unless the owner is known to be a user.
+    #[tokio::test]
+    async fn check_teams_does_not_call_an_unreadable_org_a_user() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme",
+            Canned::json(404, r#"{"message":"org does not exist"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/users/acme",
+            Canned::json(404, r#"{"message":"user does not exist"}"#),
+        ));
+        let api = testing::api(fake);
+        let teams = principals(&["acme/release"]);
+        let err = check_teams(&api, &RepoSlug::new("acme", "r"), &teams.iter().collect::<Vec<_>>())
+            .await
+            .unwrap_err();
+        let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(!text.contains("belongs to the user"), "{text}");
+        assert!(text.contains("could not read the organization acme"), "{text}");
     }
 }

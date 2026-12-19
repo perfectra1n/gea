@@ -7,8 +7,7 @@ use gitea_core::types::sha::abbreviate;
 use gitea_model::{Tag, TagProtection};
 
 use crate::args::RefName;
-use crate::cmd::diff_view::sanitize;
-use crate::cmd::support::render::dash;
+use crate::cmd::support::render::{dash, fact};
 use crate::cmd::support::{self, Emit, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -82,7 +81,7 @@ pub async fn list(rt: &Runtime, globals: &GlobalOpts, a: &ListArgs, emit: &mut E
     emit.list(&tags, shown, |table| {
         table.headers(["TAG", "COMMIT", "MESSAGE"]);
         for t in &tags {
-            table.row([t.name.clone(), commit_of(t), first_line(&t.message)]);
+            table.text_row([t.name.clone(), commit_of(t), first_line(&t.message).to_owned()]);
         }
     })
 }
@@ -106,15 +105,15 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
     emit.detail(support::to_value(&tag)?, tag_rows(&tag))
 }
 
-/// A tag as a detail view.
+/// A tag as a detail view, every value defanged ([`fact`]).
 pub(crate) fn tag_rows(t: &Tag) -> Vec<(String, String)> {
     let mut rows = vec![
-        ("tag".to_owned(), t.name.clone()),
-        ("commit".to_owned(), t.commit.as_ref().map(|c| c.sha.clone()).unwrap_or_default()),
+        fact("tag", &t.name),
+        fact("commit", t.commit.as_ref().map(|c| c.sha.as_str()).unwrap_or_default()),
     ];
     let message = t.message.trim_end();
     if !message.is_empty() {
-        rows.push(("message".to_owned(), sanitize(message, false)));
+        rows.push(fact("message", message));
     }
     rows
 }
@@ -124,9 +123,9 @@ fn commit_of(t: &Tag) -> String {
     t.commit.as_ref().map(|c| abbreviate(&c.sha, CommitSha::SHORT).to_owned()).unwrap_or_default()
 }
 
-/// The first line of a tag's message, defanged.
-fn first_line(message: &str) -> String {
-    sanitize(message.lines().next().unwrap_or_default(), false)
+/// The first line of a tag's message.
+fn first_line(message: &str) -> &str {
+    message.lines().next().unwrap_or_default()
 }
 
 /// Every tag protection rule of the repository; the route returns them all at once.
@@ -144,7 +143,7 @@ pub async fn protection_list(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit
     emit.list(&all, shown, |table| {
         table.headers(["PATTERN", "USERS", "TEAMS"]);
         for r in &all {
-            table.row([
+            table.text_row([
                 r.name_pattern.clone(),
                 dash(&r.whitelist_usernames.join(", ")),
                 dash(&r.whitelist_teams.join(", ")),
@@ -153,11 +152,11 @@ pub async fn protection_list(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit
     })
 }
 
-/// A tag protection rule as a detail view.
+/// A tag protection rule as a detail view, every value defanged ([`fact`]).
 pub(crate) fn rule_rows(r: &TagProtection) -> Vec<(String, String)> {
     vec![
-        ("pattern".to_owned(), r.name_pattern.clone()),
-        ("users".to_owned(), dash(&r.whitelist_usernames.join(", "))),
-        ("teams".to_owned(), dash(&r.whitelist_teams.join(", "))),
+        fact("pattern", &r.name_pattern),
+        fact("users", dash(&r.whitelist_usernames.join(", "))),
+        fact("teams", dash(&r.whitelist_teams.join(", "))),
     ]
 }

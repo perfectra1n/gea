@@ -2,7 +2,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_core::error::{ErrorKind, Resource, Result};
-use gitea_model::{CreateTagOption, Tag};
+use gitea_model::CreateTagOption;
 
 use super::read::tag_rows;
 use crate::args::{RefName, RevArg, YesArg};
@@ -94,7 +94,7 @@ pub async fn delete(
                 .await
                 .map_err(|e| e.retarget_not_found(Resource::Tag, t, Some(&slug)))
         },
-        |t: &Tag| t.name.clone(),
+        |t: &gitea_model::Tag| t.name.clone(),
     )
     .await?;
     plan.confirm(a.yes, |t| format!("delete tag {} of {slug}", t.name))?;
