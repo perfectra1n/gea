@@ -18,6 +18,14 @@ pub enum ColorEdit {
 }
 
 impl ColorEdit {
+    /// The colour to paint, or `None` to take it off.
+    pub fn color(&self) -> Option<&HexColor> {
+        match self {
+            Self::Set(color) => Some(color),
+            Self::Clear => None,
+        }
+    }
+
     /// The value the API takes: the colour, or the empty string Gitea stores as "no colour".
     pub fn as_api(&self) -> &str {
         match self {

@@ -238,8 +238,9 @@ pub struct ColumnAddArgs {
     /// already owns that name, and a duplicate long name makes clap **panic** rather than error.
     /// `quota rules create --bytes` names the value type for the same reason; see
     /// docs/porcelain-conventions.md.
-    #[arg(value_parser = crate::args::refusing::<HexColor>, long = "hex", value_name = "RRGGBB")]
-    pub color: Option<HexColor>,
+    // An empty value means no colour, as it does on `column edit`.
+    #[arg(long = "hex", value_name = "RRGGBB")]
+    pub color: Option<ColorEdit>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -505,12 +506,17 @@ async fn board_of(
     Ok((scope, board))
 }
 
+/// The colour `column add` gives the new column: none for no `--hex`, or an empty one.
+fn new_column_colour(a: &ColumnAddArgs) -> Option<&HexColor> {
+    a.color.as_ref().and_then(ColorEdit::color)
+}
+
 async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd) -> Result<()> {
     match c {
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
             let found = ops::find(api, &scope, &a.project, None).await?;
-            ops::add_column(api, &scope, found.id, &a.title, a.color.as_ref()).await?;
+            ops::add_column(api, &scope, found.id, &a.title, new_column_colour(a)).await?;
             println!("✓ added column {:?} to {:?}", a.title, found.title);
             Ok(())
         }
@@ -741,6 +747,29 @@ mod tests {
                 .is_ok()
         );
         assert!(parse(&["gea", "project", "column", "add", "Roadmap", "Done"]).is_ok());
+    }
+
+    /// Bug this prevents: `column add --hex ""` refused as not a colour, while `column edit
+    /// --hex ""` takes it to mean no colour. On a new column it means the same: none.
+    #[test]
+    fn an_empty_colour_on_a_new_column_means_none() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: ColumnCmd,
+        }
+        let colour = |argv: &[&str]| {
+            let parsed = Harness::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let ColumnCmd::Add(a) = parsed.cmd else { panic!("add") };
+            new_column_colour(&a).map(HexColor::to_string)
+        };
+        assert_eq!(colour(&["t", "add", "Roadmap", "Done", "--hex", ""]), None);
+        assert_eq!(colour(&["t", "add", "Roadmap", "Done"]), None);
+        assert_eq!(
+            colour(&["t", "add", "Roadmap", "Done", "--hex", "#0E8A16"]).as_deref(),
+            Some("#0e8a16")
+        );
     }
 
     /// Bug this prevents: `gea project list | head -1` failing with a usage error (exit 2).
