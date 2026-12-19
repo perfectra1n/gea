@@ -245,6 +245,13 @@ impl Strategy<AbbrevSha> {
                  merge with {style}"
             )));
         }
+        if !writes_merge_commit(&style) && (args.subject.is_some() || args.body.given()) {
+            return Err(support::usage(format!(
+                "--subject and the body flags do not apply to -s {style}: it writes no merge \
+                 commit, so there is no message to set; drop them, or use -s merge, \
+                 -s rebase-merge or -s squash"
+            )));
+        }
         Ok(Self::Merge {
             style,
             when: if args.auto { When::ChecksPass } else { When::Now },
@@ -274,6 +281,14 @@ impl Strategy<AbbrevSha> {
             Self::CancelAuto => Ok(Strategy::CancelAuto),
         }
     }
+}
+
+/// Whether `style` writes a commit whose message `--subject` and the body flags set: a rebase
+/// and a fast-forward only move the base branch, and a manual merge records one already made.
+fn writes_merge_commit(style: &MergeStyle) -> bool {
+    // `MergeStyle` is open (`#[non_exhaustive]`), so a style this build does not know counts as
+    // writing one: the server decides what it does with the message.
+    !matches!(style, MergeStyle::Rebase | MergeStyle::FastForwardOnly | MergeStyle::ManuallyMerged)
 }
 
 /// `--match-head-commit`: the pull request's head, when it starts with what was typed; refused
@@ -401,8 +416,8 @@ pub async fn run(
         }
         Strategy::ManuallyMerged(commit) => rt.trace(&format!("merge_commit_id {commit}")),
         Strategy::Merge { style, message, .. } => {
-            *message = read_message(rt, args, &found.pr, style)?;
-            // Said before the request, because the server's refusal for a draft is technically
+            // Said before the request (and before the editor, so nobody writes a message for a
+            // merge the server will refuse), because the server's refusal for a draft is technically
             // correct and completely unhelpful ("Not mergeable") when the cause is a `WIP:`
             // prefix the user forgot about. Not for a manual merge: Gitea skips every check on
             // that path, the draft one included, so there is no refusal to explain.
@@ -416,6 +431,7 @@ pub async fn run(
                     ),
                 );
             }
+            *message = read_message(rt, args, &found.pr, style)?;
         }
     }
     if let Some(body) = merge_body(&strategy) {
@@ -829,6 +845,30 @@ mod tests {
                 matches!(err.kind(), ErrorKind::Usage(m) if m.contains("manually-merged")),
                 "{words:?}: {err:?}"
             );
+        }
+    }
+
+    /// Bug this prevents: `-s rebase -e` opening an editor for a message the server then drops
+    /// without a word, since a rebase or a fast-forward writes no merge commit.
+    #[test]
+    fn a_message_with_a_style_that_writes_no_merge_commit_is_a_usage_error() {
+        for words in [
+            &["gea", "-s", "rebase", "--subject", "x"][..],
+            &["gea", "-s", "rebase", "-e"][..],
+            &["gea", "-s", "fast-forward-only", "-b", "why"][..],
+        ] {
+            let err = Strategy::resolve(&args(words)).expect_err("no merge commit");
+            assert!(
+                matches!(err.kind(), ErrorKind::Usage(m) if m.contains("no merge commit")),
+                "{words:?}: {err:?}"
+            );
+        }
+        for words in [
+            &["gea", "-s", "rebase-merge", "--subject", "x"][..],
+            &["gea", "--squash", "-b", "why"][..],
+            &["gea", "-s", "rebase"][..],
+        ] {
+            Strategy::resolve(&args(words)).unwrap_or_else(|e| panic!("{words:?}: {e:?}"));
         }
     }
 
