@@ -30,7 +30,7 @@ use crate::runtime::Runtime;
 
 pub(super) async fn run(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &WatchArgs,

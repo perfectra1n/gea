@@ -78,12 +78,7 @@ pub struct Args {
     pub web: bool,
 }
 
-pub async fn run(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let owner = args.owner.clone();
 

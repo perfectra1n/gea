@@ -424,7 +424,7 @@ mod tests {
             &GlobalOpts::default(),
             crate::cmd::support::FieldTable::Ignored,
             &crate::output::Term::piped(),
-            |e| e.many::<GitHook>(&[], None, "git hooks", |_, _| unreachable!()),
+            |e| e.list::<GitHook>(&[], Shown::counted("git hooks"), |_| unreachable!()),
         );
         assert_eq!(human, "");
     }

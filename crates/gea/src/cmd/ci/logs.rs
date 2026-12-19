@@ -28,7 +28,7 @@ pub(crate) type Picked<'a> = (&'a ActionWorkflowRun, ActionWorkflowJob);
 
 pub(super) async fn run(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &LogsArgs,

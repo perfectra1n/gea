@@ -260,7 +260,7 @@ pub fn writes(cmd: &Cmd) -> bool {
     !matches!(cmd, Cmd::List(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => list(api, globals, emit, a).await,
         Cmd::Create(a) => create(api, emit, a).await,
@@ -269,7 +269,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
     }
 }
 
-async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &List) -> Result<()> {
     let mut q = gitea_client::query::AdminSearchUsersQuery::default();
     if let Some(n) = &args.login_name {
         q = q.with_login_name(n);
@@ -315,7 +315,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
 /// here rather than making the operator run two commands is the whole point of the porcelain
 /// layer, and the ordering is the safe one: an account that exists but was not promoted is easy to
 /// fix, while the reverse is not expressible.
-async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
+async fn create(api: &Api, emit: &mut Emit, args: &Create) -> Result<()> {
     let password = match &args.password {
         Some(p) => p.clone(),
         None => prompt_password(emit)?,
@@ -350,7 +350,7 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
     emit.one(&user, |t| detail(t, &user))
 }
 
-async fn edit(api: &Api, emit: &mut Emit<'_>, args: &Edit) -> Result<()> {
+async fn edit(api: &Api, emit: &mut Emit, args: &Edit) -> Result<()> {
     let patch = patch_from(args);
     if patch.is_empty() {
         return Err(support::usage(format!(
@@ -364,7 +364,7 @@ async fn edit(api: &Api, emit: &mut Emit<'_>, args: &Edit) -> Result<()> {
     emit.one(&user, |t| detail(t, &user))
 }
 
-async fn delete(api: &Api, emit: &mut Emit<'_>, args: &Delete) -> Result<()> {
+async fn delete(api: &Api, emit: &mut Emit, args: &Delete) -> Result<()> {
     let what = if args.purge {
         format!("delete {} and everything it owns — there is no undo", args.username)
     } else {
@@ -429,7 +429,7 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 
 // -------------------------------------------------------------------------------- presentation
 
-fn prompt_password(emit: &Emit<'_>) -> Result<String> {
+fn prompt_password(emit: &Emit) -> Result<String> {
     // The account a dry run would create is withheld, so the password it would carry is never
     // sent; asking for one would make the preview cost a secret, as with `user token create`.
     if crate::session::previews_writes() {

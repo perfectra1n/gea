@@ -240,7 +240,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(emit: &mut Emit<'_>, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let limit = support::limit(None, globals);
     // `teamSearch` is the only way to filter server-side, and it wraps its results in an envelope;
     // the plain listing is used otherwise so that no query means no envelope to unwrap.
@@ -275,12 +275,12 @@ async fn list(emit: &mut Emit<'_>, globals: &GlobalOpts, api: &Api, args: &ListA
     })
 }
 
-async fn view(emit: &mut Emit<'_>, api: &Api, args: &TeamArgs) -> Result<()> {
+async fn view(emit: &mut Emit, api: &Api, args: &TeamArgs) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     detail(emit, &team)
 }
 
-fn detail(emit: &mut Emit<'_>, team: &Team) -> Result<()> {
+fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
     let mut rows = vec![
         ("name".to_owned(), team.name.clone()),
         ("id".to_owned(), team.id.to_string()),
@@ -306,7 +306,7 @@ fn detail(emit: &mut Emit<'_>, team: &Team) -> Result<()> {
 
 // ----------------------------------------------------------------------------- create / edit
 
-async fn create(rt: &Runtime, emit: &mut Emit<'_>, api: &Api, args: &CreateArgs) -> Result<()> {
+async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> Result<()> {
     let units_map = if args.units.is_empty() {
         None
     } else {
@@ -334,7 +334,7 @@ async fn create(rt: &Runtime, emit: &mut Emit<'_>, api: &Api, args: &CreateArgs)
     detail(emit, &team)
 }
 
-async fn edit(emit: &mut Emit<'_>, api: &Api, args: &EditArgs) -> Result<()> {
+async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
     // Gitea declares this one route's `{id}` as int32 where every other team route says int64.
     let id = i32::try_from(current.id.get()).map_err(|_| {
@@ -431,7 +431,7 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 // ----------------------------------------------------------------------------------- members
 
 async fn member_list(
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &TeamArgs,
@@ -468,7 +468,7 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 // ------------------------------------------------------------------------------ repositories
 
 async fn repo_list(
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &TeamArgs,

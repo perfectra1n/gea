@@ -44,12 +44,7 @@ pub struct Args {
     pub allow_escape_sequences: bool,
 }
 
-pub async fn run(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     // A file list is not a 30-row resource: a large pull request touching 400 files should show

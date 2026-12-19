@@ -171,7 +171,7 @@ async fn fetch(api: &Api, slug: &RepoSlug) -> Result<Vec<String>> {
 
 /// Human output is one topic per line; `--json` keeps the API's `{"topics": […]}` envelope so
 /// that `--json topics` and `gea raw repo list-topics --json topics` agree.
-fn show(emit: &mut Emit<'_>, topics: &[String]) -> Result<()> {
+fn show(emit: &mut Emit, topics: &[String]) -> Result<()> {
     if emit.machine() {
         return emit.json(&serde_json::json!({ "topics": topics }));
     }

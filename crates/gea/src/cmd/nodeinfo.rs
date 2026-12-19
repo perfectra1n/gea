@@ -142,7 +142,7 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
 
 // ---------------------------------------------------------------------------------- overview
 
-async fn overview(api: &Api, emit: &mut Emit<'_>, host: &str) -> Result<()> {
+async fn overview(api: &Api, emit: &mut Emit, host: &str) -> Result<()> {
     // The machine view is decided *before* any request, so it still costs exactly one: the
     // `/settings/api` half exists to fill in the human table, and `--json`/`--jq` select out of
     // the `/version` document alone.
@@ -258,7 +258,7 @@ pub(crate) fn render_overview(
 
 // ------------------------------------------------------------------------------------ limits
 
-async fn limits(api: &Api, emit: &mut Emit<'_>) -> Result<()> {
+async fn limits(api: &Api, emit: &mut Emit) -> Result<()> {
     let settings = api.settings().get_general_api_settings().await.map_err(explain)?;
     emit.one(&settings, |t| fill_limits(t, &settings))
 }
@@ -448,7 +448,7 @@ mod tests {
     }
 
     /// `overview`'s output channel, as `run` prepares it, writing to `globals`' `--output`.
-    fn emit_for(globals: &GlobalOpts) -> Emit<'static> {
+    fn emit_for(globals: &GlobalOpts) -> Emit {
         let Ok(Prepared::Ready(emit)) = Emit::prepare(globals, VERSION_FIELDS) else {
             panic!("the output flags resolve")
         };
