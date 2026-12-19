@@ -355,7 +355,7 @@ set -eu
 # exempt from exactly what it owns. See docs/ratchets.md.
 #
 # Set `VERBOSE=1` to list every offender even when the count is within budget.
-BUDGET=17
+BUDGET=11
 python3 .mise/scan.py selftest plumbing
 COUNT=$(python3 .mise/scan.py plumbing)
 echo "==> shared-plumbing bypasses outside the owning modules: $COUNT (budget: $BUDGET)"
