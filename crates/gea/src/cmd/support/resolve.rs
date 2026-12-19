@@ -25,8 +25,8 @@ use crate::args::StateFilter;
 /// guessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matching {
-    /// Byte-for-byte, for names the server itself compares exactly (project boards and their
-    /// columns).
+    /// Byte-for-byte: `Roadmap` and `roadmap` are different project boards, and different
+    /// columns of one.
     Exact,
     /// Ignoring case, for display names people retype (`Bug` for `bug`). When several items
     /// match, the one that matches exactly as typed wins; with no such single item the name is

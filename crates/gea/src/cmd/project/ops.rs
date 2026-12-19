@@ -30,6 +30,7 @@ use gitea_model::{
 
 use super::model::{Board, Card, Column, ProjectRef};
 use crate::args::StateFilter;
+use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -156,19 +157,14 @@ pub async fn find(
             .find(|p| p.id == id)
             .ok_or_else(|| not_found(&format!("no board with id {id}")));
     }
-    let mut hits: Vec<ProjectRef> = all.into_iter().filter(|p| p.title == name).collect();
-    match hits.len() {
-        1 => Ok(hits.remove(0)),
-        0 => Err(not_found(&format!("no board called {name:?}"))),
-        _ => {
-            let ids: Vec<String> = hits.iter().map(|p| p.id.to_string()).collect();
-            Err(usage(format!(
-                "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
-                hits.len(),
-                ids.join(", ")
-            )))
-        }
-    }
+    pick(&all, name, |p| p.title.as_str(), Matching::Exact).cloned().map_err(|miss| match miss {
+        Miss::None { .. } => not_found(&format!("no board called {name:?}")),
+        Miss::Ambiguous { hits } => usage(format!(
+            "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
+            hits.len(),
+            hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    })
 }
 
 /// A board's full contents: its columns in order, and each column's cards.
@@ -191,23 +187,20 @@ pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board>
 
 /// A column on a board, by title.
 pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
-    let hits: Vec<&Column> = board.columns.iter().filter(|c| c.title == name).collect();
-    match hits.len() {
-        1 => Ok(hits[0].id),
-        0 => {
-            let have: Vec<&str> = board.columns.iter().map(|c| c.title.as_str()).collect();
-            Err(not_found(&format!(
+    pick(&board.columns, name, |c| c.title.as_str(), Matching::Exact).map(|c| c.id).map_err(
+        |miss| match miss {
+            Miss::None { known } => not_found(&format!(
                 "no column called {name:?} on {:?}. It has: {}",
                 board.title,
-                have.join(", ")
-            )))
-        }
-        _ => Err(usage(format!(
-            "{} columns on {:?} are called {name:?}; rename one",
-            hits.len(),
-            board.title
-        ))),
-    }
+                known.join(", ")
+            )),
+            Miss::Ambiguous { hits } => usage(format!(
+                "{} columns on {:?} are called {name:?}; rename one",
+                hits.len(),
+                board.title
+            )),
+        },
+    )
 }
 
 pub async fn create(
@@ -389,10 +382,15 @@ pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<V
     ids.remove(from);
 
     let index_of = |name: &str| -> Result<usize> {
-        let target = columns
-            .iter()
-            .find(|c| c.title == name)
-            .ok_or_else(|| not_found(&format!("no column called {name:?} on this board")))?;
+        let target = pick(columns, name, |c| c.title.as_str(), Matching::Exact).map_err(
+            |miss| match miss {
+                Miss::None { .. } => not_found(&format!("no column called {name:?} on this board")),
+                Miss::Ambiguous { hits } => usage(format!(
+                    "{} columns on this board are called {name:?}; rename one",
+                    hits.len()
+                )),
+            },
+        )?;
         if target.id == moving {
             return Err(usage("a column cannot be moved relative to itself".to_owned()));
         }
