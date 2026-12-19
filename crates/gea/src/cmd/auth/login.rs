@@ -471,7 +471,12 @@ fn store_token(
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&gitea_core::Error::new(login_ignored(asked, &me.login, key)));
+            common::warn(&gitea_core::Error::new(login_ignored(
+                asked,
+                &me.login,
+                key,
+                Proof::Token,
+            )));
         }
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
@@ -574,12 +579,29 @@ fn read_stdin_token() -> Result<String> {
     }
 }
 
-/// The warning for `--login asked` given a token that authenticates as `actual`: the token is
+/// What a login authenticates with, as [`login_ignored`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proof {
+    Token,
+    SshKey,
+}
+
+impl Proof {
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::SshKey => "SSH key",
+        }
+    }
+}
+
+/// The warning for `--login asked` given a credential that authenticates as `actual`: it is
 /// filed under `actual`, and one filed under `asked` is a token `asked` created.
-pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
+pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, proof: Proof) -> ErrorKind {
+    let what = proof.noun();
     ErrorKind::Warning {
         problem: format!(
-            "--login {asked} was ignored: this token belongs to {actual}, and a token is always \
+            "--login {asked} was ignored: this {what} belongs to {actual}, and a login is always \
              filed under the account it actually authenticates as"
         ),
         fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string() },

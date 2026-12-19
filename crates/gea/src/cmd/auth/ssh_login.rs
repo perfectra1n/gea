@@ -18,7 +18,7 @@ use gitea_core::http::sign::{AgentSigner, FileSigner, KeyId, SshSigner};
 use gitea_core::http::{Auth, Credentials as HttpCredentials};
 
 use super::common::{self, Setup};
-use super::login::{Args, Target};
+use super::login::{Args, Proof, Target, login_ignored};
 use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
@@ -121,6 +121,17 @@ pub(super) fn run(
             }
             _ => e,
         })?;
+        if let Some(asked) = globals.login.as_deref()
+            && asked != me.login
+        {
+            // As for a token: the key is filed under the account it signs for, said aloud.
+            common::warn(&gitea_core::Error::new(login_ignored(
+                asked,
+                &me.login,
+                &target.key,
+                Proof::SshKey,
+            )));
+        }
 
         let doc = StoredSigner { key: stored, key_id: key_id.clone() }.to_json()?;
         let mut creds =

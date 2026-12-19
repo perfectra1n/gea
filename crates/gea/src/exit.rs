@@ -479,7 +479,12 @@ mod tests {
             },
             crate::cmd::alias::already_set("co", "aliases.toml"),
             crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
-            crate::cmd::auth::login::login_ignored("alice", "bob", &host),
+            crate::cmd::auth::login::login_ignored(
+                "alice",
+                "bob",
+                &host,
+                crate::cmd::auth::login::Proof::Token,
+            ),
             crate::cmd::auth::logout::token_still_exported(vec!["GEA_TOKEN".into()]),
             crate::cmd::config::unknown_keys(std::path::Path::new("/h/config.toml"), &["x".into()]),
         ];
@@ -517,8 +522,13 @@ mod tests {
              correct my co in what was read from stdin, then gea alias import -\n"
         );
         assert_eq!(
-            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host)),
-            "warning: --login alice was ignored: this token belongs to bob, and a token is \
+            text(crate::cmd::auth::login::login_ignored(
+                "alice",
+                "bob",
+                &host,
+                crate::cmd::auth::login::Proof::Token,
+            )),
+            "warning: --login alice was ignored: this token belongs to bob, and a login is \
              always filed under the account it actually authenticates as\n\nwhat to do:\n  \
              to save a token as alice, log in with one alice created:\n  \
              gea auth login --host git.example.org\n"
