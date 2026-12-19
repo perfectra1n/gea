@@ -21,6 +21,9 @@ const KEYS: &str = r#"[{"id":3,"title":"laptop","key":"ssh-ed25519 AAAA u@laptop
 const CRON: &str = r#"[{"name":"update_mirrors","schedule":"@every 10m","exec_times":1}]"#;
 const RUNNING: &str = r#"[{"issue_index":4,"issue_title":"t","repo_name":"r","repo_owner_name":"o","seconds":60,"duration":"1m0s","created":"2026-01-01T00:00:00Z"}]"#;
 
+/// Runner 3, `r3`, enabled.
+const RUNNER_3: &str = r#"{"id":3,"name":"r3","status":"online","disabled":false}"#;
+
 pub const CASES: &[Case] = &[
     // admin
     Case { argv: &["admin", "adopt", "adopt", "o/r"], reads: &[], git: no_checkout },
@@ -36,7 +39,11 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
     Case { argv: &["admin", "repo", "create", "--owner", "u", "r"], reads: &[], git: no_checkout },
-    Case { argv: &["admin", "runner", "delete", "3", "--yes"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["admin", "runner", "delete", "3", "--yes"],
+        reads: &[("/api/v1/admin/actions/runners/3", RUNNER_3)],
+        git: no_checkout,
+    },
     Case {
         argv: &["admin", "user", "create", "--email", "u@forge.test", "--password", "pw", "u"],
         reads: &[],

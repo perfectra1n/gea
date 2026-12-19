@@ -1,6 +1,6 @@
 ---
 source: crates/gea/src/cmd/admin/mod.rs
-expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+expression: "t::output_report(&runs, &fake, t::checkout)"
 ---
 $ gea admin user list
 ada	ada@forge.test	user	ok	
@@ -129,7 +129,7 @@ $ gea admin cron run update_mirrors --yes --json x
 -> ok
 
 $ gea admin runner list
-2	r1	online			ubuntu
+2	r1	online	ubuntu		
 -> ok
 
 $ gea admin runner list --json id,name
