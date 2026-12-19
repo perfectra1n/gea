@@ -23,7 +23,7 @@ use gitea_core::error::Result;
 use gitea_core::http::encode;
 use gitea_core::types::RepoSlug;
 
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, WebUrl};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -86,11 +86,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     support::in_runtime(globals, emit, async |rt, emit| {
         let slug = rt.repo(globals)?.slug.clone();
-        let root = format!("{}/{}/{}", rt.client().web_base(), slug.owner, slug.name);
-        let url = build_url(&root, args, &resolve_ref(rt, args, &slug).await?)?;
+        let root = WebUrl::root(rt).repo(&slug);
+        let url = build_url(root, args, &resolve_ref(rt, args, &slug).await?)?;
         if args.no_browser {
             // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
-            return emit.line(&url);
+            return emit.line(url.as_str());
         }
         support::Interact::of(rt).open(&url)
     })
@@ -127,51 +127,52 @@ pub(crate) enum Ref {
 }
 
 /// Build the URL. Pure, so every route below is covered by a test rather than by clicking.
-pub(crate) fn build_url(root: &str, args: &Args, at: &Ref) -> Result<String> {
+pub(crate) fn build_url(root: WebUrl, args: &Args, at: &Ref) -> Result<WebUrl> {
     if args.settings {
-        return Ok(format!("{root}/settings"));
+        return Ok(root.segment("settings"));
     }
     if args.wiki {
-        return Ok(format!("{root}/wiki"));
+        return Ok(root.segment("wiki"));
     }
     if args.releases {
-        return Ok(format!("{root}/releases"));
+        return Ok(root.segment("releases"));
     }
     if args.actions {
-        return Ok(format!("{root}/actions"));
+        return Ok(root.segment("actions"));
     }
     if args.issues {
-        return Ok(format!("{root}/issues"));
+        return Ok(root.segment("issues"));
     }
     if args.pulls {
-        return Ok(format!("{root}/pulls"));
+        return Ok(root.segment("pulls"));
     }
 
     match args.target.as_deref() {
         // Issues and pull requests share one numbering sequence, and Gitea redirects
         // `/issues/{n}` to the pull request when that is what `n` is.
         Some(t) if t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty() => {
-            Ok(format!("{root}/issues/{t}"))
+            Ok(root.segment("issues").segment(t))
         }
         Some(t) => {
             let (path, line) = split_line(t);
-            let anchor = line.map(|l| format!("#L{l}")).unwrap_or_default();
-            let path = encode::path_like(path);
-            match at {
-                Ref::Commit(sha) => Ok(format!("{root}/src/commit/{sha}/{path}{anchor}")),
-                Ref::Branch(b) => {
-                    Ok(format!("{root}/src/branch/{}/{path}{anchor}", encode::seg(b)))
-                }
+            let tree = match at {
+                Ref::Commit(sha) => root.path("src/commit").segment(sha),
+                Ref::Branch(b) => root.path("src/branch").segment(b),
                 // Unreachable from `run`, which always resolves a ref for a path; a direct
                 // caller gets the branchless route rather than a panic.
-                Ref::None => Ok(format!("{root}/src/{path}{anchor}")),
-            }
+                Ref::None => root.segment("src"),
+            };
+            let page = tree.path(&encode::path_like(path));
+            Ok(match line {
+                Some(l) => page.fragment(&format!("L{l}")),
+                None => page,
+            })
         }
-        None => match at {
-            Ref::Commit(sha) => Ok(format!("{root}/commit/{sha}")),
-            Ref::Branch(b) => Ok(format!("{root}/src/branch/{}", encode::seg(b))),
-            Ref::None => Ok(root.to_owned()),
-        },
+        None => Ok(match at {
+            Ref::Commit(sha) => root.segment("commit").segment(sha),
+            Ref::Branch(b) => root.path("src/branch").segment(b),
+            Ref::None => root,
+        }),
     }
 }
 
@@ -221,7 +222,7 @@ mod tests {
     }
 
     fn url(a: &Args, at: &Ref) -> String {
-        build_url(ROOT, a, at).unwrap()
+        build_url(WebUrl::from_server(ROOT), a, at).unwrap().to_string()
     }
 
     /// Every documented target, in one table. Bug this prevents: a flag that parses and then

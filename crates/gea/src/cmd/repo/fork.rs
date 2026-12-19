@@ -238,7 +238,10 @@ fn source_url(rt: &Runtime, source: &RepoSlug, ssh: bool) -> String {
         // shape Gitea advertises, and `insteadOf` rules still get their say.
         return format!("git@{}:{source}.git", rt.client().host());
     }
-    format!("{}/{source}.git", rt.client().web_base().trim_end_matches('/'))
+    crate::cmd::support::WebUrl::root(rt)
+        .segment(&source.owner)
+        .segment(&format!("{}.git", source.name))
+        .into()
 }
 
 #[cfg(test)]
