@@ -2390,7 +2390,7 @@ kind = "pat"
         let dir = tempfile::tempdir().unwrap();
         let text = V026.replace(
             "credential_store = \"file\"\n",
-            "credential_store = \"file\"\ninsecure = \"yes\"\nca_file = 7\n\n[hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n",
+            "credential_store = \"file\"\ninsecure = \"yes\"\nca_file = 7\nssh_host = 2222\n\n[hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n",
         );
         let h = load_text(&dir, &text);
         let key = HostKey::parse("git.example.org").unwrap();
@@ -2409,7 +2409,31 @@ kind = "pat"
                 _ => None,
             })
             .collect();
-        assert_eq!(named, [InstanceKey::Insecure, InstanceKey::CaFile, InstanceKey::Headers]);
+        assert_eq!(
+            named,
+            [
+                InstanceKey::Insecure,
+                InstanceKey::CaFile,
+                InstanceKey::SshHost,
+                InstanceKey::Headers
+            ]
+        );
+        assert!(entry.settings.ssh_host.is_none());
+        // Text that is not a host[:port] is dropped the same way.
+        let unparsed = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\nssh_host = \"ssh://x\"\n",
+        );
+        let h = load_text(&dir, &unparsed);
+        assert!(h.get(&key).unwrap().settings.ssh_host.is_none());
+        assert!(
+            h.warnings().iter().any(|w| matches!(
+                w,
+                ErrorKind::ConnectionSetting { key: InstanceKey::SshHost, .. }
+            )),
+            "{:?}",
+            h.warnings()
+        );
         // The string spellings of a bool are read, not dropped.
         let quoted = V026.replace(
             "credential_store = \"file\"\n",

@@ -174,6 +174,13 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
                 drop(host, k.as_str(), k, "it is not a file path");
             }
         }
+        let ssh_host = InstanceKey::SshHost;
+        if host
+            .get(ssh_host.as_str())
+            .is_some_and(|v| v.as_str().is_none_or(|s| s.parse::<SshHost>().is_err()))
+        {
+            drop(host, ssh_host.as_str(), ssh_host, "it is not a host[:port]");
+        }
         match host.get_mut("headers") {
             None => {}
             Some(toml::Value::Table(headers)) => {
@@ -228,7 +235,7 @@ impl PemPath {
 /// gea creates over SSH use it, so they go through the user's ssh_config too. With a port, only
 /// a remote on that port matches; without one, any port does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "String", into = "String")]
+#[serde(try_from = "String", into = "String")]
 pub struct SshHost {
     host: String,
     port: Option<u16>,
@@ -317,9 +324,13 @@ impl FromStr for SshHost {
 /// Lenient, for a value read from `hosts.toml`: what does not parse is kept whole as the host,
 /// so a hand edit cannot stop the file loading (see the module docs). It then matches only a
 /// remote whose host is exactly that text.
-impl From<String> for SshHost {
-    fn from(s: String) -> Self {
-        s.parse().unwrap_or_else(|_| Self { host: s.trim().to_ascii_lowercase(), port: None })
+/// For `hosts.toml`, where [`repair`] has already dropped a value that does not parse, so a
+/// refusal here is a file that changed under it.
+impl TryFrom<String> for SshHost {
+    type Error = Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
     }
 }
 
@@ -670,12 +681,12 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: a hand-edited `ssh_host` that does not parse making `hosts.toml`
-    /// unloadable, which would lock the user out of the `config unset` that fixes it.
+    /// A stored `ssh_host` reads back as it was set, and one that does not parse is never an
+    /// `SshHost`: [`repair`] drops it, with a warning, before the file is read into settings
+    /// (`a_bad_instance_setting_is_dropped_with_a_warning_not_a_load_failure`).
     #[test]
-    fn a_stored_ssh_host_loads_even_when_it_would_be_refused() {
-        let s: InstanceSettings = toml::from_str("ssh_host = \"git@Forge\"").unwrap();
-        assert_eq!(s.display(InstanceKey::SshHost).as_deref(), Some("git@forge"));
+    fn a_stored_ssh_host_round_trips_and_an_unparseable_one_is_refused() {
+        assert!(toml::from_str::<InstanceSettings>("ssh_host = \"git@Forge\"").is_err());
         let s: InstanceSettings = toml::from_str("ssh_host = \"forge:2222\"").unwrap();
         assert_eq!(s.ssh_host.as_ref().and_then(SshHost::port), Some(2222));
         assert_eq!(toml::to_string(&s).unwrap().trim(), "ssh_host = \"forge:2222\"");
