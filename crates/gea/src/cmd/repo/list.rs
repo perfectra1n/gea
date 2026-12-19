@@ -12,7 +12,7 @@
 //! rows we then discard.
 
 use clap::Args as ClapArgs;
-use futures::StreamExt;
+use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::{ErrorKind, Result};
 use gitea_model::Repository;
@@ -91,8 +91,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return support::Interact::of(rt).open(&url);
     }
 
-    let limit = support::limit(args.limit, globals);
-    let repos = fetch(&api, owner.as_deref(), args, limit).await?;
+    let window = support::Window::new(args.limit, globals);
+    let repos = fetch(&api, owner.as_deref(), args, window).await?;
 
     if emit.machine() {
         return emit.json(&repos);
@@ -103,62 +103,46 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     emit.text(&table(&repos, rt.term()))
 }
 
-/// Walk the right collection, filtering as we go, until `limit` rows are in hand.
+/// Walk the right collection, filtering as we go, until the window's rows are in hand.
 async fn fetch(
     api: &Api,
     owner: Option<&str>,
     args: &Args,
-    limit: usize,
+    window: support::Window,
 ) -> Result<Vec<Repository>> {
-    let mut out = Vec::new();
     match owner {
         None => {
             let query = gitea_client::query::UserCurrentListReposQuery::default();
-            let mut stream = api.user().current_list_repos(&query);
-            collect(&mut stream, args, limit, &mut out).await?;
+            collect(api.user().current_list_repos(&query), args, window).await
         }
         Some(owner) => {
             // `/users/{name}/repos` answers for organizations too on most instances, because an
             // organization *is* a user row. Where it does not, the fallback is the org endpoint —
             // tried only after a 404, so the ordinary case still costs one request.
             let query = gitea_client::query::UserListReposQuery::default();
-            let mut stream = api.user().list_repos(owner, &query);
-            match collect(&mut stream, args, limit, &mut out).await {
-                Ok(()) => {}
+            match collect(api.user().list_repos(owner, &query), args, window).await {
                 Err(e)
                     if matches!(
                         e.kind(),
                         ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { .. }
                     ) =>
                 {
-                    out.clear();
                     let query = gitea_client::query::OrgListReposQuery::default();
-                    let mut stream = api.org().list_repos(owner, &query);
-                    collect(&mut stream, args, limit, &mut out).await?;
+                    collect(api.org().list_repos(owner, &query), args, window).await
                 }
-                Err(e) => return Err(e),
+                found => found,
             }
         }
     }
-    Ok(out)
 }
 
+/// The repositories `keep` admits, through the window: it counts matching rows, not rows read.
 async fn collect(
-    stream: &mut gitea_core::http::ItemStream<Repository>,
+    stream: gitea_core::http::ItemStream<Repository>,
     args: &Args,
-    limit: usize,
-    out: &mut Vec<Repository>,
-) -> Result<()> {
-    while let Some(item) = stream.next().await {
-        let repo = item?;
-        if keep(&repo, args) {
-            out.push(repo);
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(())
+    window: support::Window,
+) -> Result<Vec<Repository>> {
+    window.drain(stream.try_filter(|repo| std::future::ready(keep(repo, args)))).await
 }
 
 /// The filter predicate, pure so the flag combinations can be tested without a server.
