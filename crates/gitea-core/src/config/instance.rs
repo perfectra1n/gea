@@ -10,8 +10,9 @@
 //! # Checked when set, never when loaded
 //!
 //! A file path that no longer exists, or a header name a hand edit got wrong, must not lock the
-//! user out of `gea config unset`, which has to load `hosts.toml` to fix it. So deserializing
-//! accepts what it finds; `gea config set` refuses bad input; and building a connection
+//! user out of `gea config unset`, which has to load `hosts.toml` to fix it. So loading accepts
+//! a path or header it finds, and drops with a warning a value of the wrong type, or an
+//! `ssh_host` that is not a host; `gea config set` refuses bad input; and building a connection
 //! ([`crate::http::Connection::resolve`]) reports a broken setting with the command that removes
 //! it.
 
@@ -321,11 +322,9 @@ impl FromStr for SshHost {
     }
 }
 
-/// Lenient, for a value read from `hosts.toml`: what does not parse is kept whole as the host,
-/// so a hand edit cannot stop the file loading (see the module docs). It then matches only a
-/// remote whose host is exactly that text.
-/// For `hosts.toml`, where [`repair`] has already dropped a value that does not parse, so a
-/// refusal here is a file that changed under it.
+/// Strict, for a value read from `hosts.toml`: loading first drops a value that does not parse,
+/// with a warning (see the module docs), so a hand edit cannot stop the file loading, and every
+/// stored `ssh_host` is one `config set` would have taken.
 impl TryFrom<String> for SshHost {
     type Error = Error;
 

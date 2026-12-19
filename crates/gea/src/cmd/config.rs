@@ -65,7 +65,8 @@ Instance settings live on the host's entry in hosts.toml and always need --host:
                value of $NAME is read from the environment each time
   insecure     true skips certificate checks for the instance (prefer ca_file)
   ssh_host     the host[:port] or ~/.ssh/config alias the instance goes by in SSH
-               remotes, so git@ALIAS:owner/repo remotes resolve to it
+               remotes, so git@ALIAS:owner/repo remotes resolve to it; remotes gea
+               writes keep the instance's SSH port unless it names one (ALIAS:22)
 Files are checked when set and stored as absolute paths. Header values are
 never printed: `config get headers` shows <set>, or the $NAME they come from.
 

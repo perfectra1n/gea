@@ -81,13 +81,17 @@ impl RemoteUrl {
     }
 
     /// Whether this is an SSH remote on `alias`: the same host, and the same port when the
-    /// alias names one. An HTTP(S) remote never matches an SSH alias.
+    /// alias names one, a remote that names none being on SSH's own, 22. An HTTP(S) remote
+    /// never matches an SSH alias.
     fn matches_alias(&self, alias: &SshHost) -> bool {
         self.is_ssh_like()
             && alias.host() == self.host
-            && alias.port().is_none_or(|p| self.port == Some(p))
+            && alias.port().is_none_or(|p| self.port.unwrap_or(SSH_PORT) == p)
     }
 }
+
+/// The port an SSH remote that names none is on.
+const SSH_PORT: u16 = 22;
 
 /// What a remote URL is matched against: a configured host's key, plus the name it goes by in
 /// SSH remotes, if one is set. Built by [`crate::config::Hosts::remote_targets`] so no caller
@@ -555,6 +559,16 @@ mod tests {
         let forge = alias("ssh.example.org:2222");
         let known = [RemoteTarget { key: &keys[0], ssh_host: Some(&forge) }];
         assert_eq!(matched(resolve("ssh://git@ssh.example.org:2222/o/r", &known)).1, "o/r");
+        // An alias on port 22 matches a remote that names no port, which is on 22.
+        let on_22 = alias("ssh.example.org:22");
+        let at_22 = [RemoteTarget { key: &keys[0], ssh_host: Some(&on_22) }];
+        for input in [
+            "git@ssh.example.org:o/r.git",
+            "ssh://git@ssh.example.org/o/r",
+            "ssh://git@ssh.example.org:22/o/r",
+        ] {
+            assert_eq!(matched(resolve(input, &at_22)).1, "o/r", "{input}");
+        }
         for other in ["ssh://git@ssh.example.org:22/o/r", "git@ssh.example.org:o/r.git"] {
             assert!(
                 matches!(resolve(other, &known), Resolution::UnknownHost { .. }),
