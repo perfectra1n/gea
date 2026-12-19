@@ -50,6 +50,7 @@ use gitea_core::http::{
 use gitea_core::oauth::StoredOauth;
 use gitea_core::web::{WebClient, WebCredential};
 
+use crate::cmd::support;
 use crate::exit;
 use crate::global::GlobalOpts;
 use crate::oauth_refresh;
@@ -195,7 +196,7 @@ impl Runtime {
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| eprintln!("{}", wait_line(n)));
+            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$GITEA_TOKEN` — which is the whole difference between an actionable auth
@@ -332,7 +333,7 @@ impl Runtime {
     /// masked too.
     pub fn trace(&self, message: &str) {
         if self.debug {
-            eprintln!("debug: {message}");
+            support::warn(&format!("debug: {message}"));
         }
     }
 
