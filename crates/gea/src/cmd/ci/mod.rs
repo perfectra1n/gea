@@ -41,7 +41,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ActionWorkflowRun;
 
-use crate::args::ActionsOutcome;
+use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
@@ -405,37 +405,81 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
         no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
         return Ok(());
     }
-    let reran = rerun_failed(api, &resolved.slug, &selected, support::warn).await?;
-    if reran == 0 {
+    let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
+    // The reruns that went through are worth watching even when another was refused.
+    if reruns.reran > 0 {
+        let mut out = support::writer(globals)?;
+        writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
+        out.flush()?;
+    }
+    if reruns.into_result()? == 0 {
         support::warn(&format!(
             "no run failed for {} ({}); there is nothing to rerun",
             resolved.sha.short(),
             resolved.label
         ));
-        return Ok(());
     }
-    let mut out = support::writer(globals)?;
-    writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
-    out.flush()?;
     Ok(())
 }
 
-/// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes, and
-/// answer how many were rerun. A run that passed or is still going is not touched: rerunning a
-/// green workflow is not what "rerun CI" means, and Gitea refuses one that has not finished.
+/// What [`rerun_failed`] did: how many runs it reran, and what stopped the others.
+#[derive(Debug)]
+pub(crate) struct Reruns {
+    /// The runs whose failed jobs were rerun.
+    pub reran: usize,
+    /// Each run the server refused to rerun, in order; each was reported as it happened.
+    refused: Vec<Error>,
+    /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
+    withheld: Option<Error>,
+}
+
+impl Reruns {
+    /// How many runs were rerun, or the first refusal once every run was tried (its own exit
+    /// code: 1 for a run the server will not rerun), or the dry run's withheld write.
+    pub(crate) fn into_result(self) -> Result<usize> {
+        match (self.refused.into_iter().next(), self.withheld) {
+            (Some(refused), _) => Err(refused),
+            (None, Some(withheld)) => Err(withheld),
+            (None, None) => Ok(self.reran),
+        }
+    }
+}
+
+/// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes.
+///
+/// Only a [`Verdict::Failed`] run is rerun. A run that passed or
+/// is still going is not touched: rerunning a green workflow is not what "rerun CI" means, and
+/// Gitea refuses one that has not finished. Nor is one whose conclusion cannot be read: it
+/// counts as failed for the exit code, but there is no failed job in it to rerun. A refused
+/// rerun is said and the next run is tried, so one refusal does not leave the rest unrerun.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
     selected: &[&ActionWorkflowRun],
     mut say: impl FnMut(&str),
-) -> Result<usize> {
-    let mut count = 0;
-    for run in selected.iter().filter(|r| r.verdict().fails()) {
-        request_rerun(api, slug, run.id, Rerun::Failed).await?;
-        say(&format!("reran failed jobs of {} (run {})", workflow_file(&run.path), run.id));
-        count += 1;
+) -> Reruns {
+    let mut reruns = Reruns { reran: 0, refused: Vec::new(), withheld: None };
+    for run in selected.iter().filter(|r| r.verdict() == Verdict::Failed) {
+        let workflow = workflow_file(&run.path);
+        match request_rerun(api, slug, run.id, Rerun::Failed).await {
+            Ok(_) => {
+                say(&format!("reran failed jobs of {workflow} (run {})", run.id));
+                reruns.reran += 1;
+            }
+            Err(e) if gitea_core::dry_run::withheld(&e) => {
+                reruns.withheld = reruns.withheld.or(Some(e));
+            }
+            Err(e) => {
+                say(&format!(
+                    "could not rerun the failed jobs of {workflow} (run {}): {}",
+                    run.id,
+                    gitea_core::error::render::headline(e.kind())
+                ));
+                reruns.refused.push(e);
+            }
+        }
     }
-    Ok(count)
+    reruns
 }
 
 #[cfg(test)]

@@ -872,13 +872,50 @@ async fn rerun_hits_the_failed_jobs_route_for_failed_runs_only() {
     ];
     let selected = select(&runs, false, None);
     let mut said = Vec::new();
-    let n =
+    let reruns =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
-            .await
-            .unwrap();
-    assert_eq!(n, 1);
+            .await;
+    assert_eq!(reruns.into_result().unwrap(), 1);
     assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     assert_eq!(said, ["reran failed jobs of ci.yml (run 6442)"]);
+}
+
+/// Bug this prevents: a run with no conclusion, or one this build cannot read, sent to the
+/// rerun route, which Gitea refuses for a run that did not fail; and that one refusal stopping
+/// the loop, so the failed runs after it were never rerun. Only a failed run is rerun, every one
+/// is tried, each is reported, and a refusal fails the command afterwards.
+#[tokio::test]
+async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_rest() {
+    let fake = on(
+        testing::transport(),
+        "POST",
+        &format!("{RUNS}/6442/rerun-failed-jobs"),
+        Canned::json(409, r#"{"message":"this run cannot be rerun"}"#),
+    );
+    let fake =
+        Arc::new(on(fake, "POST", &format!("{RUNS}/6445/rerun-failed-jobs"), testing::empty()));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "cancelled"),
+        run(6446, "odd.yml", "completed", "stale"),
+        run(6447, "none.yml", "completed", ""),
+    ];
+    let selected = select(&runs, false, None);
+    let mut said = Vec::new();
+    let reruns =
+        rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
+            .await;
+    assert_eq!(reruns.reran, 1);
+    let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
+    assert_eq!(
+        paths,
+        [format!("{RUNS}/6442/rerun-failed-jobs"), format!("{RUNS}/6445/rerun-failed-jobs")]
+    );
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("could not rerun the failed jobs of ci.yml (run 6442): "));
+    assert_eq!(said[1], "reran failed jobs of lint.yml (run 6445)");
+    let err = reruns.into_result().unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
 }
 
 #[test]
