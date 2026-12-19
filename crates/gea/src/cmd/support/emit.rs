@@ -146,8 +146,20 @@ pub enum Sink {
 
 /// The destination, including the borrowed writer of [`Emit::new`].
 enum Dest<'a> {
-    Sink(Sink),
+    /// `sink`, opened on the first write and held for the rest of the run: `--output`'s file is
+    /// created (truncated) whenever it is opened, so reopening it per write would keep only the
+    /// last write. Lazily, so a command that fails before printing leaves an existing file alone.
+    Lazy {
+        sink: Sink,
+        open: Option<Box<dyn Write>>,
+    },
     Borrowed(&'a mut dyn Write),
+}
+
+impl Dest<'_> {
+    fn sink(sink: Sink) -> Self {
+        Self::Lazy { sink, open: None }
+    }
 }
 
 /// One command's output channel: the compiled `--json`/`--jq`/`--template` triad, the terminal
@@ -191,7 +203,7 @@ impl Emit<'static> {
             term: Term::piped(),
             triad: Box::new(triad),
             machine_flag: globals.machine_flag(),
-            dest: Dest::Sink(Sink::Output(globals.output.clone())),
+            dest: Dest::sink(Sink::Output(globals.output.clone())),
         }))
     }
 
@@ -205,7 +217,7 @@ impl Emit<'static> {
     /// Write somewhere other than `--output`/stdout: a test's [`Sink::Buffer`].
     #[must_use]
     pub fn to(mut self, sink: Sink) -> Self {
-        self.dest = Dest::Sink(sink);
+        self.dest = Dest::sink(sink);
         self
     }
 }
@@ -417,8 +429,7 @@ impl<'a> Emit<'a> {
     /// destination is written.
     fn render_machine(&mut self, value: Value) -> Result<()> {
         let Self { term, triad, dest, .. } = self;
-        let mut out = open(dest)?;
-        triad.render(value, term, &mut out)
+        triad.render(value, term, &mut open(dest)?)
     }
 
     fn write_table(&mut self, table: &Table) -> Result<()> {
@@ -429,22 +440,29 @@ impl<'a> Emit<'a> {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        let mut out = open(&mut self.dest)?;
+        let out = open(&mut self.dest)?;
         out.write_all(bytes)?;
         out.flush()?;
         Ok(())
     }
 }
 
-/// A writer for `dest`. `--output`'s file is opened per write: the first open of a run
-/// truncates it and later ones append (see [`output::open_dest`]), so several writes keep all.
-fn open<'d>(dest: &'d mut Dest<'_>) -> Result<Box<dyn Write + 'd>> {
-    Ok(match dest {
-        Dest::Borrowed(out) => Box::new(&mut **out),
-        Dest::Sink(Sink::Output(path)) => output::open_dest(&output::dest_for(path.as_deref()))?,
-        #[cfg(test)]
-        Dest::Sink(Sink::Buffer(buf)) => Box::new(buf.clone()),
-    })
+/// The writer for `dest`, opened on the first call and reused after: `--output`'s file is
+/// created or truncated whenever it is opened (see [`output::open_dest`]), so it is opened once
+/// per run and several writes keep all.
+fn open<'d>(dest: &'d mut Dest<'_>) -> Result<&'d mut dyn Write> {
+    match dest {
+        Dest::Borrowed(out) => Ok(&mut **out),
+        Dest::Lazy { open: Some(out), .. } => Ok(out.as_mut()),
+        Dest::Lazy { sink, open: open @ None } => {
+            let writer: Box<dyn Write> = match sink {
+                Sink::Output(path) => output::open_dest(&output::dest_for(path.as_deref()))?,
+                #[cfg(test)]
+                Sink::Buffer(buf) => Box::new(buf.clone()),
+            };
+            Ok(open.insert(writer).as_mut())
+        }
+    }
 }
 
 /// How a list states its size on a terminal, and what an empty one prints.
