@@ -27,7 +27,7 @@ use gitea_model::NotificationThread;
 
 use crate::args::ThreadState;
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -82,33 +82,38 @@ pub struct ThreadArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::Read(a) => mark(&rt, globals, &api, a, ThreadState::Read).await,
-            Cmd::Unread(a) => mark(&rt, globals, &api, a, ThreadState::Unread).await,
-            Cmd::Pin(a) => one(&rt, &api, a.id, ThreadState::Pinned).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::Read(a) => mark(rt, globals, &api, a, ThreadState::Read).await,
+            Cmd::Unread(a) => mark(rt, globals, &api, a, ThreadState::Unread).await,
+            Cmd::Pin(a) => one(rt, &api, a.id, ThreadState::Pinned).await,
             // The API has no `unpinned`; see the module docs.
-            Cmd::Unpin(a) => one(&rt, &api, a.id, ThreadState::Unread).await,
+            Cmd::Unpin(a) => one(rt, &api, a.id, ThreadState::Unread).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("notifyGetList"),
-        Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => {
-            Fields::Prose("this command reports what it changed on stderr and prints no document")
-        }
+        Cmd::List(_) => FieldTable::Op("notifyGetList"),
+        Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let limit = support::limit(None, globals);
     let states = status_types(args);
 
@@ -138,26 +143,24 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("notifyGetList"),
-        value: support::to_value(&threads)?,
-        count: threads.len(),
-        total: None,
-        noun: "notifications",
-    };
-    emit::list(rt, globals, listing, |t| {
-        t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
-        for n in &threads {
-            t.row([
-                n.id.to_string(),
-                ThreadState::from(n).to_string(),
-                n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default(),
-                n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-                support::ago(n.updated_at.as_ref()),
-            ]);
-        }
-    })?;
+    emit.list_value(
+        support::to_value(&threads)?,
+        threads.len(),
+        Shown::truncated("notifications"),
+        |t| {
+            t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
+            for n in &threads {
+                t.row([
+                    n.id.to_string(),
+                    ThreadState::from(n).to_string(),
+                    n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
+                    n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default(),
+                    n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
+                    support::ago(n.updated_at.as_ref()),
+                ]);
+            }
+        },
+    )?;
 
     if args.mark_read {
         // After printing, and one thread at a time by id: `PUT /notifications` would also mark
@@ -516,32 +519,38 @@ mod tests {
                 GlobalOpts { json: Some("id,unread,pinned".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("notifyGetList"),
-                value: serde_json::to_value(&threads).unwrap(),
-                count: threads.len(),
-                total: None,
-                noun: "notifications",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
-                for n in &threads {
-                    t.row([
-                        n.id.to_string(),
-                        ThreadState::from(n).to_string(),
-                        n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                        n.subject
-                            .as_ref()
-                            .map(|s| s.r#type.as_str().to_owned())
-                            .unwrap_or_default(),
-                        n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("notifyGetList"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&threads).unwrap(),
+                        threads.len(),
+                        Shown::truncated("notifications"),
+                        |t| {
+                            t.headers(["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"]);
+                            for n in &threads {
+                                t.row([
+                                    n.id.to_string(),
+                                    ThreadState::from(n).to_string(),
+                                    n.repository
+                                        .as_ref()
+                                        .map(|r| r.full_name.clone())
+                                        .unwrap_or_default(),
+                                    n.subject
+                                        .as_ref()
+                                        .map(|s| s.r#type.as_str().to_owned())
+                                        .unwrap_or_default(),
+                                    n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
+                                    String::new(),
+                                ]);
+                            }
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
     }
