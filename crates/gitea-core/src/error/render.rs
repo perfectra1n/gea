@@ -686,6 +686,8 @@ fn list_command(kind: Resource, slug: Option<&RepoSlug>) -> String {
         Resource::BranchProtection => format!("gea branch protection list{scope}"),
         Resource::Commit => format!("gea commit list{scope}"),
         Resource::Tag => format!("gea tag list{scope}"),
+        // A ref is a branch or a tag, and the two are listed apart.
+        Resource::Ref => format!("gea branch list{scope}; gea tag list{scope}"),
         Resource::TagProtection => format!("gea tag protection list{scope}"),
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
@@ -699,7 +701,6 @@ fn list_command(kind: Resource, slug: Option<&RepoSlug>) -> String {
         | Resource::Member
         | Resource::Package
         | Resource::PushMirror
-        | Resource::Ref
         | Resource::Review
         | Resource::ReviewComment
         | Resource::Runner

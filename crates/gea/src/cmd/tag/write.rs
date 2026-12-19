@@ -4,7 +4,7 @@ use clap::Args as ClapArgs;
 use gitea_core::error::{ErrorKind, Resource, Result};
 use gitea_model::CreateTagOption;
 
-use super::read::tag_rows;
+use super::read::tag_view;
 use crate::args::{RefName, RevArg, YesArg};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, resolve, usage};
@@ -75,13 +75,15 @@ pub async fn create(
     let tag = support::api(rt).repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(
         |e| match a.target.as_ref().filter(|_| resolve::is_missing(&e)) {
             // The new tag cannot be missing; what is, is the ref it would point at.
-            Some(target) => resolve::retarget_missing(e, Resource::Commit, target, &slug),
+            Some(target) => {
+                resolve::retarget_missing(e, resolve::ref_kind(target.as_str()), target, &slug)
+            }
             None => e,
         },
     )?;
     let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
     emit.done(&format!("Created {kind} {} of {slug}", tag.name));
-    emit.detail(support::to_value(&tag)?, tag_rows(&tag))
+    emit.one_text(&tag, |term| tag_view(&tag, term))
 }
 
 pub async fn delete(
@@ -109,8 +111,9 @@ pub async fn delete(
             let kind = e.kind();
             if matches!(kind, ErrorKind::Conflict { .. }) {
                 let hint = format!(
-                    "a release uses {0}: `gea release delete {0} --cleanup-tag` deletes both",
-                    t.name
+                    "a release uses {}: `gea release delete {} --cleanup-tag` deletes both",
+                    t.name,
+                    support::shell_quote(&t.name)
                 );
                 e.with_hint(hint)
             } else if matches!(kind, ErrorKind::Validation { .. } | ErrorKind::StateConflict { .. })

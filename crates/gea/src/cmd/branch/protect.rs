@@ -399,7 +399,7 @@ fn summary(r: &BranchProtection) -> String {
     if r.enable_status_check && !r.status_check_contexts.is_empty() {
         parts.push(format!("checks {}", required_checks(true, &r.status_check_contexts)));
     }
-    crate::output::table::defang(&parts.join(", "))
+    crate::output::table::defang_line(&parts.join(", "))
 }
 
 pub async fn unprotect(
