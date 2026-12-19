@@ -76,7 +76,7 @@ impl FromStr for GpgKeyId {
     type Err = Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
-        let hex = s.strip_prefix("0x").unwrap_or(s);
+        let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
         if hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             Ok(Self(hex.to_ascii_uppercase()))
         } else {
@@ -348,7 +348,9 @@ mod tests {
         let gpg = r#"[{"id":7,"key_id":"ABCDEF0123456789"}]"#;
         let fake =
             Arc::new(t::on(t::transport(), "GET", "/api/v1/user/gpg_keys", t::one_page(gpg)));
-        for key in ["0xABCDEF0123456789", "0xabcdef0123456789", "abcdef0123456789"] {
+        for key in
+            ["0xABCDEF0123456789", "0xabcdef0123456789", "0XABCDEF0123456789", "abcdef0123456789"]
+        {
             let (result, out) = t::run_captured(
                 &["user", "gpg-key", "view", key, "--json", "id"],
                 Arc::clone(&fake),

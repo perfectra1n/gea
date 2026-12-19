@@ -456,16 +456,33 @@ async fn member_visibility(
         api.org().conceal_member(&args.org, &user).await
     };
     let verb = if public { "publicize" } else { "conceal" };
-    // Your own membership is always yours to change, so a 403 on it has another cause (not a
-    // member, say) and the server's words stand alone.
-    let about_self = args.user.as_ref().is_none_or(|u| u.login().is_none());
-    sent.map_err(|e| if about_self { e } else { who_can_change(e, &args.org, &user, verb) })?;
+    if let Err(e) = sent {
+        // Your own membership is always yours to change, so a 403 on it has another cause (not
+        // a member, say) and the server's words stand alone.
+        let forbidden = matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. });
+        let explain =
+            forbidden && !gitea_core::dry_run::withheld(&e) && !is_me(api, args, &user).await;
+        return Err(if explain { who_can_change(e, &args.org, &user, verb) } else { e });
+    }
     let done = if public { "publicized" } else { "concealed" };
     support::note(
         rt.term(),
         &format!("{done} {}'s membership of {}", defang_line(&user), args.org),
     );
     Ok(())
+}
+
+/// Whether `user` is the caller: no USER or `@me`, or a login that is the token's own (asked of
+/// the server only then).
+async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> bool {
+    match args.user.as_ref().and_then(UserArg::login) {
+        None => true,
+        Some(_) => api
+            .user()
+            .get_current()
+            .await
+            .is_ok_and(|me| crate::cmd::support::resolve::same_name_ci(&me.login, user)),
+    }
 }
 
 /// A 403 on someone else's membership, explained (never called for your own). Anything else, and a withheld dry-run write,
@@ -659,17 +676,21 @@ mod tests {
             "/api/v1/user",
             Canned::json(200, r#"{"id":1,"login":"ada"}"#),
         );
-        let fake = Arc::new(t::on(
-            fake,
-            "PUT",
-            "/api/v1/orgs/acme/public_members/ada",
-            Canned::json(403, r#"{"message":"Must be an organization member"}"#),
-        ));
-        let (result, _) =
-            t::run_captured(&["org", "member", "publicize", "acme"], fake, t::checkout);
-        let e = result.unwrap_err();
-        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
-        assert!(e.ctx.hint.as_deref().is_none_or(|h| !h.contains("ask one of them")), "{e:?}");
+        let refused = || Canned::json(403, r#"{"message":"Must be an organization member"}"#);
+        let fake = t::on(fake, "PUT", "/api/v1/orgs/acme/public_members/ada", refused());
+        let fake = Arc::new(t::on(fake, "PUT", "/api/v1/orgs/acme/public_members/ADA", refused()));
+        for argv in [
+            &["org", "member", "publicize", "acme"][..],
+            &["org", "member", "publicize", "acme", "ADA"][..],
+        ] {
+            let (result, _) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            let e = result.unwrap_err();
+            assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
+            assert!(
+                e.ctx.hint.as_deref().is_none_or(|h| !h.contains("ask one of them")),
+                "{argv:?}: {e:?}"
+            );
+        }
     }
 
     #[test]
