@@ -16,7 +16,7 @@
 
 use std::io::Write;
 
-use gitea_core::config::{HostKey, Slot};
+use gitea_core::config::{Grant, HostKey, Slot};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::TlsPolicy;
 use gitea_core::web::{LoginStep, WebClient, WebCredential, login, session};
@@ -132,7 +132,7 @@ pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> R
     let mut creds = gitea_core::config::Credentials::new(crate::cmd::auth::common::env())
         .with_preference(setup.config.credential_store(Some(key.as_str())));
     let doc = cred.to_json()?;
-    creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;
+    creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Grant::default())?;
     for kind in creds.take_warnings() {
         warn(&kind);
     }
