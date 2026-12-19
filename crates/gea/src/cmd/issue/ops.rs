@@ -29,12 +29,12 @@ use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
-use super::lock;
 use super::shared::{self, Cx, IssuePatch, IssueVerb};
 use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
     ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
 };
+use super::{lock, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::Needed;
@@ -48,6 +48,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // produces output at all produces an Issue.
     let table = match &args.command {
         Cmd::Comment(_) => fields::FIELDS_COMMENT,
+        Cmd::Timeline(_) => fields::FIELDS_TIMELINE_COMMENT,
         Cmd::Create(_)
         | Cmd::List(_)
         | Cmd::View(_)
@@ -83,6 +84,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 lock(cx, &a.targets, lock::Change::Lock(a.reason.reason.as_ref())).await
             }
             Cmd::Unlock(a) => lock(cx, a, lock::Change::Unlock).await,
+            Cmd::Timeline(a) => {
+                let slug = cx.repo()?.clone();
+                timeline::run(&cx.api, &slug, a.target.number, &a.opts, globals, &mut cx.emit).await
+            }
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, a).await,
             Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, true).await,
             Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, false).await,
