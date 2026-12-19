@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{Grant, HostEntry};
+use gitea_core::config::{Grant, HostEntry, HostKey};
 use gitea_core::error::{Result, TokenSource};
 use gitea_core::types::Scope;
 
@@ -96,16 +96,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let term = Term::detect();
     let interactive = support::interact::may_prompt_for(&setup.config, globals.host.as_deref());
 
-    let host_input = match globals.host.clone() {
-        Some(h) => h,
-        None if interactive => ask_host()?,
-        None => {
-            return Err(support::usage(
-                "no host to log in to: pass --host <HOST> (a bare hostname, host:port, or a full \
-                 URL for a subpath install)",
-            ));
-        }
-    };
+    let host_input = host_input(globals, interactive)?;
+
     // Registering the host now gives us its canonical URL for the token-creation hint, and the
     // name it is saved under: a host already saved under another spelling keeps its name. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
@@ -161,13 +153,36 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 
     let token = read_token(args, &settings_url, interactive, &term)?;
-    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
+    store_token(globals, args, setup, &key, &url, &token)
+}
 
+/// `--host`, or the question when one may be asked.
+fn host_input(globals: &GlobalOpts, interactive: bool) -> Result<String> {
+    match globals.host.clone() {
+        Some(h) => Ok(h),
+        None if interactive => ask_host(),
+        None => Err(support::usage(
+            "no host to log in to: pass --host <HOST> (a bare hostname, host:port, or a full \
+             URL for a subpath install)",
+        )),
+    }
+}
+
+/// Verify `token` against the server, then file it under the account it authenticates as.
+fn store_token(
+    globals: &GlobalOpts,
+    args: &Args,
+    mut setup: Setup,
+    key: &HostKey,
+    url: &str,
+    token: &str,
+) -> Result<()> {
+    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
     crate::runtime::block_on(async move {
-        let entry = HostEntry::from_input(&url)?;
+        let entry = HostEntry::from_input(url)?;
         let client = common::client_for(
             &entry,
-            &token,
+            token,
             TokenSource::Flag,
             crate::runtime::tls_policy(globals),
         )?;
@@ -186,17 +201,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             ))));
         }
 
-        let mut creds = setup.credentials(Some(&key)).insecure_storage(args.insecure_storage);
-        let source = creds.store(
-            &mut setup.hosts,
-            &key,
-            &me.login,
-            &token.as_str().into(),
-            Grant::pat(scopes),
-        )?;
+        let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
+        let source =
+            creds.store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))?;
 
-        setup.hosts.set_active(&key)?;
-        setup.hosts.select_login(&key, &me.login)?;
+        setup.hosts.set_active(key)?;
+        setup.hosts.select_login(key, &me.login)?;
         setup.hosts.save_if_dirty()?;
 
         // Printed after the store attempt, so a keyring that could not be reached is reported
