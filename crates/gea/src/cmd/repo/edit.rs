@@ -22,8 +22,6 @@
 //! the hand-built body is gone. The first test below is kept as the regression net: if the emitter
 //! ever reverts, it fails before anybody's repository does.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::Result;
@@ -221,6 +219,7 @@ pub async fn run_rename(
     rt: &Runtime,
     globals: &GlobalOpts,
     (repo, name): (Option<RepoArg>, String),
+    emit: &mut Emit<'_>,
 ) -> Result<()> {
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, repo.as_ref()).await?;
@@ -234,8 +233,7 @@ pub async fn run_rename(
             updated.full_name
         ),
     );
-    writeln!(crate::output::stdout(), "{}", updated.html_url)?;
-    Ok(())
+    emit.line(&updated.html_url)
 }
 
 /// The PATCH body: exactly the settings the user asked about, and nothing else.

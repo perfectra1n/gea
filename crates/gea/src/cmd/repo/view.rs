@@ -5,8 +5,6 @@
 //! **only on a terminal**: `gea repo view | …` is a data pipeline, and forty kilobytes of prose in
 //! front of it is not a feature.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
@@ -77,10 +75,7 @@ pub async fn run(
         return emit.json(&repo);
     }
 
-    let mut out = crate::output::stdout();
-    out.write_all(render(&repo, readme.as_deref(), rt.term()).as_bytes())?;
-    out.flush()?;
-    Ok(())
+    emit.text(&render(&repo, readme.as_deref(), rt.term()))
 }
 
 /// The repository and, when a human is going to read it, its README — concurrently.

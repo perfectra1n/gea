@@ -141,7 +141,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Checkout(a) => {
             in_runtime(globals, emit, async |rt, _| checkout::run(rt, globals, a).await)
         }
-        Cmd::Diff(a) => in_runtime(globals, emit, async |rt, _| diff::run(rt, globals, a).await),
+        Cmd::Diff(a) => {
+            in_runtime(globals, emit, async |rt, out| diff::run(rt, globals, a, out).await)
+        }
         Cmd::Merge(a) => {
             let requested = merge::Requested::check(a)?;
             in_runtime(globals, emit, async |rt, _| merge::run(rt, globals, a, requested).await)
@@ -331,5 +333,33 @@ mod output_contract {
             &["pr", "resolve", "5", "--comment", "123"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
+    }
+
+    /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
+    /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
+    /// have printed.
+    #[test]
+    fn the_human_view_honours_output() {
+        let fake = fake();
+        let runs: &[&[&str]] = &[
+            &["pr", "list"],
+            &["pr", "view", "5", "-c"],
+            &["pr", "status", "5"],
+            &["pr", "checks", "5"],
+            &["pr", "files", "5"],
+            &["pr", "threads", "5"],
+            &["pr", "diff", "5"],
+            // One line per file, each its own write: all of them must survive.
+            &["pr", "diff", "5", "--name-only"],
+            &["pr", "comment", "5", "-b", "hi"],
+            &["pr", "edit", "5", "--title", "Add the thing"],
+            &["pr", "reply", "5", "--to", "123", "-b", "done"],
+            &["pr", "create", "--title", "Add the thing", "-b", "Why.", "-B", "main"],
+        ];
+        for argv in runs {
+            let (printed, saved) = t::printed_and_saved(argv, &fake, t::checkout);
+            assert!(!printed.is_empty(), "{argv:?} printed nothing to compare");
+            assert_eq!(saved, printed, "{argv:?}");
+        }
     }
 }

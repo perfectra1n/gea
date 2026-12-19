@@ -122,7 +122,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         Cmd::Rename(a) => {
             let target = edit::rename_target(a)?;
-            in_runtime(globals, emit, async |rt, _| edit::run_rename(rt, globals, target).await)
+            in_runtime(globals, emit, async |rt, out| {
+                edit::run_rename(rt, globals, target, out).await
+            })
         }
         Cmd::Edit(a) => {
             let body = edit::build(a)?;
@@ -136,7 +138,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         Cmd::Sync(a) => in_runtime(globals, emit, async |rt, _| sync::run(rt, globals, a).await),
         Cmd::SetDefault(a) => {
-            in_runtime(globals, emit, async |rt, _| set_default::run(rt, globals, a).await)
+            in_runtime(globals, emit, async |rt, out| set_default::run(rt, globals, a, out).await)
         }
     }
 }
@@ -310,5 +312,26 @@ mod output_contract {
             &["repo", "delete", "o/r", "--yes"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
+    }
+
+    /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
+    /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
+    /// have printed.
+    #[test]
+    fn the_human_view_honours_output() {
+        let fake = fake();
+        let runs: &[&[&str]] = &[
+            &["repo", "list"],
+            &["repo", "view", "o/r"],
+            &["repo", "create", "n", "--private"],
+            &["repo", "fork", "o/r"],
+            &["repo", "rename", "o/r", "r2"],
+            &["repo", "set-default", "--view"],
+        ];
+        for argv in runs {
+            let (printed, saved) = t::printed_and_saved(argv, &fake, t::checkout);
+            assert!(!printed.is_empty(), "{argv:?} printed nothing to compare");
+            assert_eq!(saved, printed, "{argv:?}");
+        }
     }
 }

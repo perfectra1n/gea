@@ -51,8 +51,6 @@
 //! message names it, and `--recover` replays it. Small feature; it is the difference between
 //! shrugging and swearing.
 
-use std::io::Write;
-
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -239,10 +237,7 @@ pub async fn run(
     }
 
     request_reviews(&api, args, &slug, &pr).await?;
-    common::emit_or(emit, &pr, || {
-        writeln!(crate::output::stdout(), "{}", pr.html_url)?;
-        Ok(())
-    })
+    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
 }
 
 // -------------------------------------------------------------------------------- title and body
