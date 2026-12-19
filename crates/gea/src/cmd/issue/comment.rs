@@ -289,7 +289,11 @@ pub(crate) async fn on_thread(api: &Api, on: On<'_>, id: CommentId) -> Result<Co
             "comment {id} is not on #{} (it is on {}); a comment id is not an issue number — \
              `gea {} view {} --comments` lists this one's",
             on.index,
-            if comment.issue_url.is_empty() { "another issue" } else { &comment.issue_url },
+            // Gitea fills `pull_request_url` instead for a pull request's comment.
+            [&comment.issue_url, &comment.pull_request_url]
+                .into_iter()
+                .find(|url| !url.is_empty())
+                .map_or("another issue", String::as_str),
             on.thread.group(),
             on.index
         )));
