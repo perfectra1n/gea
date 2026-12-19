@@ -322,8 +322,8 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
          List its files with `gea package files {} {}`.",
-        shell_word(&p.name),
-        shell_word(&p.version)
+        support::shell_quote(&p.name),
+        support::shell_quote(&p.version)
     );
     o
 }
@@ -521,8 +521,8 @@ fn ambiguous(name: &str, candidates: &[Package]) -> Error {
     for p in candidates.iter().take(20) {
         lines.push_str(&format!(
             "\n  gea package view {} {} --type {}",
-            shell_word(&p.name),
-            shell_word(&p.version),
+            support::shell_quote(&p.name),
+            support::shell_quote(&p.version),
             p.r#type
         ));
     }
@@ -583,16 +583,6 @@ fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
                 PackageType::KNOWN.join(", ")
             ),
         );
-    }
-}
-
-fn shell_word(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '@'))
-    {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
@@ -830,10 +820,10 @@ mod tests {
 
     #[test]
     fn a_version_with_shell_metacharacters_is_quoted_in_the_hint() {
-        assert_eq!(shell_word("1.2.3"), "1.2.3");
-        assert_eq!(shell_word("v1.0.0-rc.1+build"), "v1.0.0-rc.1+build");
-        assert_eq!(shell_word("1.0 beta"), "'1.0 beta'");
-        assert_eq!(shell_word(""), "''");
+        assert_eq!(support::shell_quote("1.2.3"), "1.2.3");
+        assert_eq!(support::shell_quote("v1.0.0-rc.1+build"), "v1.0.0-rc.1+build");
+        assert_eq!(support::shell_quote("1.0 beta"), "'1.0 beta'");
+        assert_eq!(support::shell_quote(""), "''");
     }
 }
 

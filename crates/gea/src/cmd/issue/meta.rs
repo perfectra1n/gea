@@ -520,6 +520,82 @@ mod tests {
             assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
         }
 
+        /// Bug this prevents: an editor session thrown away by a board typo found only after
+        /// it. Boards are found before the body is composed: the error is the board's, not the
+        /// editor's.
+        #[test]
+        fn a_board_typo_is_refused_before_the_editor_opens() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "create", "-e", "-p", "Nope", "-R", "o/r"],
+                fake,
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("\"Nope\""), "{e}");
+        }
+
+        /// Titles match ignoring case, as `gea project` matches them.
+        #[test]
+        fn a_board_title_matches_ignoring_case() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--add-project", "org", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(writes(&fake), ["POST /api/v1/orgs/o/projects/9/columns/90/issues/101"]);
+        }
+
+        /// The owner's boards answering 403 still finds the repository's; a title found nowhere
+        /// says the owner's boards could not be read.
+        #[test]
+        fn an_unreadable_owner_side_counts_as_no_boards() {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                ORG,
+                Canned::json(403, r#"{"message":"you may not see these"}"#),
+            );
+            let fake =
+                t::on(fake, "GET", "/api/v1/orgs/o", Canned::json(200, r#"{"username":"o"}"#));
+            let fake = Arc::new(t::on(
+                fake,
+                "GET",
+                REPO,
+                t::one_page(r#"[{"id":3,"title":"Roadmap","state":"open"}]"#),
+            ));
+            let known = |title: &str| {
+                let (result, _) = t::run_captured(
+                    &[
+                        "issue",
+                        "create",
+                        "--title",
+                        "x",
+                        "-b",
+                        "",
+                        "-p",
+                        title,
+                        "--dry-run",
+                        "-R",
+                        "o/r",
+                    ],
+                    fake.clone(),
+                    t::checkout,
+                );
+                result
+            };
+            // Found, so the create is reached, and withheld by the dry run.
+            let found = known("Roadmap");
+            assert!(
+                found.as_ref().map_or_else(gitea_core::dry_run::withheld, |()| true),
+                "{found:?}"
+            );
+            let e = known("Nope").unwrap_err().to_string();
+            assert!(e.contains("could not be read"), "{e}");
+        }
+
         /// A title on both the repository's boards and the owner's is refused, naming both.
         #[test]
         fn a_title_on_repo_and_owner_boards_is_ambiguous() {
