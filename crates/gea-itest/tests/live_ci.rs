@@ -457,12 +457,18 @@ fn run_view_and_logs_accept_numbers_urls_and_job_names() {
     let last =
         inst.gea(["run", "logs", &id.to_string(), "--job", "bad", "--tail", "1", "-R", &slug]);
     last.assert_ok("gea run logs --tail 1");
-    assert_eq!(last.stdout.lines().count(), 1, "{}", last.stdout);
-    assert!(!is_stamped(&last.stdout), "{}", last.stdout);
+    // The run has several jobs, so the one asked for is under its `==>` header.
+    let body: Vec<&str> = last.stdout.lines().filter(|l| !l.starts_with("==> ")).collect();
+    assert_eq!(body.len(), 1, "{}", last.stdout);
+    assert!(!is_stamped(body[0]), "{}", last.stdout);
     let stamped =
         inst.gea(["run", "logs", &id.to_string(), "--job", "bad", "--timestamps", "-R", &slug]);
     stamped.assert_ok("gea run logs --timestamps");
-    assert!(stamped.stdout.lines().all(is_stamped), "{}", stamped.stdout);
+    assert!(
+        stamped.stdout.lines().filter(|l| !l.starts_with("==> ")).all(is_stamped),
+        "{}",
+        stamped.stdout
+    );
 
     let ambiguous = inst.gea(["run", "logs", &id.to_string(), "--job", "lint", "-R", &slug]);
     ambiguous.assert_code(2, "an ambiguous --job");
@@ -972,7 +978,7 @@ fn run_logs_follow_prints_a_running_jobs_output_as_it_arrives() {
         "both markers, in order:\n{}",
         followed.stdout
     );
-    let stamped = followed.stdout.lines().any(|l| is_stamped(l));
+    let stamped = followed.stdout.lines().any(is_stamped);
     assert!(!stamped, "stamps are stripped:\n{}", followed.stdout);
 
     let refused = inst.gea(["run", "logs", &id, "--follow", "--dry-run", "-R", &slug]);
