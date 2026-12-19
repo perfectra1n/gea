@@ -352,11 +352,9 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             if labels.is_empty() {
                 return Ok(None);
             }
-            let names = labels.apply(
-                found.pr.labels.iter().map(|l| l.name.clone()).collect(),
-                Compare::IgnoreCase,
-            );
-            support::resolve::label_ids(&api, &found.slug, &names).await.map(Some)
+            support::resolve::label_change(&api, &found.slug, &found.pr.labels, labels)
+                .await
+                .map(|change| Some(change.result))
         };
         let resolve_assignees = async {
             if assignees.is_empty() {

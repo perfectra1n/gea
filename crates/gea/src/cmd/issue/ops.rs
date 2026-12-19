@@ -625,18 +625,23 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     }
 
     // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
-    // exactly the silent data loss `--add-label` exists to avoid.
-    if !a.add_label.is_empty() {
-        let option = gitea_model::IssueLabelsOption { labels: Some(a.add_label.clone()) };
-        cx.api.issue().add_label(cx.owner()?, cx.name()?, a.target.number.get(), &option).await?;
-    }
-    // Gitea's `DELETE …/labels/{id}` takes an id only, so the names are resolved first — and
-    // all of them before the first delete, so a typo in the second name removes nothing.
-    for id in support::resolve::label_ids(&cx.api, cx.repo()?, &a.remove_label).await? {
-        cx.api
-            .issue()
-            .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
-            .await?;
+    // exactly the silent data loss `--add-label` exists to avoid. Every name is resolved before
+    // the first write, so a typo in the second name changes nothing.
+    if !labels.is_empty() {
+        let attached = match &current {
+            Some(issue) => issue.labels.clone(),
+            None => shared::get_issue(cx, a.target.number).await?.labels,
+        };
+        let change = support::resolve::label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+        if !change.add.is_empty() {
+            shared::add_labels(cx, a.target.number, &change.add).await?;
+        }
+        for id in change.remove {
+            cx.api
+                .issue()
+                .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
+                .await?;
+        }
     }
 
     let issue = if patch.is_empty() {
@@ -983,7 +988,10 @@ mod tests {
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/issues/42",
                     Canned::json(200, issue_42()),
-                ),
+                )
+                .on_fn(method!("GET"), "/api/v1/repos/perf3ct/gea/labels", |c| {
+                    crate::cmd::support::testing::paged(c, r#"[{"id":7,"name":"ci"}]"#)
+                }),
         );
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
@@ -1005,13 +1013,60 @@ mod tests {
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/issues/42/labels");
         assert_eq!(posts.len(), 1, "one additive call");
-        assert_eq!(posts[0].body_str(), r#"{"labels":["ci"]}"#);
+        // By id: a name would let the server pick the repository label over the organization's.
+        assert_eq!(posts[0].body_str(), r#"{"labels":[7]}"#);
         assert!(
             fake.calls().iter().all(|c| c.method.as_str() != "PUT"),
             "PUT /labels replaces the set and must never be used by an edit"
         );
         // And no PATCH at all, because nothing else changed: an empty patch is not sent.
         assert!(fake.calls().iter().all(|c| c.method.as_str() != "PATCH"), "{:?}", fake.calls());
+    }
+
+    /// Bug this prevents: `--remove-label` resolving the name against the repository's labels,
+    /// which refused a name two labels share and could pick a label the issue does not carry.
+    /// It takes off the attached label of that name, by its id, without listing any labels.
+    #[tokio::test]
+    async fn remove_label_takes_off_the_attached_label_by_its_id() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/issues/42/labels/4",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    Canned::json(200, issue_42()),
+                ),
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake.clone(), &buf, &globals, crate::output::Term::piped());
+        let args = EditArgs {
+            target: TargetArgs { number: IssueIndex::new(42) },
+            title: None,
+            body: None,
+            body_file: None,
+            editor: false,
+            add_label: Vec::new(),
+            remove_label: Vec::from(["BUG".to_owned()]),
+            add_assignee: Vec::new(),
+            remove_assignee: Vec::new(),
+            milestone: None,
+            remove_milestone: false,
+        };
+        edit(&cx, &args).await.unwrap();
+
+        let deletes =
+            fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/issues/42/labels/4");
+        assert_eq!(deletes.len(), 1, "{:?}", fake.calls());
+        assert!(
+            fake.calls().iter().all(|c| !c.path.ends_with("/gea/labels")),
+            "no label listing: {:?}",
+            fake.calls()
+        );
     }
 
     /// Bug this prevents: closing an issue with the generated `EditIssueOption`, which also

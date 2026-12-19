@@ -8,8 +8,10 @@
 //!   and remove `bug`" has no answer a script could rely on, so it is a usage error rather than
 //!   a precedence rule.
 //! - [`SetEdit::apply`] computes the new set from the current one, for the commands whose API
-//!   only offers "replace the whole list". A command whose API has per-value routes (issue
-//!   labels) uses only the validation and keeps its routes.
+//!   only offers "replace the whole list".
+//! - Labels are the exception, since a label is named by name and attached by id: they go
+//!   through [`super::resolve::label_change`], which keeps the attached labels by id and works
+//!   out both the per-label writes (`gea issue edit`) and the replacement set (`gea pr edit`).
 
 use std::fmt;
 
@@ -28,7 +30,8 @@ pub enum Compare {
 }
 
 impl Compare {
-    fn eq(self, a: &str, b: &str) -> bool {
+    /// Whether `a` and `b` are one value under this comparison.
+    pub fn same(self, a: &str, b: &str) -> bool {
         match self {
             Compare::IgnoreCase => a.eq_ignore_ascii_case(b),
             Compare::Exact => a == b,
@@ -73,7 +76,7 @@ impl<'a, T: AsRef<str> + fmt::Display> SetEdit<'a, T> {
     /// contradictory command line costs nothing and changes nothing.
     pub fn validate(&self, flag: &str, cmp: Compare) -> Result<()> {
         let clash = self.add.iter().find_map(|a| {
-            self.remove.iter().find(|r| cmp.eq(a.as_ref(), r.as_ref())).map(|r| (a, r))
+            self.remove.iter().find(|r| cmp.same(a.as_ref(), r.as_ref())).map(|r| (a, r))
         });
         match clash {
             None => Ok(()),
@@ -91,9 +94,9 @@ impl SetEdit<'_, String> {
     /// adding what is already there does not duplicate it.
     pub fn apply(&self, current: Vec<String>, cmp: Compare) -> Vec<String> {
         let mut out = current;
-        out.retain(|existing| !self.remove.iter().any(|r| cmp.eq(r, existing)));
+        out.retain(|existing| !self.remove.iter().any(|r| cmp.same(r, existing)));
         for value in self.add {
-            if !out.iter().any(|existing| cmp.eq(existing, value)) {
+            if !out.iter().any(|existing| cmp.same(existing, value)) {
                 out.push(value.clone());
             }
         }

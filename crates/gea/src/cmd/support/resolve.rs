@@ -18,6 +18,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{LabelId, MilestoneId};
 use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
 
+use super::set_edit::{Compare, SetEdit};
 use super::usage;
 use crate::args::StateFilter;
 
@@ -248,6 +249,56 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
 
 fn label_name(label: &Label) -> &str {
     &label.name
+}
+
+/// An `--add-label`/`--remove-label` edit, worked out against the labels an issue or pull request
+/// carries now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelChange {
+    /// The `--add-label` labels it does not carry yet, resolved as [`label_ids`] resolves them.
+    pub add: Vec<LabelId>,
+    /// The labels it carries whose name a `--remove-label` names.
+    pub remove: Vec<LabelId>,
+    /// The set after the edit: the current ids less [`remove`](Self::remove), then
+    /// [`add`](Self::add).
+    pub result: Vec<LabelId>,
+}
+
+/// The label edit `labels` makes to an issue or pull request carrying `current`, in `slug`.
+///
+/// Only the names being added are looked up. A label already attached is kept by its id, as it
+/// is: looking its name up again would read an organization label as the repository label of the
+/// same name (swapping one for the other), and would refuse a name two attached labels share. A
+/// removal matches the attached labels by name, ignoring case, so it takes off every attached
+/// label called that and never costs a request; a name that is not attached removes nothing.
+/// `gea issue edit` and `gea pr edit` both go through here.
+pub async fn label_change(
+    api: &Api,
+    slug: &RepoSlug,
+    current: &[Label],
+    labels: SetEdit<'_>,
+) -> Result<LabelChange> {
+    let named = |names: &[String], label: &Label| {
+        names.iter().any(|n| Compare::IgnoreCase.same(n, &label.name))
+    };
+    let remove: Vec<LabelId> =
+        current.iter().filter(|l| named(labels.remove, l)).map(|l| l.id).collect();
+    let missing: Vec<String> = labels
+        .add
+        .iter()
+        .filter(|name| !current.iter().any(|l| Compare::IgnoreCase.same(name, &l.name)))
+        .cloned()
+        .collect();
+    let mut result: Vec<LabelId> =
+        current.iter().map(|l| l.id).filter(|id| !remove.contains(id)).collect();
+    let mut add = Vec::new();
+    for id in label_ids(api, slug, &missing).await? {
+        if !result.contains(&id) {
+            result.push(id);
+            add.push(id);
+        }
+    }
+    Ok(LabelChange { add, remove, result })
 }
 
 // ------------------------------------------------------------------------------- milestones
@@ -616,6 +667,50 @@ mod tests {
 
         let ids = label_ids(&api, &slug, &["bug".to_owned(), "org-only".to_owned()]).await.unwrap();
         assert_eq!(ids, [LabelId::new(1), LabelId::new(11)]);
+    }
+
+    fn attached(labels: &[(i64, &str)]) -> Vec<Label> {
+        labels
+            .iter()
+            .map(|(id, name)| Label {
+                id: LabelId::new(*id),
+                name: (*name).to_owned(),
+                ..Label::default()
+            })
+            .collect()
+    }
+
+    /// Bug this prevents: an edit that re-resolved the labels already attached by name. An
+    /// organization label (`Bug`, 10) was swapped for the repository label of the same name (1),
+    /// and two attached labels sharing a name (`dup`, 2 and 3) made every edit fail as ambiguous.
+    #[tokio::test]
+    async fn a_label_edit_keeps_the_attached_ids_and_resolves_only_what_it_adds() {
+        use crate::cmd::support::testing;
+        let fake = label_routes();
+        let api = testing::api(fake.clone());
+        let slug = RepoSlug::new("o", "r");
+        let current = attached(&[(10, "Bug"), (2, "dup"), (3, "dup")]);
+        let change = |add: &[&str], remove: &[&str]| {
+            let add: Vec<String> = add.iter().map(|s| (*s).to_owned()).collect();
+            let remove: Vec<String> = remove.iter().map(|s| (*s).to_owned()).collect();
+            let (api, slug, current) = (&api, &slug, &current);
+            async move { label_change(api, slug, current, SetEdit::new(&add, &remove)).await }
+        };
+        let ids = |ids: &[i64]| ids.iter().copied().map(LabelId::new).collect::<Vec<_>>();
+
+        let c = change(&["org-only"], &[]).await.unwrap();
+        assert_eq!(c.result, ids(&[10, 2, 3, 11]));
+        assert_eq!((c.add, c.remove), (ids(&[11]), ids(&[])));
+
+        // Removing by name takes off every attached label called that, and reads nothing.
+        let before = fake.calls().len();
+        let c = change(&[], &["DUP"]).await.unwrap();
+        assert_eq!((c.result, c.add, c.remove), (ids(&[10]), ids(&[]), ids(&[2, 3])));
+        assert_eq!(fake.calls().len(), before, "a removal needs no lookup");
+
+        // Adding a name already attached is a no-op, rather than an ambiguous `dup`.
+        let c = change(&["dup", "bug"], &["nope"]).await.unwrap();
+        assert_eq!((c.result, c.add, c.remove), (ids(&[10, 2, 3]), ids(&[]), ids(&[])));
     }
 
     /// Bug this prevents: `-l dup` attaching whichever of two labels called `dup` the server

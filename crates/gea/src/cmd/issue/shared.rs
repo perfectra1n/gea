@@ -570,6 +570,22 @@ pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Resu
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
 }
 
+/// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.
+///
+/// The generated `IssueLabelsOption` carries names only, and a name lets the server choose
+/// between a repository label and an organization label of that name; an id is the label meant.
+pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<Vec<Label>> {
+    let path = format!(
+        "/repos/{}/{}/issues/{}/labels",
+        gitea_core::http::encode::seg(cx.owner()?),
+        gitea_core::http::encode::seg(cx.name()?),
+        index
+    );
+    let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+    let body = serde_json::json!({ "labels": ids });
+    cx.api.client().json(Request::post(path).json_body(&body)?).await
+}
+
 pub async fn patch_milestone(
     cx: &Cx,
     id: MilestoneId,
