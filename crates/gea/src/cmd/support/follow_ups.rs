@@ -53,8 +53,9 @@ impl FollowUps {
     }
 
     /// Record step `what` as failed with no command to retry it by itself: a read the steps
-    /// after it needed, which are then [`FollowUps::skip`]ped with their own commands. A write a
-    /// dry run withheld is returned, as in [`FollowUps::record`].
+    /// after it needed, which are then [`FollowUps::skip`]ped with their own commands, or one
+    /// that only showed the result. A write a dry run withheld is returned, as in
+    /// [`FollowUps::record`].
     pub fn fail(&mut self, what: String, err: Error) -> Result<()> {
         if gitea_core::dry_run::withheld(&err) {
             return Err(err);
@@ -97,11 +98,13 @@ impl FollowUps {
 }
 
 /// The repository a follow-up command names: `slug` on this host when the command line pointed
-/// at it (`-R`, `--host`), so the command runs as printed from anywhere; `None` when the
-/// repository came from the checkout, where the command will run again.
+/// at it (`-R`, `--host`) or named another repository than the checkout's (a pull request's URL),
+/// so the command runs as printed from anywhere; `None` when the repository is the checkout's,
+/// where the command will run again.
 pub fn carried(rt: &Runtime, globals: &GlobalOpts, slug: &RepoSlug) -> Option<RepoRef> {
-    (globals.repo.is_some() || globals.host.is_some())
-        .then(|| RepoRef { host: Some(rt.host().to_string()), slug: slug.clone() })
+    let named = globals.repo.is_some() || globals.host.is_some();
+    let elsewhere = rt.repo(globals).map_or(true, |here| here.slug != *slug);
+    (named || elsewhere).then(|| RepoRef { host: Some(rt.host().to_string()), slug: slug.clone() })
 }
 
 #[cfg(test)]

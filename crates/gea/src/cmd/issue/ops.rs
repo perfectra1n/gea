@@ -907,8 +907,12 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     if !extras.is_empty() {
         let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
         meta::after_edit(&mut steps, at, &issue, extras).await?;
-        // Neither is in the patch's answer; the issue is read again to show them.
-        issue = shared::get_issue(&cx.api, cx.repo()?, n).await?;
+        // Neither is in the patch's answer; the issue is read again to show them. A failed read
+        // shows the issue as the `PATCH` answered, and is reported with the steps.
+        match shared::get_issue(&cx.api, cx.repo()?, n).await {
+            Ok(read) => issue = read,
+            Err(e) => steps.fail(format!("read issue #{n} again to show it"), e)?,
+        }
     }
     Ok((issue, notes, steps))
 }
@@ -2385,6 +2389,42 @@ mod tests {
             ["gea issue edit 1 --add-blocks 9"]
         );
         assert!(out.contains("#1"), "the issue is still shown: {out}");
+    }
+
+    /// Bug this prevents: an edit whose writes all went through ending with only the error of
+    /// the read that shows the result, as if nothing had changed. The read is reported with the
+    /// steps, and the issue is shown as the `PATCH` answered.
+    #[test]
+    fn a_failed_read_after_an_edit_still_reports_the_steps() {
+        let issue = |n: i64| {
+            Canned::json(200, format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#))
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/blocks", issue(9));
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(502, r#"{"message":"bad gateway"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--title", "New", "--add-blocks", "9"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, retry } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["record that it blocks #9"]);
+        assert_eq!(failed[0].0, "read issue #1 again to show it");
+        assert!(retry.is_empty(), "{retry:?}");
+        assert!(out.contains("#1"), "the patched issue is still shown: {out}");
     }
 
     /// One number on both sides of a pair, or the issue itself, is refused before any request.
