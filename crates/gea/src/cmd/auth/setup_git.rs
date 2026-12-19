@@ -108,6 +108,12 @@ fn exactly(value: &str) -> String {
 /// An empty helper entry, which git reads as "forget every helper configured so far".
 const EMPTY: &str = "^$";
 
+/// Any gea's helper entry, as [`helper_command`] writes it, wherever that gea lived: an
+/// executable named `gea` (or `gea.exe`), bare or single-quoted, running `auth git-credential`.
+/// So `--keep-helpers` also removes one a gea since moved or upgraded wrote, which git would
+/// otherwise run first and fail on; and still no other tool's.
+const ANY_GEA: &str = r"^!('[^']*[/\]gea(\.exe)?'|[^' ]*[/\]gea(\.exe)?) auth git-credential$";
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
         return Err(support::usage("--all configures every host; drop --host"));
@@ -255,6 +261,7 @@ fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
         // discard the helpers this mode is meant to keep); the others stay, ahead of ours.
         HelperMode::AfterOthers => vec![
             Step::UnsetMatching { key: section.clone(), value_regex: exactly(helper) },
+            Step::UnsetMatching { key: section.clone(), value_regex: ANY_GEA.to_owned() },
             Step::UnsetMatching { key: section.clone(), value_regex: EMPTY.to_owned() },
             Step::Add { key: section, value: helper.to_owned() },
         ],
@@ -469,11 +476,15 @@ mod tests {
     fn keep_helpers_removes_only_gea_then_adds() {
         let steps = plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers);
         assert_eq!(
-            steps[..3],
+            steps[..4],
             [
                 Step::UnsetMatching {
                     key: "credential.https://git.example.org.helper".into(),
                     value_regex: "^!/bin/gea auth git-credential$".into(),
+                },
+                Step::UnsetMatching {
+                    key: "credential.https://git.example.org.helper".into(),
+                    value_regex: ANY_GEA.into(),
                 },
                 Step::UnsetMatching {
                     key: "credential.https://git.example.org.helper".into(),
@@ -496,6 +507,41 @@ mod tests {
         assert_eq!(pattern, r"^!'/a b/gea\.exe' auth git-credential$");
         let re_meta = exactly("!/x/(gea)+[1]? auth git-credential");
         assert_eq!(re_meta, r"^!/x/\(gea\)\+\[1\]\? auth git-credential$");
+    }
+
+    /// Bug this prevents: `--keep-helpers` leaving the helper a gea at another path wrote (an
+    /// upgrade, a move from `./target/debug`), which git runs first and fails on every push;
+    /// or removing another tool's helper while at it. Checked by git itself, whose regex
+    /// dialect is the one that matters.
+    #[test]
+    fn any_gea_helper_is_removed_and_no_other() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        let git = |args: &[&str]| {
+            Command::new("git").arg("config").arg("--file").arg(&file).args(args).output().unwrap()
+        };
+        let key = "credential.https://h.example.helper";
+        let kept = [
+            "!gh auth git-credential",
+            "!/usr/bin/tea auth git-credential",
+            "!/x/geax auth git-credential",
+            "store",
+        ];
+        let gone = [
+            "!/home/u/.cargo/bin/gea auth git-credential",
+            "!'/a b/gea' auth git-credential",
+            r"!'C:\Program Files\gea\gea.exe' auth git-credential",
+            "!./target/debug/gea auth git-credential",
+        ];
+        for value in kept.iter().chain(&gone) {
+            assert!(git(&["--add", key, value]).status.success());
+        }
+        assert!(git(&["--unset-all", key, ANY_GEA]).status.success());
+        let left = String::from_utf8(git(&["--get-all", key]).stdout).unwrap();
+        assert_eq!(left.lines().collect::<Vec<_>>(), kept, "{left}");
     }
 
     /// The same, against git itself: gh's helper and another tool's stay, gea's earlier entry
@@ -622,8 +668,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The helper's three, then clearing TLS settings the host does not have.
-        assert_eq!(commands.len(), 6, "{commands:?}");
+        // The helper's four, then clearing TLS settings the host does not have.
+        assert_eq!(commands.len(), 7, "{commands:?}");
         assert!(commands.iter().all(|(dir, _)| dir.is_some()), "{commands:?}");
         assert!(
             commands[0]
@@ -631,9 +677,9 @@ mod tests {
                 .starts_with("config --local --unset-all credential.https://forge.test.helper "),
             "{commands:?}"
         );
-        assert!(commands[1].1.ends_with("credential.https://forge.test.helper ^$"), "{commands:?}");
+        assert!(commands[2].1.ends_with("credential.https://forge.test.helper ^$"), "{commands:?}");
         assert!(
-            commands[2]
+            commands[3]
                 .1
                 .starts_with("config --local --add credential.https://forge.test.helper !"),
             "{commands:?}"
