@@ -96,6 +96,18 @@ pub enum Verdict {
     Failed,
 }
 
+impl Verdict {
+    /// The verdict as one word: `none`, `passed`, `pending`, `failed`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Passed => "passed",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// How one check counts towards the verdict and the summary line.
 ///
 /// The one reading of a check's state: `failure`/`error`/`warning` failed, `pending` or empty
@@ -228,8 +240,15 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
             }
             None => none(),
         }),
-        // Only an unknown commit: a 404 on a later page must not throw away what was read.
-        Err(e) if e.is_not_found() && first.is_none() => Ok(none()),
+        // Only an unknown commit: a 404 on a later page must not throw away what was read. A
+        // bare 404 under `/repos/{owner}/{repo}` is classified as a missing repository
+        // (unprobed); `is_missing` reads either shape as "no such commit here".
+        Err(e)
+            if (e.is_not_found() || crate::cmd::support::resolve::is_missing(&e))
+                && first.is_none() =>
+        {
+            Ok(none())
+        }
         Err(e) => Err(e),
     }
 }
