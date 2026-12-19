@@ -33,6 +33,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // removed.
     let key =
         crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    // A saved host with no login (written by hand, or left by an older gea) has nothing to log
+    // out; logging out of it removes the entry, which is how every advice to remove one says to.
+    if globals.login.is_none() && setup.hosts.get(&key).is_some_and(|h| h.logins.is_empty()) {
+        return remove_bare_host(globals, args, &mut setup, &key);
+    }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
     support::confirm_question(
@@ -80,6 +85,28 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if host_gone {
         writeln!(out, "{key} had no other logins and was removed from hosts.toml")?;
     }
+    out.flush()?;
+    Ok(())
+}
+
+/// `gea auth logout --host` for a saved host with no login: removes its entry from `hosts.toml`,
+/// after the same confirmation as a logout. No credential is filed under a login it does not
+/// have, so there is none to forget.
+fn remove_bare_host(
+    globals: &GlobalOpts,
+    args: &Args,
+    setup: &mut Setup,
+    key: &gitea_core::config::HostKey,
+) -> Result<()> {
+    support::confirm_question(
+        support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
+        args.yes.given(),
+        &format!("Remove {key}, which has no logins, from hosts.toml?"),
+    )?;
+    setup.hosts.remove_host(key);
+    setup.hosts.save_if_dirty()?;
+    let mut out = support::writer(globals)?;
+    writeln!(out, "{key} had no logins and was removed from hosts.toml")?;
     out.flush()?;
     Ok(())
 }

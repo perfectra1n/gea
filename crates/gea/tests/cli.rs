@@ -1054,3 +1054,31 @@ fn two_saved_names_for_one_instance_are_refused_and_one_can_be_logged_out() {
     let out = token("bücher.example");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "b-token");
 }
+
+/// Bug this prevents: a saved host with no login left (written by hand, or by an older gea) that
+/// `gea auth logout --host` could not remove, refusing it for having no login to log out, while
+/// every advice to remove it named exactly that command. With no login, the entry itself goes.
+#[test]
+fn logging_out_a_host_with_no_login_removes_it() {
+    let dir = tmp();
+    let text = "active = \"bare.example\"\n\n[[hosts]]\nname = \"bare.example\"\n                url = \"https://bare.example\"\n\n";
+    let text = format!(
+        "{text}{}",
+        saved_hosts(dir.path(), &[("other.example", "https://other.example", "c")])
+    );
+    std::fs::write(dir.path().join("hosts.toml"), &text).unwrap();
+    let out = cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .args(["auth", "logout", "--host", "bare.example", "--yes"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("bare.example had no logins and was removed from hosts.toml"),
+        "{stdout}"
+    );
+    let after = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!after.contains("bare.example"), "{after}");
+    assert!(after.contains("active = \"other.example\""), "{after}");
+}

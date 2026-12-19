@@ -453,11 +453,11 @@ impl Hosts {
         };
         for h in &data.hosts {
             if let Err(e) = HostKey::parse(h.name.as_str()) {
-                let word = shell_word(&crate::http::redact::typed(h.name.as_str()));
                 warnings.push(
                     *usage(format!(
                         "{e}; hosts.toml saves a host by that name, which only that exact name \
-                         selects. Remove it with `gea auth logout --host {word}`"
+                         selects. Remove it with {}",
+                        logout_every_login(h)
                     ))
                     .kind,
                 );
@@ -975,9 +975,9 @@ impl Hosts {
     }
 }
 
-/// The commands that log out every login of `entry`, which removes it with the last: one
-/// `gea auth logout` per login, `` and ``-joined, each naming its host and login quoted for a
-/// shell.
+/// The commands that remove `entry`: one `gea auth logout` per login, `` and ``-joined, each
+/// naming its host and login quoted for a shell, the last login taking the entry with it; for an
+/// entry with no login, the one `gea auth logout --host` that removes it.
 fn logout_every_login(entry: &HostEntry) -> String {
     let host = shell_word(&crate::http::redact::typed(entry.name.as_str()));
     if entry.logins.is_empty() {
@@ -1499,6 +1499,34 @@ mod tests {
             "{said}"
         );
         assert!(said.ends_with("To keep '127.0.0.1:3000': `gea auth logout --host 0x7f.1:3000`"));
+    }
+
+    /// Bug this prevents: the advice to remove a saved name that no longer reads as a host
+    /// naming one `gea auth logout --host`, which logs out only the active login of an entry with
+    /// two and leaves the entry. Every login is named; an entry with none is removed by one.
+    #[test]
+    fn the_advice_for_a_name_that_is_not_a_host_logs_out_every_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let text = "[[hosts]]\nname = \"not a host\"\nurl = \"https://h\"\n\
+                    [[hosts.logins]]\nuser = \"ci bot\"\n[[hosts.logins]]\nuser = \"me\"\n\n\
+                    [[hosts]]\nname = \"no:host\"\nurl = \"https://g\"\n";
+        write_atomic(&path, text, Some(0o600)).unwrap();
+        let said: Vec<String> = Hosts::load_at(&path)
+            .unwrap()
+            .take_warnings()
+            .into_iter()
+            .map(|k| Error::new(k).to_string())
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].ends_with(
+                "Remove it with `gea auth logout --host 'not a host' --login 'ci bot'` and \
+                 `gea auth logout --host 'not a host' --login me`"
+            ),
+            "{said:?}"
+        );
+        assert!(said[1].ends_with("Remove it with `gea auth logout --host no:host`"), "{said:?}");
     }
 
     /// Bug this prevents: `active` written under another spelling of a saved host (by hand, or
