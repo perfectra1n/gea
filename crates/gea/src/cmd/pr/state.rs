@@ -75,16 +75,20 @@ pub struct ReopenArgs {
 
 pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
     let api = support::api(rt);
-    let plan = Plan::resolve(&[Named(args.pr.as_ref())], async |named: &Named<'_>| {
-        let found = common::find(rt, globals, &api, named.0).await?;
-        if found.pr.merged {
-            return Err(usage(format!(
-                "#{} is merged, so there is nothing to close",
-                found.pr.number
-            )));
-        }
-        Ok(found)
-    })
+    let plan = Plan::resolve(
+        &[Named(args.pr.as_ref())],
+        async |named: &Named<'_>| {
+            let found = common::find(rt, globals, &api, named.0).await?;
+            if found.pr.merged {
+                return Err(usage(format!(
+                    "#{} is merged, so there is nothing to close",
+                    found.pr.number
+                )));
+            }
+            Ok(found)
+        },
+        |found| found.pr.id,
+    )
     .await?;
     plan.run(async |found| {
         // The comment goes first, so a failure to close does not leave an explanation for
@@ -108,16 +112,20 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
 
 pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
     let api = support::api(rt);
-    let plan = Plan::resolve(&[Named(args.pr.as_ref())], async |named: &Named<'_>| {
-        let found = common::find(rt, globals, &api, named.0).await?;
-        if found.pr.merged {
-            return Err(usage(format!(
-                "#{} was merged, and a merged pull request cannot be reopened; open a new one",
-                found.pr.number
-            )));
-        }
-        Ok(found)
-    })
+    let plan = Plan::resolve(
+        &[Named(args.pr.as_ref())],
+        async |named: &Named<'_>| {
+            let found = common::find(rt, globals, &api, named.0).await?;
+            if found.pr.merged {
+                return Err(usage(format!(
+                    "#{} was merged, and a merged pull request cannot be reopened; open a new one",
+                    found.pr.number
+                )));
+            }
+            Ok(found)
+        },
+        |found| found.pr.id,
+    )
     .await?;
     plan.run(async |found| {
         patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
