@@ -262,10 +262,9 @@ pub fn write_bytes(
             Ok(n)
         }
         Dest::Stdout => {
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            let n = io::copy(body, &mut lock)?;
-            lock.flush()?;
+            let mut out = stdout();
+            let n = io::copy(body, &mut out)?;
+            out.flush()?;
             Ok(n)
         }
     }
@@ -292,6 +291,13 @@ pub fn stdout() -> Box<dyn Write> {
         return Box::new(buf);
     }
     Box::new(io::stdout())
+}
+
+/// The process's own standard output, bypassing [`stdout`]: for the dry-run report, which comes
+/// after the command and owns stdout in its JSON mode, and for the final flush in
+/// [`crate::exit`]. A command's output never goes here directly.
+pub fn process_stdout() -> io::StdoutLock<'static> {
+    io::stdout().lock()
 }
 
 /// A shared byte buffer standing in for standard output, so tests can read what a command wrote.
