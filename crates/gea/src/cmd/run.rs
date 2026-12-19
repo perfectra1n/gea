@@ -157,7 +157,7 @@ pub struct ViewArgs {
     /// Only this job: its id, or its name (an unambiguous part of it)
     #[arg(short = 'j', long, value_name = "JOB")]
     pub job: Option<JobRef>,
-    /// Exit non-zero when the run did not succeed
+    /// Exit non-zero when the run failed, was cancelled or timed out
     #[arg(long = "exit-status")]
     pub exit_status: bool,
     /// Open the run in a browser instead
@@ -212,7 +212,7 @@ pub struct WatchArgs {
     #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 3,
           value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub interval: u64,
-    /// Exit non-zero when the run did not succeed
+    /// Exit non-zero when the run failed, was cancelled or timed out
     #[arg(long = "exit-status")]
     pub exit_status: bool,
 }
@@ -453,7 +453,8 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 }
 
 /// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run that finished
-/// unsuccessfully, naming the `jobs` that failed. `jobs` may be empty when the caller did not
+/// failed (`failure`, `cancelled` or `timed_out`, as `gea ci` counts it), naming the `jobs` that
+/// failed. `jobs` may be empty when the caller did not
 /// fetch them; the advice then names the run alone.
 fn exit_status(
     wanted: bool,
@@ -461,8 +462,9 @@ fn exit_status(
     run: &ActionWorkflowRun,
     jobs: &[ActionWorkflowJob],
 ) -> Result<()> {
-    // Passing as `gea ci` counts it: a skipped run blocks nothing, so it is not a failure.
-    if !wanted || (run.run_status().is_finished() && run.conclusion().is_passing()) {
+    // Failed as `gea ci` counts it: only `failure`, `cancelled` or `timed_out`. A skipped or
+    // neutral run blocks nothing.
+    if !wanted || (run.run_status().is_finished() && !run.conclusion().is_failure()) {
         return Ok(());
     }
     if !run.run_status().is_finished() {
@@ -1415,18 +1417,32 @@ mod tests {
         };
         assert!(exit_status(true, &slug, &ok, &[]).is_ok());
 
-        // Bug this prevents: a skipped run failing `--exit-status` while `gea ci` counts the
-        // same run as passing.
-        let skipped = ActionWorkflowRun {
+        // Bug this prevents: a skipped or neutral run failing `--exit-status` while `gea ci`
+        // does not count the same run as failed. Both fail on exactly the same conclusions.
+        let ended = |conclusion: &str| ActionWorkflowRun {
             status: "completed".into(),
-            conclusion: "skipped".into(),
+            conclusion: conclusion.into(),
             ..Default::default()
         };
-        assert!(exit_status(true, &slug, &skipped, &[]).is_ok());
-        assert_eq!(
-            crate::cmd::ci::target::ci_state(&skipped),
-            crate::cmd::ci::target::CiState::Passed
-        );
+        for conclusion in ["success", "skipped", "neutral"] {
+            let run = ended(conclusion);
+            assert!(exit_status(true, &slug, &run, &[]).is_ok(), "{conclusion}");
+            assert_ne!(
+                crate::cmd::ci::target::ci_state(&run),
+                crate::cmd::ci::target::CiState::Failed,
+                "{conclusion}"
+            );
+        }
+        for conclusion in ["failure", "cancelled", "timed_out"] {
+            let run = ended(conclusion);
+            let err = exit_status(true, &slug, &run, &[]).unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{conclusion}: {err}");
+            assert_eq!(
+                crate::cmd::ci::target::ci_state(&run),
+                crate::cmd::ci::target::CiState::Failed,
+                "{conclusion}"
+            );
+        }
 
         let running = ActionWorkflowRun { status: "in_progress".into(), ..Default::default() };
         let err = exit_status(true, &slug, &running, &[]).unwrap_err();
