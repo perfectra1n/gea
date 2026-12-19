@@ -182,13 +182,19 @@ impl Runtime {
                     }
                     None => match StoredSigner::parse(t.expose()) {
                         // A login that signs its requests: build the signer now, so a missing
-                        // agent or an unreadable key is reported before any request.
-                        Some(stored) => {
-                            let signer = stored.signer(host.as_str(), env, || {
-                                crate::cmd::auth::common::key_passphrase(support::may_prompt())
-                            })?;
-                            (Auth::Signed(signer), source)
-                        }
+                        // agent or an unreadable key is reported before any request. Not fatal,
+                        // like a failed refresh above: a command that needs no credential (an
+                        // anonymous read, `nodeinfo`) still runs, and one that does gets the
+                        // server's 401 after the warning that says why nothing was signed.
+                        Some(stored) => match stored.signer(host.as_str(), env, || {
+                            crate::cmd::auth::common::key_passphrase(support::may_prompt())
+                        }) {
+                            Ok(signer) => (Auth::Signed(signer), source),
+                            Err(e) => {
+                                warnings.push(e);
+                                (Auth::None, None)
+                            }
+                        },
                         None => (Auth::token(t.expose()), source),
                     },
                 }

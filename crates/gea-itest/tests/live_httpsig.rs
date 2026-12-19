@@ -226,5 +226,11 @@ fn an_ssh_agent_key_signs_requests() {
     assert_eq!(me.json()["login"].as_str(), Some(name.as_str()));
 
     let _ = Command::new("ssh-agent").arg("-k").env("SSH_AGENT_PID", &pid).output();
+    // With the agent gone, a request that needs the login is refused by the server, after a
+    // warning that says why nothing was signed; one that needs no credential still runs.
+    let gone = gea(inst, &dir, &with_agent, &["api", "/user"]);
+    assert_eq!(gone.code, Some(4), "{}", gone.stderr);
+    gone.assert_says("ssh-agent");
+    gea(inst, &dir, &with_agent, &["api", "/version"]).assert_ok("gea api /version, unsigned");
     inst.api("DELETE", &format!("admin/users/{name}?purge=true"), None);
 }
