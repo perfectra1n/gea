@@ -48,11 +48,11 @@ use crate::global::GlobalOpts;
 #[derive(Debug, ClapArgs)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Sub,
+    pub command: Cmd,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Sub {
+pub enum Cmd {
     /// Create a pull request, with a branch or over AGit
     Create(create::Args),
     /// List pull requests
@@ -94,26 +94,26 @@ pub enum Sub {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    match &args.cmd {
-        Sub::Create(a) => create::run(globals, a),
-        Sub::List(a) => list::run(globals, a),
-        Sub::View(a) => view::run(globals, a),
-        Sub::Checkout(a) => checkout::run(globals, a),
-        Sub::Diff(a) => diff::run(globals, a),
-        Sub::Merge(a) => merge::run(globals, a),
-        Sub::Close(a) => state::run_close(globals, a),
-        Sub::Reopen(a) => state::run_reopen(globals, a),
-        Sub::Ready(a) => state::run_ready(globals, a),
-        Sub::Review(a) => review::run(globals, a),
-        Sub::Comment(a) => state::run_comment(globals, a),
-        Sub::Edit(a) => state::run_edit(globals, a),
-        Sub::Status(a) => checks::run_status(globals, a),
-        Sub::Checks(a) => checks::run(globals, a),
-        Sub::Files(a) => files::run(globals, a),
-        Sub::Threads(a) => threads::run_threads(globals, a),
-        Sub::Reply(a) => threads::run_reply(globals, a),
-        Sub::Resolve(a) => threads::run_resolve(globals, a),
-        Sub::Unresolve(a) => threads::run_unresolve(globals, a),
+    match &args.command {
+        Cmd::Create(a) => create::run(globals, a),
+        Cmd::List(a) => list::run(globals, a),
+        Cmd::View(a) => view::run(globals, a),
+        Cmd::Checkout(a) => checkout::run(globals, a),
+        Cmd::Diff(a) => diff::run(globals, a),
+        Cmd::Merge(a) => merge::run(globals, a),
+        Cmd::Close(a) => state::run_close(globals, a),
+        Cmd::Reopen(a) => state::run_reopen(globals, a),
+        Cmd::Ready(a) => state::run_ready(globals, a),
+        Cmd::Review(a) => review::run(globals, a),
+        Cmd::Comment(a) => state::run_comment(globals, a),
+        Cmd::Edit(a) => state::run_edit(globals, a),
+        Cmd::Status(a) => checks::run_status(globals, a),
+        Cmd::Checks(a) => checks::run(globals, a),
+        Cmd::Files(a) => files::run(globals, a),
+        Cmd::Threads(a) => threads::run_threads(globals, a),
+        Cmd::Reply(a) => threads::run_reply(globals, a),
+        Cmd::Resolve(a) => threads::run_resolve(globals, a),
+        Cmd::Unresolve(a) => threads::run_unresolve(globals, a),
     }
 }
 
