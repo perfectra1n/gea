@@ -1,0 +1,474 @@
+//! Instance settings: how to reach one Gitea instance, as opposed to how the user likes gea to
+//! behave.
+//!
+//! Preferences (`editor`, `pager`, `http_timeout`, …) live in `config.toml`, which is safe to
+//! paste into a bug report. These live on the host's entry in `hosts.toml`, beside its logins,
+//! because they describe the instance itself: the CA that signed its certificate, the client
+//! certificate it demands, headers an access proxy in front of it wants. Both kinds are edited
+//! with `gea config set KEY VALUE --host H`; [`InstanceKey`] names the ones that live here.
+//!
+//! # Checked when set, never when loaded
+//!
+//! A file path that no longer exists, or a header name a hand edit got wrong, must not lock the
+//! user out of `gea config unset`, which has to load `hosts.toml` to fix it. So deserializing
+//! accepts what it finds; `gea config set` refuses bad input; and building a connection
+//! ([`crate::http::Connection::resolve`]) reports a broken setting with the command that removes
+//! it.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::error::{Error, Result, usage};
+
+// ---------------------------------------------------------------------------- InstanceKey
+
+/// A setting stored on a host's entry in `hosts.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InstanceKey {
+    /// PEM CA certificate(s) trusted for this instance, on top of the system's.
+    CaFile,
+    /// PEM client certificate for an instance that requires one.
+    ClientCert,
+    /// Unencrypted PEM key for `client_cert`; without it the key is read from `client_cert`.
+    ClientKey,
+    /// Extra headers sent with every API and web request to this instance.
+    Headers,
+    /// Skip certificate verification for this instance.
+    Insecure,
+}
+
+impl InstanceKey {
+    /// Every instance key, in the order `config list` shows them.
+    pub const ALL: &'static [Self] =
+        &[Self::CaFile, Self::ClientCert, Self::ClientKey, Self::Headers, Self::Insecure];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CaFile => "ca_file",
+            Self::ClientCert => "client_cert",
+            Self::ClientKey => "client_key",
+            Self::Headers => "headers",
+            Self::Insecure => "insecure",
+        }
+    }
+
+    /// Whether the value is a path to a PEM file.
+    pub const fn is_pem(self) -> bool {
+        matches!(self, Self::CaFile | Self::ClientCert | Self::ClientKey)
+    }
+}
+
+impl fmt::Display for InstanceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InstanceKey {
+    type Err = ();
+
+    fn from_str(s: &str) -> std::result::Result<Self, ()> {
+        Self::ALL.iter().copied().find(|k| k.as_str() == s.trim()).ok_or(())
+    }
+}
+
+// ---------------------------------------------------------------------------- settings
+
+/// How to reach one instance: stored on its [`super::HostEntry`], edited with
+/// `gea config set KEY VALUE --host H`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PemPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PemPath>,
+    /// Without it, the key is read from `client_cert` (one PEM holding both).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PemPath>,
+    #[serde(default, skip_serializing_if = "Insecure::is_verify")]
+    pub insecure: Insecure,
+    #[serde(default, skip_serializing_if = "Headers::is_empty")]
+    pub headers: Headers,
+}
+
+impl InstanceSettings {
+    /// Whether nothing is set.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// `key`'s value as `config get` prints it, or `None` when unset. Header values never
+    /// appear: a literal prints as `<set>`, an environment reference as `$NAME`.
+    pub fn display(&self, key: InstanceKey) -> Option<String> {
+        let path = |p: &Option<PemPath>| p.as_ref().map(|p| p.as_path().display().to_string());
+        match key {
+            InstanceKey::CaFile => path(&self.ca_file),
+            InstanceKey::ClientCert => path(&self.client_cert),
+            InstanceKey::ClientKey => path(&self.client_key),
+            InstanceKey::Insecure => {
+                (!self.insecure.is_verify()).then(|| self.insecure.to_string())
+            }
+            InstanceKey::Headers => (!self.headers.is_empty()).then(|| {
+                self.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
+            }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- PemPath
+
+/// An absolute path to a PEM file. Resolved and checked readable when set; never checked when
+/// loaded (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PemPath(PathBuf);
+
+impl PemPath {
+    /// `input` made absolute against `cwd` (the shell's directory, not `--cwd`: it is a file
+    /// the user named), and checked to be a readable file.
+    pub fn resolve(input: &Path, cwd: &Path) -> Result<Self> {
+        let path = if input.is_absolute() { input.to_owned() } else { cwd.join(input) };
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => Ok(Self(path)),
+            Ok(_) => Err(usage(format!("{} is not a file", path.display()))),
+            Err(e) => Err(usage(format!("cannot read {}: {e}", path.display()))),
+        }
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+// ---------------------------------------------------------------------------- Insecure
+
+/// Whether certificate checks are skipped for this instance. Stored as `insecure = true`;
+/// typed so no call site compares a bool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum Insecure {
+    #[default]
+    Verify,
+    SkipVerification,
+}
+
+impl Insecure {
+    pub fn is_verify(&self) -> bool {
+        matches!(self, Self::Verify)
+    }
+}
+
+impl From<bool> for Insecure {
+    fn from(skip: bool) -> Self {
+        if skip { Self::SkipVerification } else { Self::Verify }
+    }
+}
+
+impl From<Insecure> for bool {
+    fn from(i: Insecure) -> Self {
+        matches!(i, Insecure::SkipVerification)
+    }
+}
+
+impl fmt::Display for Insecure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if bool::from(*self) { "true" } else { "false" })
+    }
+}
+
+impl FromStr for Insecure {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(Self::SkipVerification),
+            "false" => Ok(Self::Verify),
+            _ => Err(usage(format!(
+                "{s:?} is not a valid value for insecure; expected true or false"
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- headers
+
+/// Header names gea sets itself, or that would break a contract it depends on. Matched
+/// case-insensitively; a trailing `*` is a prefix.
+const RESERVED: &[(&str, &str)] = &[
+    ("authorization", "gea sets it from your login; a header here would replace it"),
+    ("cookie", "gea sets it from your web session; a header here would replace it"),
+    ("sudo", "gea sets it from --sudo"),
+    ("x-gitea-otp", "gea sets it from --otp"),
+    ("host", "it is derived from the instance URL"),
+    ("content-type", "it is set per request from the body"),
+    ("content-length", "it is set per request from the body"),
+    ("origin", "the web client's cross-origin checks depend on it"),
+    ("sec-fetch-*", "the web client's cross-origin checks depend on it"),
+    ("signature", "gea sets it when it signs requests with an SSH key"),
+    ("digest", "gea sets it when it signs requests with an SSH key"),
+];
+
+/// A lowercase HTTP header name. [`FromStr`] refuses an invalid or reserved name; a stored one
+/// is taken as found (see the module docs) and checked again by [`HeaderKey::check`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeaderKey(String);
+
+impl HeaderKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Why this name may not be configured, or `Ok` when it may.
+    pub fn check(&self) -> Result<()> {
+        if http::HeaderName::from_bytes(self.0.as_bytes()).is_err() {
+            return Err(usage(format!("{:?} is not a valid HTTP header name", self.0)));
+        }
+        let reserved = RESERVED.iter().find(|(name, _)| match name.strip_suffix('*') {
+            Some(prefix) => self.0.starts_with(prefix),
+            None => self.0 == *name,
+        });
+        match reserved {
+            Some((_, why)) => Err(usage(format!("{} cannot be configured: {why}", self.0))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for HeaderKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for HeaderKey {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let name = s.trim();
+        if name.is_empty() {
+            return Err(usage("a header needs a name: \"Name: value\""));
+        }
+        let key = Self(name.to_ascii_lowercase());
+        key.check()?;
+        Ok(key)
+    }
+}
+
+impl Serialize for HeaderKey {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for HeaderKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(Self(String::deserialize(d)?.trim().to_ascii_lowercase()))
+    }
+}
+
+/// An environment variable's name: `[A-Za-z_][A-Za-z0-9_]*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvVarName(String);
+
+impl EnvVarName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let mut chars = s.chars();
+        let first = chars.next()?;
+        let ok = (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        ok.then(|| Self(s.to_owned()))
+    }
+}
+
+/// A header's configured value: literal text, or `$NAME` / `${NAME}`, read from the
+/// environment each run so the secret itself need not be stored.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HeaderValueSpec {
+    Literal(String),
+    Env(EnvVarName),
+}
+
+impl HeaderValueSpec {
+    fn parse(text: &str) -> Self {
+        let name = text
+            .strip_prefix("${")
+            .and_then(|r| r.strip_suffix('}'))
+            .or_else(|| text.strip_prefix('$'))
+            .and_then(EnvVarName::parse);
+        match name {
+            Some(name) => Self::Env(name),
+            None => Self::Literal(text.to_owned()),
+        }
+    }
+
+    /// The text stored in `hosts.toml`.
+    fn stored(&self) -> String {
+        match self {
+            Self::Literal(v) => v.clone(),
+            Self::Env(name) => format!("${}", name.as_str()),
+        }
+    }
+}
+
+impl fmt::Display for HeaderValueSpec {
+    /// Never the value: `<set>` for a literal, `$NAME` for a reference.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(_) => f.write_str("<set>"),
+            Self::Env(name) => write!(f, "${}", name.as_str()),
+        }
+    }
+}
+
+impl fmt::Debug for HeaderValueSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl Serialize for HeaderValueSpec {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.stored())
+    }
+}
+
+impl<'de> Deserialize<'de> for HeaderValueSpec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(Self::parse(&String::deserialize(d)?))
+    }
+}
+
+/// `"Name: value"` as typed on the command line or in `config set headers`; `"Name:"` removes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderSpec {
+    pub key: HeaderKey,
+    pub value: Option<HeaderValueSpec>,
+}
+
+impl FromStr for HeaderSpec {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let Some((name, value)) = s.split_once(':') else {
+            return Err(usage(format!(
+                "{s:?} is not a header; write \"Name: value\", or \"Name:\" to remove one"
+            )));
+        };
+        let key: HeaderKey = name.parse()?;
+        let value = value.trim();
+        if value.contains(['\r', '\n']) {
+            return Err(usage(format!("the value for {key} contains a line break")));
+        }
+        let value = (!value.is_empty()).then(|| HeaderValueSpec::parse(value));
+        Ok(Self { key, value })
+    }
+}
+
+/// `[hosts.headers]`: name to value, sent with every API and web request to the instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Headers(BTreeMap<HeaderKey, HeaderValueSpec>);
+
+impl Headers {
+    /// Adds or replaces one header, or removes it when the spec has no value. Returns whether
+    /// anything changed.
+    pub fn set(&mut self, spec: HeaderSpec) -> bool {
+        match spec.value {
+            Some(v) => self.0.insert(spec.key, v.clone()).as_ref() != Some(&v),
+            None => self.0.remove(&spec.key).is_some(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&HeaderKey, &HeaderValueSpec)> {
+        self.0.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_header_names_are_refused() {
+        for name in [
+            "Authorization",
+            "cookie",
+            "Sudo",
+            "X-Gitea-OTP",
+            "Host",
+            "Content-Type",
+            "content-length",
+            "Origin",
+            "Sec-Fetch-Site",
+            "Signature",
+            "Digest",
+        ] {
+            let e = format!("{name}: x").parse::<HeaderSpec>().unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{name}");
+            assert!(e.to_string().contains("cannot be configured"), "{name}: {e}");
+        }
+        assert!(
+            "Authorization: x".parse::<HeaderSpec>().unwrap_err().to_string().contains("login")
+        );
+        assert!("CF-Access-Client-Id: abc".parse::<HeaderSpec>().is_ok());
+        assert!("bad name: x".parse::<HeaderSpec>().is_err());
+        assert!(": x".parse::<HeaderSpec>().is_err());
+        assert!("no colon".parse::<HeaderSpec>().is_err());
+    }
+
+    #[test]
+    fn a_dollar_value_is_an_env_reference_and_a_bare_colon_removes() {
+        let spec: HeaderSpec = "X-A: $SECRET_A".parse().unwrap();
+        assert_eq!(spec.key.as_str(), "x-a");
+        assert_eq!(spec.value, Some(HeaderValueSpec::Env(EnvVarName("SECRET_A".into()))));
+        let spec: HeaderSpec = "X-A: ${B}".parse().unwrap();
+        assert_eq!(spec.value, Some(HeaderValueSpec::Env(EnvVarName("B".into()))));
+        let spec: HeaderSpec = "X-A: $not valid".parse().unwrap();
+        assert_eq!(spec.value, Some(HeaderValueSpec::Literal("$not valid".into())));
+
+        let mut headers = Headers::default();
+        assert!(headers.set("X-A: one: two".parse().unwrap()));
+        assert_eq!(headers.iter().next().map(|(_, v)| v.stored()), Some("one: two".into()));
+        assert!(!headers.set("X-A: one: two".parse().unwrap()), "unchanged");
+        assert!(headers.set("x-a:".parse().unwrap()));
+        assert!(headers.is_empty());
+        assert!(!headers.set("x-a:".parse().unwrap()), "nothing to remove");
+    }
+
+    /// Bug this prevents: a header's secret value reaching `config get`, `--debug` or a panic.
+    #[test]
+    fn header_values_never_print() {
+        let mut s = InstanceSettings::default();
+        s.headers.set("X-Secret: hunter2".parse().unwrap());
+        s.headers.set("X-Ref: $TOKEN_VAR".parse().unwrap());
+        let shown = s.display(InstanceKey::Headers).unwrap();
+        assert_eq!(shown, "x-ref: $TOKEN_VAR\nx-secret: <set>");
+        assert!(!format!("{s:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn insecure_reads_true_and_false_only() {
+        assert_eq!("true".parse::<Insecure>().unwrap(), Insecure::SkipVerification);
+        assert_eq!("FALSE".parse::<Insecure>().unwrap(), Insecure::Verify);
+        assert_eq!("yes".parse::<Insecure>().unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn instance_keys_round_trip_their_names() {
+        for k in InstanceKey::ALL {
+            assert_eq!(k.as_str().parse::<InstanceKey>(), Ok(*k));
+        }
+    }
+}

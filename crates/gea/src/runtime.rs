@@ -45,7 +45,8 @@ use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_r
 use gitea_core::dry_run::DryRunGit;
 use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use gitea_core::http::{
-    Auth, Client, ClientBuilder, Credentials as HttpCredentials, RetryPolicy, TlsPolicy, WaitNotice,
+    Auth, Client, ClientBuilder, Connection, ConnectionSpec, Credentials as HttpCredentials,
+    InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use gitea_core::oauth::StoredOauth;
 use gitea_core::web::{WebClient, WebCredential};
@@ -77,12 +78,11 @@ pub struct Runtime {
     /// `git` in `--cwd` or the current directory, behind [`DryRunGit`] during a dry run.
     git: Box<dyn GitCtx>,
     debug: bool,
-    /// Certificate verification for every client this invocation builds — the API client
-    /// above and each [`Runtime::web_client`] — so one flag governs both.
-    tls: TlsPolicy,
-    /// The instance roots git skips certificate checks for, shared by every `GitCli` this
-    /// runtime hands out; empty unless `--insecure-skip-tls-verify`. See
-    /// [`Runtime::learn_instance_root`].
+    /// How every client this invocation builds reaches the instance — the API client above and
+    /// each [`Runtime::web_client`] — so one set of host settings and flags governs both.
+    connection: Connection,
+    /// The instance roots git applies the connection's TLS settings to, shared by every `GitCli`
+    /// this runtime hands out; empty when there are none. See [`Runtime::learn_instance_root`].
     trusted: TrustedRoots,
     /// Pre-filled by [`Runtime::new`] when resolution succeeded — it had to resolve the
     /// repository to know which host to build the client for — and resolved on first use
@@ -102,8 +102,6 @@ impl Runtime {
         let color = exit::color();
         let mut warnings: Vec<Error> = Vec::new();
 
-        let tls = tls_policy(globals);
-
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         warnings.extend(hosts.take_warnings().into_iter().map(Error::new));
@@ -113,6 +111,8 @@ impl Runtime {
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
         let (host, resolved) = locate(globals, &mut hosts, &resolver, env)?;
+        // Before any request, the OAuth refresh's included: it reaches the instance too.
+        let conn = connection(globals, &config, hosts.get(&host))?;
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `gea api version` needs no credential, and a 401 from the server carries a
@@ -158,7 +158,7 @@ impl Runtime {
                                     ) =>
                             {
                                 match oauth_refresh::refresh_blocking(
-                                    &stored, &mut hosts, &host, l, &mut creds, url, tls,
+                                    &stored, &mut hosts, &host, l, &mut creds, url, &conn,
                                 ) {
                                     Ok(fresh) => Some(fresh),
                                     // Not fatal. The command proceeds with whatever life the
@@ -192,7 +192,7 @@ impl Runtime {
         }
 
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let mut builder = client_builder(&entry.url, http_creds, tls)
+        let mut builder = client_builder(&entry.url, http_creds, &conn)
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
@@ -210,13 +210,9 @@ impl Runtime {
             builder = builder.login(l.clone());
         }
         let client = builder.build()?;
-        // Only now is the instance known, and git's TLS relaxation is scoped to its root; the
+        // Only now is the instance known, and git's TLS settings are scoped to its root; the
         // ROOT_URL root joins the same shared set once a repository from the API reveals it.
-        let trusted = if tls == TlsPolicy::AcceptInvalidCerts {
-            TrustedRoots::for_instance(client.web_base())
-        } else {
-            TrustedRoots::default()
-        };
+        let trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
@@ -232,7 +228,7 @@ impl Runtime {
             term,
             git,
             debug: globals.debug,
-            tls,
+            connection: conn,
             trusted,
             repo: seeded(resolved),
         };
@@ -254,6 +250,11 @@ impl Runtime {
             if let Some(ctx) = rt.repo.get() {
                 rt.trace(&format!("repo {} via {}", ctx.slug, ctx.source));
             }
+            // Names only: the values are secrets as often as not.
+            let names: Vec<&str> = rt.connection.header_names().map(|n| n.as_str()).collect();
+            if !names.is_empty() {
+                rt.trace(&format!("headers sent to {}: {}", rt.host, names.join(", ")));
+            }
         }
         Ok(rt)
     }
@@ -262,10 +263,10 @@ impl Runtime {
         &self.client
     }
 
-    /// The TLS policy every client of this invocation is built with. A command that builds a
-    /// second client — with a different credential, say — passes this to [`client_builder`].
-    pub fn tls(&self) -> TlsPolicy {
-        self.tls
+    /// How every client of this invocation reaches the instance. A command that builds a second
+    /// client — with a different credential, say — passes this to [`client_builder`].
+    pub fn connection(&self) -> &Connection {
+        &self.connection
     }
 
     pub fn config(&self) -> &Config {
@@ -303,11 +304,12 @@ impl Runtime {
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that git
     /// reaches repositories by the address the instance names them with — which can differ from
-    /// the configured one — under `--insecure-skip-tls-verify`. A no-op without the flag. Call it
-    /// with the first repository a command gets from the API, before running git.
+    /// the configured one — under the same TLS settings (certificate checks, CA, client
+    /// certificate). A no-op when there are none. Call it with the first repository a command
+    /// gets from the API, before running git.
     ///
-    /// No new trust: the repository came over the API connection the flag already stopped
-    /// verifying. See [`TrustedRoots`].
+    /// No new trust: the repository came over the API connection those settings were used for.
+    /// See [`TrustedRoots`].
     pub fn learn_instance_root(&self, repo: &gitea_model::Repository) {
         self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
     }
@@ -353,7 +355,7 @@ impl Runtime {
     pub fn web_client(&self) -> Result<WebClient> {
         let entry =
             self.hosts.get(&self.host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        web_client(&entry.url, self.tls)
+        web_client(&entry.url, &self.connection)
     }
 
     /// The login `gea web` stores and looks up its session under. Web credentials are
@@ -681,40 +683,70 @@ pub fn diagnostic_color() -> render::Color {
     exit::color()
 }
 
-/// `--insecure-skip-tls-verify` as a policy, warning on stderr the first time it turns
-/// verification off.
+/// How to reach `entry`'s instance: its settings in `hosts.toml` (`ca_file`, `client_cert`,
+/// `client_key`, `headers`, `insecure`), `http_timeout` from `config.toml`, and
+/// `--insecure-skip-tls-verify`, which outranks `insecure`. `None` is a host with no entry
+/// (`nodeinfo` against an unconfigured URL), which gets only the flag.
 ///
-/// The flag is the only way to turn verification off; nothing in the configuration or the
-/// environment does it implicitly. Every client gea builds for a Gitea instance takes its policy
-/// from here — the API and web clients and the git subprocesses, through [`Runtime::new`] and
+/// The one constructor. Every client gea builds for a Gitea instance takes its connection from
+/// here — the API and web clients and the git subprocesses, through [`Runtime::new`] and
 /// [`Runtime::git_in`], or directly for the commands that run before a runtime can exist (`auth
-/// login`, `auth status`, `nodeinfo` against an unconfigured host) — so the flag is never
-/// accepted and then silently ignored by one of them. The warning is printed once per process
-/// however many of them ask.
+/// login`, `auth status`, `nodeinfo` against an unconfigured host) — so a setting is never
+/// accepted and then silently ignored by one of them. Built per host: `auth status` checks every
+/// configured host in one process, and one host's certificate and headers must not reach another.
+///
+/// Turning certificate checks off warns on stderr, once per process for each place that did it
+/// (the flag, or a host's setting), however many clients ask. A header whose `$NAME` is unset is
+/// dropped with a warning.
 ///
 /// The one exception is `gea upgrade`, which talks to GitHub rather than to an instance and
 /// always verifies; it says so when given the flag.
-pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    if globals.insecure_skip_tls_verify {
-        WARNED.call_once(|| {
-            exit::warn(&Error::new(ErrorKind::TlsVerificationDisabled), exit::color())
-        });
-        TlsPolicy::AcceptInvalidCerts
-    } else {
-        TlsPolicy::Verify
+pub fn connection(
+    globals: &GlobalOpts,
+    config: &Config,
+    entry: Option<&HostEntry>,
+) -> Result<Connection> {
+    let host = entry.map(|e| &e.name);
+    let spec = ConnectionSpec {
+        host,
+        flag_insecure: globals.insecure_skip_tls_verify,
+        settings: entry.map(|e| &e.settings),
+        timeout: config.http_timeout(host.map(HostKey::as_str)),
+    };
+    let (conn, warnings) = Connection::resolve(spec, SYS_ENV)?;
+    for w in warnings {
+        exit::warn(&Error::new(ErrorKind::from(w)), exit::color());
+    }
+    if let TlsPolicy::AcceptInvalidCerts(source) = conn.tls() {
+        warn_insecure_once(source);
+    }
+    Ok(conn)
+}
+
+/// The certificate-checks-off warning, once per process per [`InsecureSource`].
+fn warn_insecure_once(source: &InsecureSource) {
+    if first_sight(source) {
+        let kind = ErrorKind::TlsVerificationDisabled { source: source.clone() };
+        exit::warn(&Error::new(kind), exit::color());
     }
 }
 
-/// An API client builder with gea's user agent and `tls`, and during a dry run the session's
+/// Whether this process has not yet warned about `source`, recording that it now has.
+fn first_sight(source: &InsecureSource) -> bool {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<InsecureSource>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(source.clone())
+}
+
+/// An API client builder with gea's user agent and `conn`, and during a dry run the session's
 /// log, so that no client a command makes can send a write under `--dry-run`. The one place a
 /// [`Client`] for a command starts.
 pub fn client_builder(
     url: &str,
     creds: impl Into<HttpCredentials>,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> ClientBuilder {
-    let builder = upkeep_client_builder(url, creds, tls);
+    let builder = upkeep_client_builder(url, creds, conn);
     match crate::session::dry_run() {
         Some(dry_run) => builder.dry_run(dry_run.log()),
         None => builder,
@@ -727,16 +759,14 @@ pub fn client_builder(
 pub fn upkeep_client_builder(
     url: &str,
     creds: impl Into<HttpCredentials>,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> ClientBuilder {
-    Client::builder(url, creds)
-        .user_agent(user_agent())
-        .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
+    Client::builder(url, creds).user_agent(user_agent()).connection(conn.clone())
 }
 
-/// A web-route client with gea's user agent and `tls`. The one place a [`WebClient`] starts.
-pub fn web_client(url: &str, tls: TlsPolicy) -> Result<WebClient> {
-    WebClient::with_tls(url, &user_agent(), tls)
+/// A web-route client with gea's user agent and `conn`. The one place a [`WebClient`] starts.
+pub fn web_client(url: &str, conn: &Connection) -> Result<WebClient> {
+    WebClient::with_connection(url, &user_agent(), conn)
 }
 
 /// A test seam: whole porcelain commands, run in-process against a fake transport.
@@ -827,11 +857,12 @@ pub mod testing {
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let client = client_builder(BASE, Credentials::new(Auth::token("t")), TlsPolicy::Verify)
-            .transport(seam.transport)
-            .retry(RetryPolicy::none())
-            .probe_404(false)
-            .build()?;
+        let client =
+            client_builder(BASE, Credentials::new(Auth::token("t")), &Connection::default())
+                .transport(seam.transport)
+                .retry(RetryPolicy::none())
+                .probe_404(false)
+                .build()?;
         let git: Box<dyn GitCtx> = match crate::session::dry_run() {
             Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
             None => Box::new((seam.git)()),
@@ -847,7 +878,7 @@ pub mod testing {
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git,
             debug: false,
-            tls: TlsPolicy::Verify,
+            connection: Connection::default(),
             trusted: TrustedRoots::default(),
             repo: OnceCell::new(),
         })
@@ -967,11 +998,103 @@ mod tests {
         crate::session::begin(&GlobalOpts::default());
     }
 
+    fn config() -> Config {
+        Config::empty_at(Path::new("/nonexistent/gea-test"))
+    }
+
     #[test]
-    fn tls_verification_is_off_only_when_the_flag_is_given() {
-        assert_eq!(tls_policy(&GlobalOpts::default()), TlsPolicy::Verify);
+    fn tls_verification_is_off_only_when_the_flag_or_the_setting_says() {
+        let plain = HostEntry::from_input("git.example.org").unwrap();
+        let conn = connection(&GlobalOpts::default(), &config(), Some(&plain)).unwrap();
+        assert_eq!(conn.tls(), &TlsPolicy::Verify);
         let g = GlobalOpts { insecure_skip_tls_verify: true, ..GlobalOpts::default() };
-        assert_eq!(tls_policy(&g), TlsPolicy::AcceptInvalidCerts);
+        let conn = connection(&g, &config(), None).unwrap();
+        assert_eq!(conn.tls(), &TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag));
+
+        let mut entry = HostEntry::from_input("git.example.org").unwrap();
+        entry.settings.insecure = gitea_core::config::Insecure::SkipVerification;
+        let conn = connection(&GlobalOpts::default(), &config(), Some(&entry)).unwrap();
+        assert_eq!(
+            conn.tls(),
+            &TlsPolicy::AcceptInvalidCerts(InsecureSource::Setting { host: entry.name.clone() })
+        );
+    }
+
+    /// Bug this prevents: a client built beside the seam, which then ignores the host's CA,
+    /// client certificate, headers and stall timeout. Test modules may build their own (over a
+    /// fake transport); shipping code goes through `client_builder`, `upkeep_client_builder` or
+    /// `web_client`. `gea upgrade` is the one exception: it talks to GitHub, not an instance.
+    #[test]
+    fn no_client_is_built_outside_the_runtime_seam() {
+        const OWNERS: &[&str] = &["runtime.rs", "cmd/support/testing.rs", "cmd/upgrade/mod.rs"];
+        const BUILDERS: &[&str] = &[
+            "Client::builder(",
+            "WebClient::with_",
+            "WebClient::new(",
+            "ReqwestTransport::",
+            "reqwest::Client::builder",
+            "danger_accept_invalid_certs",
+        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                if !rel.ends_with(".rs") || OWNERS.contains(&rel.as_str()) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                // Unit tests build clients over fake transports; only shipping code counts.
+                let shipping = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                for (n, line) in shipping.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    if BUILDERS.iter().any(|b| code.contains(b)) {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "build clients through runtime::client_builder:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Bug this prevents: one connection built from the active host and reused, so host A's
+    /// client certificate and headers reach host B (`auth status` checks every host in one
+    /// process).
+    #[test]
+    fn each_host_gets_its_own_connection() {
+        let mut a = HostEntry::from_input("a.example").unwrap();
+        a.settings.headers.set("X-A: 1".parse().unwrap());
+        let mut b = HostEntry::from_input("b.example").unwrap();
+        b.settings.headers.set("X-B: 2".parse().unwrap());
+        let names = |e: &HostEntry| -> Vec<String> {
+            let conn = connection(&GlobalOpts::default(), &config(), Some(e)).unwrap();
+            conn.header_names().map(ToString::to_string).collect()
+        };
+        assert_eq!(names(&a), ["x-a"]);
+        assert_eq!(names(&b), ["x-b"]);
+    }
+
+    /// Bug this prevents: the warning repeated for every client a command builds, or a second
+    /// source (a host's setting after the flag) swallowed because something already warned.
+    #[test]
+    fn the_tls_warning_names_the_host_setting_once() {
+        let setting = InsecureSource::Setting { host: HostKey::parse("once.example").unwrap() };
+        assert!(first_sight(&setting));
+        assert!(!first_sight(&setting));
+        let other = InsecureSource::Setting { host: HostKey::parse("twice.example").unwrap() };
+        assert!(first_sight(&other));
+        let rendered = render::headline(&ErrorKind::TlsVerificationDisabled { source: setting });
+        assert!(rendered.contains("once.example"), "{rendered}");
     }
 
     #[test]

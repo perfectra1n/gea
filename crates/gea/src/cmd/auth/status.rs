@@ -15,7 +15,7 @@ use clap::Args as ClapArgs;
 use gitea_core::config::secrets::CredentialStore;
 use gitea_core::config::{HostEntry, HostKey};
 use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
-use gitea_core::http::{Client, TlsPolicy};
+use gitea_core::http::Client;
 use serde_json::{Value, json};
 
 use super::common::{self, Setup};
@@ -169,7 +169,6 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     };
 
     let mut setup = Setup::load()?;
-    let tls = crate::runtime::tls_policy(globals);
 
     let selected: Vec<HostKey> = match globals.host.as_deref() {
         Some(h) => vec![setup.hosts.resolve_host(Some(h), common::env())?],
@@ -192,7 +191,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // order-sensitive, and neither touches the network, so there is nothing here to overlap.
     let mut pending: Vec<Pending> = Vec::new();
     for key in &selected {
-        pending.extend(plan_host(&mut setup, key, globals.login.as_deref(), tls));
+        pending.extend(plan_host(&mut setup, key, globals));
     }
 
     // Phase 2, concurrent. This is the only part that talks to a server, and it is the one loop in
@@ -330,12 +329,34 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
         .await
 }
 
+/// The host's connection error once more, for each of its logins' rows. `Error` is not `Clone`;
+/// the one error building a connection raises is rebuilt in full, anything else as its headline.
+fn again(e: &Error) -> Error {
+    match e.kind() {
+        ErrorKind::ConnectionSetting { host, key, path, reason } => {
+            Error::new(ErrorKind::ConnectionSetting {
+                host: host.clone(),
+                key: *key,
+                path: path.clone(),
+                reason: reason.clone(),
+            })
+        }
+        other => crate::cmd::support::usage(render::headline(other)),
+    }
+}
+
 /// Every login on one host, resolved down to "which client would check this row".
 ///
 /// Synchronous on purpose — see the phase-1 comment in [`run`]. The network call this used to make
 /// inline is now the `check` field, handed to [`check_all`].
-fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolicy) -> Vec<Pending> {
+///
+/// Each host gets its own connection, built from its own settings: one host's CA, client
+/// certificate and headers must never reach another.
+fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pending> {
+    let only = globals.login.as_deref();
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
+    // An error here — a CA file that went missing — fails this host's rows, not the others'.
+    let conn = crate::runtime::connection(globals, &setup.config, Some(entry));
     let url = entry.url.clone();
     let active_login = entry.active_login.clone();
     // An `active` naming an instance saved twice marks no host: that refusal is said by every
@@ -391,8 +412,12 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolic
                 let session = credential.session();
                 let kind = Some(if session.is_some() { "oauth2" } else { "pat" });
                 let expires_at = session.map(|s| s.expires_at.to_string());
-                let check = HostEntry::from_input(&url)
-                    .and_then(|e| common::client_for_kind(&e, &credential, source.clone(), tls));
+                let check = match &conn {
+                    Ok(conn) => HostEntry::from_input(&url).and_then(|e| {
+                        common::client_for_kind(&e, &credential, source.clone(), conn)
+                    }),
+                    Err(e) => Err(again(e)),
+                };
                 (Some(source), kind, expires_at, check)
             }
         };

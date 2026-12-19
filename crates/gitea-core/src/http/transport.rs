@@ -62,6 +62,7 @@ use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderMap, Method, StatusCode};
 
+use super::connection::{Connection, TlsPolicy};
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
 use crate::config::hosts;
@@ -267,36 +268,6 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
 
 // ---------------------------------------------------------------------------------- reqwest
 
-/// Whether the production transport verifies TLS certificates.
-///
-/// # Why this exists at all
-///
-/// The honest answer to a self-signed certificate is to put the instance's CA in the operating
-/// system trust store, which `reqwest` is configured to read (`rustls-native-certs`), and that
-/// stays the advice. But "I am standing up a Gitea instance on my laptop behind a certificate
-/// I generated ten seconds ago" is a real first-five-minutes experience, and a client that
-/// cannot be talked into connecting sends people to `curl` — or, worse, to a build with
-/// verification hard-wired off.
-///
-/// # Why it is not a `bool`
-///
-/// Two reasons, both about the call site. A named variant is greppable: `AcceptInvalidCerts`
-/// appears in a diff and in a search; `true` does not. And it removes the class of bug where
-/// the meaning of the flag is inverted — `new(ua, false)` reads as "not dangerous" to one
-/// author and "do not verify" to the next.
-///
-/// This disables verification **entirely**, including hostname checking: anything on the path
-/// can read the token. It is never a default and never inferred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum TlsPolicy {
-    /// Verify certificates against the OS trust store. Always the default.
-    #[default]
-    Verify,
-    /// Accept any certificate, valid or not. See the warning above.
-    AcceptInvalidCerts,
-}
-
 /// The instance a [`ReqwestTransport`] sends credentials to, which decides what a redirect it
 /// follows may carry: everything within the instance, nothing of gea's beyond it. See the
 /// module documentation.
@@ -364,6 +335,9 @@ impl InstanceScope {
 pub struct ReqwestTransport {
     inner: reqwest::Client,
     redirects: Redirects,
+    /// Whether a client certificate is configured, so a handshake the server refused for want
+    /// of one can say how to configure it.
+    has_identity: bool,
 }
 
 /// Who follows a redirect.
@@ -390,46 +364,48 @@ impl ReqwestTransport {
     /// repository migration legitimately runs for minutes. Per-request deadlines are set by the
     /// caller through [`HttpRequest::timeout`].
     pub fn new(user_agent: &str) -> Result<Self> {
-        Self::with_tls(user_agent, TlsPolicy::Verify)
+        Self::with_connection(user_agent, &Connection::default())
     }
 
-    /// As [`ReqwestTransport::new`], with an explicit TLS verification policy.
-    ///
-    /// Separate from `new` so that turning verification off is a thing a reader of the call site
-    /// can *see*. A boolean parameter on `new` would put `false` at every ordinary call site and
-    /// make the dangerous case the one that looks like a typo.
+    /// As [`ReqwestTransport::new`], reaching the instance as `conn` says: its certificate
+    /// checks, extra roots, client certificate and stall timeout.
     ///
     /// Redirects are followed by this transport, not by reqwest; see the module documentation.
     ///
     /// Without an [`InstanceScope`], the instance is whatever origin a request starts on; a
     /// client that knows its instance builds with [`ReqwestTransport::for_instance`].
-    pub fn with_tls(user_agent: &str, tls: TlsPolicy) -> Result<Self> {
-        Self::build(user_agent, tls, None)
+    pub fn with_connection(user_agent: &str, conn: &Connection) -> Result<Self> {
+        Self::build(user_agent, conn, None)
     }
 
-    /// As [`ReqwestTransport::with_tls`], for the instance `scope` describes: a redirect that
-    /// leaves it carries nothing of gea's, and a request is followed off it only without a
+    /// As [`ReqwestTransport::with_connection`], for the instance `scope` describes: a redirect
+    /// that leaves it carries nothing of gea's, and a request is followed off it only without a
     /// body. What [`Client`](crate::http::Client) builds when it is not given a transport.
-    pub fn for_instance(user_agent: &str, tls: TlsPolicy, scope: InstanceScope) -> Result<Self> {
-        Self::build(user_agent, tls, Some(scope))
+    pub fn for_instance(user_agent: &str, conn: &Connection, scope: InstanceScope) -> Result<Self> {
+        Self::build(user_agent, conn, Some(scope))
     }
 
-    fn build(user_agent: &str, tls: TlsPolicy, scope: Option<InstanceScope>) -> Result<Self> {
-        let inner = reqwest::Client::builder()
+    fn build(user_agent: &str, conn: &Connection, scope: Option<InstanceScope>) -> Result<Self> {
+        let builder = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(30))
-            .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let inner = conn
+            .configure(builder)
             .build()
             .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
-        Ok(Self { inner, redirects: Redirects::Followed(tls, scope) })
+        Ok(Self {
+            inner,
+            redirects: Redirects::Followed(conn.tls().clone(), scope),
+            has_identity: conn.has_identity(),
+        })
     }
 
     /// A transport over a client built elsewhere. Redirects are that client's business: this
     /// transport follows none itself, so a client built with `Policy::none()` sees every `3xx`.
     pub fn from_client(inner: reqwest::Client) -> Self {
-        Self { inner, redirects: Redirects::ByClient }
+        Self { inner, redirects: Redirects::ByClient, has_identity: false }
     }
 
     /// Send `req` once, as it is.
@@ -455,14 +431,14 @@ impl ReqwestTransport {
                 rb.multipart(multipart::build_form(&parts, &progress).await?)
             }
         };
-        rb.send().await.map_err(|e| classify_reqwest(&e, &host, &scheme))
+        rb.send().await.map_err(|e| classify_reqwest(&e, &host, &scheme, self.has_identity))
     }
 
     /// Send `req`, following redirects the way the module documentation describes.
     async fn follow(
         &self,
         req: HttpRequest,
-        tls: TlsPolicy,
+        tls: &TlsPolicy,
         scope: Option<&InstanceScope>,
     ) -> Result<Response> {
         let Ok(start) = reqwest::Url::parse(&req.url) else {
@@ -522,7 +498,7 @@ impl ReqwestTransport {
             if off_instance && !matches!(body, OutBody::Empty) {
                 return Ok(into_response(resp, redirected_to));
             }
-            if tls == TlsPolicy::AcceptInvalidCerts && !may_follow(&start, &next) {
+            if tls.accepts_invalid_certs() && !may_follow(&start, &next) {
                 return Err(Error::new(ErrorKind::InsecureRedirectRefused {
                     from: origin_of(&start),
                     to: origin_of(&next),
@@ -697,7 +673,7 @@ impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
             match &self.redirects {
-                Redirects::Followed(tls, scope) => self.follow(req, *tls, scope.as_ref()).await,
+                Redirects::Followed(tls, scope) => self.follow(req, tls, scope.as_ref()).await,
                 Redirects::ByClient => {
                     let sent = reqwest::Url::parse(&req.url).ok();
                     let resp = self.send(req).await?;
@@ -736,7 +712,7 @@ fn host_of(url: &str) -> String {
 /// source chain. String matching on an error chain is unlovely, but the alternative is telling
 /// a user behind a corporate CA "connection failed", which sends them to debug their network
 /// instead of their trust store.
-fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
+fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str, has_identity: bool) -> Error {
     let chain = error_chain(e);
     // What the failure was is read from its causes alone. reqwest's own message names the
     // request URL, and a repository called `certificate-manager` or `proxy` must not decide it.
@@ -757,6 +733,18 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
 
     if is_dns(&lower) {
         return Error::new(ErrorKind::Dns { host: host.to_owned() });
+    }
+
+    // The server's alert when it wants a client certificate and was sent none (TLS 1.3 names
+    // it). Told apart from other handshake failures because its remedy is a setting.
+    if !has_identity
+        && (lower.contains("certificaterequired") || lower.contains("certificate required"))
+    {
+        return Error::new(ErrorKind::Tls {
+            host: host.to_owned(),
+            cause: chain,
+            problem: TlsProblem::ClientCertificateRequired,
+        });
     }
 
     // A TLS failure that a second attempt would meet again is `Tls`, which is never retried.
@@ -1163,6 +1151,7 @@ fn split_path_query(url: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::InsecureSource;
 
     /// A plain-HTTP server on `127.0.0.1` that redirects `/start` to `location` (with `{port}`
     /// filled in) and answers anything else `200 ok`. Plain HTTP is enough: the redirect policy
@@ -1236,9 +1225,11 @@ mod tests {
     async fn both_policies_follow_the_same_number_of_redirects() {
         use std::sync::atomic::Ordering;
         let mut counts = Vec::new();
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
+        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag)] {
             let (port, served) = endless_redirects();
-            let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
+            let t =
+                ReqwestTransport::with_connection("gitea-core/test", &Connection::with_tls(tls))
+                    .expect("transport");
             t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("endless");
             counts.push(served.load(Ordering::SeqCst));
         }
@@ -1252,7 +1243,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_chain_gea_will_not_follow_is_its_own_refusal() {
         let (port, _) = endless_redirects();
-        let t = ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("t");
+        let t = ReqwestTransport::new("gitea-core/test").expect("t");
         let err = t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("loop");
         let ErrorKind::RedirectRefused { reason, location } = err.kind() else {
             panic!("{:?}", err.kind())
@@ -1273,7 +1264,8 @@ mod tests {
     }
 
     async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {
-        let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
+        let t = ReqwestTransport::with_connection("gitea-core/test", &Connection::with_tls(tls))
+            .expect("transport");
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
     }
 
@@ -1340,8 +1332,7 @@ mod tests {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
             }
         });
-        let t =
-            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("gitea-core/test").expect("transport");
         let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("plain");
         let ErrorKind::Tls { problem, host, .. } = err.kind() else { panic!("{:?}", err.kind()) };
         assert_eq!(
@@ -1392,8 +1383,7 @@ mod tests {
                 drop(stream);
             }
         });
-        let t =
-            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("gitea-core/test").expect("transport");
         let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("closed");
         assert!(matches!(err.kind(), ErrorKind::Connect { .. }), "{:?}", err.kind());
         let policy = crate::http::retry::RetryPolicy::default();
@@ -1414,8 +1404,7 @@ mod tests {
                 drop(stream);
             }
         });
-        let t =
-            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("gitea-core/test").expect("transport");
         for path in [
             "api/v1/repos/o/certificate-manager",
             "api/v1/repos/o/unknownissuer-self-signed",
@@ -1476,7 +1465,9 @@ mod tests {
     #[tokio::test]
     async fn with_verification_off_a_redirect_to_another_origin_is_refused() {
         let port = redirecting_server("http://localhost:{port}/next");
-        let err = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect_err("refused");
+        let err = fetch(TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag), port)
+            .await
+            .expect_err("refused");
         let ErrorKind::InsecureRedirectRefused { from, to } = err.kind() else {
             panic!("{:?}", err.kind())
         };
@@ -1491,7 +1482,9 @@ mod tests {
     #[tokio::test]
     async fn with_verification_off_a_redirect_within_the_instance_is_followed() {
         let port = redirecting_server("http://127.0.0.1:{port}/next");
-        let ok = fetch(TlsPolicy::AcceptInvalidCerts, port).await.expect("same origin");
+        let ok = fetch(TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag), port)
+            .await
+            .expect("same origin");
         assert_eq!(ok.status, 200);
     }
 
@@ -1596,7 +1589,8 @@ mod tests {
         req: HttpRequest,
         seen: &std::sync::Mutex<Vec<Seen>>,
     ) -> (Response, Seen) {
-        let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
+        let t = ReqwestTransport::with_connection("gitea-core/test", &Connection::with_tls(tls))
+            .expect("transport");
         let resp = t.execute(req).await.expect("followed");
         let last = seen.lock().expect("log").last().cloned().expect("a request reached it");
         (resp, last)
@@ -1640,7 +1634,7 @@ mod tests {
         req: HttpRequest,
         seen: &std::sync::Mutex<Vec<Seen>>,
     ) -> (Response, Vec<Seen>) {
-        let t = ReqwestTransport::for_instance("gitea-core/test", TlsPolicy::Verify, scope)
+        let t = ReqwestTransport::for_instance("gitea-core/test", &Connection::default(), scope)
             .expect("transport");
         let resp = t.execute(req).await.expect("answered");
         (resp, seen.lock().expect("log").clone())
@@ -1694,10 +1688,10 @@ mod tests {
     /// The same redirect within the instance keeps everything, under both TLS policies.
     #[tokio::test]
     async fn a_redirect_within_the_origin_keeps_every_credential() {
-        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts] {
+        for tls in [TlsPolicy::Verify, TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag)] {
             let (port, seen) = recording_server(302, "/next?sudo=bob&page=2");
             let req = credentialed(Method::GET, port, OutBody::Empty);
-            let (resp, hop) = follow(tls, req, &seen).await;
+            let (resp, hop) = follow(tls.clone(), req, &seen).await;
 
             assert_eq!(resp.status, 200, "{tls:?}");
             for (name, value) in [
@@ -1774,7 +1768,7 @@ mod tests {
             progress: Progress::default(),
         };
         let req = credentialed(Method::PUT, port, body);
-        let t = ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("t");
+        let t = ReqwestTransport::new("gitea-core/test").expect("t");
         let resp = t.execute(req).await.expect("answered");
         assert_eq!(resp.status, 307);
         assert_eq!(seen.lock().expect("log").len(), 1, "nothing followed");

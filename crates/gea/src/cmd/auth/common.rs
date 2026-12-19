@@ -20,7 +20,7 @@
 use gitea_core::config::secrets::{CredentialStore, Token};
 use gitea_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts};
 use gitea_core::error::{Result, TokenSource};
-use gitea_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
+use gitea_core::http::{Auth, Client, Connection, Credentials as HttpCredentials};
 use gitea_core::oauth::StoredOauth;
 
 /// The process environment as a `'static`, so [`Credentials`] can borrow it for the life of the
@@ -86,9 +86,9 @@ pub fn client_for(
     entry: &HostEntry,
     token: &str,
     source: TokenSource,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> Result<Client> {
-    crate::runtime::client_builder(&entry.url, HttpCredentials::new(Auth::token(token)), tls)
+    crate::runtime::client_builder(&entry.url, HttpCredentials::new(Auth::token(token)), conn)
         .token_source(source)
         .build()
 }
@@ -102,13 +102,13 @@ pub fn client_for_kind(
     entry: &HostEntry,
     credential: &Credential,
     source: TokenSource,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> Result<Client> {
     let auth = match credential {
         Credential::Pat(_) => Auth::token(credential.expose()),
         Credential::Oauth(_) => Auth::bearer(credential.expose()),
     };
-    crate::runtime::client_builder(&entry.url, HttpCredentials::new(auth), tls)
+    crate::runtime::client_builder(&entry.url, HttpCredentials::new(auth), conn)
         .token_source(source)
         .build()
 }

@@ -18,7 +18,7 @@ use std::io::Write;
 
 use gitea_core::config::{Grant, HostKey, Slot};
 use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::TlsPolicy;
+use gitea_core::http::Connection;
 use gitea_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use crate::cmd::auth::common::{Setup, warn};
@@ -33,12 +33,12 @@ pub struct Ctx<'a> {
     /// The global `--login`. Non-interactively this is the only way to name the account, which
     /// is the shape CI needs: `--login bot < password-file`.
     pub login: Option<&'a str>,
-    /// From `--insecure-skip-tls-verify`; see [`crate::runtime::tls_policy`].
-    pub tls: TlsPolicy,
+    /// How to reach the instance; see [`crate::runtime::connection`].
+    pub connection: Connection,
 }
 
 pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
-    let client = crate::runtime::web_client(&ctx.url, ctx.tls)?;
+    let client = crate::runtime::web_client(&ctx.url, &ctx.connection)?;
     let user = ask_user(&ctx)?;
 
     let cred = crate::runtime::block_on_value(sign_in(&client, &user, &ctx));

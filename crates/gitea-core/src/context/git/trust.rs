@@ -1,11 +1,12 @@
-//! Which instance roots git may reach with certificate verification off.
+//! The TLS settings git uses for an instance, and which roots they cover.
 //!
-//! One rule, for every git process gea runs under `--insecure-skip-tls-verify`: certificate
-//! checks are skipped for URLs under an [`InstanceRoot`] of the instance, and for nothing else.
-//! git's own `http.<url>.*` configuration does the matching — by scheme, host, port and path
-//! prefix — so one `-c http.<root>.sslVerify=false` per root covers every repository URL on the
-//! instance (`origin`, `upstream`, a fork, a remote found for a pull request) and nothing on
-//! another host or outside the instance's path prefix.
+//! One rule, for every git process gea runs: the instance's TLS settings — certificate checks off
+//! (`--insecure-skip-tls-verify`, or `insecure` on the host), an extra CA (`ca_file`), a client
+//! certificate (`client_cert`, `client_key`) — apply to URLs under an [`InstanceRoot`] of the
+//! instance, and to nothing else. git's own `http.<url>.*` configuration does the matching — by
+//! scheme, host, port and path prefix — so one `-c http.<root>.<setting>=…` per root covers every
+//! repository URL on the instance (`origin`, `upstream`, a fork, a remote found for a pull
+//! request) and nothing on another host or outside the instance's path prefix.
 //!
 //! # The two roots
 //!
@@ -16,16 +17,20 @@
 //!    it is derived from a `clone_url` the API returned, by removing the `owner/name.git` the
 //!    URL ends with.
 //!
-//! Trusting (2) adds no trust the flag had not already given: the API answer it comes from
-//! arrived over the very connection whose certificate the flag told gea not to check.
+//! Applying the settings to (2) adds no trust the configuration had not already given: the API
+//! answer it comes from arrived over the very connection those settings were used for.
 //!
 //! # Never a credential in argv
 //!
 //! A root is built from a parsed URL with userinfo, query and fragment removed, so a token
 //! embedded in a remote or clone URL can never reach the `-c` argument every git process gets —
-//! and with it `ps` and shell history.
+//! and with it `ps` and shell history. File *paths* do appear there (`sslCAInfo`, `sslCert`,
+//! `sslKey`); configured header values never do.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::config::Insecure;
 
 /// `scheme://host[:port]/path-prefix/` of a Gitea instance: no userinfo, query or fragment, and
 /// always ending in `/` so that, as a git `http.<url>` key, it matches only paths under it.
@@ -73,18 +78,69 @@ impl InstanceRoot {
     }
 }
 
-/// The roots one gea invocation relaxes git for. Cheap to clone and shared: every [`super::GitCli`]
-/// the runtime hands out holds the same set, so a root learned partway through a command — from
-/// the first repository the API returns — reaches git processes started afterwards by any of them.
+/// An instance's TLS settings as git needs them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitTls {
+    /// Whether git checks the server's certificate.
+    pub insecure: Insecure,
+    /// `http.sslCAInfo`: the CA bundle git trusts for the instance.
+    pub ca_file: Option<PathBuf>,
+    /// `http.sslCert`: the client certificate.
+    pub client_cert: Option<PathBuf>,
+    /// `http.sslKey`: the client key. Without it git is given `client_cert` as the key too, the
+    /// way the API client reads a PEM holding both.
+    pub client_key: Option<PathBuf>,
+}
+
+impl GitTls {
+    /// Whether git needs nothing beyond its defaults.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The `-c` arguments for one root.
+    fn args_for(&self, root: &InstanceRoot) -> Vec<String> {
+        let key = self.client_key.as_ref().or(self.client_cert.as_ref());
+        let mut out = Vec::new();
+        let mut set = |name: &str, value: String| {
+            out.push("-c".to_owned());
+            out.push(format!("http.{}.{name}={value}", root.as_str()));
+        };
+        if !self.insecure.is_verify() {
+            set("sslVerify", "false".to_owned());
+        }
+        if let Some(ca) = &self.ca_file {
+            set("sslCAInfo", ca.display().to_string());
+        }
+        if let Some(cert) = &self.client_cert {
+            set("sslCert", cert.display().to_string());
+            if let Some(key) = key {
+                set("sslKey", key.display().to_string());
+            }
+        }
+        out
+    }
+}
+
+/// The roots one gea invocation applies its [`GitTls`] to. Cheap to clone and shared: every
+/// [`super::GitCli`] the runtime hands out holds the same set, so a root learned partway through a
+/// command — from the first repository the API returns — reaches git processes started afterwards
+/// by any of them.
 ///
-/// Empty means verify everything, which is what a default `GitCli` has.
+/// Empty means git's defaults, which is what a default `GitCli` has.
 #[derive(Debug, Clone, Default)]
-pub struct TrustedRoots(Arc<Mutex<Vec<InstanceRoot>>>);
+pub struct TrustedRoots {
+    tls: Arc<GitTls>,
+    roots: Arc<Mutex<Vec<InstanceRoot>>>,
+}
 
 impl TrustedRoots {
-    /// A set holding the configured instance's root.
-    pub fn for_instance(instance_url: &str) -> Self {
-        let roots = Self::default();
+    /// The configured instance's root under `tls`; empty when `tls` asks for nothing.
+    pub fn for_instance(instance_url: &str, tls: GitTls) -> Self {
+        if tls.is_default() {
+            return Self::default();
+        }
+        let roots = Self { tls: Arc::new(tls), roots: Arc::default() };
         if let Some(root) = InstanceRoot::from_instance_url(instance_url) {
             roots.add(root);
         }
@@ -100,7 +156,7 @@ impl TrustedRoots {
     }
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned. A no-op on an
-    /// empty set: with verification on there is nothing to widen.
+    /// empty set: with git's defaults there is nothing to extend.
     pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) {
         if self.lock().is_empty() {
             return;
@@ -110,24 +166,26 @@ impl TrustedRoots {
         }
     }
 
-    /// The `-c` arguments for a git process, two per root.
+    /// The `-c` arguments for a git process: per root, `sslVerify=false`, `sslCAInfo`, `sslCert`
+    /// and `sslKey`, as the settings ask.
     pub fn git_args(&self) -> Vec<String> {
-        self.lock()
-            .iter()
-            .flat_map(|root| ["-c".to_owned(), format!("http.{}.sslVerify=false", root.as_str())])
-            .collect()
+        self.lock().iter().flat_map(|root| self.tls.args_for(root)).collect()
     }
 
     /// A poisoned lock still holds a valid list — pushing a `String` cannot leave it half
     /// written — so it is recovered rather than turned into a panic.
     fn lock(&self) -> MutexGuard<'_, Vec<InstanceRoot>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.roots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn insecure() -> GitTls {
+        GitTls { insecure: Insecure::SkipVerification, ..GitTls::default() }
+    }
 
     fn root(s: &str) -> Option<String> {
         InstanceRoot::from_instance_url(s).map(|r| r.0)
@@ -177,7 +235,7 @@ mod tests {
         off.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
         assert!(off.git_args().is_empty(), "verification on: nothing learned");
 
-        let on = TrustedRoots::for_instance("https://git.example.org/api/v1");
+        let on = TrustedRoots::for_instance("https://git.example.org/api/v1", insecure());
         let shared = on.clone();
         on.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
         on.learn_from_clone_url("https://int:3000/them/other.git", "them/other");
@@ -190,6 +248,43 @@ mod tests {
                 "http.https://int:3000/.sslVerify=false"
             ],
             "shared between clones, each root once"
+        );
+    }
+
+    #[test]
+    fn default_git_tls_adds_no_args() {
+        let roots = TrustedRoots::for_instance("https://git.example.org", GitTls::default());
+        roots.learn_from_clone_url("https://int/them/proj.git", "them/proj");
+        assert!(roots.git_args().is_empty());
+    }
+
+    /// Bug this prevents: the API trusting a configured CA and presenting a client certificate
+    /// while `git clone` of the same instance fails the handshake.
+    #[test]
+    fn ca_and_client_cert_reach_git_per_root_and_learned_roots_copy_them() {
+        let tls = GitTls {
+            ca_file: Some("/ca.pem".into()),
+            client_cert: Some("/c.pem".into()),
+            ..GitTls::default()
+        };
+        let roots = TrustedRoots::for_instance("https://h", tls);
+        roots.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        assert_eq!(
+            roots.git_args(),
+            [
+                "-c",
+                "http.https://h/.sslCAInfo=/ca.pem",
+                "-c",
+                "http.https://h/.sslCert=/c.pem",
+                "-c",
+                "http.https://h/.sslKey=/c.pem",
+                "-c",
+                "http.https://int:3000/.sslCAInfo=/ca.pem",
+                "-c",
+                "http.https://int:3000/.sslCert=/c.pem",
+                "-c",
+                "http.https://int:3000/.sslKey=/c.pem",
+            ]
         );
     }
 }

@@ -223,7 +223,10 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         Tls { .. } | Proxy { .. } => false,
         // A refused redirect is refused again on every attempt; the warning is not a transport
         // failure at all.
-        InsecureRedirectRefused { .. } | RedirectRefused { .. } | TlsVerificationDisabled => false,
+        InsecureRedirectRefused { .. }
+        | RedirectRefused { .. }
+        | TlsVerificationDisabled { .. }
+        | ConnectionSetting { .. } => false,
 
         // HTTP answers. `on_status` decides these from the status code, before they are
         // classified; once classified, the server's answer is settled.

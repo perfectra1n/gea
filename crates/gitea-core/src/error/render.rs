@@ -32,6 +32,7 @@ use super::{
     RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource,
     UpgradeProblem, WarningFix,
 };
+use crate::http::InsecureSource;
 use crate::types::{RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
@@ -429,8 +430,14 @@ pub fn headline(kind: &ErrorKind) -> String {
         RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
             format!("refused to follow a redirect to a {scheme}: URL")
         }
-        TlsVerificationDisabled => {
+        TlsVerificationDisabled { source: InsecureSource::Flag } => {
             "TLS certificate verification is off for this command".to_owned()
+        }
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => {
+            format!("TLS certificate verification is off for {host} (its insecure setting)")
+        }
+        ConnectionSetting { host, key, .. } => {
+            format!("the {key} setting for {host} cannot be used")
         }
 
         OauthNotSupported { host, .. } => format!("{host} does not offer OAuth login"),
@@ -1364,8 +1371,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "1. add the CA certificate to the system trust store, then retry",
                     ))
                     .todo(
-                        Line::text("2. or set the CA file for one command: ")
-                            .and_cmd("SSL_CERT_FILE=/path/to/ca.pem gea auth status")
+                        Line::text("2. or trust it for this instance only: ")
+                            .and_cmd(format!("gea config set ca_file /path/to/ca.pem --host {host}"))
                             .hang(3),
                     )
                     .todo(Line::note(
@@ -1410,6 +1417,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     )))
                     .todo(Line::note(
                         "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
+                    )),
+                TlsProblem::ClientCertificateRequired => a
+                    .todo(Line::text("the server asks for a client certificate, and none is set."))
+                    .todo(
+                        Line::step(1, format!("gea config set client_cert /path/to/cert.pem --host {host}"))
+                            .hang(3),
+                    )
+                    .todo(Line::note(
+                        "the key may sit in the same file; else also set client_key to an unencrypted PEM key.",
                     )),
                 TlsProblem::Handshake => a
                     .todo(Line::text(
@@ -1823,6 +1839,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("")
                     .and_cmd(command("auth login", Some(host), None)),
             ),
+        Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
+            .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
+            .todo(Line::text("").and_cmd(format!(
+                "gea config set headers {} --host {}",
+                crate::dry_run::shell_word(&format!("{header}:")),
+                crate::dry_run::shell_word(host)
+            ))),
 
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
@@ -1888,7 +1911,25 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  administrator can say why.",
             )),
 
-        TlsVerificationDisabled => a
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => a
+            .fact("host", host.to_string())
+            .fact("risk", "anything on the network path can read your token")
+            .todo(Line::text("trust the instance's CA certificate instead, then turn the setting off:"))
+            .todo(Line::step(1, format!("gea config set ca_file /path/to/ca.pem --host {host}")))
+            .todo(Line::step(2, format!("gea config unset insecure --host {host}"))),
+
+        ConnectionSetting { host, key, path, reason } => {
+            let a = a.fact("host", host).fact("setting", key.as_str());
+            let a = match path {
+                Some(p) => a.fact("file", p.display().to_string()),
+                None => a,
+            };
+            a.fact("reason", reason)
+                .todo(Line::text("fix the file, or remove the setting:"))
+                .todo(Line::step(1, format!("gea config unset {key} --host {host}")))
+        }
+
+        TlsVerificationDisabled { source: InsecureSource::Flag } => a
             .fact("risk", "anything on the network path can read your token")
             .todo(Line::text(
                 "add the instance's CA certificate to your operating system's trust store, then \
@@ -2987,7 +3028,8 @@ mod tests {
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
-            TlsVerificationDisabled => "TlsVerificationDisabled",
+            TlsVerificationDisabled { .. } => "TlsVerificationDisabled",
+            ConnectionSetting { .. } => "ConnectionSetting",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             RedirectRefused { .. } => "RedirectRefused",
             NotAGitRepo => "NotAGitRepo",
@@ -3247,7 +3289,18 @@ mod tests {
                 path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
                 mode: 0o644,
             },
-            TlsVerificationDisabled,
+            TlsVerificationDisabled { source: InsecureSource::Flag },
+            TlsVerificationDisabled {
+                source: InsecureSource::Setting {
+                    host: crate::config::HostKey::parse("git.example.org").unwrap(),
+                },
+            },
+            ConnectionSetting {
+                host: "git.example.org".into(),
+                key: crate::config::InstanceKey::CaFile,
+                path: Some(PathBuf::from("/etc/ca.pem")),
+                reason: "cannot read it: No such file or directory (os error 2)".into(),
+            },
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
@@ -3573,6 +3626,7 @@ mod tests {
             SetOneOf { .. } => "SetOneOf",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
             SaveAsHttps { .. } => "SaveAsHttps",
+            SetOrDropHeader { .. } => "SetOrDropHeader",
         }
     }
 
@@ -3605,6 +3659,11 @@ mod tests {
             },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
+            SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
         ]
     }
 
@@ -3614,7 +3673,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 10, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 11, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -3926,6 +3985,15 @@ mod tests {
         ends(
             WarningFix::UpgradeOrDelete { path: PathBuf::from("/home/u/config.toml") },
             "  a newer gea applies them: gea upgrade\n  or delete them from /home/u/config.toml",
+        );
+        ends(
+            WarningFix::SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
+            "  export PROXY_TOKEN before running gea, or stop sending the header:\n  \
+             gea config set headers x-proxy: --host git.example.org",
         );
     }
 
@@ -5162,7 +5230,46 @@ mod tests {
 
     #[test]
     fn snapshot_tls_verification_disabled() {
-        insta::assert_snapshot!(snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default()));
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_tls_verification_disabled_by_setting() {
+        let host = crate::config::HostKey::parse("git.example.org").unwrap();
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Setting { host } },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_connection_setting() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::ConnectionSetting {
+                host: "git.example.org".into(),
+                key: crate::config::InstanceKey::ClientKey,
+                path: Some(PathBuf::from("/home/u/key.pem")),
+                reason: "the key is encrypted, and rustls needs an unencrypted PEM key; convert \
+                         it with: openssl pkey -in key.pem -out key-plain.pem"
+                    .into(),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_tls_client_certificate_required() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::Tls {
+                host: "git.internal.corp".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificateRequired,
+            },
+            RequestCtx::default()
+        ));
     }
 
     #[test]

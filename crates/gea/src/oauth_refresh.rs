@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use gitea_core::config::{Credentials, Grant, HostKey, Hosts};
 use gitea_core::error::Result;
-use gitea_core::http::{Credentials as HttpCredentials, TlsPolicy};
+use gitea_core::http::{Connection, Credentials as HttpCredentials};
 use gitea_core::oauth::{self, StoredOauth};
 
 /// How long before expiry a session is renewed.
@@ -44,19 +44,20 @@ pub fn refresh_blocking(
     login: &str,
     creds: &mut Credentials<'_>,
     base_url: &str,
-    tls: TlsPolicy,
+    conn: &Connection,
 ) -> Result<StoredOauth> {
     let token_endpoint = stored.token_endpoint.clone();
     let client_id = stored.client_id.clone();
     let refresh_token = stored.refresh_token.clone();
     let base_url = base_url.to_owned();
+    let conn = conn.clone();
 
     let tokens = std::thread::scope(|s| {
         s.spawn(move || {
             // Credential upkeep, sent even under `--dry-run`: the dry run's own reads need a
             // live token, and any read-only command would refresh it just the same.
             let client =
-                crate::runtime::upkeep_client_builder(&base_url, HttpCredentials::default(), tls)
+                crate::runtime::upkeep_client_builder(&base_url, HttpCredentials::default(), &conn)
                     .build()?;
             crate::runtime::block_on_value(oauth::refresh(
                 &client,

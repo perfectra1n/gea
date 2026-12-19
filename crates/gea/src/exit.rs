@@ -350,7 +350,9 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
             login: login.clone(),
             reason: reason.clone(),
         },
-        ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
+        ErrorKind::TlsVerificationDisabled { source } => {
+            ErrorKind::TlsVerificationDisabled { source: source.clone() }
+        }
         _ => return None,
     };
     Some(Error::new(kind))
@@ -462,7 +464,7 @@ mod tests {
                 login: "alice".into(),
                 reason: None,
             },
-            ErrorKind::TlsVerificationDisabled,
+            ErrorKind::TlsVerificationDisabled { source: gitea_core::http::InsecureSource::Flag },
             crate::cmd::alias::already_set("co", "aliases.toml"),
             crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
             crate::cmd::auth::login::login_ignored("alice", "bob", &host),

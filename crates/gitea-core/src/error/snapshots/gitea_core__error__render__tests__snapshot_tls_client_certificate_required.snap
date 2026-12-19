@@ -1,0 +1,14 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: "snap(ErrorKind::Tls\n{\n    host: \"git.internal.corp\".into(), cause:\n    \"received fatal alert: CertificateRequired\".into(), looks_like_private_ca:\n    false, client_certificate_required: true,\n}, RequestCtx::default())"
+---
+error: TLS connection to git.internal.corp failed
+
+  host:  git.internal.corp
+  cause: received fatal alert: CertificateRequired
+
+what to do:
+  the server asks for a client certificate, and none is set.
+  1. gea config set client_cert /path/to/cert.pem --host git.internal.corp
+  note: the key may sit in the same file; else also set client_key to an
+        unencrypted PEM key.
