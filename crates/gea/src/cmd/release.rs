@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
-use gitea_core::error::render::command_with;
+use gitea_core::error::render::{Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
@@ -672,13 +672,11 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     // that finishes the job, and the run fails because it did not do all that was asked.
     let left: std::cell::RefCell<Vec<(String, StepFailure)>> = std::cell::RefCell::new(Vec::new());
     let mut deleted_tags: Vec<String> = Vec::new();
-    let mut acted = 0usize;
     let api = &cx.api;
     let result = plan
         .run_emitting(
             &mut cx.emit,
             async |release| {
-                acted += 1;
                 let deleted =
                     api.repo().delete_release(&repo.owner, &repo.name, release.id.get()).await;
                 if let Err(e) = deleted {
@@ -694,6 +692,16 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                 if a.cleanup_tag
                     && let Err(e) =
                         api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
+                    // No such tag is what was asked for: a draft's tag exists only once it is
+                    // published, so deleting a draft has none to clean up. A 404 has two shapes
+                    // (with and without the repository probe); a repository found missing is
+                    // a real failure.
+                    && !matches!(
+                        e.kind(),
+                        ErrorKind::ResourceNotFound { .. }
+                            | ErrorKind::RouteNotFound { .. }
+                            | ErrorKind::RepoNotFound { probed: false, .. }
+                    )
                 {
                     // A dry run withheld it: what the preview asked for.
                     if gitea_core::dry_run::withheld(&e) {
@@ -716,7 +724,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         )
         .await;
     let outcome = Cleanup { repo: &repo, deleted: deleted_tags, left: left.into_inner() };
-    outcome.into_result(result, acted)
+    outcome.into_result(result)
 }
 
 /// What `release delete --cleanup-tag` did with the git tags, for the run's result.
@@ -731,9 +739,12 @@ struct Cleanup<'a> {
 impl Cleanup<'_> {
     /// The run's result with the tags left behind in it, so a script sees a failure though their
     /// releases were deleted: [`ErrorKind::PartlyDone`] when every release went (what ran, what
-    /// failed, and the commands that finish it, exiting with the first left tag's error code), or
-    /// the tags added to the failed targets (exit 1) when some releases failed too.
-    fn into_result(self, result: Result<()>, total: usize) -> Result<()> {
+    /// failed, and the commands that finish it, exiting with the first left tag's error code).
+    /// When the run failed anyway (some releases were not deleted, or the results could not be
+    /// written), its error stands and gains a hint naming each tag left behind and the command
+    /// that deletes it; those tags are not failed targets, since re-running `release delete` for
+    /// a release that is gone cannot delete its tag.
+    fn into_result(self, result: Result<()>) -> Result<()> {
         if self.left.is_empty() {
             return result;
         }
@@ -748,13 +759,8 @@ impl Cleanup<'_> {
                         deleted.iter().filter(|t| !kept(t)).map(|t| format!("delete git tag {t}")),
                     )
                     .collect();
-                let retry = left
-                    .iter()
-                    .map(|(tag, _)| {
-                        let operands = [repo.owner.as_str(), repo.name.as_str(), tag.as_str()];
-                        command_with("raw repo delete-tag", &operands, None, None).into()
-                    })
-                    .collect();
+                let retry =
+                    left.iter().map(|(tag, _)| delete_tag_command(repo, tag).into()).collect();
                 let failed = left
                     .into_iter()
                     .map(|(tag, why)| (format!("delete git tag {tag}"), why))
@@ -764,18 +770,16 @@ impl Cleanup<'_> {
                 Err(Error::new(ErrorKind::PartlyDone { what, done, failed, retry }))
             }
             Err(e) => {
-                // One target's own failure: its tag cannot have been left behind as well.
-                let ErrorKind::TargetsFailed { phase, failed, retry, .. } = e.kind() else {
-                    return Err(e);
+                let left = left
+                    .iter()
+                    .map(|(tag, why)| left_behind(&why.reason, repo, tag))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let hint = match &e.ctx.hint {
+                    Some(hint) => format!("{hint}\n{left}"),
+                    None => left,
                 };
-                let mut failed = failed.clone();
-                failed.extend(left.into_iter().map(|(tag, why)| {
-                    let reason =
-                        format!("the release was deleted, its git tag was not: {}", why.reason);
-                    (tag, StepFailure { reason, ..why })
-                }));
-                let (phase, retry) = (*phase, retry.clone());
-                Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry }))
+                Err(e.with_hint(hint))
             }
         }
     }
@@ -784,11 +788,21 @@ impl Cleanup<'_> {
 /// The warning for a `--cleanup-tag` that failed after its release was deleted: the release is
 /// gone, the tag is not, and this is the command that deletes it.
 fn tag_left_behind(e: &Error, repo: &RepoSlug, tag: &str) -> String {
+    format!("warning: {}", left_behind(&e.to_string(), repo, tag))
+}
+
+/// One tag `--cleanup-tag` left behind, why, and the command that deletes it.
+fn left_behind(why: &str, repo: &RepoSlug, tag: &str) -> String {
     format!(
-        "warning: release {tag} was deleted but its git tag was not ({e}); delete the tag with \
-         `gea raw repo delete-tag {} {} {tag}`",
-        repo.owner, repo.name
+        "release {tag} was deleted but its git tag was not ({why}); delete the tag with `{}`",
+        delete_tag_command(repo, tag)
     )
+}
+
+/// The command that deletes git tag `tag` from `repo`, quoted for pasting.
+fn delete_tag_command(repo: &RepoSlug, tag: &str) -> Command {
+    let operands = [repo.owner.as_str(), repo.name.as_str(), tag];
+    command_with("raw repo delete-tag", &operands, None, None)
 }
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
@@ -1447,6 +1461,83 @@ mod tests {
             "v1.0.0",
         );
         assert!(warning.contains("gea raw repo delete-tag perf3ct gea v1.0.0"), "{warning}");
+    }
+
+    /// Bug this prevents: `delete <draft> --cleanup-tag` failing because a draft has no git tag
+    /// (Gitea makes it on publishing), so the tag DELETE answers 404, and then advising a retry
+    /// that cannot succeed either.
+    #[tokio::test]
+    async fn a_draft_with_no_tag_to_clean_up_is_deleted_cleanly() {
+        let fake = Arc::new(
+            by_tag()
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/tags/v1.0.0",
+                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        delete(&mut cx, &args).await.unwrap();
+    }
+
+    /// Bug this prevents: a tag left behind counted as one more failed target when another
+    /// release failed, so the error said "2 of 2 targets failed" and advised re-running
+    /// `release delete` for a release that is gone, which cannot delete its tag.
+    #[tokio::test]
+    async fn a_tag_left_behind_beside_a_failed_release_is_a_hint_not_a_target() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
+                    Canned::json(200, V2),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3",
+                    Canned::json(403, r#"{"message":"forbidden"}"#),
+                )
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/4", Canned::new(204))
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/tags/v2.0.0",
+                    Canned::json(403, r#"{"message":"protected tag"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned(), "v2.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::TargetsFailed { failed, total, .. } = e.kind() else {
+            panic!("expected TargetsFailed, got {:?}", e.kind());
+        };
+        assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["v1.0.0"]);
+        assert_eq!(*total, 2);
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("gea raw repo delete-tag perf3ct gea v2.0.0"), "{hint}");
+    }
+
+    /// A tag with a character a shell would expand is quoted in the command that deletes it.
+    #[test]
+    fn the_delete_tag_command_quotes_what_a_shell_would_expand() {
+        let repo = RepoSlug::new("perf3ct", "gea");
+        assert_eq!(
+            delete_tag_command(&repo, "v1;$x").to_string(),
+            "gea raw repo delete-tag perf3ct gea 'v1;$x'"
+        );
     }
 
     /// Bug this prevents: a dry run of `delete --cleanup-tag` previewing the release DELETE and
