@@ -692,8 +692,11 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 /// workflow's display name. A file is what the Actions routes take, and the server knows the
 /// runs of a file that has since been removed, so a file is passed on even when no such file
 /// exists now.
+///
+/// Only the extension decides: a display name may hold a slash (`Build / Deploy`), and a
+/// workflow file always ends in `.yml` or `.yaml`, whatever directory it is in.
 pub(crate) fn looks_like_file(given: &str) -> bool {
-    given.contains('/') || is_workflow_file(given)
+    is_workflow_file(given)
 }
 
 /// Read a workflow file's text.
@@ -1125,6 +1128,18 @@ on: push
 
     /// `--input -` is this build's spelling of `gh workflow run --json`, and it must agree with
     /// `gea api`'s field convention: `-f`/`-F` override the JSON object key by key.
+    /// Bug this prevents: a display name with a slash (`Build / Deploy`) taken for a path, so
+    /// `run list -W` read the runs of a file called ` Deploy` and listed nothing.
+    #[test]
+    fn only_the_extension_makes_a_workflow_argument_a_file() {
+        for file in ["ci.yml", "ci.yaml", ".gitea/workflows/ci.yml"] {
+            assert!(looks_like_file(file), "{file}");
+        }
+        for name in ["CI", "Build / Deploy", "CI/CD"] {
+            assert!(!looks_like_file(name), "{name}");
+        }
+    }
+
     #[test]
     fn inputs_come_from_json_and_are_overridden_by_fields() {
         let dir = tempfile::tempdir().unwrap();
