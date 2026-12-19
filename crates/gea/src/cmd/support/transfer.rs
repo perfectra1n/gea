@@ -84,6 +84,12 @@ impl std::str::FromStr for AttachmentName {
                 "{s:?} is not a file name: an attachment name cannot contain '/' or '\\'"
             )));
         }
+        // A directory, not a file: a download could not save it under that name.
+        if matches!(s.trim(), "." | "..") {
+            return Err(Refusal::new(format!(
+                "{s:?} is not a file name: an attachment name cannot be '.' or '..'"
+            )));
+        }
         Ok(Self(s.to_owned()))
     }
 }
@@ -578,7 +584,7 @@ mod tests {
     #[test]
     fn an_attachment_name_is_one_non_blank_segment() {
         assert_eq!("gea.tgz".parse::<AttachmentName>().unwrap().as_str(), "gea.tgz");
-        for bad in ["", "   ", "dist/gea.tgz", "..\\x"] {
+        for bad in ["", "   ", "dist/gea.tgz", "..\\x", ".", "..", " .. "] {
             assert!(bad.parse::<AttachmentName>().is_err(), "{bad:?}");
         }
     }
