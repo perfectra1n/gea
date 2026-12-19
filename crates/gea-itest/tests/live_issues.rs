@@ -2429,3 +2429,40 @@ fn numbers_in(v: &serde_json::Value) -> Vec<i64> {
     out.sort();
     out
 }
+
+/// `issue lock` on two issues at once with a reason, `issue unlock` on one, read back out of
+/// band. Gitea stores the reason as free text and does not check it (measured: a reason of our
+/// own words is accepted), so the lenient `-r` is right.
+#[test]
+fn an_issue_can_be_locked_with_a_reason_and_unlocked() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue lock", "issue unlock"],
+        hits: ["issueLockIssue", "issueUnlockIssue"]
+    );
+    let repo = TestRepo::create(inst, "lock");
+    let slug = repo.slug();
+    let (a, b) = (seed_issue(&repo, "heated"), seed_issue(&repo, "done"));
+    let locked = |n: i64| read_issue(&repo, n)["is_locked"].clone();
+
+    let out = inst
+        .gea(["issue", "lock", &a.to_string(), &b.to_string(), "-r", "resolved", "-R", &slug])
+        .assert_ok("gea issue lock a b -r resolved")
+        .stdout
+        .clone();
+    assert_eq!(out.matches("Locked issue #").count(), 2, "{out}");
+    assert_eq!((locked(a), locked(b)), (true.into(), true.into()));
+
+    // Again: nothing to do, still success.
+    inst.gea(["issue", "lock", &a.to_string(), "-R", &slug])
+        .assert_ok("locking a locked issue")
+        .assert_says("already locked");
+
+    inst.gea(["issue", "unlock", &a.to_string(), "-R", &slug, "--json", "number,is_locked"])
+        .assert_ok("gea issue unlock a");
+    assert_eq!((locked(a), locked(b)), (false.into(), true.into()));
+
+    inst.gea(["issue", "lock", &a.to_string(), "-r", "our own words", "-R", &slug])
+        .assert_ok("a reason Gitea does not offer is accepted");
+    assert_eq!(locked(a), true);
+}

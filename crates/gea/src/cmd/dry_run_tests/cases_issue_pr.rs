@@ -8,6 +8,7 @@ const ISSUE_5: &str =
     r#"{"number":5,"title":"u","state":"open","html_url":"https://forge.test/o/r/issues/5"}"#;
 const CLOSED_ISSUE_5: &str =
     r#"{"number":5,"title":"u","state":"closed","html_url":"https://forge.test/o/r/issues/5"}"#;
+const LOCKED_ISSUE: &str = r#"{"number":4,"title":"t","state":"open","is_locked":true,"html_url":"https://forge.test/o/r/issues/4"}"#;
 const CLOSED_ISSUE: &str =
     r#"{"number":4,"title":"t","state":"closed","html_url":"https://forge.test/o/r/issues/4"}"#;
 const PR: &str = r#"{"number":5,"title":"WIP: t","state":"open","merged":false,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}}}"#;
@@ -64,6 +65,11 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["issue", "lock", "4", "5", "-R", "o/r", "-r", "resolved"],
+        reads: &[("/api/v1/repos/o/r/issues/4", ISSUE), ("/api/v1/repos/o/r/issues/5", ISSUE_5)],
+        git: checkout,
+    },
+    Case {
         argv: &["issue", "pin", "4", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/issues/4", ISSUE)],
         git: checkout,
@@ -79,6 +85,11 @@ pub const CASES: &[Case] = &[
             ("/api/v1/repos/o/r/issues/4", CLOSED_ISSUE),
             ("/api/v1/repos/o/r/issues/5", CLOSED_ISSUE_5),
         ],
+        git: checkout,
+    },
+    Case {
+        argv: &["issue", "unlock", "4", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/issues/4", LOCKED_ISSUE)],
         git: checkout,
     },
     Case {

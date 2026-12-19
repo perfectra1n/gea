@@ -82,9 +82,45 @@ gitea_model::open_enum! {
     default = Json;
 }
 
+gitea_model::open_enum! {
+    /// Why a conversation is locked, as `issue lock -r` and `pr lock -r` take it: the four
+    /// reasons Gitea offers by default, spelled as flags are. Gitea stores the reason as free
+    /// text and does not check it, so anything else is sent as typed.
+    pub enum LockReason {
+        "too-heated" => TooHeated,
+        "off-topic" => OffTopic,
+        "resolved" => Resolved,
+        "spam" => Spam,
+    }
+    default = Resolved;
+}
+
+impl LockReason {
+    /// The reason as Gitea's web UI writes it (`Too heated`), or the text as typed.
+    pub fn as_gitea(&self) -> &str {
+        match self {
+            Self::TooHeated => "Too heated",
+            Self::OffTopic => "Off-topic",
+            Self::Resolved => "Resolved",
+            Self::Spam => "Spam",
+            Self::Unknown(text) => text,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The flag spellings become the strings Gitea's own UI stores; anything else is kept.
+    #[test]
+    fn lock_reasons_are_sent_in_giteas_words() {
+        assert_eq!(LockReason::from("too-heated").as_gitea(), "Too heated");
+        assert_eq!(LockReason::from("off-topic").as_gitea(), "Off-topic");
+        assert_eq!(LockReason::from("resolved").as_gitea(), "Resolved");
+        assert_eq!(LockReason::from("spam").as_gitea(), "Spam");
+        assert_eq!(LockReason::from("bikeshedding").as_gitea(), "bikeshedding");
+    }
 
     /// `container` is the registry type; `docker` is what people type. Sorted, so a list of
     /// them reads predictably.

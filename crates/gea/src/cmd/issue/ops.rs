@@ -13,12 +13,13 @@
 //!   silently discard a label somebody else added between the read and the write.
 
 use futures::TryStreamExt;
-use gitea_client::fields;
 use gitea_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
     IssueListIssuesQuery,
 };
+use gitea_client::{Api, fields};
 use gitea_core::error::{Error, Result};
+use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
 use gitea_model::{Comment, Issue};
 
@@ -28,6 +29,7 @@ use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
+use super::lock;
 use super::shared::{self, Cx, IssuePatch, IssueVerb};
 use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
@@ -55,6 +57,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         | Cmd::Delete(_)
         | Cmd::Pin(_)
         | Cmd::Unpin(_)
+        | Cmd::Lock(_)
+        | Cmd::Unlock(_)
         | Cmd::Depends(_) => fields::FIELDS_ISSUE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
@@ -75,6 +79,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Delete(a) => delete(cx, a).await,
             Cmd::Pin(a) => pin(cx, a).await,
             Cmd::Unpin(a) => unpin(cx, a).await,
+            Cmd::Lock(a) => {
+                lock(cx, &a.targets, lock::Change::Lock(a.reason.reason.as_ref())).await
+            }
+            Cmd::Unlock(a) => lock(cx, a, lock::Change::Unlock).await,
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, a).await,
             Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, true).await,
             Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, false).await,
@@ -511,7 +519,7 @@ async fn reopen(cx: &mut Cx, a: &TargetsArgs) -> Result<()> {
     set_state(cx, a, OpenClosed::Open, None).await
 }
 
-/// Close or reopen every issue in `targets`, each checked first.
+/// Close or reopen every issue in `targets`.
 ///
 /// An issue already in `state` is left alone (a note says so, the close comment is not posted)
 /// and counts as done: the user asked for a state, and it has that state.
@@ -521,10 +529,44 @@ async fn set_state(
     state: OpenClosed,
     comment_text: Option<&str>,
 ) -> Result<()> {
-    let (verb, done) = match state {
-        OpenClosed::Closed => (IssueVerb::Close, "Closed"),
-        OpenClosed::Open => (IssueVerb::Reopen, "Reopened"),
+    let verb = match state {
+        OpenClosed::Closed => IssueVerb::Close,
+        OpenClosed::Open => IssueVerb::Reopen,
     };
+    for_each_issue(cx, targets, verb, async |api, slug, issue| {
+        if OpenClosed::try_from(&issue.state).ok() == Some(state) {
+            support::warn(&format!("#{} is already {state}", issue.number));
+            return Ok(issue);
+        }
+        // The comment goes first: closing and *then* failing to explain why is the worse order.
+        if let Some(text) = comment_text {
+            let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
+            api.issue().create_comment(&slug.owner, &slug.name, issue.number.get(), &body).await?;
+        }
+        let patch = IssuePatch { state: Some(state), ..IssuePatch::default() };
+        shared::patch_issue(api, slug, issue.number, &patch).await
+    })
+    .await
+}
+
+async fn lock(cx: &mut Cx, targets: &TargetsArgs, change: lock::Change<'_>) -> Result<()> {
+    let verb = match change {
+        lock::Change::Lock(_) => IssueVerb::Lock,
+        lock::Change::Unlock => IssueVerb::Unlock,
+    };
+    for_each_issue(cx, targets, verb, async |api, slug, issue| {
+        lock::apply(api, slug, issue, change).await
+    })
+    .await
+}
+
+/// Check every issue in `targets` for `verb`, then `act` on each and print what it answered.
+async fn for_each_issue(
+    cx: &mut Cx,
+    targets: &TargetsArgs,
+    verb: IssueVerb,
+    mut act: impl AsyncFnMut(&Api, &RepoSlug, Issue) -> Result<Issue>,
+) -> Result<()> {
     let slug = cx.repo()?.clone();
     let api = &cx.api;
     let plan = Plan::resolve(
@@ -535,22 +577,8 @@ async fn set_state(
     .await?;
     let emit = &mut cx.emit;
     plan.run(async |issue| {
-        let issue = if OpenClosed::try_from(&issue.state).ok() == Some(state) {
-            support::warn(&format!("#{} is already {state}", issue.number));
-            issue
-        } else {
-            // The comment goes first: closing and *then* failing to explain why is the worse
-            // order.
-            if let Some(text) = comment_text {
-                let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
-                api.issue()
-                    .create_comment(&slug.owner, &slug.name, issue.number.get(), &body)
-                    .await?;
-            }
-            let patch = IssuePatch { state: Some(state), ..IssuePatch::default() };
-            shared::patch_issue(api, &slug, issue.number, &patch).await?
-        };
-        emit.one_text(&issue, |_| issue_line(&issue, done))
+        let issue = act(api, &slug, issue).await?;
+        emit.one_text(&issue, |_| issue_line(&issue, verb.done()))
     })
     .await
 }
@@ -1367,6 +1395,94 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out, "{\"number\":3,\"state\":\"closed\"}\n");
+    }
+
+    /// Issue 1, unlocked, and issue 2, locked, with the lock routes answering; issue 3 is a
+    /// pull request.
+    fn lockable() -> Arc<FakeTransport> {
+        let mut fake = testing::transport();
+        for (n, locked, pull) in
+            [(1, false, ""), (2, true, ""), (3, false, r#","pull_request":{}"#)]
+        {
+            let path = format!("/api/v1/repos/o/r/issues/{n}");
+            let body = format!(
+                r#"{{"number":{n},"title":"t{n}","state":"open","is_locked":{locked},"html_url":"https://forge.test/o/r/issues/{n}"{pull}}}"#
+            );
+            fake = testing::on(fake, "GET", &path, Canned::json(200, body));
+            fake = testing::on(fake, "PUT", &format!("{path}/lock"), testing::empty());
+            fake = testing::on(fake, "DELETE", &format!("{path}/lock"), testing::empty());
+        }
+        Arc::new(fake)
+    }
+
+    /// `-r too-heated` is sent the way Gitea's own UI writes it.
+    #[test]
+    fn lock_sends_the_gitea_reason_string() {
+        let fake = lockable();
+        let (result, out) = testing::run_captured(
+            &["issue", "lock", "1", "-r", "too-heated", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PUT", "/api/v1/repos/o/r/issues/1/lock"),
+            serde_json::json!({"lock_reason": "Too heated"})
+        );
+        assert_eq!(out, "Locked issue #1 (t1)\nhttps://forge.test/o/r/issues/1\n");
+    }
+
+    /// Gitea stores the reason as free text, so one of your own is sent as typed.
+    #[test]
+    fn an_unknown_reason_is_passed_through() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "1", "-r", "Bikeshedding", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PUT", "/api/v1/repos/o/r/issues/1/lock"),
+            serde_json::json!({"lock_reason": "Bikeshedding"})
+        );
+    }
+
+    /// Locking a locked issue sends nothing and succeeds; with another issue, only that one
+    /// is locked.
+    #[test]
+    fn locking_a_locked_issue_writes_nothing() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "1", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["PUT /api/v1/repos/o/r/issues/1/lock"]);
+    }
+
+    /// A pull request is refused before anything is written, naming the `pr` spelling.
+    #[test]
+    fn unlock_refuses_a_pull_request() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "unlock", "2", "3", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "the refusal's exit code: {e}");
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(shown.contains("gea pr unlock 3"), "{shown}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
     }
 
     /// One confirmation names every issue; without `--yes` and no one to ask, nothing is
