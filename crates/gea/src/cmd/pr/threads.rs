@@ -41,6 +41,7 @@ use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, Review
 use super::common;
 use super::diff::sanitize;
 use crate::args::{PrRef, PrSelector};
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -495,10 +496,7 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
         }
         for comment in &thread.comments {
             let who = comment.user.as_ref().map(|u| u.login.as_str()).unwrap_or_default();
-            let when = comment
-                .created_at
-                .map(|ts| crate::output::template::funcs::timeago(&ts.to_string()))
-                .unwrap_or_default();
+            let when = support::render::ago(comment.created_at.as_ref(), Blank::Empty);
             let meta = if when.is_empty() {
                 format!(" • comment {}\n", comment.id)
             } else {

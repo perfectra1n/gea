@@ -72,8 +72,8 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
                         c.name.clone(),
                         c.schedule.clone(),
                         c.exec_times.to_string(),
-                        stamp(&c.prev),
-                        stamp(&c.next),
+                        support::render::rfc3339(c.prev.as_ref()),
+                        support::render::rfc3339(c.next.as_ref()),
                     ]);
                 }
             })
@@ -109,10 +109,6 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
 async fn task_names(api: &Api) -> Result<Vec<String>> {
     let q = gitea_client::query::AdminCronListQuery::default();
     api.admin().cron_list(&q).map_ok(|task| task.name).try_collect().await
-}
-
-fn stamp(t: &Option<gitea_core::types::Timestamp>) -> String {
-    t.as_ref().map(ToString::to_string).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -25,11 +25,12 @@ use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
 use gitea_model::{Comment, Issue};
 
 use crate::args::{OpenClosed, UserArg, resolve_users};
+use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
-use super::shared::{self, Cx, IssuePatch, label_chip, markdown, timeago};
+use super::shared::{self, Cx, IssuePatch};
 use super::{
     Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
     PinArgs, TargetArgs, ViewArgs,
@@ -358,8 +359,13 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
                 format!("#{}", issue.number),
                 issue.state.to_string(),
                 issue.title.clone(),
-                issue.labels.iter().map(|l| label_chip(&term, l)).collect::<Vec<_>>().join(", "),
-                timeago(issue.updated_at),
+                issue
+                    .labels
+                    .iter()
+                    .map(|l| support::render::label_chip(&term, l))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
             ]);
         }
         table.banner(support::banner(issues.len(), total, &noun));
@@ -401,15 +407,18 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
     // "open • opened by alice • 1 comment" rather than "opened —".
     let mut facts = Vec::from([issue.state.to_string()]);
     facts.push(match (&issue.user, issue.created_at.filter(|t| !t.is_unset())) {
-        (Some(u), Some(t)) => format!("opened by {} {}", u.login, timeago(Some(t))),
+        (Some(u), Some(t)) => {
+            format!("opened by {} {}", u.login, support::render::ago(Some(&t), Blank::EmDash))
+        }
         (Some(u), None) => format!("opened by {}", u.login),
-        (None, Some(t)) => format!("opened {}", timeago(Some(t))),
+        (None, Some(t)) => format!("opened {}", support::render::ago(Some(&t), Blank::EmDash)),
         (None, None) => "opened".to_owned(),
     });
     facts.push(format!("{} comment{}", issue.comments, if issue.comments == 1 { "" } else { "s" }));
     text.push_str(&format!("{}\n", facts.join(" • ")));
     if !issue.labels.is_empty() {
-        let labels: Vec<String> = issue.labels.iter().map(|l| label_chip(term, l)).collect();
+        let labels: Vec<String> =
+            issue.labels.iter().map(|l| support::render::label_chip(term, l)).collect();
         text.push_str(&format!("Labels: {}\n", labels.join(", ")));
     }
     if let Some(m) = &issue.milestone {
@@ -420,7 +429,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         text.push_str(&format!("Assignees: {}\n", who.join(", ")));
     }
     if let Some(due) = issue.due_date.filter(|t| !t.is_unset()) {
-        text.push_str(&format!("Due: {}\n", shared::date(Some(due))));
+        text.push_str(&format!("Due: {}\n", support::render::date(Some(&due), Blank::EmDash)));
     }
     if issue.pin_order > 0 {
         text.push_str(&format!("Pinned at position {}\n", issue.pin_order));
@@ -429,7 +438,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
     if issue.body.trim().is_empty() {
         text.push_str("No description provided.\n");
     } else {
-        text.push_str(&markdown(term, &issue.body));
+        text.push_str(&support::render::markdown(term, &issue.body));
     }
 
     if let Some(comments) = comments {
@@ -437,10 +446,10 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
             text.push_str(&format!(
                 "\n─── {} commented {} (comment {})\n",
                 c.user.as_ref().map(|u| u.login.as_str()).unwrap_or("someone"),
-                timeago(c.created_at),
+                support::render::ago(c.created_at.as_ref(), Blank::EmDash),
                 c.id
             ));
-            text.push_str(&markdown(term, &c.body));
+            text.push_str(&support::render::markdown(term, &c.body));
         }
         if comments.is_empty() {
             text.push_str("\nNo comments.\n");
