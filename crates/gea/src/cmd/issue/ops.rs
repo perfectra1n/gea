@@ -1501,6 +1501,35 @@ mod tests {
         Arc::new(fake)
     }
 
+    /// Bug this prevents: `issue lock 4 5` with the lock of #4 made and the read after it
+    /// failing, reporting #4 as failed, so a re-run said "already locked". A lock that went
+    /// through is done; the failed read is a warning.
+    #[test]
+    fn a_failed_read_after_a_lock_does_not_fail_the_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&reads);
+        let path = "/api/v1/repos/o/r/issues/1";
+        let fake = testing::on_fn(testing::transport(), "GET", path, move |_| {
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => Canned::json(
+                    200,
+                    r#"{"number":1,"title":"t1","state":"open","is_locked":false,"html_url":"https://forge.test/o/r/issues/1"}"#,
+                ),
+                _ => Canned::json(502, r#"{"message":"bad gateway"}"#),
+            }
+        });
+        let fake = Arc::new(testing::on(fake, "PUT", &format!("{path}/lock"), testing::empty()));
+        let (result, out) = testing::run_captured(
+            &["issue", "lock", "1", "-R", "o/r", "--json", "number,is_locked"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "the read after the lock was tried");
+        assert_eq!(out, "{\"number\":1,\"is_locked\":true}\n");
+    }
+
     /// `-r too-heated` is sent the way Gitea's own UI writes it.
     #[test]
     fn lock_sends_the_gitea_reason_string() {
