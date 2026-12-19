@@ -205,9 +205,52 @@ pub fn merge_units(
     Ok(merged)
 }
 
+/// `current` with every unit the team can reach set to `level` (what `--permission` means once a
+/// team has per-unit levels). A unit at `none` stays at `none`, so changing a level never quietly
+/// grants a unit the team was kept out of, and an external unit gets at most `read`, as
+/// [`merge_units`] gives it.
+pub fn relevel(current: &BTreeMap<String, String>, level: &str) -> BTreeMap<String, String> {
+    current
+        .iter()
+        .map(|(unit, old)| {
+            let external = unit.parse::<TeamUnit>().is_ok_and(TeamUnit::is_external);
+            let access = match level.parse::<UnitLevel>() {
+                _ if old == UnitLevel::None.as_str() => old.as_str(),
+                Ok(UnitLevel::Write) if external => UnitLevel::Read.as_str(),
+                Ok(_) | Err(_) => level,
+            };
+            (unit.clone(), access.to_owned())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `team edit --permission write` raised an external tracker or wiki to
+    /// `write`, the level `--unit` refuses for them.
+    #[test]
+    fn relevel_keeps_none_and_caps_external_units_at_read() {
+        let current: BTreeMap<String, String> = [
+            ("repo.code", "read"),
+            ("repo.ext_issues", "read"),
+            ("repo.ext_wiki", "none"),
+            ("repo.wiki", "none"),
+        ]
+        .into_iter()
+        .map(|(u, l)| (u.to_owned(), l.to_owned()))
+        .collect();
+        let got = relevel(&current, "write");
+        let want: Vec<(&str, &str)> = vec![
+            ("repo.code", "write"),
+            ("repo.ext_issues", "read"),
+            ("repo.ext_wiki", "none"),
+            ("repo.wiki", "none"),
+        ];
+        assert_eq!(got.iter().map(|(u, l)| (u.as_str(), l.as_str())).collect::<Vec<_>>(), want);
+        assert_eq!(relevel(&current, "read")["repo.code"], "read");
+    }
 
     #[test]
     fn a_grant_parses_typed_or_is_refused_at_the_boundary() {

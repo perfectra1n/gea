@@ -46,7 +46,7 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
-use crate::args::team_unit::merge_units;
+use crate::args::team_unit::{merge_units, relevel};
 use crate::args::{
     DefaultOwner, RepoArg, Switch, UnitGrant, UnitLevel, UserArg, YesArg, known_enum,
 };
@@ -173,16 +173,16 @@ pub struct EditArgs {
     #[arg(long = "unit", value_name = "UNIT[=LEVEL]")]
     pub units: Vec<UnitGrant>,
     /// Give the team every repository in the organization
-    #[arg(long = "all-repositories", conflicts_with = "no_all_repositories")]
+    #[arg(long = "all-repositories", overrides_with = "no_all_repositories")]
     pub all_repositories: bool,
     /// Stop giving the team every repository in the organization
-    #[arg(long = "no-all-repositories")]
+    #[arg(long = "no-all-repositories", overrides_with = "all_repositories")]
     pub no_all_repositories: bool,
     /// Let members create repositories in the organization
-    #[arg(long = "can-create-repos", conflicts_with = "no_can_create_repos")]
+    #[arg(long = "can-create-repos", overrides_with = "no_can_create_repos")]
     pub can_create_repos: bool,
     /// Stop members creating repositories in the organization
-    #[arg(long = "no-can-create-repos")]
+    #[arg(long = "no-can-create-repos", overrides_with = "can_create_repos")]
     pub no_can_create_repos: bool,
 }
 
@@ -380,23 +380,13 @@ async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
 ///
 /// The units go out as `units_map` only (see the module docs), and the server ignores
 /// `permission` whenever a map is present, so `--permission` is applied by re-levelling the units
-/// the team can already reach, before any `--unit` is merged. Units at `none` stay at `none`:
-/// changing a level must not quietly grant access to a unit the team was kept out of.
+/// the team can already reach ([`relevel`]), before any `--unit` is merged.
 fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
     let team_level =
         Some(&current.permission).filter(|p| **p != AccessMode::None).map(AccessMode::as_str);
     let level = args.permission.as_ref().map(PermissionLevel::as_str).or(team_level);
     let relevelled = match args.permission.as_ref().map(PermissionLevel::as_str) {
-        Some(new) if !current.units_map.is_empty() => Some(
-            current
-                .units_map
-                .iter()
-                .map(|(unit, old)| {
-                    let access = if old == "none" { old.as_str() } else { new };
-                    (unit.clone(), access.to_owned())
-                })
-                .collect(),
-        ),
+        Some(new) if !current.units_map.is_empty() => Some(relevel(&current.units_map, new)),
         Some(_) | None => None,
     };
     let units_map = if !args.units.is_empty() {

@@ -145,10 +145,10 @@ pub struct EditArgs {
     #[arg(long, value_name = "EMAIL")]
     pub email: Option<String>,
     /// Let repository admins add and remove teams' access to their repositories
-    #[arg(long, conflicts_with = "no_repo_admins_change_team_access")]
+    #[arg(long, overrides_with = "no_repo_admins_change_team_access")]
     pub repo_admins_change_team_access: bool,
     /// Only organization owners change teams' access to repositories
-    #[arg(long)]
+    #[arg(long, overrides_with = "repo_admins_change_team_access")]
     pub no_repo_admins_change_team_access: bool,
 }
 

@@ -1,5 +1,6 @@
 ---
 source: crates/gea/tests/cli.rs
+assertion_line: 802
 expression: help
 ---
 Create an account, and optionally make it a site administrator
@@ -31,7 +32,7 @@ Options:
           Make the account a site administrator
 
       --prohibit-login
-          Create the account unable to sign in
+          Close the account's sign-in, by a request sent right after the one that creates it
 
       --restricted
           Restrict the account: it can only see repositories it is explicitly given access to

@@ -216,7 +216,7 @@ pub struct CreateArgs {
     #[arg(long)]
     pub admin: bool,
 
-    /// Create the account unable to sign in
+    /// Close the account's sign-in, by a request sent right after the one that creates it
     #[arg(long)]
     pub prohibit_login: bool,
 
@@ -255,31 +255,31 @@ pub struct EditArgs {
     pub username: UserArg,
 
     /// Grant site administrator
-    #[arg(long, conflicts_with = "no_admin")]
+    #[arg(long, overrides_with = "no_admin")]
     pub admin: bool,
     /// Revoke site administrator
-    #[arg(long)]
+    #[arg(long, overrides_with = "admin")]
     pub no_admin: bool,
 
     /// Allow the account to sign in
-    #[arg(long, conflicts_with = "deactivate")]
+    #[arg(long, overrides_with = "deactivate")]
     pub activate: bool,
     /// Stop the account signing in, without deleting anything
-    #[arg(long)]
+    #[arg(long, overrides_with = "activate")]
     pub deactivate: bool,
 
     /// Refuse this account's sign-ins outright
-    #[arg(long, conflicts_with = "allow_login")]
+    #[arg(long, overrides_with = "allow_login")]
     pub prohibit_login: bool,
     /// Undo --prohibit-login
-    #[arg(long)]
+    #[arg(long, overrides_with = "prohibit_login")]
     pub allow_login: bool,
 
     /// Restrict the account to repositories it is explicitly given access to
-    #[arg(long, conflicts_with = "unrestrict")]
+    #[arg(long, overrides_with = "unrestrict")]
     pub restrict: bool,
     /// Undo --restrict
-    #[arg(long)]
+    #[arg(long, overrides_with = "restrict")]
     pub unrestrict: bool,
 
     /// New email address
@@ -324,24 +324,24 @@ pub struct EditArgs {
     pub website: Option<String>,
 
     /// Let the account create Git hooks, which run on the server
-    #[arg(long, conflicts_with = "no_allow_git_hook")]
+    #[arg(long, overrides_with = "no_allow_git_hook")]
     pub allow_git_hook: bool,
     /// Undo --allow-git-hook
-    #[arg(long)]
+    #[arg(long, overrides_with = "allow_git_hook")]
     pub no_allow_git_hook: bool,
 
     /// Let the account import repositories from the server's own disk
-    #[arg(long, conflicts_with = "no_allow_import_local")]
+    #[arg(long, overrides_with = "no_allow_import_local")]
     pub allow_import_local: bool,
     /// Undo --allow-import-local
-    #[arg(long)]
+    #[arg(long, overrides_with = "allow_import_local")]
     pub no_allow_import_local: bool,
 
     /// Let the account create organizations
-    #[arg(long, conflicts_with = "no_allow_create_organization")]
+    #[arg(long, overrides_with = "no_allow_create_organization")]
     pub allow_create_organization: bool,
     /// Stop the account creating organizations
-    #[arg(long)]
+    #[arg(long, overrides_with = "allow_create_organization")]
     pub no_allow_create_organization: bool,
 }
 
@@ -876,6 +876,31 @@ mod tests {
         let mut n = blank_edit("ada");
         n.max_repo_creation = Some(-1);
         assert_eq!(patch_from(&n)["max_repo_creation"], serde_json::json!(-1));
+    }
+
+    /// Every `--x`/`--no-x` pair is read as a [`Switch`]: the last one typed wins, as `gh` reads
+    /// them, rather than the pair being a conflict.
+    #[test]
+    fn the_last_of_a_flag_pair_wins() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: EditArgs,
+        }
+        let parse = |words: &[&str]| {
+            let argv =
+                std::iter::once("t").chain(std::iter::once("ada")).chain(words.iter().copied());
+            patch_from(&<Harness as clap::Parser>::try_parse_from(argv).unwrap().args)
+        };
+        for (words, key, want) in [
+            (&["--admin", "--no-admin"][..], "admin", false),
+            (&["--deactivate", "--activate"][..], "active", true),
+            (&["--allow-login", "--prohibit-login"][..], "prohibit_login", true),
+            (&["--allow-git-hook", "--no-allow-git-hook"][..], "allow_git_hook", false),
+            (&["--no-allow-import-local", "--allow-import-local"][..], "allow_import_local", true),
+        ] {
+            assert_eq!(parse(words)[key], serde_json::json!(want), "{words:?}");
+        }
     }
 
     /// Bug this prevents: a spec rename leaving `EDIT_KEYS` pointing at a key Gitea ignores, so
