@@ -94,6 +94,10 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A short SHA a user typed | `gitea_core::types::AbbrevSha` → `resolve::expand_sha(local, api, slug, &short)` (local `git` only when `from_checkout`); `resolve::is_missing(&err)` for either 404 shape |
 | A commit's status checks, exit 0/1/8 | `cmd::status_checks::show(rt, emit, api, Checked { host, slug, sha, subject: CheckSubject::… })`; a summary only: `combined` + `summary`; the parts: `verdict`, `table`, `report`, `finish` |
 | A diff, or any text a contributor chose | `cmd::diff_view::render(text, term, allow_escapes)` (defang, then colour); `diff_view::sanitize(text, allow)` for a file name or a subject |
+| A branch, tag or commit to resolve on the server | `args::RevArg` (not classified locally); a new branch or tag name: `args::RefName` (`git check-ref-format`) |
+| A user or a team in an allow-list or a review request | `args::Principal` (`USER` \| `ORG/TEAM`, `@me` included); `Principal::split`; `protection::check_teams` before any write; `protection::AllowListEdit::resolve(api, set_edit)` then `.apply(users, teams)` |
+| `--x` / `--no-x` | two `bool` fields with `overrides_with` each other, read with `args::Switch::from_flags(on, off).get()` |
+| A branch or tag protection rule by name | `protection::RulePattern` (`glob` / `exactly`), `protection::find` / `require` over the rule list (`Rule` is implemented for `BranchProtection` and `TagProtection`) |
 | `--add-X` / `--remove-X` | `support::SetEdit::new(&add, &remove)`, `.validate(flag, Compare::…)` before the runtime, `.apply(current, ..)` for a replace-only route |
 | A title and body | flatten `support::BodyOpts` (`-b`, `-F`, `-e`) and `resolve(rt, seed)`; other flag names: `editor::BodySource` |
 | Open the editor | `Interact::of(rt).edit(seed, Ext::Markdown)` (the editor is `interact::EditorCmd`'s choice) |
