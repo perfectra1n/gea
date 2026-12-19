@@ -1,6 +1,6 @@
 ---
 source: crates/gea/src/cmd/workflow.rs
-assertion_line: 1238
+assertion_line: 1252
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea workflow list
@@ -42,7 +42,7 @@ state	active
 events	push, workflow_dispatch
 runs-on	ubuntu-latest
 jobs	build
-dispatch	yes: `gea workflow run ci.yml`
+dispatch	yes: `gea workflow run ci.yml --host forge.test -R o/r`
 input env	choice (staging|prod)
 url	https://forge.test/o/r/src/branch/main/.gitea/workflows/ci.yml
 -> ok
