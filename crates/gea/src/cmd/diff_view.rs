@@ -151,6 +151,12 @@ pub fn sanitize(text: &str, allow: bool) -> String {
     if allow { text.to_owned() } else { crate::output::table::defang_block(text) }
 }
 
+/// The path of a `---`/`+++` line, as git writes it after the marker: exactly one trailing tab
+/// taken off (git ends the line with one when the path has a space), then [`unquote_path`].
+pub fn marker_path(raw: &str) -> String {
+    unquote_path(raw.strip_suffix('\t').unwrap_or(raw))
+}
+
 /// A path as git writes it in a diff header, unquoted.
 ///
 /// git wraps a path with unusual bytes in double quotes and C-escapes it (`core.quotePath`):
@@ -285,5 +291,14 @@ mod tests {
         assert_eq!(unquote_path(r#""a\tb\"c\\d""#), "a\tb\"c\\d");
         assert_eq!(unquote_path("plain name.txt"), "plain name.txt");
         assert_eq!(unquote_path(r#""\377""#), "\u{fffd}", "not UTF-8: replaced, not dropped");
+    }
+
+    /// git ends a `---`/`+++` path that has a space with one tab; only that one is removed.
+    #[test]
+    fn marker_paths_lose_one_trailing_tab() {
+        assert_eq!(marker_path("b/with space.txt\t"), "b/with space.txt");
+        assert_eq!(marker_path("b/tab\t\t"), "b/tab\t", "only one");
+        assert_eq!(marker_path("\"b/caf\\303\\251 x.txt\"\t"), "b/café x.txt");
+        assert_eq!(marker_path("b/plain"), "b/plain");
     }
 }
