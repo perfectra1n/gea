@@ -575,8 +575,8 @@ const INPUT_FLAG: support::interact::Needed<'static> =
     support::interact::Needed::Flag("-f NAME=VALUE");
 
 /// Everything a prompt shows comes from the workflow file, which a contributor's branch can
-/// write: it reaches the terminal defanged. A default that defanging would change is not
-/// pre-filled, since Enter would then send something other than the file's default.
+/// write: it reaches the terminal defanged. No default is pre-filled: an input with one is never
+/// asked for (see [`prompt_inputs`]).
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
         // `prompt_inputs` asks only for inputs with no default, so there is none to pre-fill.
