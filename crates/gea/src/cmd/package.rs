@@ -37,8 +37,9 @@
 //! `/api/packages/{owner}/generic/{name}/{version}/{file}`, with no native client at all. So
 //! `gea package upload` is that client, and uploads to the generic registry only. The route is
 //! outside `/api/v1`, so it goes through `gitea_core`'s [`RootPath`] and `Client::root_empty`,
-//! which keep the host check, retry policy, error classification and dry-run seam of every other
-//! request.
+//! which keep the host check, error classification and dry-run seam of every other request, and
+//! send each `PUT` once, never retried: a registry upload is not idempotent. A failure is read
+//! against the version's own listing, where a file with the same size and SHA-256 is this file.
 
 use std::path::PathBuf;
 
@@ -53,6 +54,7 @@ use gitea_model::Package;
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown, usage};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -355,7 +357,7 @@ async fn list(
 pub(crate) fn fill_list(t: &mut Table, packages: &[Package]) {
     t.headers(["NAME", "VERSION", "TYPE", "LINKED REPO", "CREATED"]);
     for p in packages {
-        t.row([
+        t.text_row([
             p.name.clone(),
             support::render::dash(&p.version),
             support::render::dash(&p.r#type),
@@ -420,27 +422,38 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     // `let _ =` throughout: `fmt::Write` on a `String` cannot fail.
     use std::fmt::Write as _;
     let mut o = String::new();
-    let repo = p.repository.as_ref().map(|r| r.full_name.as_str()).unwrap_or("");
+    let repo = defang_line(p.repository.as_ref().map(|r| r.full_name.as_str()).unwrap_or(""));
+    let repo = repo.as_str();
+    let (name, version, kind, url) = (
+        defang_line(&p.name),
+        defang_line(&p.version),
+        defang_line(&p.r#type),
+        defang_line(&p.html_url),
+    );
     if !term.tty {
-        let _ = writeln!(o, "{}\t{}\t{}\t{}\t{}", p.name, p.version, p.r#type, repo, p.html_url);
+        let _ = writeln!(o, "{name}\t{version}\t{kind}\t{repo}\t{url}");
         return o;
     }
-    let _ = writeln!(o, "{} {}", p.name, p.version);
+    let _ = writeln!(o, "{name} {version}");
     let _ = writeln!(o);
-    let _ = writeln!(o, "type      {}", support::render::dash(&p.r#type));
+    let _ = writeln!(o, "type      {}", support::render::dash(&kind));
     let _ = writeln!(
         o,
         "owner     {}",
-        support::render::dash(p.owner.as_ref().map(|u| u.login.as_str()).unwrap_or(""))
+        support::render::dash(&defang_line(
+            p.owner.as_ref().map(|u| u.login.as_str()).unwrap_or("")
+        ))
     );
     let _ = writeln!(
         o,
         "creator   {}",
-        support::render::dash(p.creator.as_ref().map(|u| u.login.as_str()).unwrap_or(""))
+        support::render::dash(&defang_line(
+            p.creator.as_ref().map(|u| u.login.as_str()).unwrap_or("")
+        ))
     );
     let _ = writeln!(o, "linked to {}", support::render::dash(repo));
     let _ = writeln!(o, "created   {}", support::render::when(p.created_at));
-    let _ = writeln!(o, "url       {}", support::render::dash(&p.html_url));
+    let _ = writeln!(o, "url       {}", support::render::dash(&url));
     let _ = writeln!(o);
     let _ = writeln!(
         o,
@@ -493,7 +506,7 @@ async fn files(
 pub(crate) fn fill_files(t: &mut Table, files: &[gitea_model::PackageFile]) {
     t.headers(["NAME", "SIZE", "SHA256"]);
     for f in files {
-        t.row([
+        t.text_row([
             f.name.clone(),
             crate::cmd::support::size::human(f.size),
             // Twelve characters: enough to recognise, short enough not to eat the terminal. The
@@ -533,7 +546,7 @@ async fn versions(
 pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
     t.headers(["VERSION", "CREATED", "CREATOR"]);
     for p in versions {
-        t.row([
+        t.text_row([
             p.version.clone(),
             support::render::when(p.created_at),
             support::render::dash(p.creator.as_ref().map(|u| u.login.as_str()).unwrap_or("")),
@@ -545,16 +558,20 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let repo = link_target(&owner, &args.repo)?;
     let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
+    let shown = defang_line(&package.name);
     let wanted = format!("{owner}/{repo}");
     match package.linked_to() {
         Some(current) if current.eq_ignore_ascii_case(&wanted) => {
-            support::note(rt.term(), &format!("{} is already linked to {current}", package.name));
+            support::note(
+                rt.term(),
+                &format!("{shown} is already linked to {}", defang_line(current)),
+            );
             return Ok(());
         }
         Some(current) => {
             return Err(usage(format!(
-                "{} is already linked to {current}; unlink it first with `{}`",
-                package.name,
+                "{shown} is already linked to {}; unlink it first with `{}`",
+                defang_line(current),
                 package.command("unlink", &owner)
             )));
         }
@@ -564,9 +581,8 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
         |e| {
             if e.is_not_found() {
                 e.with_hint(format!(
-                    "{owner} has no repository {repo:?}, or the package {} is gone. List the \
+                    "{owner} has no repository {repo:?}, or the package {shown} is gone. List the \
                      repositories with `gea repo list {}`.",
-                    package.name,
                     shell_word(&owner)
                 ))
             } else {
@@ -574,7 +590,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
             }
         },
     )?;
-    support::note(rt.term(), &format!("Linked {} to {wanted}", package.name));
+    support::note(rt.term(), &format!("Linked {shown} to {wanted}"));
     Ok(())
 }
 
@@ -582,12 +598,18 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
     let Some(current) = package.linked_to() else {
-        support::note(rt.term(), &format!("{} is not linked to a repository", package.name));
+        support::note(
+            rt.term(),
+            &format!("{} is not linked to a repository", defang_line(&package.name)),
+        );
         return Ok(());
     };
     let current = current.to_owned();
     api.package().unlink_package(&owner, &package.r#type, &package.name).await?;
-    support::note(rt.term(), &format!("Unlinked {} from {current}", package.name));
+    support::note(
+        rt.term(),
+        &format!("Unlinked {} from {}", defang_line(&package.name), defang_line(&current)),
+    );
     Ok(())
 }
 
@@ -634,14 +656,23 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
         support::Action::Question(&format!(
             "Delete {} {} ({}) from {owner}? Most registries will refuse to accept that version \
              number again.",
-            found.name, found.version, found.r#type
+            defang_line(&found.name),
+            defang_line(&found.version),
+            defang_line(&found.r#type)
         )),
     )?;
     api.package()
         .delete_package_version(&owner, &found.r#type, &found.name, &found.version)
         .await
         .map_err(|e| explain(e, &owner))?;
-    support::note(rt.term(), &format!("Deleted {} {} from {owner}", found.name, found.version));
+    support::note(
+        rt.term(),
+        &format!(
+            "Deleted {} {} from {owner}",
+            defang_line(&found.name),
+            defang_line(&found.version)
+        ),
+    );
     Ok(())
 }
 
@@ -656,8 +687,8 @@ async fn delete_all(rt: &Runtime, api: &Api, owner: &str, args: &DeleteArgs) -> 
         format!(
             "deleting every version ({count}) of {} ({}) from {owner} cannot be undone, and gea \
              cannot ask you to type its name to confirm ({}); pass --yes",
-            package.name,
-            package.r#type,
+            defang_line(&package.name),
+            defang_line(&package.r#type),
             support::interact::why_not_asked(None)
         ),
     )?;
@@ -669,8 +700,8 @@ async fn delete_all(rt: &Runtime, api: &Api, owner: &str, args: &DeleteArgs) -> 
         rt.term(),
         &format!(
             "Deleted {} ({}) from {owner}: {count} version{}",
-            package.name,
-            package.r#type,
+            defang_line(&package.name),
+            defang_line(&package.r#type),
             support::page::plural_s(count as u64)
         ),
     );
@@ -686,11 +717,42 @@ struct Upload {
     /// The name the registry stores it under: the path's last component.
     name: String,
     size: u64,
+    /// The file's SHA-256, lower-case hex, as the registry reports a stored file's.
+    sha256: String,
+}
+
+/// What the version already holds under an upload's name (compared ignoring case, as Gitea
+/// does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Nothing: the file is to be sent.
+    Absent,
+    /// This very file: same size and SHA-256. Nothing to send; a re-run converges.
+    Same,
+    /// Another file under the same name: the version cannot take this one.
+    Different,
+}
+
+impl Upload {
+    fn held_in(&self, files: &[gitea_model::PackageFile]) -> Held {
+        match files.iter().find(|f| f.name.to_lowercase() == self.name.to_lowercase()) {
+            None => Held::Absent,
+            Some(f)
+                if u64::try_from(f.size).ok() == Some(self.size)
+                    && f.sha256.eq_ignore_ascii_case(&self.sha256) =>
+            {
+                Held::Same
+            }
+            Some(_) => Held::Different,
+        }
+    }
 }
 
 /// The files of `upload`, refused before any request when one is missing, unreadable, not a
 /// file, or would be stored under the same name as another. Gitea compares file names in a
-/// version ignoring case, so two names that differ only in case clash too.
+/// version ignoring case, so two names that differ only in case clash too. Each file is read
+/// once, streaming, for its SHA-256, which is what tells "already stored" from "a different file
+/// under the same name".
 fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
     let mut out: Vec<Upload> = Vec::with_capacity(paths.len());
     for path in paths {
@@ -708,9 +770,6 @@ fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
                 path.display()
             )));
         }
-        // Opened, not read: an unreadable file is refused now rather than after earlier files
-        // are already in the version, which cannot be undone.
-        std::fs::File::open(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
         if let Some(earlier) = out.iter().find(|u| u.name.to_lowercase() == name.to_lowercase()) {
             return Err(usage(format!(
                 "{} and {} would both be stored as {name}, ignoring case as Gitea does; rename \
@@ -719,9 +778,43 @@ fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
                 path.display()
             )));
         }
-        out.push(Upload { path: path.clone(), name: name.to_owned(), size: meta.len() });
+        // Read now: an unreadable file is refused before earlier files are in the version,
+        // which cannot be undone.
+        let (size, sha256) = digest(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+        out.push(Upload { path: path.clone(), name: name.to_owned(), size, sha256 });
     }
     Ok(out)
+}
+
+/// The file's size and SHA-256 (lower-case hex), read in fixed-size chunks.
+fn digest(path: &std::path::Path) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    let hex = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((size, hex))
+}
+
+/// The version's files, or none when the version does not exist yet (which the first upload
+/// creates).
+async fn version_files(api: &Api, target: &Target<'_>) -> Result<Vec<gitea_model::PackageFile>> {
+    let Target { owner, name, version } = *target;
+    match api.package().list_package_files(owner, GENERIC, name, version).await {
+        Ok(files) => Ok(files),
+        Err(e) if e.is_not_found() => Ok(Vec::new()),
+        Err(e) => Err(explain(e, owner)),
+    }
 }
 
 async fn upload(
@@ -733,65 +826,123 @@ async fn upload(
     emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
-    let (name, version) = (args.name.as_str(), args.version.as_str());
+    let target = Target { owner: &owner, name: args.name.as_str(), version: args.version.as_str() };
 
-    // A version keeps its files: refuse a name it holds before uploading any, rather than stop
-    // halfway with some files in and the rest refused. A 404 is a version that does not exist
-    // yet, which the first upload creates.
-    let existing = match api.package().list_package_files(&owner, GENERIC, name, version).await {
-        Ok(existing) => existing,
-        Err(e) if e.is_not_found() => Vec::new(),
-        Err(e) => return Err(explain(e, &owner)),
-    };
-    if let Some(clash) = files
-        .iter()
-        .find(|u| existing.iter().any(|f| f.name.to_lowercase() == u.name.to_lowercase()))
-    {
-        return Err(immutable(&owner, name, version, &clash.name));
+    // A version keeps its files. A name it holds with this very content is skipped, so a re-run
+    // after a partial upload converges; a name it holds with other content is refused before
+    // anything is sent, rather than stopping halfway with some files in.
+    let existing = version_files(api, &target).await?;
+    let mut done: Vec<String> = Vec::new();
+    let mut to_send: Vec<&Upload> = Vec::new();
+    for file in files {
+        match file.held_in(&existing) {
+            Held::Absent => to_send.push(file),
+            Held::Same => {
+                support::note(
+                    rt.term(),
+                    &format!(
+                        "{} is already stored in {}, unchanged; skipping it",
+                        defang_line(&file.name),
+                        target.describe()
+                    ),
+                );
+                done.push(format!("{} already stored", defang_line(&file.name)));
+            }
+            Held::Different => {
+                return Err(immutable(target.owner, target.name, target.version, &file.name));
+            }
+        }
     }
 
-    for file in files {
-        let path = RootPath::new(["api", "packages", &owner, GENERIC, name, version, &file.name])?;
+    for (i, file) in to_send.iter().enumerate() {
+        let path = RootPath::new([
+            "api",
+            "packages",
+            target.owner,
+            GENERIC,
+            target.name,
+            target.version,
+            &file.name,
+        ])?;
         let body = Body::Octets {
             mime: "application/octet-stream".to_owned(),
             src: Source::Path(file.path.clone()),
         };
+        // Sent once (`root_empty` never retries a registry PUT): what a failure means is decided
+        // here, against the registry's own listing.
         match rt.client().root_empty(Method::PUT, &path, body, WRITE_PACKAGE).await {
-            Ok(()) => emit.done(&format!(
-                "uploaded {} ({}) to {owner}/{GENERIC}/{name} {version}",
-                file.name,
-                crate::cmd::support::size::human(i64::try_from(file.size).unwrap_or(i64::MAX))
-            )),
+            Ok(()) => {}
             // A dry run withholds each PUT; carry on so the report lists every one.
-            Err(e) if gitea_core::dry_run::withheld(&e) => {}
-            Err(e) => return Err(upload_failed(api, e, &owner, name, version, &file.name).await),
+            Err(e) if gitea_core::dry_run::withheld(&e) => continue,
+            Err(e) => {
+                // Whatever failed, the version may hold the file anyway (a proxy timing out on
+                // a PUT that landed): read what it holds before saying what happened.
+                let now = version_files(api, &target).await.unwrap_or_default();
+                match file.held_in(&now) {
+                    Held::Same => support::warn(&format!(
+                        "note: the upload of {} reported a failure, but the version holds it \
+                         with the same size and SHA-256; taking it as uploaded",
+                        defang_line(&file.name)
+                    )),
+                    held => {
+                        let e = upload_failed(api, e, &target, file, held).await;
+                        return Err(partly_uploaded(e, &target, &done, &to_send[i..]));
+                    }
+                }
+            }
         }
+        emit.done(&format!(
+            "uploaded {} ({}) to {}",
+            defang_line(&file.name),
+            crate::cmd::support::size::human(i64::try_from(file.size).unwrap_or(i64::MAX)),
+            target.describe()
+        ));
+        done.push(format!("stored {}", defang_line(&file.name)));
     }
     let address = support::WebUrl::root(rt)
-        .segment(&owner)?
+        .segment(target.owner)?
         .segment("-")?
         .segment("packages")?
         .segment(GENERIC)?
-        .segment(name)?
-        .segment(version)?;
+        .segment(target.name)?
+        .segment(target.version)?;
     emit.line(address.as_str())
 }
 
-/// What a failed upload means, in the registry's terms.
+/// The version an upload writes to.
+#[derive(Debug, Clone, Copy)]
+struct Target<'a> {
+    owner: &'a str,
+    name: &'a str,
+    version: &'a str,
+}
+
+impl Target<'_> {
+    /// `acme/generic/tool 1.0`, defanged: the names are the user's, but they are echoed.
+    fn describe(&self) -> String {
+        defang_line(&format!("{}/{GENERIC}/{} {}", self.owner, self.name, self.version))
+    }
+}
+
+/// What a failed upload means, in the registry's terms, given what the version now holds under
+/// the file's name.
 ///
+/// Another file there (whatever the status said, a 409 included) is the immutability refusal.
 /// The registry answers a token without the `write:package` scope, or without write access to
 /// the owner's packages, with a 401 — which would otherwise read as "your token was rejected"
-/// and send the user to replace a token that works. A `GET /user` tells the two apart.
+/// and send the user to replace a token that works; a `GET /user` tells the two apart.
 async fn upload_failed(
     api: &Api,
     e: Error,
-    owner: &str,
-    name: &str,
-    version: &str,
-    file: &str,
+    target: &Target<'_>,
+    file: &Upload,
+    held: Held,
 ) -> Error {
+    let Target { owner, name, version } = *target;
+    if held == Held::Different || e.ctx.status == Some(409) {
+        return immutable(owner, name, version, &file.name);
+    }
     match e.ctx.status {
-        Some(409) => immutable(owner, name, version, file),
         Some(401) if api.user().get_current().await.is_ok() => {
             let client = api.client();
             Error::new(ErrorKind::InsufficientScope {
@@ -813,6 +964,35 @@ async fn upload_failed(
         ),
         _ => e,
     }
+}
+
+/// A failure after some files are in the version: a version cannot be changed, so the user is
+/// told exactly what it now holds, why the next file failed (with that error's request, hint and
+/// exit code), and the command that uploads the rest — which skips anything already stored, so
+/// running it converges. Before anything is in the version, the failure is reported as it is.
+fn partly_uploaded(e: Error, target: &Target<'_>, done: &[String], rest: &[&Upload]) -> Error {
+    let ([failed, ..], false) = (rest, done.is_empty()) else { return e };
+    let retry = gitea_core::error::render::Command::new("package upload")
+        .operand(target.name)
+        .operand(target.version);
+    let retry = rest
+        .iter()
+        .fold(retry, |cmd, file| cmd.operand(&file.path.display().to_string()))
+        .flag_value("--owner", target.owner);
+    Error::new(ErrorKind::PartlyDone {
+        what: format!(
+            "{} of {} files are in {}",
+            done.len(),
+            done.len() + rest.len(),
+            target.describe()
+        ),
+        done: done.to_vec(),
+        failed: vec![(
+            format!("upload {}", defang_line(&failed.name)),
+            gitea_core::error::StepFailure::from(&e),
+        )],
+        retry: vec![retry.into()],
+    })
 }
 
 /// A file the version already holds: packages are immutable, so the answer is a new version.
@@ -910,7 +1090,7 @@ async fn resolve(
     match <[Package; 1]>::try_from(candidates) {
         Ok([only]) => Ok(only),
         Err(candidates) if candidates.is_empty() => Err(missing(owner, name, version, r#type)),
-        Err(candidates) => Err(ambiguous(verb, name, &candidates)),
+        Err(candidates) => Err(ambiguous(verb, owner, name, &candidates)),
     }
 }
 
@@ -1083,11 +1263,12 @@ impl Verb {
 ///
 /// Lists them, because the user's next command is one of these lines and retyping the whole
 /// invocation from `--help` is friction they do not need.
-fn ambiguous(verb: Verb, name: &str, candidates: &[Package]) -> Error {
+fn ambiguous(verb: Verb, owner: &str, name: &str, candidates: &[Package]) -> Error {
+    let owner = shell_word(owner);
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
         lines.push_str(&format!(
-            "\n  gea package {} {} {} --type {}",
+            "\n  gea package {} {} {} --type {} --owner {owner}",
             verb.as_str(),
             shell_word(&p.name),
             shell_word(&p.version),
@@ -1104,15 +1285,16 @@ fn ambiguous(verb: Verb, name: &str, candidates: &[Package]) -> Error {
         kinds.dedup();
         if let [kind] = kinds.as_slice() {
             lines.push_str(&format!(
-                "\nor every version at once:\n  gea package delete {} --all --type {}",
+                "\nor every version at once:\n  gea package delete {} --all --type {} --owner {owner}",
                 shell_word(name),
                 shell_word(kind)
             ));
         }
     }
     usage(format!(
-        "{name:?} matches {} package versions, so it is not clear which one you mean. Name the \
+        "{:?} matches {} package versions, so it is not clear which one you mean. Name the \
          version (and --type if the name exists in more than one registry):{lines}",
+        defang_line(name),
         candidates.len()
     ))
 }
@@ -1326,6 +1508,7 @@ mod tests {
     fn an_ambiguous_name_refuses_and_lists_the_candidates() {
         let e = ambiguous(
             Verb::View,
+            "my org",
             "mycrate",
             &[pkg("mycrate", "1.2.3", "cargo"), pkg("mycrate", "1.3.0", "cargo")],
         );
@@ -1333,7 +1516,7 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("1.2.3"), "{msg}");
         assert!(msg.contains("1.3.0"), "{msg}");
-        assert!(msg.contains("--type cargo"), "{msg}");
+        assert!(msg.contains("--type cargo --owner 'my org'"), "{msg}");
     }
 
     /// A 404 the server answered, with the request it answered.
@@ -1602,9 +1785,14 @@ mod whole_package {
         let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(VERSIONS));
         let (result, _) = run(&["package", "delete", "tool", "--owner", "acme", "--yes"], fake);
         let err = result.unwrap_err();
-        let shown =
-            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-        assert!(shown.contains("gea package delete tool --all"), "{shown}");
+        // Every suggested command names the owner, the destructive `--all` one above all: run
+        // from another checkout, without it, it would act on a different owner's package.
+        let msg = err.to_string();
+        assert!(msg.contains("gea package delete tool --all --type generic --owner acme"), "{msg}");
+        assert!(
+            msg.lines().filter(|l| l.contains("gea package")).all(|l| l.contains("--owner acme")),
+            "{msg}"
+        );
     }
 
     fn files_in(dir: &tempfile::TempDir, names: &[&str]) -> Vec<String> {
@@ -1722,6 +1910,146 @@ mod whole_package {
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("immutable"), "{err}");
         assert!(err.to_string().contains("gea package delete tool 1.0"), "{err}");
+    }
+
+    /// The SHA-256 of what `files_in` writes for `name`.
+    fn sha_of(name: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(format!("{name} payload")).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The listing a version holding `name` (as `files_in` wrote it) answers with.
+    fn holding(name: &str) -> String {
+        format!(
+            r#"[{{"name":"{name}","size":{},"sha256":"{}"}}]"#,
+            format!("{name} payload").len(),
+            sha_of(name)
+        )
+    }
+
+    /// Any failure (here a 502 for a PUT that landed) is read against the version's listing: the
+    /// same name, size and SHA-256 is this file, so the upload succeeded.
+    #[test]
+    fn a_failed_put_whose_file_is_stored_after_all_is_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let fake = t::transport().on_sequence(
+            t::method("GET"),
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            vec![Canned::json(404, NO_VERSION), Canned::json(200, holding("a.bin"))],
+        );
+        let fake = t::on(
+            fake,
+            "PUT",
+            "/api/packages/acme/generic/tool/1.0/a.bin",
+            Canned::json(502, r#"{"message":"bad gateway"}"#),
+        );
+        let (result, fake) = run(&upload_argv(&files), fake);
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin").len(), 1);
+    }
+
+    /// A re-run after a partial upload converges: a file the version already holds with the
+    /// same size and SHA-256 is skipped, not refused, and only the rest is sent.
+    #[test]
+    fn a_file_already_stored_unchanged_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(200, holding("a.bin")),
+        );
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin", Canned::new(201));
+        let (result, fake) = run(&upload_argv(&files), fake);
+        result.unwrap();
+        assert!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin").is_empty());
+        assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin").len(), 1);
+    }
+
+    /// The same name and size with another SHA-256 is a different file: the immutable refusal,
+    /// before anything is sent.
+    #[test]
+    fn a_stored_file_with_another_digest_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let other = holding("a.bin").replace(&sha_of("a.bin"), &"0".repeat(64));
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(200, other),
+        );
+        let (result, fake) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("immutable"), "{err}");
+        assert!(fake.calls().iter().all(|c| c.method != "PUT"), "{:?}", fake.calls());
+    }
+
+    /// Bug this prevents: a failure on the second file leaving the user unsure what the version
+    /// now holds. It is a `PartlyDone` naming the stored file and the command for the rest, and
+    /// it keeps the failed request and its exit class.
+    #[test]
+    fn a_failure_midway_lists_what_is_already_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin", Canned::new(201));
+        let fake = t::on(
+            fake,
+            "PUT",
+            "/api/packages/acme/generic/tool/1.0/b.bin",
+            Canned::json(500, r#"{"message":"disk full"}"#),
+        );
+        let (result, fake) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 7, "a server error's class: {err}");
+        let ErrorKind::PartlyDone { done, failed, retry, .. } = err.kind() else {
+            panic!("{err:?}")
+        };
+        assert_eq!(done, &["stored a.bin"]);
+        assert_eq!(failed[0].0, "upload b.bin");
+        assert_eq!(
+            failed[0].1.request.as_deref(),
+            Some("PUT /api/packages/acme/generic/tool/1.0/b.bin")
+        );
+        let retry = retry[0].to_string();
+        assert!(retry.starts_with("gea package upload tool 1.0 "), "{retry}");
+        assert!(retry.ends_with("b.bin --owner acme"), "{retry}");
+        assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin").len(), 1);
+    }
+
+    /// A refusal partway keeps its hint: a 413 after one file is stored still says why.
+    #[test]
+    fn a_partial_failure_keeps_the_failed_steps_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "b.bin"]);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            Canned::json(404, NO_VERSION),
+        );
+        let fake =
+            t::on(fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin", Canned::new(201));
+        let fake = t::on(
+            fake,
+            "PUT",
+            "/api/packages/acme/generic/tool/1.0/b.bin",
+            Canned::json(413, r#"{"message":"too large"}"#),
+        );
+        let (result, _) = run(&upload_argv(&files), fake);
+        let err = result.unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = err.kind() else { panic!("{err:?}") };
+        assert!(failed[0].1.hint.as_deref().is_some_and(|h| h.contains("LIMIT_SIZE_GENERIC")));
     }
 
     /// The registry answers a working token without `write:package` with 401; that is a scope

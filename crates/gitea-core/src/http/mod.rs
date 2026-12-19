@@ -671,12 +671,14 @@ impl Client {
     }
 
     /// Send `method` with `body` to a web-root route outside `/api/v1` — the package registry's
-    /// `/api/packages/{owner}/{type}/…` — with the client's credential, retry policy, error
-    /// classification, redaction and dry-run seam. Any 2xx is success and its body is drained.
+    /// `/api/packages/{owner}/{type}/…` — with the client's credential, error classification,
+    /// redaction and dry-run seam. Any 2xx is success and its body is drained.
     ///
-    /// `scope` is the token scope the route needs, so a 403 names it as a generated operation's
-    /// would. A body from [`Source::Stdin`] is never retried, as everywhere else; a file is.
-    /// A failure's `request:` line names `path`, not an `/api/v1/…` path that does not exist.
+    /// Sent **once, never retried**: a registry `PUT` is not idempotent (a second attempt after
+    /// one that landed is a 409 for a file that is there), so the caller decides what a failure
+    /// means. `scope` is the token scope the route needs, so a 403 names it as a generated
+    /// operation's would. A failure's `request:` line names `path`, not an `/api/v1/…` path that
+    /// does not exist.
     pub async fn root_empty(
         &self,
         method: Method,
@@ -687,9 +689,32 @@ impl Client {
         let (mut req, url) = self.web_request(method, &self.root_url(path))?;
         req.body = body;
         req.scope = Some(scope);
-        let resp = self.web_send(&req, &url).await?;
+        let resp = self.once().web_send(&req, &url).await?;
         resp.bytes().await?;
         Ok(())
+    }
+
+    /// The same client — instance, credential, transport — that sends each request once, with
+    /// no retry: for a write that is not safe to repeat.
+    fn once(&self) -> Client {
+        Client {
+            inner: Arc::new(Inner {
+                api_base: self.inner.api_base.clone(),
+                web_base: self.inner.web_base.clone(),
+                host: self.inner.host.clone(),
+                login: self.inner.login.clone(),
+                creds: self.inner.creds.clone(),
+                transport: Arc::clone(&self.inner.transport),
+                retry: RetryPolicy::none(),
+                token_source: self.inner.token_source.clone(),
+                probe_404: self.inner.probe_404,
+                caps: Mutex::new(None),
+                caps_gate: tokio::sync::Mutex::new(()),
+                on_wait: self.inner.on_wait.clone(),
+                on_warning: self.inner.on_warning.clone(),
+                upgrade_warned: AtomicBool::new(self.inner.upgrade_warned.load(Ordering::Relaxed)),
+            }),
+        }
     }
 
     /// The same instance, same transport, same retry policy — with no credential.
@@ -2640,6 +2665,25 @@ mod tests {
         assert_eq!(call.url, "https://git.example.org/api/packages/o/generic/n/1.0/f.bin");
         assert_eq!(call.headers.iter().find(|(n, _)| n == "authorization").unwrap().1, "token tok");
         assert!(call.body.is_none(), "a file is streamed, never buffered by the client");
+    }
+
+    /// Bug this prevents: a registry `PUT` retried after a 5xx that had in fact stored the file,
+    /// whose second attempt then fails with a 409 for a file the first one put there.
+    #[tokio::test]
+    async fn a_root_request_is_sent_once_and_never_retried() {
+        let t = Arc::new(FakeTransport::new().on(
+            Method::PUT,
+            "/api/packages/o/generic/n/1.0/f.bin",
+            Canned::json(502, "{}"),
+        ));
+        let c = Client::builder("https://git.example.org", Auth::token("tok"))
+            .transport(t.clone())
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let path = RootPath::new(["api", "packages", "o", "generic", "n", "1.0", "f.bin"]).unwrap();
+        c.root_empty(Method::PUT, &path, Body::None, "write:package").await.unwrap_err();
+        assert_eq!(t.call_count(), 1, "the PUT was retried");
     }
 
     /// A failure names the route that was really asked for, and the scope the route needs.
