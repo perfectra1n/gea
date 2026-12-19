@@ -90,7 +90,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         };
         let url =
             format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
-        return support::open_web(rt, &url);
+        return support::Interact::of(rt).open(&url);
     }
 
     let limit = support::limit(args.limit, globals);

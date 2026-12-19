@@ -49,6 +49,8 @@
 //! wrappers at the bottom of this file take the newtypes, so every call site in layers above
 //! is type-checked, and `.get()` appears in exactly one place per operation.
 
+use std::io::Write as _;
+
 use gitea_client::Api;
 use gitea_core::error::{Resource, Result};
 use gitea_core::http::Request;
@@ -79,9 +81,9 @@ pub struct Cx {
     /// The instance's web root, for `-w/--web` and for `html_url` fallbacks.
     pub web: String,
     repo: Option<RepoSlug>,
-    /// The editor, resolved — `git config core.editor` and all — only when one is opened.
+    /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
+    /// the browser for `-w/--web`.
     pub interact: support::Interact,
-    browser: Option<String>,
     debug: bool,
 }
 
@@ -94,8 +96,6 @@ impl Cx {
 
     /// For a command that works without one — `gea label list --org acme`.
     pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit) -> Self {
-        let env = &crate::env::PROCESS;
-        let host = Some(rt.host().as_str());
         Self {
             api: Api::new(rt.client().clone()),
             term: *rt.term(),
@@ -103,7 +103,6 @@ impl Cx {
             web: rt.client().web_base().to_owned(),
             repo: None,
             interact: support::Interact::of(rt),
-            browser: rt.config().resolved_browser(host, env),
             debug: rt.is_debug(),
         }
     }
@@ -131,7 +130,6 @@ impl Cx {
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
             interact: support::Interact::for_test("true"),
-            browser: None,
             debug: false,
         }
     }
@@ -161,14 +159,9 @@ impl Cx {
 
     pub fn trace(&self, message: &str) {
         if self.debug {
-            eprintln!("debug: {message}");
+            // Discarded rather than `eprintln!`, which panics when stderr is a closed pipe.
+            let _ = writeln!(std::io::stderr(), "debug: {message}");
         }
-    }
-
-    /// Open a URL in the configured browser, detached, or print it when stdout is not a
-    /// terminal — [`support::open_url`], the one way every `--web` does it.
-    pub fn browse(&self, url: &str) -> Result<()> {
-        support::open_url(&self.term, self.browser.clone(), url)
     }
 
     /// Ask for one line of text, which `flag` supplies otherwise. Callers must check
@@ -531,8 +524,7 @@ mod tests {
     use super::*;
 
     /// Bug this prevents: `issue view --web | cat` (and release's) starting a browser and
-    /// blocking until it exits, instead of printing the URL like every other `--web`. The
-    /// configured browser here is `false`, which fails if it is ever started.
+    /// blocking until it exits, instead of printing the URL like every other `--web`.
     #[test]
     fn web_in_a_pipe_prints_the_url_instead_of_starting_a_browser() {
         let api = crate::cmd::support::testing::api(std::sync::Arc::new(
@@ -540,7 +532,7 @@ mod tests {
         ));
         let globals = GlobalOpts::default();
         let buf = output::capture::Buffer::default();
-        let mut cx = Cx::for_test(
+        let cx = Cx::for_test(
             api,
             None,
             Term::piped(),
@@ -548,8 +540,7 @@ mod tests {
             gitea_client::fields::FIELDS_ISSUE,
             &buf,
         );
-        cx.browser = Some("false".to_owned());
-        cx.browse("https://git.example.org/o/r/issues/1").expect("printed, not opened");
+        cx.interact.open("https://git.example.org/o/r/issues/1").expect("printed, not opened");
     }
 
     /// Bug this prevents: a sparse patch that serialises its unset fields. `{"state":""}` on
