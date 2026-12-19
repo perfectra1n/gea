@@ -2579,7 +2579,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         .and_text("  (if the commit is not on the server yet)"),
                 )
                 .todo(
-                    Line::step(2, format!("gea run list --commit {}{scope}", expected.short()))
+                    Line::step(2, format!("gea run list --commit {}{scope}", expected.as_str()))
                         .and_text("  (find the run of the expected commit)"),
                 )
         }
@@ -5401,7 +5401,12 @@ mod tests {
             },
             RequestCtx::default(),
         );
-        assert!(out.contains("gea run list --commit 0000000 -R perf3ct/gea"), "{out}");
+        assert!(
+            out.contains(
+                "gea run list --commit 0000000c0ffee0ddba11f00dfeedface0b5e55ed -R perf3ct/gea"
+            ),
+            "{out}"
+        );
         insta::assert_snapshot!(out);
     }
 

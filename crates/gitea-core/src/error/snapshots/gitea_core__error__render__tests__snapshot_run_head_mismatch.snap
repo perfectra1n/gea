@@ -11,4 +11,4 @@ error: workflow run 918 is of commit f36d1a7, not the expected 0000000
 what to do:
   this run is not the one for your commit.
   1. git push  (if the commit is not on the server yet)
-  2. gea run list --commit 0000000 -R perf3ct/gea  (find the run of the expected commit)
+  2. gea run list --commit 0000000c0ffee0ddba11f00dfeedface0b5e55ed -R perf3ct/gea  (find the run of the expected commit)

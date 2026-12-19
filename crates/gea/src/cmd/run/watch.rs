@@ -47,8 +47,8 @@ pub(super) async fn watch(
     let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Unfinished).await?;
     // The first poll is the resolution itself; every later one is by the resolved id.
     let run = resolve_run(api, ctx, &given, Fallback::ToNumber).await?;
-    if let Some(expected) = expected {
-        expect_head(slug, &run, expected)?;
+    if let Some(expected) = &expected {
+        expect_head(slug, &run, expected.clone())?;
     }
     let timeout = args.timeout.unwrap_or(Timeout::NEVER);
     let mut ticker = Ticker::start(args.interval, timeout)?;
@@ -58,22 +58,25 @@ pub(super) async fn watch(
         Watched::TimedOut(run) => Err(Error::new(ErrorKind::StillPending {
             what: format!("run {} ({})", run.id, defang_line(&run.status)),
             waited: ticker.waited(),
-            resume: resume(run.id, slug, args, timeout),
+            resume: resume(run.id, slug, args, expected.as_ref(), timeout),
         })),
     }
 }
 
 /// `gea run watch` again, as it was given: the run by id, and every flag that changes the wait.
+/// `--expect-head` names the commit it resolved to, never the revision as typed: `HEAD` or a
+/// branch may name another commit by the time the hint is pasted.
 pub(super) fn resume(
     id: gitea_core::types::ids::RunId,
     slug: &RepoSlug,
     args: &WatchArgs,
+    expected: Option<&gitea_core::types::CommitSha>,
     timeout: Timeout,
 ) -> gitea_core::error::render::Command {
     Resume::new(&["run", "watch", &id.to_string()])
         .opt("-R", slug)
         .switch("--exit-status", args.exit_status)
-        .opt_if("--expect-head", args.expect_head.as_ref())
+        .opt_if("--expect-head", expected)
         .interval(args.interval, "3")
         .opt("--timeout", timeout)
         .into()
@@ -227,11 +230,14 @@ mod tests {
             gitea_core::types::ids::RunId::new(7),
             &RepoSlug::new("o", "r"),
             &args,
+            Some(&SHA.parse().unwrap()),
             "10m".parse().unwrap(),
         );
+        // Bug this prevents: `--expect-head HEAD~1` repeated as typed, so a hint pasted after
+        // another commit guarded a different commit than the watch did.
         assert_eq!(
             hint.to_string(),
-            "gea run watch 7 -R o/r --exit-status --expect-head 'HEAD~1' -i 5s --timeout 10m"
+            format!("gea run watch 7 -R o/r --exit-status --expect-head {SHA} -i 5s --timeout 10m")
         );
     }
 
