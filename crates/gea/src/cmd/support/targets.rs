@@ -29,6 +29,9 @@ use crate::args::YesArg;
 #[derive(Debug)]
 pub struct Plan<T> {
     targets: Vec<Target<T>>,
+    /// How many targets the user named, before two naming one thing were merged: what decides
+    /// between one document and an array, so `delete v1 v1` prints the array `v1 v2` would.
+    named: usize,
 }
 
 /// One checked target, with the name the user gave it, for the failure report.
@@ -84,7 +87,7 @@ impl<T> Plan<T> {
             }
         }
         if failed.is_empty() {
-            Ok(Self { targets })
+            Ok(Self { targets, named: total })
         } else {
             Err(Error::new(ErrorKind::TargetsFailed { failed, total }))
         }
@@ -139,7 +142,7 @@ impl<T> Plan<T> {
         mut act: impl AsyncFnMut(T) -> Result<R>,
         human: impl Fn(&R) -> String,
     ) -> Result<()> {
-        let gathered = emit.machine() && self.targets.len() > 1;
+        let gathered = emit.machine() && self.named > 1;
         let mut done = Vec::new();
         let mut withheld = 0usize;
         let result = self
@@ -504,6 +507,18 @@ mod tests {
         assert_eq!(buf.text(), "[{\"number\":1},{\"number\":2},{\"number\":3}]\n");
     }
 
+    /// Bug this prevents: `delete 1 1 --json` printing a bare object where `delete 1 2` prints
+    /// an array, so a script's `.[]` broke on a repeated name. Several names are an array.
+    #[tokio::test]
+    async fn two_names_for_one_target_still_print_an_array() {
+        let api = testing::api(forge(None, None));
+        let (mut emit, buf) =
+            testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let (result, _) = delete_emitting(&api, &numbers(&[1, 1]), &mut emit).await;
+        result.unwrap();
+        assert_eq!(buf.text(), "[{\"number\":1}]\n");
+    }
+
     /// Bug this prevents: a failure halfway losing the documents of the targets that did
     /// change. The successes are written, then the command fails.
     #[tokio::test]
@@ -547,7 +562,7 @@ mod tests {
     /// fragment the command always used.
     #[test]
     fn one_confirmation_names_every_target() {
-        let one = Plan { targets: vec![Target { label: "4".into(), value: 4 }] };
+        let one = Plan { targets: vec![Target { label: "4".into(), value: 4 }], named: 1 };
         let e = one.confirm(YesArg::default(), |n| format!("delete webhook {n}")).unwrap_err();
         assert_eq!(e.to_string(), "delete webhook 4 is destructive; pass --yes to confirm");
 
@@ -556,6 +571,7 @@ mod tests {
                 Target { label: "4".into(), value: 4 },
                 Target { label: "5".into(), value: 5 },
             ],
+            named: 2,
         };
         let e = two.confirm(YesArg::default(), |n| format!("delete webhook {n}")).unwrap_err();
         assert!(e.to_string().contains("delete webhook 4; delete webhook 5"), "{e}");

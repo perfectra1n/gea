@@ -361,13 +361,15 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
     let (mut pi, mut ni) = (0usize, 0usize);
     let (mut star, mut mark) = (None, 0usize);
     while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        // A `*` is a wildcard first, even facing a literal `*` in the name, or it would be
+        // spent as a plain character and `*x` would miss `*ax`.
+        if pi < p.len() && p[pi] == '*' {
             star = Some(pi);
             mark = ni;
             pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
         } else if let Some(s) = star {
             pi = s + 1;
             mark += 1;
@@ -514,6 +516,9 @@ mod tests {
         assert!(glob_match("*", "anything"));
         assert!(glob_match("checksums.???", "checksums.txt"));
         assert!(!glob_match("*.deb", "gea.tar.gz"));
+        // A `*` facing a literal `*` in the name is still a wildcard.
+        assert!(glob_match("*x", "*ax"));
+        assert!(glob_match("a*", "a*"));
         // The pathological pattern that makes a naive recursive matcher hang.
         assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
     }
