@@ -204,7 +204,7 @@ pub async fn run_comment(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &CommentArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
@@ -306,7 +306,7 @@ pub async fn run_edit(
     globals: &GlobalOpts,
     args: &EditArgs,
     sets: EditSets<'_>,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let EditSets { labels, assignees } = sets;
     let api = support::api(rt);

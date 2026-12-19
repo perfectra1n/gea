@@ -40,7 +40,7 @@ pub fn fields(cmd: &Cmd) -> FieldTable {
     }
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     let Cmd::Search(args) = cmd;
     let cap = support::item_cap(globals);
 

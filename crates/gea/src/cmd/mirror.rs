@@ -176,7 +176,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // -------------------------------------------------------------------------------------- list
 
-async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit<'_>) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let mirrors = fetch(api, globals, slug).await?;
     let shown = Shown::counted("push mirrors").when_empty(format!(
         "{slug} has no push mirrors. Add one with `gea mirror add <address>`. For a new pull mirror, use `gea repo create --mirror-from`."
@@ -213,7 +213,7 @@ async fn add(
     api: &Api,
     slug: &RepoSlug,
     args: &AddArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     if let Some(warning) = credentials_in_address(&args.address) {
         porcelain::note(rt.term(), &warning);
@@ -357,12 +357,7 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
 // ------------------------------------------------------------------------------------ status
 
-async fn status(
-    api: &Api,
-    globals: &GlobalOpts,
-    slug: &RepoSlug,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+async fn status(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let (repo, mirrors) = status_state(api, globals, slug).await?;
     emit.one_text(&mirrors, |term| render_status(term, slug, &repo, &mirrors))
 }

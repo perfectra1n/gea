@@ -74,12 +74,7 @@ impl Candidate {
     }
 }
 
-pub async fn run(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     // Every path here writes or reads git config in *this* checkout, so unlike the rest of the
     // group there is no `-R` shortcut: without a work tree there is nothing to configure.
     gitea_core::context::require_git_repo(rt.git())?;
@@ -107,7 +102,7 @@ pub async fn run(
 /// The `source` line is the point. "gea is talking to them/proj" invites the question "why?", and
 /// `RepoSource` already knows the answer — `-R`, an environment variable, this very config key, or
 /// remote-name scoring with the score it won by.
-fn view(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit<'_>) -> Result<()> {
+fn view(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
     let ctx = rt.repo(globals)?;
     emit.line(&ctx.slug.to_string())?;
     support::note(rt.term(), &format!("resolved from {}", ctx.source));
