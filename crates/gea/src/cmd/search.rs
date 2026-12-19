@@ -301,11 +301,7 @@ async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryAr
 fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
     let query = terms(&args.query).unwrap_or_default();
     if args.web {
-        let url = format!(
-            "{}/explore/code?q={}",
-            rt.client().web_base(),
-            gitea_core::http::encode::query(&query)
-        );
+        let url = support::WebUrl::root(rt).path("explore/code").query(&[("q", &query)]);
         return support::Interact::of(rt).open(&url);
     }
     Err(no_code_api(&query))

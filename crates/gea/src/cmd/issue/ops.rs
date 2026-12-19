@@ -21,7 +21,6 @@ use gitea_client::query::{
     IssueListIssuesQuery,
 };
 use gitea_core::error::{Error, Result};
-use gitea_core::http::encode;
 use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
 use gitea_model::{Comment, Issue};
 
@@ -94,19 +93,12 @@ struct Draft {
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
-        let mut url = format!("{}/{}/issues/new", cx.web, cx.repo()?);
-        let query = encode::query_string(
-            [
-                ("title", a.title.as_deref().unwrap_or("")),
-                ("body", a.body.as_deref().unwrap_or("")),
-            ]
-            .into_iter()
-            .filter(|(_, v)| !v.is_empty()),
-        );
-        if !query.is_empty() {
-            url.push('?');
-            url.push_str(&query);
-        }
+        let prefill: Vec<(&str, &str)> =
+            [("title", a.title.as_deref()), ("body", a.body.as_deref())]
+                .into_iter()
+                .filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| (k, v)))
+                .collect();
+        let url = cx.web.clone().repo(cx.repo()?).path("issues/new").query(&prefill);
         return cx.interact.open(&url);
     }
 
@@ -287,8 +279,13 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
 
 async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if a.web {
-        let query = encode::query_string([("state", a.state.as_query())]);
-        return cx.interact.open(&format!("{}/{}/issues?{query}", cx.web, cx.repo()?));
+        let url = cx
+            .web
+            .clone()
+            .repo(cx.repo()?)
+            .segment("issues")
+            .query(&[("state", a.state.as_query())]);
+        return cx.interact.open(&url);
     }
 
     // `type=issues`: this endpoint answers with pull requests too, and a pull request that
@@ -395,7 +392,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
         (shared::get_issue(cx, a.target.number).await?, Vec::new())
     };
     if a.web {
-        return cx.interact.open(&issue.html_url);
+        return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
     cx.emit.one_text(&issue, |term| view_text(term, &issue, a.comments.then_some(&comments[..])))
 }
@@ -503,7 +500,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
         let issue = shared::get_issue(cx, a.target.number).await?;
-        return cx.interact.open(&issue.html_url);
+        return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
 
     let flags = BodySource {
