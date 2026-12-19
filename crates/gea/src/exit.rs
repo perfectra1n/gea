@@ -333,6 +333,14 @@ fn clone_kindless(kind: &ErrorKind) -> Error {
         ErrorKind::CredFilePermissions { path, mode } => {
             Error::new(ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode })
         }
+        ErrorKind::ConnectionSetting { host, key, path, reason } => {
+            Error::new(ErrorKind::ConnectionSetting {
+                host: host.clone(),
+                key: *key,
+                path: path.clone(),
+                reason: reason.clone(),
+            })
+        }
         ErrorKind::UnknownHost { given, known } => {
             Error::new(ErrorKind::UnknownHost { given: given.clone(), known: known.clone() })
         }

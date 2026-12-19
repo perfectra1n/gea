@@ -902,7 +902,11 @@ impl Client {
         for (name, value) in &req.extra_headers {
             let name = http::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| usage(format!("{name:?} is not a valid header name")))?;
-            headers.insert(name, http::HeaderValue::from_str(value)?);
+            let mut value = http::HeaderValue::from_str(value)?;
+            // A header typed for one call (`gea api -H`) is often a credential gea cannot
+            // recognise: masked where headers print, and never sent to another origin.
+            value.set_sensitive(true);
+            headers.insert(name, value);
         }
 
         let url = match url_override {
@@ -2117,6 +2121,15 @@ mod tests {
             ReqwestTransport::with_connection("gitea-core/test", &connection_with(&settings, flag))
                 .unwrap_or_else(|e| panic!("insecure={flag} did not build: {e}"));
         }
+    }
+
+    /// Bug this prevents: a header typed for one call (`gea api -H 'X-Api-Key: …'`) printed by
+    /// `--debug` or carried across a redirect, because gea does not know its name.
+    #[test]
+    fn a_request_s_own_headers_are_marked_sensitive() {
+        let c = Client::builder("https://git.example.org", Auth::None).build().unwrap();
+        let wire = c.prepare(&Request::get("/user").header("X-Api-Key", "k3y"), None).unwrap();
+        assert!(wire.headers.get("x-api-key").is_some_and(http::HeaderValue::is_sensitive));
     }
 
     /// Bug this prevents: a configured header replacing the token, or overriding a `-H` the user

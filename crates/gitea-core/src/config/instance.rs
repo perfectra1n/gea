@@ -22,7 +22,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::error::{Error, Result, usage};
+use crate::error::{Error, ErrorKind, Result, usage};
 
 // ---------------------------------------------------------------------------- InstanceKey
 
@@ -119,6 +119,67 @@ impl InstanceSettings {
     }
 }
 
+// ---------------------------------------------------------------------------- loading
+
+/// Make every host's instance settings in a freshly parsed `hosts.toml` loadable, so one bad
+/// hand-edited value cannot lock the user out of every command (`gea config unset` included).
+///
+/// `insecure` is a bool, or the strings `"true"`/`"false"`; a path is a string; `headers` is a
+/// table of strings. Anything else is removed, with a warning naming the setting and how to set
+/// it again; the next save then leaves it out.
+pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
+    let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return };
+    for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+        let name = host.get("name").and_then(toml::Value::as_str).unwrap_or("?").to_owned();
+        let mut drop = |table: &mut toml::Table, key: &str, k: InstanceKey, reason: &str| {
+            table.remove(key);
+            warnings.push(ErrorKind::ConnectionSetting {
+                host: name.clone(),
+                key: k,
+                path: None,
+                reason: format!(
+                    "{reason} in hosts.toml; it is ignored, and dropped on the next save"
+                ),
+            });
+        };
+        match host.get("insecure").cloned() {
+            None | Some(toml::Value::Boolean(_)) => {}
+            Some(toml::Value::String(s)) => match s.trim().parse::<Insecure>() {
+                Ok(i) => {
+                    host.insert("insecure".to_owned(), toml::Value::Boolean(bool::from(i)));
+                }
+                Err(_) => {
+                    drop(host, "insecure", InstanceKey::Insecure, "it is neither true nor false")
+                }
+            },
+            Some(_) => {
+                drop(host, "insecure", InstanceKey::Insecure, "it is neither true nor false")
+            }
+        }
+        for k in [InstanceKey::CaFile, InstanceKey::ClientCert, InstanceKey::ClientKey] {
+            if host.get(k.as_str()).is_some_and(|v| !v.is_str()) {
+                drop(host, k.as_str(), k, "it is not a file path");
+            }
+        }
+        match host.get_mut("headers") {
+            None => {}
+            Some(toml::Value::Table(headers)) => {
+                let bad: Vec<String> =
+                    headers.iter().filter(|(_, v)| !v.is_str()).map(|(n, _)| n.clone()).collect();
+                for header in bad {
+                    drop(
+                        headers,
+                        &header,
+                        InstanceKey::Headers,
+                        &format!("header {header} is not text"),
+                    );
+                }
+            }
+            Some(_) => drop(host, "headers", InstanceKey::Headers, "it is not a table of headers"),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------- PemPath
 
 /// An absolute path to a PEM file. Resolved and checked readable when set; never checked when
@@ -209,6 +270,8 @@ const RESERVED: &[(&str, &str)] = &[
     ("origin", "the web client's cross-origin checks depend on it"),
     ("sec-fetch-*", "the web client's cross-origin checks depend on it"),
     ("signature", "gea sets it when it signs requests with an SSH key"),
+    ("accept", "it is set per request from what gea expects back"),
+    ("user-agent", "gea names itself in it"),
     ("digest", "gea sets it when it signs requests with an SSH key"),
 ];
 
@@ -414,6 +477,8 @@ mod tests {
             "Sec-Fetch-Site",
             "Signature",
             "Digest",
+            "Accept",
+            "User-Agent",
         ] {
             let e = format!("{name}: x").parse::<HeaderSpec>().unwrap_err();
             assert_eq!(e.exit_code(), 2, "{name}");

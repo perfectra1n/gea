@@ -289,7 +289,7 @@ impl ReqwestTransport {
     async fn follow_across_origins(
         &self,
         method: &Method,
-        mut headers: HeaderMap,
+        headers: HeaderMap,
         timeout: Option<Duration>,
         mut resp: reqwest::Response,
         host: &str,
@@ -298,9 +298,7 @@ impl ReqwestTransport {
         if self.strip.is_empty() || !matches!(*method, Method::GET | Method::HEAD) {
             return Ok(resp);
         }
-        for name in self.strip.iter() {
-            headers.remove(name);
-        }
+        let headers = self.for_another_origin(headers);
         for _ in 0..MAX_REDIRECTS {
             let Some(next) = cross_origin_location(&resp) else { return Ok(resp) };
             let mut rb = self.inner.request(method.clone(), next).headers(headers.clone());
@@ -309,12 +307,40 @@ impl ReqwestTransport {
             }
             resp = rb.send().await.map_err(|e| self.classify(&e, host, scheme))?;
         }
-        Ok(resp)
+        // The same answer the policy gives a same-origin chain that will not end.
+        match cross_origin_location(&resp) {
+            Some(_) => Err(too_many_redirects(host, scheme)),
+            None => Ok(resp),
+        }
+    }
+
+    /// `headers` without anything that must stay with the instance: every name the redaction
+    /// list or the connection's configured headers name, and every value marked sensitive
+    /// where it was made (a `gea api -H` header among them).
+    fn for_another_origin(&self, headers: HeaderMap) -> HeaderMap {
+        let mut kept = HeaderMap::new();
+        for (name, value) in &headers {
+            if !value.is_sensitive() && !self.strip.contains(name) {
+                kept.append(name.clone(), value.clone());
+            }
+        }
+        kept
     }
 
     fn classify(&self, e: &reqwest::Error, host: &str, scheme: &str) -> Error {
         classify_reqwest(e, host, scheme, self.has_identity)
     }
+}
+
+/// The error for a redirect chain longer than [`MAX_REDIRECTS`], wherever it is counted.
+fn too_many_redirects(host: &str, scheme: &str) -> Error {
+    let (h, port) = split_port(host);
+    Error::new(ErrorKind::Connect {
+        host: h,
+        port,
+        cause: format!("more than {MAX_REDIRECTS} redirects"),
+        scheme: scheme.to_owned(),
+    })
 }
 
 /// How many redirects one request follows, the same as reqwest's own default.
@@ -496,6 +522,9 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str, has_identity: 
             });
         }
         source = err.source();
+    }
+    if e.is_redirect() {
+        return too_many_redirects(host, scheme);
     }
 
     let chain = error_chain(e);
@@ -1126,8 +1155,7 @@ mod tests {
                 drop(stream);
             }
         });
-        let t =
-            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let t = ReqwestTransport::new("gitea-core/test").expect("transport");
         for path in [
             "api/v1/repos/o/certificate-manager",
             "api/v1/repos/o/unknownissuer-self-signed",
@@ -1297,6 +1325,56 @@ mod tests {
         for name in ["authorization", "sudo", "x-gitea-otp"] {
             assert!(!b_head.contains(name), "{name} followed: {b_head}");
         }
+    }
+
+    /// Bug this prevents: a chain of redirects between origins ending in whatever the last hop
+    /// answered, where a same-origin chain of the same length is an error.
+    #[tokio::test]
+    async fn too_many_cross_origin_hops_is_the_same_error_as_too_many_redirects() {
+        // Two servers that send every request to each other.
+        let ports = Arc::new(Mutex::new((0u16, 0u16)));
+        let (pa, pb) = (ports.clone(), ports.clone());
+        let (a, _) = recording_server(move |_| {
+            let b = pa.lock().unwrap().1;
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{b}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let (b, _) = recording_server(move |_| {
+            let a = pb.lock().unwrap().0;
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{a}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        *ports.lock().unwrap() = (a, b);
+        let t = ReqwestTransport::new("gitea-core/test").expect("transport");
+        let across = t.execute(get(&format!("http://127.0.0.1:{a}/x"))).await.expect_err("endless");
+        let (port, _) = endless_redirects();
+        let within =
+            t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("endless");
+        for e in [&across, &within] {
+            match e.kind() {
+                ErrorKind::Connect { cause, .. } => assert!(cause.contains("redirects"), "{cause}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Bug this prevents: a header typed with `gea api -H` (often a credential gea cannot
+    /// recognise by name) following a redirect to another host.
+    #[tokio::test]
+    async fn a_sensitive_marked_value_is_not_sent_to_another_origin() {
+        let (b, b_seen) = recording_server(ok_reply);
+        let (a, _) = recording_server(redirect_reply(format!("http://localhost:{b}/x")));
+        let t = ReqwestTransport::new("gitea-core/test").expect("transport");
+        let mut req = get(&format!("http://127.0.0.1:{a}/start"));
+        let mut v = http::HeaderValue::from_static("own-secret");
+        v.set_sensitive(true);
+        req.headers.insert("x-custom-auth", v);
+        let resp = t.execute(req).await.expect("followed");
+        assert_eq!(resp.status, 200);
+        let b_head = b_seen.lock().unwrap().join("");
+        assert!(!b_head.contains("own-secret"), "{b_head}");
     }
 
     #[tokio::test]

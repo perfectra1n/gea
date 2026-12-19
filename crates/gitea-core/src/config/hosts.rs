@@ -414,8 +414,12 @@ impl Hosts {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
-                toml::from_str::<HostsFile>(&text)
-                    .map_err(|e| usage(format!("{} is not valid TOML: {e}", path.display())))?
+                let invalid = |e: &dyn std::fmt::Display| {
+                    usage(format!("{} is not valid TOML: {e}", path.display()))
+                };
+                let mut table: toml::Table = toml::from_str(&text).map_err(|e| invalid(&e))?;
+                super::instance::repair(&mut table, &mut warnings);
+                table.try_into::<HostsFile>().map_err(|e| invalid(&e))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
@@ -1419,6 +1423,42 @@ kind = "pat"
         assert_eq!(h.instance_get(&key, InstanceKey::Headers).unwrap(), "x-b: $B_VAR");
         let e = h.instance_set(&key, InstanceKey::Headers, "Authorization: x", dir.path());
         assert!(e.is_err());
+    }
+
+    /// Bug this prevents: one hand-edited setting (`insecure = "yes"`, a number for a path)
+    /// making hosts.toml unloadable, so no command runs, `gea config unset` included.
+    #[test]
+    fn a_bad_instance_setting_is_dropped_with_a_warning_not_a_load_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\ninsecure = \"yes\"\nca_file = 7\n\n[hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n",
+        );
+        let h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        let entry = h.get(&key).unwrap();
+        assert!(entry.settings.insecure.is_verify());
+        assert!(entry.settings.ca_file.is_none());
+        assert_eq!(
+            entry.settings.headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["x-ok"]
+        );
+        let named: Vec<InstanceKey> = h
+            .warnings()
+            .iter()
+            .filter_map(|w| match w {
+                ErrorKind::ConnectionSetting { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [InstanceKey::Insecure, InstanceKey::CaFile, InstanceKey::Headers]);
+        // The string spellings of a bool are read, not dropped.
+        let quoted = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\ninsecure = \"true\"\n",
+        );
+        let h = load_text(&dir, &quoted);
+        assert!(!h.get(&key).unwrap().settings.insecure.is_verify());
     }
 
     #[test]
