@@ -110,14 +110,17 @@ pub struct Noun {
     pub called: &'static str,
     /// What it is called by, plural: `names`, `titles`.
     pub keys: &'static str,
+    /// The API field that holds what it is called by: `name`, `title`.
+    pub field: &'static str,
 }
 
 /// A repository's or organization's label, called by its name.
-pub const LABEL: Noun = Noun { one: "label", many: "labels", called: "named", keys: "names" };
+pub const LABEL: Noun =
+    Noun { one: "label", many: "labels", called: "named", keys: "names", field: "name" };
 
 /// A repository's milestone, called by its title.
 pub const MILESTONE: Noun =
-    Noun { one: "milestone", many: "milestones", called: "titled", keys: "titles" };
+    Noun { one: "milestone", many: "milestones", called: "titled", keys: "titles", field: "title" };
 
 impl<T> Miss<'_, T> {
     /// The convention's refusal (`docs/porcelain-conventions.md`): a `Usage` error naming
@@ -125,12 +128,14 @@ impl<T> Miss<'_, T> {
     ///
     /// `Usage` rather than `ResourceNotFound` because nothing was sent: this is a name the user
     /// typed that does not exist, discovered locally, and the list of what does exist is the
-    /// useful part. `id_of` names each of several hits, so the user can tell them apart.
+    /// useful part. `id_of` names each of several hits, so the user can tell them apart, and
+    /// [`by_id`] how to reach one of them at `collection`, the API route the hits live at.
     pub fn into_error(
         self,
         noun: Noun,
         name: &str,
         place: &dyn fmt::Display,
+        collection: &str,
         id_of: impl Fn(&T) -> String,
     ) -> Error {
         match self {
@@ -145,15 +150,32 @@ impl<T> Miss<'_, T> {
             }
             Miss::Ambiguous { hits } => usage(format!(
                 "{place} has {} {} {} {name:?} (ids {}); Gitea does not require {} to be \
-                 unique, so rename or delete one — gea will not guess which you meant",
+                 unique, and gea will not guess which you meant. {}",
                 hits.len(),
                 noun.many,
                 noun.called,
                 hits.iter().map(|hit| id_of(hit)).collect::<Vec<_>>().join(", "),
                 noun.keys,
+                by_id(noun, collection),
             )),
         }
     }
+}
+
+/// The way out of two items sharing a name: rename or delete one by its id, at `collection`.
+///
+/// Not `label edit` or `milestone delete`, which look the item up by the same name and are
+/// refused the same way. The commands go to the instance this command runs against.
+fn by_id(noun: Noun, collection: &str) -> String {
+    let api = |words: String| {
+        gitea_core::error::render::command(&words, crate::session::instance().as_deref(), None)
+    };
+    let field = noun.field;
+    format!(
+        "Rename or delete one by its id: `{}` or `{}`",
+        api(format!("api -X PATCH {collection}/<id> -f {field}=<new {field}>")),
+        api(format!("api -X DELETE {collection}/<id>")),
+    )
 }
 
 // ----------------------------------------------------------------------------------- labels
@@ -172,6 +194,14 @@ pub enum LabelScope {
 }
 
 impl LabelScope {
+    /// The API route of the scope's labels: `repos/o/r/labels` or `orgs/o/labels`.
+    pub fn collection(&self) -> String {
+        match self {
+            Self::Repo(slug) => format!("repos/{slug}/labels"),
+            Self::Org(org) => format!("orgs/{org}/labels"),
+        }
+    }
+
     /// Who owns the labels: the repository's owner, or the organization.
     pub fn owner(&self) -> &str {
         match self {
@@ -208,9 +238,9 @@ pub async fn labels(api: &Api, scope: &LabelScope) -> Result<Vec<Label>> {
 /// `Bug` vs `bug` is not a distinction worth a refusal.
 pub async fn label(api: &Api, scope: &LabelScope, name: &str) -> Result<Label> {
     let all = labels(api, scope).await?;
-    pick(&all, name, label_name, Matching::IgnoreCase)
-        .cloned()
-        .map_err(|miss| miss.into_error(LABEL, name, scope, |l| l.id.to_string()))
+    pick(&all, name, label_name, Matching::IgnoreCase).cloned().map_err(|miss| {
+        miss.into_error(LABEL, name, scope, &scope.collection(), |l| l.id.to_string())
+    })
 }
 
 /// Resolve label **names** to the ids `CreateIssueOption.labels` and
@@ -241,21 +271,25 @@ fn ids_among(
     slug: &RepoSlug,
     names: &[String],
 ) -> Result<Vec<LabelId>> {
+    let in_repo = LabelScope::Repo(slug.clone());
+    let in_org = LabelScope::Org(slug.owner.clone());
     names
         .iter()
         .map(|name| {
+            // The scope the miss is in, for the route a refusal of two same-named labels names.
             let hit = match pick(repo, name, label_name, Matching::IgnoreCase) {
                 Err(Miss::None { .. }) => {
                     pick(org, name, label_name, Matching::IgnoreCase).map_err(|miss| match miss {
                         // Name both scopes' labels: either would have done.
-                        Miss::None { .. } => no_label(repo, org),
-                        ambiguous @ Miss::Ambiguous { .. } => ambiguous,
+                        Miss::None { .. } => (no_label(repo, org), &in_repo),
+                        ambiguous @ Miss::Ambiguous { .. } => (ambiguous, &in_org),
                     })
                 }
-                found => found,
+                found => found.map_err(|miss| (miss, &in_repo)),
             };
-            hit.map(|l| l.id)
-                .map_err(|miss| miss.into_error(LABEL, name, slug, |l| l.id.to_string()))
+            hit.map(|l| l.id).map_err(|(miss, scope)| {
+                miss.into_error(LABEL, name, slug, &scope.collection(), |l| l.id.to_string())
+            })
         })
         .collect()
 }
@@ -350,7 +384,10 @@ pub async fn plan_label_change(
     // refusal for a name no label has.
     let exists = |name: &String| repo.iter().chain(&org).any(|l| same_name_ci(name, &l.name));
     if let Some(name) = unattached.iter().find(|n| !exists(n)) {
-        return Err(no_label(&repo, &org).into_error(LABEL, name, slug, |l| l.id.to_string()));
+        let labels = LabelScope::Repo(slug.clone()).collection();
+        return Err(
+            no_label(&repo, &org).into_error(LABEL, name, slug, &labels, |l| l.id.to_string())
+        );
     }
     let mut add = Vec::new();
     for id in ids_among(&repo, &org, slug, &missing)? {
@@ -398,9 +435,9 @@ async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
 /// object.
 pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milestone> {
     let all = milestones(api, slug).await?;
-    pick(&all, title, milestone_title, Matching::IgnoreCase)
-        .cloned()
-        .map_err(|miss| miss.into_error(MILESTONE, title, slug, |m| m.id.to_string()))
+    pick(&all, title, milestone_title, Matching::IgnoreCase).cloned().map_err(|miss| {
+        miss.into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string())
+    })
 }
 
 /// The id a `-m/--milestone` names: [`milestone`]'s, or under [`IdFallback::Accept`] the
@@ -427,15 +464,21 @@ pub async fn milestone_id(
                     // Naming the ids is the way out here: `-m <id>` picks one.
                     Miss::Ambiguous { hits } => usage(format!(
                         "{slug} has {} milestones titled {title:?} (ids {}); Gitea does not \
-                         require titles to be unique, so pass one of the ids with -m <id>, or \
-                         rename or delete one — gea will not guess which you meant",
+                         require titles to be unique, and gea will not guess which you meant. \
+                         Pass one of the ids with -m <id>. {}",
                         hits.len(),
-                        hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")
+                        hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", "),
+                        by_id(MILESTONE, &milestones_route(slug)),
                     )),
                 }
             })
         }
     }
+}
+
+/// The API route of `slug`'s milestones.
+fn milestones_route(slug: &RepoSlug) -> String {
+    format!("repos/{slug}/milestones")
 }
 
 fn milestone_title(milestone: &Milestone) -> &str {
@@ -776,6 +819,35 @@ mod tests {
                 ..Label::default()
             })
             .collect()
+    }
+
+    /// Bug this prevents: two labels or milestones sharing a name refused with "rename or delete
+    /// one", which sends the user to `label edit` or `label delete`, and those look the item up by
+    /// the same name and are refused the same way. The way out goes by id, on the route of the
+    /// scope the two were found in: the repository's labels, the organization's, or the
+    /// milestones.
+    #[tokio::test]
+    async fn two_items_with_one_name_are_reached_by_id() {
+        let slug = RepoSlug::new("o", "r");
+        let dup = attached(&[(4, "bug"), (9, "Bug")]);
+        let e = ids_among(&dup, &[], &slug, &["BUG".to_owned()]).unwrap_err().to_string();
+        assert!(e.contains("(ids 4, 9)"), "{e}");
+        assert!(e.contains("`gea api -X PATCH repos/o/r/labels/<id> -f name=<new name>`"), "{e}");
+        assert!(e.contains("`gea api -X DELETE repos/o/r/labels/<id>`"), "{e}");
+        assert!(!e.contains("label edit") && !e.contains("label delete"), "{e}");
+
+        let e = ids_among(&[], &dup, &slug, &["BUG".to_owned()]).unwrap_err().to_string();
+        assert!(e.contains("`gea api -X DELETE orgs/o/labels/<id>`"), "{e}");
+
+        let api = two_milestones_titled_one_point_oh();
+        let e = milestone(&api, &slug, "1.0").await.unwrap_err().to_string();
+        assert!(
+            e.contains("`gea api -X PATCH repos/o/r/milestones/<id> -f title=<new title>`"),
+            "{e}"
+        );
+        let e = milestone_id(&api, &slug, "1.0", IdFallback::Accept).await.unwrap_err().to_string();
+        assert!(e.contains("-m <id>"), "{e}");
+        assert!(e.contains("`gea api -X DELETE repos/o/r/milestones/<id>`"), "{e}");
     }
 
     /// Bug this prevents: an edit that re-resolved the labels already attached by name. An
