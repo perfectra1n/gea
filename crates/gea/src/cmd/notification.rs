@@ -544,3 +544,48 @@ mod tests {
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const THREADS: &str = r#"[{"id":11,"unread":true,"pinned":false,"repository":{"id":1,"full_name":"o/r"},"subject":{"title":"Fix the build","type":"Issue","state":"open"}}]"#;
+    const THREAD: &str = r#"{"id":11,"unread":false,"pinned":false}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
+    /// that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/notifications", t::one_page(THREADS));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/notifications", t::one_page("[]"));
+        let fake =
+            t::on(fake, "PATCH", "/api/v1/notifications/threads/11", Canned::json(205, THREAD));
+        let fake = t::on(fake, "PUT", "/api/v1/notifications", Canned::json(205, "[]"));
+
+        let runs: [&[&str]; 12] = [
+            &["notification", "list"],
+            &["notification", "list", "--json", "id,unread"],
+            &["notification", "list", "--jq", ".[].subject.title"],
+            &["notification", "list", "--json"],
+            &["notification", "list", "-R", "o/empty"],
+            &["notification", "list", "-R", "o/empty", "--json", "id"],
+            &["notification", "list", "--mark-read"],
+            &["notification", "read", "11"],
+            &["notification", "read", "11", "--json"],
+            &["notification", "read", "11", "--jq", "."],
+            &["notification", "read"],
+            &["notification", "pin", "11", "--json", "id"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

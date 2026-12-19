@@ -1,0 +1,84 @@
+---
+source: crates/gea/src/cmd/workflow.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea workflow list
+CI	ci.yml	active	yes	ubuntu-latest	push, workflow_dispatch	build
+-> ok
+
+$ gea workflow list --json name,state
+[{"name":"ci.yml","state":"active"}]
+-> ok
+
+$ gea workflow list --jq .[].path
+.gitea/workflows/ci.yml
+-> ok
+
+$ gea workflow list --json
+path
+name
+workflow_name
+dispatch
+events
+runs_on
+jobs
+sha
+html_url
+state
+-> ok
+
+$ gea workflow list -R o/none
+-> ok
+
+$ gea workflow list -R o/none --json name
+[]
+-> ok
+
+$ gea workflow view ci.yml
+name	CI
+path	.gitea/workflows/ci.yml
+state	active
+events	push, workflow_dispatch
+runs-on	ubuntu-latest
+jobs	build
+dispatch	yes: `gea workflow run ci.yml`
+input env	choice (staging|prod)
+url	https://forge.test/o/r/src/branch/main/.gitea/workflows/ci.yml
+-> ok
+
+$ gea workflow view ci.yml --json name,dispatch
+{"name":"ci.yml","dispatch":true}
+-> ok
+
+$ gea workflow view ci.yml --yaml
+name: CI
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        options: [staging, prod]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+-> ok
+
+$ gea workflow view ci.yml --yaml --json
+-> exit 2: this command has no selectable --json fields. Remove --json.
+
+$ gea workflow view ci.yml --yaml --jq .
+-> exit 2: this command returns plain text, so --jq has nothing to work on; drop it
+
+$ gea workflow run ci.yml --ref main -f env=prod --json workflow_run_id
+{"workflow_run_id":77}
+-> ok
+
+$ gea workflow disable ci.yml
+-> ok
+
+$ gea workflow disable ci.yml --json
+-> exit 2: this command has no selectable --json fields. Remove --json.
+
+$ gea workflow disable ci.yml --jq .
+-> ok

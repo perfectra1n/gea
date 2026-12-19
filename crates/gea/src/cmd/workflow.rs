@@ -1144,3 +1144,101 @@ on: push
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const DIR: &str = r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file","html_url":"https://forge.test/o/r/src/branch/main/.gitea/workflows/ci.yml"}]"#;
+    const CI: &str = "name: CI\non:\n  push:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        options: [staging, prod]\njobs:\n  build:\n    runs-on: ubuntu-latest\n";
+    const STATES: &str =
+        r#"{"total_count":1,"workflows":[{"id":"ci.yml","name":"CI","state":"active"}]}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the text view,
+    /// and the leaves that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/contents/.gitea/workflows",
+            Canned::json(200, DIR),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/contents/.github/workflows",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/raw/.gitea/workflows/ci.yml",
+            Canned::text(200, CI),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/workflows", Canned::json(200, STATES));
+        let fake =
+            t::on(fake, "PUT", "/api/v1/repos/o/r/actions/workflows/ci.yml/disable", t::empty());
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches",
+            Canned::json(
+                200,
+                r#"{"workflow_run_id":77,"run_url":"https://forge.test/api/v1/repos/o/r/actions/runs/77","html_url":"https://forge.test/o/r/actions/runs/77"}"#,
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/none/contents/.gitea/workflows",
+            Canned::json(200, "[]"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/none/contents/.github/workflows",
+            Canned::json(200, "[]"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/none/actions/workflows",
+            Canned::json(200, r#"{"total_count":0,"workflows":[]}"#),
+        );
+
+        let runs: [&[&str]; 15] = [
+            &["workflow", "list"],
+            &["workflow", "list", "--json", "name,state"],
+            &["workflow", "list", "--jq", ".[].path"],
+            &["workflow", "list", "--json"],
+            &["workflow", "list", "-R", "o/none"],
+            &["workflow", "list", "-R", "o/none", "--json", "name"],
+            &["workflow", "view", "ci.yml"],
+            &["workflow", "view", "ci.yml", "--json", "name,dispatch"],
+            &["workflow", "view", "ci.yml", "--yaml"],
+            &["workflow", "view", "ci.yml", "--yaml", "--json"],
+            &["workflow", "view", "ci.yml", "--yaml", "--jq", "."],
+            &[
+                "workflow",
+                "run",
+                "ci.yml",
+                "--ref",
+                "main",
+                "-f",
+                "env=prod",
+                "--json",
+                "workflow_run_id",
+            ],
+            &["workflow", "disable", "ci.yml"],
+            &["workflow", "disable", "ci.yml", "--json"],
+            &["workflow", "disable", "ci.yml", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

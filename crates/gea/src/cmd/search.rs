@@ -497,3 +497,62 @@ mod tests {
         insta::assert_snapshot!(report);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const REPO: &str = r#"{"id":9,"full_name":"acme/anvil","private":false,"internal":false,"stars_count":3,"description":"Heavy"}"#;
+    const ISSUE: &str = r#"[{"id":1,"number":4,"title":"Too heavy","state":"open","labels":[{"id":2,"name":"bug"}],"repository":{"id":9,"full_name":"acme/anvil"}}]"#;
+    const USER: &str =
+        r#"{"id":1,"login":"ada","full_name":"Ada L","location":"London","followers_count":2}"#;
+    const TOPICS: &str = r#"{"topics":[{"id":1,"topic_name":"rust","repo_count":5}]}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaf
+    /// that prints no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/search",
+            Canned::json(200, format!(r#"{{"ok":true,"data":[{REPO}]}}"#)),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/issues/search", t::one_page(ISSUE));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/users/search",
+            Canned::json(200, format!(r#"{{"ok":true,"data":[{USER}]}}"#)),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/topics/search", Canned::json(200, TOPICS));
+
+        let runs: [&[&str]; 14] = [
+            &["search", "repos", "anvil"],
+            &["search", "repos", "anvil", "--json", "full_name,stars_count"],
+            &["search", "repos", "--json"],
+            &["search", "issues", "heavy"],
+            &["search", "issues", "heavy", "--jq", ".[].title"],
+            &["search", "prs", "heavy", "--json", "number"],
+            &["search", "users", "ada"],
+            &["search", "users", "ada", "--json", "login"],
+            &["search", "topics", "rust"],
+            &["search", "topics", "rust", "--json", "topic_name,repo_count"],
+            &["search", "topics", "--json"],
+            &["search", "code", "fn"],
+            &["search", "code", "fn", "--json"],
+            &["search", "code", "fn", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
