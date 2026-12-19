@@ -54,6 +54,18 @@ Options:
       --remove-project <TITLE>
           Take it off this project board, by title. Repeatable
 
+      --add-blocked-by <NUMBER>
+          Record that it must wait for this issue. Repeatable
+
+      --remove-blocked-by <NUMBER>
+          Remove that it must wait for this issue. Repeatable
+
+      --add-blocks <NUMBER>
+          Record that this issue must wait for it. Repeatable
+
+      --remove-blocks <NUMBER>
+          Remove that this issue must wait for it. Repeatable
+
   -h, --help
           Print help (see a summary with '-h')
 

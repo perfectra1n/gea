@@ -11,11 +11,13 @@ use std::str::FromStr;
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::error::Result;
+use gitea_core::types::ids::IssueIndex;
 use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::Issue;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
+use super::shared::{self, Change, Direction};
 use crate::args::{Deadline, Refusal};
 use crate::cmd::project::model::ProjectRef;
 use crate::cmd::project::ops::{self as project, Scope};
@@ -244,6 +246,126 @@ pub async fn apply_projects(
             continue;
         };
         project::remove_card(api, scope, board.id, column, issue.id).await?;
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------------------- dependencies
+
+/// One dependency to record or remove, against the issue being created or edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    pub other: IssueIndex,
+    pub direction: Direction,
+    pub change: Change,
+}
+
+/// `--blocked-by` and `--blocks` on `create`.
+#[derive(Debug, Default, ClapArgs)]
+pub struct DependsArg {
+    /// The issue must wait for this one: its number. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub blocked_by: Vec<IssueIndex>,
+
+    /// This one must wait for the issue: its number. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub blocks: Vec<IssueIndex>,
+}
+
+impl DependsArg {
+    /// Every dependency the flags record.
+    pub fn links(&self) -> Vec<Link> {
+        [(&self.blocked_by, Direction::BlockedBy), (&self.blocks, Direction::Blocks)]
+            .into_iter()
+            .flat_map(|(numbers, direction)| {
+                numbers.iter().map(move |&other| Link { other, direction, change: Change::Add })
+            })
+            .collect()
+    }
+}
+
+/// `--add-blocked-by`, `--remove-blocked-by`, `--add-blocks` and `--remove-blocks` on `edit`.
+#[derive(Debug, Default, ClapArgs)]
+pub struct DependsEdit {
+    /// Record that it must wait for this issue. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub add_blocked_by: Vec<IssueIndex>,
+
+    /// Remove that it must wait for this issue. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub remove_blocked_by: Vec<IssueIndex>,
+
+    /// Record that this issue must wait for it. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub add_blocks: Vec<IssueIndex>,
+
+    /// Remove that this issue must wait for it. Repeatable
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
+    pub remove_blocks: Vec<IssueIndex>,
+}
+
+impl DependsEdit {
+    /// Refuse a number on both sides of a pair, and an issue depending on itself, before any
+    /// request.
+    pub fn validate(&self, this: IssueIndex) -> Result<()> {
+        let text = |ns: &[IssueIndex]| ns.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (flag, add, remove) in [
+            ("blocked-by", &self.add_blocked_by, &self.remove_blocked_by),
+            ("blocks", &self.add_blocks, &self.remove_blocks),
+        ] {
+            let (add, remove) = (text(add), text(remove));
+            SetEdit::new(&add, &remove).validate(flag, Compare::Exact)?;
+        }
+        if self.links().iter().any(|l| l.other == this) {
+            return Err(support::usage(format!("#{this} cannot depend on itself")));
+        }
+        Ok(())
+    }
+
+    /// Every change the flags ask for, removals first.
+    pub fn links(&self) -> Vec<Link> {
+        [
+            (&self.remove_blocked_by, Direction::BlockedBy, Change::Remove),
+            (&self.remove_blocks, Direction::Blocks, Change::Remove),
+            (&self.add_blocked_by, Direction::BlockedBy, Change::Add),
+            (&self.add_blocks, Direction::Blocks, Change::Add),
+        ]
+        .into_iter()
+        .flat_map(|(numbers, direction, change)| {
+            numbers.iter().map(move |&other| Link { other, direction, change })
+        })
+        .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links().is_empty()
+    }
+}
+
+/// Read every other issue `links` names, before anything is written: a typo in one must not
+/// leave the others recorded, or (on `create`) an issue created.
+pub async fn check_links(api: &Api, slug: &RepoSlug, links: &[Link]) -> Result<()> {
+    let mut seen = Vec::with_capacity(links.len());
+    for link in links {
+        if !seen.contains(&link.other) {
+            shared::get_issue(api, slug, link.other).await?;
+            seen.push(link.other);
+        }
+    }
+    Ok(())
+}
+
+/// Write every one of `links` for `this`, saying each on stderr.
+pub async fn write_links(
+    api: &Api,
+    slug: &RepoSlug,
+    term: &Term,
+    this: IssueIndex,
+    links: &[Link],
+) -> Result<()> {
+    for &Link { other, direction, change } in links {
+        shared::link(api, slug, this, other, direction, change).await?;
+        support::note(term, &shared::link_sentence(this, other, direction, change));
     }
     Ok(())
 }

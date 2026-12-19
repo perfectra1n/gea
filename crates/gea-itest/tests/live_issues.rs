@@ -2574,3 +2574,81 @@ fn an_issue_deadline_set_on_create_matches_one_set_on_edit() {
     assert!(a["due_date"].is_null(), "--remove-deadline left {a}");
     assert_eq!(a["ref"], "", "--remove-ref left {a}");
 }
+
+/// What blocks an issue, and what it blocks, as `issue depends list --json` reports it.
+fn dependencies(inst: &gea_itest::Instance, slug: &str, n: i64) -> Vec<(String, i64)> {
+    let listed = inst.gea([
+        "issue",
+        "depends",
+        "list",
+        &n.to_string(),
+        "-R",
+        slug,
+        "--jq",
+        ".[] | [.dependency, .number]",
+    ]);
+    listed.assert_ok("gea issue depends list");
+    let mut out: Vec<(String, i64)> = listed
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a [direction, number] pair"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Dependencies from `issue create --blocked-by`, swapped by `issue edit`, and set on a pull
+/// request by `pr edit`.
+#[test]
+fn dependencies_can_be_set_from_create_and_edit() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue create", "issue edit", "pr edit"],
+        hits: ["issueCreateIssueDependencies", "issueRemoveIssueDependencies", "issueCreateIssueBlocking"]
+    );
+    let repo = TestRepo::create_initialized(inst, "dependsflags");
+    let slug = repo.slug();
+    let (a, b) = (seed_issue(&repo, "first"), seed_issue(&repo, "second"));
+    let n = inst
+        .gea([
+            "issue",
+            "create",
+            "--title",
+            "waits",
+            "-b",
+            "",
+            "--blocked-by",
+            &a.to_string(),
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea issue create --blocked-by")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    assert_eq!(dependencies(inst, &slug, n), [("blocked_by".to_owned(), a)]);
+
+    inst.gea([
+        "issue",
+        "edit",
+        &n.to_string(),
+        "--remove-blocked-by",
+        &a.to_string(),
+        "--add-blocks",
+        &b.to_string(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue edit --remove-blocked-by --add-blocks");
+    assert_eq!(dependencies(inst, &slug, n), [("blocks".to_owned(), b)]);
+
+    let pr = seed_pull(&repo, "depends-pr");
+    inst.gea(["pr", "edit", &pr.to_string(), "--add-blocked-by", &a.to_string(), "-R", &slug])
+        .assert_ok("gea pr edit --add-blocked-by");
+    assert_eq!(dependencies(inst, &slug, pr), [("blocked_by".to_owned(), a)]);
+
+    inst.gea(["issue", "edit", &n.to_string(), "--add-blocked-by", "99999", "-R", &slug])
+        .assert_code(5, "a dependency on a missing issue");
+}

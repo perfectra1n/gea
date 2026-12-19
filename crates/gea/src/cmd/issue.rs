@@ -59,6 +59,7 @@ branches from issues.
   gea issue create --title 'It broke' -b 'here is how' -a @me -m 1.0
   gea issue view 42 --comments
   gea issue edit 42 --add-label bug --remove-assignee @me
+  gea issue edit 42 --deadline 2026-12-31 --add-project Roadmap --add-blocked-by 7
   gea issue close 42 43 44 -c 'duplicate of #41'
   gea issue lock 42 -r resolved
   gea issue timeline 42 --since 7d
@@ -166,6 +167,9 @@ pub struct CreateArgs {
 
     #[command(flatten)]
     pub projects: meta::ProjectsArg,
+
+    #[command(flatten)]
+    pub depends: meta::DependsArg,
 
     /// Restore a draft written by an earlier failed run
     #[arg(long, value_name = "FILE")]
@@ -331,6 +335,9 @@ pub struct EditArgs {
 
     #[command(flatten)]
     pub projects: meta::ProjectsEdit,
+
+    #[command(flatten)]
+    pub depends: meta::DependsEdit,
 }
 
 #[derive(Debug, ClapArgs)]

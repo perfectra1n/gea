@@ -30,7 +30,7 @@ use crate::output::Table;
 use crate::runtime::Runtime;
 
 use super::meta::{self, IssueRef};
-use super::shared::{self, Cx, IssuePatch, IssueVerb, Outcome};
+use super::shared::{self, Change, Cx, Direction, IssuePatch, IssueVerb, Outcome};
 use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
     ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
@@ -93,8 +93,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 timeline::run(&cx.api, &slug, a.target.number, &a.opts, globals, &mut cx.emit).await
             }
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, a).await,
-            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, true).await,
-            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, false).await,
+            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, Change::Add).await,
+            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, Change::Remove).await,
         }
     })
 }
@@ -131,6 +131,8 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let body = create_option(cx, &draft).await?;
     // Found before the issue exists, so a typo creates nothing.
     let boards = meta::find_boards(&cx.api, cx.repo()?, &a.projects.projects).await?;
+    let links = a.depends.links();
+    meta::check_links(&cx.api, cx.repo()?, &links).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
@@ -148,22 +150,46 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             return Err(e);
         }
     };
-    if !boards.is_empty() {
-        let placed = meta::apply_projects(&cx.api, &cx.term, &issue, &boards, &[]).await;
-        if let Err(e) = placed {
-            let titles: Vec<String> =
-                a.projects.projects.iter().map(|t| format!("--add-project '{t}'")).collect();
-            support::warn(&format!(
-                "issue #{} was created, but not put on every board; finish with `gea issue edit \
-                 {} {}`",
-                issue.number,
-                issue.number,
-                titles.join(" ")
-            ));
-            return Err(e);
-        }
-    }
+    finish_create(cx, a, &issue, &boards, &links).await?;
     emit_issue(cx, &issue, "Created")
+}
+
+/// What `create` writes once the issue exists: its boards and its dependencies. A failure names
+/// the issue and the command that finishes the job, then returns the error.
+async fn finish_create(
+    cx: &Cx,
+    a: &CreateArgs,
+    issue: &Issue,
+    boards: &[meta::Board],
+    links: &[meta::Link],
+) -> Result<()> {
+    let n = issue.number;
+    if let Err(e) = meta::apply_projects(&cx.api, &cx.term, issue, boards, &[]).await {
+        let titles: Vec<String> =
+            a.projects.projects.iter().map(|t| format!("--add-project '{t}'")).collect();
+        support::warn(&format!(
+            "issue #{n} was created, but not put on every board; finish with `gea issue edit {n} \
+             {}`",
+            titles.join(" ")
+        ));
+        return Err(e);
+    }
+    if let Err(e) = meta::write_links(&cx.api, cx.repo()?, &cx.term, n, links).await {
+        let flags: Vec<String> = links
+            .iter()
+            .map(|l| match l.direction {
+                Direction::BlockedBy => format!("--add-blocked-by {}", l.other),
+                Direction::Blocks => format!("--add-blocks {}", l.other),
+            })
+            .collect();
+        support::warn(&format!(
+            "issue #{n} was created, but not every dependency was recorded; finish with `gea \
+             issue edit {n} {}`",
+            flags.join(" ")
+        ));
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `--web`: the new-issue page, prefilled with whatever title and body were given.
@@ -798,6 +824,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     let assignees = validate_edit(a)?;
     // Every board is found before anything is written.
     let (add_boards, remove_boards) = a.projects.find(&cx.api, cx.repo()?).await?;
+    let links = a.depends.links();
+    meta::check_links(&cx.api, cx.repo()?, &links).await?;
 
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
     // an editor is consumed; the flags below then take the copy already read.
@@ -835,9 +863,10 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     } else {
         shared::patch_issue(&cx.api, cx.repo()?, a.target.number, &patch).await?
     };
-    if !a.projects.is_empty() {
+    if !a.projects.is_empty() || !links.is_empty() {
         meta::apply_projects(&cx.api, &cx.term, &issue, &add_boards, &remove_boards).await?;
-        // The boards are not in the patch's answer; the issue is read again to show them.
+        meta::write_links(&cx.api, cx.repo()?, &cx.term, a.target.number, &links).await?;
+        // Neither is in the patch's answer; the issue is read again to show them.
         issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
     }
     Ok((issue, notes))
@@ -851,6 +880,7 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
     labels.validate("label", Compare::IgnoreCase)?;
     assignees.validate("assignee", Compare::IgnoreCase)?;
     a.projects.sets()?;
+    a.depends.validate(a.target.number)?;
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
@@ -861,13 +891,15 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
         && !a.remove_milestone
         && a.deadline.is_empty()
         && a.issue_ref.is_empty()
-        && a.projects.is_empty();
+        && a.projects.is_empty()
+        && a.depends.is_empty();
     if nothing {
         return Err(support::usage(
             "nothing to change; pass --title, -b/--body, -e/--editor, --add-label, \
              --remove-label, --add-assignee, --remove-assignee, -m/--milestone, \
              --remove-milestone, --deadline, --remove-deadline, --ref, --remove-ref, \
-             --add-project or --remove-project",
+             --add-project, --remove-project, --add-blocked-by, --remove-blocked-by, \
+             --add-blocks or --remove-blocks",
         ));
     }
     Ok(assignees)
@@ -1025,55 +1057,22 @@ async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 
 // ------------------------------------------------------------------------- dependencies
 
-/// Which of Gitea's two dependency endpoints a flag means.
-///
-/// `/issues/{i}/dependencies` holds the issues that must be finished **before** `i`;
-/// `/issues/{i}/blocks` holds the ones that are waiting **on** `i`. Naming them after the
-/// endpoints would leave every reader guessing, so the flags are `--blocked-by` and `--blocks`.
-async fn depends_write(cx: &mut Cx, a: &DependsArgs, add: bool) -> Result<()> {
-    let slug = cx.repo()?.clone();
-    let (other, blocked_by) = match (a.blocked_by, a.blocks) {
-        (Some(n), None) => (n, true),
-        (None, Some(n)) => (n, false),
+/// `issue depends add|remove`: one dependency, in the direction its flag names.
+async fn depends_write(cx: &mut Cx, a: &DependsArgs, change: Change) -> Result<()> {
+    let (other, direction) = match (a.blocked_by, a.blocks) {
+        (Some(n), None) => (n, Direction::BlockedBy),
+        (None, Some(n)) => (n, Direction::Blocks),
         // clap's ArgGroup makes both and neither unreachable; a panic here would be a crash on
         // a command line, so it is an error instead.
         _ => return Err(support::usage("pass exactly one of --blocked-by or --blocks")),
     };
-    if other == a.target.number {
+    let this = a.target.number;
+    if other == this {
         return Err(support::usage("an issue cannot depend on itself"));
     }
-
-    let meta = gitea_model::IssueMeta {
-        index: Some(other.get()),
-        owner: Some(slug.owner.clone()),
-        repo: Some(slug.name.clone()),
-    };
-    // Gitea declares `{index}` as a string on the dependency routes, and as an integer
-    // everywhere else.
-    let index = &a.target.number.get().to_string();
-    let issue = match (add, blocked_by) {
-        (true, true) => {
-            cx.api.issue().create_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, true) => {
-            cx.api.issue().remove_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (true, false) => {
-            cx.api.issue().create_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, false) => {
-            cx.api.issue().remove_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
-    };
-
-    // Spelled out per case rather than assembled from fragments: "#42 is now blocks #9" is
-    // what fragment-joining produces, and a sentence a user cannot parse is not a confirmation.
-    let this = a.target.number;
-    cx.emit.one_text(&issue, |_| match (add, blocked_by) {
-        (true, true) => format!("#{this} is now blocked by #{other}\n"),
-        (false, true) => format!("#{this} is no longer blocked by #{other}\n"),
-        (true, false) => format!("#{this} now blocks #{other}\n"),
-        (false, false) => format!("#{this} no longer blocks #{other}\n"),
+    let issue = shared::link(&cx.api, cx.repo()?, this, other, direction, change).await?;
+    cx.emit.one_text(&issue, |_| {
+        format!("{}\n", shared::link_sentence(this, other, direction, change))
     })
 }
 
@@ -1315,6 +1314,7 @@ mod tests {
             deadline: Default::default(),
             issue_ref: Default::default(),
             projects: Default::default(),
+            depends: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1366,6 +1366,7 @@ mod tests {
             deadline: Default::default(),
             issue_ref: Default::default(),
             projects: Default::default(),
+            depends: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1910,6 +1911,139 @@ mod tests {
         assert_eq!((draft.deadline, draft.issue_ref), (None, None));
     }
 
+    /// Issues 1 and 7 with the dependency routes of 1 answering; 8 is missing.
+    fn dependable() -> Arc<FakeTransport> {
+        let issue = |n: i64| {
+            Canned::json(
+                200,
+                format!(
+                    r#"{{"number":{n},"title":"t{n}","state":"open","html_url":"https://forge.test/o/r/issues/{n}"}}"#
+                ),
+            )
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/7", issue(7));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/8",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "POST",
+            ISSUES,
+            Canned::json(201, r#"{"number":1,"title":"t1","state":"open"}"#),
+        );
+        let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/dependencies", issue(7));
+        let fake = testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/1/dependencies", issue(7));
+        let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/blocks", issue(7));
+        Arc::new(testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/1/blocks", issue(7)))
+    }
+
+    /// `--add-blocked-by 7` is the dependencies route, with 7 as the other issue.
+    #[test]
+    fn edit_add_blocked_by_posts_to_dependencies() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--add-blocked-by", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["POST /api/v1/repos/o/r/issues/1/dependencies"]);
+        assert_eq!(
+            testing::body(&fake, "POST", "/api/v1/repos/o/r/issues/1/dependencies"),
+            serde_json::json!({"index": 7, "owner": "o", "repo": "r"})
+        );
+    }
+
+    /// `--remove-blocks 7` is a DELETE on the blocks route.
+    #[test]
+    fn edit_remove_blocks_deletes_from_blocks() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--remove-blocks", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/issues/1/blocks"]);
+    }
+
+    /// One number on both sides of a pair, or the issue itself, is refused before any request.
+    #[test]
+    fn the_same_number_on_add_and_remove_is_a_usage_error() {
+        for argv in [
+            &[
+                "issue",
+                "edit",
+                "1",
+                "--add-blocked-by",
+                "7",
+                "--remove-blocked-by",
+                "#7",
+                "-R",
+                "o/r",
+            ][..],
+            &["issue", "edit", "1", "--add-blocks", "1", "-R", "o/r"][..],
+        ] {
+            let fake = dependable();
+            let (result, _) = testing::run_captured(argv, fake.clone(), testing::checkout);
+            assert_eq!(result.unwrap_err().exit_code(), 2, "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?}: {:?}", testing::requests(&fake));
+        }
+    }
+
+    /// An issue cannot block itself, said in words.
+    #[test]
+    fn an_issue_cannot_block_itself_from_edit() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--add-blocked-by", "1", "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        assert!(result.unwrap_err().to_string().contains("cannot depend on itself"));
+    }
+
+    /// Bug this prevents: an issue created, then a typo in `--blocked-by`. The other issues
+    /// are read before the create.
+    #[test]
+    fn create_checks_the_other_issues_before_creating() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocked-by",
+                "7",
+                "--blocks",
+                "8",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 5);
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        let (result, _) = testing::run_captured(
+            &["issue", "create", "--title", "x", "-b", "", "--blocked-by", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            ["POST /api/v1/repos/o/r/issues", "POST /api/v1/repos/o/r/issues/1/dependencies"]
+        );
+    }
+
     /// One confirmation names every issue; without `--yes` and no one to ask, nothing is
     /// deleted.
     #[test]
@@ -2296,13 +2430,13 @@ mod tests {
             blocked_by: Some(IssueIndex::new(7)),
             blocks: None,
         };
-        depends_write(&mut cx, &blocked_by, true).await.unwrap();
+        depends_write(&mut cx, &blocked_by, Change::Add).await.unwrap();
         let blocks = DependsArgs {
             target: TargetArgs { number: IssueIndex::new(42) },
             blocked_by: None,
             blocks: Some(IssueIndex::new(9)),
         };
-        depends_write(&mut cx, &blocks, true).await.unwrap();
+        depends_write(&mut cx, &blocks, Change::Add).await.unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls[0].path, "/api/v1/repos/perf3ct/gea/issues/42/dependencies");
@@ -2353,7 +2487,7 @@ mod tests {
             blocked_by: Some(IssueIndex::new(42)),
             blocks: None,
         };
-        assert_eq!(depends_write(&mut cx, &args, true).await.unwrap_err().exit_code(), 2);
+        assert_eq!(depends_write(&mut cx, &args, Change::Add).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0, "a self-dependency is rejected before any request");
     }
 
@@ -2453,6 +2587,7 @@ mod tests {
             deadline: Default::default(),
             issue_ref: Default::default(),
             projects: Default::default(),
+            depends: Default::default(),
         };
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -2492,6 +2627,7 @@ mod tests {
             deadline: Default::default(),
             issue_ref: Default::default(),
             projects: Default::default(),
+            depends: Default::default(),
         };
         let e = edit(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
