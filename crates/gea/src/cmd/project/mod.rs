@@ -355,7 +355,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     let rt = Runtime::new(globals)?;
-    let api = Api::new(rt.client().clone());
+    let api = support::api(&rt);
     let mut emit = emit.bind(rt.term());
     crate::runtime::block_on(dispatch(&rt, globals, &api, args, &mut emit))
 }

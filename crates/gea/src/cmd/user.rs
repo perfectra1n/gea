@@ -218,7 +218,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::List(a) => list(emit, globals, &api, a).await,
