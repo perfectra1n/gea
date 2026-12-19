@@ -343,6 +343,7 @@ pub const PAGED: &[&str] = &[
     "admin cron list",
     "admin email search",
     "admin org list",
+    "admin runner list",
     "admin user key list",
     "admin user list",
     "block list",
@@ -502,6 +503,12 @@ mod tests {
                 ),
             ),
             (
+                "/api/v1/admin/actions/runners",
+                t::one_page(
+                    r#"{"total_count":2,"runners":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}"#,
+                ),
+            ),
+            (
                 "/api/v1/repos/o/r/actions/runners",
                 t::one_page(
                     r#"{"total_count":2,"runners":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}"#,
@@ -530,6 +537,8 @@ mod tests {
             &["admin", "org", "list"],
             &["run", "list"],
             &["run", "runners"],
+            &["runner", "list"],
+            &["admin", "runner", "list"],
             &["run", "artifacts"],
         ] {
             let mut argv = leaf.to_vec();
