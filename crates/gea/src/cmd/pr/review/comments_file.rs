@@ -1,0 +1,105 @@
+//! `--comments-file`: inline review comments as a JSON array.
+//!
+//! ```json
+//! [{"path": "src/lex.rs", "body": "CRLF is dropped here", "new_position": 42},
+//!  {"path": "README.md", "body": "why remove this?", "old_position": 3}]
+//! ```
+//!
+//! The field names are the API's own (`CreatePullReviewComment`), so a script that already
+//! builds that shape writes this file unchanged. Exactly one of `new_position` (a line of the new
+//! version) and `old_position` (a removed line) is given, and it is at least 1: the API reads an
+//! absent or zero position as "no line", and files such a comment where no view shows it.
+//! Unknown fields are refused, so a typo (`new_postion`) is an error rather than a comment on
+//! no line.
+
+use gitea_core::Result;
+
+use super::create::{LineComment, Side};
+use crate::cmd::support::usage;
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    path: String,
+    body: String,
+    new_position: Option<i64>,
+    old_position: Option<i64>,
+}
+
+/// Parse the file's text. Errors name the array index of the bad entry.
+pub fn parse(text: &str) -> Result<Vec<LineComment>> {
+    let raw: Vec<Raw> = serde_json::from_str(text).map_err(|e| {
+        usage(format!(
+            "--comments-file is not a JSON array of {{\"path\", \"body\", \"new_position\" or \
+             \"old_position\"}}: {e}"
+        ))
+    })?;
+    raw.into_iter().enumerate().map(|(i, r)| check(i, r)).collect()
+}
+
+fn check(index: usize, raw: Raw) -> Result<LineComment> {
+    let bad = |why: &str| usage(format!("--comments-file entry [{index}]: {why}"));
+    if raw.path.trim().is_empty() {
+        return Err(bad("the path is empty"));
+    }
+    if raw.body.trim().is_empty() {
+        return Err(bad("the body is empty"));
+    }
+    let (line, side) = match (raw.new_position, raw.old_position) {
+        (Some(n), None) => (n, Side::New),
+        (None, Some(o)) => (o, Side::Old),
+        (Some(_), Some(_)) => return Err(bad("give new_position or old_position, not both")),
+        (None, None) => {
+            return Err(bad("give new_position (a line) or old_position (a removed line)"));
+        }
+    };
+    if line < 1 {
+        return Err(bad("the position is a line number, at least 1"));
+    }
+    Ok(LineComment { path: raw.path, line, body: raw.body, side })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_file_parses_and_reports_the_bad_index() {
+        let ok = parse(
+            r#"[{"path":"a.rs","body":"x","new_position":3},{"path":"b.rs","body":"y","old_position":1}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            [
+                LineComment { path: "a.rs".into(), line: 3, body: "x".into(), side: Side::New },
+                LineComment { path: "b.rs".into(), line: 1, body: "y".into(), side: Side::Old },
+            ]
+        );
+        for (text, index, says) in [
+            (
+                r#"[{"path":"a","body":"x","new_position":1},{"path":"a","body":"x"}]"#,
+                1,
+                "new_position",
+            ),
+            (r#"[{"path":"a","body":"x","new_position":1,"old_position":2}]"#, 0, "not both"),
+            (r#"[{"path":"","body":"x","new_position":1}]"#, 0, "path"),
+            (r#"[{"path":"a","body":" ","new_position":1}]"#, 0, "body"),
+            (r#"[{"path":"a","body":"x","new_position":0}]"#, 0, "at least 1"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert_eq!(e.exit_code(), 2);
+            let m = e.to_string();
+            assert!(m.contains(&format!("[{index}]")) && m.contains(says), "{text}: {m}");
+        }
+    }
+
+    /// A misspelt field is refused rather than read as "no position".
+    #[test]
+    fn unknown_fields_and_other_shapes_are_refused() {
+        for text in [r#"[{"path":"a","body":"x","new_postion":1}]"#, r#"{"path":"a"}"#, "nope"] {
+            let e = parse(text).unwrap_err();
+            assert!(e.to_string().contains("--comments-file"), "{text}: {e}");
+        }
+    }
+}

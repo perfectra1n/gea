@@ -35,7 +35,7 @@ use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::http::redact;
-use gitea_core::types::ids::{CommentId, IssueIndex};
+use gitea_core::types::ids::{CommentId, IssueIndex, ReviewId};
 use gitea_core::types::{OnInstance, RepoSlug, written_as_url};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
@@ -61,6 +61,7 @@ or the id of any comment in the thread, to `gea pr reply` and `gea pr resolve`.
 
   gea pr threads
   gea pr threads 42 --unresolved
+  gea pr threads 42 --review 9
   gea pr threads --json id,path,position,body,resolver")]
 pub struct ThreadsArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
@@ -74,6 +75,10 @@ pub struct ThreadsArgs {
     /// Only resolved threads
     #[arg(long)]
     pub resolved: bool,
+
+    /// Only the threads of this review, from `gea pr review list` (your pending one included)
+    #[arg(long, value_name = "ID")]
+    pub review: Option<ReviewId>,
 }
 
 pub async fn run_threads(
@@ -84,11 +89,22 @@ pub async fn run_threads(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let threads: Vec<Thread> = load(&api, &found.slug, found.index())
-        .await?
-        .into_iter()
-        .filter(|t| keep(t, args))
-        .collect();
+    let all = match args.review {
+        // One review's comments, in one request; a pending review is readable by its author.
+        Some(id) => group(
+            api.repo()
+                .get_pull_review_comments(
+                    &found.slug.owner,
+                    &found.slug.name,
+                    found.index(),
+                    id.get(),
+                )
+                .await
+                .map_err(|e| super::review::read::missing_review(e, &found, id))?,
+        ),
+        None => load(&api, &found.slug, found.index()).await?,
+    };
+    let threads: Vec<Thread> = all.into_iter().filter(|t| keep(t, args)).collect();
 
     // The API's own comment objects, thread by thread: a script groups them by
     // `pull_request_review_id`, `path` and `position` the same way this file does, and
@@ -963,7 +979,8 @@ mod tests {
     fn the_filters_read_the_threads_state() {
         let open = Thread { comments: vec![comment(1, 1, "f", 1, 0, "bob")] };
         let done = Thread { comments: vec![resolved(comment(2, 1, "f", 2, 0, "bob"), "al")] };
-        let args = |unresolved, resolved| ThreadsArgs { pr: None, unresolved, resolved };
+        let args =
+            |unresolved, resolved| ThreadsArgs { pr: None, unresolved, resolved, review: None };
         assert!(keep(&open, &args(false, false)) && keep(&done, &args(false, false)));
         assert!(keep(&open, &args(true, false)) && !keep(&done, &args(true, false)));
         assert!(!keep(&open, &args(false, true)) && keep(&done, &args(false, true)));
@@ -1025,5 +1042,34 @@ mod tests {
         hostile.body = "\x1b[2Jgotcha".to_owned();
         let out = render(&group(vec![hostile]), &Term::tty(80));
         assert!(!out.contains('\x1b'), "{out:?}");
+    }
+
+    /// `--review ID` reads that review's comments alone (one request, pending ones included),
+    /// rather than every submitted review's.
+    #[test]
+    fn threads_review_filter_keeps_one_reviews_comments() {
+        let pr = r#"{"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+        let mine = r#"[{"id":31,"pull_request_review_id":12,"path":"a.rs","position":2,"original_position":0,"body":"mine","user":{"login":"me"}}]"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            Canned::json(200, pr),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/pulls/5/reviews/12/comments",
+            Canned::json(200, mine),
+        );
+        let f = std::sync::Arc::new(f);
+        let (result, out) = testing::run_captured(
+            &["pr", "threads", "5", "-R", "o/r", "--review", "12", "--json", "id,body"],
+            f.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("\"mine\"") && out.contains("31"), "{out}");
+        assert!(testing::calls(&f, "GET", "/api/v1/repos/o/r/pulls/5/reviews").is_empty());
     }
 }
