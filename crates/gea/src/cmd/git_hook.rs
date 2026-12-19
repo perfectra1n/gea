@@ -49,7 +49,7 @@ use gitea_client::gitea_model::{EditGitHookOption, GitHook};
 use gitea_core::error::Result;
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -142,21 +142,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Err(delete_is_not_what_it_sounds_like(&a.hook));
     }
 
-    let op = match &args.command {
-        Cmd::List => OP_LIST,
-        Cmd::View(_) => OP_ONE,
-        Cmd::Edit(_) => OP_EDIT,
+    let table = match &args.command {
+        Cmd::List => FieldTable::Op(OP_LIST),
+        Cmd::View(_) => FieldTable::Op(OP_ONE),
+        Cmd::Edit(_) => FieldTable::Op(OP_EDIT),
         // A 204 with no body: there are no fields to select from.
-        Cmd::Disable(_) | Cmd::Delete(_) => "",
+        Cmd::Disable(_) | Cmd::Delete(_) => FieldTable::Ignored,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // Where `edit`'s script comes from is settled before the runtime exists, for the same reason
     // `deploy-key add` reads its key here: an unreadable file should be reported as an unreadable
@@ -172,17 +165,16 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = crate::output::stdout();
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List => {
                 let hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
-                let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
                 // Not paginated: the route answers with the whole fixed set in one response, so
                 // there is no total to claim beyond what we were handed.
-                emit.many(&hooks, None, "git hooks", |table, hooks| {
+                emit.list(&hooks, Shown::counted("git hooks").total(None), |table| {
                     table.headers(["NAME", "ACTIVE", "SCRIPT"]);
-                    for h in hooks {
+                    for h in &hooks {
                         table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
                     }
                 })
@@ -190,8 +182,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
             Cmd::View(a) => {
                 let hook = api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
-                if globals.wants_machine_output() {
-                    let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+                if emit.machine() {
                     return emit.one(&hook, |t| detail(t, &hook));
                 }
                 // The human rendering of a script is the script. See the module comment.
@@ -202,7 +193,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     );
                     return Ok(());
                 }
-                write_verbatim(&mut stdout, &hook.content)
+                emit.text(&verbatim(&hook.content))
             }
 
             Cmd::Edit(a) => {
@@ -221,13 +212,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let body = EditGitHookOption { content: Some(content) };
                 let hook =
                     api.repo().edit_git_hook(&slug.owner, &slug.name, &a.hook, &body).await?;
-                let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
                 emit.done(&format!("{} is now {} ({})", hook.name, active(&hook), summary(&hook)));
                 emit.one(&hook, |t| detail(t, &hook))
             }
 
             Cmd::Disable(a) => {
-                let emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
                 // Worded as what it is. "delete the pre-receive hook" would be a confirmation
                 // for something that is not about to happen.
                 support::confirm_term(
@@ -304,13 +293,8 @@ fn seed(current: &GitHook) -> String {
 ///
 /// Adding the newline unconditionally would change the bytes of a script that already ends in
 /// one; omitting it entirely leaves a shell prompt glued to the last line of output.
-fn write_verbatim(out: &mut impl std::io::Write, content: &str) -> Result<()> {
-    out.write_all(content.as_bytes())?;
-    if !content.ends_with('\n') {
-        out.write_all(b"\n")?;
-    }
-    out.flush()?;
-    Ok(())
+fn verbatim(content: &str) -> String {
+    if content.ends_with('\n') { content.to_owned() } else { format!("{content}\n") }
 }
 
 fn active(h: &GitHook) -> &'static str {
@@ -385,9 +369,7 @@ mod tests {
     /// unrunnable line, and nothing about the output would say it had been mangled.
     #[test]
     fn view_writes_the_script_verbatim_rather_than_through_a_table() {
-        let mut buf: Vec<u8> = Vec::new();
-        write_verbatim(&mut buf, SCRIPT).unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), SCRIPT);
+        assert_eq!(verbatim(SCRIPT), SCRIPT);
 
         // ...and the table it is deliberately not going through would have flattened it.
         let mut table = Table::new(&crate::output::Term::piped());
@@ -401,9 +383,7 @@ mod tests {
     /// a byte the server does not hold.
     #[test]
     fn a_script_without_a_trailing_newline_gains_exactly_one() {
-        let mut buf: Vec<u8> = Vec::new();
-        write_verbatim(&mut buf, "echo hi").unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), "echo hi\n");
+        assert_eq!(verbatim("echo hi"), "echo hi\n");
     }
 
     #[tokio::test]
@@ -418,15 +398,19 @@ mod tests {
         let hooks = api.repo().list_git_hooks("acme", "widget").await.unwrap();
         assert_eq!(fake.calls().len(), 1);
 
-        let human =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.many(&hooks, None, "git hooks", |table, hooks| {
+        let human = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            |e| {
+                e.list(&hooks, Shown::counted("git hooks").total(None), |table| {
                     table.headers(["NAME", "ACTIVE", "SCRIPT"]);
-                    for h in hooks {
+                    for h in &hooks {
                         table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
                     }
                 })
-            });
+            },
+        );
         assert_eq!(
             human,
             "pre-receive\tactive\t4 lines\nupdate\tinactive\tempty\npost-receive\tinactive\tempty\n"
@@ -436,10 +420,12 @@ mod tests {
     /// An empty result set is exit 0 with nothing on stdout, per `docs/porcelain-conventions.md`.
     #[test]
     fn a_repository_with_no_hooks_is_success_not_an_error() {
-        let human =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                e.many::<GitHook>(&[], None, "git hooks", |_, _| unreachable!())
-            });
+        let human = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            |e| e.many::<GitHook>(&[], None, "git hooks", |_, _| unreachable!()),
+        );
         assert_eq!(human, "");
     }
 
@@ -648,6 +634,16 @@ mod output_contract {
             &["git-hook", "disable", "update", "--yes", "--json", "name"],
             &["git-hook", "delete", "update"],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) =
+            t::printed_and_saved(&["git-hook", "view", "pre-receive"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
+        let (printed, saved) = t::printed_and_saved(&["git-hook", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

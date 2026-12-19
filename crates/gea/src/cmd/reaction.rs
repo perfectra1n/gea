@@ -30,7 +30,7 @@ use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -109,20 +109,13 @@ impl On {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List(_) => OP_LIST,
-        Cmd::Add(_) => OP_ONE,
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
+        Cmd::Add(_) => FieldTable::Op(OP_ONE),
         // `remove` answers 200 with no body worth selecting.
-        Cmd::Remove(_) => "",
+        Cmd::Remove(_) => FieldTable::Ignored,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     let on = match &args.command {
         Cmd::List(t) => On::resolve(t)?,
@@ -133,15 +126,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = crate::output::stdout();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(_) => {
                 let (items, total) = list(&api, &slug, on, globals).await?;
-                emit.many(&items, total, "reactions", |table, items| {
+                emit.list(&items, Shown::counted("reactions").total(total), |table| {
                     table.headers(["REACTION", "USER", "WHEN"]);
-                    for r in items {
+                    for r in &items {
                         table.row([
                             r.content.clone(),
                             r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
@@ -361,11 +353,14 @@ mod tests {
                 {"content":"rocket","user":{"login":"grace"},"created_at":"2024-05-02T11:30:00Z"}]"#,
         )
         .unwrap();
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(60), |e| {
-                e.many(&items, Some(2), "reactions", |table, items| {
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::tty(60),
+            |e| {
+                e.list(&items, Shown::counted("reactions").total(Some(2)), |table| {
                     table.headers(["REACTION", "USER", "WHEN"]);
-                    for r in items {
+                    for r in &items {
                         table.row([
                             r.content.clone(),
                             r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
@@ -373,7 +368,8 @@ mod tests {
                         ]);
                     }
                 })
-            });
+            },
+        );
         insta::assert_snapshot!(out);
     }
 }
@@ -417,6 +413,13 @@ mod output_contract {
             &["reaction", "remove", "+1", "--issue", "4"],
             &["reaction", "remove", "+1", "--issue", "4", "--json", "content"],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) =
+            t::printed_and_saved(&["reaction", "list", "--issue", "4"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }
