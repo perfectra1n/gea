@@ -25,6 +25,8 @@
 //! the [`PathFilter`] admits, and prints them, or a [`Summary`] of them, sanitised. One request
 //! for the diff serves every shape, so a summary never disagrees with the diff it summarises.
 
+use std::borrow::Cow;
+
 use clap::Args as ClapArgs;
 
 use crate::args::PathGlob;
@@ -123,10 +125,10 @@ impl Change {
 /// One file's section of a unified diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff<'a> {
-    /// The path before the change (the same as `new_path` unless renamed or copied).
-    pub old_path: &'a str,
-    /// The path after the change (the old one, for a deleted file).
-    pub new_path: &'a str,
+    /// The path before the change (the same as `new_path` unless renamed or copied), unquoted.
+    pub old_path: Cow<'a, str>,
+    /// The path after the change (the old one, for a deleted file), unquoted.
+    pub new_path: Cow<'a, str>,
     pub change: Change,
     /// A binary file: no line counts.
     pub binary: bool,
@@ -163,8 +165,8 @@ fn section(text: &str) -> FileDiff<'_> {
     let header = lines.next().unwrap_or_default();
     let (mut old_path, mut new_path) = header_paths(header.trim_start_matches("diff --git "));
     let mut file = FileDiff {
-        old_path,
-        new_path,
+        old_path: old_path.clone(),
+        new_path: new_path.clone(),
         change: Change::Modified,
         binary: false,
         text,
@@ -189,29 +191,29 @@ fn section(text: &str) -> FileDiff<'_> {
             file.change = Change::Deleted;
         } else if let Some(p) = line.strip_prefix("rename from ") {
             file.change = Change::Renamed;
-            old_path = unquote(p);
+            old_path = unquoted(p);
         } else if let Some(p) = line.strip_prefix("rename to ") {
-            new_path = unquote(p);
+            new_path = unquoted(p);
         } else if let Some(p) = line.strip_prefix("copy from ") {
             file.change = Change::Copied;
-            old_path = unquote(p);
+            old_path = unquoted(p);
         } else if let Some(p) = line.strip_prefix("copy to ") {
-            new_path = unquote(p);
+            new_path = unquoted(p);
         } else if let Some(p) = line.strip_prefix("--- ") {
             if p != "/dev/null" {
-                old_path = strip_side(unquote(p), "a/");
+                old_path = strip_side(unquoted(p), "a/");
             }
         } else if let Some(p) = line.strip_prefix("+++ ") {
             if p != "/dev/null" {
-                new_path = strip_side(unquote(p), "b/");
+                new_path = strip_side(unquoted(p), "b/");
             }
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
             file.binary = true;
         }
     }
     match file.change {
-        Change::Added => old_path = new_path,
-        Change::Deleted => new_path = old_path,
+        Change::Added => old_path = new_path.clone(),
+        Change::Deleted => new_path = old_path.clone(),
         Change::Modified | Change::Renamed | Change::Copied => {}
     }
     file.old_path = old_path;
@@ -222,33 +224,59 @@ fn section(text: &str) -> FileDiff<'_> {
 /// `a/X b/Y` from a `diff --git` header. When both sides name the same path (every change but a
 /// rename or copy, whose own lines override this) the split is unambiguous even with spaces in
 /// the path; otherwise it is at the first ` b/`.
-fn header_paths(rest: &str) -> (&str, &str) {
+fn header_paths(rest: &str) -> (Cow<'_, str>, Cow<'_, str>) {
     let rest = rest.trim();
+    // A quoted first path (`"a/caf\303\251" "b/caf\303\251"`, or one quoted and one not):
+    // each token is read on its own, through git's own unquoting.
+    if rest.starts_with('"')
+        && let Some((first, second)) = quoted_token(rest)
+    {
+        return (strip_side(unquoted(first), "a/"), strip_side(unquoted(second.trim()), "b/"));
+    }
     if let Some(both) = rest.strip_prefix("a/") {
+        if let Some((old, new)) = both.rsplit_once(" \"b/") {
+            // `a/plain "b/quoted"`: the second token is quoted.
+            let new = unquote_path(&format!("\"b/{new}"));
+            return (Cow::Borrowed(old), strip_side(Cow::Owned(new), "b/"));
+        }
         // `P b/P`: the path is the first half.
         let half = both.len().saturating_sub(3) / 2;
         if both.is_char_boundary(half)
             && both.get(half..half + 3) == Some(" b/")
             && both[..half] == both[half + 3..]
         {
-            return (&both[..half], &both[half + 3..]);
+            return (Cow::Borrowed(&both[..half]), Cow::Borrowed(&both[half + 3..]));
         }
         if let Some((old, new)) = both.split_once(" b/") {
-            return (old, new);
+            return (Cow::Borrowed(old), Cow::Borrowed(new));
         }
     }
-    let unquoted = unquote(rest);
-    (unquoted, unquoted)
+    (unquoted(rest), unquoted(rest))
 }
 
-/// A path git quoted (`"a/caf\303\251"`), with the quotes taken off. Escapes are left as git
-/// wrote them: the path is for display and matching, and sanitising handles the rest.
-fn unquote(p: &str) -> &str {
-    p.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(p)
+/// The leading `"..."` token of `text` (escapes honoured) and what follows it.
+fn quoted_token(text: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (i, c) in text.char_indices().skip(1) {
+        match c {
+            '\\' if !escaped => escaped = true,
+            '"' if !escaped => return Some((&text[..=i], &text[i + 1..])),
+            _ => escaped = false,
+        }
+    }
+    None
 }
 
-fn strip_side<'a>(p: &'a str, side: &str) -> &'a str {
-    p.strip_prefix(side).unwrap_or(p)
+/// A path as git wrote it, unquoted with [`unquote_path`] when quoted, borrowed otherwise.
+fn unquoted(p: &str) -> Cow<'_, str> {
+    if p.starts_with('"') { Cow::Owned(unquote_path(p)) } else { Cow::Borrowed(p) }
+}
+
+fn strip_side<'a>(p: Cow<'a, str>, side: &str) -> Cow<'a, str> {
+    match p {
+        Cow::Borrowed(b) => Cow::Borrowed(b.strip_prefix(side).unwrap_or(b)),
+        Cow::Owned(o) => Cow::Owned(o.strip_prefix(side).map(str::to_owned).unwrap_or(o)),
+    }
 }
 
 /// `--path` and `--exclude`: a file is kept when either of its paths matches a `--path` (or
@@ -271,7 +299,7 @@ impl PathFilter {
 
     pub fn keeps(&self, f: &FileDiff<'_>) -> bool {
         let hits = |globs: &[PathGlob]| {
-            globs.iter().any(|g| g.matches(f.old_path) || g.matches(f.new_path))
+            globs.iter().any(|g| g.matches(&f.old_path) || g.matches(&f.new_path))
         };
         (self.include.is_empty() || hits(&self.include)) && !hits(&self.exclude)
     }
@@ -324,7 +352,7 @@ fn stat(files: &[FileDiff<'_>], term: &Term, allow_escapes: bool) -> String {
         .map(|f| {
             let name = match f.change {
                 Change::Renamed | Change::Copied => format!("{} => {}", f.old_path, f.new_path),
-                Change::Added | Change::Deleted | Change::Modified => f.new_path.to_owned(),
+                Change::Added | Change::Deleted | Change::Modified => f.new_path.to_string(),
             };
             sanitize(&name, allow_escapes)
         })
@@ -735,8 +763,8 @@ diff --git a/with space.txt b/with space.txt
 +++ and one more
 ";
 
-    fn summary<'a>(f: &FileDiff<'a>) -> (&'a str, &'a str, Change, bool, usize, usize) {
-        (f.old_path, f.new_path, f.change, f.binary, f.added, f.removed)
+    fn summary<'a>(f: &'a FileDiff<'_>) -> (&'a str, &'a str, Change, bool, usize, usize) {
+        (&f.old_path, &f.new_path, f.change, f.binary, f.added, f.removed)
     }
 
     #[test]
@@ -764,8 +792,8 @@ diff --git a/with space.txt b/with space.txt
         PathFilter::new(&parse(paths), &parse(exclude))
     }
 
-    fn kept(f: &PathFilter) -> Vec<&'static str> {
-        files(MIXED).into_iter().filter(|d| f.keeps(d)).map(|d| d.new_path).collect()
+    fn kept(f: &PathFilter) -> Vec<String> {
+        files(MIXED).into_iter().filter(|d| f.keeps(d)).map(|d| d.new_path.into_owned()).collect()
     }
 
     #[test]
@@ -832,5 +860,20 @@ diff --git a/with space.txt b/with space.txt
         let how =
             DiffFilterArgs { paths: vec!["src/".parse().unwrap()], ..DiffFilterArgs::default() };
         assert_eq!(shown(MIXED, &how, &Term::piped(), false), files(MIXED)[0].text);
+    }
+
+    /// Each quoted token of a `diff --git` header is read on its own and unquoted, octal UTF-8
+    /// included, whether one side or both are quoted.
+    #[test]
+    fn quoted_header_paths_are_read_token_by_token() {
+        let both = "\"a/caf\\303\\251 x.txt\" \"b/caf\\303\\251 x.txt\"";
+        let (old, new) = header_paths(both);
+        assert_eq!((old.as_ref(), new.as_ref()), ("café x.txt", "café x.txt"));
+        let (old, new) = header_paths("\"a/old\\tname\" b/new name");
+        assert_eq!((old.as_ref(), new.as_ref()), ("old\tname", "new name"));
+        let (old, new) = header_paths("a/plain \"b/caf\\303\\251\"");
+        assert_eq!((old.as_ref(), new.as_ref()), ("plain", "café"));
+        let (old, new) = header_paths("a/src/x.rs b/src/x.rs");
+        assert_eq!((old.as_ref(), new.as_ref()), ("src/x.rs", "src/x.rs"));
     }
 }
