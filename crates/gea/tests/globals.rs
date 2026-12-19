@@ -592,6 +592,37 @@ fn a_password_in_a_url_never_comes_back_in_a_refusal() {
     });
 }
 
+/// Bug this prevents: a userinfo whose end no parser reads where the user meant it printed in
+/// part, the half after a `/` taken for a path: a password with an `@` and then a `/` in it, a
+/// token with a `/` in it, a secret split by `/`s, and, without a scheme, `user:pass@` in front of
+/// `owner/name`. Every URL-taking argument is handed each, and no part of it may come back.
+#[test]
+fn a_userinfo_no_parser_reads_as_meant_never_comes_back() {
+    let shapes: [(&str, &[&str]); 3] = [
+        ("u:Pw3d@Qs5x/Ry7z@", &["Pw3d", "Qs5x", "Ry7z"]),
+        ("Tk9Qm2/Xv7Lp@", &["Tk9Qm2", "Xv7Lp"]),
+        ("Ab3q/Cd4w/Ef5z@", &["Ab3q", "Cd4w", "Ef5z"]),
+    ];
+    std::thread::scope(|scope| {
+        for (userinfo, fragments) in shapes {
+            scope.spawn(move || no_fragment_comes_back(&url_argument_cases(userinfo), fragments));
+        }
+        scope.spawn(|| {
+            let cases: Vec<Vec<String>> = [
+                &["issue", "list", "-R", "u:Pw7Rk3@o/r"][..],
+                &["repo", "view", "u:Pw7Rk3@o/r"],
+                &["repo", "view", "u:Pw7Rk3@o"],
+                &["status", "--exclude", "u:Pw7Rk3@o/r"],
+                &["issue", "list", "--host", "u:Pw7Rk3@o/r"],
+            ]
+            .iter()
+            .map(|argv| argv.iter().map(|a| (*a).to_owned()).collect())
+            .collect();
+            no_fragment_comes_back(&cases, &["Pw7Rk3"]);
+        });
+    });
+}
+
 /// Bug this prevents: a token in a URL's query printed back, in any case of its name, followed by
 /// a fragment or not. Every URL-taking argument is handed one with the query in place.
 #[test]

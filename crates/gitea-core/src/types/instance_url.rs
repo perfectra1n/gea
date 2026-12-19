@@ -14,7 +14,7 @@ use crate::config::HostKey;
 use crate::error::{Result, usage};
 use crate::http::redact;
 use crate::types::RepoSlug;
-use crate::types::authority::{Authority, Form};
+use crate::types::TypedUrl;
 
 /// Whether `raw` is written as a URL: it has a scheme (`https://…`) or is scheme-relative
 /// (`//host/…`), whitespace around it aside. Such a value is never a branch, a name or an id
@@ -73,15 +73,15 @@ impl<T> InstanceUrl<T> {
         mut read: impl FnMut(&'a str) -> Option<T>,
     ) -> Option<Self> {
         let url = url.trim();
-        // After a scheme, or a leading `//` (a scheme-relative URL), comes an authority, whose
-        // userinfo is never kept. A value whose userinfo cannot be told from its path is not one
-        // this reads.
-        let (authority, path) = match Authority::parse(url, Form::Url) {
-            Some(parts) if parts.ambiguous => return None,
-            Some(parts) => (Some(parts.host), parts.path().strip_prefix('/')?),
-            None => (None, url.strip_prefix('/')?),
+        // After a scheme, or a leading `//` (a scheme-relative URL), comes an authority, read by
+        // the standard; its userinfo is never kept, and a value the standard reads otherwise than
+        // it was typed is not one this reads.
+        let (authority, path) = if written_as_url(url) {
+            let parsed = TypedUrl::parse(url).ok()?;
+            (Some(parsed.authority()), parsed.path().strip_prefix('/')?)
+        } else {
+            (None, url.strip_prefix('/')?.split(['?', '#']).next().unwrap_or_default())
         };
-        let path = path.split(['?', '#']).next().unwrap_or_default();
 
         // Each non-empty segment with the byte offset just past its end, so `rest` can be
         // handed back as a slice of `url` rather than rebuilt.
@@ -102,14 +102,19 @@ impl<T> InstanceUrl<T> {
             })
         };
         // An owner and a name in front of the marker, so the earliest candidate is the third.
+        // An `@` in front of the marker is no name's (Gitea allows none in an owner, a repository
+        // or a subpath) but a password's, written with a `/` in it: such a URL names nothing.
         (2..segments.len()).find_map(|at| {
+            if segments.get(..at)?.iter().any(|(seg, _)| seg.contains('@')) {
+                return None;
+            }
             let len = marker_len(at)?;
             let (owner, _) = segments.get(at - 2)?;
             let (name, _) = segments.get(at - 1)?;
             let (_, end) = segments.get(at + len - 1)?;
             let rest = path.get(*end..)?.trim_start_matches('/');
             let page = read(rest)?;
-            let site = authority.map(|authority| {
+            let site = authority.as_deref().map(|authority| {
                 let prefix = segments.get(..at - 2).unwrap_or_default().iter().map(|(seg, _)| *seg);
                 std::iter::once(authority).chain(prefix).collect::<Vec<_>>().join("/")
             });
@@ -160,7 +165,7 @@ pub fn refuse_other_host(typed: &str, named: &str, host: &HostKey) -> Result<()>
     match HostKey::parse(named) {
         Ok(key) if key == *host => Ok(()),
         Ok(key) => Err(other(key.as_str())),
-        Err(_) => Err(other(named)),
+        Err(_) => Err(other(&redact::typed(named))),
     }
 }
 
@@ -198,10 +203,25 @@ mod tests {
         assert_eq!(parse("https://h/o/r/actions/runs/7", pulls), None);
         // Path-only means a leading `/`; a bare `owner/name/…` is not a URL.
         assert_eq!(parse("o/r/actions/runs/7", runs), None);
-        // The userinfo ends at its last `@`, whatever is in the password; one whose end cannot
-        // be told from the path is not a URL this reads.
-        assert_eq!(parse("https://u:P@ss?x@h/o/r/pulls/42", pulls), hit("o/r", "42"));
-        assert_eq!(parse("https://u:Ab/Cd@h/o/r/pulls/42", pulls), None);
+        // The userinfo ends at its last `@`. One the standard reads otherwise than it was typed
+        // (a `?` in the password ends the authority, a `/` starts the path) is not a URL this
+        // reads; this read `u:P@ss?x` as the userinfo once, by a reading no URL library shares.
+        assert_eq!(parse("https://u:P@ss@h/o/r/pulls/42", pulls), hit("o/r", "42"));
+        assert_eq!(parse("https://u:P%3Fss@h/o/r/pulls/42", pulls), hit("o/r", "42"));
+        for typed in [
+            "https://u:P@ss?x@h/o/r/pulls/42",
+            "https://u:Ab/Cd@h/o/r/pulls/42",
+            "https://u:P@ss/x@h/o/r/pulls/42",
+            "https://TOKEN/x@h/o/r/pulls/42",
+            "https://ab/cd/ef@h/o/r/pulls/42",
+            "//TOKEN/x@h/o/r/pulls/42",
+            "/ab/cd@h/o/r/pulls/42",
+        ] {
+            assert_eq!(parse(typed, pulls), None, "{typed}");
+        }
+        // After the marker, an `@` is a file's or a query's.
+        assert_eq!(parse("https://h/o/r/pulls/42/a@b", pulls), hit("o/r", "42/a@b"));
+        assert_eq!(parse("https://h/o/r/pulls/42?next=a@b", pulls), hit("o/r", "42"));
         // The marker needs an owner and a name in front of it.
         assert_eq!(parse("https://h/r/pulls/42", pulls), None);
         assert_eq!(parse("https://h", pulls), None);

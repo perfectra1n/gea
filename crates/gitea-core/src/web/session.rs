@@ -111,7 +111,7 @@ fn expired(client: &WebClient) -> Error {
 }
 
 pub(crate) fn host_of(web_base: &str) -> String {
-    crate::types::authority::Authority::any(web_base).host.to_owned()
+    crate::types::typed_url::authority_of(web_base)
 }
 
 #[cfg(test)]

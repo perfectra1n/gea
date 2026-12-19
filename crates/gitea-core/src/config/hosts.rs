@@ -31,7 +31,7 @@ use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
 use crate::error::{Error, ErrorKind, Result, local_failure};
 use crate::types::Scope;
-use crate::types::authority::{AMBIGUOUS_USERINFO, Authority};
+use crate::types::TypedUrl;
 
 // ------------------------------------------------------------------------------ HostKey
 
@@ -67,25 +67,13 @@ impl HostKey {
             Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}")))
         };
 
-        // Where the userinfo ends is the one reading every parser and redactor shares.
-        let parts = Authority::any(t);
-        if parts.ambiguous {
-            return Err(bad(AMBIGUOUS_USERINFO));
-        }
-        let path = parts.path();
-        let authority = parts.host.to_ascii_lowercase();
-
-        let (host, port) = split_port(&authority).map_err(bad)?;
-        if host.is_empty() {
-            return Err(bad("no host part"));
-        }
-        // Deliberately permissive beyond this: a hostname may be a bare intranet name, an
-        // IP literal, or a `.local` mDNS name, so anything stricter than "no whitespace"
-        // would reject setups that work. An unreachable host reports a DNS error, which is a
-        // far clearer diagnosis than a validation message from here.
-        if t.contains(char::is_whitespace) {
-            return Err(bad("contains a space"));
-        }
+        // Read by the WHATWG standard, as the request will be; a value it reads otherwise than
+        // it was evidently meant (an `@` in the path, a `/` in a password) is refused. Beyond
+        // that the standard is permissive: a bare intranet name, an IP literal and a `.local`
+        // mDNS name are all hosts, and an unreachable one reports a DNS error, a far clearer
+        // diagnosis than a validation message from here.
+        let parsed = TypedUrl::parse_site(t).map_err(bad)?;
+        let (host, port, path) = (parsed.host(), parsed.port(), parsed.path());
 
         let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         if segments.len() >= 2 && segments[segments.len() - 2..] == ["api", "v1"] {
@@ -931,20 +919,38 @@ mod tests {
 
     /// Bug this prevents: a password with an `@` or a `?` in it splitting the authority in the
     /// wrong place, so part of it became the host; and one with a `/` in it read as a host and
-    /// a path. The whole userinfo is dropped, and a value whose userinfo cannot be told from its
-    /// path is refused.
+    /// a path. The whole userinfo is dropped. A password with a `?`, a `#` or a `/` in it is one
+    /// the standard reads as a port or a path, not what was typed, so it is refused and asked
+    /// for percent-encoded (these were once read past, by a reading of gea's own that no URL
+    /// library shares); so is any `@` after the host, where a host has nothing to put one.
     #[test]
     fn host_key_drops_the_whole_userinfo_and_refuses_an_ambiguous_one() {
         for typed in [
             "https://u:P@ssW0rdQ@git.example.org",
-            "https://u:S3cr?tZq@git.example.org/",
             "u:Kx3v:Lm8Ty@git.example.org",
-            "https://u:Hj4m#Kp2Wz@git.example.org?x=1",
+            "//u:Pq8x@ssW0rdQ@Git.Example.org/",
+            "https://u:S3cr%3FtZq@git.example.org/",
         ] {
             assert_eq!(HostKey::parse(typed).expect(typed).as_str(), "git.example.org", "{typed}");
         }
-        let e = HostKey::parse("https://u:Ab7k/Cd9Xy@git.example.org").expect_err("ambiguous");
-        assert!(e.to_string().contains("%2F"), "{e}");
+        for typed in [
+            "https://u:S3cr?tZq9@git.example.org/",
+            "https://u:Hj4m#Kp2Wz@git.example.org?x=1",
+            "https://u:Ab7k/Cd9Xy@git.example.org",
+            "https://u:Pw3d@Qs5x/Ry7z@git.example.org",
+            "https://Tk9Qm2/Xv7Lp@git.example.org",
+            "Ab3q/Cd4w/Ef5z@git.example.org",
+            "git.example.org/sub@x",
+        ] {
+            let e = HostKey::parse(typed).expect_err(typed).to_string();
+            assert!(e.contains("%2F"), "{e}");
+            for fragment in ["S3cr", "tZq9", "Hj4m", "Kp2Wz", "Ab7k", "Cd9Xy", "Pw3d", "Qs5x"] {
+                assert!(!e.contains(fragment), "{e}");
+            }
+            for fragment in ["Ry7z", "Tk9Qm2", "Xv7Lp", "Ab3q", "Cd4w", "Ef5z"] {
+                assert!(!e.contains(fragment), "{e}");
+            }
+        }
     }
 
     #[test]

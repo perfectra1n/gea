@@ -182,7 +182,7 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
 
 /// Whether `s` is one URL and nothing else: `scheme://…` with no whitespace. A body value that
 /// is one (`clone_addr`) is redacted as a URL; anything else (an issue comment) only has the
-/// URLs inside it redacted, each on its own ([`urls_in_text`]) — handing prose to [`url`] would
+/// URLs inside it redacted, each on its own ([`urls_in_text`]) — handing prose to [`url()`] would
 /// read `https://example.com or email bob@example.com` as having `example.com or email bob`
 /// for its userinfo.
 pub fn is_single_url(s: &str) -> bool {
@@ -264,7 +264,7 @@ fn is_right_delim(c: char) -> bool {
 /// `scheme://host/<redacted>` for an http(s) URL with a path or query that points somewhere other
 /// than `instance`; `None` for anything else (not a URL, the instance's own, nothing to hide).
 ///
-/// Read off the value as [`url`] leaves it, so the host it keeps is one the masking has already
+/// Read off the value as [`url()`] leaves it, so the host it keeps is one the masking has already
 /// been through: whatever stood in front of the last `@` is masked before the host is looked for.
 fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
@@ -424,7 +424,7 @@ pub fn url(u: &str) -> Cow<'_, str> {
 }
 
 /// A value someone typed that may be a URL, for keeping in a message, an error or a refusal:
-/// [`url`] over the value inside any whitespace around it, which is kept as typed.
+/// [`url()`] over the value inside any whitespace around it, which is kept as typed.
 ///
 /// Called where a typed value is stored, so the credentials never sit in the type at all and
 /// every message that quotes it, now or later, quotes it masked.
@@ -439,8 +439,8 @@ pub fn typed(value: &str) -> String {
 /// no userinfo, and no sensitive query parameter. A hint that printed [`MASK`] into a command
 /// would hand the reader one that cannot run.
 ///
-/// What [`url`] masks is what is left out: its masked userinfo with the `@`, and each query pair
-/// it masked a value in. A value [`url`] masks in a way that is neither keeps its mask.
+/// What [`url()`] masks is what is left out: its masked userinfo with the `@`, and each query pair
+/// it masked a value in. A value [`url()`] masks in a way that is neither keeps its mask.
 pub fn without_credentials(u: &str) -> String {
     let masked = url(u);
     let start = authority_start(&masked);
@@ -470,7 +470,7 @@ pub fn without_credentials(u: &str) -> String {
 
 /// What the masking reads as `value`'s userinfo, `@` excluded: from the start of its authority to
 /// its last `@` ([module docs](self), rule 2). `None` when the value holds no `@` after that
-/// start. For deciding whether a value carries a password; it is all [`url`] masks.
+/// start. For deciding whether a value carries a password; it is all [`url()`] masks.
 pub fn userinfo(value: &str) -> Option<&str> {
     userinfo_span(value).map(|r| &value[r])
 }
@@ -693,7 +693,7 @@ mod tests {
     }
 
     /// Bug this prevents: a typed URL's credentials kept in an error, a refusal or a selector,
-    /// including the shapes [`url`] does not read as a URL.
+    /// in every shape a value is typed in, a scheme-relative or schemeless one included.
     #[test]
     fn a_typed_value_loses_its_credentials_in_every_shape() {
         for (value, kept) in [

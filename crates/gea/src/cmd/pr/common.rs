@@ -350,7 +350,6 @@ mod tests {
             &["pr", "view", "https://user:pass@other.test/o/r/pulls/1"][..],
             &["pr", "view", "//user:pass@other.test/o/r/pulls/1"][..],
             &["pr", "view", "1", "-R", "https://user:pass@other.test/o/r"][..],
-            &["pr", "view", "1", "-R", "user:pass@other.test/o/r"][..],
             &["ci", "status", "https://user:pass@other.test/o/r/pulls/1"][..],
         ] {
             let fake = Arc::new(testing::transport());
@@ -371,6 +370,10 @@ mod tests {
         ] {
             quiet(&refused.to_string(), "refusal");
         }
+        // Without a scheme, credentials are refused before anything is read. (The refusal asks
+        // for a password percent-encoded, so it is searched for the secret itself.)
+        let refused = "user:hunter2@other.test/o/r".parse::<RepoArg>().expect_err("schemeless");
+        assert!(!refused.to_string().contains("hunter2"), "{refused}");
     }
 
     use super::*;

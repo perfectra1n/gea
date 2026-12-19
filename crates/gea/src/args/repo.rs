@@ -7,8 +7,7 @@ use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
 use gitea_core::http::redact;
-use gitea_core::types::authority::Authority;
-use gitea_core::types::{RepoRef, RepoSlug, refuse_other_host};
+use gitea_core::types::{RepoRef, RepoSlug, TypedUrl, refuse_other_host};
 
 use super::Refusal;
 
@@ -76,12 +75,17 @@ impl RepoArg {
 /// The host a repository URL or `host/owner/name` names, with any subpath install's prefix:
 /// everything in front of the last two segments, without the scheme or credentials.
 fn site_of(typed: &str) -> Option<String> {
-    // Userinfo ends where every parser reads it to, `HostKey::parse` included.
-    let at = Authority::any(typed.trim());
-    let authority = at.host;
-    let segments: Vec<&str> = at.path().split('/').filter(|s| !s.is_empty()).collect();
+    // Read as `RepoRef` and `HostKey::parse` read it.
+    let site = TypedUrl::parse_site(typed).ok()?;
+    let authority = site.authority();
+    let segments: Vec<&str> = site.path().split('/').filter(|s| !s.is_empty()).collect();
     let prefix = segments.get(..segments.len().checked_sub(2)?)?;
-    Some(std::iter::once(authority).chain(prefix.iter().copied()).collect::<Vec<_>>().join("/"))
+    Some(
+        std::iter::once(authority.as_str())
+            .chain(prefix.iter().copied())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
 }
 
 impl FromStr for RepoArg {
@@ -97,8 +101,9 @@ impl FromStr for RepoArg {
                 owner: Some(r.slug.owner),
                 name: r.slug.name,
             }),
-            // No `/` at all: a bare repository name, whose owner `complete` supplies.
-            Err(_) if !s.contains('/') && !s.trim().is_empty() => Ok(Self {
+            // No `/` at all: a bare repository name, whose owner `complete` supplies. Not one with
+            // an `@`, which no name has: that is credentials, refused as `RepoRef` refuses them.
+            Err(_) if !s.contains(['/', '@']) && !s.trim().is_empty() => Ok(Self {
                 typed: redact::typed(s),
                 host: None,
                 owner: None,

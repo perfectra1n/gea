@@ -1,0 +1,238 @@
+//! A host or a URL as someone typed it, read by the WHATWG URL standard.
+//!
+//! The one reading of a typed `[scheme://][userinfo@]host[:port][/path]` that every parser
+//! shares: [`HostKey::parse`](crate::config::HostKey::parse),
+//! [`InstanceUrl::parse`](super::InstanceUrl::parse), [`RepoRef`](super::RepoRef), `gea`'s
+//! `-R` host, the remote-URL parser and the client's host. The [`url`] crate does the reading,
+//! as reqwest does when the request is sent: the authority ends at the first `/`, `?` or `#`,
+//! and its userinfo at the last `@` inside it.
+//!
+//! Masking does not read through here: [`redact`](crate::http::redact) masks by a rule that
+//! reads nothing, so no reading of a value here can make it mask less.
+//!
+//! # What is refused
+//!
+//! A value whose reading disagrees with what it evidently meant is refused rather than read.
+//! The standard reads `https://u:pa/ss@h` as host `u` with port `pa` and `https://TOKEN/x@h` as
+//! host `token` with a path; neither is what was typed, and either would put part of a password
+//! where a host is printed. So [`TypedUrl::parse`] refuses:
+//!
+//! * a value with an `@` that does not parse at all (`u:S3cr?tZq@h` reads a port `S3cr`);
+//! * an `@` after the authority of a URL that has a userinfo (`https://u:P@ss/x@h`);
+//! * an `@` in the first path segment, or the query or fragment straight after the host
+//!   (`https://TOKEN/x@h`);
+//! * whitespace, a control character, or a `\` (which the standard reads as `/`) anywhere.
+//!
+//! [`TypedUrl::parse_site`] refuses any `@` after the authority, for a value that names a host
+//! and a repository and nothing else. Every refusal for an `@` asks for the password's
+//! characters percent-encoded, [`AMBIGUOUS_USERINFO`].
+
+use url::{ParseError, Url};
+
+/// Why a value whose `@` cannot be read as meant is refused, for the end of a message.
+pub const AMBIGUOUS_USERINFO: &str =
+    "write a `/`, `?`, `#` or `@` in a password as %2F, %3F, %23 or %40";
+
+/// A host or a URL as typed, read. Holds no credentials: the userinfo is checked and dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedUrl<'a> {
+    host: String,
+    port: Option<u16>,
+    credentials: bool,
+    path: &'a str,
+    /// Everything after the authority as typed: the path, the query, the fragment.
+    rest: &'a str,
+}
+
+impl<'a> TypedUrl<'a> {
+    /// Read `value`, written as `scheme://…`, as a scheme-relative `//…`, or without either
+    /// (`[userinfo@]host[:port][/path]`, read as `https://`). Whitespace around it is ignored.
+    /// The `Err` is why it is refused (see the [module docs](self)), for the end of a message.
+    pub fn parse(value: &'a str) -> Result<Self, &'static str> {
+        let t = value.trim();
+        if t.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return Err("contains a space");
+        }
+        if t.contains('\\') {
+            return Err("contains a `\\`");
+        }
+        let (scheme, after) = match t.split_once("://") {
+            Some((scheme, after)) if is_scheme(scheme) => (Some(scheme), after),
+            Some(_) => return Err("not a URL"),
+            None => (None, t.strip_prefix("//").unwrap_or(t)),
+        };
+        let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let (authority, rest) = after.split_at(authority_end);
+        if authority.is_empty() {
+            return Err("no host part");
+        }
+        let credentials = authority.contains('@');
+        // An `@` with nothing after it reads as meant: the standard has no other reading.
+        let doubtful = |why| if t.contains('@') { AMBIGUOUS_USERINFO } else { why };
+
+        // http or https as written, so a written port that is the other's default is kept;
+        // anything else (`ssh`, `git`) is read with https's rules for a host, which are the
+        // standard's for a domain: case-folded, IDNA-mapped, an IP literal normalised.
+        let read_as = match scheme {
+            Some(s) if s.eq_ignore_ascii_case("http") => "http",
+            _ => "https",
+        };
+        let url = Url::parse(&format!("{read_as}://{after}")).map_err(|e| doubtful(reason(e)))?;
+        let host = url.host_str().filter(|h| !h.is_empty()).ok_or("no host part")?;
+
+        let first_segment = rest.strip_prefix('/').unwrap_or(rest);
+        let first_segment =
+            &first_segment[..first_segment.find('/').unwrap_or(first_segment.len())];
+        if (credentials && rest.contains('@')) || first_segment.contains('@') {
+            return Err(AMBIGUOUS_USERINFO);
+        }
+        let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+        Ok(Self { host: host.to_owned(), port: url.port(), credentials, path, rest })
+    }
+
+    /// [`parse`](Self::parse), also refusing any `@` after the authority: for a value whose
+    /// path names a subpath install and a repository, where an `@` has no place and is a
+    /// password's.
+    pub fn parse_site(value: &'a str) -> Result<Self, &'static str> {
+        let parsed = Self::parse(value)?;
+        if parsed.rest.contains('@') {
+            return Err(AMBIGUOUS_USERINFO);
+        }
+        Ok(parsed)
+    }
+
+    /// The host, lowercased, IDNA-mapped, bracketed when it is an IPv6 literal (`[::1]`).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The port, unless none was written or it is the scheme's default (443; 80 for `http`).
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// `host[:port]`.
+    pub fn authority(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        }
+    }
+
+    /// Whether the value carried a userinfo (`user:pass@`, `TOKEN@`), now dropped.
+    pub fn has_credentials(&self) -> bool {
+        self.credentials
+    }
+
+    /// The path as typed, from the `/` after the authority up to any `?` or `#`; empty when
+    /// there is none. As typed rather than as the standard rewrites it, so a subpath keeps its
+    /// case and its percent-encoding, and a caller can slice the value it was handed.
+    pub fn path(&self) -> &'a str {
+        self.path
+    }
+}
+
+/// `host[:port]` of `value` for a message, or empty when [`TypedUrl::parse`] refuses it.
+pub fn authority_of(value: &str) -> String {
+    TypedUrl::parse(value).map(|u| u.authority()).unwrap_or_default()
+}
+
+/// RFC 3986's `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn is_scheme(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Why the standard refused a value, in the words a host's refusal uses.
+fn reason(e: ParseError) -> &'static str {
+    match e {
+        ParseError::EmptyHost => "no host part",
+        ParseError::InvalidPort => "port is not a number",
+        ParseError::InvalidIpv4Address => "not an IPv4 address",
+        ParseError::InvalidIpv6Address => "not an IPv6 address",
+        ParseError::IdnaError | ParseError::InvalidDomainCharacter => "not a host name",
+        // `ParseError` is `#[non_exhaustive]`; the rest are about relative URLs and sizes, which
+        // a value read as `https://…` never meets.
+        _ => "not a URL",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(value: &str) -> (String, Option<u16>, bool, &str) {
+        let u = TypedUrl::parse(value).unwrap_or_else(|e| panic!("{value}: {e}"));
+        (u.host().to_owned(), u.port(), u.has_credentials(), u.path())
+    }
+
+    /// The userinfo ends at the authority's last `@`, so a `:` or an `@` in a password stays in
+    /// it; the authority ends at the first `/`, `?` or `#`.
+    #[test]
+    fn the_standard_reads_the_authority() {
+        for (value, host, port, credentials, path) in [
+            ("https://u:P@ssW0rdQ@h:3000/o", "h", Some(3000), true, "/o"),
+            ("https://u:Kx3v:Lm8Ty@h?x=1", "h", None, true, ""),
+            ("https://TOKEN@[::1]:3000/o", "[::1]", Some(3000), true, "/o"),
+            ("//u:P@ss@h/o", "h", None, true, "/o"),
+            ("u:P@ssW0rdQ@H.Example:443/Sub/o", "h.example", None, true, "/Sub/o"),
+            ("http://h:443/o/r?x#y", "h", Some(443), false, "/o/r"),
+            ("ssh://git@h:2222/o/r.git", "h", Some(2222), true, "/o/r.git"),
+            (
+                "https://h/o/r/contents/mail@example.txt",
+                "h",
+                None,
+                false,
+                "/o/r/contents/mail@example.txt",
+            ),
+            ("https://h/o/r?next=a@b", "h", None, false, "/o/r"),
+            ("  h  ", "h", None, false, ""),
+        ] {
+            assert_eq!(read(value), (host.to_owned(), port, credentials, path), "{value}");
+        }
+        assert_eq!(authority_of("https://u:p@H:3000/x"), "h:3000");
+        assert_eq!(authority_of("https://u:a/b@h"), "");
+    }
+
+    /// Bug this prevents: a password with a `?`, a `#` or a `/` in it read the way the standard
+    /// reads it — part of it as a host, a port or a path — and printed as one. Each is refused,
+    /// asking for the character percent-encoded.
+    #[test]
+    fn a_reading_that_is_not_what_was_typed_is_refused() {
+        for value in [
+            "https://u:S3cr?tZq9@h/o/r",
+            "https://u:Hj4m#Kp2Wz@h",
+            "https://u:Ab7k/Cd9Xy@h/o/r",
+            "https://u:P@ss/x@h/o",
+            "https://TOKEN/x@h/o/r",
+            "//TOKEN/x@h",
+            "u:S3cr?tZq@",
+            "TOKEN?x@h",
+            "https://u:p@h/o/r?next=a@b",
+        ] {
+            assert_eq!(TypedUrl::parse(value), Err(AMBIGUOUS_USERINFO), "{value}");
+        }
+        for (value, why) in [
+            ("https://", "no host part"),
+            ("h:notaport", "port is not a number"),
+            ("h name", "contains a space"),
+            ("https://h\\o", "contains a `\\`"),
+            ("a b://h", "contains a space"),
+            ("x?y://h", "not a URL"),
+        ] {
+            assert_eq!(TypedUrl::parse(value), Err(why), "{value}");
+        }
+    }
+
+    /// A site's path is a subpath and a repository, where any `@` is a password's.
+    #[test]
+    fn a_site_refuses_any_at_after_its_authority() {
+        for value in ["https://h/o/r/contents/a@b", "ab/cd/ef@h", "https://h/o/r?next=a@b"] {
+            assert_eq!(TypedUrl::parse_site(value), Err(AMBIGUOUS_USERINFO), "{value}");
+        }
+        assert!(TypedUrl::parse_site("https://u:p@w@h/o/r").is_ok());
+        assert!(TypedUrl::parse_site("//u:p@w@h/o/r").is_ok());
+        // Read by `parse`, which cannot tell a later path segment's `@` from a file name's.
+        assert!(TypedUrl::parse("ab/cd/ef@h").is_ok());
+    }
+}

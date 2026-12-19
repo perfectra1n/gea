@@ -425,7 +425,7 @@ fn scheme_of(url: &str) -> String {
 }
 
 fn host_of(url: &str) -> String {
-    crate::types::authority::Authority::any(url).host.to_owned()
+    crate::types::typed_url::authority_of(url)
 }
 
 /// Split a reqwest failure into the taxonomy the renderer can give advice for.

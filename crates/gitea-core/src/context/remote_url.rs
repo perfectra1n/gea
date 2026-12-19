@@ -29,7 +29,7 @@
 
 use crate::config::{HostKey, hosts};
 use crate::types::RepoSlug;
-use crate::types::authority::{Authority, Form};
+use crate::types::TypedUrl;
 
 /// A remote URL, decomposed. Credentials are dropped during parsing and never stored, so no
 /// field of this struct can leak a token into a log line or a `--debug` dump.
@@ -39,7 +39,8 @@ pub struct RemoteUrl {
     pub scheme: Option<String>,
     /// Lowercased hostname. Bracketed for IPv6 literals (`[::1]`).
     pub host: String,
-    /// The port exactly as written, before any default-port or SSH filtering.
+    /// The port as written, before any SSH filtering; `None` when none was written or it is the
+    /// scheme's default for HTTP (443, or 80 for `http`), which names no other instance.
     pub port: Option<u16>,
     /// The path with no leading or trailing slash and no trailing `.git`. Still includes any
     /// subpath prefix, because only the configured host list can tell a prefix from an owner.
@@ -128,13 +129,10 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
 
     let (host, port, path) = match scheme {
         Some(_) => {
-            // scheme://[user[:pass]@]host[:port]/path, read as every parser reads it.
-            let at = Authority::parse(t, Form::Absolute)?;
-            if at.ambiguous {
-                return None;
-            }
-            let (host, port) = split_host_port(at.host)?;
-            (host, port, at.path().trim_start_matches('/').to_owned())
+            // scheme://[user[:pass]@]host[:port]/path, read by the standard as every parser
+            // reads it; one it reads otherwise than it was typed is not a remote this reads.
+            let site = TypedUrl::parse_site(t).ok()?;
+            (site.host().to_owned(), site.port(), site.path().trim_start_matches('/').to_owned())
         }
         None => {
             // scp-like: [user@]host:[port/]path
@@ -147,7 +145,7 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
                 return None;
             }
             let (port, path) = split_leading_port(tail);
-            (host, port, path.to_owned())
+            (host.to_owned(), port, path.to_owned())
         }
     };
 

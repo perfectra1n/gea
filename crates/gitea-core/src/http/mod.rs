@@ -1191,7 +1191,7 @@ impl ClientBuilder {
 
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
-        let host = authority_of(&web_base);
+        let host = crate::types::typed_url::authority_of(&web_base);
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
@@ -1238,9 +1238,11 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     // `https://https:`, and sails past every subsequent check.
     let with_scheme =
         if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
-    if authority_of(&with_scheme).is_empty() {
+    // Read as `HostKey::parse` reads a host: one the standard reads otherwise than it was
+    // typed is refused, rather than sent to whatever host the standard makes of it.
+    if let Err(why) = crate::types::TypedUrl::parse_site(&with_scheme) {
         let shown = redact::typed(base);
-        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} has no host"))));
+        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}"))));
     }
     let web = with_scheme
         .trim_end_matches('/')
@@ -1248,11 +1250,6 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
         .trim_end_matches('/')
         .to_owned();
     Ok((format!("{web}/api/v1"), web))
-}
-
-/// `host[:port]`, past any userinfo, as every parser reads it.
-fn authority_of(url: &str) -> String {
-    crate::types::authority::Authority::any(url).host.to_owned()
 }
 
 /// Both ends, because the caller compares the result against a whole literal (`null`) as well

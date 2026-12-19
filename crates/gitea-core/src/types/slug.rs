@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::authority::{AMBIGUOUS_USERINFO, Authority, Form};
+use crate::types::{TypedUrl, written_as_url};
 
 /// A repository reference: `owner/name`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -87,6 +87,11 @@ impl FromStr for RepoSlug {
     }
 }
 
+/// Why a repository written without a scheme with an `@` in it is refused.
+pub const CREDENTIALS_NEED_A_URL: &str = "an `@` is in no owner, name or host; only a URL \
+     with a scheme carries credentials, with a `/`, `?`, `#` or `@` in a password written as \
+     %2F, %3F, %23 or %40";
+
 /// What `-R/--repo` accepts: `owner/name`, `host/owner/name`, or a full URL.
 ///
 /// Keeping the host optional here — rather than demanding it — is what lets `-R` work both
@@ -113,30 +118,31 @@ impl FromStr for RepoRef {
         let t = s.trim();
         let err = |reason| ParseSlugError { input: crate::http::redact::typed(s), reason };
 
-        // A full URL, or `host/owner/name`: the host is read past any credentials, which are
+        if !written_as_url(t) {
+            // No name, owner or host has an `@` in it; a value written without a scheme that does
+            // is credentials in front of `owner/name` or `host/…`, which only a URL can carry. Refused
+            // before anything is read, so no part of them can become an owner or a host.
+            if t.contains('@') {
+                return Err(err(CREDENTIALS_NEED_A_URL));
+            }
+            let parts: Vec<&str> = t.trim_end_matches('/').split('/').collect();
+            if let [owner, name] = parts.as_slice() {
+                return Ok(Self {
+                    host: None,
+                    slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
+                });
+            }
+        }
+        // A full URL, or `host/owner/name`: read by the standard, past any credentials, which are
         // dropped and never retained, so they cannot leak into a log line or an error message.
-        // Where the credentials end is the one reading every parser and redactor shares.
-        let url = Authority::parse(t, Form::Url);
-        let parts: Vec<&str> = t.trim_end_matches('/').split('/').collect();
-        if url.is_none()
-            && let [owner, name] = parts.as_slice()
-        {
-            return Ok(Self {
-                host: None,
-                slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
-            });
-        }
-        let at = url.unwrap_or_else(|| Authority::any(t));
-        if at.ambiguous {
-            return Err(err(AMBIGUOUS_USERINFO));
-        }
-        let path: Vec<&str> = at.path().trim_end_matches('/').split('/').skip(1).collect();
+        let site = TypedUrl::parse_site(t).map_err(err)?;
+        let path: Vec<&str> = site.path().trim_end_matches('/').split('/').skip(1).collect();
         match path.as_slice() {
             // The last two segments are owner/name. Anything between the host and them is a
             // subpath install (Gitea's ROOT_URL may carry a path prefix) and is not part of the
             // slug.
-            [.., owner, name] if !at.host.is_empty() && !owner.is_empty() => Ok(Self {
-                host: Some(at.host.to_owned()),
+            [.., owner, name] if !owner.is_empty() => Ok(Self {
+                host: Some(site.authority()),
                 slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
             }),
             _ => Err(err("expected owner/name or host/owner/name")),
@@ -186,24 +192,37 @@ mod tests {
 
     /// Bug this prevents: the userinfo of a URL read as ending at its first `@`, and that of a
     /// value written without a scheme not read at all, so `u:pass@h/o/r` kept `u:pass@h` for its
-    /// host and printed it. Every shape drops the whole userinfo, and one whose userinfo cannot
-    /// be told from its path is refused, masked.
+    /// host and printed it, and `u:pass@o/r` kept `u:pass@o` for its owner. A URL drops the
+    /// whole userinfo. A URL the standard reads otherwise than it was typed is refused, and so is
+    /// any value written without a scheme with an `@` in it — the schemeless `user:pass@host/o/r`
+    /// and `TOKEN@host/o/r` this once read past, by a reading of its own no URL library shares,
+    /// included — masked, asking for percent-encoding.
     #[test]
     fn a_password_with_any_special_character_is_never_kept() {
         for typed in [
             "https://u:P@ssW0rdQ@git.example.org/o/r",
-            "https://u:S3cr?tZq@git.example.org/o/r",
             "//u:Kx3v:Lm8Ty@git.example.org/o/r",
-            "u:P@ssW0rdQ@git.example.org/o/r",
-            "TOKEN@git.example.org/sub/o/r.git",
+            "https://TOKEN@Git.Example.org/sub/o/r.git",
         ] {
             let r: RepoRef = typed.parse().unwrap_or_else(|e| panic!("{typed}: {e}"));
             assert_eq!(r.host.as_deref(), Some("git.example.org"), "{typed}");
             assert_eq!(r.slug.to_string(), "o/r", "{typed}");
         }
-        for typed in ["https://u:Ab7k/Cd9Xy@git.example.org/o/r", "u:Ab7k/Cd9Xy@h/o/r"] {
+        for (typed, fragments) in [
+            ("https://u:Ab7k/Cd9Xy@git.example.org/o/r", &["Ab7k", "Cd9Xy"][..]),
+            ("https://u:S3cr?tZq9@git.example.org/o/r", &["S3cr", "tZq9"]),
+            ("https://u:Pw3d@Qs5x/Ry7z@h/o/r", &["Pw3d", "Qs5x", "Ry7z"]),
+            ("https://Tk9Qm2/Xv7Lp@h/o/r", &["Tk9Qm2", "Xv7Lp"]),
+            ("https://Ab3q/Cd4w/Ef5z@h/o/r", &["Ab3q", "Cd4w", "Ef5z"]),
+            ("u:Ab7k/Cd9Xy@h/o/r", &["Ab7k", "Cd9Xy"]),
+            ("u:P@ssW0rdQ@git.example.org/o/r", &["ssW0rdQ"]),
+            ("TOKEN@git.example.org/sub/o/r.git", &["TOKEN"]),
+            ("u:Pw7Rk3@o/r", &["Pw7Rk3"]),
+            ("Tk9Qm2/Xv7Lp@h", &["Tk9Qm2", "Xv7Lp"]),
+            ("Ab3q/Cd4w/Ef5z@h/o/r", &["Ab3q", "Cd4w", "Ef5z"]),
+        ] {
             let e = typed.parse::<RepoRef>().expect_err(typed).to_string();
-            assert!(!e.contains("Ab7k") && !e.contains("Cd9Xy"), "{e}");
+            assert!(!fragments.iter().any(|f| e.contains(f)), "{e}");
             assert!(e.contains("%2F"), "{e}");
         }
     }
