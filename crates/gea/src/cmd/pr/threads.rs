@@ -156,12 +156,13 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let named = targets(args.pr.as_ref(), args.to.as_slice(), "--to")?;
         let rt = Runtime::new(globals)?;
-        let (selector, targets) = named.on(rt.host())?;
-        let [target] = targets.as_slice() else {
+        let checked = named.on(rt.host())?;
+        let [target] = checked.refs.as_slice() else {
             return Err(support::usage("a reply answers one comment; pass --to once"));
         };
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_ref()).await?;
+        let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
+        checked.in_repo(&found)?;
 
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
@@ -251,9 +252,11 @@ fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Resul
     crate::runtime::block_on(async move {
         let named = targets(args.pr.as_ref(), &args.comments, "--comment")?;
         let rt = Runtime::new(globals)?;
-        let (selector, targets) = named.on(rt.host())?;
+        let checked = named.on(rt.host())?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_ref()).await?;
+        let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
+        checked.in_repo(&found)?;
+        let targets = checked.refs;
         let threads = load(&api, &found.slug, found.index()).await?;
 
         // Every id is checked before anything is written, so a typo in the third id does not leave
@@ -464,6 +467,36 @@ pub(crate) fn targets(
     Ok(Named { selector, refs })
 }
 
+/// The pull request and the comments, checked against the instance: what [`Named::on`] answers.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    /// The pull request selector for `common::find`.
+    pub selector: Option<PrSelector>,
+    /// The comments, in the order given.
+    pub refs: Vec<CommentRef>,
+    /// The repository a comment URL names when the pull request was given by number, which
+    /// [`Checked::in_repo`] holds against the repository the number resolved in.
+    comment_repo: Option<(RepoSlug, IssueIndex)>,
+}
+
+impl Checked {
+    /// A usage error unless the comment URLs, when the pull request was given by number, are in
+    /// `found`'s repository. The number agrees with the URL's, but a number is resolved in the
+    /// repository the command works on (`-R` or the checkout), which need not be the URL's; the
+    /// comment ids would then be looked up, and written to, on a different pull request. Called
+    /// before any write.
+    pub(crate) fn in_repo(&self, found: &common::Found) -> Result<()> {
+        match &self.comment_repo {
+            Some((slug, index)) if !slug.same_repo(&found.slug) => Err(support::usage(format!(
+                "the comment URL is on {slug}#{index}, but pull request #{index} was looked up \
+                 in {}; pass the comment URL alone, or -R {slug}",
+                found.slug
+            ))),
+            Some(_) | None => Ok(()),
+        }
+    }
+}
+
 impl Named {
     /// The pull request selector for `common::find`, and the comments, once every URL among
     /// them is checked against `host` and they all name one pull request.
@@ -474,7 +507,10 @@ impl Named {
     /// pull requests, or a URL against a different number, are refused rather than letting one
     /// silently win. A *branch* next to a comment URL is refused outright: telling whether they
     /// agree would take a lookup, and passing both is never needed.
-    pub(crate) fn on(self, host: &HostKey) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
+    ///
+    /// A number next to a comment URL is held to the URL's repository too, by
+    /// [`Checked::in_repo`] once the number is resolved.
+    pub(crate) fn on(self, host: &HostKey) -> Result<Checked> {
         let Self { selector, refs } = self;
         let mut urls = Vec::new();
         for url in refs.iter().filter_map(|r| r.pr_url.as_ref()) {
@@ -495,25 +531,30 @@ impl Named {
                 (None, None) => true,
                 (Some(_), None) | (None, Some(_)) => false,
             };
-        let Some((first, rest)) = urls.split_first() else { return Ok((selector, refs)) };
+        let Some((first, rest)) = urls.split_first() else {
+            return Ok(Checked { selector, refs, comment_repo: None });
+        };
         if rest.iter().any(|u| !same(u, first)) {
             return Err(support::usage("the comment URLs are on different pull requests"));
         }
         let Some((chosen, checked)) = chosen else {
             let url = refs.iter().find_map(|r| r.pr_url.clone());
-            return Ok((url, refs));
+            return Ok(Checked { selector: url, refs, comment_repo: None });
         };
-        let agrees = match chosen.named() {
-            PrRef::Url(_) => same(&checked, first),
-            PrRef::Number(index) => first.as_ref().is_some_and(|u| u.page == *index),
-            PrRef::Branch(_) => false,
+        let (agrees, comment_repo) = match chosen.named() {
+            PrRef::Url(_) => (same(&checked, first), None),
+            PrRef::Number(index) => (
+                first.as_ref().is_some_and(|u| u.page == *index),
+                first.as_ref().map(|u| (u.slug.clone(), u.page)),
+            ),
+            PrRef::Branch(_) => (false, None),
         };
         if !agrees {
             return Err(support::usage(format!(
                 "{chosen} and the comment URL name different pull requests; pass one of them"
             )));
         }
-        Ok((selector, refs))
+        Ok(Checked { selector, refs, comment_repo })
     }
 }
 
@@ -683,7 +724,9 @@ mod tests {
         flagged: &[String],
         flag: &str,
     ) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
-        targets(positional, flagged, flag)?.on(&HostKey::parse("h").expect("a host"))
+        let checked =
+            targets(positional, flagged, flag)?.on(&HostKey::parse("h").expect("a host"))?;
+        Ok((checked.selector, checked.refs))
     }
 
     fn strings(words: &[&str]) -> Vec<String> {
@@ -766,6 +809,65 @@ mod tests {
         let same = "https://H:443/o/r/pulls/1#issuecomment-3";
         let (_, refs) = on(None, &strings(&[here, same]), "--comment").unwrap();
         assert_eq!(ids(&refs), vec![2, 3]);
+    }
+
+    /// Bug this prevents: `pr resolve 1 --comment <URL>` with the URL on `them/proj` and the
+    /// checkout (or `-R`) on `o/r`. The numbers agree, so the pair passed, and the comment id was
+    /// looked up, and resolved, on `o/r`'s pull request 1. It is refused before any write.
+    #[test]
+    fn a_number_next_to_a_comment_url_must_resolve_in_the_urls_repository() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let url = "https://h/them/proj/pulls/1#issuecomment-2";
+        let checked = targets(Some(&sel("1")), &strings(&[url]), "--comment")
+            .and_then(|n| n.on(&HostKey::parse("h").expect("a host")))
+            .expect("the numbers agree");
+        let found = |owner: &str, name: &str| common::Found {
+            slug: RepoSlug::new(owner, name),
+            pr: gitea_model::PullRequest::default(),
+        };
+        let e = checked.in_repo(&found("o", "r")).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("-R them/proj"), "{e}");
+        checked.in_repo(&found("Them", "PROJ")).expect("the same repository, as Gitea compares");
+
+        let pr = r#"{"number":1,"html_url":"https://forge.test/o/r/pulls/1"}"#;
+        for argv in [
+            &[
+                "pr",
+                "resolve",
+                "1",
+                "--comment",
+                "https://forge.test/them/proj/pulls/1#issuecomment-2",
+            ][..],
+            &[
+                "pr",
+                "reply",
+                "1",
+                "--to",
+                "https://forge.test/them/proj/pulls/1#issuecomment-2",
+                "-b",
+                "hi",
+            ][..],
+        ] {
+            let fake = Arc::new(testing::on(
+                FakeTransport::new().fallback(Canned::json(200, "[]")),
+                "GET",
+                "/api/v1/repos/o/r/pulls/1",
+                Canned::json(200, pr),
+            ));
+            let e = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("-R them/proj"), "{argv:?}: {e}");
+            let writes: Vec<_> =
+                fake.calls().into_iter().filter(|c| c.method.as_str() != "GET").collect();
+            assert!(writes.is_empty(), "{argv:?} wrote {writes:?}");
+        }
     }
 
     /// Bug this prevents: `-e` losing the first line of a reply, which an editor session splits
