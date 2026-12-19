@@ -317,7 +317,7 @@ async fn dispatch(
     let inputs = collect_inputs(args)?;
 
     // The file name, not a path and not an id: that is what the endpoint takes.
-    let entry = best_effort(resolve_file(api, &slug, &args.file, None).await)?;
+    let entry = best_effort(&args.file, resolve_file(api, &slug, &args.file, None).await)?;
     let filename = match &entry {
         Some(e) => e.name.clone(),
         None => file_name(&args.file).to_owned(),
@@ -540,7 +540,7 @@ async fn toggle(
     enable: bool,
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
-    let entry = best_effort(resolve_file(api, &slug, &args.file, None).await)?;
+    let entry = best_effort(&args.file, resolve_file(api, &slug, &args.file, None).await)?;
     let filename = entry.map(|e| e.name).unwrap_or_else(|| file_name(&args.file).to_owned());
     let workflows = api.workflow();
     if enable {
@@ -675,12 +675,15 @@ pub(crate) async fn resolve_file(
 /// A workflow file for a command that can act on the name as typed when it cannot be read (no
 /// contents permission, a file since removed): the file when it was found, `None` otherwise — but
 /// an ambiguous display name is still refused, since acting on it would act on a guess.
-fn best_effort(found: Result<ContentsResponse>) -> Result<Option<ContentsResponse>> {
+fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<ContentsResponse>> {
     match found {
         Ok(entry) => Ok(Some(entry)),
-        // A refusal of what was typed (exit 2: an ambiguous name) stands; a file that could not
-        // be read leaves the name to be sent as typed.
+        // A refusal of what was typed (exit 2: an ambiguous name) stands.
         Err(e) if e.exit_code() == 2 => Err(e),
+        // A display name that was not found has no file to fall back on: sending it as one
+        // would dispatch (or toggle) a workflow file nobody named.
+        Err(e) if !looks_like_file(given) => Err(e),
+        // A file that could not be read is sent as typed: the server knows removed files too.
         Err(_) => Ok(None),
     }
 }
@@ -863,6 +866,10 @@ mod tests {
         assert_eq!(err.exit_code(), 5, "{err}");
         let err = resolve_file(&api, &slug, "Deploy", None).await.unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err}");
+        // A display name nothing has is that error, never a file name to dispatch.
+        assert_eq!(best_effort("Deploy", Err(err)).unwrap_err().exit_code(), 5);
+        let gone = resolve_file(&api, &slug, "gone.yml", None).await;
+        assert!(best_effort("gone.yml", gone).unwrap().is_none(), "a file is sent as typed");
     }
 
     #[tokio::test]
@@ -877,7 +884,7 @@ mod tests {
         );
         // And a command that would act on a guess refuses rather than falling back to the
         // name as typed.
-        assert!(best_effort(Err(err)).is_err());
+        assert!(best_effort("Release", Err(err)).is_err());
     }
 
     /// `list` must look in both directories Gitea reads, and must not fail because one of them is
