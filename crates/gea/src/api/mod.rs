@@ -30,7 +30,7 @@ use gitea_core::error::{Error, ErrorKind, Result, usage};
 use gitea_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
 use crate::output::{self, Pipeline};
 use crate::runtime::Runtime;
@@ -476,7 +476,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
-            "branch" => crate::cmd::support::resolve::current_branch(
+            "branch" => support::resolve::current_branch(
                 rt.git(),
                 "the branch in the path instead of {branch}",
             )?,
@@ -493,7 +493,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     if source == "-" {
-        return crate::cmd::support::read_stdin_bytes("--input -", stdin);
+        return support::read_stdin_bytes("--input -", stdin);
     }
     std::fs::read(source).map_err(|e| usage(format!("--input {source}: {e}")))
 }
@@ -531,21 +531,22 @@ fn request_line(client: &Client, req: &Request) -> String {
 /// the strongest form of "the token cannot leak into `--verbose` output": there is nothing to
 /// redact because there is nothing to see.
 fn trace_request(client: &Client, req: &Request, headers: &[String]) {
-    eprintln!("> {} {}", req.method, redact::url(&request_line(client, req)));
+    support::warn(&format!("> {} {}", req.method, redact::url(&request_line(client, req))));
     for h in headers {
         if let Some((name, value)) = h.split_once(':') {
-            eprintln!("> {}: {}", name.trim(), redact::header_value(name.trim(), value.trim()));
+            let value = redact::header_value(name.trim(), value.trim());
+            support::warn(&format!("> {}: {value}", name.trim()));
         }
     }
-    eprintln!(">");
+    support::warn(">");
 }
 
 fn trace_response(resp: &RawResponse) {
-    eprintln!("< HTTP/1.1 {}", resp.status);
+    support::warn(&format!("< HTTP/1.1 {}", resp.status));
     for (name, value) in &resp.headers {
-        eprintln!("< {name}: {}", redact::header_value(name, value));
+        support::warn(&format!("< {name}: {}", redact::header_value(name, value)));
     }
-    eprintln!("<");
+    support::warn("<");
 }
 
 /// A body whose first non-space byte is `{` or `[` is JSON whatever the header said.
