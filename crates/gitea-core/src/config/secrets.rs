@@ -44,7 +44,7 @@ use zeroize::Zeroize;
 
 use super::Env;
 use super::hosts::{HostKey, Hosts, Rekey};
-use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource};
+use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource, local_failure};
 use crate::types::Scope;
 
 /// The keyring service name. Stable forever: changing it would orphan every stored token.
@@ -437,6 +437,8 @@ impl CredStore for KeyringStore {
 pub struct FakeKeyring {
     entries: RefCell<BTreeMap<String, String>>,
     fail: Option<KeyringCause>,
+    /// Every delete fails, as a local failure: an entry that cannot be removed.
+    undeletable: bool,
 }
 
 impl FakeKeyring {
@@ -446,7 +448,12 @@ impl FakeKeyring {
 
     /// A keyring that is not there — the headless / container / CI / SSH case.
     pub fn unavailable(cause: KeyringCause) -> Self {
-        Self { entries: RefCell::default(), fail: Some(cause) }
+        Self { fail: Some(cause), ..Self::default() }
+    }
+
+    /// A keyring that reads and writes, but whose every delete fails.
+    pub fn undeletable() -> Self {
+        Self { undeletable: true, ..Self::default() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -498,7 +505,11 @@ impl CredStore for FakeKeyring {
         if let Some(cause) = &self.fail {
             return Err(Error::new(ErrorKind::KeyringUnavailable { cause: cause.clone() }));
         }
-        self.entries.borrow_mut().remove(&format!("{}{login}@{host}", slot.prefix()));
+        let key = format!("{}{login}@{host}", slot.prefix());
+        if self.undeletable {
+            return Err(local_failure("deleting a keyring entry", &key));
+        }
+        self.entries.borrow_mut().remove(&key);
         Ok(())
     }
 }
