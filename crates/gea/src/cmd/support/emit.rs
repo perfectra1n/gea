@@ -1,20 +1,94 @@
-//! The output facade that borrows its writer.
+//! The output facade: one way for a command to answer `--json`, `--jq`, `--template`, `--csv` and
+//! `--output`, and to print its human view.
 //!
-//! Borrowing the writer is what makes a command testable: a unit test builds an [`Emit`] over a
-//! `Vec<u8>` and asserts on bytes, with no process and no terminal. The other facade,
-//! [`super::listing`], opens `--output`'s destination itself; see the module docs on
-//! [`super`] for why both exist.
+//! A command goes through it in two steps, because they happen at two different times:
+//!
+//! 1. [`Emit::prepare`], **before the runtime exists**. It validates `--json` against the
+//!    command's [`FieldTable`], answers a bare `--json` with the field list (and the command
+//!    stops: [`Prepared::Listed`]), and compiles `--jq` and `--template`, so a typo in any of the
+//!    three is a usage error before anything is sent. Field discovery needs no host, no token and
+//!    no network.
+//! 2. [`Emit::bind`], once the terminal is known, and then one of [`Emit::one`],
+//!    [`Emit::one_text`], [`Emit::list`], [`Emit::detail`], [`Emit::json`], [`Emit::line`] or
+//!    [`Emit::text`]. Each decides between the machine document and the human view, so a command
+//!    never makes that decision itself and cannot print a table into a pipe that asked for JSON.
+//!
+//! The destination is a [`Sink`]: whatever `--output` named, or stdout. A test swaps in a buffer
+//! with [`Emit::to`] and asserts on the bytes, with no process and no terminal.
 
 use std::io::Write;
+use std::path::PathBuf;
 
+use gitea_client::meta_types::FieldSpec as GenSpec;
 use gitea_core::error::Result;
 use serde::Serialize;
 use serde_json::Value;
 
 use super::machine::Triad;
-use super::{banner, fields, note, usage};
+use super::{banner, fields, note, truncation_banner, usage};
 use crate::global::GlobalOpts;
-use crate::output::{self, Selection, Table, project};
+use crate::output::{self, FieldSpec, Selection, Table, Term, project};
+
+/// What `--json` can select, for one command.
+#[derive(Debug, Clone, Copy)]
+pub enum FieldTable {
+    /// The response shape of a generated operation, by its id (`"repoListHooks"`).
+    ///
+    /// Not always the operation the command calls: `gea admin repo list` calls `repoSearch` but
+    /// emits the repositories inside `data`, so it names `repoGet`.
+    Op(&'static str),
+    /// A generated model's field table (`gitea_client::fields::FIELDS_PULL_REQUEST`), for output
+    /// that is a resource but not the whole response of any one operation.
+    Model(&'static [GenSpec]),
+    /// A command-local document: one `gea` computes rather than fetches (`times list --total`,
+    /// a project board). `docs/porcelain-conventions.md` forbids inventing field names for an API
+    /// document; this is the case it allows, where the document is not the API's.
+    Local(&'static [FieldSpec]),
+    /// No selectable fields: `--json` is refused, naming why (`"`wiki view` prints the page's
+    /// markdown, not a JSON document"`), while `--jq` and `--template` still apply to whatever
+    /// document the command does produce.
+    None(&'static str),
+    /// The command prints prose or text and no document at all, so `--json`, `--jq` and
+    /// `--template` are all refused, naming why, before anything is sent.
+    Prose(&'static str),
+    /// The command has never looked at the output flags: they are neither validated nor
+    /// refused, and its output is always the human view. For a leaf whose only output is a
+    /// stderr note (a delete answered with 204).
+    Ignored,
+}
+
+impl FieldTable {
+    /// The selectable fields, as a bare `--json` lists them; empty when there are none.
+    pub fn specs(self) -> Vec<FieldSpec> {
+        match self {
+            Self::Op(op_id) => fields::for_op(op_id),
+            Self::Model(table) => fields::for_table(table),
+            Self::Local(table) => table.to_vec(),
+            Self::None(_) | Self::Prose(_) | Self::Ignored => Vec::new(),
+        }
+    }
+
+    /// The fields `--json` may name, or why it may name none.
+    fn selectable(self, globals: &GlobalOpts) -> Result<Vec<FieldSpec>> {
+        let flag = globals.fields_flag();
+        match self {
+            Self::Op(op_id) => {
+                let specs = fields::for_op(op_id);
+                if specs.is_empty() {
+                    return Err(usage(format!(
+                        "no selectable {flag} fields for `{op_id}`. Use --jq to filter the \
+                         response."
+                    )));
+                }
+                Ok(specs)
+            }
+            Self::Model(_) | Self::Local(_) | Self::Ignored => Ok(self.specs()),
+            Self::None(why) | Self::Prose(why) => Err(usage(format!(
+                "{why}, so there are no {flag} fields to select; drop {flag} to see it"
+            ))),
+        }
+    }
+}
 
 /// What `--json` resolved to.
 #[derive(Debug)]
@@ -27,59 +101,143 @@ pub enum Json {
 
 impl Json {
     /// Validate `--json` against `op_id`'s generated field table, printing the list for a bare
-    /// `--json`.
-    ///
-    /// Call this **first**, before the runtime exists. `op_id` is the operation whose response
-    /// shape the command emits — which is not always the operation it calls: `gea admin repo
-    /// list` calls `repoSearch` but emits the repositories inside `data`, so it passes `repoGet`.
-    pub fn resolve(globals: &GlobalOpts, op_id: &str) -> Result<Self> {
-        let Some(raw) = globals.json.as_deref() else { return Ok(Self::Fields(None)) };
-        let fields = fields::for_op(op_id);
-        if fields.is_empty() {
-            return Err(usage(format!(
-                "no selectable {} fields for `{op_id}`. Use --jq to filter the response.",
-                globals.fields_flag()
-            )));
-        }
-        match project::resolve(raw, &fields)? {
-            Selection::Discover => {
-                let term = output::Term::detect();
-                let mut out = crate::output::stdout();
-                project::write_field_list(&fields, &term, &mut out)?;
-                out.flush()?;
-                Ok(Self::Listed)
-            }
-            Selection::Fields(f) => Ok(Self::Fields(Some(f))),
-        }
+    /// `--json`. Call it before the runtime exists; [`Emit::prepare`] is the same check plus the
+    /// rest of the output flags.
+    pub fn resolve(globals: &GlobalOpts, op_id: &'static str) -> Result<Self> {
+        select(globals, FieldTable::Op(op_id))
     }
+}
+
+/// Resolve `--json` against `table`: the validated field list, or the field listing printed.
+fn select(globals: &GlobalOpts, table: FieldTable) -> Result<Json> {
+    let Some(raw) = globals.json.as_deref() else { return Ok(Json::Fields(None)) };
+    let specs = table.selectable(globals)?;
+    match project::resolve(raw, &specs)? {
+        Selection::Discover => {
+            // stdout, not `--output`: the listing answers a question about the command, and it
+            // is what `docs/output.md` (divergence 2) promises.
+            let mut out = output::stdout();
+            project::write_field_list(&specs, &Term::detect(), &mut out)?;
+            out.flush()?;
+            Ok(Json::Listed)
+        }
+        Selection::Fields(f) => Ok(Json::Fields(Some(f))),
+    }
+}
+
+/// The result of answering the output flags before any request.
+pub enum Prepared {
+    /// Carry on: this is the command's output channel.
+    Ready(Emit<'static>),
+    /// Bare `--json` printed the field list. The command is finished and must return `Ok(())`
+    /// without making a request.
+    Listed,
+}
+
+/// Where a command's primary output goes.
+#[derive(Debug, Clone)]
+pub enum Sink {
+    /// `--output`'s file, or stdout when it is `None`.
+    Output(Option<PathBuf>),
+    /// A buffer a test reads back.
+    #[cfg(test)]
+    Buffer(output::capture::Buffer),
+}
+
+/// The destination, including the borrowed writer of [`Emit::new`].
+enum Dest<'a> {
+    Sink(Sink),
+    Borrowed(&'a mut dyn Write),
 }
 
 /// One command's output channel: the compiled `--json`/`--jq`/`--template` triad, the terminal
 /// description, and somewhere to write.
 pub struct Emit<'a> {
-    term: output::Term,
-    triad: Triad,
-    out: &'a mut dyn Write,
+    term: Term,
+    /// Boxed: a compiled filter and template are large, and an `Emit` is moved around by value.
+    triad: Box<Triad>,
+    /// The flag that asked for machine output, as typed, for a refusal to name.
+    machine_flag: &'static str,
+    dest: Dest<'a>,
+}
+
+impl Emit<'static> {
+    /// Answer the output flags for a command whose `--json` selects from `table`.
+    ///
+    /// Call this **first**, before the runtime exists. A bare `--json` prints the field list and
+    /// returns [`Prepared::Listed`]; an unknown field, a bad `--jq` and a bad `--template` are
+    /// usage errors here rather than after a request (or a mutation). The result writes to
+    /// `--output` or stdout; [`Emit::bind`] gives it the terminal.
+    pub fn prepare(globals: &GlobalOpts, table: FieldTable) -> Result<Prepared> {
+        let triad = match table {
+            FieldTable::Ignored => Triad::default(),
+            FieldTable::Prose(why) if globals.json.is_none() && globals.wants_machine_output() => {
+                return Err(usage(format!(
+                    "{why}, so {} has nothing to work on; drop it",
+                    globals.machine_flag()
+                )));
+            }
+            FieldTable::Op(_)
+            | FieldTable::Model(_)
+            | FieldTable::Local(_)
+            | FieldTable::None(_)
+            | FieldTable::Prose(_) => match select(globals, table)? {
+                Json::Listed => return Ok(Prepared::Listed),
+                Json::Fields(fields) => Triad::compile(globals, fields)?,
+            },
+        };
+        Ok(Prepared::Ready(Emit {
+            // Until `bind`: the plainest form, so nothing styled reaches an unknown destination.
+            term: Term::piped(),
+            triad: Box::new(triad),
+            machine_flag: globals.machine_flag(),
+            dest: Dest::Sink(Sink::Output(globals.output.clone())),
+        }))
+    }
+
+    /// Attach the terminal the human view is drawn for (`rt.term()`).
+    #[must_use]
+    pub fn bind(mut self, term: &Term) -> Self {
+        self.term = *term;
+        self
+    }
+
+    /// Write somewhere other than `--output`/stdout: a test's [`Sink::Buffer`].
+    #[must_use]
+    pub fn to(mut self, sink: Sink) -> Self {
+        self.dest = Dest::Sink(sink);
+        self
+    }
 }
 
 impl<'a> Emit<'a> {
-    /// Compile the output flags. Fails on a bad `--jq` or `--template` **before** the command
-    /// sends anything, so a typo in a filter is a usage error rather than a mutation plus an
-    /// error.
+    /// An `Emit` over a borrowed writer, with `--json` already resolved by [`Json::resolve`].
+    ///
+    /// Compiles `--jq` and `--template`, so a typo in a filter fails before the command sends
+    /// anything. [`Emit::prepare`] is the entry point that also honours `--output`.
     pub fn new(
         globals: &GlobalOpts,
         fields: Option<Vec<String>>,
-        term: &output::Term,
+        term: &Term,
         out: &'a mut dyn Write,
     ) -> Result<Self> {
-        Ok(Self { term: *term, triad: Triad::compile(globals, fields)?, out })
+        Ok(Self {
+            term: *term,
+            triad: Box::new(Triad::compile(globals, fields)?),
+            machine_flag: globals.machine_flag(),
+            dest: Dest::Borrowed(out),
+        })
     }
 
-    pub fn term(&self) -> &output::Term {
+    /// The terminal the human view is drawn for.
+    pub fn term(&self) -> &Term {
         &self.term
     }
 
     /// True when the caller asked for machine-readable output, so the human view is skipped.
+    ///
+    /// All three flags, not just `--json`: a command that checked only `--json` would print the
+    /// human table *and* the filtered document for `--jq`.
     pub fn machine(&self) -> bool {
         self.triad.is_explicit()
     }
@@ -89,23 +247,77 @@ impl<'a> Emit<'a> {
         Table::new(&self.term)
     }
 
-    /// Emit one document: through the pipeline if the caller asked for machine output, otherwise
-    /// as whatever `human` renders.
-    pub fn one<T: Serialize>(&mut self, value: &T, human: impl FnOnce(&mut Table)) -> Result<()> {
+    /// Emit one document: through the pipeline if machine output was asked for, otherwise as the
+    /// table `human` fills.
+    pub fn one<T: Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+        human: impl FnOnce(&mut Table),
+    ) -> Result<()> {
         if self.machine() {
             return self.json(value);
         }
         let mut table = self.table();
         human(&mut table);
-        table.render(&mut self.out)?;
-        self.out.flush()?;
-        Ok(())
+        self.write_table(&table)
     }
 
-    /// Emit a collection, with the `Showing N of M` banner and the empty-set contract.
+    /// [`Emit::one`] for a human view that is already formatted text (a detail view, a status
+    /// line), written as it is.
+    pub fn one_text<T: Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+        human: impl FnOnce(&Term) -> String,
+    ) -> Result<()> {
+        if self.machine() {
+            return self.json(value);
+        }
+        let text = human(&self.term);
+        self.write_bytes(text.as_bytes())
+    }
+
+    /// [`Emit::one`] for a view the command assembled itself as a [`Value`].
+    pub fn value(&mut self, value: Value, human: impl FnOnce(&mut Table)) -> Result<()> {
+        if self.machine() {
+            return self.render_machine(value);
+        }
+        let mut table = self.table();
+        human(&mut table);
+        self.write_table(&table)
+    }
+
+    /// Emit a collection: the array under machine output, otherwise the table `human` fills
+    /// with the banner `shown` asks for.
     ///
-    /// An empty list is **exit 0**: an empty JSON array, or an empty table plus a one-line note
-    /// on stderr for a terminal. `if gea webhook list` must test reachability, not emptiness.
+    /// An empty collection is **exit 0**: `[]` under `--json`, and for a human the note `shown`
+    /// carries on stderr. `if gea mirror list; then` tests reachability, not emptiness.
+    pub fn list<T: Serialize>(
+        &mut self,
+        items: &[T],
+        shown: Shown<'_>,
+        human: impl FnOnce(&mut Table),
+    ) -> Result<()> {
+        if self.machine() {
+            return self.json(items);
+        }
+        self.human_list(items.len(), shown, human)
+    }
+
+    /// [`Emit::list`] for a collection the command holds as the API's own array.
+    pub fn list_value(
+        &mut self,
+        value: Value,
+        count: usize,
+        shown: Shown<'_>,
+        human: impl FnOnce(&mut Table),
+    ) -> Result<()> {
+        if self.machine() {
+            return self.render_machine(value);
+        }
+        self.human_list(count, shown, human)
+    }
+
+    /// [`Emit::list`] with the counted banner and a `no {noun}` note when empty.
     pub fn many<T: Serialize>(
         &mut self,
         items: &[T],
@@ -113,26 +325,48 @@ impl<'a> Emit<'a> {
         noun: &str,
         human: impl FnOnce(&mut Table, &[T]),
     ) -> Result<()> {
-        if self.machine() {
-            return self.json(&items);
-        }
-        if items.is_empty() {
-            note(&self.term, &format!("no {noun}"));
+        self.list(items, Shown::counted(noun).total(total), |t| human(t, items))
+    }
+
+    fn human_list(
+        &mut self,
+        count: usize,
+        shown: Shown<'_>,
+        human: impl FnOnce(&mut Table),
+    ) -> Result<()> {
+        if count == 0
+            && let Empty::Note(message) = &shown.empty
+        {
+            note(&self.term, message);
             return Ok(());
         }
         let mut table = self.table();
-        if self.term.tty {
-            table.banner(banner(items.len(), total, noun));
+        human(&mut table);
+        if let Some(text) = shown.banner(count, &self.term) {
+            table.banner(text);
         }
-        human(&mut table, items);
-        table.render(&mut self.out)?;
-        self.out.flush()?;
+        self.write_table(&table)?;
+        if count == 0
+            && let Empty::Table(message) = &shown.empty
+        {
+            note(&self.term, message);
+        }
         Ok(())
     }
 
-    /// The machine path on its own, for the rare response that has no sensible table (a bare
-    /// array of strings).
-    pub fn json<T: Serialize>(&mut self, value: &T) -> Result<()> {
+    /// Emit one object: the document under machine output, otherwise an aligned label/value
+    /// block — a headerless [`Table`], so it pads on a terminal and is TSV in a pipe.
+    pub fn detail(&mut self, value: Value, rows: Vec<(String, String)>) -> Result<()> {
+        self.value(value, |table| {
+            for (label, v) in rows {
+                table.row([label, v]);
+            }
+        })
+    }
+
+    /// The machine path on its own: for a document with no human view (`mirror add` reports
+    /// its result on stderr), or a response that has no sensible table (an array of strings).
+    pub fn json<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         let value = serde_json::to_value(value).map_err(|e| {
             // A generated model that will not serialise is a codegen bug, not user error, and
             // saying so beats a bare serde message.
@@ -141,78 +375,388 @@ impl<'a> Emit<'a> {
         self.render_machine(value)
     }
 
-    /// The pipeline half, with the borrows split by field.
+    /// One line of prose on stdout (a URL, `✓ created board …`), with a newline added.
     ///
-    /// `Triad::pipeline` borrows `self.triad` immutably (it holds references to the compiled
-    /// filter and template) while writing needs `self.out` mutably, so the two have to be taken
-    /// as disjoint field borrows rather than through `&self`/`&mut self`.
-    fn render_machine(&mut self, value: Value) -> Result<()> {
-        let Self { term, triad, out } = self;
-        triad.render(value, term, out)
-    }
-
-    /// Emit an already-built [`Value`], for the commands that assemble their own view.
-    pub fn value(&mut self, value: Value, human: impl FnOnce(&mut Table)) -> Result<()> {
+    /// Refused under `--json`/`--jq`/`--template`: prose is not a document a filter can work on,
+    /// and a filter that silently did nothing would read as success.
+    pub fn line(&mut self, text: &str) -> Result<()> {
         if self.machine() {
-            return self.render_machine(value);
+            return Err(usage(format!(
+                "this command prints a message, not a document, so {} has nothing to work on; \
+                 drop it",
+                self.machine_flag
+            )));
         }
-        let mut table = self.table();
-        human(&mut table);
-        table.render(&mut self.out)?;
-        self.out.flush()?;
-        Ok(())
+        self.write_bytes(format!("{text}\n").as_bytes())
     }
 
-    /// A one-line confirmation of a mutation, on stderr, terminal only.
+    /// Text that is not a JSON document (job logs, a page's markdown), written **verbatim**.
+    ///
+    /// No newline is added: log text already ends with one, and a byte appended to a file
+    /// someone redirected would corrupt a byte-for-byte comparison. Refused under machine
+    /// output, like [`Emit::line`].
+    pub fn text(&mut self, body: &str) -> Result<()> {
+        if self.machine() {
+            return Err(usage(format!(
+                "this command returns plain text, so {} has nothing to work on; drop it",
+                self.machine_flag
+            )));
+        }
+        self.write_bytes(body.as_bytes())
+    }
+
+    /// A one-line confirmation or hint, on stderr, terminal only.
     ///
     /// stderr because stdout is the machine channel: `gea topic add rust --json topics | jq`
     /// must not receive prose. Terminal only because a script does not read it.
     pub fn done(&self, message: &str) {
         note(&self.term, message);
     }
+
+    /// The pipeline half, with the borrows split by field: the compiled triad is read while the
+    /// destination is written.
+    fn render_machine(&mut self, value: Value) -> Result<()> {
+        let Self { term, triad, dest, .. } = self;
+        let mut out = open(dest)?;
+        triad.render(value, term, &mut out)
+    }
+
+    fn write_table(&mut self, table: &Table) -> Result<()> {
+        let mut out = open(&mut self.dest)?;
+        table.render(&mut out)?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut out = open(&mut self.dest)?;
+        out.write_all(bytes)?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
+/// A writer for `dest`. `--output`'s file is opened per write: the first open of a run
+/// truncates it and later ones append (see [`output::open_dest`]), so several writes keep all.
+fn open<'d>(dest: &'d mut Dest<'_>) -> Result<Box<dyn Write + 'd>> {
+    Ok(match dest {
+        Dest::Borrowed(out) => Box::new(&mut **out),
+        Dest::Sink(Sink::Output(path)) => output::open_dest(&output::dest_for(path.as_deref()))?,
+        #[cfg(test)]
+        Dest::Sink(Sink::Buffer(buf)) => Box::new(buf.clone()),
+    })
+}
+
+/// How a list states its size on a terminal, and what an empty one prints.
+#[derive(Debug, Clone)]
+pub struct Shown<'a> {
+    noun: &'a str,
+    total: Option<u64>,
+    banner: Banner,
+    empty: Empty,
+}
+
+/// Which `Showing …` banner a list carries; see [`super::page::truncation_banner`] for why
+/// there are two.
+#[derive(Debug, Clone, Copy)]
+enum Banner {
+    /// `Showing N noun` (or `N of M`) whenever the list is shown on a terminal.
+    Count,
+    /// `Showing N of M noun` only when the list is incomplete.
+    Truncated,
+}
+
+/// What an empty list prints for a human.
+#[derive(Debug, Clone)]
+enum Empty {
+    /// Nothing on stdout; this note on stderr.
+    Note(String),
+    /// The table anyway (its header, on a terminal), then this note on stderr.
+    Table(String),
+}
+
+impl<'a> Shown<'a> {
+    /// `Showing N noun` on a terminal, and for an empty list nothing on stdout and `no noun` on
+    /// stderr.
+    pub fn counted(noun: &'a str) -> Self {
+        Self { noun, total: None, banner: Banner::Count, empty: Empty::Note(format!("no {noun}")) }
+    }
+
+    /// `Showing N of M noun` only when the list is incomplete, and for an empty list the table
+    /// header followed by `no noun found`.
+    pub fn truncated(noun: &'a str) -> Self {
+        Self {
+            noun,
+            total: None,
+            banner: Banner::Truncated,
+            empty: Empty::Table(format!("no {noun} found")),
+        }
+    }
+
+    /// The collection's whole size, when the server said (`x-total-count`, `total_count`).
+    #[must_use]
+    pub fn total(mut self, total: Option<u64>) -> Self {
+        self.total = total;
+        self
+    }
+
+    /// What an empty list says instead: nothing on stdout, and `message` on stderr. A message
+    /// that names the next step (`gea mirror add <address>`) beats `no mirrors`.
+    #[must_use]
+    pub fn when_empty(mut self, message: impl Into<String>) -> Self {
+        self.empty = Empty::Note(message.into());
+        self
+    }
+
+    fn banner(&self, count: usize, term: &Term) -> Option<String> {
+        match self.banner {
+            Banner::Count => term.tty.then(|| banner(count, self.total, self.noun)),
+            Banner::Truncated => truncation_banner(
+                count,
+                self.total.and_then(|t| usize::try_from(t).ok()),
+                self.noun,
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use gitea_core::error::ErrorKind;
+    use serde_json::json;
+
     use super::*;
+    use crate::output::FieldKind;
 
-    /// Bug this prevents: `--json nosuchfield` reaching the network and failing at the server, or
-    /// bare `--json` on a typed operation being treated as a usage error.
+    const LOCAL: &[FieldSpec] = &[
+        FieldSpec { name: "host", kind: FieldKind::Str, doc: "the host" },
+        FieldSpec { name: "user", kind: FieldKind::Str, doc: "who" },
+    ];
+
+    fn globals(json: Option<&str>) -> GlobalOpts {
+        GlobalOpts { json: json.map(str::to_owned), ..GlobalOpts::default() }
+    }
+
+    /// An `Emit` for `table` over a fresh buffer, as a command would have it after `bind`.
+    fn ready(
+        g: &GlobalOpts,
+        table: FieldTable,
+        term: &Term,
+    ) -> (Emit<'static>, output::capture::Buffer) {
+        let Prepared::Ready(emit) = Emit::prepare(g, table).expect("output flags resolve") else {
+            panic!("bare --json is not under test here")
+        };
+        let buf = output::capture::Buffer::default();
+        (emit.bind(term).to(Sink::Buffer(buf.clone())), buf)
+    }
+
+    fn orgs(term: &Term, g: &GlobalOpts) -> String {
+        let (mut e, buf) = ready(g, FieldTable::Op("orgGetAll"), term);
+        let value = json!([{"username": "acme", "visibility": "public"}]);
+        e.list_value(value, 1, Shown::truncated("organizations").total(Some(4)), |t| {
+            t.headers(["NAME", "VISIBILITY"]);
+            t.row(["acme", "public"]);
+        })
+        .unwrap();
+        buf.text()
+    }
+
+    /// Bug this prevents: `--json nosuchfield` reaching the network and failing at the server,
+    /// or bare `--json` on a typed operation being treated as a usage error.
     #[test]
-    fn json_resolution_lists_validates_and_refuses() {
-        let listed = GlobalOpts { json: Some(String::new()), ..GlobalOpts::default() };
-        assert!(matches!(Json::resolve(&listed, "repoListHooks"), Ok(Json::Listed)));
+    fn bare_json_lists_named_fields_validate_and_a_missing_table_is_refused() {
+        let captured = output::capture::install();
+        let listed = Emit::prepare(&globals(Some("")), FieldTable::Op("repoListHooks"));
+        output::capture::release();
+        assert!(matches!(listed, Ok(Prepared::Listed)));
+        assert!(captured.text().lines().any(|l| l == "events"), "{}", captured.text());
 
-        let named = GlobalOpts { json: Some("id,active".into()), ..GlobalOpts::default() };
+        let named = globals(Some("id,active"));
         let Ok(Json::Fields(Some(f))) = Json::resolve(&named, "repoListHooks") else {
             panic!("named fields should resolve")
         };
         assert_eq!(f, vec!["id".to_owned(), "active".to_owned()]);
 
-        let wrong = GlobalOpts { json: Some("activ".into()), ..GlobalOpts::default() };
-        assert_eq!(Json::resolve(&wrong, "repoListHooks").unwrap_err().exit_code(), 2);
+        let wrong = Emit::prepare(&globals(Some("activ")), FieldTable::Op("repoListHooks"));
+        let Err(e) = wrong else { panic!("an unknown field must be refused") };
+        assert!(matches!(&*e.kind, ErrorKind::UnknownJsonField { .. }), "{e:?}");
 
         // An operation with no typed response must say so and point at `--jq`.
-        let e = Json::resolve(&listed, "adminUnadoptedList").unwrap_err();
+        let Err(e) = Emit::prepare(&globals(Some("")), FieldTable::Op("adminUnadoptedList")) else {
+            panic!("no table, no listing")
+        };
         assert!(e.to_string().contains("--jq"), "{e}");
+    }
+
+    /// Every kind of table validates against its own names.
+    #[test]
+    fn model_and_local_tables_validate_against_their_own_names() {
+        let model = FieldTable::Model(gitea_client::fields::FIELDS_PULL_REQUEST);
+        assert!(Emit::prepare(&globals(Some("number,head")), model).is_ok());
+        assert_eq!(
+            Emit::prepare(&globals(Some("headRefName")), model).err().map(|e| e.exit_code()),
+            Some(2)
+        );
+        assert!(Emit::prepare(&globals(Some("host")), FieldTable::Local(LOCAL)).is_ok());
+        assert_eq!(
+            Emit::prepare(&globals(Some("hots")), FieldTable::Local(LOCAL))
+                .err()
+                .map(|e| e.exit_code()),
+            Some(2)
+        );
+    }
+
+    /// Bug this prevents: bare `--json` on a command with no JSON document printing an empty
+    /// listing, which reads as "this resource has no fields" rather than "wrong flag".
+    #[test]
+    fn a_command_with_no_document_says_why_and_still_takes_jq_when_it_has_one() {
+        let none = FieldTable::None("`wiki view` prints the page's markdown");
+        let Err(e) = Emit::prepare(&globals(Some("")), none) else { panic!("refused") };
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("markdown"), "{e}");
+        let jq = GlobalOpts { jq: Some(".".into()), ..GlobalOpts::default() };
+        assert!(Emit::prepare(&jq, none).is_ok());
+
+        // Prose refuses all three, before anything is sent.
+        let prose = FieldTable::Prose("`project create` prints a confirmation");
+        let Err(e) = Emit::prepare(&jq, prose) else { panic!("refused") };
+        assert!(e.to_string().contains("--jq"), "{e}");
+        assert!(Emit::prepare(&globals(Some("id")), prose).is_err());
+        assert!(Emit::prepare(&GlobalOpts::default(), prose).is_ok());
+    }
+
+    /// A leaf that never looked at the output flags keeps not looking: no listing, no refusal,
+    /// and the human view.
+    #[test]
+    fn an_ignored_table_neither_lists_nor_refuses() {
+        let (e, _) = ready(&globals(Some("")), FieldTable::Ignored, &Term::piped());
+        assert!(!e.machine());
+        let bad_jq = GlobalOpts { jq: Some(".[".into()), ..GlobalOpts::default() };
+        assert!(Emit::prepare(&bad_jq, FieldTable::Ignored).is_ok());
+    }
+
+    /// A typo in `--jq` is a usage error before any request, not after a mutation.
+    #[test]
+    fn a_bad_filter_fails_at_prepare() {
+        let g = GlobalOpts { jq: Some(".[".into()), ..GlobalOpts::default() };
+        assert_eq!(
+            Emit::prepare(&g, FieldTable::Op("orgGetAll")).err().map(|e| e.exit_code()),
+            Some(2)
+        );
+    }
+
+    /// The truncation banner is a terminal-only, "there is more than this" hint. In a pipe it
+    /// would be a bogus first record for `cut -f1`.
+    #[test]
+    fn the_truncation_banner_appears_only_on_a_terminal_and_only_when_truncated() {
+        let out = orgs(&Term::tty(80), &GlobalOpts::default());
+        assert!(out.starts_with("Showing 1 of 4 organizations\n"), "{out}");
+        assert!(!orgs(&Term::piped(), &GlobalOpts::default()).contains("Showing"));
+    }
+
+    /// The counted banner states the size whenever a terminal sees the list.
+    #[test]
+    fn the_counted_banner_states_the_size_on_a_terminal() {
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::tty(80));
+        e.list(&[1, 2], Shown::counted("entries"), |t| {
+            t.row(["1"]);
+            t.row(["2"]);
+        })
+        .unwrap();
+        assert!(buf.text().starts_with("Showing 2 entries\n"), "{}", buf.text());
+    }
+
+    /// Bug this prevents: printing the human table *and* the machine output, which is what
+    /// happens when a command checks only `--json` and forgets `--jq`/`--template`.
+    #[test]
+    fn machine_output_replaces_the_table_for_all_three_flags() {
+        assert!(!orgs(&Term::piped(), &globals(Some("username"))).contains("NAME"));
+        let g = GlobalOpts { jq: Some(".[].username".to_owned()), ..GlobalOpts::default() };
+        assert_eq!(orgs(&Term::piped(), &g), "acme\n");
+        let g = GlobalOpts {
+            template: Some("{{range .}}{{.username}}{{end}}".to_owned()),
+            ..GlobalOpts::default()
+        };
+        assert_eq!(orgs(&Term::piped(), &g), "acme");
     }
 
     /// Bug this prevents: an empty result set being an error, or printing a header-only table
     /// into a pipe where it becomes a bogus record.
     #[test]
-    fn an_empty_list_is_success_and_writes_nothing_to_stdout() {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut e =
-            Emit::new(&GlobalOpts::default(), None, &output::Term::piped(), &mut buf).unwrap();
-        e.many::<Value>(&[], Some(0), "webhooks", |_, _| unreachable!()).unwrap();
-        assert!(buf.is_empty(), "{buf:?}");
+    fn an_empty_list_is_success_and_writes_nothing_or_an_empty_array() {
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::piped());
+        e.list::<Value>(&[], Shown::counted("webhooks").when_empty("none here"), |_| {
+            unreachable!("an empty list has no rows")
+        })
+        .unwrap();
+        assert!(buf.text().is_empty(), "{}", buf.text());
 
-        // ...and `[]` under `--json`, which is what a script tests.
-        let g = GlobalOpts { json: Some("id".into()), ..GlobalOpts::default() };
-        let mut buf: Vec<u8> = Vec::new();
-        let mut e =
-            Emit::new(&g, Some(vec!["id".into()]), &output::Term::piped(), &mut buf).unwrap();
-        e.many::<Value>(&[], None, "webhooks", |_, _| unreachable!()).unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), "[]\n");
+        let (mut e, buf) =
+            ready(&globals(Some("id")), FieldTable::Op("repoListHooks"), &Term::piped());
+        e.list::<Value>(&[], Shown::counted("webhooks"), |_| unreachable!()).unwrap();
+        assert_eq!(buf.text(), "[]\n");
+
+        // The truncated form still draws its table, whose header a terminal shows.
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::tty(80));
+        e.list::<Value>(&[], Shown::truncated("runs"), |t| {
+            t.headers(["ID"]);
+        })
+        .unwrap();
+        assert_eq!(buf.text().trim(), "ID");
+    }
+
+    /// A detail view is a headerless table, and the document under machine output.
+    #[test]
+    fn a_detail_view_is_label_value_rows_or_the_document() {
+        let rows = || vec![("name".to_owned(), "acme".to_owned())];
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Op("orgGet"), &Term::piped());
+        e.detail(json!({"username": "acme"}), rows()).unwrap();
+        assert_eq!(buf.text(), "name\tacme\n");
+        let (mut e, buf) =
+            ready(&globals(Some("username")), FieldTable::Op("orgGet"), &Term::piped());
+        e.detail(json!({"username": "acme", "id": 1}), rows()).unwrap();
+        assert_eq!(buf.text(), "{\"username\":\"acme\"}\n");
+    }
+
+    /// Prose and verbatim text: `line` adds the newline, `text` adds nothing, and both refuse a
+    /// machine flag rather than silently ignoring it.
+    #[test]
+    fn prose_and_text_are_written_as_given_and_refuse_machine_flags() {
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::piped());
+        e.line("https://forge.test/o/r").unwrap();
+        e.text("log line\nno newline").unwrap();
+        assert_eq!(buf.text(), "https://forge.test/o/r\nlog line\nno newline");
+
+        let jq = GlobalOpts { jq: Some(".".into()), ..GlobalOpts::default() };
+        let (mut e, buf) = ready(&jq, FieldTable::None("logs are text"), &Term::piped());
+        assert_eq!(e.text("x").err().map(|e| e.exit_code()), Some(2));
+        assert!(e.line("x").err().is_some_and(|e| e.to_string().contains("--jq")));
+        assert!(buf.text().is_empty());
+    }
+
+    /// A pre-formatted view is written as rendered for the bound terminal.
+    #[test]
+    fn a_text_view_is_rendered_for_the_bound_terminal() {
+        let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Local(LOCAL), &Term::tty(80));
+        e.one_text(&json!({"host": "h"}), |term| format!("tty={}\n", term.tty)).unwrap();
+        assert_eq!(buf.text(), "tty=true\n");
+    }
+
+    /// `--output` receives the command's output, and a second write appends rather than
+    /// truncating what the first wrote.
+    #[test]
+    fn output_names_the_file_and_later_writes_append() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("out.txt");
+        let g = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        crate::session::begin(&g);
+        let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::Ignored) else {
+            panic!("prepared")
+        };
+        let mut emit = emit.bind(&Term::piped());
+        emit.line("one").unwrap();
+        emit.line("two").unwrap();
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
     }
 }
