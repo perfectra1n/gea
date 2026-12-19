@@ -44,13 +44,12 @@ pub async fn run_pin(
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let (pinned, pinning) =
         conversation::pin(&api, &found.slug, found.pr.number, args.position).await?;
-    if pinning == Pinning::AlreadyPinned && args.position.is_none() {
-        support::note(
-            rt.term(),
-            &format!("#{} is already pinned, at {}", found.pr.number, pinned.pin_order),
-        );
-    }
     let pr = reread(&api, &found).await?;
+    if pinning == Pinning::AlreadyPinned && args.position.is_none() {
+        // Nothing was pinned, so stdout says where it already is rather than that it pinned it.
+        let already = format!("is already pinned, at {}", pinned.pin_order);
+        return emit.one_text(&pr, |_| state(&pr, &already));
+    }
     emit.one_text(&pr, |_| said("Pinned", &pr))
 }
 
@@ -64,7 +63,7 @@ pub async fn run_unpin(
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     if found.pr.pin_order == 0 {
         // Nothing was unpinned, so stdout does not say it was.
-        return emit.one_text(&found.pr, |_| not_pinned(&found.pr));
+        return emit.one_text(&found.pr, |_| state(&found.pr, "is not pinned"));
     }
     api.issue().unpin_issue(&found.slug.owner, &found.slug.name, found.index()).await?;
     // Unpinning answers with no body.
@@ -86,10 +85,10 @@ fn said(verb: &str, pr: &PullRequest) -> String {
     )
 }
 
-/// What `pr unpin` prints for a pull request that was not pinned: its state, not an action.
-fn not_pinned(pr: &PullRequest) -> String {
+/// What `pr pin` or `pr unpin` prints when it changed nothing: the pin state, not an action.
+fn state(pr: &PullRequest, is: &str) -> String {
     format!(
-        "Pull request #{} ({}) is not pinned\n{}\n",
+        "Pull request #{} ({}) {is}\n{}\n",
         pr.number,
         defang_line(&pr.title),
         defang_line(&pr.html_url)
@@ -164,7 +163,7 @@ mod tests {
         };
         let text = super::said("Pinned", &evil);
         assert!(!text.contains('\u{1b}') && text.contains("^["), "{text:?}");
-        let text = super::not_pinned(&evil);
+        let text = super::state(&evil, "is not pinned");
         assert!(!text.contains('\u{1b}') && text.contains("is not pinned"), "{text:?}");
         assert!(!text.contains("Unpinned"), "an unpin that never happened is not reported");
     }
