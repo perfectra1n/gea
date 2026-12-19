@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::file::LabelSpec;
 use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
-use crate::cmd::support::resolve::{self, LabelScope, same_name_ci};
+use crate::cmd::support::resolve::{self, LabelScope, Matching, Miss, same_name_ci};
 
 /// What to do with a wanted label whose name the scope already has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,20 +89,23 @@ pub async fn sync(
             continue;
         }
         seen.push(&spec.name);
-        let hits: Vec<&Label> =
-            existing.iter().filter(|l| same_name_ci(&l.name, &spec.name)).collect();
-        let written = match (hits.as_slice(), on_existing) {
-            ([], _) => create(cx, scope, spec).await.map(|l| report.created.push(l)),
-            ([_], OnExisting::Skip) => {
+        // Exact case wins; several matches ignoring case with none exact are ambiguous.
+        let hit = resolve::pick(&existing, &spec.name, |l| l.name.as_str(), Matching::IgnoreCase);
+        let written = match (hit, on_existing) {
+            (Err(Miss::None { .. }), _) => {
+                create(cx, scope, spec).await.map(|l| report.created.push(l))
+            }
+            (Ok(_), OnExisting::Skip) => {
                 report.skipped.push(spec.name.clone());
                 Ok(())
             }
-            ([target], OnExisting::Update(fields)) => {
+            (Ok(target), OnExisting::Update(fields)) => {
                 update(cx, scope, target, spec, fields).await.map(|l| report.updated.push(l))
             }
-            ([_, _, ..], _) => {
+            (Err(Miss::Ambiguous { hits }), _) => {
                 support::warn(&format!(
-                    "note: left {:?} alone: {scope} has {} labels called that, ignoring case",
+                    "note: left {:?} alone: {scope} has {} labels called that ignoring case, and \
+                     none exactly",
                     spec.name,
                     hits.len()
                 ));
@@ -281,7 +284,7 @@ mod tests {
             "GET",
             PATH,
             t::one_page(
-                r#"[{"id":4,"name":"Bug","color":"000000"},{"id":6,"name":"bug","color":"000000"}]"#,
+                r#"[{"id":4,"name":"Bug","color":"000000"},{"id":6,"name":"BUG","color":"000000"}]"#,
             ),
         );
         let fake =
@@ -294,6 +297,26 @@ mod tests {
                 .unwrap();
         assert_eq!(report.ambiguous, ["bug"]);
         assert!(t::requests(&fake).iter().all(|r| !r.starts_with("PATCH")));
+    }
+
+    /// An exact match wins over others that differ only in case, as in every lookup by name.
+    #[tokio::test]
+    async fn an_exact_match_wins_over_case_variants() {
+        let labels =
+            r#"[{"id":4,"name":"Bug","color":"000000"},{"id":6,"name":"bug","color":"000000"}]"#;
+        let fake = t::on(t::transport(), "GET", PATH, t::one_page(labels));
+        let fake = t::on(fake, "PATCH", &format!("{PATH}/6"), Canned::json(200, r#"{"id":6}"#));
+        let fake =
+            Arc::new(t::on(fake, "POST", PATH, Canned::json(201, r#"{"id":5,"name":"docs"}"#)));
+        let buf = Buffer::default();
+        let scope = LabelScope::Repo(RepoSlug::new("o", "r"));
+        let report =
+            sync(&cx(fake.clone(), &buf), &scope, &wanted(), OnExisting::Update(Fields::Set))
+                .await
+                .unwrap();
+        assert_eq!(report.updated.len(), 1);
+        assert!(report.ambiguous.is_empty());
+        assert_eq!(t::calls(&fake, "PATCH", &format!("{PATH}/6")).len(), 1, "the exact one");
     }
 
     /// Names are compared as every lookup compares them: `Ärger` is `ärger`.

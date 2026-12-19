@@ -148,20 +148,36 @@ pub async fn find(
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `gea milestone list -s all` already follows.
     let all = list(api, scope, StateFilter::All).await?;
+    find_in(&all, name, id).cloned()
+}
+
+/// [`find`] in a listing already read. Titles match as every lookup by name does: ignoring
+/// case, an exact match winning, ambiguous only when nothing matches exactly and several match
+/// ignoring case.
+pub fn find_in<'a>(
+    all: &'a [ProjectRef],
+    name: &str,
+    id: Option<ProjectId>,
+) -> Result<&'a ProjectRef> {
     if let Some(id) = id {
         return all
-            .into_iter()
+            .iter()
             .find(|p| p.id == id)
             .ok_or_else(|| not_found(&format!("no board with id {id}")));
     }
-    pick(&all, name, |p| p.title.as_str(), Matching::Exact).cloned().map_err(|miss| match miss {
+    pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
         Miss::None { .. } => not_found(&format!("no board called {name:?}")),
-        Miss::Ambiguous { hits } => usage(format!(
-            "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
-            hits.len(),
-            hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
-        )),
+        Miss::Ambiguous { hits } => ambiguous(name, &hits),
     })
+}
+
+/// Several boards a title names, none of them exactly.
+pub fn ambiguous(name: &str, hits: &[&ProjectRef]) -> Error {
+    usage(format!(
+        "{} boards are called {name:?} ignoring case (ids {}). Name one with --id <ID>.",
+        hits.len(),
+        hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+    ))
 }
 
 /// A board's full contents: its columns in order, and each column's cards.
