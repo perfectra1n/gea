@@ -466,7 +466,9 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
         return Error::new(ErrorKind::Dns { host: host.to_owned() });
     }
 
-    if is_tls(&lower) {
+    // A handshake the peer cut short is a connection that failed, not a certificate the client
+    // refused: it falls through to `Connect`, which the retry policy may repeat.
+    if let Some(TlsFailure::Trust | TlsFailure::Protocol) = tls_failure(&lower) {
         return Error::new(ErrorKind::Tls {
             host: host.to_owned(),
             cause: chain,
@@ -529,12 +531,44 @@ fn is_dns(lower: &str) -> bool {
         || lower.contains("no such host")
 }
 
-fn is_tls(lower: &str) -> bool {
-    lower.contains("tls")
-        || lower.contains("certificate")
-        || lower.contains("handshake")
+/// What went wrong in a TLS handshake, as far as a second attempt is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsFailure {
+    /// The certificate or the trust store: it is the same on every attempt.
+    Trust,
+    /// The peer closed or reset the connection mid-handshake: a restarting server, a load
+    /// balancer draining, a flaky link. Another attempt can go differently.
+    Interrupted,
+    /// The two sides do not speak a common protocol: settled until one of them is reconfigured.
+    Protocol,
+}
+
+/// The TLS failure an error chain (lowercased) describes, if it describes one.
+///
+/// Trust is checked first: a chain that names a certificate is about the certificate, even when
+/// the connection was also closed afterwards.
+fn tls_failure(lower: &str) -> Option<TlsFailure> {
+    let trust = lower.contains("certificate")
         || lower.contains("invalid peer")
         || lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("self-signed")
+        || lower.contains("self signed")
+        || lower.contains("unable to get local issuer")
+        || lower.contains("notvalidforname");
+    if trust {
+        return Some(TlsFailure::Trust);
+    }
+    if !(lower.contains("tls") || lower.contains("handshake")) {
+        return None;
+    }
+    let interrupted = lower.contains("eof")
+        || lower.contains("connection reset")
+        || lower.contains("reset by peer")
+        || lower.contains("connection closed")
+        || lower.contains("connection aborted")
+        || lower.contains("broken pipe");
+    Some(if interrupted { TlsFailure::Interrupted } else { TlsFailure::Protocol })
 }
 
 /// Flatten a `source()` chain into one line, deduplicating the repetition that
@@ -898,6 +932,53 @@ mod tests {
     async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {
         let t = ReqwestTransport::with_tls("gitea-core/test", tls).expect("transport");
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
+    }
+
+    /// Bug this prevents: a handshake the server cut short (a restart, a draining load balancer)
+    /// classified as a TLS failure, which is never retried, so one blip failed an idempotent read
+    /// that a second attempt would have answered. A certificate problem stays a TLS failure.
+    #[test]
+    fn a_cut_short_handshake_is_a_connect_failure_and_a_certificate_is_tls() {
+        let cases = [
+            ("tls handshake eof", Some(TlsFailure::Interrupted)),
+            (
+                "client error (connect): tls handshake: connection reset by peer (os error 104)",
+                Some(TlsFailure::Interrupted),
+            ),
+            ("tls: unexpected eof while reading", Some(TlsFailure::Interrupted)),
+            ("invalid peer certificate: unknownissuer", Some(TlsFailure::Trust)),
+            ("invalid peer certificate: expired", Some(TlsFailure::Trust)),
+            (
+                "tls handshake eof: invalid peer certificate: notvalidforname",
+                Some(TlsFailure::Trust),
+            ),
+            ("received fatal alert: handshakefailure", Some(TlsFailure::Protocol)),
+            ("tls: peer is incompatible: protocol version", Some(TlsFailure::Protocol)),
+            ("connection refused (os error 111)", None),
+        ];
+        for (chain, want) in cases {
+            assert_eq!(tls_failure(chain), want, "{chain}");
+        }
+    }
+
+    /// The same, end to end: a listener that closes every connection before answering the
+    /// ClientHello is a `Connect` failure, which the retry policy repeats for an idempotent read.
+    #[tokio::test]
+    async fn a_server_closing_during_the_handshake_is_a_retryable_connect_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                drop(stream);
+            }
+        });
+        let t =
+            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("closed");
+        assert!(matches!(err.kind(), ErrorKind::Connect { .. }), "{:?}", err.kind());
+        let policy = crate::http::retry::RetryPolicy::default();
+        let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
+        assert!(decision.is_retry(), "{decision:?}");
     }
 
     #[test]
