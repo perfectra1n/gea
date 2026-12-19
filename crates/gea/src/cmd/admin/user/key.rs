@@ -118,18 +118,13 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
 async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
     let q = query::UserListKeysQuery::default();
     let keys: Vec<PublicKey> = api.user().list_keys(&args.username, &q).try_collect().await?;
-    // The public listing leaves out principal (certificate) keys, which the admin route deletes
-    // all the same; an id it does not show is still sent, and Gitea refuses one that is not the
-    // account's.
-    let shown = keys.iter().find(|k| k.id == args.id).map_or_else(
-        || {
-            format!(
-                "SSH key id {} of {} (not in their listing: a principal key?)",
-                args.id, args.username
-            )
-        },
-        |key| describe(key, &args.username),
-    );
+    // Refused before anything is sent when the id is not in the listing: Gitea skips its owner
+    // check when the account is a site administrator, so an id copied from another listing would
+    // delete someone else's key.
+    let Some(key) = keys.iter().find(|k| k.id == args.id) else {
+        return Err(not_listed(args));
+    };
+    let shown = describe(key, &args.username);
     support::confirm(args.yes, support::Action::Fragment(&format!("delete {shown}")))?;
     api.admin().delete_user_public_key(&args.username, args.id.get()).await.map_err(|e| {
         if gitea_core::dry_run::withheld(&e) || !refused_as_not_theirs(&e) {
@@ -163,6 +158,11 @@ fn describe(key: &PublicKey, username: &str) -> String {
 /// An id that is not among the account's keys, as Gitea's refusal of the delete says.
 /// The server's request stays on it.
 fn not_theirs(args: &DeleteArgs, e: Error) -> Error {
+    not_listed(args).with_ctx(*e.ctx).with_hint(not_listed_hint(args))
+}
+
+/// An id the account's listing does not show: refused before anything is deleted.
+fn not_listed(args: &DeleteArgs) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::Key,
         id: args.id.to_string(),
@@ -170,12 +170,18 @@ fn not_theirs(args: &DeleteArgs, e: Error) -> Error {
         org: None,
         server_message: None,
     })
-    .with_ctx(*e.ctx)
-    .with_hint(format!(
-        "{} has no SSH key with that id; list theirs with `gea admin user key list {}`",
-        args.username,
+    .with_hint(not_listed_hint(args))
+}
+
+/// Where the account's keys are listed. Principal (certificate) keys are not in that listing,
+/// so they are deleted in the site administration UI instead.
+fn not_listed_hint(args: &DeleteArgs) -> String {
+    format!(
+        "{} has no SSH key with that id; list theirs with `gea admin user key list {}` (a \
+         principal key is not listed: remove it in the site administration UI)",
+        defang_line(&args.username),
         shell_word(&args.username)
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -188,8 +194,9 @@ mod tests {
 
     const KEYS: &str = r#"[{"id":4,"title":"laptop","key":"ssh-ed25519 AAAA ada@laptop","fingerprint":"SHA256:x"}]"#;
 
-    /// Bug this prevents: an id copied from another account's listing reading as "no such
-    /// account". Gitea refuses the delete; the refusal names the account's listing.
+    /// Bug this prevents: an id copied from another account's listing deleting that account's
+    /// key (Gitea skips its owner check when the named account is a site administrator), or
+    /// reading as "no such account". Refused before any request, naming the listing.
     #[test]
     fn another_users_key_id_is_refused_naming_the_listing() {
         let fake = t::on(t::transport(), "GET", "/api/v1/users/ada/keys", t::one_page(KEYS));
@@ -209,6 +216,8 @@ mod tests {
         assert_eq!(e.exit_code(), 5, "{e}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(hint.contains("`gea admin user key list ada`"), "{hint}");
+        // Refused before any request: Gitea skips its owner check for an administrator account.
+        assert!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/keys/9").is_empty());
 
         let (result, _) = t::run_captured(
             &["admin", "user", "key", "delete", "ada", "4", "--yes"],
