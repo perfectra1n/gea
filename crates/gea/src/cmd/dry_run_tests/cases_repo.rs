@@ -150,7 +150,16 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/milestones", MILESTONES)],
         git: checkout,
     },
-    Case { argv: &["milestone", "create", "v1", "-R", "o/r"], reads: &[], git: checkout },
+    Case {
+        argv: &["milestone", "create", "v2", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/milestones", MILESTONES)],
+        git: checkout,
+    },
+    Case {
+        argv: &["milestone", "create", "v1", "--update-existing", "-s", "closed", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/milestones", MILESTONES)],
+        git: checkout,
+    },
     Case {
         argv: &["milestone", "delete", "v1", "--yes", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/milestones", MILESTONES)],
@@ -159,6 +168,26 @@ pub const CASES: &[Case] = &[
     Case {
         argv: &["milestone", "edit", "v1", "--title", "v2", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/milestones", MILESTONES)],
+        git: checkout,
+    },
+    Case {
+        argv: &["milestone", "issue", "add", "v1", "4", "5", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/milestones", MILESTONES),
+            ("/api/v1/repos/o/r/issues/4", r#"{"number":4,"title":"t","state":"open"}"#),
+            ("/api/v1/repos/o/r/issues/5", r#"{"number":5,"title":"u","state":"open"}"#),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["milestone", "issue", "remove", "v1", "4", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/milestones", MILESTONES),
+            (
+                "/api/v1/repos/o/r/issues/4",
+                r#"{"number":4,"title":"t","state":"open","milestone":{"id":1,"title":"v1"}}"#,
+            ),
+        ],
         git: checkout,
     },
     Case {

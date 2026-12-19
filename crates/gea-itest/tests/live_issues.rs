@@ -2786,3 +2786,81 @@ fn dependencies_can_be_set_from_create_and_edit() {
     inst.gea(["issue", "edit", &n.to_string(), "--add-blocked-by", "99999", "-R", &slug])
         .assert_code(5, "a dependency on a missing issue");
 }
+
+// -------------------------------------------------------------------------------- milestones
+
+/// `milestone create` refuses a title that exists and updates it with `--update-existing`,
+/// creates one already closed with its description from a file, `milestone issue add|remove`
+/// moves an issue and a pull request in and out, and `view` and `issues --kind all` count both.
+#[test]
+fn milestone_view_and_bulk_membership() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "milestone create", "milestone view", "milestone issue add", "milestone issue remove",
+            "milestone issues"
+        ],
+        hits: ["issueCreateMilestone", "issueEditMilestone", "issueEditIssue", "issueListIssues"]
+    );
+    let repo = TestRepo::create_initialized(inst, "msbulk");
+    let slug = repo.slug();
+    let scratch = Scratch::new("msnotes");
+    let notes = scratch.file("notes.md", b"what 1.0 is for\n");
+
+    inst.gea(["milestone", "create", "1.0", "-F", &notes.to_string_lossy(), "-R", &slug])
+        .assert_ok("gea milestone create -F");
+    inst.gea(["milestone", "create", "1.0", "-R", &slug])
+        .assert_code(2, "a second milestone with the same title")
+        .assert_says("--update-existing");
+    inst.gea(["milestone", "create", "1.0", "-d", "2026-12-31", "--update-existing", "-R", &slug])
+        .assert_ok("gea milestone create --update-existing");
+    let (code, body) = repo.api("GET", "milestones?state=all", None);
+    assert_eq!(code, 200, "{body}");
+    let all: serde_json::Value = serde_json::from_str(&body).expect("a milestone list");
+    assert_eq!(count(&all), 1, "--update-existing made a second milestone: {all}");
+    assert_eq!(all[0]["description"].as_str().map(str::trim), Some("what 1.0 is for"));
+    assert!(all[0]["due_on"].as_str().is_some_and(|d| d.starts_with("2026-12-31")), "{all}");
+
+    inst.gea(["milestone", "create", "0.9", "-s", "closed", "-R", &slug])
+        .assert_ok("gea milestone create -s closed");
+    let old = inst
+        .gea(["milestone", "view", "0.9", "-R", &slug, "--json", "state"])
+        .assert_ok("gea milestone view 0.9")
+        .json();
+    assert_eq!(old["state"], "closed", "the milestone was not created closed: {old}");
+
+    let issue = seed_issue(&repo, "in the milestone");
+    let pr = seed_pull(&repo, "ms-pr");
+    inst.gea([
+        "milestone",
+        "issue",
+        "add",
+        "1.0",
+        &issue.to_string(),
+        &pr.to_string(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea milestone issue add");
+    let view = inst
+        .gea(["milestone", "view", "1.0", "-R", &slug, "--json", "open_issues"])
+        .assert_ok("gea milestone view --json")
+        .json();
+    assert_eq!(view["open_issues"], 2, "the issue and the pull request should both count: {view}");
+    let both = inst
+        .gea(["milestone", "issues", "1.0", "--kind", "all", "-R", &slug, "--json", "number"])
+        .assert_ok("gea milestone issues --kind all")
+        .json();
+    assert_eq!(numbers_in(&both), [issue, pr]);
+    inst.gea(["milestone", "view", "1.0", "-R", &slug])
+        .assert_ok("gea milestone view")
+        .assert_says("Progress");
+
+    inst.gea(["milestone", "issue", "remove", "1.0", &pr.to_string(), "-R", &slug])
+        .assert_ok("gea milestone issue remove");
+    let left = inst
+        .gea(["milestone", "issues", "1.0", "--kind", "all", "-R", &slug, "--json", "number"])
+        .assert_ok("gea milestone issues after a removal")
+        .json();
+    assert_eq!(numbers_in(&left), [issue]);
+}

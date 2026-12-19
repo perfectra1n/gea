@@ -28,7 +28,7 @@ use gitea_model::{Comment, Issue};
 use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
-use crate::output::Table;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
 use super::meta::{self, IssueRef};
@@ -464,12 +464,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         let url = cx.web.clone().repo(cx.repo()?)?.segment(page)?.query(&query);
         return cx.interact.open(&url);
     }
-    if a.kind.includes_pulls() {
-        support::note(
-            &cx.term,
-            "pull requests are included; `gea issue close` refuses them, use `gea pr close`",
-        );
-    }
+    note_pulls(a.kind, &cx.term);
 
     let query = list_query(cx, a).await?;
     // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
@@ -515,38 +510,55 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let n = total.unwrap_or(issues.len() as u64);
     let noun = format!("{} {} in {repo}", a.state.as_query(), if n == 1 { one } else { many });
     let term = *cx.emit.term();
-    let with_kind = a.kind == IssueKind::All;
+    let kind = a.kind;
     // Still exit 0, with an empty table: emptiness is not an error.
     cx.emit.one(&issues, |table| {
         if issues.is_empty() {
             return;
         }
-        let mut headers = vec!["NUMBER"];
-        if with_kind {
-            headers.push("KIND");
-        }
-        headers.extend(["STATE", "TITLE", "LABELS", "UPDATED"]);
-        table.headers(headers);
-        for issue in &issues {
-            let mut row = vec![format!("#{}", issue.number)];
-            if with_kind {
-                row.push(if issue.pull_request.is_some() { "pr" } else { "issue" }.to_owned());
-            }
-            row.extend([
-                issue.state.to_string(),
-                issue.title.clone(),
-                issue
-                    .labels
-                    .iter()
-                    .map(|l| support::render::label_chip(&term, l))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
-            ]);
-            table.row(row);
-        }
+        issue_rows(table, &issues, &term, kind);
         table.banner(support::banner(issues.len(), total, &noun));
     })
+}
+
+/// A note on stderr when a list of `kind` may hold pull requests, which the issue verbs refuse.
+pub(crate) fn note_pulls(kind: IssueKind, term: &Term) {
+    if kind.includes_pulls() {
+        support::note(
+            term,
+            "pull requests are included; `gea issue close` refuses them, use `gea pr close`",
+        );
+    }
+}
+
+/// The issue table `issue list` and `milestone issues` print, with a `KIND` column when the
+/// list holds both kinds.
+pub(crate) fn issue_rows(table: &mut Table, issues: &[Issue], term: &Term, kind: IssueKind) {
+    let with_kind = kind == IssueKind::All;
+    let mut headers = vec!["NUMBER"];
+    if with_kind {
+        headers.push("KIND");
+    }
+    headers.extend(["STATE", "TITLE", "LABELS", "UPDATED"]);
+    table.headers(headers);
+    for issue in issues {
+        let mut row = vec![format!("#{}", issue.number)];
+        if with_kind {
+            row.push(if issue.pull_request.is_some() { "pr" } else { "issue" }.to_owned());
+        }
+        row.extend([
+            issue.state.to_string(),
+            issue.title.clone(),
+            issue
+                .labels
+                .iter()
+                .map(|l| support::render::label_chip(term, l))
+                .collect::<Vec<_>>()
+                .join(", "),
+            support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
+        ]);
+        table.row(row);
+    }
 }
 
 /// The `GET /issues` query `list`'s filters describe, with every `@me` resolved.

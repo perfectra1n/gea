@@ -452,6 +452,27 @@ pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milest
     })
 }
 
+/// The milestone titled exactly `title`, case included, or `None` when there is none: whether a
+/// title is taken, for `milestone create`. A title differing only in case is another milestone,
+/// so creating `beta` beside `Beta` is not refused, and `--update-existing` never changes `Beta`.
+/// Two with that exact title are refused as [`milestone`] refuses them. Addressing an existing
+/// milestone ignores case ([`milestone`]).
+pub async fn milestone_titled_exactly(
+    api: &Api,
+    slug: &RepoSlug,
+    title: &str,
+) -> Result<Option<Milestone>> {
+    let all = milestones(api, slug).await?;
+    match pick(&all, title, milestone_title, Matching::Exact) {
+        Ok(hit) => Ok(Some(hit.clone())),
+        Err(Miss::None { .. }) => Ok(None),
+        Err(miss @ Miss::Ambiguous { .. }) => {
+            Err(miss
+                .into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string()))
+        }
+    }
+}
+
 /// The id a `-m/--milestone` names: [`milestone`]'s, or under [`IdFallback::Accept`] the
 /// number itself. An ambiguous title is refused either way.
 pub async fn milestone_id(
