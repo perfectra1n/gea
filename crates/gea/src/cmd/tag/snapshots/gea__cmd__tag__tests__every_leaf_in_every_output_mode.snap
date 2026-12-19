@@ -35,7 +35,8 @@ $ gea tag list -R o/empty --json name
 $ gea tag view v2
 tag	v2
 commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
-message	Second
+
+Second
 -> ok
 
 $ gea tag view v1 --json name,message

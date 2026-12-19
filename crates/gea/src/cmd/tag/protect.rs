@@ -124,7 +124,8 @@ pub async fn protect(
                     ),
                     Some(_) => format!(
                         "that would leave nobody allowed, which blocks every tag matching \
-                         {pattern}; `gea tag unprotect '{pattern}'` removes the rule instead"
+                         {pattern}; `gea tag unprotect {}` removes the rule instead",
+                        support::shell_quote(pattern.as_str())
                     ),
                 }));
             }

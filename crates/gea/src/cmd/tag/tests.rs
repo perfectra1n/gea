@@ -216,6 +216,21 @@ fn server_text_in_tag_views_is_defanged() {
     }
 }
 
+/// An annotated tag's message is a block with its lines kept; a tab or newline in a fact cell
+/// would forge a row, but a message is not a cell.
+#[test]
+fn a_tag_message_keeps_its_lines_and_loses_its_escapes() {
+    let fake = Arc::new(server_from(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/tags/v1",
+        Canned::json(200, tag("v1", "line one\\nline\\u001b two")),
+    )));
+    let (result, out) = t::run_captured(&["tag", "view", "v1"], fake, t::checkout);
+    result.unwrap();
+    assert!(out.ends_with("\nline one\nline^[ two\n"), "{out:?}");
+}
+
 /// A `--target` nothing has is the ref that is missing, not the tag being made.
 #[test]
 fn create_at_a_missing_target_names_the_target() {
@@ -229,7 +244,9 @@ fn create_at_a_missing_target_names_the_target() {
         t::run_captured(&["tag", "create", "v9", "--target", "nope"], fake, t::checkout);
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 5);
-    assert!(err.to_string().contains("commit nope"), "{err}");
+    assert!(err.to_string().contains("ref nope"), "{err}");
+    let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(text.contains("gea branch list") && text.contains("gea tag list"), "{text}");
 }
 
 /// `@me` added and the same login removed cancel out, refused before any write.

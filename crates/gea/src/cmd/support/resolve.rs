@@ -137,7 +137,7 @@ impl<T> Miss<'_, T> {
             Miss::None { known } => {
                 // The names are the server's, and so are whatever control characters they hold.
                 let mut known: Vec<String> =
-                    known.into_iter().map(crate::output::table::defang).collect();
+                    known.into_iter().map(crate::output::table::defang_line).collect();
                 known.sort_unstable();
                 usage(format!(
                     "{place} has no {} {} {name:?}; it has: {}",
@@ -153,7 +153,7 @@ impl<T> Miss<'_, T> {
                 noun.many,
                 noun.called,
                 hits.iter()
-                    .map(|hit| crate::output::table::defang(&id_of(hit)))
+                    .map(|hit| crate::output::table::defang_line(&id_of(hit)))
                     .collect::<Vec<_>>()
                     .join(", "),
                 noun.keys,
@@ -638,6 +638,13 @@ pub async fn expand_sha(
     };
     let commit = api.repo().get_single_commit(&slug.owner, &slug.name, short.as_str(), &q).await?;
     expands(&commit.sha).ok_or_else(|| not_found(Resource::Commit, short, slug))
+}
+
+/// What a REF the server could not find is called in the error: a commit when it reads as a
+/// commit id (`AbbrevSha::looks_like`), else a ref, a branch or a tag, which the error's advice
+/// lists both of.
+pub fn ref_kind(typed: &str) -> Resource {
+    if AbbrevSha::looks_like(typed) { Resource::Commit } else { Resource::Ref }
 }
 
 /// A 404 for `id`, in either shape [`is_missing`] accepts, re-pointed at the `kind` and `id` the

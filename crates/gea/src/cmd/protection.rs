@@ -336,7 +336,7 @@ impl AllowListEdit {
     /// rule in the warning, defanged with the rest.
     pub fn warn_dropped(&self, users: &[String], teams: &[String], rule: &str) {
         for name in self.dropped(users, teams) {
-            crate::cmd::support::warn(&crate::output::table::defang(&format!(
+            crate::cmd::support::warn(&crate::output::table::defang_line(&format!(
                 "warning: Gitea did not keep {name} on the allow-list of {rule}; a user must be \
                  able to read the repository, and a team must have access to it"
             )));
