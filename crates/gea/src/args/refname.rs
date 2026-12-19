@@ -1,0 +1,118 @@
+//! A branch or tag name, as git would accept it.
+
+use std::fmt;
+use std::str::FromStr;
+
+use super::Refusal;
+
+/// A branch or tag name as `git check-ref-format --branch` accepts it, checked at the command
+/// line so a name git would refuse never reaches the server as an opaque 422.
+///
+/// Refused: empty; a leading `-` (it would read as a flag) or `/`; a trailing `/`, `.` or
+/// `.lock`; `..`, `//`, `@{`, a lone `@`; a component starting with `.`; whitespace, a control
+/// character, or any of `~ ^ : ? * [ \`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RefName(String);
+
+impl RefName {
+    /// The name as typed.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for RefName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RefName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for RefName {
+    type Err = Refusal;
+
+    fn from_str(raw: &str) -> Result<Self, Refusal> {
+        match why_not(raw) {
+            None => Ok(Self(raw.to_owned())),
+            Some(why) => {
+                Err(Refusal::new(format!("{raw:?} is not a valid branch or tag name: {why}")))
+            }
+        }
+    }
+}
+
+/// What `git check-ref-format` would object to in `name`, if anything.
+fn why_not(name: &str) -> Option<&'static str> {
+    const FORBIDDEN: &[char] = &['~', '^', ':', '?', '*', '[', '\\'];
+    if name.is_empty() {
+        return Some("it is empty");
+    }
+    if name == "@" {
+        return Some("a lone '@' means HEAD");
+    }
+    if name.starts_with('-') {
+        return Some("it starts with '-'");
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Some("it starts or ends with '/'");
+    }
+    if name.ends_with('.') || name.ends_with(".lock") {
+        return Some("it ends with '.' or '.lock'");
+    }
+    if name.contains("..") || name.contains("//") || name.contains("@{") {
+        return Some("it contains '..', '//' or '@{'");
+    }
+    if name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock")) {
+        return Some("a component starts with '.' or ends with '.lock'");
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control() || FORBIDDEN.contains(&c)) {
+        return Some("it contains whitespace, a control character, or one of ~ ^ : ? * [ \\");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refname_follows_check_ref_format() {
+        let ok = ["main", "feat/x", "release/1.2", "v1.2.0", "a-b_c", "ünïcode", "x.y"];
+        for name in ok {
+            assert_eq!(name.parse::<RefName>().map(|r| r.to_string()).ok().as_deref(), Some(name));
+        }
+        let bad = [
+            "",
+            "-x",
+            "a..b",
+            "a b",
+            "x.lock",
+            "x/",
+            "/x",
+            "@{u}",
+            "@",
+            "x.",
+            "a//b",
+            ".hidden",
+            "a/.b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "feat[1]",
+            "a\\b",
+            "tab\tx",
+            "a/b.lock/c",
+        ];
+        for name in bad {
+            let err = gitea_core::Error::from(name.parse::<RefName>().expect_err(name));
+            assert_eq!(err.exit_code(), 2, "{name:?}");
+        }
+    }
+}

@@ -682,14 +682,16 @@ fn list_command(kind: Resource, slug: Option<&RepoSlug>) -> String {
         Resource::Team => "gea team list".to_owned(),
         Resource::User => "gea api users/search --jq '.data[].login'".to_owned(),
         Resource::Org => "gea org list".to_owned(),
+        Resource::Branch => format!("gea branch list{scope}"),
+        Resource::BranchProtection => format!("gea branch protection list{scope}"),
+        Resource::Commit => format!("gea commit list{scope}"),
+        Resource::Tag => format!("gea tag list{scope}"),
+        Resource::TagProtection => format!("gea tag protection list{scope}"),
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
         | Resource::Attachment
-        | Resource::Branch
-        | Resource::BranchProtection
         | Resource::Collaborator
         | Resource::Comment
-        | Resource::Commit
         | Resource::File
         | Resource::GpgKey
         | Resource::Job
@@ -702,7 +704,6 @@ fn list_command(kind: Resource, slug: Option<&RepoSlug>) -> String {
         | Resource::ReviewComment
         | Resource::Runner
         | Resource::Secret
-        | Resource::Tag
         | Resource::Token
         | Resource::Topic
         | Resource::TrackedTime

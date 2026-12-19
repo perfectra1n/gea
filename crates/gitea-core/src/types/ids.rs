@@ -131,6 +131,26 @@ int_id!(/// Global database id of a column on a project board.
 int_id!(/// Global database id of a notification thread.
     NotificationId);
 int_id!(
+    /// Global database id of a tag protection rule. Users name a rule by its pattern; this is
+    /// what the routes take once `gea` has found it.
+    TagProtectionId
+);
+
+impl TryFrom<TagProtectionId> for i32 {
+    type Error = crate::Error;
+
+    /// The generated tag-protection routes take an `i32`. An id past its range is a usage error
+    /// naming the id, rather than a truncated id addressing some other rule.
+    fn try_from(id: TagProtectionId) -> Result<Self, Self::Error> {
+        i32::try_from(id.get()).map_err(|_| {
+            crate::Error::new(crate::ErrorKind::Usage(format!(
+                "tag protection rule id {id} is out of range for this server's API"
+            )))
+        })
+    }
+}
+
+int_id!(
     /// Per-repository Actions run number, the `#3623` the web UI shows. **Not** the id the
     /// run routes take; that is [`RunId`].
     RunNumber
@@ -139,6 +159,15 @@ int_id!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_protection_id_out_of_i32_range_is_a_usage_error() {
+        assert_eq!(i32::try_from(TagProtectionId::new(7)).ok(), Some(7));
+        let err =
+            i32::try_from(TagProtectionId::new(i64::from(i32::MAX) + 1)).expect_err("too big");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("2147483648"), "{err}");
+    }
 
     #[test]
     fn parses_plain_and_hashed() {
