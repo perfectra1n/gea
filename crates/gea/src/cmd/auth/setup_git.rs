@@ -86,8 +86,23 @@ enum Step {
     UnsetMatching { key: String, value_regex: String },
 }
 
-/// What a previous `setup-git` wrote, matched by value so only gea's own helper is removed.
-const GEA_HELPER: &str = "auth git-credential$";
+/// An extended regular expression (what `git config --unset-all` takes) matching exactly
+/// `value`: so `--keep-helpers` removes gea's own helper entry and never another tool's, however
+/// similar (`gh auth git-credential`, `tea`, `glab`).
+fn exactly(value: &str) -> String {
+    let mut out = String::from("^");
+    for c in value.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('$');
+    out
+}
+
+/// An empty helper entry, which git reads as "forget every helper configured so far".
+const EMPTY: &str = "^$";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
@@ -196,9 +211,11 @@ fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
             Step::ReplaceAll { key: section.clone(), value: String::new() },
             Step::Add { key: section, value: helper.to_owned() },
         ],
-        // Only a previous gea helper goes; the others stay, ahead of ours.
+        // Only gea's own earlier entry goes, and any empty one (left by a default run, it would
+        // discard the helpers this mode is meant to keep); the others stay, ahead of ours.
         HelperMode::AfterOthers => vec![
-            Step::UnsetMatching { key: section.clone(), value_regex: GEA_HELPER.to_owned() },
+            Step::UnsetMatching { key: section.clone(), value_regex: exactly(helper) },
+            Step::UnsetMatching { key: section.clone(), value_regex: EMPTY.to_owned() },
             Step::Add { key: section, value: helper.to_owned() },
         ],
     };
@@ -380,7 +397,11 @@ mod tests {
             [
                 Step::UnsetMatching {
                     key: "credential.https://git.example.org.helper".into(),
-                    value_regex: GEA_HELPER.into(),
+                    value_regex: "^!/bin/gea auth git-credential$".into(),
+                },
+                Step::UnsetMatching {
+                    key: "credential.https://git.example.org.helper".into(),
+                    value_regex: "^$".into(),
                 },
                 Step::Add {
                     key: "credential.https://git.example.org.helper".into(),
@@ -389,6 +410,39 @@ mod tests {
             ]
         );
         assert!(!steps.iter().any(|s| matches!(s, Step::ReplaceAll { .. })));
+    }
+
+    /// Bug this prevents: `--keep-helpers` deleting `gh auth git-credential` (or any helper whose
+    /// value merely ends like gea's), because the pattern was not anchored to gea's own value.
+    #[test]
+    fn the_unset_pattern_matches_only_gea_s_own_helper() {
+        let pattern = exactly("!'/a b/gea.exe' auth git-credential");
+        assert_eq!(pattern, r"^!'/a b/gea\.exe' auth git-credential$");
+        let re_meta = exactly("!/x/(gea)+[1]? auth git-credential");
+        assert_eq!(re_meta, r"^!/x/\(gea\)\+\[1\]\? auth git-credential$");
+    }
+
+    /// The same, against git itself: gh's helper and another tool's stay, gea's earlier entry
+    /// and an empty reset entry go, and gea's is added last.
+    #[test]
+    fn keep_helpers_keeps_other_tools_helpers_in_a_real_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let key = "credential.https://git.example.org.helper";
+        for value in ["", "!/usr/bin/gh auth git-credential", "store", H] {
+            assert!(git(&["config", "--local", "--add", key, value]).status.success());
+        }
+        let scope = ConfigScope::Local(dir.path().to_owned());
+        for step in plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers) {
+            run_git(&step, &scope).unwrap();
+        }
+        let out = git(&["config", "--local", "--get-all", key]);
+        let values: Vec<String> =
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+        assert_eq!(values, ["!/usr/bin/gh auth git-credential", "store", H]);
     }
 
     #[test]
@@ -470,7 +524,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert_eq!(commands.len(), 3, "{commands:?}");
         assert!(commands.iter().all(|(dir, _)| dir.is_some()), "{commands:?}");
         assert!(
             commands[0]
@@ -478,8 +532,9 @@ mod tests {
                 .starts_with("config --local --unset-all credential.https://forge.test.helper "),
             "{commands:?}"
         );
+        assert!(commands[1].1.ends_with("credential.https://forge.test.helper ^$"), "{commands:?}");
         assert!(
-            commands[1]
+            commands[2]
                 .1
                 .starts_with("config --local --add credential.https://forge.test.helper !"),
             "{commands:?}"
