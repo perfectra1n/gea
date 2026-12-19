@@ -29,11 +29,11 @@ pub enum Fail {
 }
 
 impl From<clap::Error> for Fail {
-    /// A value one of our own parsers refused is the usage error it always was; anything else
-    /// clap refused keeps clap's rendering.
+    /// A value clap refused, whichever parser refused it, is `gea`'s usage error; anything else
+    /// clap refused (an unknown flag, a missing argument) keeps clap's rendering.
     fn from(e: clap::Error) -> Self {
-        match crate::args::Refusal::in_clap(&e) {
-            Some(refusal) => Fail::Run(refusal.clone().into()),
+        match crate::args::Refusal::of_clap(&e) {
+            Some(refusal) => Fail::Run(refusal.into()),
             None => Fail::Clap(Box::new(e)),
         }
     }

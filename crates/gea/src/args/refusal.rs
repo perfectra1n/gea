@@ -3,10 +3,15 @@
 //! clap reports a value its parser rejects as `error: invalid value 'x' for '<ARG>': …`, in its own
 //! layout and outside `GEA_ERROR_FORMAT`. A parser that returns a [`Refusal`] is reported as the
 //! usage error it would have been had the command parsed the string itself, so moving a value's
-//! parsing into its type changes when it is refused, never how the refusal reads.
+//! parsing into its type changes when it is refused, never how the refusal reads. A value one of
+//! clap's own parsers refuses (a number, a path, a boolean, one of a closed set) is reworded as a
+//! refusal too, by [`Refusal::of_clap`], naming the argument and what it takes.
 
 use std::fmt;
+use std::num::{IntErrorKind, ParseFloatError, ParseIntError};
 use std::str::FromStr;
+
+use clap::error::{ContextKind, ContextValue, ErrorKind as ClapKind};
 
 use gitea_core::error::usage;
 use gitea_core::{Error, ErrorKind};
@@ -23,19 +28,107 @@ impl Refusal {
 
     /// The refusal behind a clap error, when a value parser of ours is what clap is reporting.
     pub fn in_clap(e: &clap::Error) -> Option<&Self> {
-        if e.kind() != clap::error::ErrorKind::ValueValidation {
+        if e.kind() != ClapKind::ValueValidation {
             return None;
         }
         std::error::Error::source(e)?.downcast_ref::<Self>()
     }
+
+    /// Any value clap refused, as a refusal: one of our own parsers' as it was written, and one of
+    /// clap's reworded to name the argument and what it takes. `None` when clap refused something
+    /// other than a value (an unknown flag, a missing argument, `--help`).
+    pub fn of_clap(e: &clap::Error) -> Option<Self> {
+        if let Some(ours) = Self::in_clap(e) {
+            return Some(ours.clone());
+        }
+        match e.kind() {
+            // clap names no argument for this one; neither can its rewording.
+            ClapKind::InvalidUtf8 => {
+                Some(Self::new("a value on the command line is not UTF-8 text, which gea needs"))
+            }
+            ClapKind::ValueValidation | ClapKind::InvalidValue => {
+                let arg = context_str(e, ContextKind::InvalidArg)?;
+                let value = context_str(e, ContextKind::InvalidValue).unwrap_or_default();
+                Some(Self::new(refused(e, arg, value)))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {
+    match e.get(kind)? {
+        ContextValue::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// What `arg` takes, worded from what clap knows of why it refused `value`.
+fn refused(e: &clap::Error, arg: &str, value: &str) -> String {
+    if let Some(ContextValue::Strings(valid)) = e.get(ContextKind::ValidValue)
+        && !valid.is_empty()
+    {
+        let mut message =
+            format!("{value:?} is not one of the values {arg} takes: {}", valid.join(", "));
+        if let Some(near) = context_str(e, ContextKind::SuggestedValue) {
+            message.push_str(&format!("; did you mean {near:?}?"));
+        }
+        return message;
+    }
+    let Some(why) = std::error::Error::source(e) else {
+        return format!("{arg} takes a value, not an empty one");
+    };
+    if let Some(int) = why.downcast_ref::<ParseIntError>() {
+        return match int.kind() {
+            IntErrorKind::Empty => format!("{arg} takes a whole number, not an empty value"),
+            IntErrorKind::PosOverflow => {
+                format!("{arg} takes a whole number, and {value} is too large")
+            }
+            IntErrorKind::NegOverflow => {
+                format!("{arg} takes a whole number, and {value} is too small")
+            }
+            IntErrorKind::Zero => format!("{arg} takes a whole number from 1, not {value:?}"),
+            _ => format!("{arg} takes a whole number, not {value:?}"),
+        };
+    }
+    if why.is::<ParseFloatError>() {
+        return format!("{arg} takes a number, not {value:?}");
+    }
+    // clap's own range check: `{n} is not in {lo}..={hi}`, or `{lo}..{hi}` with `hi` excluded.
+    let why = why.to_string();
+    if let Some((_, bounds)) = why.split_once(" is not in ")
+        && let Some(range) = range(bounds)
+    {
+        return format!("{arg} takes a whole number {range}, not {value:?}");
+    }
+    format!("{arg} does not take {value:?}: {why}")
+}
+
+/// A clap range, `lo..=hi` or `lo..hi`, in words; a bound at the type's limit goes unsaid.
+fn range(bounds: &str) -> Option<String> {
+    let (lo, hi, inclusive) = match bounds.split_once("..=") {
+        Some((lo, hi)) => (lo, hi, true),
+        None => bounds.split_once("..").map(|(lo, hi)| (lo, hi, false))?,
+    };
+    let lo: i128 = lo.parse().ok()?;
+    let hi: i128 = hi.parse().ok()?;
+    let hi = if inclusive { hi } else { hi - 1 };
+    let unbounded_above = hi >= i128::from(i64::MAX);
+    let unbounded_below = lo <= i128::from(i64::MIN);
+    Some(match (unbounded_below, unbounded_above) {
+        (false, true) => format!("of at least {lo}"),
+        (true, false) => format!("of at most {hi}"),
+        (true, true) => "of any size".to_owned(),
+        (false, false) => format!("from {lo} to {hi}"),
+    })
 }
 
 /// The value parser for a type whose own parse error is not a [`Refusal`]: the `gitea_core` types
 /// (`IssueIndex` and the other ids, `HexColor`, `AbbrevSha`, `RepoRef`), whose crate cannot name
 /// `gea`'s refusal. The parse error's message becomes the refusal's.
 ///
-/// `#[arg(value_parser = crate::args::refusing::<IssueIndex>)]`. Without it clap reports the
-/// error in its own layout, outside `GEA_ERROR_FORMAT`; a test walks every argument to hold this.
+/// `#[arg(value_parser = crate::args::refusing::<IssueIndex>)]`. Without it the refusal is still a
+/// usage error, but [`Refusal::of_clap`]'s generic `--flag does not take "x": …` wording.
 pub fn refusing<T>(s: &str) -> Result<T, Refusal>
 where
     T: FromStr,
@@ -98,5 +191,65 @@ mod tests {
             .try_get_matches_from(["t", "--v", "x"])
             .expect_err("not a number");
         assert_eq!(Refusal::in_clap(&err), None);
+    }
+
+    fn reworded(arg: clap::Arg, value: &str) -> Option<String> {
+        let err = clap::Command::new("t")
+            .arg(arg.long("v").allow_hyphen_values(true))
+            .try_get_matches_from(["t", "--v", value])
+            .expect_err("the parser refuses");
+        Refusal::of_clap(&err).map(|r| r.to_string())
+    }
+
+    /// Bug this prevents: a value clap's own parser refused (`--limit abc`) printed in clap's
+    /// layout, outside `GEA_ERROR_FORMAT=json`, while every other bad value is a usage error.
+    /// The rewording names the flag and what it takes, as clap's did.
+    #[test]
+    fn a_value_claps_parsers_refuse_is_reworded_naming_the_flag() {
+        let n = || clap::Arg::new("v").value_name("N");
+        let number = n().value_parser(clap::value_parser!(u32));
+        assert_eq!(
+            reworded(number.clone(), "abc").as_deref(),
+            Some(r#"--v <N> takes a whole number, not "abc""#)
+        );
+        assert_eq!(
+            reworded(number.clone(), "-5").as_deref(),
+            Some(r#"--v <N> takes a whole number from 0 to 4294967295, not "-5""#)
+        );
+        assert_eq!(
+            reworded(number, "").as_deref(),
+            Some("--v <N> takes a whole number, not an empty value")
+        );
+        assert_eq!(
+            reworded(n().value_parser(clap::value_parser!(u64).range(1..)), "0").as_deref(),
+            Some(r#"--v <N> takes a whole number of at least 1, not "0""#)
+        );
+        assert_eq!(
+            reworded(n().value_parser(clap::value_parser!(i64)), "99999999999999999999").as_deref(),
+            Some("--v <N> takes a whole number, and 99999999999999999999 is too large")
+        );
+        assert_eq!(
+            reworded(n().value_parser(clap::value_parser!(f64)), "x").as_deref(),
+            Some(r#"--v <N> takes a number, not "x""#)
+        );
+        assert_eq!(
+            reworded(n().value_parser(["open", "closed"]), "opn").as_deref(),
+            Some(
+                r#""opn" is not one of the values --v <N> takes: open, closed; did you mean "open"?"#
+            )
+        );
+        assert_eq!(
+            reworded(n().value_parser(clap::value_parser!(std::path::PathBuf)), "").as_deref(),
+            Some("--v <N> takes a value, not an empty one")
+        );
+    }
+
+    #[test]
+    fn what_clap_refuses_that_is_not_a_value_keeps_claps_rendering() {
+        let err = clap::Command::new("t")
+            .arg(clap::Arg::new("v").long("v"))
+            .try_get_matches_from(["t", "--w"])
+            .expect_err("unknown flag");
+        assert_eq!(Refusal::of_clap(&err), None);
     }
 }

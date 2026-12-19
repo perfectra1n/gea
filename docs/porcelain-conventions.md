@@ -121,7 +121,7 @@ Commands that genuinely work without a repository (`gea auth`, `gea search`, `ge
 
 Use `IssueIndex` for what users type as `#42`, and `IssueId`/`CommentId` for database ids. The API is inconsistent about which a path wants, and mixing them silently operates on a *different, real* issue. The newtypes make that a compile error; do not `.get()` your way around them.
 
-A flag or positional typed as a `gitea_core` type (an id, `HexColor`, `AbbrevSha`, `RepoRef`) takes `value_parser = crate::args::refusing::<T>`, and a type of `gea`'s own refuses with `args::Refusal`, so a bad value is reported as `gea`'s usage error (and as JSON under `GEA_ERROR_FORMAT=json`) rather than in clap's layout. A test walks every argument to hold this.
+A flag or positional typed as a `gitea_core` type (an id, `HexColor`, `AbbrevSha`, `RepoRef`) takes `value_parser = crate::args::refusing::<T>`, and a type of `gea`'s own refuses with `args::Refusal`, so the refusal reads in the type's own words. Every value clap refuses, whichever parser refused it (a number, a path, a boolean, one of a closed set of values), is `gea`'s usage error, exit 2, and JSON under `GEA_ERROR_FORMAT=json`: `args::Refusal::of_clap` rewords a refusal of clap's own to name the flag and what it takes (`--limit <N> takes a whole number, not "abc"`). A test walks every argument of every command, `gea raw`'s leaves included, to hold this.
 
 ## Tests
 
