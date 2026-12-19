@@ -276,57 +276,68 @@ fn merge_body(strategy: &Strategy) -> MergePullRequestOption {
     }
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    // Before the runtime, so a contradiction is refused without a credential lookup or a request.
-    let strategy = Strategy::resolve(args)?;
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
-        let strategy = strategy.expand(&api, &found.slug).await?;
-        if let Strategy::ManuallyMerged(commit) = &strategy {
-            rt.trace(&format!("merge_commit_id {commit}"));
-        }
+/// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused
+/// without a credential lookup or a request.
+pub struct Requested(Strategy<AbbrevSha>);
 
-        // Said before the request, because the server's refusal for a draft is technically correct
-        // and completely unhelpful ("Not mergeable") when the cause is a `WIP:` prefix the user
-        // forgot about. Not for a manual merge: Gitea skips every check on that path, the draft
-        // one included, so there is no refusal to explain.
-        if found.pr.draft && matches!(strategy, Strategy::Merge { .. }) {
-            support::note(
-                rt.term(),
-                &format!(
-                    "#{} is a draft ({:?}). Mark it ready with `gea pr ready` before merging.",
-                    found.pr.number, found.pr.title
-                ),
-            );
-        }
+impl Requested {
+    /// Resolve the flags into one strategy, or a usage error naming the fix.
+    pub fn check(args: &Args) -> Result<Self> {
+        Strategy::resolve(args).map(Self)
+    }
+}
 
-        let body = merge_body(&strategy);
-        api.repo()
-            .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
-            .await?;
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    Requested(strategy): Requested,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
+    let strategy = strategy.expand(&api, &found.slug).await?;
+    if let Strategy::ManuallyMerged(commit) = &strategy {
+        rt.trace(&format!("merge_commit_id {commit}"));
+    }
 
-        let number = found.pr.number;
-        match &strategy {
-            Strategy::Merge { style, when: When::ChecksPass, .. } => support::note(
-                rt.term(),
-                &format!("#{number} will be merged with {style} once its checks pass"),
+    // Said before the request, because the server's refusal for a draft is technically correct
+    // and completely unhelpful ("Not mergeable") when the cause is a `WIP:` prefix the user
+    // forgot about. Not for a manual merge: Gitea skips every check on that path, the draft
+    // one included, so there is no refusal to explain.
+    if found.pr.draft && matches!(strategy, Strategy::Merge { .. }) {
+        support::note(
+            rt.term(),
+            &format!(
+                "#{} is a draft ({:?}). Mark it ready with `gea pr ready` before merging.",
+                found.pr.number, found.pr.title
             ),
-            Strategy::Merge { style, when: When::Now, delete_head, .. } => {
-                support::note(rt.term(), &format!("Merged #{number} with {style}"));
-                if *delete_head {
-                    let remote = crate::cmd::repo::remote_for(&rt, &found.slug).ok().flatten();
-                    prune_local(rt.git(), rt.term(), &found, remote.as_deref());
-                }
-            }
-            Strategy::ManuallyMerged(commit) => {
-                support::note(rt.term(), &format!("Marked #{number} as merged by {commit}"));
+        );
+    }
+
+    let body = merge_body(&strategy);
+    api.repo()
+        .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
+        .await?;
+
+    let number = found.pr.number;
+    match &strategy {
+        Strategy::Merge { style, when: When::ChecksPass, .. } => support::note(
+            rt.term(),
+            &format!("#{number} will be merged with {style} once its checks pass"),
+        ),
+        Strategy::Merge { style, when: When::Now, delete_head, .. } => {
+            support::note(rt.term(), &format!("Merged #{number} with {style}"));
+            if *delete_head {
+                let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten();
+                prune_local(rt.git(), rt.term(), &found, remote.as_deref());
             }
         }
-        Ok(())
-    })
+        Strategy::ManuallyMerged(commit) => {
+            support::note(rt.term(), &format!("Marked #{number} as merged by {commit}"));
+        }
+    }
+    Ok(())
 }
 
 /// `-s`, or whichever alias was given, or `merge`.
