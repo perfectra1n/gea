@@ -3,7 +3,7 @@
 //! Gitea's API attaches and detaches badges but cannot create one: a badge is defined in the
 //! site administration UI, and only then can it be attached by its slug. So `add` with a slug the
 //! instance does not define is refused by the server — with a 500 and "badge does not exist" —
-//! and the error says where badges come from.
+//! and the error points at the site-administration page where badges are made.
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
@@ -11,7 +11,7 @@ use gitea_client::gitea_model::UserBadgeOption;
 use gitea_core::error::{Error, ErrorKind, Result};
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, FieldTable, Shown, shell_quote};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -89,7 +89,7 @@ async fn add(api: &Api, emit: &mut Emit, args: &ChangeArgs) -> Result<()> {
     api.admin()
         .add_user_badges(&args.username, &body(&args.slugs))
         .await
-        .map_err(|e| where_badges_come_from(e, &args.username))?;
+        .map_err(|e| where_badges_come_from(e, api.client().web_base()))?;
     emit.done(&format!("attached {} to {}", args.slugs.join(", "), args.username));
     Ok(())
 }
@@ -109,14 +109,13 @@ async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs) -> Result<()> {
 /// not exist"), which reads like an outage. The kind and the server's words are kept; the hint
 /// says where badges are made. Only that answer gets the hint: a missing account (404) or any
 /// other failure passes through unchanged, as does a withheld dry-run write.
-fn where_badges_come_from(e: Error, username: &str) -> Error {
+fn where_badges_come_from(e: Error, web_base: &str) -> Error {
     if gitea_core::dry_run::withheld(&e) || !names_a_missing_badge(e.kind()) {
         return e;
     }
     e.with_hint(format!(
-        "a badge must exist before it can be attached, and badges are created in the site \
-         administration UI; see this account's with `gea admin user badge list {}`",
-        shell_quote(username)
+        "this instance has no badge with that slug; badges are created by a site administrator \
+         at {web_base}/-/admin/badges, and only then attached here"
     ))
 }
 
@@ -170,8 +169,8 @@ mod tests {
         let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(shown.contains("badge does not exist"), "{shown}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
-        assert!(hint.contains("site administration"), "{hint}");
-        assert!(hint.contains("`gea admin user badge list ada`"), "{hint}");
+        assert!(hint.contains("https://forge.test/-/admin/badges"), "{hint}");
+        assert!(!hint.contains("badge list"), "{hint}");
     }
 
     /// A missing account is not a missing badge: the 404 is left as it is.

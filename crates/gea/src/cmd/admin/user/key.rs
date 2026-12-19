@@ -98,7 +98,12 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
     let material = support::value_file::read_value("<FILE>", &args.file, Shape::Verbatim)?;
     let body = ssh_key_body(&material, args.title.as_deref())?;
     let created = api.admin().create_public_key(&args.username, &body).await?;
-    emit.done(&format!("added SSH key {} ({}) to {}", created.id, created.title, args.username));
+    emit.done(&format!(
+        "added SSH key {} ({}) to {}",
+        created.id,
+        defang_line(&created.title),
+        args.username
+    ));
     emit.detail(
         support::to_value(&created)?,
         vec![
