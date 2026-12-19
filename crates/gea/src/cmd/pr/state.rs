@@ -158,7 +158,7 @@ async fn delete_head_branch(
     pr: &PullRequest,
 ) -> Result<()> {
     match super::cleanup::delete_remote_head(api, slug, pr).await {
-        Ok(done) => super::cleanup::note_remote_head(rt.term(), &done),
+        Ok(done) => super::cleanup::note_remote_head(rt.term(), rt.host(), &done),
         Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
             let branch = pr.head.as_ref().map(|h| h.r#ref.as_str()).unwrap_or_default();

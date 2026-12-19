@@ -13,6 +13,7 @@
 use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::Result;
+use gitea_core::config::HostKey;
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx, LocalBranch};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
@@ -309,11 +310,8 @@ pub async fn inspect_remote_head(
     // Read first: a branch somebody pushed to after the merge carries work the pull request
     // does not, and deleting it would lose that work.
     let (owner, name) = (&slug.owner, &slug.name);
-    let now = match api.repo().get_branch(owner, name, &branch).await {
-        Ok(found) if found.protected => {
-            return Ok(Stays(RemoteHead::RuleProtected { branch, slug: slug.clone() }));
-        }
-        Ok(found) => found.commit.map(|c| c.id).unwrap_or_default(),
+    let (now, rule) = match api.repo().get_branch(owner, name, &branch).await {
+        Ok(found) => (found.commit.map(|c| c.id).unwrap_or_default(), found.protected),
         Err(e) if support::resolve::is_missing(&e) => {
             return Ok(Stays(RemoteHead::AlreadyGone(branch)));
         }
@@ -326,6 +324,11 @@ pub async fn inspect_remote_head(
     let by = in_use_by(api, slug, pr, &branch).await?;
     if !by.is_empty() {
         return Ok(Stays(RemoteHead::InUse { branch, by }));
+    }
+    // Last: a moved or used branch is a reason to keep the local one too, which a protection
+    // rule (a reason to keep only the server's) must not hide.
+    if rule {
+        return Ok(Stays(RemoteHead::RuleProtected { branch, slug: slug.clone() }));
     }
     Ok(Inspected::Deletable(branch))
 }
@@ -468,11 +471,11 @@ async fn new_commits(api: &Api, slug: &RepoSlug, from: &str, to: &str) -> Vec<St
 }
 
 /// The sentence for a [`RemoteHead::RuleProtected`] branch.
-pub fn rule_protected(branch: &str, slug: &RepoSlug) -> String {
-    let repo = support::shell_quote(&slug.to_string()).into_owned();
+pub fn rule_protected(branch: &str, host: &HostKey, slug: &RepoSlug) -> String {
+    let scope = crate::cmd::status_checks::scope_args(host, slug);
     crate::output::table::defang_line(&format!(
         "kept branch {branch} on the server: a branch protection rule covers it, and Gitea will \
-         not delete it; `gea branch protection list -R {repo}` shows the rule"
+         not delete it; `gea branch protection list{scope}` shows the rule"
     ))
 }
 
@@ -489,7 +492,7 @@ pub fn moved(branch: &str, now: &str, commits: &[String]) -> String {
 }
 
 /// Say what [`delete_remote_head`] did, on stderr.
-pub fn note_remote_head(term: &Term, done: &RemoteHead) {
+pub fn note_remote_head(term: &Term, host: &HostKey, done: &RemoteHead) {
     let said = match done {
         RemoteHead::Deleted(branch) => format!("deleted branch {branch}"),
         RemoteHead::AlreadyGone(branch) => format!("branch {branch} was already deleted"),
@@ -502,7 +505,7 @@ pub fn note_remote_head(term: &Term, done: &RemoteHead) {
         RemoteHead::Protected(branch) => {
             format!("kept branch {branch}: it is the base or the default branch")
         }
-        RemoteHead::RuleProtected { branch, slug } => rule_protected(branch, slug),
+        RemoteHead::RuleProtected { branch, slug } => rule_protected(branch, host, slug),
         RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
         RemoteHead::InUse { branch, by } => in_use(branch, by),
     };
