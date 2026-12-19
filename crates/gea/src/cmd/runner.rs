@@ -409,7 +409,7 @@ pub(crate) async fn delete(
     let plan =
         Plan::resolve(targets, async |r: &RunnerRef| runners.resolve(r).await, |r| r.id).await?;
     plan.confirm(yes, |r| {
-        format!("unregister runner {} (id {}) from {}", r.name, r.id, runners.scope)
+        format!("unregister runner {} (id {}) from {}", defang_line(&r.name), r.id, runners.scope)
     })?;
     plan.run(async |r| {
         runners.delete(r.id).await?;

@@ -60,6 +60,6 @@ pub(super) fn delete_prompt(run: &ActionWorkflowRun, slug: &RepoSlug) -> String 
         "delete run {} (#{}, {}) of {slug} and its logs",
         run.id,
         run.run_number,
-        workflow_file(&run.path)
+        crate::output::table::defang_line(workflow_file(&run.path))
     )
 }
