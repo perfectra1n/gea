@@ -34,7 +34,6 @@ use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 use crate::args::YesArg;
 use crate::cmd::support::BodyOpts;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
-use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -242,7 +241,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let query = gitea_client::query::RepoGetWikiPagesQuery::default();
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
+    let take = support::item_cap(globals).unwrap_or(usize::MAX);
     let mut stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query).take(take);
     let mut pages: Vec<WikiPageMetaData> = Vec::new();
     while let Some(item) = stream.next().await {
@@ -270,9 +269,9 @@ pub(crate) fn fill_list(t: &mut Table, pages: &[WikiPageMetaData]) {
         };
         t.row([
             p.title.clone(),
-            porcelain::dash(&short_date(&when)),
-            porcelain::dash(&author),
-            porcelain::dash(&message),
+            support::render::dash(&short_date(&when)),
+            support::render::dash(&author),
+            support::render::dash(&message),
         ]);
     }
 }
@@ -303,7 +302,7 @@ async fn view(
     };
     let content = b64::decode(raw);
     if content.trim().is_empty() {
-        porcelain::note(rt.term(), &format!("{} has no {what} content", page.title));
+        support::note(rt.term(), &format!("{} has no {what} content", page.title));
         return Ok(());
     }
 
@@ -368,10 +367,10 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
         let _ = writeln!(o, "title      {}", page.title);
         let _ = writeln!(o, "repository {slug}");
         let _ = writeln!(o, "revisions  {}", page.commit_count);
-        let _ = writeln!(o, "last       {}", porcelain::dash(&date));
-        let _ = writeln!(o, "author     {}", porcelain::dash(&name));
-        let _ = writeln!(o, "commit     {}", porcelain::dash(&sha));
-        let _ = writeln!(o, "url        {}", porcelain::dash(&page.html_url));
+        let _ = writeln!(o, "last       {}", support::render::dash(&date));
+        let _ = writeln!(o, "author     {}", support::render::dash(&name));
+        let _ = writeln!(o, "commit     {}", support::render::dash(&sha));
+        let _ = writeln!(o, "url        {}", support::render::dash(&page.html_url));
         // The decoded length, not the base64 one: `content_base64.len()` is a third larger and
         // would not match what `gea wiki view Home | wc -c` reports.
         let _ = writeln!(o, "bytes      {}", b64::decode(&page.content_base64).len());
@@ -401,7 +400,7 @@ async fn create(
         }
         (Some(t), _) => {
             let content = args.body.read(rt, "", support::Ext::Markdown)?.ok_or_else(|| {
-                porcelain::usage(
+                support::usage(
                     "a new page needs content; pass -b <text>, -F <file> (or -F - for stdin), \
                      or -e to write it in your editor",
                 )
@@ -409,7 +408,7 @@ async fn create(
             (t.clone(), content)
         }
         (None, false) => {
-            return Err(porcelain::usage(
+            return Err(support::usage(
                 "name the page: `gea wiki create <TITLE>`, or use -e and make the first line of \
                  the buffer the title",
             ));
@@ -437,7 +436,7 @@ async fn edit(
     emit: &mut Emit,
 ) -> Result<()> {
     if !args.body.given() && args.title.is_none() {
-        return Err(porcelain::usage(
+        return Err(support::usage(
             "nothing to change; pass -b/-F/-e for new content or --title to rename the page",
         ));
     }
@@ -480,7 +479,7 @@ async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> 
         .delete_wiki_page(&slug.owner, &slug.name, &wire_name(&args.page))
         .await
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
-    porcelain::note(rt.term(), &format!("Deleted {}", args.page));
+    support::note(rt.term(), &format!("Deleted {}", args.page));
     Ok(())
 }
 
@@ -501,7 +500,7 @@ async fn revisions(
         .await
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
 
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
+    let take = support::item_cap(globals).unwrap_or(usize::MAX);
     let commits: Vec<_> = list.commits.iter().take(take).cloned().collect();
     // The wiki's own `count`, so this is one of the few tables that can honestly say "N of M"
     // rather than only counting what it printed.
@@ -518,9 +517,9 @@ pub(crate) fn fill_revisions(t: &mut Table, commits: &[gitea_model::WikiCommit])
         let author = c.author.as_ref();
         t.row([
             abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned(),
-            porcelain::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
-            porcelain::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
-            porcelain::dash(&first_line(&c.message)),
+            support::render::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
+            support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
+            support::render::dash(&first_line(&c.message)),
         ]);
     }
 }
@@ -549,7 +548,7 @@ fn split_title(buffer: &str) -> Result<(String, String)> {
     let mut lines = buffer.lines();
     let title = lines.next().unwrap_or("").trim().to_owned();
     if title.is_empty() {
-        return Err(porcelain::usage(
+        return Err(support::usage(
             "the editor buffer's first line is the page title, and it was empty; nothing was sent",
         ));
     }
@@ -632,7 +631,7 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
