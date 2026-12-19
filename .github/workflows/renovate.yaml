@@ -13,8 +13,11 @@ name: Renovate
 #     CI would never run on Renovate's PRs;
 #   * the preset pins GitHub Actions by digest, and changing files under
 #     .github/workflows needs the `workflows` permission GITHUB_TOKEN lacks.
-# A fine-grained personal access token for this repository with Contents,
-# Pull requests, Issues and Workflows set to read and write is enough.
+# A fine-grained personal access token scoped to this repository needs:
+#   read and write: Contents, Pull requests, Issues, Workflows, Commit statuses
+#   read:           Dependabot alerts (for vulnerability-driven updates)
+# Without Commit statuses, setting the renovate/* status checks fails with 403
+# and Renovate aborts the whole run.
 
 on:
   schedule:
@@ -35,9 +38,10 @@ on:
   push:
     branches:
       - main
+    # Only the config: a run triggered by this file changing would follow every
+    # Renovate self-update straight back into another run.
     paths:
       - .renovaterc.json5
-      - .github/workflows/renovate.yaml
 
 # One run at a time: two overlapping runs would race on the same branches.
 concurrency:

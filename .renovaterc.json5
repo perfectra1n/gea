@@ -8,7 +8,17 @@
   // platform states the cross-org dependency instead of leaving it to be inferred.
   // Renovate runs from .github/workflows/renovate.yaml on a schedule, with a token in
   // the RENOVATE_TOKEN secret; see that file for why it is not the hosted Mend app.
-  extends: ["github>home-operations/renovate-config"],
+  // Pinned to a release tag, so a change to the shared preset reaches this repo as a
+  // reviewed Renovate PR, not silently on the next run. (This line used to name
+  // `home-operations/renovate-config`, which does not exist; the preset repo is
+  // `renovate-presets`.)
+  extends: ["github>home-operations/renovate-presets#12.0.0"],
+
+  // The preset sets `:automergeBranch`, which pushes updates to renovate/* branches
+  // without a PR. ci.yaml runs only on pull requests and pushes to main, so those
+  // branches would never be checked. A PR gets the full CI run, and automerge then
+  // waits for it.
+  automergeType: "pr",
 
   customManagers: [
     {
@@ -29,6 +39,34 @@
   ],
 
   packageRules: [
+    {
+      // The preset commits patch and digest bumps as `fix` and minors as `feat`, and
+      // release-please treats both as releasable. Only dependencies compiled into the
+      // shipped binary should cut a release; everything else (CI actions, mise tools,
+      // the Renovate runner) is a chore.
+      description: "Only bumps that change the shipped binary are releasable",
+      matchManagers: ["github-actions", "mise", "regex", "custom.regex"],
+      semanticCommitType: "chore",
+    },
+    {
+      description: "Cargo dependencies change the shipped binary: one weekly release-worthy batch",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch", "lockFileMaintenance"],
+      groupName: "Cargo dependencies",
+      groupSlug: "cargo-deps",
+      semanticCommitType: "fix",
+      semanticCommitScope: "deps",
+      schedule: ["before 6am on monday"],
+    },
+    {
+      // Renovate releases several times a day; pinning its version exactly would
+      // otherwise land a commit on main every run.
+      description: "Renovate itself: once a week",
+      matchPackageNames: ["renovatebot/github-action", "ghcr.io/renovatebot/renovate", "renovate"],
+      groupName: "Renovate",
+      groupSlug: "renovate",
+      schedule: ["before 6am on monday"],
+    },
     {
       description: "Auto-merge non-major updates, but only after every CI check passes",
       matchUpdateTypes: ["minor", "patch", "digest", "lockFileMaintenance"],
