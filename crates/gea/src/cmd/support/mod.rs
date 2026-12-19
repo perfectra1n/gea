@@ -67,9 +67,7 @@ pub use editor::{
     BodyOpts, TitleBody, edit, editor_seed, read_flagged, read_source, split_editor_text,
 };
 pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
-pub use interact::{
-    can_prompt, confirm_action, confirm_question, confirm_runtime, confirm_term, may_prompt,
-};
+pub use interact::{Action, can_prompt, confirm, may_prompt};
 pub use page::{
     DEFAULT_LIMIT, Window, banner, drain, item_cap, limit, plural_s, total_if_truncated,
     truncation_banner,

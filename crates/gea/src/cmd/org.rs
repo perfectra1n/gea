@@ -322,10 +322,12 @@ fn merge_edit(args: &EditArgs, current: &Organization) -> EditOrgOption {
 }
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the organization {} and every repository in it", args.org),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "delete the organization {} and every repository in it",
+            args.org
+        )),
     )?;
     api.org().delete(&args.org).await?;
     support::note(rt.term(), &format!("deleted {}", args.org));
@@ -393,10 +395,12 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
 }
 
 async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Result<()> {
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("remove {} from {} (and from every team in it)", args.user, args.org),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!(
+            "remove {} from {} (and from every team in it)",
+            args.user, args.org
+        )),
     )?;
     api.org().delete_member(&args.org, &args.user).await?;
     support::note(rt.term(), &format!("removed {} from {}", args.user, args.org));

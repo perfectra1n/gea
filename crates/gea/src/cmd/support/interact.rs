@@ -27,6 +27,7 @@ use gitea_core::config::{Config, Prompt};
 use gitea_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
+use crate::args::YesArg;
 use crate::runtime::Runtime;
 
 /// Whether this invocation may ask a question, and if not, why not.
@@ -202,65 +203,57 @@ pub fn prompt_error(needed: Needed<'_>, e: inquire::InquireError) -> Error {
     }
 }
 
-/// The core confirmation.
+/// What a confirmation names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action<'a> {
+    /// A fragment, `"delete webhook 4"`: the question mark and the refusal sentence are supplied
+    /// here. Five waves each wrote their own wording for that refusal — "is destructive",
+    /// "cannot be undone", "pass --yes to confirm it non-interactively" — and a tool that phrases
+    /// the same refusal five ways reads like five tools.
+    Fragment(&'a str),
+    /// A whole question, `"Log ada out of git.example.org?"`, asked as written.
+    Question(&'a str),
+}
+
+impl Action<'_> {
+    fn question(self) -> String {
+        match self {
+            Self::Fragment(action) => format!("{action}?"),
+            Self::Question(question) => question.to_owned(),
+        }
+    }
+
+    /// The usage error's message when there is nobody to ask. It must **name `--yes`**: "this is
+    /// destructive" with no way forward sends the reader to the manual.
+    fn refusal(self) -> String {
+        match self {
+            Self::Fragment(action) => format!("{action} is destructive; pass --yes to confirm"),
+            Self::Question(question) => format!("{question} Pass --yes to confirm."),
+        }
+    }
+}
+
+/// The one confirmation, for every destructive command.
 ///
-/// `yes` skips it. When there is nobody to ask, `refusal` is returned as a usage error — it must
-/// **name `--yes`**, because "this is destructive" with no way forward sends the reader to the
-/// manual. Answering "no" is [`ErrorKind::Cancelled`], not an error about the action.
-///
-/// `may_prompt` is passed in rather than computed: the callers hold four different things that
-/// can answer the question (a `Term`, a `Config`, a `Runtime`, a command context), and threading
-/// any one of them through here would make the rest reach for it artificially.
+/// `--yes` skips it. When there is nobody to ask — `--no-input`, `GEA_PROMPT_DISABLED`,
+/// `prompt = "disabled"` for the host, or no terminal on stdin and stdout — it is a usage error
+/// naming `--yes`. Answering "no" (or Ctrl-C) is [`ErrorKind::Cancelled`], not an error about
+/// the action.
 ///
 /// A dry run is answered yes without asking: nothing it confirms will be sent, and the point of
 /// the preview is to show the request the confirmation guards.
-pub fn confirm(may_prompt: bool, yes: bool, question: &str, refusal: String) -> Result<()> {
-    if yes || crate::session::previews_writes() {
+pub fn confirm(yes: YesArg, action: Action<'_>) -> Result<()> {
+    if yes.given() || crate::session::previews_writes() {
         return Ok(());
     }
-    // The caller's gate and the process-wide one: a caller that computed `may_prompt` from a
-    // terminal description alone cannot make this ask under `--no-input`.
-    if !may_prompt || !prompting(None).allowed() {
-        return Err(usage(refusal));
+    if !prompting(None).allowed() {
+        return Err(usage(action.refusal()));
     }
-    let answered =
-        prompted(CONFIRMATION, inquire::Confirm::new(question).with_default(false).prompt())?;
+    let answered = prompted(
+        CONFIRMATION,
+        inquire::Confirm::new(&action.question()).with_default(false).prompt(),
+    )?;
     if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
-}
-
-/// Confirm something named as a **fragment**: `"delete webhook 4"`, `"purge ada"`.
-///
-/// The question mark and the refusal sentence are supplied here, which is the whole reason this
-/// exists separately from [`confirm_question`]. Five waves each wrote their own wording for this
-/// — "is destructive", "cannot be undone", "pass --yes to confirm it non-interactively" — and a
-/// tool that phrases the same refusal five ways reads like five tools.
-pub fn confirm_action(may_prompt: bool, yes: bool, action: &str) -> Result<()> {
-    confirm(
-        may_prompt,
-        yes,
-        &format!("{action}?"),
-        format!("{action} is destructive; pass --yes to confirm"),
-    )
-}
-
-/// Confirm something already phrased as a **whole question**: `"Log ada out of git.example.org?"`.
-pub fn confirm_question(may_prompt: bool, yes: bool, question: &str) -> Result<()> {
-    confirm(may_prompt, yes, question, format!("{question} Pass --yes to confirm."))
-}
-
-/// [`confirm_action`] for a command that has only a terminal description to hand.
-///
-/// The gate is [`may_prompt`] **and** a real output terminal: the wave this came from checked
-/// only `term.tty`, which meant `gea webhook delete 4 < /dev/null` on a TTY-allocating CI runner
-/// would sit on a prompt nobody could answer — the exact failure the conventions' two-stream rule
-/// exists to prevent.
-pub fn confirm_term(term: &crate::output::Term, yes: bool, action: &str) -> Result<()> {
-    confirm_action(term.tty && may_prompt(), yes, action)
-}
-
-/// [`confirm_action`] for a command that has a [`Runtime`].
-pub fn confirm_runtime(rt: &Runtime, yes: bool, action: &str) -> Result<()> {
-    confirm_action(can_prompt(rt), yes, action)
 }
 
 /// Refuse to ask when prompting is off, naming why — the backstop behind every asking helper
@@ -481,11 +474,11 @@ fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<
 /// A `y/N` prompt is muscle memory and gets a reflexive `y`; typing `owner/name` cannot be done
 /// by reflex. Same rules as [`confirm`]: `--yes` and a dry run skip it, and with nobody to ask
 /// `refusal` is the usage error.
-pub fn confirm_typed(may_prompt: bool, yes: bool, expected: &str, refusal: String) -> Result<()> {
-    if yes || crate::session::previews_writes() {
+pub fn confirm_typed(yes: YesArg, expected: &str, refusal: String) -> Result<()> {
+    if yes.given() || crate::session::previews_writes() {
         return Ok(());
     }
-    if !may_prompt || !prompting(None).allowed() {
+    if !prompting(None).allowed() {
         return Err(usage(refusal));
     }
     let typed = ask(CONFIRMATION, &format!("Type {expected} to confirm"), None)?;
@@ -644,18 +637,18 @@ mod tests {
     /// refusal has to name `--yes` rather than wait for a keystroke nobody will type.
     #[test]
     fn a_destructive_action_with_nobody_to_ask_names_the_flag_instead_of_prompting() {
-        let e = confirm_action(false, false, "delete webhook 4").unwrap_err();
+        let no = YesArg::default();
+        let e = confirm(no, Action::Fragment("delete webhook 4")).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--yes"), "{e}");
         assert!(e.to_string().contains("delete webhook 4"), "{e}");
 
-        let e = confirm_question(false, false, "Log ada out of git.example.org?").unwrap_err();
+        let e = confirm(no, Action::Question("Log ada out of git.example.org?")).unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("--yes"), "{e}");
+        assert_eq!(e.to_string(), "Log ada out of git.example.org? Pass --yes to confirm.");
 
         // `--yes` never prompts, whatever the gate says.
-        assert!(confirm_action(false, true, "delete webhook 4").is_ok());
-        assert!(confirm_action(true, true, "delete webhook 4").is_ok());
+        assert!(confirm(YesArg { yes: true }, Action::Fragment("delete webhook 4")).is_ok());
     }
 
     /// Bug this prevents: `prompt = "disabled"` for a host being honoured by the commands that
@@ -670,8 +663,7 @@ mod tests {
         crate::session::begin(&crate::global::GlobalOpts::default());
         crate::session::adopt_host_prompt(config.prompt(Some("git.example.org")));
         let gate = prompting(None);
-        let term = crate::output::Term { tty: true, ..crate::output::Term::piped() };
-        let e = confirm_term(&term, false, "delete webhook 4").unwrap_err();
+        let e = confirm(YesArg::default(), Action::Fragment("delete webhook 4")).unwrap_err();
         crate::session::begin(&crate::global::GlobalOpts::default());
         assert_eq!(gate, Prompting::Disabled(Why::Config));
         assert!(e.to_string().contains("--yes"), "{e}");
@@ -855,8 +847,8 @@ mod tests {
             ("select", select(n, "q", &two).map(drop)),
             ("choose", choose(true, "q", "--x", two.clone()).map(drop)),
             ("ask_yes_no", ask_yes_no(n, "q").map(drop)),
-            ("confirm", confirm(true, false, "q", "pass --yes".into())),
-            ("confirm_typed", confirm_typed(true, false, "o/r", "pass --yes".into())),
+            ("confirm", confirm(YesArg::default(), Action::Question("q"))),
+            ("confirm_typed", confirm_typed(YesArg::default(), "o/r", "pass --yes".into())),
             (
                 "edit_text",
                 edit_text(&super::super::editor::Editor::plain("true"), "", "md").map(drop),
@@ -964,12 +956,9 @@ mod tests {
         use crate::global::GlobalOpts;
         crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
         assert_eq!(prompting(None), Prompting::Disabled(Why::NoInput));
-        assert!(confirm_action(false, false, "delete webhook 4").is_err());
-
-        // A caller that believed it could prompt is still refused, with the `--yes` advice.
-        let e = confirm_action(true, false, "delete webhook 4").unwrap_err();
+        let e = confirm(YesArg::default(), Action::Fragment("delete webhook 4")).unwrap_err();
         assert!(e.to_string().contains("--yes"), "{e}");
-        assert!(confirm_typed(true, false, "o/r", "pass --yes".into()).is_err());
+        assert!(confirm_typed(YesArg::default(), "o/r", "pass --yes".into()).is_err());
         let refused = ask(Needed::Flag("--title"), "Title", None).unwrap_err().to_string();
         assert!(refused.contains("--no-input") && refused.contains("--title"), "{refused}");
         assert!(
@@ -991,8 +980,8 @@ mod tests {
         });
         assert_ne!(prompting(None), Prompting::Disabled(Why::DryRun));
         crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
-        assert!(confirm_action(false, false, "delete webhook 4").is_ok());
-        assert!(confirm_typed(false, false, "o/r", "pass --yes".into()).is_ok());
+        assert!(confirm(YesArg::default(), Action::Fragment("delete webhook 4")).is_ok());
+        assert!(confirm_typed(YesArg::default(), "o/r", "pass --yes".into()).is_ok());
 
         crate::session::begin(&GlobalOpts::default());
     }

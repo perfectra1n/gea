@@ -93,10 +93,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
                     known.join(", ")
                 )));
             }
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!("run the scheduled task {} on this instance now", a.task),
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
+                    "run the scheduled task {} on this instance now",
+                    a.task
+                )),
             )?;
             api.admin().cron_run(&a.task).await?;
             emit.done(&format!("queued {}. Check the server log for the result.", a.task));

@@ -148,10 +148,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Set(a) => {
                 if names.is_empty() {
-                    support::confirm_term(
-                        emit.term(),
-                        a.yes.given(),
-                        &format!("remove every topic from {slug}"),
+                    support::confirm(
+                        a.yes,
+                        support::Action::Fragment(&format!("remove every topic from {slug}")),
                     )?;
                 }
                 let body = RepoTopicOptions { topics: Some(names.clone()) };
