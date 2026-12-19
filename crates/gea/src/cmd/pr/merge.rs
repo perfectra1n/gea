@@ -28,16 +28,15 @@
 
 use clap::Args as ClapArgs;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
+use super::cleanup::prune_local;
 use super::common;
 use crate::args::{PrSelector, known_enum};
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
-use crate::output::Term;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -579,93 +578,9 @@ pub(crate) fn style_of(args: &Args) -> MergeStyle {
     .unwrap_or_default()
 }
 
-/// After a merge with `-d`, tidy up locally too.
-///
-/// Best-effort: the branch is already gone on the server, and failing the command because a
-/// local checkout could not be switched away from would be reporting a failure for something
-/// that succeeded. An AGit pull request has no head branch at all, so there is nothing to do.
-///
-/// The local branch is force-deleted (`-D`, since a squash or rebase leaves it "unmerged" as far
-/// as git can tell) only when its tip is the pull request's head commit or an ancestor of it —
-/// that is, when everything on it reached the server. The head commit is fetched from `remote`
-/// (as `refs/pull/<n>/head`) when this clone does not have it. Commits made locally and never
-/// pushed keep the branch, with a warning; so does a head commit that cannot be had to compare
-/// against, with a warning that says so instead. Nothing is switched or deleted in either case.
-fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Option<&str>) {
-    let pr = &found.pr;
-    // Only a head branch in this repository has a local namesake worth pruning. For a fork's
-    // pull request (or AGit's, which has no branch), a local branch of the same name — `main`,
-    // say — is somebody else's work that merely shares the name.
-    if !common::head_in_repo(&found.slug, pr) {
-        return;
-    }
-    let Some(head) = pr.head.as_ref() else { return };
-    let branch = head.r#ref.as_str();
-    let local = format!("refs/heads/{branch}");
-    if !git.rev_exists(&local).unwrap_or(false) {
-        return;
-    }
-    // Not a clone of this repository at all (no remote points at it) and without the head
-    // commit: there is nothing to compare against, and the same-named branch here is most likely
-    // unrelated. Leave it, and say nothing — advising `git branch -D` would be advising a guess.
-    if remote.is_none() && !head_commit_available(git, pr, None) {
-        return;
-    }
-    if !head_commit_available(git, pr, remote) {
-        support::warn(&format!(
-            "warning: kept local branch {branch}: could not fetch the pull request's head commit \
-             to check it against; delete it with `git branch -D {branch}` if nothing on it is \
-             unpushed"
-        ));
-        return;
-    }
-    if !git.is_ancestor(&local, &head.sha).unwrap_or(false) {
-        support::warn(&format!(
-            "warning: kept local branch {branch}: it has commits that are not in the merged pull \
-             request; delete it with `git branch -D {branch}` once they are safe"
-        ));
-        return;
-    }
-
-    if git.current_branch().ok().flatten().as_deref() == Some(branch) {
-        // Switching away first, because git refuses to delete the branch you are on — and the base
-        // branch is where the user wants to be after a merge anyway.
-        let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
-        let switched =
-            !base.is_empty() && git.try_checkout(&Checkout::Rev(base.clone())).unwrap_or(false);
-        if switched {
-            support::note(term, &format!("switched to {base}"));
-        } else {
-            support::note(
-                term,
-                &format!("you are on {branch}, which was merged; switch away to delete it locally"),
-            );
-            return;
-        }
-    }
-    if git.delete_branch(branch, true).unwrap_or(false) {
-        support::note(term, &format!("deleted local branch {branch}"));
-    }
-}
-
-/// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
-/// it is not. `<sha>^{commit}` rather than the bare id, because `rev-parse --verify` accepts any
-/// well-formed full id without looking for the object.
-fn head_commit_available(git: &dyn GitCtx, pr: &PullRequest, remote: Option<&str>) -> bool {
-    let Some(sha) = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let present = || git.rev_exists(&format!("{sha}^{{commit}}")).unwrap_or(false);
-    if present() {
-        return true;
-    }
-    let Some(remote) = remote else { return false };
-    let pull_ref = format!("refs/pull/{}/head", pr.number.get());
-    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref).quiet()).is_ok() && present()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::cleanup::head_commit_available;
     use std::sync::Arc;
 
     use gitea_core::ErrorKind;

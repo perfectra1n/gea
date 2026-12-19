@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use crate::error::Result;
 
 use super::spec::{CommitMessage, GitIo, GitOutput};
-use super::{GitCtx, Remote};
+use super::{GitCtx, LocalBranch, Remote};
 
 /// One recorded `git` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +65,7 @@ pub struct FakeGit {
     ff_only_succeeds: bool,
     /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
     in_the_way: Vec<String>,
+    branches: RefCell<Vec<LocalBranch>>,
 
     // ---- what an unrecognised invocation returns
     responses: RefCell<VecDeque<GitOutput>>,
@@ -215,6 +216,18 @@ impl FakeGit {
         )
     }
 
+    /// A local branch at `tip`, tracking `remote` if given, for `git for-each-ref refs/heads`.
+    /// `git branch -D` removes it again.
+    #[must_use]
+    pub fn with_local_branch(self, name: &str, tip: &str, remote: Option<&str>) -> Self {
+        self.branches.borrow_mut().push(LocalBranch {
+            name: name.to_owned(),
+            tip: tip.to_owned(),
+            remote: remote.map(str::to_owned),
+        });
+        self
+    }
+
     /// Make `git merge --ff-only` refuse, as it does on a diverged branch.
     #[must_use]
     pub fn with_diverged_branch(mut self) -> Self {
@@ -310,6 +323,26 @@ impl GitCtx for FakeGit {
             }
             ["checkout", "--no-overwrite-ignore", ..] if !self.in_the_way.is_empty() => {
                 return Ok(self.refused("checkout"));
+            }
+
+            ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {
+                let lines: Vec<String> = self
+                    .branches
+                    .borrow()
+                    .iter()
+                    .map(|b| {
+                        format!("{}\0{}\0{}", b.name, b.tip, b.remote.clone().unwrap_or_default())
+                    })
+                    .collect();
+                return Ok(GitOutput::success().with_stdout(lines.join("\n")));
+            }
+            ["branch", "-D" | "-d", name] => {
+                self.branches.borrow_mut().retain(|b| b.name != *name);
+                return Ok(self
+                    .responses
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(GitOutput::success));
             }
             ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
                 if !self.in_the_way.is_empty() {

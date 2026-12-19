@@ -456,3 +456,17 @@ fn files_in_the_way_reads_gits_refusal() {
     let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
     assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
 }
+
+/// `pr clean` and `pr list --local` read every local branch with its tip and upstream remote.
+#[test]
+fn local_branches_lists_name_tip_and_remote() {
+    let git = FakeGit::repo()
+        .with_local_branch("main", "aaa", Some("origin"))
+        .with_local_branch("topic", "bbb", None);
+    let branches = git.local_branches().unwrap();
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0].remote.as_deref(), Some("origin"));
+    assert_eq!((branches[1].name.as_str(), branches[1].tip.as_str()), ("topic", "bbb"));
+    assert_eq!(branches[1].remote, None);
+    assert!(git.actions()[0].line().starts_with("for-each-ref --format="));
+}
