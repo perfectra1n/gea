@@ -343,7 +343,7 @@ fn no_runs_message(
 
 async fn status(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &StatusArgs,
@@ -366,7 +366,7 @@ async fn status(
 #[allow(clippy::too_many_arguments, reason = "the status view needs every one of them")]
 pub(crate) async fn report(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     resolved: &Resolved,
@@ -394,7 +394,7 @@ pub(crate) async fn report(
 
 async fn rerun(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &RerunArgs,

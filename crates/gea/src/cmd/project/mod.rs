@@ -365,7 +365,7 @@ async fn dispatch(
     globals: &GlobalOpts,
     api: &Api,
     args: &Args,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     match &args.cmd {
         Cmd::List(a) => cmd_list(rt, globals, api, a, emit).await,
@@ -389,7 +389,7 @@ async fn cmd_list(
     globals: &GlobalOpts,
     api: &Api,
     a: &ListArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
     let boards = ops::list(api, &scope, a.state).await?;
@@ -400,7 +400,7 @@ async fn cmd_list(
 ///
 /// One document rather than a counted list: an empty board list is the bare header, with no
 /// note, as it always was.
-fn write_boards(emit: &mut Emit<'_>, boards: &[ProjectRef]) -> Result<()> {
+fn write_boards(emit: &mut Emit, boards: &[ProjectRef]) -> Result<()> {
     emit.one(boards, |table| {
         table.headers(["TITLE", "STATE", "ID"]);
         for b in boards {
@@ -418,7 +418,7 @@ async fn cmd_view(
     globals: &GlobalOpts,
     api: &Api,
     a: &ViewArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
     let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
@@ -433,7 +433,7 @@ async fn cmd_view(
 }
 
 /// `project view`'s output: one board's columns and cards, as a table or as machine output.
-fn write_board(emit: &mut Emit<'_>, board: &Board) -> Result<()> {
+fn write_board(emit: &mut Emit, board: &Board) -> Result<()> {
     emit.one(board, |table| {
         table.headers(["COLUMN", "ISSUE", "TITLE"]);
         for column in &board.columns {
@@ -456,7 +456,7 @@ async fn set_state(
     a: &NameArgs,
     closed: bool,
     said: &str,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
     let found = ops::find(api, &scope, &a.title, a.id).await?;
@@ -469,7 +469,7 @@ async fn cmd_delete(
     globals: &GlobalOpts,
     api: &Api,
     a: &DeleteArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
     let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
@@ -503,7 +503,7 @@ async fn cmd_column(
     globals: &GlobalOpts,
     api: &Api,
     c: &ColumnCmd,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     match c {
         ColumnCmd::Add(a) => {
@@ -567,7 +567,7 @@ async fn cmd_card(
     globals: &GlobalOpts,
     api: &Api,
     c: &CardCmd,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     match c {
         CardCmd::Add(a) => {
@@ -733,19 +733,12 @@ mod tests {
     /// error, which the binary treats as success like every other listing.
     #[test]
     fn a_closed_pipe_is_an_io_error_not_a_usage_error() {
-        use std::io::Write;
-        struct Closed;
-        impl Write for Closed {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let globals = GlobalOpts::default();
-        let mut closed = Closed;
-        let mut emit = Emit::new(&globals, None, &Term::piped(), &mut closed).expect("no flags");
+        let Prepared::Ready(emit) =
+            Emit::prepare(&GlobalOpts::default(), FieldTable::Ignored).expect("no flags")
+        else {
+            panic!("no --json, nothing to list")
+        };
+        let mut emit = emit.bind(&Term::piped()).to(crate::cmd::support::Sink::ClosedPipe);
         let err = write_boards(&mut emit, &boards()).unwrap_err();
         assert!(crate::exit::is_broken_pipe(&err), "{:?}", err.kind());
         let err = write_board(&mut emit, &board()).unwrap_err();

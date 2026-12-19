@@ -341,12 +341,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // --------------------------------------------------------------------------------- the calls
 
-async fn list(
-    api: &Api,
-    target: &OwnerScope,
-    globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
     let cap = support::item_cap(globals);
     let (hooks, total) = if globals.paginate {
         let hooks = match target {
@@ -433,7 +428,7 @@ async fn create(
     target: &OwnerScope,
     args: &Create,
     mut config: BTreeMap<String, String>,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     // `-f url=…` loses to `--url`, and both are recorded in the same map, because the server
     // reads exactly one `url` key and silently ignoring the flag would be worse.
@@ -484,7 +479,7 @@ async fn edit(
     auth: AuthChoice,
     ask: impl FnOnce() -> Result<EditAuthorization>,
     config: BTreeMap<String, String>,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let current = get(api, target, args.id).await?;
     let auth = match auth {
