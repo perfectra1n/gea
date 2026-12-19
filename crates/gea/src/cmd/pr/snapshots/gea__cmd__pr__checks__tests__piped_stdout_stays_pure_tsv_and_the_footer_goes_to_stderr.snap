@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/pr/checks.rs
+assertion_line: 755
 expression: "format!(\"== stdout\\n{out}== stderr\\n{err}\")"
 ---
 == stdout
@@ -8,4 +9,4 @@ ci / test	failure		/them/proj/actions/runs/6442/jobs/64421
 lint	pending		https://ci.example.org/lint
 == stderr
 1 passed, 1 failed, 1 pending, 0 skipped
-next: gea ci logs 42
+next: gea ci logs 42 --host gitea.example.org

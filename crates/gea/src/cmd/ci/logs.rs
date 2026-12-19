@@ -121,8 +121,8 @@ fn describe(p: &Picked<'_>) -> String {
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
 ///
-/// The `gea run view` it names carries `-R repo` when [`repo_flag`](super::repo_flag) gives one, so it runs as
-/// printed from wherever the user is.
+/// The `gea run view` it names always carries `--host` and carries `-R repo` when
+/// [`repo_flag`](super::repo_flag) gives one, so it runs as printed from wherever the user is.
 pub(super) fn nothing_to_print(
     resolved: &Resolved,
     selected: &[&ActionWorkflowRun],
@@ -135,7 +135,11 @@ pub(super) fn nothing_to_print(
         format!("the runs for {sha} have no jobs yet")
     } else if let Some(r) = selected.iter().find(|r| r.verdict().fails()) {
         let (workflow, id) = (workflow_file(&r.path), r.id);
-        let view = format!("gea run view {id}{}", gitea_core::error::render::repo_args(repo));
+        let view = gitea_core::error::render::command(
+            &format!("run view {id}"),
+            Some(&resolved.host.to_string()),
+            repo.map(|r| &r.slug),
+        );
         match r.verdict() {
             Verdict::Unreadable => format!(
                 "{workflow} (run {id}) {}, and no job in it failed; `{view}` shows why",

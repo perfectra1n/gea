@@ -200,10 +200,17 @@ pub struct RepoContext {
 
 impl RepoContext {
     /// This repository as a follow-up command names it: `--host <saved name> -R owner/name`
-    /// through [`repo_args`](crate::error::render::repo_args), so the advice reaches this
+    /// through [`command`](crate::error::render::command), so the advice reaches this
     /// instance from wherever it is pasted.
     pub fn repo_ref(&self) -> RepoRef {
         RepoRef { host: Some(self.host.to_string()), slug: self.slug.clone() }
+    }
+
+    /// `gea <words> --host <saved name> -R owner/name`: a command a hint names next for this
+    /// repository, through [`command`](crate::error::render::command), so it reaches this
+    /// repository on this instance from wherever it is pasted.
+    pub fn command(&self, words: &str) -> String {
+        crate::error::render::command(words, Some(&self.host.to_string()), Some(&self.slug))
     }
 }
 

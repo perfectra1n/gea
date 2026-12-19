@@ -306,7 +306,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     // yet" and sends the user looking for a workflow bug that is not there.
     if runs.is_empty() {
         warn_if_actions_disabled(rt, api, slug).await;
-        if let Some(note) = empty_branch_note(args) {
+        if let Some(note) = empty_branch_note(args, here(rt, globals)?) {
             support::note(rt.term(), &note);
         }
     }
@@ -347,9 +347,10 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 /// Gitea records no `head_branch` on a `pull_request` run — the branch filter compares against
 /// that empty field, so a branch whose only CI is its pull request's lists nothing, and reads as
 /// "CI never ran". `gea ci` finds those runs by commit instead, so the note names it.
-fn empty_branch_note(args: &ListArgs) -> Option<String> {
+fn empty_branch_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
     args.branch.as_ref().map(|b| {
-        format!("pull_request runs carry no branch on Gitea; `gea ci {b}` finds them by commit")
+        let ci = here.command(&format!("ci {}", gitea_core::dry_run::shell_word(b)));
+        format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
     })
 }
 
@@ -479,8 +480,10 @@ fn exit_status(
         Verdict::Pending => {
             return Err(support::usage(format!(
                 "run {} has not finished yet (status {}); --exit-status reports a conclusion, \
-                 so either wait for it with `gea run watch {} --exit-status` or drop the flag",
-                run.id, run.status, run.id
+                 so either wait for it with `{} --exit-status` or drop the flag",
+                run.id,
+                run.status,
+                here.command(&format!("run watch {}", run.id))
             )));
         }
         Verdict::Unreadable => {
@@ -504,11 +507,10 @@ fn exit_status(
 // -------------------------------------------------------------------------- rerun / delete
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let (run, what) = rerun_run(api, here(rt, globals)?, args).await?;
-    support::note(
-        rt.term(),
-        &format!("requested a rerun of {what}; follow it with `gea run watch {run}`"),
-    );
+    let here = here(rt, globals)?;
+    let (run, what) = rerun_run(api, here, args).await?;
+    let watch = here.command(&format!("run watch {run}"));
+    support::note(rt.term(), &format!("requested a rerun of {what}; follow it with `{watch}`"));
     Ok(())
 }
 
@@ -663,9 +665,12 @@ pub(crate) async fn print_logs(
             (None, true) => "no job in this run failed".to_owned(),
             (None, false) => "this run has no jobs yet".to_owned(),
         };
-        return Err(support::usage(format!(
-            "{why}; `gea run jobs {run}` lists the jobs and their ids"
-        )));
+        let list = gitea_core::error::render::command(
+            &format!("run jobs {run}"),
+            Some(&rt.host().to_string()),
+            Some(slug),
+        );
+        return Err(support::usage(format!("{why}; `{list}` lists the jobs and their ids")));
     }
 
     let logs = fetch_logs(api, slug, &wanted).await?;
@@ -1763,10 +1768,10 @@ mod tests {
     #[test]
     fn an_empty_branch_listing_points_at_gea_ci() {
         let args = ListArgs { branch: Some("feature".into()), ..no_filters() };
-        let note = empty_branch_note(&args).unwrap();
+        let note = empty_branch_note(&args, &here()).unwrap();
         assert!(note.contains("pull_request runs carry no branch"), "{note}");
-        assert!(note.contains("`gea ci feature`"), "{note}");
-        assert_eq!(empty_branch_note(&no_filters()), None);
+        assert!(note.contains("`gea ci feature --host git.example.org -R o/r`"), "{note}");
+        assert_eq!(empty_branch_note(&no_filters(), &here()), None);
     }
 
     /// Run 6442 is gone; the run *numbered* 6442 is some other run (id 9001).

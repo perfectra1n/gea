@@ -905,7 +905,7 @@ pub enum ErrorKind {
     /// variant that shares an exit code with another.
     ChecksPending {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
-        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
@@ -926,7 +926,7 @@ pub enum ErrorKind {
     /// than from a `std::process::exit` that no unit test can observe.
     ChecksFailed {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
-        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
@@ -936,7 +936,7 @@ pub enum ErrorKind {
     /// An Actions run finished, unsuccessfully.
     RunFailed {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
-        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// The run id as the user would pass it back to `gea run view`.
         run: String,
@@ -956,7 +956,7 @@ pub enum ErrorKind {
     /// every one has a run id and a log `gea` can print.
     CiFailed {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
-        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here",
         /// the branch of the current checkout, and the advice then omits the positional.
@@ -972,7 +972,7 @@ pub enum ErrorKind {
     /// reason — see [`ErrorKind::exit_code`].
     CiPending {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
-        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,
@@ -995,7 +995,7 @@ pub enum ErrorKind {
     /// every listing's is. Gating belongs to `gea ci watch`.
     CiNoRuns {
         /// The repository the advice names, as `--host <saved name> -R owner/name`
-        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
         repo: Option<RepoRef>,
         /// What the user asked about, as `gea ci` would accept it back; `None` means "here".
         target: Option<String>,

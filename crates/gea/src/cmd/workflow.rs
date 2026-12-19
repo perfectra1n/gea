@@ -36,6 +36,7 @@ use std::collections::BTreeMap;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ContentsResponse;
@@ -265,7 +266,10 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!("yes: `gea workflow run {}`", entry.name)
+                format!(
+                    "yes: `{}`",
+                    rt.repo(globals)?.command(&format!("workflow run {}", shell_word(&entry.name)))
+                )
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -340,7 +344,10 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
             ("ref".to_owned(), git_ref),
             ("run".to_owned(), started.workflow_run_id.to_string()),
             ("url".to_owned(), started.html_url.clone()),
-            ("next".to_owned(), format!("gea run watch {}", started.workflow_run_id)),
+            (
+                "next".to_owned(),
+                rt.repo(globals)?.command(&format!("run watch {}", started.workflow_run_id)),
+            ),
         ],
     )
 }

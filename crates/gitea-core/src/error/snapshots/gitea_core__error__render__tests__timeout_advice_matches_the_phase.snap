@@ -1,5 +1,6 @@
 ---
 source: crates/gitea-core/src/error/render.rs
+assertion_line: 3165
 expression: report
 ---
 == Connect
@@ -12,7 +13,7 @@ error: timed out waiting for git.example.org
 
 what to do:
   the request timed out during the phase shown above.
-  1. gea api version  (check server availability)
+  1. gea api version --host git.example.org  (check server availability)
   2. check the server status before retrying a long-running operation
   note: the connection never opened, so nothing was sent. Retrying is
         safe.
@@ -26,7 +27,7 @@ error: timed out waiting for git.example.org
 
 what to do:
   the request timed out during the phase shown above.
-  1. gea api version  (check server availability)
+  1. gea api version --host git.example.org  (check server availability)
   2. check the server status before retrying a long-running operation
   note: the request was sent, so a write may have completed. Read-only
         requests are safe to retry.
@@ -40,7 +41,7 @@ error: timed out waiting for git.example.org
 
 what to do:
   the request timed out during the phase shown above.
-  1. gea api version  (check server availability)
+  1. gea api version --host git.example.org  (check server availability)
   2. check the server status before retrying a long-running operation
   note: the response had started. Check the result before retrying a
         write.

@@ -210,15 +210,21 @@ fn selection_hides_superseded_runs_unless_all_and_filters_by_workflow_file() {
 #[test]
 fn hints_name_the_target_and_carry_an_explicit_repo() {
     let g = GlobalOpts::default();
-    assert_eq!(hint("logs", &resolved(Some("2626")), &g), "gea ci logs 2626");
-    assert_eq!(hint("watch", &resolved(None), &g), "gea ci watch");
+    assert_eq!(
+        hint("logs", &resolved(Some("2626")), &g),
+        "gea ci logs 2626 --host git.example.org"
+    );
+    assert_eq!(hint("watch", &resolved(None), &g), "gea ci watch --host git.example.org");
     let g = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
     assert_eq!(
         hint("logs", &resolved(Some("main")), &g),
         "gea ci logs main --host git.example.org -R o/r"
     );
     let url = "https://git.example.org/o/r/pulls/7";
-    assert_eq!(hint("logs", &resolved(Some(url)), &g), format!("gea ci logs {url}"));
+    assert_eq!(
+        hint("logs", &resolved(Some(url)), &g),
+        format!("gea ci logs {url} --host git.example.org")
+    );
 }
 
 /// Bug this prevents: a host saved, by hand, under a name written as a URL with a token in it,
@@ -266,8 +272,13 @@ fn a_carried_repo_always_names_its_host() {
             "gea ci logs main --host other.example:3000 -R o/r",
         ),
         ("other.example:3000", None, &flagged, "gea ci logs --host other.example:3000 -R o/r"),
-        ("other.example:3000", Some("main"), &here, "gea ci logs main"),
-        ("other.example:3000", Some(url), &flagged, &*format!("gea ci logs {url}")),
+        ("other.example:3000", Some("main"), &here, "gea ci logs main --host other.example:3000"),
+        (
+            "other.example:3000",
+            Some(url),
+            &flagged,
+            &*format!("gea ci logs {url} --host other.example:3000"),
+        ),
         // `--host` inside a checkout of another host: without it, the hint reaches the checkout's.
         ("other.example:3000", None, &hosted, "gea ci logs --host other.example:3000 -R o/r"),
         (
@@ -280,11 +291,12 @@ fn a_carried_repo_always_names_its_host() {
         let saved = gitea_core::config::HostKey::parse(host).unwrap();
         let r = Resolved { host: saved, ..resolved(target) };
         assert_eq!(hint("logs", &r, globals), want, "{host} {target:?}");
-        let out =
-            rendered(&view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci)).unwrap_err());
+        let out = rendered_on(
+            view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci)).unwrap_err(),
+            &r,
+        );
         assert!(out.contains(&format!("1. {want}  (")), "{target:?}:\n{out}");
-        let err = no_runs_error(&r, globals, None);
-        let out = rendered(&err);
+        let out = rendered_on(no_runs_error(&r, globals, None), &r);
         let watch = want.replacen("logs", "watch", 1);
         assert!(out.contains(&watch), "{target:?}: no `{watch}` in\n{out}");
     }
@@ -454,7 +466,7 @@ fn status_human_output_golden() {
     let views = mixed_views(&runs);
     let next =
         view::next_verb(&views).map(|v| hint(v, &resolved(Some("2626")), &GlobalOpts::default()));
-    assert_eq!(next.as_deref(), Some("gea ci logs 2626"));
+    assert_eq!(next.as_deref(), Some("gea ci logs 2626 --host git.example.org"));
     insta::assert_snapshot!(view::render(
         &resolved(Some("2626")),
         &views,
@@ -594,6 +606,12 @@ fn rendered(err: &gitea_core::error::Error) -> String {
     gitea_core::error::render::render(err, gitea_core::error::render::Color::Never)
 }
 
+/// `err` as the user sees it: named, as every failure is on its way out, with the instance `r`
+/// ran against.
+fn rendered_on(err: gitea_core::error::Error, r: &Resolved) -> String {
+    rendered(&err.on_instance(r.host.to_string()))
+}
+
 fn red_views(runs: &[ActionWorkflowRun]) -> Vec<RunView<'_>> {
     runs.iter().map(RunView::bare).collect()
 }
@@ -608,28 +626,28 @@ fn error_advice_carries_r_exactly_when_the_next_line_does() {
     let check = |target: Option<&str>, globals: &GlobalOpts, want: &str| {
         let r = resolved(target);
         let err = view::verdict(&r, &views, repo_flag(&r, globals, FollowUp::Ci)).unwrap_err();
-        let out = rendered(&err);
+        let ErrorKind::CiFailed { repo, .. } = err.kind() else { panic!("{err:?}") };
+        assert_eq!(repo.is_some(), want.contains(" -R "));
+        let out = rendered_on(err, &r);
         let next = hint("logs", &r, globals);
         assert_eq!(next, want);
         assert!(out.contains(&format!("1. {want}  (")), "advice is not `{want}`:\n{out}");
-        let ErrorKind::CiFailed { repo, .. } = err.kind() else { panic!("{err:?}") };
-        assert_eq!(repo.is_some(), want.contains(" -R "));
     };
     let here = GlobalOpts::default();
     let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
     // In a checkout, no -R: the repository comes from the checkout, where the command reruns.
-    check(None, &here, "gea ci logs");
-    check(Some("2626"), &here, "gea ci logs 2626");
+    check(None, &here, "gea ci logs --host git.example.org");
+    check(Some("2626"), &here, "gea ci logs 2626 --host git.example.org");
     // With -R, the advice keeps it.
     check(None, &flagged, "gea ci logs --host git.example.org -R o/r");
     check(Some("main"), &flagged, "gea ci logs main --host git.example.org -R o/r");
     // A URL names its repository; -R after it would be noise at best.
     let url = "https://git.example.org/o/r/pulls/7";
-    check(Some(url), &flagged, &format!("gea ci logs {url}"));
-    check(Some(url), &here, &format!("gea ci logs {url}"));
+    check(Some(url), &flagged, &format!("gea ci logs {url} --host git.example.org"));
+    check(Some(url), &here, &format!("gea ci logs {url} --host git.example.org"));
     // A scheme-relative URL names its repository too.
     let url = "//git.example.org/o/r/pulls/7";
-    check(Some(url), &flagged, &format!("gea ci logs {url}"));
+    check(Some(url), &flagged, &format!("gea ci logs {url} --host git.example.org"));
 }
 
 /// Bug this prevents: a hint naming a pull request typed as a URL with credentials in it as
@@ -642,19 +660,24 @@ fn hints_and_advice_are_pasteable() {
     let views = red_views(&runs);
     let g = GlobalOpts::default();
     for (selector, want) in [
-        ("https://<redacted>@h/o/r/pulls/7?token=<redacted>", "gea ci logs https://h/o/r/pulls/7"),
+        (
+            "https://<redacted>@h/o/r/pulls/7?token=<redacted>",
+            "gea ci logs https://h/o/r/pulls/7 --host git.example.org",
+        ),
         (
             "https://<redacted>@h/o/r/pulls/7?token=<redacted>&tab=files",
-            "gea ci logs 'https://h/o/r/pulls/7?tab=files'",
+            "gea ci logs 'https://h/o/r/pulls/7?tab=files' --host git.example.org",
         ),
-        ("//<redacted>@h/o/r/pulls/7", "gea ci logs //h/o/r/pulls/7"),
-        ("fix/$(rm -rf x)", "gea ci logs 'fix/$(rm -rf x)'"),
-        ("it's", r"gea ci logs 'it'\''s'"),
+        ("//<redacted>@h/o/r/pulls/7", "gea ci logs //h/o/r/pulls/7 --host git.example.org"),
+        ("fix/$(rm -rf x)", "gea ci logs 'fix/$(rm -rf x)' --host git.example.org"),
+        ("it's", r"gea ci logs 'it'\''s' --host git.example.org"),
     ] {
         let r = resolved(Some(selector));
         assert_eq!(hint("logs", &r, &g), want, "{selector}");
-        let out =
-            rendered(&view::verdict(&r, &views, repo_flag(&r, &g, FollowUp::Ci)).unwrap_err());
+        let out = rendered_on(
+            view::verdict(&r, &views, repo_flag(&r, &g, FollowUp::Ci)).unwrap_err(),
+            &r,
+        );
         assert!(out.contains(&format!("1. {want}  (")), "{selector}:\n{out}");
         assert!(!out.contains("gea ci rerun https://<redacted>"), "{out}");
     }
@@ -1196,7 +1219,7 @@ fn logs_words_an_unreadable_run_as_the_status_note_does() {
         let note = crate::args::actions::unreadable_note(7, conclusion);
         let reason = note.strip_prefix("note: run 7 ").expect("the note names the run");
         assert!(said.contains(reason), "{conclusion:?}: {said}");
-        assert!(said.contains("`gea run view 7`"), "{conclusion:?}: {said}");
+        assert!(said.contains("`gea run view 7 --host git.example.org`"), "{conclusion:?}: {said}");
     }
     let runs = [run(8, "ci.yml", "completed", "cancelled")];
     let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
@@ -1221,8 +1244,8 @@ fn logs_names_run_view_with_the_repository_it_was_given() {
     let url = Some("https://h/o/r/pulls/1");
     for (target, globals, host, want) in [
         (None, &flagged, "git.example.org", "`gea run view 8 --host git.example.org -R o/r`"),
-        (None, &plain, "git.example.org", "`gea run view 8`"),
-        (None, &plain, "other.example:3000", "`gea run view 8`"),
+        (None, &plain, "git.example.org", "`gea run view 8 --host git.example.org`"),
+        (None, &plain, "other.example:3000", "`gea run view 8 --host other.example:3000`"),
         (url, &flagged, "git.example.org", "`gea run view 8 --host git.example.org -R o/r`"),
         (url, &plain, "other.example:3000", "`gea run view 8 --host other.example:3000 -R o/r`"),
         (None, &flagged, "h.example/gitea", "`gea run view 8 --host h.example/gitea -R o/r`"),

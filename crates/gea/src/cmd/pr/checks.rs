@@ -468,15 +468,15 @@ fn footer(status: &CombinedStatus, hint: Hint<'_>, slug: &RepoSlug, pr: i64) -> 
     } else {
         return out;
     };
-    // `--host`, as saved, with `-R`: a bare `-R owner/name` reaches whichever host the place it
-    // is pasted in does.
-    let scope = if scoped {
-        let repo = RepoRef { host: Some(host.to_string()), slug: slug.clone() };
-        gitea_core::error::render::repo_args(Some(&repo))
-    } else {
-        String::new()
-    };
-    out.push_str(&format!("next: gea ci {verb} {pr}{scope}\n"));
+    // `--host`, as saved, always, and `-R` when the hint needs it: a bare `-R owner/name`
+    // reaches whichever host the place it is pasted in does.
+    let next = gitea_core::error::render::ci_command(
+        verb,
+        Some(&pr.to_string()),
+        Some(&host.to_string()),
+        scoped.then_some(slug),
+    );
+    out.push_str(&format!("next: {next}\n"));
     out
 }
 

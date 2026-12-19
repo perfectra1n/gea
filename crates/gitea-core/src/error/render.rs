@@ -548,17 +548,20 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
     )
 }
 
-/// The `gea api …` command equivalent to the request that failed. Runnable, and useful in its
-/// own right: layer 1 always works even when a generated model or a porcelain command does not.
+/// The `gea api …` command equivalent to the request that failed, on the instance it ran
+/// against. Runnable, and useful in its own right: layer 1 always works even when a generated
+/// model or a porcelain command does not.
 fn api_command(ctx: &RequestCtx) -> String {
     let Some(path) = ctx.path.as_deref() else {
         return "gea auth status".to_owned();
     };
     let rel = path.split_once("/api/v1/").map_or(path, |(_, r)| r).trim_start_matches('/');
-    match ctx.method.as_deref() {
-        Some("GET") | None => format!("gea api {rel}"),
-        Some(m) => format!("gea api -X {m} {rel}"),
-    }
+    let rel = crate::dry_run::shell_word(rel);
+    let words = match ctx.method.as_deref() {
+        Some("GET") | None => format!("api {rel}"),
+        Some(m) => format!("api -X {m} {rel}"),
+    };
+    here(ctx, None, &words, None)
 }
 
 /// A best-effort web URL for this instance, for "do it in the UI" advice.
@@ -573,51 +576,74 @@ fn settings_hint(ctx: &RequestCtx) -> String {
     format!("{}/user/settings/applications", web_base(ctx))
 }
 
-/// The arguments after `gea ci <verb>` that re-address what the user asked about: the target
-/// when there was one (none means "the branch you are on", which must stay implicit), then
-/// `--host <saved name> -R owner/name` whenever a repository was given ([`repo_args`]).
+/// A `gea` command for a hint or a remedy to name: `gea <words>`, then `--host <host>` when the
+/// instance is known and `-R owner/name` when a repository is, each quoted where a shell would
+/// split it. `words` are pasted as given, so the caller quotes any it builds from data.
 ///
-/// The rule here is deliberately dumb — repository present, `-R` printed — because the decision
-/// of whether the command *needs* `-R` belongs to the caller, which knows whether the user gave
-/// one, whether the target already names the repository (a pull request URL does) and which
-/// instance the command talks to, which it always names with the repository. `gea ci` builds its own `next:` hint with this
-/// too, and sets `repo` only when that hint carries `-R`, so the two never disagree.
+/// The host is the instance as `hosts.toml` saves it, which selects it exactly, in `--host` —
+/// never folded into `-R host/owner/name`, which `-R` reads otherwise for a subpath install
+/// (`h.example/gitea/o/r` is the repository `o/r` on `h.example`). A bare `-R owner/name`, or no
+/// `--host` at all, reaches whichever host the place the command is pasted in does, so every
+/// caller that knows the instance passes it.
+///
+/// The one rendering of such a command, for every remedy in this module and every hint `gea`
+/// prints, so none can name a command without its host.
+pub fn command(words: &str, host: Option<&str>, repo: Option<&RepoSlug>) -> String {
+    let word = crate::dry_run::shell_word;
+    let mut out = format!("gea {words}");
+    if let Some(h) = host.filter(|h| !h.is_empty()) {
+        out.push_str(" --host ");
+        out.push_str(&word(h));
+    }
+    if let Some(r) = repo {
+        out.push_str(" -R ");
+        out.push_str(&word(&r.to_string()));
+    }
+    out
+}
+
+/// `gea ci <verb> [target]` through [`command`]: the target when there was one (none means "the
+/// branch you are on", which must stay implicit), then `--host` and `-R` as given.
+///
+/// Whether the command needs `-R` is the caller's decision, which knows whether the user gave
+/// one and whether the target already names the repository (a pull request URL does). `gea ci`
+/// builds its own `next:` hint with this too, so the two never disagree.
 ///
 /// What is printed is meant to be pasted, so it is pasteable: a target written as a URL loses
 /// its userinfo and any sensitive query parameter rather than showing them masked (a command
 /// with `<redacted>` in it does not run), and every word is quoted where a shell would split it.
-pub fn ci_args(target: Option<&str>, repo: Option<&RepoRef>) -> String {
-    let mut out = String::new();
+pub fn ci_command(
+    verb: &str,
+    target: Option<&str>,
+    host: Option<&str>,
+    repo: Option<&RepoSlug>,
+) -> String {
+    let mut words = format!("ci {verb}");
     if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
         let t = if crate::types::written_as_url(t) {
             crate::http::redact::without_credentials(t)
         } else {
             t.to_owned()
         };
-        out.push(' ');
-        out.push_str(&crate::dry_run::shell_word(&t));
+        words.push(' ');
+        words.push_str(&crate::dry_run::shell_word(&t));
     }
-    out.push_str(&repo_args(repo));
-    out
+    command(&words, host, repo)
 }
 
-/// ` --host <host> -R owner/name`, how a `gea ci` or `gea run` command a hint or an advice names
-/// reaches `repo`: the host in `--host`, as `hosts.toml` saves it, which selects it exactly, and
-/// never folded into `-R host/owner/name`, which `-R` reads otherwise for a subpath install
-/// (`h.example/gitea/o/r` is the repository `o/r` on `h.example`). A hint's caller always sets
-/// the host: a bare `-R owner/name` reaches whichever host the place it is pasted in does. Each
-/// word quoted where a shell would split it; empty for `None`, and ` -R owner/name` for a
-/// repository with no host.
-///
-/// The one rendering of such a repository, for [`ci_args`] and for `gea ci logs`'s
-/// `gea run view` hint.
-pub fn repo_args(repo: Option<&RepoRef>) -> String {
-    let Some(r) = repo else { return String::new() };
-    let word = crate::dry_run::shell_word;
-    match &r.host {
-        Some(h) => format!(" --host {} -R {}", word(h), word(&r.slug.to_string())),
-        None => format!(" -R {}", word(&r.slug.to_string())),
-    }
+/// [`command`] on the instance the command ran against ([`RequestCtx::instance`]), or on
+/// `fallback` — the host the error itself names — until that is known.
+fn here(ctx: &RequestCtx, fallback: Option<&str>, words: &str, repo: Option<&RepoSlug>) -> String {
+    command(words, ctx.instance.as_deref().or(fallback), repo)
+}
+
+/// The host and repository a variant that carries its own `-R` decision names: its repository's
+/// host, as saved, or the instance the command ran against.
+fn addressed<'a>(
+    repo: Option<&'a RepoRef>,
+    ctx: &'a RequestCtx,
+) -> (Option<&'a str>, Option<&'a RepoSlug>) {
+    (repo.and_then(|r| r.host.as_deref()).or(ctx.instance.as_deref()), repo.map(|r| &r.slug))
 }
 
 /// One `failed:` fact for [`ErrorKind::CiFailed`]: `ci.yml (run 6442): failure — jobs: a, b — url`.
@@ -681,25 +707,18 @@ fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
     a
 }
 
-/// `slug` on the instance the command ran against ([`RequestCtx::instance`]), as a remedy's
-/// `-R` names it through [`repo_args`]: with `--host` once that is known.
-fn on_instance(slug: &RepoSlug, ctx: &RequestCtx) -> RepoRef {
-    RepoRef { host: ctx.instance.clone(), slug: slug.clone() }
-}
-
 /// A porcelain command that lists things of this kind, for a `ResourceNotFound` remedy.
 fn list_command(kind: Resource, slug: Option<&RepoSlug>, ctx: &RequestCtx) -> String {
-    let scope = repo_args(slug.map(|s| on_instance(s, ctx)).as_ref());
-    match kind {
-        Resource::PullRequest => format!("gea pr list --state all{scope}"),
-        Resource::Issue => format!("gea issue list --state all{scope}"),
-        Resource::Release => format!("gea release list{scope}"),
-        Resource::Label => format!("gea label list{scope}"),
-        Resource::Milestone => format!("gea milestone list{scope}"),
-        Resource::WorkflowRun => format!("gea run list{scope}"),
-        Resource::Team => "gea team list".to_owned(),
-        Resource::User => "gea api users/search --jq '.data[].login'".to_owned(),
-        Resource::Org => "gea org list".to_owned(),
+    let words = match kind {
+        Resource::PullRequest => "pr list --state all",
+        Resource::Issue => "issue list --state all",
+        Resource::Release => "release list",
+        Resource::Label => "label list",
+        Resource::Milestone => "milestone list",
+        Resource::WorkflowRun => "run list",
+        Resource::Team => return here(ctx, None, "team list", None),
+        Resource::User => return here(ctx, None, "api users/search --jq '.data[].login'", None),
+        Resource::Org => return here(ctx, None, "org list", None),
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
         | Resource::Attachment
@@ -728,11 +747,14 @@ fn list_command(kind: Resource, slug: Option<&RepoSlug>, ctx: &RequestCtx) -> St
         | Resource::Webhook
         | Resource::WikiPage
         | Resource::Workflow
-        | Resource::Other(_) => match slug {
-            Some(s) => format!("gea api repos/{s}"),
-            None => "gea auth status".to_owned(),
-        },
-    }
+        | Resource::Other(_) => {
+            return match slug {
+                Some(s) => here(ctx, None, &format!("api repos/{s}"), None),
+                None => "gea auth status".to_owned(),
+            };
+        }
+    };
+    here(ctx, None, words, slug)
 }
 
 /// The per-variant facts and remedy. Exhaustive over [`ErrorKind`] on purpose — see the test.
@@ -874,7 +896,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .fact("waited", if after.is_zero() { String::new() } else { format!("{:.1?}", after) })
             .todo(Line::text("the request timed out during the phase shown above."))
-            .todo(Line::step(1, "gea api version").and_text("  (check server availability)"))
+            .todo(Line::step(1, here(ctx, Some(host), "api version", None)).and_text("  (check server availability)"))
             .todo(
                 Line::text(
                     "2. check the server status before retrying a long-running operation",
@@ -1026,7 +1048,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "this instance answered nothing at its OAuth2 endpoints.",
             ))
             .todo(Line::step(1, format!("gea auth login --host {host}")))
-            .todo(Line::step(2, "gea api version"))
+            .todo(Line::step(2, here(ctx, Some(host), "api version", None)))
             .todo(Line::note(
                 "an administrator can switch the built-in OAuth applications off with [oauth2] DEFAULT_APPLICATIONS.",
             )),
@@ -1145,7 +1167,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "password authentication requires a two-factor code for this account.",
             ))
-            .todo(Line::step(1, "gea --otp 123456 <command>").and_text("  (the current code)"))
+            .todo(Line::step(1, here(ctx, Some(host), "--otp 123456 <command>", None)).and_text("  (the current code)"))
             .todo(Line::step(2, format!("gea auth login --host {host}")).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
@@ -1239,7 +1261,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "add the instance's CA certificate to your operating system's trust store, then \
                  drop --insecure-skip-tls-verify.",
             ))
-            .todo(Line::step(1, "gea api version").and_text("  (check it connects without the flag)"))
+            .todo(Line::step(1, here(ctx, None, "api version", None)).and_text("  (check it connects without the flag)"))
             .todo(Line::note("gea reads the operating system's trust store.")),
 
         // ------------------------------------------------------------------ git context
@@ -1247,13 +1269,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "specify a repository or run the command from a Git checkout.",
             ))
-            .todo(Line::step(1, "gea <command> -R owner/name").and_text("  (name it explicitly)"))
+            .todo(Line::step(1, format!("{} -R owner/name", here(ctx, None, "<command>", None))).and_text("  (name it explicitly)"))
             .todo(Line::text("2. or cd into a clone and try again"))
             .todo(Line::note("GEA_REPO=owner/name works too, for a shell session or a CI job.")),
 
         RepoNotResolved { tried } => attempts(a, tried)
             .todo(Line::text("specify a repository or save a default for this checkout."))
-            .todo(Line::step(1, "gea <command> -R owner/name"))
+            .todo(Line::step(1, format!("{} -R owner/name", here(ctx, None, "<command>", None))))
             .todo(Line::step(2, "gea repo set-default").and_text("  (remember it for this checkout)"))
             .todo(Line::note("-R also accepts host/owner/name and a full URL.")),
 
@@ -1267,7 +1289,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "choose which remote repository to use.",
             ))
             .todo(Line::step(1, "gea repo set-default").and_text("  (save the choice in Git config)"))
-            .todo(Line::step(2, "gea <command> -R owner/name").and_text("  (choose for one command)"))
+            .todo(Line::step(2, format!("{} -R owner/name", here(ctx, None, "<command>", None))).and_text("  (choose for one command)"))
         }
 
         RemoteHostUnknown { remote, host } => a
@@ -1293,7 +1315,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the repository check was disabled or failed. The repository or a referenced resource may be missing.",
             ))
-            .todo(Line::step(1, format!("gea api repos/{slug}")).and_text("  (check repository access)"))
+            .todo(Line::step(1, here(ctx, Some(host), &format!("api repos/{slug}"), None)).and_text("  (check repository access)"))
             .todo(Line::text("2. another 404 may mean the repository is missing, private with a token").hang(3))
             .todo(Line::text("   that lacks read:repository, or on another server. Check: ").and_cmd("gea auth status"))
             .todo(Line::text("3. if it succeeds, check the resources referenced by the request:").hang(3))
@@ -1317,7 +1339,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("   if the scope is missing, create a new token at"))
             .todo(Line::text("   ").and_url(settings_hint(ctx)))
             .todo(Line::text("3. check the configured server: ").and_cmd("gea auth status").hang(3))
-            .todo(Line::text("check repository access: ").and_cmd(format!("gea api repos/{slug}"))),
+            .todo(Line::text("check repository access: ").and_cmd(here(ctx, Some(host), &format!("api repos/{slug}"), None))),
 
         // The collection case: the path ended on `…/pulls`, with no identifier after it. See
         // `headline` above — and note that neither remedy below is the other's with a word
@@ -1349,8 +1371,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             };
             match slug {
                 Some(s) => a
-                    .todo(Line::step(2, format!("gea api repos/{s}/branches --jq '.[].name'")))
-                    .todo(Line::step(3, format!("gea api repos/{s}/tags --jq '.[].name'")))
+                    .todo(Line::step(2, here(ctx, None, &format!("api repos/{s}/branches --jq '.[].name'"), None)))
+                    .todo(Line::step(3, here(ctx, None, &format!("api repos/{s}/tags --jq '.[].name'"), None)))
                     .todo(Line::note(
                         "when creating a pull request, check --head and --base.",
                     )),
@@ -1392,7 +1414,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the server does not support this endpoint or HTTP method.",
             ))
-            .todo(Line::step(1, "gea api settings/api").and_text("  (server API settings)"))
+            .todo(Line::step(1, here(ctx, None, "api settings/api", None)).and_text("  (server API settings)"))
             .todo(Line::text("2. try the web interface at ").and_url(web_base(ctx)).hang(3))
             .todo(Line::note(
                 "check whether the server version supports this operation.",
@@ -1426,7 +1448,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "check storage usage, including LFS objects, packages, and release assets.",
             ))
-            .todo(Line::step(1, "gea quota").and_text("  (what is using the space)"))
+            .todo(Line::step(1, here(ctx, None, "quota", None)).and_text("  (what is using the space)"))
             .todo(
                 Line::text(
                     "2. delete old release assets or package versions, or ask an admin to raise \
@@ -1445,13 +1467,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .hang(3),
             )
             .todo(Line::text("2. then run the command again"))
-            .todo(Line::text("reads still work: ").and_cmd(format!(
-                "gea issue list{}",
-                match slug.parse::<RepoSlug>() {
-                    Ok(s) => repo_args(Some(&on_instance(&s, ctx))),
-                    Err(_) => format!(" -R {}", crate::dry_run::shell_word(slug)),
-                }
-            ))),
+            .todo(Line::text("reads still work: ").and_cmd(match slug.parse::<RepoSlug>() {
+                Ok(s) => here(ctx, None, "issue list", Some(&s)),
+                Err(_) => format!(
+                    "{} -R {}",
+                    here(ctx, None, "issue list", None),
+                    crate::dry_run::shell_word(slug)
+                ),
+            })),
 
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
@@ -1474,7 +1497,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )),
 
         ChecksPending { repo, pr, pending } => {
-            let scope = repo_args(repo.as_ref());
+            let (host, slug) = addressed(repo.as_ref(), ctx);
             let a = a
                 .fact("pull request", pr)
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
@@ -1485,10 +1508,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             a.todo(Line::text(
                 "wait for the pending checks to finish.",
             ))
-            .todo(Line::step(1, format!("gea pr checks {pr}{scope}")).and_text("  (run it again in a minute)"))
+            .todo(Line::step(1, command(&format!("pr checks {pr}"), host, slug)).and_text("  (run it again in a minute)"))
             .todo(
                 Line::text("2. or enable automatic merge: ")
-                    .and_cmd(format!("gea pr merge {pr}{scope} --auto"))
+                    .and_cmd(format!("{} --auto", command(&format!("pr merge {pr}"), host, slug)))
                     .hang(3),
             )
             .todo(Line::note(
@@ -1500,7 +1523,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // that failed, and gea does not know why it failed — a status check is a name, a state
         // and a URL. So the advice is the URL, and the reason there is no `gea run view` here.
         ChecksFailed { repo, pr, failed } => {
-            let scope = repo_args(repo.as_ref());
+            let (host, slug) = addressed(repo.as_ref(), ctx);
             let mut a = a.fact("pull request", pr).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, FailedCheck { name, url }) in failed.iter().enumerate() {
                 let text = match url.as_deref() {
@@ -1529,17 +1552,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
             };
             a.todo(
-                Line::step(2, format!("gea pr checks {pr}{scope} --web"))
+                Line::step(2, format!("{} --web", command(&format!("pr checks {pr}"), host, slug)))
                     .and_text("  (the same checks in a browser)"),
             )
-            .todo(Line::note(format!(
-                "checks may come from external services. For Gitea Actions, gea ci logs {pr}{scope} \
-                 prints the failed jobs' logs."
-            )))
+            .todo(Line::note(
+                "checks may come from external services. For Gitea Actions, this prints the failed \
+                 jobs' logs:",
+            ))
+            .todo(Line::text("      ").and_cmd(ci_command("logs", Some(pr), host, slug)))
         }
 
         RunFailed { repo, run, conclusion, failed_jobs, url } => {
-            let scope = repo_args(repo.as_ref());
+            let (host, slug) = addressed(repo.as_ref(), ctx);
             let a = a
                 .fact("run", run)
                 .fact("ended in", conclusion)
@@ -1553,16 +1577,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "inspect the workflow logs to find the cause.",
             ))
             .todo(
-                Line::step(1, format!("gea run view {run}{scope} --log-failed"))
+                Line::step(1, format!("{} --log-failed", command(&format!("run view {run}"), host, slug)))
                     .and_text("  (only the steps that failed)"),
             )
             .todo(
-                Line::step(2, format!("gea run logs {run}{scope}"))
+                Line::step(2, command(&format!("run logs {run}"), host, slug))
                     .and_text("  (full logs)"),
             )
             .todo(Line::note(
-                "cancelled or timed-out runs may not have started. Check runner availability with gea run runners.",
+                "cancelled or timed-out runs may not have started. Check runner availability:",
             ))
+            .todo(Line::text("      ").and_cmd(command("run runners", host, slug)))
         }
 
         // The commands are the whole remedy, and they are `gea ci` ones rather than one
@@ -1570,7 +1595,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // every failed run of it at once. The target is repeated exactly as the user gave it
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
         CiFailed { repo, target, sha, failed } => {
-            let args = ci_args(target.as_deref(), repo.as_ref());
+            let (host, slug) = addressed(repo.as_ref(), ctx);
+            let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
                 .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
@@ -1590,17 +1616,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     a = a.todo(Line::text(format!("{} (run {}) {why}.", run.workflow, run.id)));
                 }
                 a.todo(
-                    Line::step(1, format!("gea ci logs{args} --all"))
+                    Line::step(1, format!("{} --all", ci("logs")))
                         .and_text("  (every job's log)"),
                 )
             } else {
                 a.todo(Line::text("read the logs of the jobs that failed, then fix or rerun them."))
                     .todo(
-                        Line::step(1, format!("gea ci logs{args}"))
+                        Line::step(1, ci("logs"))
                             .and_text("  (only the failed jobs)"),
                     )
                     .todo(
-                        Line::step(2, format!("gea ci rerun{args}"))
+                        Line::step(2, ci("rerun"))
                             .and_text("  (rerun only the failed jobs)"),
                     )
             }
@@ -1610,7 +1636,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         CiPending { repo, target, sha, pending } => {
-            let args = ci_args(target.as_deref(), repo.as_ref());
+            let (host, slug) = addressed(repo.as_ref(), ctx);
+            let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             a.fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
@@ -1620,7 +1647,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .todo(Line::text("nothing has failed yet; wait for the runs to finish."))
                 .todo(
-                    Line::step(1, format!("gea ci watch{args}"))
+                    Line::step(1, ci("watch"))
                         .and_text("  (follow them to the end)"),
                 )
                 .todo(Line::note(
@@ -1633,7 +1660,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // Gitea is merely slow. Waiting longer is the remedy for exactly one of them, so it is
         // the command, and the rest are things to check.
         CiNoRuns { repo, target, sha, workflow } => {
-            let args = ci_args(target.as_deref(), repo.as_ref());
+            let (host, slug) = addressed(repo.as_ref(), ctx);
+            let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
                 .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
@@ -1651,7 +1679,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ));
             }
             a.todo(
-                Line::step(1, format!("gea ci watch{args} --appear-timeout 300"))
+                Line::step(1, format!("{} --appear-timeout 300", ci("watch")))
                     .and_text("  (wait longer for a run to appear)"),
             )
             .todo(Line::note(
@@ -1709,7 +1737,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the server denied this action. Check the message and your account permissions.",
             ))
-            .todo(Line::step(1, "gea api user --jq .login").and_text("  (confirm who you are)"))
+            .todo(Line::step(1, here(ctx, None, "api user --jq .login", None)).and_text("  (confirm who you are)"))
             .todo(
                 Line::text("2. ask for the access you need, or, as an instance admin, act as")
                     .hang(3),
@@ -1720,7 +1748,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("server says", quoted(server_message))
             .todo(Line::text("the server returned an error. Check its availability and logs."))
-            .todo(Line::step(1, "gea api version").and_text("  (is the instance up?)"))
+            .todo(Line::step(1, here(ctx, None, "api version", None)).and_text("  (is the instance up?)"))
             .todo(
                 Line::text(
                     "2. if the error persists, ask the server administrator to check the logs",
@@ -1771,8 +1799,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 a.fact("available", available.join(", "))
             };
             a.todo(Line::text("use --json for top-level fields and --jq for nested fields."))
-                .todo(Line::step(1, "gea pr list --json").and_text("  (list available fields)"))
-                .todo(Line::step(2, "gea pr list --jq '.[].head.ref'").and_text("  (select a nested field)"))
+                .todo(Line::step(1, here(ctx, None, "pr list --json", None)).and_text("  (list available fields)"))
+                .todo(Line::step(2, here(ctx, None, "pr list --jq '.[].head.ref'", None)).and_text("  (select a nested field)"))
         }
 
         JqCompile { expr, message, col } => {
@@ -1785,7 +1813,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             a.fact("message", message)
                 .todo(Line::text("correct the jq expression using the error above."))
                 .todo(
-                    Line::step(1, "gea api repos/OWNER/REPO/pulls > /tmp/p.json")
+                    Line::step(1, format!("{} > /tmp/p.json", here(ctx, None, "api repos/OWNER/REPO/pulls", None)))
                         .and_text("  then iterate with jq locally")
                         .hang(3),
                 )
@@ -1801,7 +1829,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(Line::text("1. try this template:").hang(3))
             .todo(Line::text("   ").and_cmd(
-                "gea pr list --template '{{range .}}{{tablerow .number .title}}{{end}}{{tablerender}}'",
+                here(ctx, None, "pr list --template '{{range .}}{{tablerow .number .title}}{{end}}{{tablerender}}'", None),
             ))
             .todo(Line::note("tablerender prints buffered rows; remaining rows are printed automatically at the end.")),
 
@@ -1846,7 +1874,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "amended or rebased commits require a force push to update the AGit pull request.",
                     ))
-                    .todo(Line::step(1, "gea pr create --agit --force-push"))
+                    .todo(Line::step(1, here(ctx, None, "pr create --agit --force-push", None)))
                     .todo(Line::note(
                         "keep the same topic to update this pull request; a new topic creates another.",
                     )),
@@ -1860,7 +1888,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                             .hang(3),
                     )
                     .todo(
-                        Line::step(2, "gea pr create --head <branch>")
+                        Line::step(2, here(ctx, None, "pr create --head <branch>", None))
                             .and_text("  (create from a branch instead)"),
                     ),
 
@@ -1868,7 +1896,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "AGit requires a topic. Reuse it when updating the same pull request.",
                     ))
-                    .todo(Line::step(1, "gea pr create --agit --topic <name>"))
+                    .todo(Line::step(1, here(ctx, None, "pr create --agit --topic <name>", None)))
                     .todo(Line::note(
                         "--topic defaults to the current branch name.",
                     )),
@@ -1878,7 +1906,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "check the server response above for the reason.",
                     ))
                     .todo(
-                        Line::step(1, "gea pr create --head <branch>")
+                        Line::step(1, here(ctx, None, "pr create --head <branch>", None))
                             .and_text("  (if you can push a branch)"),
                     )
                     .todo(Line::note(
@@ -3990,7 +4018,7 @@ mod tests {
     /// Bug this prevents: `gea --host other.example run view 6442 -R o/r --exit-status` advising
     /// `gea run view 6442 -R o/r --log-failed`, which reaches the default host, and `pr checks`
     /// advising a bare `-R o/r` under a footer that names `--host`. Every remedy that names the
-    /// repository carries the host as saved, quoted for a shell, through [`repo_args`].
+    /// repository carries the host as saved, quoted for a shell, through [`command`].
     #[test]
     fn check_and_run_remedies_name_the_host() {
         let repo = Some(RepoRef {
@@ -4060,16 +4088,104 @@ mod tests {
     /// repository `gitea/o` on `h.example`. The host goes in `--host`, as saved and quoted for a
     /// shell, and the repository in `-R owner/name`.
     #[test]
-    fn ci_args_name_another_host_with_host() {
+    fn ci_commands_name_another_host_with_host() {
         let slug = RepoSlug::new("o", "r");
-        let on = |host: Option<&str>| RepoRef { host: host.map(str::to_owned), slug: slug.clone() };
-        for (repo, want) in [
-            (None, " main"),
-            (Some(on(None)), " main -R o/r"),
-            (Some(on(Some("h.example/gitea"))), " main --host h.example/gitea -R o/r"),
-            (Some(on(Some("bücher.example:3000"))), " main --host 'bücher.example:3000' -R o/r"),
+        for (host, repo, want) in [
+            (None, None, "gea ci logs main"),
+            (None, Some(&slug), "gea ci logs main -R o/r"),
+            (Some("h.example"), None, "gea ci logs main --host h.example"),
+            (
+                Some("h.example/gitea"),
+                Some(&slug),
+                "gea ci logs main --host h.example/gitea -R o/r",
+            ),
+            (
+                Some("bücher.example:3000"),
+                Some(&slug),
+                "gea ci logs main --host 'bücher.example:3000' -R o/r",
+            ),
         ] {
-            assert_eq!(ci_args(Some("main"), repo.as_ref()), want, "{repo:?}");
+            assert_eq!(ci_command("logs", Some("main"), host, repo), want, "{host:?} {repo:?}");
         }
+    }
+
+    /// Commands that reach no instance, or name the one they mean themselves, and so carry no
+    /// `--host`: the list of every configured host, signing in (which names its host when it
+    /// knows it), the local help and operation search, a checkout's saved default, and upgrading
+    /// gea itself or naming its version.
+    const HOST_FREE: &[&str] = &[
+        "gea auth status",
+        "gea auth login",
+        "gea --help",
+        "gea raw search",
+        "gea repo set-default",
+        "gea upgrade",
+        "gea --version",
+    ];
+
+    /// Every `gea` command in a remedy's "what to do" lines.
+    fn commands(advice: &Advice) -> Vec<String> {
+        advice
+            .todo
+            .iter()
+            .flat_map(|l| &l.frags)
+            .filter_map(|f| match f {
+                Frag::Cmd(c) if c.starts_with("gea ") => Some(c.clone()),
+                Frag::Cmd(_) | Frag::Plain(_) | Frag::Url(_) | Frag::Literal(_) => None,
+            })
+            .collect()
+    }
+
+    /// Bug this prevents: a failure on `--host other.example` advising `gea api …`, `gea pr
+    /// checks 42` or `gea issue list -R o/r`, each of which reaches the default host from
+    /// wherever it is pasted. Once the instance is known, every command a remedy names carries
+    /// it, for every variant — so a new remedy cannot forget it either.
+    #[test]
+    fn every_command_a_remedy_names_reaches_the_instance_it_ran_against() {
+        let ctx = RequestCtx { instance: Some("inst.example".into()), ..ctx() };
+        for kind in all_variants() {
+            let name = variant_name(&kind);
+            for cmd in commands(&advise(&kind, &ctx)) {
+                if HOST_FREE.iter().any(|free| cmd.starts_with(free)) {
+                    continue;
+                }
+                assert!(cmd.contains(" --host "), "{name}: {cmd}");
+            }
+        }
+    }
+
+    /// Bug this prevents: a conflict on `--host other.example` advising `gea api -X POST …`
+    /// with no `--host`, and a path with a query in it pasted unquoted, which a shell splits at
+    /// the `&`.
+    #[test]
+    fn the_api_command_a_remedy_names_carries_the_instance() {
+        let ctx = RequestCtx { instance: Some("bücher.example:3000".into()), ..ctx() };
+        let text = render(
+            &Error {
+                kind: Box::new(ErrorKind::Conflict { server_message: "m".into() }),
+                ctx: Box::new(ctx.clone()),
+            },
+            Color::Never,
+        );
+        assert!(
+            text.contains(
+                "1. gea api -X POST repos/perf3ct/gea/issues --host 'bücher.example:3000'"
+            ),
+            "{text}"
+        );
+        let ctx = RequestCtx {
+            method: Some("GET".into()),
+            path: Some("/api/v1/repos/o/r/issues?state=all&page=2".into()),
+            ..ctx
+        };
+        assert_eq!(
+            api_command(&ctx),
+            "gea api 'repos/o/r/issues?state=all&page=2' --host 'bücher.example:3000'"
+        );
+        // Not known yet: as it was.
+        assert_eq!(
+            api_command(&RequestCtx { instance: None, ..ctx }),
+            "gea api 'repos/o/r/issues?state=all&page=2'"
+        );
     }
 }

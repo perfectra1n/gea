@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/pr/checks.rs
+assertion_line: 777
 expression: "human(&s, false)"
 ---
 CHECK       STATE    AGE  DETAILS
@@ -9,4 +10,4 @@ external    pending       https://ci.example.org/external
 docs        skipped       https://ci.example.org/docs
 
 1 passed, 1 failed, 1 pending, 1 skipped
-next: gea ci logs 42
+next: gea ci logs 42 --host gitea.example.org

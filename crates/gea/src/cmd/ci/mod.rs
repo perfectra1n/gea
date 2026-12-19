@@ -254,18 +254,24 @@ pub(crate) fn select<'a>(
     picked
 }
 
-/// `gea ci <verb> [target]`, the command a hint names.
+/// `gea ci <verb> [target]`, the command a hint names, always on this instance (`--host`, as
+/// saved).
 ///
 /// `-R` is added exactly when [`repo_flag`] says so, the same rule the advice of a
-/// `CiFailed`/`CiPending`/`CiNoRuns` error follows, so the `next:` line and the error under it
-/// never name two different commands.
+/// `CiFailed`/`CiPending`/`CiNoRuns` error follows, and that advice names the instance the
+/// command ran against too, so the `next:` line and the error under it never name two different
+/// commands.
 ///
-/// Built by the same [`ci_args`](gitea_core::error::render::ci_args) as that advice, so it is as
-/// pasteable: no credentials, and shell-quoted.
+/// Built by the same [`ci_command`](gitea_core::error::render::ci_command) as that advice, so it
+/// is as pasteable: no credentials, and shell-quoted.
 pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
     let repo = repo_flag(resolved, globals, FollowUp::Ci);
-    let args = gitea_core::error::render::ci_args(resolved.selector.as_deref(), repo.as_ref());
-    format!("gea ci {verb}{args}")
+    gitea_core::error::render::ci_command(
+        verb,
+        resolved.selector.as_deref(),
+        Some(&resolved.host.to_string()),
+        repo.as_ref().map(|r| &r.slug),
+    )
 }
 
 /// The command a hint or an error's advice names next, for [`repo_flag`].
@@ -288,7 +294,7 @@ pub(crate) enum FollowUp {
 /// command, whose run id names none, carries the repository the URL named.
 ///
 /// The value always names the instance, as saved ([`Resolved::host`]), and is printed as
-/// `--host <saved name> -R owner/name` ([`repo_args`](gitea_core::error::render::repo_args)): a
+/// `--host <saved name> -R owner/name` ([`command`](gitea_core::error::render::command)): a
 /// bare `-R owner/name` reaches whichever host the place it is run from does, which need not be
 /// this one, and no guess about where that is is worth a command that reaches another instance.
 ///

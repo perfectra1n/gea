@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/ci/tests.rs
+assertion_line: 470
 expression: "view::render(&resolved(Some(\"2626\")), &views, &testing::term(),\nnext.as_deref())"
 ---
 PR #2626 (renovate/zip-9.x) at f36d1a7
@@ -14,4 +15,4 @@ PR #2626 (renovate/zip-9.x) at f36d1a7
 ✓ skipped      docs.yml                  run 6445  #3626
 ✓ success      pr-title.yml              run 6444  #3625  12s
 
-next: gea ci logs 2626
+next: gea ci logs 2626 --host git.example.org
