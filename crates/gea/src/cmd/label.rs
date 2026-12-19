@@ -377,7 +377,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArg
     let mut skipped: Vec<String> = Vec::new();
     let mut updated: Vec<Label> = Vec::new();
     for label in &from {
-        let hit = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&label.name));
+        let hit = existing.iter().find(|l| resolve::same_name_ci(&l.name, &label.name));
         match (hit, a.overwrite) {
             // Left alone by default: a label already in use carries meaning that the source
             // repository's colour and description should not silently replace.

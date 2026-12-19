@@ -8,14 +8,13 @@
 //! answers for the whole instance and an ordinary token answers only for what it can see. That
 //! difference is worth knowing, so the help says it: with a non-admin token this is a search of
 //! *your* repositories, and it will not error to tell you so.
-
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateRepoOption, Repository};
 use gitea_core::error::Result;
-use gitea_core::types::same_name;
 
 use crate::args::{RepoSort, open_enum};
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -210,7 +209,7 @@ fn detail(table: &mut Table, r: &Repository) {
 
 /// Whether `owner` owns `repo`, its login compared as Gitea compares one: ignoring case.
 fn owned_by(repo: &Repository, owner: &str) -> bool {
-    repo.owner.as_ref().is_some_and(|u| same_name(&u.login, owner))
+    repo.owner.as_ref().is_some_and(|u| same_name_ci(&u.login, owner))
 }
 
 #[cfg(test)]

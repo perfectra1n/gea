@@ -22,8 +22,9 @@ use super::usage;
 /// How two values of a set are compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compare {
-    /// ASCII case-insensitive, as Gitea compares logins and label names: `--remove-assignee
-    /// Alice` removes `alice`.
+    /// Ignoring case, as Gitea compares logins and label names: `--remove-assignee Alice`
+    /// removes `alice`. The one rule [`super::resolve::same_name_ci`] states, which
+    /// [`super::resolve::pick`] matches names by too.
     IgnoreCase,
     /// Byte-for-byte, for values the server matches exactly (webhook event names).
     Exact,
@@ -33,7 +34,7 @@ impl Compare {
     /// Whether `a` and `b` are one value under this comparison.
     pub fn same(self, a: &str, b: &str) -> bool {
         match self {
-            Compare::IgnoreCase => a.eq_ignore_ascii_case(b),
+            Compare::IgnoreCase => super::resolve::same_name_ci(a, b),
             Compare::Exact => a == b,
         }
     }
@@ -107,6 +108,7 @@ impl SetEdit<'_, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::support::resolve::Matching;
 
     fn owned(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| (*v).to_owned()).collect()
@@ -156,6 +158,28 @@ mod tests {
         assert!(SetEdit::new(&add, &remove).validate("label", Compare::Exact).is_ok());
         let (add, remove) = (owned(&["push"]), owned(&["push"]));
         assert!(SetEdit::new(&add, &remove).validate("event", Compare::Exact).is_err());
+    }
+
+    /// Bug this prevents: `--add-label Ärger --remove-label ärger` let through as two labels,
+    /// while the lookup that resolved them called them one, because the pair compared ASCII
+    /// case only and the lookup Unicode case.
+    #[test]
+    fn ignoring_case_is_the_lookups_rule_beyond_ascii() {
+        assert!(Compare::IgnoreCase.same("Ärger", "ärger"));
+        assert!(!Compare::Exact.same("Ärger", "ärger"));
+        let (add, remove) = (owned(&["Ärger"]), owned(&["ärger"]));
+        let err = SetEdit::new(&add, &remove).validate("label", Compare::IgnoreCase).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let applied =
+            SetEdit::new(&[], &remove).apply(owned(&["Ärger", "bug"]), Compare::IgnoreCase);
+        assert_eq!(applied, ["bug"]);
+        // And the lookup agrees with the pair, both ways round.
+        for (typed, have) in [("ärger", "Ärger"), ("Ärger", "ärger"), ("ÄRGER", "ärger")] {
+            let items = [have];
+            let hit = super::super::resolve::pick(&items, typed, |s| s, Matching::IgnoreCase);
+            assert_eq!(hit.ok().copied(), Some(have), "{typed}");
+            assert!(Compare::IgnoreCase.same(typed, have), "{typed}");
+        }
     }
 
     #[test]

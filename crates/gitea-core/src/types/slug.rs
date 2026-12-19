@@ -23,21 +23,29 @@ impl RepoSlug {
     /// The derived `==` stays exact on purpose, since it is what map keys use; comparing two
     /// repositories as Gitea does is always this method.
     pub fn same_repo(&self, other: &RepoSlug) -> bool {
-        same_name(&self.owner, &other.owner) && same_name(&self.name, &other.name)
+        same_name_ci(&self.owner, &other.owner) && same_name_ci(&self.name, &other.name)
     }
 
     /// Whether a server's `owner/name` `full_name` names this repository, compared as
     /// [`same_repo`](Self::same_repo) compares.
     pub fn is_full_name(&self, full_name: &str) -> bool {
         full_name.split_once('/').is_some_and(|(owner, name)| {
-            same_name(&self.owner, owner) && same_name(&self.name, name)
+            same_name_ci(&self.owner, owner) && same_name_ci(&self.name, name)
         })
     }
 }
 
-/// Whether two owner, repository or user names are the same name to Gitea, which ignores case.
-pub fn same_name(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+/// Whether two names are one name, ignoring case: the one case rule `gea` compares every name
+/// by (owners, repositories, logins, labels, milestones, teams, boards, jobs), as Gitea ignores
+/// case in them.
+///
+/// Unicode-aware: both sides are lowercased with [`str::to_lowercase`], so `Ärger` is `ärger`.
+/// Owner, repository and login names are ASCII on Gitea (letters, digits, `-`, `_`, `.`), where
+/// this is plain ASCII case folding; a label or a board can be called anything, and a rule that
+/// folded only ASCII would call `Ärger` and `ärger` two labels in one place and one in another.
+/// `gea`'s name lookups (`support::resolve::pick`) apply exactly this rule.
+pub fn same_name_ci(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
 }
 
 impl fmt::Display for RepoSlug {
@@ -177,6 +185,18 @@ mod tests {
         assert_ne!(a, b, "map keys stay exact");
         assert!(!b.same_repo(&RepoSlug::new("them", "proj2")));
         assert!(!b.same_repo(&RepoSlug::new("alice", "proj")));
+    }
+
+    /// Bug this prevents: two rules for "ignoring case", one ASCII-only, so a name with a
+    /// non-ASCII capital matched in one command and not in another.
+    #[test]
+    fn names_compare_ignoring_case_beyond_ascii() {
+        assert!(same_name_ci("Ärger", "ärger"));
+        assert!(same_name_ci("ÄRGER", "ärger"));
+        assert!(same_name_ci("Bug", "bug"));
+        assert!(!same_name_ci("Ärger", "arger"));
+        assert!(!same_name_ci("bug", "bugs"));
+        assert!(RepoSlug::new("Them", "Proj").same_repo(&RepoSlug::new("them", "proj")));
     }
 
     #[test]

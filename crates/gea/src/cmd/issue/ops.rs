@@ -139,7 +139,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
             draft.body = chosen.content;
         }
         for label in chosen.labels {
-            if !draft.labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
+            if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
                 draft.labels.push(label);
             }
         }

@@ -31,7 +31,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
-use gitea_core::types::{RepoSlug, same_name};
+use gitea_core::types::RepoSlug;
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
@@ -39,6 +39,7 @@ use crate::args::{DefaultOwner, RepoArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::resolve;
+use crate::cmd::support::resolve::same_name_ci;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -522,7 +523,7 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
 
 /// Refuse a repository from outside the organization: a team can only be given its own.
 fn in_org(slug: &RepoSlug, given: &RepoArg, org: &str) -> Result<()> {
-    if same_name(&slug.owner, org) {
+    if same_name_ci(&slug.owner, org) {
         return Ok(());
     }
     Err(support::usage(format!(

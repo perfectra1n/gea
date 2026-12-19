@@ -15,7 +15,7 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::context::git::{CloneSpec, PushSpec};
-use gitea_core::types::{RepoSlug, same_name};
+use gitea_core::types::RepoSlug;
 use gitea_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, GenerateRepoOption, MigrateRepoOptions,
     ObjectFormatName, Repository,
@@ -23,6 +23,7 @@ use gitea_model::{
 
 use crate::args::known_enum;
 use crate::cmd::support;
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -183,7 +184,7 @@ fn owner_named(arg: &str) -> Option<String> {
 /// Compared ignoring case, as Gitea compares user names: `Alice` is the account `alice`.
 async fn post(api: &Api, named_owner: Option<&str>, body: &CreateRepoOption) -> Result<Repository> {
     if let Some(owner) = named_owner
-        && !same_name(owner, &crate::args::user::me(api).await?)
+        && !same_name_ci(owner, &crate::args::user::me(api).await?)
     {
         return api.org().create_org_repo(owner, body).await;
     }

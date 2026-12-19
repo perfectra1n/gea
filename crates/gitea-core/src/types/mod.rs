@@ -12,5 +12,5 @@ pub use color::{HexColor, ParseColorError};
 pub use instance_url::{InstanceUrl, OnInstance, refuse_other_host};
 pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};
-pub use slug::{RepoRef, RepoSlug, same_name};
+pub use slug::{RepoRef, RepoSlug, same_name_ci};
 pub use timestamp::{Timestamp, opt_timestamp};

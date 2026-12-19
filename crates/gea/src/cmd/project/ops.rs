@@ -21,8 +21,8 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result, usage};
+use gitea_core::types::HexColor;
 use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
-use gitea_core::types::{HexColor, same_name};
 use gitea_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
@@ -30,6 +30,7 @@ use gitea_model::{
 
 use super::model::{Board, Card, Column, ProjectRef};
 use crate::args::{ColorEdit, StateFilter};
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -71,7 +72,7 @@ impl Scope {
             Err(e) => return Err(e),
         }
         let me = api.user().get_current().await?;
-        if same_name(&me.login, owner) { Ok(Self::Me) } else { Ok(Self::User(owner.to_owned())) }
+        if same_name_ci(&me.login, owner) { Ok(Self::Me) } else { Ok(Self::User(owner.to_owned())) }
     }
 }
 

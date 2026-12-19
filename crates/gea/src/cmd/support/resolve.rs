@@ -16,6 +16,10 @@ use gitea_core::context::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{LabelId, MilestoneId};
+/// Whether two names are one name, ignoring case: the one case rule every name comparison in
+/// `gea` uses, [`pick`]'s [`Matching::IgnoreCase`] and [`Compare::IgnoreCase`] included. Unicode
+/// aware, so `Ärger` is `ärger`.
+pub use gitea_core::types::same_name_ci;
 use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
 
 use super::set_edit::{Compare, SetEdit};
@@ -81,11 +85,10 @@ pub fn pick<'a, T>(
     }
 }
 
-/// The items whose name is `name` ignoring case, narrowed to the one typed exactly when that
-/// tells several apart.
+/// The items whose name is `name` under [`same_name_ci`], narrowed to the one typed exactly when
+/// that tells several apart.
 fn ignoring_case<'a, T>(items: &'a [T], name: &str, key: &impl Fn(&T) -> &str) -> Vec<&'a T> {
-    let want = name.to_lowercase();
-    let hits: Vec<&T> = items.iter().filter(|item| key(item).to_lowercase() == want).collect();
+    let hits: Vec<&T> = items.iter().filter(|item| same_name_ci(key(item), name)).collect();
     if hits.len() > 1 {
         let exact: Vec<&T> = hits.iter().copied().filter(|item| key(item) == name).collect();
         if exact.len() == 1 {

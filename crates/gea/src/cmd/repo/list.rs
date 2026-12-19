@@ -195,7 +195,7 @@ pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
         return false;
     }
     if let Some(topic) = &args.topic
-        && !repo.topics.iter().any(|t| t.eq_ignore_ascii_case(topic))
+        && !repo.topics.iter().any(|t| crate::cmd::support::resolve::same_name_ci(t, topic))
     {
         return false;
     }
