@@ -124,7 +124,7 @@ To drain — if it ever leaves zero — `python3 .mise/scan.py zero --list`, the
 
 ### `plumbing-check` — bypasses of the shared porcelain plumbing
 
-Counts constructs that go around the one module that owns a cross-cutting job. The budget is the count on the day the gate landed; the target is **zero**, reached as the remaining commands move onto the shared modules.
+Counts constructs that go around the one module that owns a cross-cutting job. The budget is **zero**: every command is on the shared modules, and a new bypass fails the build. [porcelain-conventions.md](porcelain-conventions.md#building-a-command) says what to use instead.
 
 Every cross-cutting job in the porcelain has exactly one owner:
 
