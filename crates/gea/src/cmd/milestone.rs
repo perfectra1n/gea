@@ -143,7 +143,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // before the first request, because bare `--json` is answered without one.
     let table = match &args.command {
         Cmd::Issues(_) => gitea_client::fields::FIELDS_ISSUE,
-        _ => gitea_client::fields::FIELDS_MILESTONE,
+        Cmd::List(_)
+        | Cmd::Create(_)
+        | Cmd::Edit(_)
+        | Cmd::Close(_)
+        | Cmd::Reopen(_)
+        | Cmd::Delete(_) => gitea_client::fields::FIELDS_MILESTONE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());

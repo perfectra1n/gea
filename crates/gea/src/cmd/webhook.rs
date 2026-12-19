@@ -272,7 +272,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
             config_from(&a.field)?
         }
-        _ => BTreeMap::new(),
+        Cmd::List(_) | Cmd::View(_) | Cmd::Delete(_) | Cmd::Test(_) => BTreeMap::new(),
     };
 
     crate::runtime::block_on(async move {
