@@ -33,7 +33,6 @@
 //! tool, so it says so rather than wrapping one of them badly.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_model::Package;
@@ -457,13 +456,7 @@ async fn fetch(
         q: name.map(str::to_owned),
         ..Default::default()
     };
-    let take = support::item_cap(globals).unwrap_or(usize::MAX);
-    let mut stream = api.package().list_packages(owner, &query).take(take);
-    let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        out.push(item?);
-    }
-    Ok(out)
+    support::Window::new(None, globals).drain(api.package().list_packages(owner, &query)).await
 }
 
 /// Find the one package version the user meant.
