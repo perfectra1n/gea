@@ -655,15 +655,13 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
 
 async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
+    let reach = support::reach_args(globals);
     let package = whole(
         api,
         &owner,
         &args.name,
         args.r#type.as_ref(),
-        &Again {
-            reach: &support::reach_args(globals),
-            words: format!("unlink {}", word(&args.name)),
-        },
+        &Again { reach: &reach, words: format!("unlink {}", word(&args.name)) },
     )
     .await?;
     // Sent even when no version shows a link: Gitea leaves the repository out of a package it
@@ -676,6 +674,15 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
         Err(e) if current.is_none() && e.ctx.status == Some(400) => {
             support::note(rt.term(), &format!("{shown} is not linked to a repository"));
             return Ok(());
+        }
+        // Refused on a link no version showed: to a repository the caller cannot access.
+        Err(e) if current.is_none() && e.ctx.status == Some(403) => {
+            return Err(e.with_hint(format!(
+                "{shown} is linked to a repository of {owner} you cannot access; someone with \
+                 write access to it (an owner of {owner}, or a site administrator) can unlink it \
+                 with `{}`",
+                package.command("unlink", &reach, &owner)
+            )));
         }
         Err(e) => return Err(e),
     }
@@ -1241,11 +1248,15 @@ fn partly_uploaded(
 ) -> Error {
     let ([failed, ..], false) = (rest, done.is_empty()) else { return e };
     let retry = match next {
-        // The failed step's own hint (a new version, or delete this one) is the way on.
-        Rerun::Futile => Vec::new(),
-        Rerun::Converges => {
-            vec![upload_command(target, rest, reach).into()]
-        }
+        // The failed file cannot go in (its step's hint says what can); the files after it,
+        // never attempted, still can.
+        Rerun::Futile => match rest {
+            [_, after @ ..] if !after.is_empty() => {
+                vec![upload_command(target, after, reach).into()]
+            }
+            _ => Vec::new(),
+        },
+        Rerun::Converges => vec![upload_command(target, rest, reach).into()],
     };
     Error::new(ErrorKind::PartlyDone {
         what: format!(
@@ -2531,12 +2542,12 @@ mod whole_package {
         assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin").len(), 1);
     }
 
-    /// A 409 after one file is stored: another file is under that name now, so no retry is
-    /// printed (it would be refused the same way); the step's own hint is the way on.
+    /// A 409 after one file is stored: another file is under that name now, so the retry
+    /// leaves it out (it would be refused the same way) and names only the files after it.
     #[test]
     fn a_partial_409_prints_no_futile_retry() {
         let dir = tempfile::tempdir().unwrap();
-        let files = files_in(&dir, &["a.bin", "b.bin"]);
+        let files = files_in(&dir, &["a.bin", "b.bin", "c.bin"]);
         let fake = t::on(
             t::transport(),
             "GET",
@@ -2554,7 +2565,9 @@ mod whole_package {
         let (result, _) = run(&upload_argv(&files), fake);
         let err = result.unwrap_err();
         let ErrorKind::PartlyDone { retry, failed, .. } = err.kind() else { panic!("{err:?}") };
-        assert!(retry.is_empty(), "{retry:?}");
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        let retry = retry[0].to_string();
+        assert!(retry.contains("c.bin") && !retry.contains("b.bin"), "{retry}");
         assert!(failed[0].1.reason.contains("immutable"), "{failed:?}");
     }
 
