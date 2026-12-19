@@ -14,7 +14,7 @@
 
 use std::io::Write as _;
 
-use futures::StreamExt;
+use futures::TryStreamExt;
 use gitea_client::fields;
 use gitea_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
@@ -321,13 +321,8 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     // Gitea silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
     // page size is 50 would otherwise stop at 50 and exit 0. See
     // `gitea_core::http::paginate`.
-    let mut stream =
-        std::pin::pin!(window.apply(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)));
-
-    let mut issues: Vec<Issue> = Vec::new();
-    while let Some(item) = stream.next().await {
-        issues.push(item?);
-    }
+    let issues: Vec<Issue> =
+        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
     cx.trace(&format!("{} issue(s) after a cap of {cap}", issues.len()));
 
     if cx.emit.machine() {
@@ -775,20 +770,18 @@ async fn depends_list(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
     // the other.
     let walk_blockers = async {
         let q = IssueListIssueDependenciesQuery::default();
-        let mut stream = cx.api.issue().list_issue_dependencies(cx.owner()?, cx.name()?, index, &q);
-        let mut out: Vec<Issue> = Vec::new();
-        while let Some(item) = stream.next().await {
-            out.push(item?);
-        }
+        let out: Vec<Issue> = cx
+            .api
+            .issue()
+            .list_issue_dependencies(cx.owner()?, cx.name()?, index, &q)
+            .try_collect()
+            .await?;
         Ok::<_, Error>(out)
     };
     let walk_blocked = async {
         let q = IssueListBlocksQuery::default();
-        let mut stream = cx.api.issue().list_blocks(cx.owner()?, cx.name()?, index, &q);
-        let mut out: Vec<Issue> = Vec::new();
-        while let Some(item) = stream.next().await {
-            out.push(item?);
-        }
+        let out: Vec<Issue> =
+            cx.api.issue().list_blocks(cx.owner()?, cx.name()?, index, &q).try_collect().await?;
         Ok::<_, Error>(out)
     };
     // `join!` and a fixed unwrap order, not `try_join!`: on a repository where both walks fail

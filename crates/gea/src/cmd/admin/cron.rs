@@ -11,7 +11,7 @@
 //! not lying about a maintenance job.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
+use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::error::Result;
 
@@ -108,12 +108,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
 /// on page two, which is a worse failure than not checking at all.
 async fn task_names(api: &Api) -> Result<Vec<String>> {
     let q = gitea_client::query::AdminCronListQuery::default();
-    let mut stream = std::pin::pin!(api.admin().cron_list(&q));
-    let mut names = Vec::new();
-    while let Some(task) = stream.next().await {
-        names.push(task?.name);
-    }
-    Ok(names)
+    api.admin().cron_list(&q).map_ok(|task| task.name).try_collect().await
 }
 
 fn stamp(t: &Option<gitea_core::types::Timestamp>) -> String {
