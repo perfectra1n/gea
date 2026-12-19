@@ -25,7 +25,8 @@
 //!
 //! [`TypedUrl::parse_site`] refuses any `@` after the authority, for a value that names a host
 //! and a repository and nothing else. Every refusal for an `@` asks for the password's
-//! characters percent-encoded, [`AMBIGUOUS_USERINFO`].
+//! characters percent-encoded, [`AMBIGUOUS_USERINFO`]; a host or port that fails after a
+//! userinfo read whole is refused for what is wrong with it.
 
 use url::{ParseError, Url};
 
@@ -67,8 +68,11 @@ impl<'a> TypedUrl<'a> {
             return Err("no host part");
         }
         let credentials = authority.contains('@');
-        // An `@` with nothing after it reads as meant: the standard has no other reading.
-        let doubtful = |why| if t.contains('@') { AMBIGUOUS_USERINFO } else { why };
+        // An `@` after the authority is a userinfo cut short at a `/`, `?` or `#` in it, part of
+        // which the standard then reads as the host and port: a failure there is the password's,
+        // and the advice is to encode it. A userinfo read whole leaves the host and port after
+        // it to fail on their own, which is said as it is.
+        let doubtful = |why| if rest.contains('@') { AMBIGUOUS_USERINFO } else { why };
 
         // http or https as written, so a written port that is the other's default is kept;
         // anything else (`ssh`, `git`) is read with https's rules for a host, which are the
@@ -219,6 +223,25 @@ mod tests {
             ("https://h\\o", "contains a `\\`"),
             ("a b://h", "contains a space"),
             ("x?y://h", "not a URL"),
+        ] {
+            assert_eq!(TypedUrl::parse(value), Err(why), "{value}");
+        }
+    }
+
+    /// Bug this prevents: a host refused with advice about percent-encoding a password when the
+    /// password was read whole and the host or port after it is what is wrong. The advice is for
+    /// a userinfo cut short, read as a host and a port; any other failure is given as it is.
+    #[test]
+    fn only_a_cut_userinfo_is_refused_with_the_encoding_advice() {
+        for value in ["https://u:Ab7k/Cd9Xy@h", "https://[u:p/x@h", "u:S3cr?tZq@:99999"] {
+            assert_eq!(TypedUrl::parse(value), Err(AMBIGUOUS_USERINFO), "{value}");
+        }
+        for (value, why) in [
+            ("https://u:p@[::zz]/o", "not an IPv6 address"),
+            ("https://u:p@/o", "no host part"),
+            ("u:p@w@h:notaport/o", "port is not a number"),
+            ("https://TOKEN@h:99999", "port is not a number"),
+            ("//u:p@h%zz", "not a host name"),
         ] {
             assert_eq!(TypedUrl::parse(value), Err(why), "{value}");
         }
