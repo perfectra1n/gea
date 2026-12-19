@@ -19,7 +19,7 @@ browser                    default
 color             auto     default
 credential_store  keyring  default
 editor            hx       config
-http_timeout      none     default
+http_timeout      0        default
 oauth_client_id            default
 pager                      default
 prompt            enabled  default
@@ -30,7 +30,7 @@ browser                    default
 color             auto     default
 credential_store  keyring  default
 editor            hx       config
-http_timeout      none     default
+http_timeout      0        default
 oauth_client_id            default
 pager             cat      host
 prompt            enabled  default

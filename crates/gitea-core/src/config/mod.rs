@@ -830,7 +830,7 @@ fn default_for(key: &str) -> String {
         "prompt" => Prompt::default().as_str().to_owned(),
         "color" => ColorPref::default().as_str().to_owned(),
         "credential_store" => CredentialStore::default().as_str().to_owned(),
-        "http_timeout" => "none".to_owned(),
+        "http_timeout" => HttpTimeout::NONE.to_string(),
         _ => String::new(),
     }
 }
@@ -1168,7 +1168,9 @@ mod tests {
         );
         assert_eq!(c.http_timeout(None), HttpTimeout::NONE);
         let listed: BTreeMap<_, _> = c.list(None).into_iter().collect();
-        assert_eq!(listed["http_timeout"], "none");
+        // The default lists as what `config set http_timeout` takes back.
+        assert_eq!(listed["http_timeout"], "0");
+        assert_eq!(listed["http_timeout"].parse::<HttpTimeout>().unwrap(), HttpTimeout::NONE);
     }
 
     #[test]
