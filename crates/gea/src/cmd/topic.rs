@@ -50,7 +50,7 @@ use gitea_client::gitea_model::RepoTopicOptions;
 use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -99,14 +99,10 @@ pub struct Set {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let fields = match &args.command {
-        Cmd::List => match Json::resolve(globals, OP_LIST)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        },
-        // The write routes answer 204, so there is no response to select fields from; the human
-        // output is the resulting list, which `list` can show.
-        _ => None,
+    // Every leaf prints the resulting list, so every leaf selects from the list's fields: the
+    // write routes answer 204, and what follows them is the list `list` shows.
+    let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Op(OP_LIST))? else {
+        return Ok(());
     };
 
     // Validated before the runtime exists, so a bad name costs no request and no configuration.
@@ -129,8 +125,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = crate::output::stdout();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List => {
@@ -357,19 +352,19 @@ mod tests {
         let slug: RepoSlug = "acme/widget".parse().unwrap();
         let topics = fetch(&api, &slug).await.unwrap();
 
-        let human =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::piped(), |e| {
-                show(e, &topics)
-            });
-        assert_eq!(human, "cli\ngitea\nrust\n");
-
-        let g = GlobalOpts { json: Some("topics".into()), ..GlobalOpts::default() };
-        let json = testing::captured(
-            &g,
-            Some(vec!["topics".into()]),
+        let human = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
             &crate::output::Term::piped(),
             |e| show(e, &topics),
         );
+        assert_eq!(human, "cli\ngitea\nrust\n");
+
+        let g = GlobalOpts { json: Some("topics".into()), ..GlobalOpts::default() };
+        let json =
+            testing::emitted(&g, FieldTable::Op(OP_LIST), &crate::output::Term::piped(), |e| {
+                show(e, &topics)
+            });
         assert_eq!(json, "{\"topics\":[\"cli\",\"gitea\",\"rust\"]}\n");
     }
 }
@@ -413,6 +408,12 @@ mod output_contract {
             &["topic", "set", "cli", "rust", "--json"],
             &["topic", "set", "cli", "rust", "--jq", ".topics | length"],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["topic", "add", "cli"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

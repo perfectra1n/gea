@@ -153,13 +153,34 @@ pub fn emitted(
     term: &Term,
     body: impl FnOnce(&mut Emit<'static>) -> gitea_core::Result<()>,
 ) -> String {
+    let (mut emit, buf) = buffered(globals, table, term);
+    body(&mut emit).expect("output step");
+    buf.text()
+}
+
+/// A prepared and bound [`Emit`] for `table` that writes into `buf`, for a test that drives a
+/// verb itself and reads back with [`crate::output::capture::Buffer::text`].
+pub fn emit_into(
+    globals: &GlobalOpts,
+    table: FieldTable,
+    term: &Term,
+    buf: &crate::output::capture::Buffer,
+) -> Emit<'static> {
     let Prepared::Ready(emit) = Emit::prepare(globals, table).expect("output flags") else {
         panic!("a bare --json is answered before any output step")
     };
+    emit.bind(term).to(Sink::Buffer(buf.clone()))
+}
+
+/// A prepared and bound [`Emit`] for `table` over a fresh buffer, for a test that drives an
+/// async output step itself; read what it wrote with [`crate::output::capture::Buffer::text`].
+pub fn buffered(
+    globals: &GlobalOpts,
+    table: FieldTable,
+    term: &Term,
+) -> (Emit<'static>, crate::output::capture::Buffer) {
     let buf = crate::output::capture::Buffer::default();
-    let mut emit = emit.bind(term).to(Sink::Buffer(buf.clone()));
-    body(&mut emit).expect("output step");
-    buf.text()
+    (emit_into(globals, table, term, &buf), buf)
 }
 
 /// `value` the way `--json <select>` prints it, piped (so: compact, one line).
