@@ -1260,6 +1260,12 @@ fn release_assets_rename_and_the_latest_release_is_the_default() {
     let latest = inst.gea(["release", "view", "-R", &slug, "--json", "tag_name"]);
     latest.assert_ok("gea release view with no tag");
     assert_eq!(latest.json()["tag_name"], "v2.0.0", "not the latest published: {}", latest.stdout);
+    // Named on stderr even though nobody is watching: the run is not a terminal.
+    assert!(
+        latest.stderr.contains("using the latest release, v2.0.0"),
+        "the default release was not named: {}",
+        latest.stderr
+    );
 
     let dir = scratch.join("latest");
     inst.gea(["release", "download", "-R", &slug, "-p", "one.*", "-D", &dir.to_string_lossy()])
