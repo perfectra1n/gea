@@ -308,7 +308,12 @@ impl<G: GitCtx> DryRunGit<G> {
         self.log.withhold(Withheld::Command(WithheldCommand {
             program: "git".to_owned(),
             dir: self.dir.clone(),
-            args: args.iter().map(|a| redact::url(&a.to_string_lossy()).into_owned()).collect(),
+            // Each argument as free text: git reads a password only in a `scheme://` URL, and an
+            // `@` elsewhere (`user.email=a@b`, a ref) is not one to mask.
+            args: args
+                .iter()
+                .map(|a| redact::urls_in_text(&a.to_string_lossy()).into_owned())
+                .collect(),
         }))
     }
 }

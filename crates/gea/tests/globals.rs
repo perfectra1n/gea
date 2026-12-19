@@ -585,17 +585,69 @@ fn a_password_in_a_url_never_comes_back_in_a_refusal() {
     // The passwords side by side: a `status` case waits out its retries for seconds.
     std::thread::scope(|scope| {
         for (password, fragments) in PASSWORDS {
-            scope.spawn(move || no_fragment_comes_back(&url_argument_cases(password), fragments));
+            scope.spawn(move || {
+                no_fragment_comes_back(&url_argument_cases(&format!("user:{password}@")), fragments)
+            });
         }
     });
 }
 
-/// Every URL-taking argument, handed `user:{secret}@` in each shape a URL is typed.
-fn url_argument_cases(secret: &str) -> Vec<Vec<String>> {
-    let other = format!("https://user:{secret}@other.example");
-    let here = format!("https://user:{secret}@127.0.0.1:9");
-    let relative = format!("//user:{secret}@other.example");
-    let bare = format!("user:{secret}@other.example");
+/// Bug this prevents: a token in a URL's query printed back, in any case of its name, followed by
+/// a fragment or not. Every URL-taking argument is handed one with the query in place.
+#[test]
+fn a_token_in_a_query_never_comes_back() {
+    let queries =
+        ["?token=Qz8Vt4", "?page=1&access_token=Qz8Vt4", "?private_token=Qz8Vt4", "?ToKeN=Qz8Vt4"];
+    std::thread::scope(|scope| {
+        for query in queries {
+            scope.spawn(move || {
+                let cases: Vec<Vec<String>> = url_argument_cases("")
+                    .into_iter()
+                    .map(|argv| argv.into_iter().map(|a| with_query(&a, query)).collect())
+                    .collect();
+                no_fragment_comes_back(&cases, &["Qz8Vt4"]);
+            });
+        }
+    });
+    // A dry run prints the request it would send, query and all, with or without a scheme.
+    for endpoint in ["repos/o/r?token=Qz8Vt4", "/repos/o/r?ToKeN=Qz8Vt4#x"] {
+        for format in [&["--dry-run"][..], &["--dry-run", "--json"]] {
+            let out = cmd(tmp().path())
+                .env("GEA_HOST", NOWHERE)
+                .env("GEA_TOKEN", "t")
+                .args(["api", "-X", "DELETE", endpoint])
+                .args(format)
+                .output()
+                .expect("runs");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{endpoint} {format:?}: {said}");
+            assert!(!said.contains("Qz8Vt4"), "{endpoint} {format:?}: {said}");
+        }
+    }
+}
+
+/// `query` put into `arg` where a URL's query goes, in front of any `#fragment`, when `arg` is a
+/// URL on one of the hosts [`url_argument_cases`] names.
+fn with_query(arg: &str, query: &str) -> String {
+    if !(arg.contains("other.example") || arg.contains("127.0.0.1:9")) {
+        return arg.to_owned();
+    }
+    let trimmed = arg.trim_end();
+    let (url, tail) = trimmed.split_at(trimmed.find('#').unwrap_or(trimmed.len()));
+    format!("{url}{query}{tail}{}", &arg[trimmed.len()..])
+}
+
+/// Every URL-taking argument, handed `userinfo` (`user:secret@`, or nothing) in each shape a URL
+/// is typed.
+fn url_argument_cases(userinfo: &str) -> Vec<Vec<String>> {
+    let other = format!("https://{userinfo}other.example");
+    let here = format!("https://{userinfo}127.0.0.1:9");
+    let relative = format!("//{userinfo}other.example");
+    let bare = format!("{userinfo}other.example");
     let comment = |base: &str, tail: &str| format!("{base}/o/r/pulls/1{tail}");
     vec![
         // A pull request, in every `gea pr` positional.

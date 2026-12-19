@@ -34,7 +34,6 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
-use gitea_core::types::authority::Authority;
 use gitea_model::{PushMirror, Repository};
 
 use crate::args::{YesArg, duration};
@@ -280,8 +279,9 @@ async fn add(
 /// *and* is now in the user's shell history. `--username`/`--password` keep it out of both.
 fn credentials_in_address(address: &str) -> Option<String> {
     // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
-    // what makes it a password.
-    let userinfo = Authority::any(address.trim()).userinfo?;
+    // what makes it a password. Read as the masking reads it, so a note is never missing where
+    // the masking would hide something.
+    let userinfo = gitea_core::http::redact::userinfo(address.trim())?;
     if !userinfo.contains(':') {
         return None;
     }

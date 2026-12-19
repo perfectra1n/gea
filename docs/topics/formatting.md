@@ -55,7 +55,9 @@ take `--page` say so rather than ignoring it.
 
 Values under secret-looking keys (`password`, `token`, `secret`, …), `?token=` and any
 `user@` or `user:password@` in URLs are masked, all of it, since a token is often written
-where a user name goes. The one exception is an `ssh://` login name with no password
+where a user name goes. Everything from the host's start to a URL's last `@` is masked,
+since a password may hold `/`, `?` or `#`: a URL with an `@` in its path or query
+(`https://host/o/r/src/a@b`) shows as `https://<redacted>@b`. The one exception is an `ssh://` login name with no password
 (`ssh://git@host/…`), which is not a credential and is kept so the remote stays
 recognisable. A URL under a key ending in `url` (a webhook's target) that
 points anywhere but the instance shows only `scheme://host/<redacted>`: for Slack, Discord
