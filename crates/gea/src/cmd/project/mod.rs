@@ -764,6 +764,50 @@ mod tests {
         assert!(crate::exit::is_broken_pipe(&err), "{:?}", err.kind());
     }
 
+    /// The whole output contract of `project list` and `project view`, as the binary runs them:
+    /// the human view (piped), `--json <fields>`, `--jq`, a bare `--json`, and an empty list.
+    #[test]
+    fn list_and_view_whole_command_output() {
+        use std::sync::Arc;
+        const BOARDS: &str = r#"[{"id":3,"title":"Roadmap","state":"open"},
+            {"id":4,"title":"Old","state":"closed"}]"#;
+        const COLUMNS: &str = r#"[{"id":11,"title":"To Do","sorting":1,"default":true},
+            {"id":12,"title":"Done","sorting":2,"default":false}]"#;
+        const ISSUES: &str = r#"[{"id":942,"number":42,"title":"add the thing"}]"#;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/projects", |c| {
+            let state = c.query_param("state").unwrap_or("open");
+            testing::paged(c, if state == "closed" { "[]" } else { BOARDS })
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/projects/3/columns", |c| {
+            testing::paged(c, COLUMNS)
+        });
+        let fake =
+            testing::on_fn(fake, "GET", "/api/v1/repos/o/r/projects/3/columns/11/issues", |c| {
+                testing::paged(c, ISSUES)
+            });
+        let fake =
+            testing::on_fn(fake, "GET", "/api/v1/repos/o/r/projects/3/columns/12/issues", |c| {
+                testing::paged(c, "[]")
+            });
+        let report = testing::output_report(
+            &[
+                &["project", "list", "-R", "o/r"],
+                &["project", "list", "-R", "o/r", "--json", "id,title"],
+                &["project", "list", "-R", "o/r", "--jq", ".[].title"],
+                &["project", "list", "-R", "o/r", "--json"],
+                &["project", "list", "-R", "o/r", "--state", "closed"],
+                &["project", "list", "-R", "o/r", "--state", "closed", "--json", "id"],
+                &["project", "view", "Roadmap", "-R", "o/r"],
+                &["project", "view", "Roadmap", "-R", "o/r", "--json", "title,columns"],
+                &["project", "view", "Roadmap", "-R", "o/r", "--jq", ".columns[].title"],
+                &["project", "view", "Roadmap", "-R", "o/r", "--json"],
+            ],
+            &Arc::new(fake),
+            testing::checkout,
+        );
+        insta::assert_snapshot!(report);
+    }
+
     /// Bug this prevents: `--json titel` printing `[{},{}]` — a board list with nothing in it —
     /// instead of saying the field does not exist.
     #[test]
