@@ -56,11 +56,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 
     if gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
-        common::warn(&gitea_core::ErrorKind::Usage(format!(
+        common::warn_message(&format!(
             "a token is still exported in your environment ({}), and no process can unset a \
              variable in its parent shell; unset it yourself or gea will keep using it",
             gitea_core::config::secrets::TOKEN_VARS.join(" or ")
-        )));
+        ));
     }
 
     let mut out = Emit::plain(globals);
