@@ -236,7 +236,7 @@ fn search(m: &clap::ArgMatches) -> Result<(), Fail> {
         m.get_many::<String>("terms").map(|v| v.cloned().collect()).unwrap_or_default();
     let hits = gea_raw::search::search(OPS, &terms, gea_raw::search::DEFAULT_LIMIT);
     let text = gea_raw::search::render(&hits, &terms);
-    let mut out = std::io::stdout().lock();
+    let mut out = gea::output::stdout();
     out.write_all(text.as_bytes()).map_err(|e| Fail::from(gitea_core::Error::from(e)))?;
     out.flush().map_err(|e| Fail::from(gitea_core::Error::from(e)))?;
     Ok(())

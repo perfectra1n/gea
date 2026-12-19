@@ -11,7 +11,7 @@ use gitea_core::dry_run::{Withheld, WithheldBody};
 use gitea_core::error::Result;
 use serde_json::{Value, json};
 
-use crate::output::{Dest, Filter, Term, jq, open_report_file, write_json};
+use crate::output::{Dest, Filter, Term, jq, open_report_file, process_stdout, write_json};
 use crate::session::{DryRun, Report};
 
 /// How the command ended, as far as its report is concerned.
@@ -45,9 +45,7 @@ pub fn write_report_to_dest(dry_run: &DryRun, outcome: Outcome) -> Result<()> {
         return Ok(());
     }
     match dry_run.dest() {
-        Dest::Stdout => {
-            write_report(dry_run, outcome, &Term::detect(), &mut std::io::stdout().lock())
-        }
+        Dest::Stdout => write_report(dry_run, outcome, &Term::detect(), &mut process_stdout()),
         Dest::File(path) => {
             write_report(dry_run, outcome, &Term::piped(), &mut open_report_file(path)?)
         }
