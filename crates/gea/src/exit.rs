@@ -289,11 +289,35 @@ fn write_json_line(v: &serde_json::Value) {
 /// label differs, and it is replaced by dropping `render`'s first line and writing our own,
 /// rather than by styling a second copy of the message.
 pub fn warn(warning: &Error, color: render::Color) {
-    let _ = write!(io::stderr().lock(), "{}", warning_text(warning, color));
+    self::warning(&render::error_headline(warning), &kept(warning), color);
 }
 
-/// What [`warn`] prints, each line ended.
-fn warning_text(warning: &Error, color: render::Color) -> String {
+/// [`clone_kindless`], keeping the command's hint, which the remedy shows as its last note: for
+/// a kind reconstructed only as its headline it may be the one useful detail.
+fn kept(warning: &Error) -> Error {
+    let copy = clone_kindless(warning);
+    match &warning.ctx.hint {
+        Some(hint) => copy.with_hint(hint.clone()),
+        None => copy,
+    }
+}
+
+/// Report a non-fatal problem that is a sentence rather than an [`ErrorKind`]: an alias line
+/// that was skipped, a config key this build does not know.
+///
+/// Rendered exactly as [`warn`] renders a usage problem carrying `message`, generic remedy and
+/// all, without the caller having to dress a warning up as a usage error.
+pub fn warn_message(message: &str, color: render::Color) {
+    warning(message, &usage(message), color);
+}
+
+/// The one warning writer.
+fn warning(headline: &str, rendered: &Error, color: render::Color) {
+    let _ = write!(io::stderr().lock(), "{}", warning_text(headline, rendered, color));
+}
+
+/// `label headline`, then the body [`render`] gives `rendered`, each line newline-terminated.
+fn warning_text(headline: &str, rendered: &Error, color: render::Color) -> String {
     let label = match color {
         render::Color::Never => "warning:".to_owned(),
         render::Color::Always => {
@@ -301,20 +325,14 @@ fn warning_text(warning: &Error, color: render::Color) -> String {
             format!("{}warning:{}", s.render(), s.render_reset())
         }
     };
-    // The copy keeps the command's hint, which the remedy shows as its last note: for a kind
-    // reconstructed only as its headline it may be the one useful detail.
-    let mut copy = clone_kindless(warning);
-    if let Some(hint) = &warning.ctx.hint {
-        copy = copy.with_hint(hint.clone());
-    }
-    let full = render::render(&copy, color);
+    let full = render::render(rendered, color);
     let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-    let mut out = format!("{label} {}\n", render::error_headline(warning));
+    let mut text = format!("{label} {headline}\n");
     if !body.trim().is_empty() {
-        out.push_str(body.trim_end());
-        out.push('\n');
+        text.push_str(body.trim_end());
+        text.push('\n');
     }
-    out
+    text
 }
 
 /// `ErrorKind` is deliberately not `Clone` (it holds an `io::Error`), and [`render::render`]
@@ -418,9 +436,24 @@ mod tests {
             server_message: None,
         })
         .with_hint("the jobs are: build (id 11), lint (id 12)");
-        let text = warning_text(&e, render::Color::Never);
+        let text = warning_text(&render::error_headline(&e), &kept(&e), render::Color::Never);
         assert!(text.starts_with("warning: there is no job deploy\n"), "{text}");
         assert!(text.contains("the jobs are: build (id 11), lint (id 12)"), "{text}");
+    }
+
+    /// A sentence warning reads exactly as the same sentence wrapped in a usage error did, so
+    /// moving a caller from one to the other changes nothing on stderr.
+    #[test]
+    fn a_message_warning_matches_the_usage_warning_it_replaced() {
+        let message = "skipped gl = not an alias line";
+        for color in [render::Color::Never, render::Color::Always] {
+            let warning = Error::new(ErrorKind::Usage(message.to_owned()));
+            let before =
+                warning_text(&render::error_headline(&warning), &clone_kindless(&warning), color);
+            let after = warning_text(message, &usage(message), color);
+            assert_eq!(before, after);
+            assert!(after.contains(message));
+        }
     }
 
     /// Bug this prevents: `gea … | head -1` exiting non-zero, which turns every such pipeline

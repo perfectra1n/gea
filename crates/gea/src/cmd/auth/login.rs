@@ -194,11 +194,11 @@ fn store_token(
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+            common::warn_message(&format!(
                 "--login {asked} was ignored: this token belongs to {}, and a token is always \
                  filed under the account it actually authenticates as",
                 me.login
-            ))));
+            ));
         }
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
