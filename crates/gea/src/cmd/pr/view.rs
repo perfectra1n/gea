@@ -1,7 +1,5 @@
 //! `gea pr view` — one pull request, in words.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 
@@ -52,21 +50,19 @@ pub async fn run(
 
     let comments = comments_for(&api, &found, args.comments && !emit.machine()).await?;
 
-    common::emit_or(emit, &found.pr, || {
-        let mut out = crate::output::stdout();
-        out.write_all(common::detail(&found.pr, rt.term(), true).as_bytes())?;
+    emit.one_text(&found.pr, |term| {
+        let mut view = common::detail(&found.pr, term, true);
         if args.comments {
-            out.write_all(render_comments(&comments, rt.term()).as_bytes())?;
+            view.push_str(&render_comments(&comments, term));
         }
-        out.flush()?;
-        Ok(())
+        view
     })
 }
 
 /// The comments, but only when something is going to print them.
 ///
 /// Bug this prevents: `gea pr view 42 -c --json state` paying for a comments request whose answer
-/// is then discarded. `emit_or` renders the pull request alone on the machine path, so `-c` is a
+/// is then discarded. The machine path renders the pull request alone on the machine path, so `-c` is a
 /// display flag and nothing more — and `pr view --json` is the shape a script polls in a loop.
 /// `gea issue view` has always returned before its comments fetch; this is the same guard.
 ///
@@ -174,7 +170,7 @@ mod tests {
     }
 
     /// Bug this prevents — the reported one. `gea pr view 42 -c --json state` fetched the
-    /// comments and then threw them away: `emit_or` prints the pull request alone on the machine
+    /// comments and then threw them away: the machine path prints the pull request alone on the machine
     /// path, so `-c` never reaches a renderer. Two requests for one answer, in the shape a script
     /// polls in a loop. `gea issue view` returns before its comments fetch; this is the same
     /// guard, and this test is what keeps it.
