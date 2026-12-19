@@ -29,7 +29,7 @@ use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
-use super::meta::IssueRef;
+use super::meta::{self, IssueRef};
 use super::shared::{self, Cx, IssuePatch, IssueVerb, Outcome};
 use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
@@ -129,6 +129,8 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     }
     let draft = compose(cx, a).await?;
     let body = create_option(cx, &draft).await?;
+    // Found before the issue exists, so a typo creates nothing.
+    let boards = meta::find_boards(&cx.api, cx.repo()?, &a.projects.projects).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
@@ -146,6 +148,21 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             return Err(e);
         }
     };
+    if !boards.is_empty() {
+        let placed = meta::apply_projects(&cx.api, &cx.term, &issue, &boards, &[]).await;
+        if let Err(e) = placed {
+            let titles: Vec<String> =
+                a.projects.projects.iter().map(|t| format!("--add-project '{t}'")).collect();
+            support::warn(&format!(
+                "issue #{} was created, but not put on every board; finish with `gea issue edit \
+                 {} {}`",
+                issue.number,
+                issue.number,
+                titles.join(" ")
+            ));
+            return Err(e);
+        }
+    }
     emit_issue(cx, &issue, "Created")
 }
 
@@ -779,6 +796,8 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 /// write has gone through, so a failed edit never prints a note about a change it did not make.
 async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     let assignees = validate_edit(a)?;
+    // Every board is found before anything is written.
+    let (add_boards, remove_boards) = a.projects.find(&cx.api, cx.repo()?).await?;
 
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
     // an editor is consumed; the flags below then take the copy already read.
@@ -811,11 +830,16 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
 
     let notes = edit_labels(cx, a, &mut current).await?;
 
-    let issue = if patch.is_empty() {
+    let mut issue = if patch.is_empty() {
         shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?
     } else {
         shared::patch_issue(&cx.api, cx.repo()?, a.target.number, &patch).await?
     };
+    if !a.projects.is_empty() {
+        meta::apply_projects(&cx.api, &cx.term, &issue, &add_boards, &remove_boards).await?;
+        // The boards are not in the patch's answer; the issue is read again to show them.
+        issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
+    }
     Ok((issue, notes))
 }
 
@@ -826,6 +850,7 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
     assignees.validate("assignee", Compare::IgnoreCase)?;
+    a.projects.sets()?;
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
@@ -835,12 +860,14 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
         && a.milestone.is_none()
         && !a.remove_milestone
         && a.deadline.is_empty()
-        && a.issue_ref.is_empty();
+        && a.issue_ref.is_empty()
+        && a.projects.is_empty();
     if nothing {
         return Err(support::usage(
             "nothing to change; pass --title, -b/--body, -e/--editor, --add-label, \
              --remove-label, --add-assignee, --remove-assignee, -m/--milestone, \
-             --remove-milestone, --deadline, --remove-deadline, --ref or --remove-ref",
+             --remove-milestone, --deadline, --remove-deadline, --ref, --remove-ref, \
+             --add-project or --remove-project",
         ));
     }
     Ok(assignees)
@@ -1287,6 +1314,7 @@ mod tests {
             remove_milestone: false,
             deadline: Default::default(),
             issue_ref: Default::default(),
+            projects: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1337,6 +1365,7 @@ mod tests {
             remove_milestone: false,
             deadline: Default::default(),
             issue_ref: Default::default(),
+            projects: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -2423,6 +2452,7 @@ mod tests {
             remove_milestone: false,
             deadline: Default::default(),
             issue_ref: Default::default(),
+            projects: Default::default(),
         };
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -2461,6 +2491,7 @@ mod tests {
             remove_milestone: false,
             deadline: Default::default(),
             issue_ref: Default::default(),
+            projects: Default::default(),
         };
         let e = edit(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);

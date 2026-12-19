@@ -22,6 +22,7 @@ use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result, usage};
 use gitea_core::types::HexColor;
+use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
 use gitea_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
@@ -64,8 +65,18 @@ impl Scope {
     ) -> Result<Self> {
         let Some(owner) = owner else {
             let repo = rt.repo(globals)?;
-            return Ok(Self::Repo { owner: repo.slug.owner.clone(), repo: repo.slug.name.clone() });
+            return Ok(Self::of_repo(&repo.slug));
         };
+        Self::of_owner(api, owner).await
+    }
+
+    /// A repository's own boards.
+    pub fn of_repo(slug: &RepoSlug) -> Self {
+        Self::Repo { owner: slug.owner.clone(), repo: slug.name.clone() }
+    }
+
+    /// The boards of `owner`: an organization's, yours, or another user's (read-only).
+    pub async fn of_owner(api: &Api, owner: &str) -> Result<Self> {
         match api.org().get(owner).await {
             Ok(_) => return Ok(Self::Org(owner.to_owned())),
             Err(e) if is_not_found(&e) => {}
@@ -317,6 +328,78 @@ pub async fn add_card(
         scope,
         add_issue_to_project_column / current_add_issue_to_project_column(id, column, issue)
     )
+}
+
+/// Take an issue off a board: out of `column`, the one holding it.
+pub async fn remove_card(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    column: ColumnId,
+    issue: IssueId,
+) -> Result<()> {
+    let (id, column, issue) = (id.get(), column.get(), issue.get());
+    at!(
+        api,
+        scope,
+        remove_issue_from_project_column
+            / current_remove_issue_from_project_column(id, column, issue)
+    )
+}
+
+/// The column of `board` that holds `issue`, if any.
+pub fn column_holding(board: &Board, issue: IssueId) -> Option<ColumnId> {
+    board.columns.iter().find(|c| c.cards.iter().any(|card| card.id == issue)).map(|c| c.id)
+}
+
+/// The boards an issue in a repository can join: the repository's own, and its owner's (an
+/// organization's or a user's), read once for any number of titles.
+#[derive(Debug)]
+pub struct IssueBoards {
+    slug: RepoSlug,
+    repo: (Scope, Vec<ProjectRef>),
+    owner: (Scope, Vec<ProjectRef>),
+}
+
+impl IssueBoards {
+    /// Read both listings, closed boards included.
+    pub async fn of(api: &Api, slug: &RepoSlug) -> Result<Self> {
+        let repo = Scope::of_repo(slug);
+        let owner = Scope::of_owner(api, &slug.owner).await?;
+        let (in_repo, in_owner) =
+            futures::join!(list(api, &repo, StateFilter::All), list(api, &owner, StateFilter::All));
+        Ok(Self { slug: slug.clone(), repo: (repo, in_repo?), owner: (owner, in_owner?) })
+    }
+
+    /// The board called `title`: the repository's or the owner's. A title on both is ambiguous,
+    /// and refused with both listed, rather than guessed.
+    pub fn find(&self, title: &str) -> Result<(Scope, ProjectRef)> {
+        let titled = |boards: &[ProjectRef]| -> Result<Option<ProjectRef>> {
+            match pick(boards, title, |p| p.title.as_str(), Matching::Exact) {
+                Ok(hit) => Ok(Some(hit.clone())),
+                Err(Miss::None { .. }) => Ok(None),
+                Err(Miss::Ambiguous { hits }) => Err(usage(format!(
+                    "{} boards are called {title:?} (ids {}); rename one",
+                    hits.len(),
+                    hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+                ))),
+            }
+        };
+        let slug = &self.slug;
+        match (titled(&self.repo.1)?, titled(&self.owner.1)?) {
+            (Some(board), None) => Ok((self.repo.0.clone(), board)),
+            (None, Some(board)) => Ok((self.owner.0.clone(), board)),
+            (Some(here), Some(there)) => Err(usage(format!(
+                "{title:?} is a board of {slug} (id {}) and of {} (id {}); rename one",
+                here.id, slug.owner, there.id
+            ))),
+            (None, None) => Err(not_found(&format!(
+                "neither {slug} nor {} has a board called {title:?}; `gea project list` lists \
+                 them",
+                slug.owner
+            ))),
+        }
+    }
 }
 
 /// Move an issue that is already on a board into another of its columns.

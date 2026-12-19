@@ -53,6 +53,9 @@ Options:
       --deadline <DATE>
           Due date: YYYY-MM-DD (the end of that day, UTC) or an RFC 3339 timestamp
 
+  -p, --project <TITLE>
+          Put it on this project board, by title: the repository's, or its owner's. Repeatable
+
       --recover
           Reuse the title and body saved by a run that failed
 

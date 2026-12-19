@@ -53,6 +53,7 @@
 
 use std::path::PathBuf;
 
+use crate::cmd::issue::{meta, shared};
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
@@ -140,7 +141,10 @@ pub struct Args {
     pub reviewer: Vec<UserArg>,
 
     #[command(flatten)]
-    pub deadline: crate::cmd::issue::meta::DeadlineArg,
+    pub deadline: meta::DeadlineArg,
+
+    #[command(flatten)]
+    pub projects: meta::ProjectsArg,
 
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
@@ -206,6 +210,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
 
+    // Found before anything is sent, so a typo opens no pull request.
+    let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
+
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
     let recovery = match crate::session::dry_run() {
@@ -236,7 +243,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     request_reviews(&api, args, &slug, &pr).await?;
-    let pr = finish(&api, args, &slug, pr).await?;
+    let pr = finish(rt, &api, args, &slug, pr, &boards).await?;
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
 }
 
@@ -518,14 +525,46 @@ async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullReque
         .map(|_| ())
 }
 
-/// What the create request could not carry, written once the pull request exists: an AGit
-/// push has no field for a due date, so it is set on the pull request the push opened.
-async fn finish(api: &Api, args: &Args, slug: &RepoSlug, pr: PullRequest) -> Result<PullRequest> {
-    let Some(due) = args.deadline.due().filter(|_| args.agit && pr.number.get() != 0) else {
+/// What the create request could not carry, written once the pull request exists: its project
+/// boards (the card routes need the pull request's issue id), and, for an AGit push, which has
+/// no field for one, its due date.
+async fn finish(
+    rt: &Runtime,
+    api: &Api,
+    args: &Args,
+    slug: &RepoSlug,
+    pr: PullRequest,
+    boards: &[meta::Board],
+) -> Result<PullRequest> {
+    // A dry run's AGit preview has no pull request to finish.
+    if pr.number.get() == 0 {
         return Ok(pr);
-    };
-    let option = EditPullRequestOption { due_date: Some(due), ..EditPullRequestOption::default() };
-    api.repo().edit_pull_request(&slug.owner, &slug.name, pr.number.get(), &option).await
+    }
+    let n = pr.number;
+    if !boards.is_empty() {
+        let placed = async {
+            let issue = shared::get_issue(api, slug, n).await?;
+            meta::apply_projects(api, rt.term(), &issue, boards, &[]).await
+        };
+        if let Err(e) = placed.await {
+            let titles: Vec<String> =
+                args.projects.projects.iter().map(|t| format!("--add-project '{t}'")).collect();
+            support::warn(&format!(
+                "pull request #{n} was opened, but not put on every board; finish with `gea pr \
+                 edit {n} {}`",
+                titles.join(" ")
+            ));
+            return Err(e);
+        }
+    }
+    match args.deadline.due().filter(|_| args.agit) {
+        Some(due) => {
+            let option =
+                EditPullRequestOption { due_date: Some(due), ..EditPullRequestOption::default() };
+            api.repo().edit_pull_request(&slug.owner, &slug.name, n.get(), &option).await
+        }
+        None => Ok(pr),
+    }
 }
 
 // ------------------------------------------------------------------------------------------ AGit

@@ -53,6 +53,12 @@ Options:
       --remove-ref
           Clear the issue's branch or tag
 
+      --add-project <TITLE>
+          Put it on this project board, by title. Repeatable
+
+      --remove-project <TITLE>
+          Take it off this project board, by title. Repeatable
+
   -h, --help
           Print help (see a summary with '-h')
 

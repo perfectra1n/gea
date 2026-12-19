@@ -885,3 +885,88 @@ fn projects_are_reachable_through_the_rest_api_at_every_owner() {
         .json();
     assert!(ids(&listed).contains(&pid), "{} does not list its own board: {listed}", inst.user);
 }
+
+/// The numbers of the cards on `board`, by column title.
+fn cards_by_column(inst: &Instance, repo: &TestRepo<'_>, board: &str) -> Vec<(String, Vec<i64>)> {
+    let view = inst
+        .gea(["project", "view", board, "--json", "columns", "-R", &repo.slug()])
+        .assert_ok("gea project view")
+        .json();
+    view["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .map(|c| {
+            let cards = c["cards"].as_array().map_or_else(Vec::new, |cards| {
+                cards.iter().filter_map(|card| card["number"].as_i64()).collect()
+            });
+            (c["title"].as_str().unwrap_or_default().to_owned(), cards)
+        })
+        .collect()
+}
+
+/// `issue create -p`, `issue edit --add-project/--remove-project` and `pr edit --add-project`
+/// put issues and pull requests on a board by title, in its default column, and take them off.
+/// A pull request's card is made with its issue id, which a real server distinguishes from its
+/// pull id (the fake cannot: the two are only different numbers on a real instance).
+#[test]
+fn issues_and_prs_join_and_leave_boards_by_title() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue create", "issue edit", "pr create", "pr edit"]);
+    let repo = TestRepo::create_initialized(inst, "boardflags");
+    enable_projects(&repo);
+    let slug = repo.slug();
+    inst.gea(["project", "create", "Roadmap", "--from-template", "basic-kanban", "-R", &slug])
+        .assert_ok("gea project create Roadmap");
+    let on_board = |n: i64| -> Option<String> {
+        cards_by_column(inst, &repo, "Roadmap")
+            .into_iter()
+            .find(|(_, cards)| cards.contains(&n))
+            .map(|(column, _)| column)
+    };
+
+    let issue = inst
+        .gea([
+            "issue", "create", "--title", "planned", "-b", "", "-p", "Roadmap", "-R", &slug,
+            "--json", "number",
+        ])
+        .assert_ok("gea issue create -p Roadmap")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    assert!(on_board(issue).is_some(), "the new issue is not on the board");
+
+    inst.gea(["issue", "edit", &issue.to_string(), "--remove-project", "Roadmap", "-R", &slug])
+        .assert_ok("gea issue edit --remove-project");
+    assert_eq!(on_board(issue), None, "the issue is still on the board");
+    inst.gea(["issue", "edit", &issue.to_string(), "--add-project", "Roadmap", "-R", &slug])
+        .assert_ok("gea issue edit --add-project");
+    assert!(on_board(issue).is_some(), "--add-project did not put it back");
+
+    let (code, body) = repo.api(
+        "POST",
+        "contents/boarded.txt",
+        Some(r#"{"content":"eAo=","branch":"main","new_branch":"boarded"}"#),
+    );
+    assert!((200..300).contains(&code), "{body}");
+    let pr = inst
+        .gea([
+            "pr", "create", "--title", "boarded", "-b", "", "-H", "boarded", "-B", "main", "-p",
+            "Roadmap", "-R", &slug, "--json", "number",
+        ])
+        .assert_ok("gea pr create -p Roadmap")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    assert!(on_board(pr).is_some(), "the new pull request is not on the board");
+    inst.gea(["pr", "edit", &pr.to_string(), "--remove-project", "Roadmap", "-R", &slug])
+        .assert_ok("gea pr edit --remove-project");
+    assert_eq!(on_board(pr), None);
+    inst.gea(["pr", "edit", &pr.to_string(), "--add-project", "Roadmap", "-R", &slug])
+        .assert_ok("gea pr edit --add-project");
+    assert!(on_board(pr).is_some(), "pr edit --add-project did not put it on the board");
+
+    inst.gea(["issue", "edit", &issue.to_string(), "--add-project", "Nope", "-R", &slug])
+        .assert_code(2, "an unknown board")
+        .assert_says("Nope");
+}

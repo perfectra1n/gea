@@ -29,7 +29,7 @@ use serde_json::{Map, Value};
 
 use super::common;
 use crate::args::{PrSelector, UserArg, resolve_users};
-use crate::cmd::issue::meta::DeadlineEdit;
+use crate::cmd::issue::meta::{self, DeadlineEdit, ProjectsEdit};
 use crate::cmd::issue::{lock, shared, timeline};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
@@ -395,6 +395,9 @@ pub struct EditArgs {
 
     #[command(flatten)]
     pub deadline: DeadlineEdit,
+
+    #[command(flatten)]
+    pub projects: ProjectsEdit,
 }
 
 /// `pr edit`'s label and assignee changes, each checked for a value both added and removed.
@@ -413,6 +416,7 @@ impl<'a> EditSets<'a> {
         let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
         labels.validate("label", Compare::IgnoreCase)?;
         assignees.validate("assignee", Compare::IgnoreCase)?;
+        args.projects.sets()?;
         Ok(Self { labels, assignees })
     }
 }
@@ -449,6 +453,9 @@ async fn edit(
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Every board is found before anything is written.
+    let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
+
     // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
     // an editor that discards the existing description is a trap, not a convenience.
     let supplied = args.body.resolve(rt, &found.pr.body)?;
@@ -532,13 +539,24 @@ async fn edit(
         body.extend(due);
     }
 
-    if body.is_empty() {
+    if body.is_empty() && args.projects.is_empty() {
         return Err(usage(
             "no changes specified; see `gea pr edit --help` for settings".to_owned(),
         ));
     }
 
-    let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
+    let index = found.index();
+    let mut updated = if body.is_empty() {
+        found.pr
+    } else {
+        patch(rt, &found.slug, found.index(), Value::Object(body)).await?
+    };
+    if !args.projects.is_empty() {
+        // The card routes take the pull request's *issue* id, not `PullRequest.id`.
+        let issue = shared::get_issue(&api, &found.slug, updated.number).await?;
+        meta::apply_projects(&api, rt.term(), &issue, &add_boards, &remove_boards).await?;
+        updated = api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await?;
+    }
     Ok((updated, notes))
 }
 

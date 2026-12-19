@@ -164,6 +164,9 @@ pub struct CreateArgs {
     #[arg(long = "ref", value_name = "REF")]
     pub issue_ref: Option<meta::IssueRef>,
 
+    #[command(flatten)]
+    pub projects: meta::ProjectsArg,
+
     /// Restore a draft written by an earlier failed run
     #[arg(long, value_name = "FILE")]
     pub recover: Option<std::path::PathBuf>,
@@ -325,6 +328,9 @@ pub struct EditArgs {
 
     #[command(flatten)]
     pub issue_ref: meta::RefEdit,
+
+    #[command(flatten)]
+    pub projects: meta::ProjectsEdit,
 }
 
 #[derive(Debug, ClapArgs)]

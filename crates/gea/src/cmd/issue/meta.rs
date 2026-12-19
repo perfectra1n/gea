@@ -9,11 +9,18 @@ use std::fmt;
 use std::str::FromStr;
 
 use clap::Args as ClapArgs;
-use gitea_core::types::Timestamp;
+use gitea_client::Api;
+use gitea_core::error::Result;
+use gitea_core::types::{RepoSlug, Timestamp};
+use gitea_model::Issue;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use crate::args::{Deadline, Refusal};
+use crate::cmd::project::model::ProjectRef;
+use crate::cmd::project::ops::{self as project, Scope};
+use crate::cmd::support::{self, Compare, SetEdit};
+use crate::output::Term;
 
 // ------------------------------------------------------------------------------- due date
 
@@ -138,6 +145,109 @@ impl RefEdit {
     }
 }
 
+// ------------------------------------------------------------------------------- projects
+
+/// `-p/--project` on `create`.
+#[derive(Debug, Default, ClapArgs)]
+pub struct ProjectsArg {
+    /// Put it on this project board, by title: the repository's, or its owner's. Repeatable
+    #[arg(short = 'p', long = "project", value_name = "TITLE")]
+    pub projects: Vec<String>,
+}
+
+/// `--add-project` and `--remove-project` on `edit`.
+#[derive(Debug, Default, ClapArgs)]
+pub struct ProjectsEdit {
+    /// Put it on this project board, by title. Repeatable
+    #[arg(long, value_name = "TITLE")]
+    pub add_project: Vec<String>,
+
+    /// Take it off this project board, by title. Repeatable
+    #[arg(long, value_name = "TITLE")]
+    pub remove_project: Vec<String>,
+}
+
+impl ProjectsEdit {
+    /// The pair, refused before the runtime when one title is on both sides.
+    pub fn sets(&self) -> Result<SetEdit<'_>> {
+        let sets = SetEdit::new(&self.add_project, &self.remove_project);
+        sets.validate("project", Compare::IgnoreCase)?;
+        Ok(sets)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.add_project.is_empty() && self.remove_project.is_empty()
+    }
+}
+
+/// A board found by title, and whose it is.
+#[derive(Debug, Clone)]
+pub struct Board {
+    scope: Scope,
+    board: ProjectRef,
+}
+
+/// Every title in `titles`, found before anything is written: a typo in the second must not
+/// leave the issue on the first board, or (on `create`) leave an issue created at all.
+pub async fn find_boards(api: &Api, slug: &RepoSlug, titles: &[String]) -> Result<Vec<Board>> {
+    if titles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let known = project::IssueBoards::of(api, slug).await?;
+    found(&known, titles)
+}
+
+impl ProjectsEdit {
+    /// The boards to join and to leave, all found before anything is written.
+    pub async fn find(&self, api: &Api, slug: &RepoSlug) -> Result<(Vec<Board>, Vec<Board>)> {
+        if self.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let known = project::IssueBoards::of(api, slug).await?;
+        Ok((found(&known, &self.add_project)?, found(&known, &self.remove_project)?))
+    }
+}
+
+fn found(known: &project::IssueBoards, titles: &[String]) -> Result<Vec<Board>> {
+    titles
+        .iter()
+        .map(|title| known.find(title).map(|(scope, board)| Board { scope, board }))
+        .collect()
+}
+
+/// Put `issue` on each board of `add` and take it off each of `remove`.
+///
+/// `issue` is an issue or a pull request **as an issue** (`get_issue(pr.number)`): the card
+/// routes take an issue's database id, which for a pull request is not `PullRequest.id`. A board
+/// already holding it (or, for a removal, not holding it) is a note on stderr and no write.
+pub async fn apply_projects(
+    api: &Api,
+    term: &Term,
+    issue: &Issue,
+    add: &[Board],
+    remove: &[Board],
+) -> Result<()> {
+    let n = issue.number;
+    for Board { scope, board } in add {
+        let view = project::view(api, scope, board).await?;
+        if project::column_holding(&view, issue.id).is_some() {
+            support::note(term, &format!("#{n} is already on {:?}", board.title));
+            continue;
+        }
+        let column = project::default_column(&view)?;
+        project::add_card(api, scope, board.id, column, issue.id).await?;
+    }
+    for Board { scope, board } in remove {
+        let view = project::view(api, scope, board).await?;
+        let Some(column) = project::column_holding(&view, issue.id) else {
+            support::note(term, &format!("#{n} is not on {:?}", board.title));
+            continue;
+        };
+        project::remove_card(api, scope, board.id, column, issue.id).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +272,223 @@ mod tests {
         assert_eq!("main".parse::<IssueRef>().unwrap().as_str(), "main");
         let clear = RefEdit { set: None, remove_ref: true };
         assert_eq!(clear.change().as_deref(), Some(""));
+    }
+
+    mod boards {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing as t;
+
+        const REPO: &str = "/api/v1/repos/o/r/projects";
+        const ORG: &str = "/api/v1/orgs/o/projects";
+
+        /// `o` is an organization. The repository has boards `Roadmap` (3) and `Shared` (4), the
+        /// organization `Shared` (8) and `Org` (9). Board 3 has columns 30 (default) and 31, and
+        /// issue 1 (database id 101) sits in 31. Pull request 2 is issue id 102, pull id 902.
+        fn forge() -> Arc<FakeTransport> {
+            let issue = |n: i64, id: i64, pull: &str| {
+                format!(
+                    r#"{{"id":{id},"number":{n},"title":"t{n}","state":"open","html_url":"https://forge.test/o/r/issues/{n}"{pull}}}"#
+                )
+            };
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/orgs/o",
+                Canned::json(200, r#"{"username":"o"}"#),
+            );
+            let fake = t::on(
+                fake,
+                "GET",
+                REPO,
+                t::one_page(
+                    r#"[{"id":3,"title":"Roadmap","state":"open"},{"id":4,"title":"Shared","state":"open"}]"#,
+                ),
+            );
+            let fake = t::on(
+                fake,
+                "GET",
+                ORG,
+                t::one_page(
+                    r#"[{"id":8,"title":"Shared","state":"open"},{"id":9,"title":"Org","state":"open"}]"#,
+                ),
+            );
+            let fake = t::on(
+                fake,
+                "GET",
+                &format!("{REPO}/3/columns"),
+                t::one_page(
+                    r#"[{"id":30,"title":"Todo","default":true,"sorting":0},{"id":31,"title":"Doing","sorting":1}]"#,
+                ),
+            );
+            let fake =
+                t::on(fake, "GET", &format!("{REPO}/3/columns/30/issues"), t::one_page("[]"));
+            let fake = t::on(
+                fake,
+                "GET",
+                &format!("{REPO}/3/columns/31/issues"),
+                t::one_page(&format!("[{}]", issue(1, 101, ""))),
+            );
+            let fake = t::on(
+                fake,
+                "GET",
+                &format!("{ORG}/9/columns"),
+                t::one_page(r#"[{"id":90,"title":"Todo","default":true,"sorting":0}]"#),
+            );
+            let fake = t::on(fake, "GET", &format!("{ORG}/9/columns/90/issues"), t::one_page("[]"));
+            let fake = t::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/issues/1",
+                Canned::json(200, issue(1, 101, "")),
+            );
+            let fake = t::on(
+                fake,
+                "PATCH",
+                "/api/v1/repos/o/r/issues/1",
+                Canned::json(200, issue(1, 101, "")),
+            );
+            let fake = t::on(
+                fake,
+                "POST",
+                "/api/v1/repos/o/r/issues",
+                Canned::json(201, issue(5, 105, "")),
+            );
+            let fake = t::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/issues/2",
+                Canned::json(200, issue(2, 102, r#","pull_request":{}"#)),
+            );
+            let fake = t::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/pulls/2",
+                Canned::json(
+                    200,
+                    r#"{"id":902,"number":2,"title":"p","state":"open","html_url":"https://forge.test/o/r/pulls/2"}"#,
+                ),
+            );
+            let fake = t::on(fake, "POST", &format!("{ORG}/9/columns/90/issues/101"), t::empty());
+            let fake = t::on(fake, "POST", &format!("{ORG}/9/columns/90/issues/102"), t::empty());
+            let fake = t::on(fake, "POST", &format!("{REPO}/3/columns/30/issues/101"), t::empty());
+            let fake =
+                t::on(fake, "DELETE", &format!("{REPO}/3/columns/31/issues/101"), t::empty());
+            Arc::new(fake)
+        }
+
+        fn writes(fake: &FakeTransport) -> Vec<String> {
+            t::requests(fake).into_iter().filter(|r| !r.starts_with("GET")).collect()
+        }
+
+        /// Bug this prevents: an issue created and then a typo in the board title, leaving the
+        /// issue without its board. Titles are found before the create.
+        #[test]
+        fn create_resolves_projects_before_creating() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "create", "--title", "x", "-b", "", "-p", "Nope", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            assert!(result.unwrap_err().to_string().contains("\"Nope\""));
+            assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
+        }
+
+        /// A title on both the repository's boards and the owner's is refused, naming both.
+        #[test]
+        fn a_title_on_repo_and_owner_boards_is_ambiguous() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--add-project", "Shared", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("id 4") && e.contains("id 8"), "{e}");
+            assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
+        }
+
+        /// Adding a board the issue is already on writes nothing; an owner's board gets a card
+        /// in its default column, by the issue's database id.
+        #[test]
+        fn add_project_skips_a_board_already_holding_it() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &[
+                    "issue",
+                    "edit",
+                    "1",
+                    "--add-project",
+                    "Roadmap",
+                    "--add-project",
+                    "Org",
+                    "-R",
+                    "o/r",
+                ],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(writes(&fake), ["POST /api/v1/orgs/o/projects/9/columns/90/issues/101"]);
+        }
+
+        /// Removing finds the column that holds the issue, wherever it is on the board.
+        #[test]
+        fn remove_project_finds_the_column_holding_the_issue() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["issue", "edit", "1", "--remove-project", "Roadmap", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(
+                writes(&fake),
+                ["DELETE /api/v1/repos/o/r/projects/3/columns/31/issues/101"]
+            );
+        }
+
+        /// Bug this prevents: a pull request's card made with `PullRequest.id` (902), which
+        /// names some other issue or none. The card routes take its issue id (102).
+        #[test]
+        fn pr_cards_use_the_issue_id_not_the_pull_id() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["pr", "edit", "2", "--add-project", "Org", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(writes(&fake), ["POST /api/v1/orgs/o/projects/9/columns/90/issues/102"]);
+        }
+
+        /// The same title on both sides is refused before any request.
+        #[test]
+        fn add_and_remove_the_same_project_is_a_usage_error() {
+            for group in ["issue", "pr"] {
+                let fake = forge();
+                let (result, _) = t::run_captured(
+                    &[
+                        group,
+                        "edit",
+                        "1",
+                        "--add-project",
+                        "Org",
+                        "--remove-project",
+                        "org",
+                        "-R",
+                        "o/r",
+                    ],
+                    fake.clone(),
+                    t::checkout,
+                );
+                assert_eq!(result.unwrap_err().exit_code(), 2);
+                assert!(fake.calls().is_empty(), "{group}: {:?}", t::requests(&fake));
+            }
+        }
     }
 }
