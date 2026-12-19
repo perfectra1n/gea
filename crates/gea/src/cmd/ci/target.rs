@@ -35,9 +35,8 @@ use std::str::FromStr;
 
 use gitea_client::{Api, query};
 use gitea_core::config::HostKey;
-use gitea_core::context::RepoSource;
 use gitea_core::context::git::GitCtx;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::Result;
 use gitea_core::http::redact;
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug, written_as_url};
 use gitea_model::{ActionWorkflowRun, PullRequest};
@@ -46,7 +45,7 @@ use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
 use crate::cmd::pr::common;
 use crate::cmd::run::workflow_file;
 use crate::cmd::support;
-use crate::cmd::support::resolve::PrForBranch;
+use crate::cmd::support::resolve::{self, Here, PrForBranch};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -56,6 +55,9 @@ use crate::runtime::Runtime;
 /// with more than this many open pull requests falls back to the branch's tip, which is the same
 /// commit and only loses the "PR #N" in the label.
 const OPEN_PR_SCAN: usize = 200;
+
+/// What to pass when there is no "here": completes `pass …` in [`resolve::here`]'s refusal.
+const HERE_INSTEAD: &str = "a [TARGET]: a pull request (42), a branch, or a commit SHA";
 
 /// Runs per page when listing a commit's runs. A commit has a handful of runs; this only bounds
 /// how a pathological one is paged.
@@ -175,7 +177,7 @@ pub(crate) async fn resolve_target(
         None => {
             // Before the repository: outside a checkout, "you did not say what" is the problem,
             // and a repository-resolution error would bury it.
-            let here = locate_here(rt.git())?;
+            let here = resolve::here(rt.git(), HERE_INSTEAD)?;
             let slug = rt.repo(globals)?.slug.clone();
             resolve_here(rt.git(), api, &slug, here).await
         }
@@ -186,7 +188,7 @@ pub(crate) async fn resolve_target(
         Some(Target::Commit(c)) => {
             let ctx = rt.repo(globals)?;
             // The checkout's objects only say anything about the checkout's repository.
-            let local = from_checkout(&ctx.source).then(|| rt.git());
+            let local = resolve::from_checkout(&ctx.source).then(|| rt.git());
             resolve_commit(local, api, &ctx.slug, c).await
         }
     }?;
@@ -237,26 +239,8 @@ async fn resolve_branch(
     if let Some(pr) = support::resolve::pr_for_branch(api, slug, branch, how).await? {
         return from_pr(slug.clone(), &pr, selector);
     }
-    let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
-        Ok(b) => b,
-        Err(e) if is_missing(&e) => {
-            return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
-        }
-        Err(e) => return Err(e),
-    };
-    let Some(sha) = found.commit.and_then(|c| c.id.parse::<CommitSha>().ok()) else {
-        return Err(support::not_found(gitea_core::error::Resource::Branch, branch, slug));
-    };
+    let sha = resolve::branch_tip(api, slug, branch).await?;
     Ok(Found { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
-}
-
-/// Whether the repository was inferred from the current checkout's remotes, so that the
-/// checkout's objects are that repository's objects.
-///
-/// `-R` and `$GEA_REPO` can name any repository; expanding a short SHA against the local clone
-/// of a different one finds the wrong commit (or one the named repository does not have).
-fn from_checkout(source: &RepoSource) -> bool {
-    matches!(source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. })
 }
 
 /// A commit, expanded to its full SHA.
@@ -273,14 +257,14 @@ async fn resolve_commit(
 ) -> Result<Found> {
     let full = match given.as_full() {
         Some(full) => full,
-        None => match expand_sha(git, api, slug, given).await {
+        None => match resolve::expand_sha(git, api, slug, given).await {
             Ok(full) => full,
-            Err(e) if is_missing(&e) => {
+            Err(e) if resolve::is_missing(&e) => {
                 let branch = given.as_str();
                 return match resolve_branch(api, slug, branch, Some(branch.to_owned())).await {
                     Ok(r) => Ok(r),
                     // Neither: report the commit, which is what the input looked like.
-                    Err(b) if is_missing(&b) => {
+                    Err(b) if resolve::is_missing(&b) => {
                         Err(support::not_found(gitea_core::error::Resource::Commit, given, slug))
                     }
                     Err(b) => Err(b),
@@ -297,95 +281,11 @@ async fn resolve_commit(
     })
 }
 
-/// A short SHA as a full one: local `git` first (when given), the server second.
-///
-/// `<sha>^{commit}` rather than the bare SHA, because `git rev-parse --verify` succeeds for any
-/// well-formed 40-hex string whether or not the object exists, and for a short one it would
-/// happily resolve a tree or a blob. A local miss is not final — the commit may simply not have
-/// been fetched — so it falls through to the server rather than failing.
-///
-/// Both answers must **start with what was typed**. `rev-parse` (and the server's commit lookup)
-/// resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as that
-/// branch's tip — locally, possibly an unpushed one — labelled "commit deadbeef". A result that
-/// is not a prefix match is not this commit; the caller then tries the branch.
-async fn expand_sha(
-    git: Option<&dyn GitCtx>,
-    api: &Api,
-    slug: &RepoSlug,
-    short: &AbbrevSha,
-) -> Result<CommitSha> {
-    let expands =
-        |full: &str| full.parse::<CommitSha>().ok().filter(|full| short.is_prefix_of(full));
-    if let Some(git) = git
-        && git.git_dir()?.is_some()
-    {
-        let out = git.try_run(&["rev-parse", "--verify", &format!("{short}^{{commit}}")])?;
-        if out.ok
-            && let Some(full) = expands(&out.stdout)
-        {
-            return Ok(full);
-        }
-    }
-    // Only the SHA is wanted, so skip the parts of the answer that cost the server most.
-    let q = query::RepoGetSingleCommitQuery {
-        files: Some(false),
-        stat: Some(false),
-        verification: Some(false),
-    };
-    let commit = api.repo().get_single_commit(&slug.owner, &slug.name, short.as_str(), &q).await?;
-    expands(&commit.sha)
-        .ok_or_else(|| support::not_found(gitea_core::error::Resource::Commit, short, slug))
-}
-
-/// Where "here" is, locally, before anything is asked of the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Here {
-    /// On a branch.
-    Branch(String),
-    /// Detached, at this commit.
-    Detached(CommitSha),
-}
-
-fn locate_here(git: &dyn GitCtx) -> Result<Here> {
-    if git.git_dir()?.is_none() {
-        return Err(support::usage(
-            "not inside a git checkout, so there is no branch to show CI for; pass a [TARGET]: \
-             a pull request (42), a branch, or a commit SHA",
-        ));
-    }
-    if let Some(branch) = git.current_branch()? {
-        return Ok(Here::Branch(branch));
-    }
-    let head = local_head(git).ok_or_else(|| {
-        support::usage(
-            "HEAD is detached and does not resolve to a commit; pass a [TARGET]: a pull request \
-             (42), a branch, or a commit SHA",
-        )
-    })?;
-    Ok(Here::Detached(head))
-}
-
-/// `git rev-parse HEAD`, when it names a commit — `None` in a repository with no commits yet.
-fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
-    let out = git.try_run(&["rev-parse", "HEAD"]).ok()?;
-    if !out.ok {
-        return None;
-    }
-    out.stdout.parse().ok()
-}
-
 async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) -> Result<Found> {
     match here {
         Here::Branch(branch) => {
             let resolved = resolve_branch(api, slug, &branch, None).await?;
-            if let Some(local) = local_head(git).filter(|l| *l != resolved.sha) {
-                support::warn(&format!(
-                    "note: local HEAD {} is not what the server has for {branch} ({}); \
-                         showing the server's. Push to run CI on your commits.",
-                    local.short(),
-                    resolved.sha.short()
-                ));
-            }
+            resolve::note_if_local_differs(git, &branch, &resolved.sha);
             Ok(resolved)
         }
         Here::Detached(sha) => Ok(Found {
@@ -395,14 +295,6 @@ async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) 
             selector: None,
         }),
     }
-}
-
-/// A 404 that means "no such branch/commit", in either shape `http::classify` gives it.
-fn is_missing(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { probed: false, .. }
-    )
 }
 
 // ------------------------------------------------------------------------------------- runs
@@ -513,6 +405,8 @@ mod tests {
     use super::*;
     use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
+    use gitea_core::Error;
+    use gitea_core::context::RepoSource;
     use gitea_core::context::git::{FakeGit, GitOutput};
     use gitea_core::http::transport::Canned;
     use gitea_core::types::ids::RunId;
@@ -774,9 +668,7 @@ mod tests {
             resolve_commit(None, &testing::api(fake), &slug(), &abbrev("f36d1a7")).await.unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert!(git.command_lines().is_empty());
-        assert!(!from_checkout(&RepoSource::Flag));
-        assert!(!from_checkout(&RepoSource::Env { var: "GEA_REPO".to_owned() }));
-        assert!(from_checkout(&RepoSource::Remote { remote: "origin".into(), score: 3 }));
+        assert!(!resolve::from_checkout(&RepoSource::Flag));
     }
 
     /// A full SHA is used as it is: no git, no request.
@@ -820,22 +712,6 @@ mod tests {
         assert_eq!(r.label, "branch defaced");
     }
 
-    #[test]
-    fn here_outside_a_checkout_is_a_usage_error_naming_the_positional() {
-        let err = locate_here(&FakeGit::not_a_repo()).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert!(err.to_string().contains("[TARGET]"), "{err}");
-    }
-
-    #[test]
-    fn here_on_a_detached_head_is_the_local_commit() {
-        let git =
-            FakeGit::repo().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
-        assert_eq!(locate_here(&git).unwrap(), Here::Detached(full(SHA)));
-        let git = FakeGit::repo().with_branch("main");
-        assert_eq!(locate_here(&git).unwrap(), Here::Branch("main".into()));
-    }
-
     /// Here resolves to the *server's* commit for the branch, not the working tree's.
     #[tokio::test]
     async fn here_uses_the_servers_commit_for_the_branch() {
@@ -850,7 +726,7 @@ mod tests {
             "/api/v1/repos/o/r/branches/main",
             Canned::json(200, format!(r#"{{"name":"main","commit":{{"id":"{SHA}"}}}}"#)),
         ));
-        let here = locate_here(&git).unwrap();
+        let here = resolve::here(&git, HERE_INSTEAD).unwrap();
         let r = resolve_here(&git, &testing::api(fake), &slug(), here).await.unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert_eq!(r.selector, None, "hints for here must not name a target");
