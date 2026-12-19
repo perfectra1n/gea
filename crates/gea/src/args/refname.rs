@@ -55,6 +55,9 @@ fn why_not(name: &str) -> Option<&'static str> {
     if name == "@" {
         return Some("a lone '@' means HEAD");
     }
+    if name == "HEAD" {
+        return Some("HEAD names the checked-out commit, so a ref called HEAD is ambiguous");
+    }
     if name.starts_with('-') {
         return Some("it starts with '-'");
     }
@@ -109,6 +112,7 @@ mod tests {
             "/x",
             "@{u}",
             "@",
+            "HEAD",
             "x.",
             "a//b",
             ".hidden",

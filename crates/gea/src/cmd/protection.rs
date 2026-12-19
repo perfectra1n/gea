@@ -244,7 +244,7 @@ pub async fn check_teams(api: &Api, slug: &RepoSlug, principals: &[&Principal]) 
     if teams.is_empty() {
         return Ok(());
     }
-    if let Some(foreign) = teams.iter().find(|t| !t.org().eq_ignore_ascii_case(&slug.owner)) {
+    if let Some(foreign) = teams.iter().find(|t| !resolve::same_name_ci(t.org(), &slug.owner)) {
         return Err(usage(format!(
             "{foreign} is a team of {}, and only a team of {} can be on {slug}'s allow-lists",
             foreign.org(),
@@ -326,7 +326,7 @@ impl AllowListEdit {
         let absent = |wanted: &[String], held: &[String]| -> Vec<String> {
             wanted
                 .iter()
-                .filter(|w| !held.iter().any(|h| h.eq_ignore_ascii_case(w)))
+                .filter(|w| !held.iter().any(|h| resolve::same_name_ci(h, w)))
                 .cloned()
                 .collect()
         };
@@ -343,7 +343,8 @@ impl AllowListEdit {
     /// The users and teams (`team NAME`) this edit added that the allow-list `(users, teams)`
     /// the server answered with does not hold.
     pub fn dropped(&self, users: &[String], teams: &[String]) -> Vec<String> {
-        let kept = |held: &[String], name: &str| held.iter().any(|h| h.eq_ignore_ascii_case(name));
+        let kept =
+            |held: &[String], name: &str| held.iter().any(|h| resolve::same_name_ci(h, name));
         self.add_users
             .iter()
             .filter(|u| !kept(users, u))
