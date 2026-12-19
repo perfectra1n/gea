@@ -1235,3 +1235,34 @@ fn logs_names_run_view_with_the_repository_it_was_given() {
         assert!(said.contains(want), "{target:?} {}: {said}", resolved.host);
     }
 }
+
+// ------------------------------------------------------------------------- output contract
+
+/// Every leaf, run whole: human (piped), `--json <fields>`, `--jq`, bare `--json`, the log text,
+/// and the leaves that print no document.
+#[test]
+fn every_leaf_in_every_output_mode() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let fake =
+        on(fake, "GET", "/api/v1/repos/o/r/actions/jobs/11/logs", Canned::text(200, "boom\n"));
+    let fake = on(fake, "POST", &format!("{RUNS}/6442/rerun-failed-jobs"), testing::empty());
+    let fake = Arc::new(fake);
+
+    let argv: [&[&str]; 13] = [
+        &["ci", SHA],
+        &["ci", SHA, "--json", "id,conclusion"],
+        &["ci", "status", SHA, "--jq", ".[].id"],
+        &["ci", "--json"],
+        &["ci", SHA, "--workflow", "nope.yml", "--json", "id"],
+        &["ci", "logs", SHA],
+        &["ci", "logs", SHA, "--json"],
+        &["ci", "logs", SHA, "--jq", "."],
+        &["ci", "rerun", SHA],
+        &["ci", "rerun", SHA, "--json", "id"],
+        &["ci", "rerun", SHA, "--jq", "."],
+        &["ci", "watch", SHA],
+        &["ci", "watch", SHA, "--jq", ".[].id"],
+    ];
+    insta::assert_snapshot!(testing::output_report(&argv, &fake, testing::checkout));
+}

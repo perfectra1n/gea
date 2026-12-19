@@ -1,0 +1,51 @@
+---
+source: crates/gea/src/cmd/notification.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea notification list
+11	unread	o/r	Issue	Fix the build	
+-> ok
+
+$ gea notification list --json id,unread
+[{"id":11,"unread":true}]
+-> ok
+
+$ gea notification list --jq .[].subject.title
+Fix the build
+-> ok
+
+$ gea notification list --json
+id
+pinned
+repository
+subject
+unread
+updated_at
+url
+-> ok
+
+$ gea notification list -R o/empty
+-> ok
+
+$ gea notification list -R o/empty --json id
+[]
+-> ok
+
+$ gea notification list --mark-read
+11	unread	o/r	Issue	Fix the build	
+-> ok
+
+$ gea notification read 11
+-> ok
+
+$ gea notification read 11 --json
+-> exit 2: this command has no selectable --json fields. Remove --json.
+
+$ gea notification read 11 --jq .
+-> ok
+
+$ gea notification read
+-> ok
+
+$ gea notification pin 11 --json id
+-> exit 2: this command has no selectable --json fields. Remove --json.
