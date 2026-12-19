@@ -218,16 +218,9 @@ impl Connection {
             headers.insert(name, value);
         }
 
-        let git = GitTls {
-            insecure: if tls.accepts_invalid_certs() {
-                Insecure::SkipVerification
-            } else {
-                Insecure::Verify
-            },
-            ca_file: settings.ca_file.as_ref().map(|p| p.as_path().to_owned()),
-            client_cert: settings.client_cert.as_ref().map(|p| p.as_path().to_owned()),
-            client_key: settings.client_key.as_ref().map(|p| p.as_path().to_owned()),
-        };
+        let insecure =
+            if tls.accepts_invalid_certs() { Insecure::SkipVerification } else { Insecure::Verify };
+        let git = GitTls::for_settings(settings, insecure);
 
         let conn = Self {
             tls,
