@@ -56,10 +56,13 @@ pub fn check_readable(path: &Path) -> Result<()> {
             path.display()
         )));
     }
-    // Opened, not only looked at: a file that exists but cannot be read would pass a stat and
-    // fail mid-upload, after the release it was for was made.
-    std::fs::File::open(path)
-        .map_err(|e| support::usage(format!("cannot attach {}: {e}", path.display())))?;
+    // A regular file is opened, not only looked at: one that exists but cannot be read would
+    // pass a stat and fail mid-upload, after the release it was for was made. Anything else (a
+    // FIFO, a device) is not opened here, since opening a FIFO blocks until a writer comes.
+    if meta.is_file() {
+        std::fs::File::open(path)
+            .map_err(|e| support::usage(format!("cannot attach {}: {e}", path.display())))?;
+    }
     Ok(())
 }
 
@@ -276,7 +279,9 @@ impl SaveArgs {
     /// (and a note says so).
     pub fn proceed(&self, term: &Term, dest: &Dest) -> Result<bool> {
         let Dest::File(path) = dest else { return Ok(true) };
-        if !path.exists() {
+        // `symlink_metadata`, not `exists`: a dangling symlink is something there, and writing
+        // through it would create its target, possibly outside the directory, unasked.
+        if std::fs::symlink_metadata(path).is_err() {
             return Ok(true);
         }
         match self.existing() {
@@ -618,6 +623,18 @@ mod tests {
         let clobber = SaveArgs { clobber: true, ..SaveArgs::default() };
         assert!(clobber.proceed(&term, &dest).unwrap());
         assert!(SaveArgs::default().proceed(&term, &Dest::Stdout).unwrap());
+    }
+
+    /// Bug this prevents: a dangling symlink at the destination read as nothing there, so the
+    /// download wrote through it, creating its target outside the directory, without --clobber.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_counts_as_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("a.tgz");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &link).unwrap();
+        let e = SaveArgs::default().proceed(&Term::piped(), &Dest::File(link)).unwrap_err();
+        assert!(e.to_string().contains("already exists"), "{e}");
     }
 
     #[test]
