@@ -65,7 +65,7 @@ pub async fn resolve(
     let sha = match rev {
         Some(rev) => commit_of(api, &slug, rev).await?,
         None => match here(rt, &ctx.source)? {
-            Some(Here::Detached(sha)) => sha,
+            Some(Here::Detached(sha)) => on_server(api, &slug, sha).await?,
             Some(Here::Branch(branch)) => {
                 let tip = resolve::branch_tip(api, &slug, &branch).await?;
                 resolve::note_if_local_differs(rt.git(), &branch, &tip);
@@ -129,6 +129,26 @@ pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &RevArg) -> Result<Commi
         .await
         .map_err(|e| e.retarget_not_found(Resource::Commit, rev, Some(slug)))?;
     commit.sha.parse().map_err(|_| not_found(Resource::Commit, rev, slug))
+}
+
+/// `sha`, once the server is known to have it: a detached HEAD may be a commit nobody pushed,
+/// and the status route answers an unknown commit with "no checks", which would make `commit
+/// status` exit 0 for work CI never saw. A commit the server lacks is `ResourceNotFound`.
+async fn on_server(api: &Api, slug: &RepoSlug, sha: CommitSha) -> Result<CommitSha> {
+    let q = gitea_client::query::RepoGetSingleCommitQuery {
+        files: Some(false),
+        stat: Some(false),
+        verification: Some(false),
+    };
+    match api.repo().get_single_commit(&slug.owner, &slug.name, sha.as_str(), &q).await {
+        Ok(_) => Ok(sha),
+        Err(e) if resolve::is_missing(&e) => Err(not_found(Resource::Commit, sha.short(), slug)
+            .with_hint(format!(
+                "HEAD is detached at {}, which {slug} does not have; push it, or pass a REF",
+                sha.short()
+            ))),
+        Err(e) => Err(e),
+    }
 }
 
 /// The commit's web page, which is where `-w` goes for a single commit.
