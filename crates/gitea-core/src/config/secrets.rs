@@ -44,7 +44,7 @@ use zeroize::Zeroize;
 
 use super::Env;
 use super::hosts::{HostKey, Hosts};
-use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource, usage};
+use crate::error::{Error, ErrorKind, KeyringCause, Result, TokenSource, WarningFix, usage};
 use crate::types::Scope;
 
 /// The keyring service name. Stable forever: changing it would orphan every stored token.
@@ -694,13 +694,13 @@ impl<'a> Credentials<'a> {
             Some(v) => match v.parse::<CredentialStore>() {
                 Ok(s) => Some(s),
                 Err(()) => {
-                    warnings.push(
-                        *usage(format!(
+                    warnings.push(ErrorKind::Warning {
+                        problem: format!(
                             "ignoring {STORE_VAR}={v:?}; expected one of: {}",
                             CredentialStore::VALUES.join(", ")
-                        ))
-                        .kind,
-                    );
+                        ),
+                        fix: WarningFix::Unset(vec![STORE_VAR.to_owned()]),
+                    });
                     None
                 }
             },
@@ -1286,7 +1286,14 @@ mod tests {
     fn bad_store_var_warns_and_is_ignored() {
         let env = MapEnv::new().with(STORE_VAR, "vault");
         let creds = Credentials::new(&env);
-        assert!(matches!(creds.warnings().first(), Some(ErrorKind::Usage(_))));
+        assert!(
+            matches!(
+                creds.warnings().first(),
+                Some(ErrorKind::Warning { fix: WarningFix::Unset(vars), .. }) if vars == &[STORE_VAR]
+            ),
+            "{:?}",
+            creds.warnings()
+        );
         assert!(creds.forced.is_none());
     }
 

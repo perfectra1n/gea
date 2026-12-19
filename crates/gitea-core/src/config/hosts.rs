@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
 use crate::dry_run::shell_word;
-use crate::error::{Error, ErrorKind, Result, SavedNameFix, local_failure, usage};
+use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
 use crate::types::Scope;
 use crate::types::TypedUrl;
 
@@ -539,14 +539,14 @@ impl Hosts {
                 continue;
             };
             let masked = h.name.to_string();
-            warnings.push(ErrorKind::SavedHostName {
+            warnings.push(ErrorKind::Warning {
                 problem: format!(
                     "hosts.toml saves the host '{masked}' with credentials in its name, and \
                      without them it names the instance '{}' is saved for; gea keeps it as \
                      written",
                     other.name.as_read()
                 ),
-                fix: SavedNameFix::RemoveCredentialsOrEntry {
+                fix: WarningFix::RemoveCredentialsOrEntry {
                     masked,
                     path: path.to_owned(),
                     logout: selecting_logouts(&data.hosts, h),
@@ -562,12 +562,12 @@ impl Hosts {
             let Some(clean) = name.without_credentials() else { continue };
             if !warned.contains(&clean) {
                 let masked = name.to_string();
-                warnings.push(ErrorKind::SavedHostName {
+                warnings.push(ErrorKind::Warning {
                     problem: format!(
                         "hosts.toml saves the host '{masked}' with credentials in its name; gea \
                          uses it as '{clean}'"
                     ),
-                    fix: SavedNameFix::RemoveCredentials {
+                    fix: WarningFix::RemoveCredentials {
                         masked,
                         host: clean.to_string(),
                         path: path.to_owned(),
@@ -582,14 +582,14 @@ impl Hosts {
                 // Printed masked and alike with another, it cannot be selected: the file it is in
                 // is what to change.
                 let fix = match selecting_logouts(&data.hosts, h) {
-                    logout if logout.is_empty() => SavedNameFix::RemoveCredentialsOrEntry {
+                    logout if logout.is_empty() => WarningFix::RemoveCredentialsOrEntry {
                         masked: h.name.to_string(),
                         path: path.to_owned(),
                         logout,
                     },
-                    logout => SavedNameFix::LogOut(logout),
+                    logout => WarningFix::LogOut(logout),
                 };
-                warnings.push(ErrorKind::SavedHostName {
+                warnings.push(ErrorKind::Warning {
                     problem: format!(
                         "{e}; hosts.toml saves a host by that name, which only that exact name \
                          selects"
@@ -616,7 +616,7 @@ impl Hosts {
     }
 
     /// Non-fatal problems found while loading: [`ErrorKind::CredFilePermissions`], and an
-    /// [`ErrorKind::SavedHostName`] for each saved name gea can use only in part. The caller renders these as warnings; failing
+    /// [`ErrorKind::Warning`] for each saved name gea can use only in part. The caller renders these as warnings; failing
     /// would lock a user out of their own tool over a file mode they can fix in one command.
     pub fn warnings(&self) -> &[ErrorKind] {
         &self.warnings
@@ -1606,15 +1606,11 @@ mod tests {
         let mut h = Hosts::load_at(&path).unwrap();
         let warnings = h.take_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else {
-            panic!("{warnings:?}")
-        };
+        let ErrorKind::Warning { problem, fix } = &warnings[0] else { panic!("{warnings:?}") };
         assert!(problem.contains("not a host"), "{problem}");
         assert_eq!(
             fix,
-            &SavedNameFix::LogOut(vec![
-                "gea auth logout --host 'not a host' --login me".to_owned()
-            ])
+            &WarningFix::LogOut(vec!["gea auth logout --host 'not a host' --login me".to_owned()])
         );
         assert_eq!(h.keys().iter().map(HostKey::as_str).collect::<Vec<_>>(), names);
 
@@ -1722,23 +1718,23 @@ mod tests {
                     [[hosts.logins]]\nuser = \"ci bot\"\n[[hosts.logins]]\nuser = \"me\"\n\n\
                     [[hosts]]\nname = \"no:host\"\nurl = \"https://g\"\n";
         write_atomic(&path, text, Some(0o600)).unwrap();
-        let fixes: Vec<SavedNameFix> = Hosts::load_at(&path)
+        let fixes: Vec<WarningFix> = Hosts::load_at(&path)
             .unwrap()
             .take_warnings()
             .into_iter()
             .filter_map(|k| match k {
-                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                ErrorKind::Warning { fix, .. } => Some(fix),
                 _ => None,
             })
             .collect();
         assert_eq!(
             fixes,
             [
-                SavedNameFix::LogOut(vec![
+                WarningFix::LogOut(vec![
                     "gea auth logout --host 'not a host' --login 'ci bot'".to_owned(),
                     "gea auth logout --host 'not a host' --login me".to_owned(),
                 ]),
-                SavedNameFix::LogOut(vec!["gea auth logout --host no:host".to_owned()]),
+                WarningFix::LogOut(vec!["gea auth logout --host no:host".to_owned()]),
             ]
         );
     }
@@ -1766,11 +1762,11 @@ mod tests {
         let said: Vec<String> = warnings.iter().map(|k| format!("{k:?}")).collect();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(!said[0].contains("s3cr3tT0k"), "{said:?}");
-        let ErrorKind::SavedHostName { problem, fix } = &warnings[0] else { panic!("{said:?}") };
+        let ErrorKind::Warning { problem, fix } = &warnings[0] else { panic!("{said:?}") };
         assert!(problem.contains("as 'git.example.org'"), "{problem}");
         assert_eq!(
             fix,
-            &SavedNameFix::RemoveCredentials {
+            &WarningFix::RemoveCredentials {
                 masked: "https://<redacted>@Git.Example.org/".to_owned(),
                 host: "git.example.org".to_owned(),
                 path: path.clone(),
@@ -1813,11 +1809,11 @@ mod tests {
         assert!(!said.contains("s3cr3tT0k"), "{said}");
         let shown = "https://<redacted>@Git.Example.org/";
         match warnings.as_slice() {
-            [ErrorKind::SavedHostName { problem, fix }] => {
+            [ErrorKind::Warning { problem, fix }] => {
                 assert!(problem.contains("'git.example.org'"), "{problem}");
                 assert_eq!(
                     fix,
-                    &SavedNameFix::RemoveCredentialsOrEntry {
+                    &WarningFix::RemoveCredentialsOrEntry {
                         masked: shown.to_owned(),
                         path: path.clone(),
                         logout: vec![format!("gea auth logout --host '{shown}' --login me")],
@@ -1858,15 +1854,15 @@ mod tests {
         let warnings = h.take_warnings();
         let said = format!("{warnings:?}{:?}", h.hosts());
         assert!(!said.contains("t0ken"), "{said}");
-        let fix = SavedNameFix::RemoveCredentialsOrEntry {
+        let fix = WarningFix::RemoveCredentialsOrEntry {
             masked: "https://<redacted>@h.example".to_owned(),
             path: path.clone(),
             logout: Vec::new(),
         };
-        let fixes: Vec<&SavedNameFix> = warnings
+        let fixes: Vec<&WarningFix> = warnings
             .iter()
             .filter_map(|k| match k {
-                ErrorKind::SavedHostName { fix, .. } => Some(fix),
+                ErrorKind::Warning { fix, .. } => Some(fix),
                 _ => None,
             })
             .collect();
@@ -1912,9 +1908,9 @@ mod tests {
         assert!(!said.contains("Ab7k") && !said.contains("Cd9Xy"), "{said}");
         let shown = "https://<redacted>@h.example";
         match warnings.as_slice() {
-            [ErrorKind::SavedHostName { fix, .. }] => assert_eq!(
+            [ErrorKind::Warning { fix, .. }] => assert_eq!(
                 fix,
-                &SavedNameFix::LogOut(vec![format!("gea auth logout --host '{shown}' --login me")])
+                &WarningFix::LogOut(vec![format!("gea auth logout --host '{shown}' --login me")])
             ),
             other => panic!("{other:?}"),
         }
