@@ -441,7 +441,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     for path in &a.assets {
         transfer::check_readable(path)?;
     }
-    let names = upload_names(&a.assets, None)?;
+    let names = upload_names(&a.assets, None, &a.tag, &cx.repo_args()?)?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
@@ -940,7 +940,8 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     for path in &a.assets {
         transfer::check_readable(path)?;
     }
-    let names = upload_names(&a.assets, a.name.as_ref().map(AttachmentName::as_str))?;
+    let rename = a.name.as_ref().map(AttachmentName::as_str);
+    let names = upload_names(&a.assets, rename, &a.target.tag, &cx.repo_args()?)?;
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     // Every name is checked against the release before the first upload, so a refusal (exit 2)
     // still means nothing was sent.
@@ -965,24 +966,27 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     })
 }
 
-/// Upload one file, streaming it, with a progress bar on a terminal.
-///
-/// **Errors are returned untouched.** A 413 here is `ErrorKind::QuotaExceeded`, which the
-/// renderer turns into a message naming the quota and what to delete; replacing it with
-/// "could not upload asset.tar.gz" would discard the only useful part.
 /// The asset name each file uploads as (`rename`, else its basename), refusing two files that
 /// would upload as one name: two assets of one name are served at random. Checked before
-/// anything is sent.
-fn upload_names(paths: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> {
+/// anything is sent; the refusal's command uploads to release `tag` (`repo_args` its
+/// repository).
+fn upload_names(
+    paths: &[PathBuf],
+    rename: Option<&str>,
+    tag: &str,
+    repo_args: &str,
+) -> Result<Vec<String>> {
     let names =
         paths.iter().map(|path| transfer::upload_name(path, rename)).collect::<Result<Vec<_>>>()?;
     for (i, name) in names.iter().enumerate() {
         if let Some(j) = names[..i].iter().position(|earlier| same_asset_name(earlier, name)) {
             return Err(support::usage(format!(
                 "{} and {} would both be uploaded as {name:?}; upload one of them on its own \
-                 with `gea release upload --name` to call it something else",
+                 under another name with `gea release upload {} {} --name <NEW>{repo_args}`",
                 paths[j].display(),
-                paths[i].display()
+                paths[i].display(),
+                shell_word(tag),
+                shell_word(&paths[i].display().to_string())
             )));
         }
     }
@@ -1162,7 +1166,12 @@ fn temporary_name(name: &str, existing: &[Attachment]) -> String {
         .unwrap_or(base)
 }
 
-/// Upload `path` as `name` to `release`, streaming it from disk.
+/// Upload `path` as `name` to `release`, streaming it from disk, with a progress bar on a
+/// terminal.
+///
+/// **Errors are returned untouched.** A 413 here is `ErrorKind::QuotaExceeded`, which the
+/// renderer turns into a message naming the quota and what to delete; replacing it with
+/// "could not upload asset.tar.gz" would discard the only useful part.
 async fn send(cx: &Cx, release: ReleaseId, path: &Path, name: &str) -> Result<Attachment> {
     let query = gitea_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(name);
     let (owner, repo) = (cx.owner()?, cx.name()?);
@@ -2051,6 +2060,10 @@ mod tests {
         let e = upload(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("would both be uploaded as \"app.tgz\""), "{e}");
+        assert!(
+            e.to_string().contains("--name <NEW> --host git.example.org -R perf3ct/gea`"),
+            "{e}"
+        );
         assert!(fake.calls().is_empty(), "nothing was sent");
     }
 
