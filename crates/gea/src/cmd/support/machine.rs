@@ -66,7 +66,7 @@ impl Triad {
             Some(raw) => match project::resolve(raw, table)? {
                 project::Selection::Discover => {
                     let term = Term::detect();
-                    let mut out = std::io::stdout().lock();
+                    let mut out = crate::output::stdout();
                     project::write_field_list(table, &term, &mut out)?;
                     out.flush()?;
                     return Ok(None);
@@ -151,7 +151,7 @@ pub fn plan(globals: &GlobalOpts, table: &'static [GenSpec]) -> Result<Wanted> {
             let available = super::fields::for_table(table);
             match project::resolve(raw, &available)? {
                 project::Selection::Discover => {
-                    let mut out = std::io::stdout().lock();
+                    let mut out = crate::output::stdout();
                     project::write_field_list(&available, &Term::detect(), &mut out)?;
                     out.flush()?;
                     return Ok(Wanted::Listed);

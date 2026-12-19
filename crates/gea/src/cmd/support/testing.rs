@@ -191,3 +191,37 @@ pub fn checkout() -> gitea_core::context::git::FakeGit {
         .with_branch("feature")
         .with_remote("origin", "https://forge.test/o/r.git")
 }
+
+/// [`run_argv`], also returning what the command wrote to standard output.
+pub fn run_captured(
+    argv: &[&str],
+    fake: Arc<FakeTransport>,
+    git: fn() -> gitea_core::context::git::FakeGit,
+) -> (gitea_core::Result<()>, String) {
+    let buf = crate::output::capture::install();
+    let result = run_argv(argv, fake, git);
+    crate::output::capture::release();
+    (result, buf.text())
+}
+
+/// Every line of `runs` through [`run_captured`], as one reviewable report: the command line,
+/// what it printed, and how it ended.
+///
+/// For pinning a group's whole output contract (human, `--json`, `--jq`, bare `--json`, an empty
+/// list) in one snapshot, so a change to any of it shows up as one reviewed diff.
+pub fn output_report(
+    runs: &[&[&str]],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> gitea_core::context::git::FakeGit,
+) -> String {
+    let mut report = String::new();
+    for argv in runs {
+        let (result, out) = run_captured(argv, Arc::clone(fake), git);
+        let ending = match result {
+            Ok(()) => "ok".to_owned(),
+            Err(e) => format!("exit {}: {e}", e.exit_code()),
+        };
+        report.push_str(&format!("$ gea {}\n{out}-> {ending}\n\n", argv.join(" ")));
+    }
+    report
+}

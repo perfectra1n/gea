@@ -274,11 +274,73 @@ pub fn write_bytes(
 /// The `--output <file>` destination for a text or JSON payload.
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     match dest {
-        Dest::Stdout => Ok(Box::new(io::stdout())),
+        Dest::Stdout => Ok(stdout()),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
         Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
         Dest::File(path) => Ok(Box::new(create_file(path)?)),
+    }
+}
+
+/// Standard output, as a command's primary output reaches it.
+///
+/// Under test, a thread that installed a [`capture::Buffer`] gets that instead, which is how a
+/// whole command run in-process has what it printed asserted on.
+pub fn stdout() -> Box<dyn Write> {
+    #[cfg(test)]
+    if let Some(buf) = capture::installed() {
+        return Box::new(buf);
+    }
+    Box::new(io::stdout())
+}
+
+/// A shared byte buffer standing in for standard output, so tests can read what a command wrote.
+#[cfg(test)]
+pub mod capture {
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::rc::Rc;
+
+    /// The bytes written so far. Clones share them.
+    #[derive(Debug, Clone, Default)]
+    pub struct Buffer(Rc<RefCell<Vec<u8>>>);
+
+    impl Buffer {
+        /// What was written, as text.
+        pub fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.borrow()).into_owned()
+        }
+    }
+
+    impl Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    thread_local! {
+        static STDOUT: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+    }
+
+    /// Send this thread's [`super::stdout`] into a fresh buffer until [`release`].
+    pub fn install() -> Buffer {
+        let buf = Buffer::default();
+        STDOUT.with(|s| *s.borrow_mut() = Some(buf.clone()));
+        buf
+    }
+
+    /// Give this thread its real standard output back.
+    pub fn release() {
+        STDOUT.with(|s| *s.borrow_mut() = None);
+    }
+
+    pub(super) fn installed() -> Option<Buffer> {
+        STDOUT.with(|s| s.borrow().clone())
     }
 }
 
