@@ -220,8 +220,12 @@ pub struct LinkArgs {
 Upload files to a version of a package in the generic registry.
 
 Each file is stored under its base name. A version cannot change once a file is in
-it: a name the version already holds is refused before anything is sent. Upload
-the change as a new version instead.
+it: a name the version already holds with other content is refused before anything
+is sent, and one it holds with the same content is skipped as already stored.
+Upload a change as a new version instead. Names the generic registry refuses (a
+package name beyond letters, digits and -_+., a file name beyond those and
+=:;()[]{}~!@#$%^& and spaces, or a name or version with leading or trailing space)
+are refused before any request too.
 
 Other registry types are published with their own tools (cargo publish, npm
 publish, docker push). The token needs the write:package scope.
@@ -231,11 +235,11 @@ publish, docker push). The token needs the write:package scope.
 pub struct UploadArgs {
     /// Package name
     #[arg(value_name = "NAME")]
-    pub name: String,
+    pub name: GenericName,
 
     /// Version
     #[arg(value_name = "VERSION")]
-    pub version: String,
+    pub version: GenericVersion,
 
     /// Files to upload; each is stored under its base name
     #[arg(required = true, value_name = "FILE")]
@@ -329,7 +333,7 @@ async fn list(
     args: &ListArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
@@ -387,7 +391,7 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
         format!(" matching {}", filters.join(" and "))
     };
     format!(
-        "{owner} has no packages{suffix}. Publish with the registry tool, such as cargo publish, npm publish, or docker push."
+        "{owner} has no packages{suffix}. Publish with the registry's own tool, such as cargo publish, npm publish, or docker push, or upload to the generic registry with gea package upload."
     )
 }
 
@@ -400,7 +404,7 @@ async fn view(
     args: &SelectArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
     let found = resolve(
         api,
         Verb::View,
@@ -473,7 +477,7 @@ async fn files(
     args: &SelectArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
     let found = resolve(
         api,
         Verb::Files,
@@ -526,7 +530,7 @@ async fn versions(
     args: &PackageArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
     let (kind, name) = package_type(api, owner.as_str(), &args.name, args.r#type.as_ref()).await?;
     let query = gitea_client::query::ListPackageVersionsQuery::default();
     let ops = api.package();
@@ -556,7 +560,7 @@ pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
 }
 
 async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let repo = link_target(&owner, &args.repo)?;
     let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
     let shown = defang_line(&package.name);
@@ -596,7 +600,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
 }
 
 async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let package = whole(api, &owner, &args.name, args.r#type.as_ref()).await?;
     let Some(current) = package.linked_to() else {
         support::note(
@@ -639,7 +643,7 @@ fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
 // ------------------------------------------------------------------------------------ delete
 
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     if args.all {
         return delete_all(rt, api, &owner, args).await;
     }
@@ -724,6 +728,70 @@ async fn delete_all(rt: &Runtime, api: &Api, owner: &str, args: &DeleteArgs) -> 
 
 // ------------------------------------------------------------------------------------ upload
 
+/// A package name the generic registry accepts: ASCII letters, digits and `-_+.`, not `..`, and a
+/// single character only when it is a letter or digit (Gitea's `isValidPackageName`). Checked at
+/// the command line, so a name the registry would refuse never starts an upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericName(String);
+
+impl GenericName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for GenericName {
+    type Err = crate::args::Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let word = |c: char| c.is_ascii_alphanumeric() || "-_+.".contains(c);
+        let lone_symbol = s.chars().count() == 1 && !s.chars().all(|c| c.is_ascii_alphanumeric());
+        if s.is_empty() || !s.chars().all(word) || s == ".." || lone_symbol {
+            return Err(crate::args::Refusal::new(format!(
+                "{s:?} is not a name the generic registry accepts: use ASCII letters, digits and \
+                 -_+. (a one-character name must be a letter or digit)"
+            )));
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+/// A version the generic registry accepts: not empty, with no leading or trailing space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericVersion(String);
+
+impl GenericVersion {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for GenericVersion {
+    type Err = crate::args::Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        if s.is_empty() || s.trim() != s {
+            return Err(crate::args::Refusal::new(format!(
+                "{s:?} is not a version the generic registry accepts: it must not be empty or \
+                 start or end with a space"
+            )));
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+/// Whether the generic registry stores a file under `name` (Gitea's `isValidFileName`): ASCII
+/// letters, digits, `_`, spaces and `-+=:;.()[]{}~!@#$%^&`, no leading or trailing space, and
+/// not `.` or `..`.
+fn generic_file_name_ok(name: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "-_+=:;.()[]{}~!@#$%^& ".contains(c);
+    !name.is_empty()
+        && name.chars().all(allowed)
+        && name.trim() == name
+        && name != "."
+        && name != ".."
+}
+
 /// One file `upload` sends, checked before the runtime exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Upload {
@@ -770,7 +838,8 @@ impl Upload {
 }
 
 /// The files of `upload`, refused before any request when one is missing, unreadable, not a
-/// file, or would be stored under the same name as another. Gitea compares file names in a
+/// file, named as the generic registry refuses, or would be stored under the same name as
+/// another. Gitea compares file names in a
 /// version ignoring case, so two names that differ only in case clash too. Each file is read
 /// once, streaming, for its SHA-256, which is what tells "already stored" from "a different file
 /// under the same name" — except on a dry run, which takes the size from the file's metadata and
@@ -784,6 +853,14 @@ fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
                 path.display()
             )));
         };
+        if !generic_file_name_ok(name) {
+            return Err(usage(format!(
+                "the generic registry cannot store a file named {name:?}: a name may hold ASCII \
+                 letters, digits, spaces and -_+=:;.()[]{{}}~!@#$%^&, with no leading or trailing \
+                 space; copy {} to such a name and upload that",
+                path.display()
+            )));
+        }
         let meta =
             std::fs::metadata(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
         if !meta.is_file() {
@@ -853,7 +930,7 @@ async fn upload(
     files: &[Upload],
     emit: &mut Emit,
 ) -> Result<()> {
-    let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
+    let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let target = Target { owner: &owner, name: args.name.as_str(), version: args.version.as_str() };
 
     // A version keeps its files. A name it holds with this very content is skipped, so a re-run
@@ -1063,31 +1140,44 @@ fn immutable(owner: &str, name: &str, version: &str, file: &str) -> Error {
 /// means "what `acme` publishes"; then the authenticated user, so the command still works outside
 /// a checkout. Which one was used goes to stderr on a terminal — an inference nobody can see is
 /// indistinguishable from a bug.
+/// Whether a command reads an owner's packages or writes to them, which the note naming an
+/// inferred owner says: for a write it is the only sign of where the change lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Read,
+    Write,
+}
+
+impl Purpose {
+    fn lead(self) -> &'static str {
+        match self {
+            Self::Read => "Showing packages for",
+            Self::Write => "Writing to the packages of",
+        }
+    }
+}
+
 async fn owner_for(
     rt: &Runtime,
     api: &Api,
     globals: &GlobalOpts,
     explicit: Option<&UserArg>,
+    purpose: Purpose,
 ) -> Result<String> {
     if let Some(o) = explicit {
         return o.resolve(api).await;
     }
+    let lead = purpose.lead();
     if let Ok(ctx) = rt.repo(globals) {
         let owner = ctx.slug.owner.clone();
         support::note(
             rt.term(),
-            &format!(
-                "Showing packages for {owner} (owner of {}). Pass an owner to select another.",
-                ctx.slug
-            ),
+            &format!("{lead} {owner} (owner of {}). Pass --owner to select another.", ctx.slug),
         );
         return Ok(owner);
     }
     let me = api.user().get_current().await?.login;
-    support::note(
-        rt.term(),
-        &format!("Showing packages for {me}. Pass an owner to select another."),
-    );
+    support::note(rt.term(), &format!("{lead} {me}. Pass --owner to select another."));
     Ok(me)
 }
 
@@ -2175,6 +2265,19 @@ mod whole_package {
         );
     }
 
+    /// Bug this prevents: a file name the registry refuses stopping an upload after earlier files
+    /// were stored, leaving a version that cannot change and a retry that fails the same way.
+    #[test]
+    fn a_file_name_the_registry_refuses_is_refused_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin", "café.bin"]);
+        let (result, fake) = run(&upload_argv(&files), t::transport());
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("café.bin"), "{err}");
+        assert!(t::requests(&fake).is_empty(), "{:?}", t::requests(&fake));
+    }
+
     /// Bug this prevents: a dry run of `upload` opening every file to hash it, so a file that is
     /// not readable yet (or is huge) failed or slowed the preview. Only the listing is read.
     #[cfg(unix)]
@@ -2202,6 +2305,33 @@ mod whole_package {
         let (result, fake) = run(&argv, fake);
         result.unwrap();
         assert_eq!(t::requests(&fake), ["GET /api/v1/packages/acme/generic/tool/1.0/files"]);
+    }
+}
+
+#[cfg(test)]
+mod generic_names {
+    use super::{GenericName, GenericVersion, generic_file_name_ok};
+
+    /// The generic registry's own rules (Gitea's `isValidPackageName`, `isValidFileName` and its
+    /// version check), so nothing it would refuse starts an upload.
+    #[test]
+    fn names_versions_and_file_names_follow_the_registry() {
+        for ok in ["tool", "my-tool_1.0+x", "a", "7"] {
+            assert!(ok.parse::<GenericName>().is_ok(), "{ok}");
+        }
+        for bad in ["", "..", "-", "my tool", "café", "a/b"] {
+            assert!(bad.parse::<GenericName>().is_err(), "{bad}");
+        }
+        assert!("1.0 beta".parse::<GenericVersion>().is_ok());
+        for bad in ["", " 1.0", "1.0 "] {
+            assert!(bad.parse::<GenericVersion>().is_err(), "{bad:?}");
+        }
+        for ok in ["a.bin", "tool (linux) [x86_64]~{1}!@#$%^&.tar.gz", "a b"] {
+            assert!(generic_file_name_ok(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", " a", "a ", "café.bin", "a?b", "a'b"] {
+            assert!(!generic_file_name_ok(bad), "{bad:?}");
+        }
     }
 }
 
