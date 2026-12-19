@@ -674,7 +674,7 @@ async fn locate(
 fn open_compare(rt: &Runtime, slug: &RepoSlug, base: &str, head: &str) -> Result<()> {
     let url =
         format!("{}/{slug}/compare/{base}...{head}", rt.client().web_base().trim_end_matches('/'));
-    support::open_web(rt, &url)
+    support::Interact::of(rt).open(&url)
 }
 
 #[cfg(test)]

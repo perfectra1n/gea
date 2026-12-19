@@ -21,7 +21,7 @@
 //! `gea` has to be able to tell "the user said no" from "the command broke", so the
 //! classification lives in exactly one function here.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 
 use gitea_core::config::{Config, Prompt};
 use gitea_core::context::GitCtx;
@@ -29,6 +29,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
 use crate::args::YesArg;
+use crate::output::Term;
 use crate::runtime::Runtime;
 
 /// Whether this invocation may ask a question, and if not, why not.
@@ -617,26 +618,43 @@ impl EditorCmd {
 }
 
 /// What a command needs to hand the user something to do: the editor (with the checkout whose
-/// `core.editor` it may read). Built once per command from the runtime; questions and
-/// confirmations need nothing from it, because the session already holds their gate.
+/// `core.editor` it may read) and the browser (with the terminal that decides whether to open
+/// one). Built once per command from the runtime; questions and confirmations need nothing from
+/// it, because the session already holds their gate.
 pub struct Interact {
     editor: EditorCmd,
     /// For the `core.editor` read: `--cwd`'s checkout, or the current directory's.
     git: Box<dyn GitCtx>,
+    /// `browser` in the configuration, then `$BROWSER`; `None` is the platform's default.
+    browser: Option<String>,
+    term: Term,
 }
 
 impl Interact {
     pub fn of(rt: &Runtime) -> Self {
-        Self { editor: EditorCmd::of(rt), git: rt.git_here() }
+        Self {
+            editor: EditorCmd::of(rt),
+            git: rt.git_here(),
+            browser: rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS),
+            term: *rt.term(),
+        }
     }
 
-    /// An `Interact` whose editor is `editor`, outside any checkout, for unit tests.
+    /// An `Interact` whose editor is `editor`, outside any checkout and any terminal, for unit
+    /// tests: [`Interact::open`] prints the address rather than launching anything.
     #[cfg(test)]
     pub fn for_test(editor: &str) -> Self {
         Self {
             editor: EditorCmd::fixed(editor),
             git: Box::new(gitea_core::context::git::FakeGit::not_a_repo()),
+            browser: None,
+            term: Term::piped(),
         }
+    }
+
+    /// Open `url` in the browser. See [`open_url`].
+    pub fn open(&self, url: &str) -> Result<()> {
+        open_url(&self.term, self.browser.as_deref(), url)
     }
 
     /// Whether a question may be asked now. See [`prompting`].
@@ -648,6 +666,36 @@ impl Interact {
     pub fn edit(&self, seed: &str, ext: Ext) -> Result<String> {
         edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)
     }
+}
+
+/// Open a URL in the user's browser — `browser` is the configured one, `None` the platform's
+/// default — or print it when nobody is watching. The one way every `-w/--web` opens a page;
+/// [`Interact::open`] for a command with a runtime, this for one without (`auth login`, which runs
+/// before a host is set up).
+///
+/// **Detached**, so `gea pr view --web` returns immediately instead of blocking until the
+/// browser exits — which for a `firefox` that was not already running is the difference between
+/// a prompt coming back and a hung terminal.
+pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
+    if !term.tty {
+        // The URL is the answer when nobody is watching a browser: `gea pr view --web | cat`
+        // should still tell you where it would have gone.
+        let mut out = crate::output::stdout();
+        writeln!(out, "{url}")?;
+        out.flush()?;
+        return Ok(());
+    }
+    // A discarded write rather than `eprintln!`, which panics when stderr is a closed pipe.
+    let _ = writeln!(std::io::stderr(), "Opening {url} in your browser.");
+    let result = match browser {
+        Some(b) => open::with_detached(url, b),
+        None => open::that_detached(url),
+    };
+    result.map_err(|e| {
+        usage(format!(
+            "could not open a browser for {url}: {e}\nset one with `gea config set browser <cmd>`"
+        ))
+    })
 }
 
 /// Confirm by having the user type `expected` back, for the one action with no undo.
@@ -1127,7 +1175,8 @@ mod tests {
         assert!(ungated.is_empty(), "prompts without the gate: {ungated:?}");
     }
 
-    /// Bug this prevents: a command asking a question through `inquire` itself, or deciding on
+    /// Bug this prevents: a command asking a question through `inquire` itself, opening a browser
+    /// through `open` itself (and so blocking on it, or launching one into a pipe), or deciding on
     /// its own that a terminal is attached, and so prompting under `--no-input` or a dry run.
     /// `gea project delete` and `gea repo delete` both did. Every question goes through this
     /// module; the only other places that look at a terminal decide how output is drawn.
@@ -1154,13 +1203,19 @@ mod tests {
                     let terminal = (code.contains(".is_terminal(")
                         || code.contains("::is_terminal("))
                         && !MAY_LOOK_AT_A_TERMINAL.contains(&rel.as_str());
-                    if code.contains("inquire::") || terminal {
+                    if code.contains("inquire::") || opens_a_browser(code) || terminal {
                         offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
                     }
                 }
             }
         }
         assert!(offenders.is_empty(), "ask through support::interact:\n{}", offenders.join("\n"));
+    }
+
+    /// `open::` as a path of its own, not the tail of another name (`reopen::`).
+    fn opens_a_browser(code: &str) -> bool {
+        code.match_indices("open::")
+            .any(|(i, _)| !code[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
     }
 
     /// Bug this prevents: `--no-input` or `--dry-run` making a command that needs a secret read
