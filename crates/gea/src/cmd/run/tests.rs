@@ -1,8 +1,8 @@
 //! Tests of the run verbs that predate the per-verb split.
 
 use super::*;
-use super::{delete::*, list::*, logs::*, render::*, rerun::*, runners::*, view::*};
-use crate::args::{ActionsOutcome, RunStatusFilter, YesArg};
+use super::{delete::*, logs::*, render::*, rerun::*, runners::*, view::*};
+use crate::args::{ActionsOutcome, YesArg};
 use crate::cmd::support::Shown;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -221,7 +221,7 @@ fn the_watch_interval_cannot_be_zero() {
     );
     let m = Harness::try_parse_from(["gea", "watch", "1"]).unwrap();
     let Cmd::Watch(w) = m.command else { panic!("watch") };
-    assert_eq!(w.interval, 3);
+    assert_eq!(w.interval.get(), std::time::Duration::from_secs(3));
 }
 
 /// Bug this prevents: `run view` growing a second round trip for the jobs it was always going
@@ -439,9 +439,11 @@ async fn delete_never_falls_back_from_a_missing_id_to_a_run_number() {
 async fn rerun_never_falls_back_from_a_missing_id_to_a_run_number() {
     let fake = id_6442_gone_but_numbered_6442_exists();
     for failed in [false, true] {
-        let args = RerunArgs { run: RunRef::Bare(RunId::new(6442)), failed, job: None };
-        let err =
-            rerun_run(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args).await.unwrap_err();
+        let given = RunRef::Bare(RunId::new(6442));
+        let args = RerunArgs { run: Some(given.clone()), failed, job: None };
+        let err = rerun_run(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &given, &args)
+            .await
+            .unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err:?}");
     }
     assert_read_only(&fake);
@@ -474,9 +476,9 @@ fn run_positionals_take_ids_numbers_and_urls() {
     }
     let m = Harness::try_parse_from(["gea", "view", "#3623", "--log", "-j", "lint"]).unwrap();
     let Cmd::View(v) = m.command else { panic!("view") };
-    assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
+    assert_eq!(v.run, Some(RunRef::Number(RunNumber::new(3623))));
     assert_eq!(v.job, Some(JobRef::Name("lint".into())));
-    for sub in ["view", "rerun", "delete", "logs", "watch", "jobs", "artifacts"] {
+    for sub in ["view", "rerun", "cancel", "delete", "logs", "watch", "jobs", "artifacts"] {
         let ok = Harness::try_parse_from(["gea", sub, "https://h/o/r/actions/runs/7"]);
         assert!(ok.is_ok(), "{sub}");
         let Err(err) = Harness::try_parse_from(["gea", sub, "run-seven"]) else {
@@ -653,4 +655,49 @@ fn run_list_output_goldens() {
         report.push_str(&format!("== {label}\n{}", out));
     }
     insta::assert_snapshot!(report);
+}
+
+/// `run view --no-jobs` is the run alone: one request, and no job rows.
+#[test]
+fn view_no_jobs_sends_one_request() {
+    use crate::cmd::support::testing as t;
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/actions/runs/7",
+        Canned::json(
+            200,
+            r#"{"id":7,"status":"completed","conclusion":"success","display_title":"CI"}"#,
+        ),
+    ));
+    let (result, out) = t::run_captured(
+        &["run", "view", "7", "--no-jobs", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    assert!(out.contains("CI") && !out.contains("job "), "{out}");
+    assert_eq!(t::requests(&fake), ["GET /api/v1/repos/o/r/actions/runs/7"]);
+}
+
+/// A run title is text whoever pushed the commit chose: it reaches the terminal defanged.
+#[test]
+fn view_defangs_what_the_server_sent() {
+    use crate::cmd::support::testing as t;
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/actions/runs/7",
+        Canned::json(
+            200,
+            r#"{"id":7,"status":"completed","display_title":"\u001b]0;owned\u0007"}"#,
+        ),
+    ));
+    let (result, out) = t::run_captured(
+        &["run", "view", "7", "--no-jobs", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    assert!(!out.contains('\x1b') && out.contains("^[]0;owned^G"), "{out:?}");
 }

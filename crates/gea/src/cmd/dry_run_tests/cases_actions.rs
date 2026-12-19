@@ -5,6 +5,9 @@ use super::{Case, checkout, no_checkout};
 /// Run 6442 of `o/r`: finished, failed, and so eligible for every kind of rerun.
 const RUN: &str = r#"{"id":6442,"run_number":12,"status":"completed","conclusion":"failure","path":"ci.yml@refs/heads/main","event":"push","head_sha":"f36d1a7c0ffee0000000000000000000000000aa"}"#;
 
+/// Run 6443, still going, for `run cancel`.
+const RUN_IN_PROGRESS: &str = r#"{"id":6443,"run_number":13,"status":"in_progress","path":"ci.yml@refs/heads/main","event":"push"}"#;
+
 /// The jobs of run 6442, for `--job`.
 const JOBS: &str = r#"{"total_count":1,"jobs":[{"id":901,"run_id":6442,"name":"build","status":"completed","conclusion":"failure"}]}"#;
 
@@ -36,6 +39,16 @@ pub const CASES: &[Case] = &[
             ("/api/v1/repos/o/r/actions/runs/6442", RUN),
             ("/api/v1/repos/o/r/actions/runs/6442/jobs", JOBS),
         ],
+        git: checkout,
+    },
+    Case {
+        argv: &["run", "cancel", "6443", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6443", RUN_IN_PROGRESS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["run", "cancel", "6443", "--hard", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6443", RUN_IN_PROGRESS)],
         git: checkout,
     },
     Case {

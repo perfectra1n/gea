@@ -157,7 +157,7 @@ pub(super) async fn list(
         t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
         for r in runs {
             t.row([
-                support::render::state_cell(rt.term(), &defang(outcome(&r.status, &r.conclusion))),
+                support::render::state_cell(rt.term(), defang(outcome(&r.status, &r.conclusion))),
                 defang(&r.display_title),
                 defang(workflow_file(&r.path)),
                 defang(&r.head_branch),

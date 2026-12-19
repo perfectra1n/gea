@@ -169,6 +169,8 @@ pub struct LogsArgs {
     /// Only runs of this workflow file, e.g. `ci.yml`
     #[arg(short = 'W', long, value_name = "FILE")]
     pub workflow: Option<String>,
+    #[command(flatten)]
+    pub shape: crate::cmd::run::LogShape,
 }
 
 #[derive(Debug, Clone, ClapArgs)]

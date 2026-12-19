@@ -3,11 +3,13 @@
 use gitea_client::Api;
 use gitea_core::error::Result;
 
+use super::pick::{Pickable, run_or_pick};
 use super::*;
 use crate::args::ActionsOutcome;
 use crate::cmd::support;
 use crate::cmd::support::{Emit, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang;
 use crate::runtime::Runtime;
 
 pub(super) async fn jobs(
@@ -18,17 +20,18 @@ pub(super) async fn jobs(
     args: &OneArgs,
 ) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let (_, jobs) = fetch_view(api, slug, &args.run).await?;
+    let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
+    let (_, jobs) = fetch_view(api, slug, &given).await?;
     emit.list_value(support::to_value(&jobs)?, jobs.len(), Shown::truncated("jobs"), |t| {
         t.headers(["ID", "NAME", "STATUS", "RUNS-ON", "ATTEMPT", "RUNNER"]);
         for j in &jobs {
             t.row([
                 j.id.to_string(),
-                j.name.clone(),
-                support::render::state_cell(rt.term(), outcome(&j.status, &j.conclusion)),
-                labels(&j.labels),
+                defang(&j.name),
+                support::render::state_cell(rt.term(), defang(outcome(&j.status, &j.conclusion))),
+                defang(&labels(&j.labels)),
                 j.run_attempt.to_string(),
-                j.runner_name.clone(),
+                defang(&j.runner_name),
             ]);
         }
     })?;

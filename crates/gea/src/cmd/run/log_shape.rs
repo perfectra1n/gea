@@ -1,0 +1,205 @@
+//! How a job's log is printed: its timestamps, its tail, and only its failed steps.
+//!
+//! Gitea starts every line of a job log with the RFC 3339 instant the runner saw it
+//! (`2026-09-10T12:00:00.1234567Z make test`). That is noise when reading a log and breaks
+//! `grep '^error'`, so it is stripped unless `--timestamps` keeps it — on `run logs`,
+//! `run view --log` and `gea ci logs` alike, through [`LogShape`].
+//!
+//! Gitea's log route has no per-step form, so "only the failed steps" is cut out of the whole log
+//! by time: each step reports when it started and finished, and a line belongs to a step when its
+//! stamp falls inside that window. A log whose stamps match no failed step's window is printed
+//! whole, because hiding a failure is worse than showing too much.
+
+use std::num::NonZeroUsize;
+
+use clap::Args as ClapArgs;
+use gitea_model::ActionWorkflowJob;
+use jiff::{SignedDuration, Timestamp};
+
+use crate::args::Conclusion;
+use crate::output::Term;
+
+/// How job logs are printed; flattened into `run logs`, `run view` and `ci logs`.
+#[derive(Debug, Clone, Copy, Default, ClapArgs)]
+pub struct LogShape {
+    /// Keep the timestamp Gitea starts every log line with
+    #[arg(long)]
+    pub timestamps: bool,
+    /// Only the last N lines of each job's log
+    #[arg(long, value_name = "N", value_parser = crate::args::refusing::<NonZeroUsize>)]
+    pub tail: Option<NonZeroUsize>,
+}
+
+/// When a failed step ran: from its start to a second past its end, since the runner stamps a
+/// step's last lines a moment after the step itself reports done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepWindow {
+    start: Timestamp,
+    /// `None` while the step has not finished.
+    end: Option<Timestamp>,
+}
+
+impl StepWindow {
+    fn holds(self, at: Timestamp) -> bool {
+        at >= self.start && self.end.is_none_or(|end| at <= end)
+    }
+}
+
+/// The windows of `job`'s failed steps, and the steps' names.
+pub(crate) fn failed_steps(job: &ActionWorkflowJob) -> (Vec<StepWindow>, Vec<String>) {
+    let failed = job.steps.iter().filter(|s| Conclusion::from(s.conclusion.as_str()).is_failure());
+    let mut windows = Vec::new();
+    let mut names = Vec::new();
+    for step in failed {
+        names.push(step.name.clone());
+        let Some(start) = step.started_at.filter(|t| !t.is_unset()).map(|t| t.as_jiff()) else {
+            continue;
+        };
+        let end = step
+            .completed_at
+            .filter(|t| !t.is_unset())
+            .and_then(|t| t.as_jiff().checked_add(SignedDuration::from_secs(1)).ok());
+        windows.push(StepWindow { start, end });
+    }
+    (windows, names)
+}
+
+/// Split the RFC 3339 stamp off a log line: `(Some(instant), rest)`, or `(None, line)` when the
+/// line does not start with one.
+pub(crate) fn split_stamp(line: &str) -> (Option<Timestamp>, &str) {
+    let Some((first, rest)) = line.split_once(' ') else {
+        return match line.trim_end_matches(['\r', '\n']).parse::<Timestamp>() {
+            Ok(at) => (Some(at), &line[line.len()..]),
+            Err(_) => (None, line),
+        };
+    };
+    match first.parse::<Timestamp>() {
+        Ok(at) => (Some(at), rest),
+        Err(_) => (None, line),
+    }
+}
+
+/// One job's whole log, shaped: only the lines inside `steps` (every line when none is inside,
+/// so a failure is never hidden), stamps stripped unless kept, then the last `tail` lines.
+///
+/// A line with no stamp of its own — the continuation of a multi-line message — belongs with the
+/// line before it, for the step filter.
+pub(crate) fn shape(log: &str, how: &LogShape, steps: &[StepWindow]) -> String {
+    let mut lines: Vec<(Option<Timestamp>, &str, &str)> = Vec::new();
+    let mut current: Option<Timestamp> = None;
+    for line in log.split_inclusive('\n') {
+        let (stamp, rest) = split_stamp(line);
+        if stamp.is_some() {
+            current = stamp;
+        }
+        lines.push((current, line, rest));
+    }
+    if !steps.is_empty() {
+        let inside = |at: Option<Timestamp>| at.is_some_and(|at| steps.iter().any(|w| w.holds(at)));
+        if lines.iter().any(|(at, _, _)| inside(*at)) {
+            lines.retain(|(at, _, _)| inside(*at));
+        }
+    }
+    if let Some(n) = how.tail {
+        let skip = lines.len().saturating_sub(n.get());
+        lines.drain(..skip);
+    }
+    lines.into_iter().map(|(_, whole, rest)| if how.timestamps { whole } else { rest }).collect()
+}
+
+/// Log text as it may reach the screen: defanged on a terminal, since a log is whatever a step
+/// printed — any contributor's code — and a terminal executes the escape sequences written to it.
+/// Into a pipe it is passed on as sent, colour codes and all, for a tool that wants the bytes.
+pub(crate) fn for_terminal(term: &Term, text: &str) -> String {
+    crate::cmd::diff_view::sanitize(text, !term.tty)
+}
+
+#[cfg(test)]
+mod tests {
+    use gitea_core::types::Timestamp as Stamp;
+    use gitea_model::ActionWorkflowStep;
+
+    use super::*;
+
+    const LOG: &str = "\
+2026-09-10T12:00:00.0000000Z checkout
+2026-09-10T12:00:01.5000000Z build started
+2026-09-10T12:00:05.0000000Z test: one failed
+  at foo.rs:12
+2026-09-10T12:00:06.0000000Z lint ok
+";
+
+    fn at(s: &str) -> Timestamp {
+        s.parse().expect("an instant")
+    }
+
+    fn keep(timestamps: bool, tail: Option<usize>) -> LogShape {
+        LogShape { timestamps, tail: tail.and_then(NonZeroUsize::new) }
+    }
+
+    #[test]
+    fn a_stamp_is_split_off_and_a_line_without_one_is_left_alone() {
+        assert_eq!(
+            split_stamp("2026-09-10T12:00:00.1234567Z make test\n"),
+            (Some(at("2026-09-10T12:00:00.1234567Z")), "make test\n")
+        );
+        assert_eq!(split_stamp("  at foo.rs:12\n"), (None, "  at foo.rs:12\n"));
+        assert_eq!(split_stamp("not-a-time and text"), (None, "not-a-time and text"));
+        assert_eq!(split_stamp(""), (None, ""));
+    }
+
+    #[test]
+    fn stamps_are_stripped_unless_kept() {
+        let plain = shape(LOG, &keep(false, None), &[]);
+        assert!(plain.starts_with("checkout\nbuild started\n"), "{plain}");
+        assert!(plain.contains("test: one failed\n  at foo.rs:12\n"), "{plain}");
+        assert_eq!(shape(LOG, &keep(true, None), &[]), LOG);
+    }
+
+    /// A continuation line has no stamp, and goes where the line before it goes.
+    #[test]
+    fn a_failed_steps_window_keeps_its_lines_and_their_continuations() {
+        let window = StepWindow {
+            start: at("2026-09-10T12:00:04Z"),
+            end: Some(at("2026-09-10T12:00:05.5Z")),
+        };
+        assert_eq!(shape(LOG, &keep(false, None), &[window]), "test: one failed\n  at foo.rs:12\n");
+        // A window nothing falls in hides nothing.
+        let elsewhere = StepWindow { start: at("2030-01-01T00:00:00Z"), end: None };
+        assert_eq!(shape(LOG, &keep(true, None), &[elsewhere]), LOG);
+    }
+
+    #[test]
+    fn tail_keeps_the_last_lines_of_multibyte_text() {
+        let log = "2026-09-10T12:00:00Z α\n2026-09-10T12:00:01Z βγ\n2026-09-10T12:00:02Z δ";
+        assert_eq!(shape(log, &keep(false, Some(2)), &[]), "βγ\nδ");
+        assert_eq!(shape(log, &keep(false, Some(9)), &[]), "α\nβγ\nδ");
+    }
+
+    #[test]
+    fn failed_steps_are_windows_from_start_to_a_second_past_the_end() {
+        let step = |name: &str, conclusion: &str, start: &str, end: &str| ActionWorkflowStep {
+            name: name.into(),
+            conclusion: conclusion.into(),
+            started_at: Some(Stamp::from_jiff(at(start))),
+            completed_at: Some(Stamp::from_jiff(at(end))),
+            ..Default::default()
+        };
+        let job = ActionWorkflowJob {
+            steps: vec![
+                step("build", "success", "2026-09-10T12:00:00Z", "2026-09-10T12:00:03Z"),
+                step("test", "failure", "2026-09-10T12:00:04Z", "2026-09-10T12:00:05Z"),
+            ],
+            ..Default::default()
+        };
+        let (windows, names) = failed_steps(&job);
+        assert_eq!(names, ["test"]);
+        assert_eq!(
+            windows,
+            [StepWindow {
+                start: at("2026-09-10T12:00:04Z"),
+                end: Some(at("2026-09-10T12:00:06Z"))
+            }]
+        );
+    }
+}

@@ -16,6 +16,7 @@ use super::target::{self, CiState, Resolved, ci_state};
 use super::view::{self, RunView};
 use super::{LogsArgs, advice_slug, no_runs, select};
 use crate::args::ActionsOutcome;
+use crate::cmd::run::log_shape::{for_terminal, shape};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support::{self, Emit};
@@ -45,8 +46,13 @@ pub(super) async fn run(
         return view::verdict(&resolved, &bare(&selected), advice_slug(&resolved, globals));
     }
     let wanted: Vec<&ActionWorkflowJob> = picked.iter().map(|(_, j)| j).collect();
-    let logs = fetch_logs(api, &resolved.slug, &wanted).await?;
-    emit.text(&assemble(&picked, &logs))
+    let logs: Vec<String> = fetch_logs(api, &resolved.slug, &wanted)
+        .await?
+        .iter()
+        .map(|log| shape(log, &args.shape, &[]))
+        .collect();
+    let text = assemble(&picked, &logs);
+    emit.text(&for_terminal(&{ *emit.term() }, &text))
 }
 
 fn bare<'a>(selected: &[&'a ActionWorkflowRun]) -> Vec<RunView<'a>> {
