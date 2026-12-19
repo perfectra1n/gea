@@ -29,7 +29,7 @@ use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
 
-use super::shared::{self, Cx, IssuePatch, IssueVerb};
+use super::shared::{self, Cx, IssuePatch, IssueVerb, Outcome};
 use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
     ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
@@ -608,8 +608,8 @@ async fn reopen(cx: &mut Cx, a: &TargetsArgs) -> Result<()> {
 
 /// Close or reopen every issue in `targets`.
 ///
-/// An issue already in `state` is left alone (a note says so, the close comment is not posted)
-/// and counts as done: the user asked for a state, and it has that state.
+/// An issue already in `state` is left alone (its line says so, the close comment is not
+/// posted) and counts as done: the user asked for a state, and it has that state.
 async fn set_state(
     cx: &mut Cx,
     targets: &TargetsArgs,
@@ -622,8 +622,7 @@ async fn set_state(
     };
     for_each_issue(cx, targets, verb, async |api, slug, issue| {
         if OpenClosed::try_from(&issue.state).ok() == Some(state) {
-            support::warn(&format!("#{} is already {state}", issue.number));
-            return Ok(issue);
+            return Ok(Outcome::already(issue));
         }
         // The comment goes first: closing and *then* failing to explain why is the worse order.
         if let Some(text) = comment_text {
@@ -631,7 +630,7 @@ async fn set_state(
             api.issue().create_comment(&slug.owner, &slug.name, issue.number.get(), &body).await?;
         }
         let patch = IssuePatch { state: Some(state), ..IssuePatch::default() };
-        shared::patch_issue(api, slug, issue.number, &patch).await
+        shared::patch_issue(api, slug, issue.number, &patch).await.map(Outcome::changed)
     })
     .await
 }
@@ -652,7 +651,7 @@ async fn for_each_issue(
     cx: &mut Cx,
     targets: &TargetsArgs,
     verb: IssueVerb,
-    mut act: impl AsyncFnMut(&Api, &RepoSlug, Issue) -> Result<Issue>,
+    mut act: impl AsyncFnMut(&Api, &RepoSlug, Issue) -> Result<Outcome>,
 ) -> Result<()> {
     let slug = cx.repo()?.clone();
     let api = &cx.api;
@@ -664,8 +663,8 @@ async fn for_each_issue(
     .await?;
     let emit = &mut cx.emit;
     plan.run(async |issue| {
-        let issue = act(api, &slug, issue).await?;
-        emit.one_text(&issue, |_| issue_line(&issue, verb.done()))
+        let outcome = act(api, &slug, issue).await?;
+        emit.one_text(&outcome, |_| outcome.line("issue", verb.done(), verb.state()))
     })
     .await
 }
@@ -1441,7 +1440,7 @@ mod tests {
         );
         result.unwrap();
         assert!(writes(&fake).is_empty(), "not even the comment: {:?}", testing::requests(&fake));
-        assert_eq!(out, "Closed issue #1 (t1)\nhttps://forge.test/o/r/issues/1\n");
+        assert_eq!(out, "Issue #1 (t1) is already closed\nhttps://forge.test/o/r/issues/1\n");
     }
 
     /// With one target, today's output and exit code: a missing issue is exit 5 naming it.
@@ -1568,6 +1567,18 @@ mod tests {
         );
         result.unwrap();
         assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
+    /// An issue already in the asked-for state says so, rather than claiming the change.
+    #[test]
+    fn an_issue_already_locked_says_already_locked() {
+        let (result, out) = testing::run_captured(
+            &["issue", "lock", "2", "-R", "o/r"],
+            lockable(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "Issue #2 (t2) is already locked\nhttps://forge.test/o/r/issues/2\n");
     }
 
     /// A pull request is refused before anything is written, naming the `pr` spelling.

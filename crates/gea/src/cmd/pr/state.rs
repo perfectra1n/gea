@@ -188,14 +188,12 @@ pub async fn run_lock(
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, pr).await?;
     let issue = shared::get_issue(&api, &found.slug, found.pr.number).await?;
-    let issue = lock::apply(&api, &found.slug, issue, change).await?;
-    let verb = match change {
-        lock::Change::Lock(_) => "Locked",
-        lock::Change::Unlock => "Unlocked",
+    let outcome = lock::apply(&api, &found.slug, issue, change).await?;
+    let (done, state) = match change {
+        lock::Change::Lock(_) => ("Locked", "locked"),
+        lock::Change::Unlock => ("Unlocked", "unlocked"),
     };
-    emit.one_text(&issue, |_| {
-        format!("{verb} pull request #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
-    })
+    emit.one_text(&outcome, |_| outcome.line("pull request", done, state))
 }
 
 /// `pr timeline`: the issue timeline, on the pull request's number.
