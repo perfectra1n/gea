@@ -297,9 +297,18 @@ fn a_generic_package_is_uploaded_versioned_linked_and_deleted_whole() {
         .assert_ok("gea package upload")
         .assert_says(&format!("/{owner}/-/packages/generic/{pkg}/1.0"));
 
-    // Packages are immutable: the same file again is refused before any PUT, naming the way out.
+    // The same file again is already there, byte for byte (the registry's SHA-256 is ours), so a
+    // re-run converges: it succeeds and sends nothing new.
     inst.gea(["package", "upload", &pkg, "1.0", &a, "--owner", owner])
-        .assert_code(2, "uploading a file the version already holds")
+        .assert_ok("uploading a file the version already holds, unchanged");
+
+    // Packages are immutable: other content under a name the version holds is refused before
+    // any PUT, naming the way out.
+    let changed = dir.path().join("changed").join("a.bin");
+    std::fs::create_dir_all(changed.parent().expect("a parent")).expect("a directory");
+    std::fs::write(&changed, "first file, edited\n").expect("write the changed a.bin");
+    inst.gea(["package", "upload", &pkg, "1.0", &changed.display().to_string(), "--owner", owner])
+        .assert_code(2, "uploading other content under a name the version holds")
         .assert_says("immutable");
 
     inst.gea(["package", "upload", &pkg, "1.1", &a, "--owner", owner])
