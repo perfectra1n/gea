@@ -106,7 +106,9 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
     Flag {
         id: "follow",
         spelled: "--follow",
-        why: "it waits on a run the dry run does not change, for as long as the run lasts",
+        // Refused on reads too (`run logs --follow`): a follow is a stream that lasts as long as
+        // the run, not a preview, and a dry run of `workflow run --follow` withholds the run.
+        why: "a follow streams for as long as the run lasts, which a preview does not",
         elsewhere: &[],
     },
 ];

@@ -36,8 +36,9 @@
 //!   nothing it watches would ever change. A watch or follow *flag* is refused before the command
 //!   runs by `cmd::policy`'s refused-flag table (`--follow` is there; a flag with another id, such
 //!   as `--watch`, adds its own entry); [`Ticker::start`] refuses as well, as the backstop for a loop nothing in that
-//!   table names. A leaf that only reads watches as usual under `--dry-run`: its dry run is just
-//!   the read.
+//!   table names. A leaf that only reads and watches (`run watch`) watches as usual under
+//!   `--dry-run`: its dry run is just the read. `--follow` is refused even on a read
+//!   (`run logs --follow`): a follow streams for as long as the run lasts, which is no preview.
 //!
 //! [`ErrorKind::StillPending`]: gitea_core::error::ErrorKind::StillPending
 
