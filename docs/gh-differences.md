@@ -225,3 +225,11 @@ And several groups have no GitHub counterpart to copy from, so their shape is `g
 - **`gea release edit-asset <TAG> <NAME> --name NEW`** renames an asset; `gh` has no rename. A new name another asset already has is refused, because Gitea would accept the duplicate.
 - **`gea release list --order asc|desc`** reads every release and sorts by publish date before `-L` cuts the list. `gh release list --order` does the same for GitHub.
 - **`gea release edit --target REF`** sets the commit a draft's tag will be made from. A published release's tag already exists, so Gitea ignores it, and `gea` says so.
+
+## 15. Labels and boards: files, several at once, and no silent duplicates
+
+- **`gea label export` and `gea label import FILE`** write and read a label file in Gitea's own label-template format (`#rrggbb name ; description ; exclusive,archived`, one label per line), the format the official Gitea CLI uses too. `gh` has `gh label clone` only. Every row is checked before the first label is written, and an error names the line. Re-running an import leaves existing labels alone; `--update-existing` updates them instead.
+- **`--update-existing`** is `gea`'s upsert flag, on `label create`, `label import`, `label clone` (which used to call it `--overwrite`, still accepted) and `project create`. Without it, `label create` and `project create` refuse a name or title the scope already has, ignoring case. Gitea would accept the duplicate, and `gea` addresses labels and boards by name. `gh label create --force` updates in the same way; `--force` is a global flag in `gea`.
+- **`gea label list -S/--search TEXT --sort created|name --order asc|desc -w`** filter and sort on the client, because Gitea's label routes take neither. `gh label list` has `--search`, `--sort` and `--order` as well.
+- **`gea label delete a b`, `gea project close|reopen|delete A B`** take several targets. All of them are checked before anything changes, as `release delete` does (see 14).
+- **`gea project edit`, `gea project card remove`, `--card-type`** cover Gitea's kanban boards, which have no `gh` counterpart (`gh project` is GitHub's Projects v2, a different model).

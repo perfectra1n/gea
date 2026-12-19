@@ -174,8 +174,8 @@ pub struct CreateArgs {
     #[arg(value_name = "TITLE")]
     pub title: String,
     /// Description
-    #[arg(long, default_value = "")]
-    pub description: String,
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
     /// Starter columns
     ///
     /// Named `--from-template` and not `--template` because the global `-t/--template` already
@@ -185,11 +185,11 @@ pub struct CreateArgs {
     /// docs/porcelain-conventions.md.
     #[arg(long = "from-template", value_enum, default_value_t = Template::None)]
     pub template: Template,
-    /// How the board draws its cards
-    #[arg(long, value_enum, value_name = "TYPE", default_value_t = CardType::ImagesAndText)]
-    pub card_type: CardType,
-    /// Update the board of this title if there is one (its description and card type),
-    /// instead of refusing
+    /// How the board draws its cards; images-and-text, as the web UI does, when omitted
+    #[arg(long, value_enum, value_name = "TYPE")]
+    pub card_type: Option<CardType>,
+    /// Update the board of this title if there is one (only the description and card type
+    /// given here), instead of refusing
     #[arg(long)]
     pub update_existing: bool,
     #[command(flatten)]
@@ -583,14 +583,20 @@ async fn cmd_create(
         }
         let patch = ops::ProjectPatch {
             title: None,
-            description: Some(a.description.clone()),
-            card_type: Some(a.card_type),
+            description: a.description.clone(),
+            card_type: a.card_type,
         };
-        let edited = ops::edit(api, &scope, taken.id, &patch).await?;
+        let edited = if patch.is_empty() {
+            taken.clone()
+        } else {
+            ops::edit(api, &scope, taken.id, &patch).await?
+        };
         return emit.line(&format!("✓ updated board {:?} (id {})", edited.title, edited.id));
     }
-    let made = ops::create(api, &scope, &a.title, &a.description, a.template.as_str(), a.card_type)
-        .await?;
+    let description = a.description.as_deref().unwrap_or_default();
+    let card_type = a.card_type.unwrap_or_default();
+    let made =
+        ops::create(api, &scope, &a.title, description, a.template.as_str(), card_type).await?;
     emit.line(&format!("✓ created board {:?} (id {})", made.title, made.id))
 }
 
@@ -1152,7 +1158,8 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("--update-existing"));
         assert!(writes(&fake).is_empty());
 
-        let (result, out, fake) = run(&["project", "create", "b", "--update-existing"]);
+        let (result, out, fake) =
+            run(&["project", "create", "b", "--update-existing", "--description", "x"]);
         result.unwrap();
         assert_eq!(out, "✓ updated board \"B2\" (id 7)\n");
         assert_eq!(writes(&fake), ["PATCH /api/v1/repos/o/r/projects/7"]);

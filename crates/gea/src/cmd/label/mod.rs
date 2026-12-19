@@ -17,9 +17,9 @@
 //! # `clone`, `import` and `create --update-existing`
 //!
 //! Each makes the scope hold some labels: copied from another repository, read from a label
-//! file ([`file`]), or the one on the command line. None of them is a single API call, and all
-//! three go through one engine, [`sync`], which leaves existing names alone unless told to
-//! update them, so re-running any of them is safe.
+//! file ([`file`]), or the one on the command line. None of them is a single API call. Each
+//! checks the names the scope already has first and leaves them alone unless told to update
+//! them, so re-running any of them is safe; `clone` and `import` share one engine, [`sync`].
 
 pub mod file;
 pub mod sync;
@@ -159,7 +159,8 @@ pub struct CreateArgs {
     #[arg(long)]
     pub exclusive: bool,
 
-    /// Update the label of this name if there is one, instead of refusing
+    /// Update the label of this name if there is one (only what is given here), instead of
+    /// refusing
     #[arg(long)]
     pub update_existing: bool,
 }
@@ -432,29 +433,51 @@ fn scope_word(scope: &LabelScope) -> String {
 const DEFAULT_COLOR: &str = "#ededed";
 
 async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
+    // Gitea would make a second label of the same name, which `-l bug` can then never tell
+    // apart from the first, so the name is checked before the write.
+    let existing = resolve::labels(&cx.api, scope).await?;
+    if let Some(taken) = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&a.name)) {
+        if !a.update_existing {
+            return Err(support::usage(format!(
+                "{scope} already has a label called {:?}; pass --update-existing to update it, \
+                 or `gea label edit {:?}` to change it",
+                taken.name, taken.name
+            )));
+        }
+        // Only what was given: `create bug -c b60205 --update-existing` recolours `bug` and
+        // keeps its description.
+        let patch = LabelPatch {
+            color: a.color.as_ref().map(HexColor::to_string),
+            description: a.description.clone(),
+            exclusive: a.exclusive.then_some(true),
+            ..LabelPatch::default()
+        };
+        let label = if patch.is_empty() {
+            taken.clone()
+        } else {
+            shared::patch_label(cx, scope, taken.id, &patch).await?
+        };
+        return emit(cx, &label, "Updated", scope);
+    }
     let spec = LabelSpec {
         name: a.name.clone(),
-        color: a.color.clone().map_or_else(|| DEFAULT_COLOR.parse(), Ok).map_err(|e| {
-            support::usage(format!("the default colour {DEFAULT_COLOR} did not parse: {e}"))
-        })?,
+        color: match &a.color {
+            Some(color) => color.clone(),
+            None => default_color()?,
+        },
         description: a.description.clone().unwrap_or_default(),
         exclusive: a.exclusive,
         archived: false,
     };
-    // Gitea would make a second label of the same name, which `-l bug` can then never tell
-    // apart from the first, so the name is checked before the write.
-    let report = sync::sync(cx, scope, &[spec], on_existing(a.update_existing)).await?;
-    if let Some(taken) = report.skipped.first() {
-        return Err(support::usage(format!(
-            "{scope} already has a label called {taken:?}; pass --update-existing to update it, \
-             or `gea label edit {taken:?}` to change it"
-        )));
-    }
-    match (report.created.first(), report.updated.first()) {
-        (Some(label), _) => emit(cx, label, "Created", scope),
-        (None, Some(label)) => emit(cx, label, "Updated", scope),
-        (None, None) => Ok(()),
-    }
+    let label = sync::create(cx, scope, &spec).await?;
+    emit(cx, &label, "Created", scope)
+}
+
+/// [`DEFAULT_COLOR`], typed.
+fn default_color() -> Result<HexColor> {
+    DEFAULT_COLOR.parse().map_err(|e| {
+        support::usage(format!("the default colour {DEFAULT_COLOR} did not parse: {e}"))
+    })
 }
 
 // ---------------------------------------------------------------------------------- edit
