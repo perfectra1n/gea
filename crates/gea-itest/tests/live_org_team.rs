@@ -101,6 +101,13 @@ impl Drop for TestOrg<'_> {
     }
 }
 
+/// A team as the server has it, by id.
+fn team_by_id(inst: &Instance, id: i64) -> serde_json::Value {
+    let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    serde_json::from_str(&body).expect("a team")
+}
+
 /// Create a team through `gea raw org create-team` and return the id the server assigned.
 ///
 /// The id is the whole reason a helper exists: every other team route is addressed by it, and
@@ -665,15 +672,18 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
         "team edit cleared the unit list, hiding the team's repositories from its members: {after}"
     );
 
-    // `--unit` replaces the set, and goes out as `units_map` alone: Gitea 28 answers a body
-    // carrying both `units` and `units_map` with `400 only one of units or units_map can be
-    // set`, and a team read back always has a map.
-    inst.gea(["team", "edit", org.name(), "Dev", "--unit", "repo.code", "--permission", "read"])
-        .assert_ok("gea team edit --unit");
-    let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
-    assert_eq!(code, 200, "{body}");
-    let after: serde_json::Value = serde_json::from_str(&body).expect("a team");
-    assert_eq!(after["units_map"]["repo.code"], "read", "the unit level did not stick: {after}");
+    // `--unit` changes the units it names and keeps the others, and goes out as `units_map`
+    // alone: Gitea 28 answers a body carrying both `units` and `units_map` with `400 only one of
+    // units or units_map can be set`, and a team read back always has a map.
+    inst.gea(["team", "edit", org.name(), "Dev", "--unit", "repo.issues=read"])
+        .assert_ok("gea team edit --unit repo.issues=read");
+    let after = team_by_id(inst, id);
+    assert_eq!(after["units_map"]["repo.issues"], "read", "the unit level did not stick: {after}");
+    assert_eq!(after["units_map"]["repo.code"], "write", "an unnamed unit changed: {after}");
+
+    inst.gea(["team", "edit", org.name(), "Dev", "--unit", "issues=none", "--no-can-create-repos"])
+        .assert_ok("gea team edit --unit issues=none --no-can-create-repos");
+    let after = team_by_id(inst, id);
     let reachable: BTreeSet<&str> = after["units_map"]
         .as_object()
         .expect("a units map")
@@ -681,7 +691,31 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
         .filter(|(_, level)| *level != "none")
         .map(|(unit, _)| unit.as_str())
         .collect();
-    assert_eq!(reachable, BTreeSet::from(["repo.code"]), "--unit did not replace the set: {after}");
+    assert_eq!(
+        reachable,
+        BTreeSet::from(["repo.code"]),
+        "none did not take the unit away: {after}"
+    );
+    assert_eq!(after["can_create_org_repo"], false, "--no-can-create-repos: {after}");
+
+    // The owners team: Gitea marks it, and only it, `owner`; narrowing, renaming or deleting it
+    // is refused before anything is sent.
+    let owners = teams
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "Owners"))
+        .unwrap_or_else(|| panic!("no Owners team in {teams}"))
+        .clone();
+    assert_eq!(owners["permission"], "owner", "{owners}");
+    assert!(
+        teams.as_array().into_iter().flatten().filter(|t| t["permission"] == "owner").count() == 1,
+        "more than one team reads as the owners team: {teams}"
+    );
+    inst.gea(["team", "edit", org.name(), "Owners", "--permission", "read"])
+        .assert_code(2, "narrowing the owners team")
+        .assert_says("owners team");
+    inst.gea(["team", "delete", org.name(), "Owners", "--yes"])
+        .assert_code(2, "deleting the owners team");
+    assert_eq!(team_by_id(inst, owners["id"].as_i64().expect("an id"))["permission"], "owner");
 
     // Bare list, then the filtered form — which is a different route (`teamSearch`) behind one
     // command, so both are driven.

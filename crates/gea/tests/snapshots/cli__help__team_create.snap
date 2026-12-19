@@ -22,8 +22,9 @@ Options:
           
           [possible values: read, write, admin]
 
-      --unit <UNIT>
-          A unit the team can reach, e.g. `repo.code`; repeatable
+      --unit <UNIT[=LEVEL]>
+          A unit and its level, e.g. `repo.code=write`, or a bare `repo.code` at --permission's
+          level; repeatable
 
       --all-repositories
           Give the team every repository in the organization, including future ones
