@@ -606,6 +606,41 @@ mod tests {
         assert!(e.to_string().contains("--jq"), "{e}");
     }
 
+    /// Bug this prevents: an op id in one of the command modules being a typo (or renamed by a
+    /// spec bump), which would silently turn `--json` into "no selectable fields" for that
+    /// command only — an error nobody sees until a user tries the flag.
+    #[test]
+    fn every_op_id_the_list_groups_name_has_a_field_table() {
+        for op_id in [
+            "ActionsDispatchWorkflow",
+            "GetWorkflowRun",
+            "getArtifact",
+            "getRepoRunner",
+            "getRepoVariable",
+            "getRepoVariablesList",
+            "getWorkflowJob",
+            "issueSearchIssues",
+            "notifyGetList",
+            "orgGet",
+            "orgGetAll",
+            "orgGetTeam",
+            "orgListMembers",
+            "orgListTeamMembers",
+            "orgListTeamRepos",
+            "orgListTeams",
+            "repoGet",
+            "repoListActionsSecrets",
+            "userCreateToken",
+            "userCurrentListGPGKeys",
+            "userCurrentListKeys",
+            "userCurrentListStarred",
+            "userGet",
+            "userGetTokens",
+        ] {
+            assert!(!fields::for_op(op_id).is_empty(), "no field table for {op_id:?}");
+        }
+    }
+
     /// Every kind of table validates against its own names.
     #[test]
     fn model_and_local_tables_validate_against_their_own_names() {

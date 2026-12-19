@@ -27,7 +27,7 @@
 //! 1. **`--json` field discovery answers before any HTTP request.** Bare `--json` prints the
 //!    field list to stdout and exits 0 (`docs/output.md`, divergence 2), and it must work with
 //!    no token, no network, and no configured host. Every entry point that resolves `--json`
-//!    ([`emit::Emit::prepare`], [`listing::discover`], [`machine::Triad`]'s callers) is called
+//!    ([`emit::Emit::prepare`] and [`machine::Triad`]'s callers) is called
 //!    *before* the runtime is built.
 //! 2. **A command never decides its own presentation.** The machine-versus-human fork lives in
 //!    one of the facades here, so a group cannot accidentally print a table into a pipe or a
@@ -41,8 +41,7 @@
 //! [`emit::Emit`] is the output facade: [`emit::Emit::prepare`] answers `--json` against a
 //! [`emit::FieldTable`] before the runtime exists, and the bound `Emit` decides between the
 //! machine document and the human view, writing to `--output` or stdout (or, in a test, a
-//! buffer). [`listing`] is an older entry point onto the same [`machine::Triad`] and the same
-//! [`fields`] adapter, still used by some groups.
+//! buffer).
 
 use std::io::Write;
 
@@ -56,7 +55,6 @@ pub mod emit;
 pub mod fields;
 pub mod fs;
 pub mod interact;
-pub mod listing;
 pub mod machine;
 pub mod page;
 pub mod resolve;
@@ -72,7 +70,6 @@ pub use emit::{Emit, FieldTable, Json, Prepared, Shown, Sink};
 pub use interact::{
     can_prompt, confirm_action, confirm_question, confirm_runtime, confirm_term, may_prompt,
 };
-pub use listing::{Fields, Listing};
 pub use page::{
     DEFAULT_LIMIT, Window, banner, drain, item_cap, limit, plural_s, total_if_truncated,
     truncation_banner,
