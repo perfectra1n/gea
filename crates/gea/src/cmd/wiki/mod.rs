@@ -376,11 +376,11 @@ async fn create(
     // silently delete a heading.
     let (title, content) = match (&args.title, args.body.editor) {
         (None, true) => {
-            let buffer = porcelain::edit(rt, "", "md")?;
+            let buffer = support::Interact::of(rt).edit("", support::Ext::Markdown)?;
             split_title(&buffer)?
         }
         (Some(t), _) => {
-            let content = args.body.read(rt, "", "md")?.ok_or_else(|| {
+            let content = args.body.read(rt, "", support::Ext::Markdown)?.ok_or_else(|| {
                 porcelain::usage(
                     "a new page needs content; pass -b <text>, -F <file> (or -F - for stdin), \
                      or -e to write it in your editor",
@@ -426,7 +426,7 @@ async fn edit(
     // rename with no body would commit an empty one — and `-e` needs the current text to edit.
     let current = fetch(api, slug, &args.page).await?;
     let existing = b64::decode(&current.content_base64);
-    let content = args.body.read(rt, &existing, "md")?.unwrap_or(existing);
+    let content = args.body.read(rt, &existing, support::Ext::Markdown)?.unwrap_or(existing);
 
     let body = CreateWikiPageOptions {
         content_base64: Some(b64::encode(&content)),

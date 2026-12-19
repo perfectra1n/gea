@@ -81,11 +81,8 @@ pub struct Cx {
     /// The instance's web root, for `-w/--web` and for `html_url` fallbacks.
     pub web: String,
     repo: Option<RepoSlug>,
-    prompt: bool,
-    /// Resolved — `git config core.editor` and all — only when an editor is opened.
-    editor: support::editor::EditorChoice,
-    /// For that `core.editor` read: `--cwd`'s checkout, or the current directory's.
-    git: Box<dyn gitea_core::context::GitCtx>,
+    /// The editor, resolved — `git config core.editor` and all — only when one is opened.
+    pub interact: support::Interact,
     browser: Option<String>,
     debug: bool,
 }
@@ -107,10 +104,7 @@ impl Cx {
             emit: emit.bind(rt.term()),
             web: rt.client().web_base().to_owned(),
             repo: None,
-            // The one gate, so --no-input, --dry-run and GEA_PROMPT_DISABLED hold here too.
-            prompt: support::can_prompt(rt),
-            editor: support::editor::EditorChoice::of(rt),
-            git: rt.git_here(),
+            interact: support::Interact::of(rt),
             browser: rt.config().resolved_browser(host, env),
             debug: rt.is_debug(),
         }
@@ -138,9 +132,7 @@ impl Cx {
             term,
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
-            prompt: false,
-            editor: support::editor::EditorChoice::fixed("true"),
-            git: Box::new(gitea_core::context::git::FakeGit::not_a_repo()),
+            interact: support::Interact::for_test("true"),
             browser: None,
             debug: false,
         }
@@ -166,7 +158,7 @@ impl Cx {
     /// has not been switched off. Stdout matters as much as stdin — a prompt written into a
     /// pipe is invisible, and the command then looks hung.
     pub fn can_prompt(&self) -> bool {
-        self.prompt
+        self.interact.can_prompt()
     }
 
     pub fn trace(&self, message: &str) {
@@ -179,11 +171,6 @@ impl Cx {
     /// terminal — [`support::open_url`], the one way every `--web` does it.
     pub fn browse(&self, url: &str) -> Result<()> {
         support::open_url(&self.term, self.browser.clone(), url)
-    }
-
-    /// The editor on a temporary `.md` file, returning what came back.
-    pub fn edit_text(&self, initial: &str) -> Result<String> {
-        support::interact::edit_text(&self.editor.resolve(self.git.as_ref())?, initial, "md")
     }
 
     /// Ask for one line of text, which `flag` supplies otherwise. Callers must check
