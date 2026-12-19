@@ -714,6 +714,15 @@ mod tests {
             // A command is built for a value read as a host and a path, and names that host: a
             // value `TypedUrl` reads with no userinfo comes back as it is (see
             // `leaving_out_credentials_never_changes_the_host`). Every other one loses them.
+            //
+            // The exemption is deliberate, and it is why `https://Ab3q/Cd4w/Ef5z@h` comes back
+            // whole from `without_credentials` alone: the standard reads it as host `ab3q` with
+            // path `/Cd4w/Ef5z@h`, so stripping a "userinfo" there would aim the command at a
+            // different host than the one the command used. It cannot leak in practice: every
+            // argument that takes a host refuses an `@` after the authority before any parse, so
+            // such a value reaches a hint only after the command accepted `ab3q` as its host; and
+            // every other masker (`url`, `typed`, `text`, `urls_in_text`, `body_value`,
+            // `json_body`) still hides it, as this loop checks.
             let bare = crate::types::TypedUrl::parse(value).is_ok_and(|t| !t.has_credentials());
             if !bare {
                 said.push(without_credentials(value));
