@@ -46,11 +46,11 @@ use crate::runtime::Runtime;
 #[derive(Debug, ClapArgs)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Sub,
+    pub command: Cmd,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Sub {
+pub enum Cmd {
     /// Create a new repository
     Create(create::Args),
     /// Clone a repository locally, wiring up `upstream` for a fork
@@ -79,19 +79,19 @@ pub enum Sub {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    match &args.cmd {
-        Sub::Create(a) => create::run(globals, a),
-        Sub::Clone(a) => clone::run(globals, a),
-        Sub::Fork(a) => fork::run(globals, a),
-        Sub::View(a) => view::run(globals, a),
-        Sub::List(a) => list::run(globals, a),
-        Sub::Delete(a) => archive::run_delete(globals, a),
-        Sub::Rename(a) => edit::run_rename(globals, a),
-        Sub::Edit(a) => edit::run(globals, a),
-        Sub::Archive(a) => archive::run(globals, a, true),
-        Sub::Unarchive(a) => archive::run(globals, a, false),
-        Sub::Sync(a) => sync::run(globals, a),
-        Sub::SetDefault(a) => set_default::run(globals, a),
+    match &args.command {
+        Cmd::Create(a) => create::run(globals, a),
+        Cmd::Clone(a) => clone::run(globals, a),
+        Cmd::Fork(a) => fork::run(globals, a),
+        Cmd::View(a) => view::run(globals, a),
+        Cmd::List(a) => list::run(globals, a),
+        Cmd::Delete(a) => archive::run_delete(globals, a),
+        Cmd::Rename(a) => edit::run_rename(globals, a),
+        Cmd::Edit(a) => edit::run(globals, a),
+        Cmd::Archive(a) => archive::run(globals, a, true),
+        Cmd::Unarchive(a) => archive::run(globals, a, false),
+        Cmd::Sync(a) => sync::run(globals, a),
+        Cmd::SetDefault(a) => set_default::run(globals, a),
     }
 }
 
