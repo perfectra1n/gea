@@ -120,6 +120,18 @@ pub fn calls(t: &FakeTransport, method: &str, path: &str) -> Vec<RecordedCall> {
     t.calls().into_iter().filter(|c| c.method == *method && c.path == path).collect()
 }
 
+/// The command's own requests, as `METHOD path`, in order.
+///
+/// The client's one-off capability probe (`/settings/api`, then `/version`) is left out: it is
+/// cached on the client and belongs to whichever walk asked first, not to the command under test.
+pub fn requests(t: &FakeTransport) -> Vec<String> {
+    t.calls()
+        .into_iter()
+        .filter(|c| !matches!(c.path.as_str(), "/api/v1/settings/api" | "/api/v1/version"))
+        .map(|c| format!("{} {}", c.method.as_str(), c.path))
+        .collect()
+}
+
 /// The JSON body of the single request to `(method, path)`.
 pub fn body(t: &FakeTransport, method: &str, path: &str) -> Value {
     let calls = calls(t, method, path);

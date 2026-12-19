@@ -14,10 +14,9 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 
 use crate::args::YesArg;
-use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::cmd::support::{self, Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 pub const OP_CRON: &str = "adminCronList";
@@ -60,17 +59,13 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
     match cmd {
         Cmd::List => {
             let q = gitea_client::query::AdminCronListQuery::default();
-            let cap = support::item_cap(globals);
-            let (tasks, total) = if globals.paginate {
-                let tasks = support::drain(api.admin().cron_list(&q), cap).await?;
-                let n = tasks.len() as u64;
-                (tasks, Some(n))
-            } else {
-                let (tasks, info) =
-                    api.admin().cron_list_page(&q, Paging { limit: cap, per_page: None }).await?;
-                (tasks, info.total_count)
-            };
-            emit.list(&tasks, Shown::counted("scheduled tasks").total(total), |table| {
+            let ops = api.admin();
+            let tasks =
+                support::fetch(globals, None, ops.cron_list(&q), |p| ops.cron_list_page(&q, p))
+                    .await?;
+            let shown = tasks.counted("scheduled tasks");
+            let tasks = tasks.items;
+            emit.list(&tasks, shown, |table| {
                 table.headers(["TASK", "SCHEDULE", "RUNS", "LAST", "NEXT"]);
                 for c in &tasks {
                     table.row([

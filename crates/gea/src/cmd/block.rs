@@ -16,9 +16,8 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::User;
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 
-use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -121,34 +120,26 @@ async fn block(api: &Api, w: &Who, note: Option<&str>) -> Result<()> {
 }
 
 async fn list(api: &Api, org: Option<&str>, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
-    let cap = support::item_cap(globals);
-    let paging = Paging { limit: cap, per_page: None };
-    let (blocked, total): (Vec<User>, Option<u64>) = match (org, globals.paginate) {
-        (Some(org), true) => {
+    let blocked = match org {
+        Some(org) => {
             let q = gitea_client::query::OrganizationListBlocksQuery::default();
-            let v = support::drain(api.org().organization_list_blocks(org, &q), cap).await?;
-            let n = v.len() as u64;
-            (v, Some(n))
+            let ops = api.org();
+            support::fetch(globals, None, ops.organization_list_blocks(org, &q), |p| {
+                ops.organization_list_blocks_page(org, &q, p)
+            })
+            .await?
         }
-        (Some(org), false) => {
-            let q = gitea_client::query::OrganizationListBlocksQuery::default();
-            let (v, info) = api.org().organization_list_blocks_page(org, &q, paging).await?;
-            (v, info.total_count)
-        }
-        (None, true) => {
+        None => {
             let q = gitea_client::query::UserListBlocksQuery::default();
-            let v = support::drain(api.user().list_blocks(&q), cap).await?;
-            let n = v.len() as u64;
-            (v, Some(n))
-        }
-        (None, false) => {
-            let q = gitea_client::query::UserListBlocksQuery::default();
-            let (v, info) = api.user().list_blocks_page(&q, paging).await?;
-            (v, info.total_count)
+            let ops = api.user();
+            support::fetch(globals, None, ops.list_blocks(&q), |p| ops.list_blocks_page(&q, p))
+                .await?
         }
     };
 
-    emit.list(&blocked, Shown::counted("blocked accounts").total(total), |table| {
+    let shown = blocked.counted("blocked accounts");
+    let blocked: Vec<User> = blocked.items;
+    emit.list(&blocked, shown, |table| {
         table.headers(["USER", "NAME"]);
         for u in &blocked {
             table.row([u.login.clone(), u.full_name.clone()]);
@@ -168,7 +159,6 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
     use std::sync::Arc;
 
     /// Bug this prevents: `--org` and the bare form sharing a path, so blocking somebody for an
@@ -218,8 +208,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/user/blocks",
-            Canned::json(
-                200,
+            testing::one_page(
                 r#"[{"id":4,"login":"spammer","full_name":"Spam Bot"},
                     {"id":9,"login":"troll","full_name":""}]"#,
             ),
@@ -230,7 +219,7 @@ mod tests {
             testing::buffered(&globals, FieldTable::Op(OP_LIST), &crate::output::Term::piped());
         list(&api, None, &globals, &mut emit).await.unwrap();
         insta::assert_snapshot!(buf.text());
-        assert_eq!(fake.call_count(), 1);
+        assert_eq!(testing::requests(&fake), ["GET /api/v1/user/blocks"]);
     }
 }
 
