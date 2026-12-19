@@ -195,11 +195,14 @@ pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
 }
 
 /// The error for `text`, read from `path`, that the TOML parser refused with `e`: the file,
-/// the line and column, and the parser's message, masked.
+/// the line and column, and what is wrong there, never anything of the value.
 ///
-/// Never the parser's own rendering, which quotes the broken line: a token in a config file
-/// sits on some line, and a value of the wrong type is quoted in the message itself, so both are
-/// masked where they appear (the spanned value) before anything is said.
+/// Never the parser's own rendering, which quotes the broken line, and never its message once a
+/// value is spanned: a token in a config file sits on some line, and the message quotes a value
+/// of the wrong type as the parser *decoded* it (escapes resolved, then re-escaped for display),
+/// so no comparison with the text in the file can find every form it takes. What is said
+/// instead is gea's own words for the kind of error ([`unechoed`]). With nothing spanned there is
+/// no value to echo, and the message, masked, is all there is to go on.
 pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Error {
     let span = e.span().map(|s| s.start.min(text.len())..s.end.min(text.len()));
     let at = span.as_ref().and_then(|s| text.get(..s.start)).map(|before| {
@@ -208,35 +211,34 @@ pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Erro
         format!("line {line}, column {column}: ")
     });
     let spanned = span.and_then(|s| text.get(s)).unwrap_or_default();
+    let what = if spanned.trim().is_empty() {
+        crate::http::redact::text(e.message(), &[])
+    } else {
+        unechoed(e.message()).into()
+    };
     crate::error::usage(format!(
-        "{} is not valid TOML: {}{}",
+        "{} is not valid TOML: {}{what}",
         path.display(),
-        at.unwrap_or_default(),
-        crate::http::redact::text(&unechoed(e.message(), spanned), &[])
+        at.unwrap_or_default()
     ))
 }
 
-/// The parser's `message` with the `spanned` value nowhere in it, whatever its length: a token
-/// can be short, so this does not wait for one long enough to look like a secret.
-///
-/// Its quoted forms (`"v"`, `'v'`, and the parser's `` `v` ``) are replaced with `<redacted>`,
-/// which keeps the rest of the message (what was expected there). A value still found bare
-/// after that (one so short it is part of other words) leaves nothing of the message that can be printed safely, so the message
-/// says only that the value is not shown.
-fn unechoed(message: &str, spanned: &str) -> String {
-    let bare = spanned.trim().trim_matches(['"', '\'']);
-    if bare.is_empty() {
-        return message.to_owned();
-    }
-    let mask = crate::http::redact::MASK;
-    let mut out = message.to_owned();
-    for form in [format!("\"{bare}\""), format!("'{bare}'"), format!("`{bare}`")] {
-        out = out.replace(&form, mask);
-    }
-    if out.contains(bare) {
-        return "the value here is not one gea can read (not shown: it may be a secret)".to_owned();
-    }
-    out
+/// What is wrong at a spanned value, in words that carry nothing of it: the kind of error, read
+/// from the fixed opening serde and the TOML parser give each kind, and never any text after it.
+fn unechoed(message: &str) -> &'static str {
+    const KINDS: &[(&str, &str)] = &[
+        ("invalid type", "a value of the wrong type"),
+        ("invalid value", "invalid value"),
+        ("invalid length", "a list of the wrong length"),
+        ("unknown variant", "a value that is not one of the accepted ones"),
+        ("unknown field", "a key gea does not know"),
+        ("duplicate key", "a key given twice"),
+        ("duplicate field", "a key given twice"),
+    ];
+    KINDS
+        .iter()
+        .find(|(opening, _)| message.starts_with(opening))
+        .map_or("invalid value", |(_, said)| said)
 }
 
 /// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
@@ -742,6 +744,29 @@ mod tests {
             let message = e.split_once(": line 3, column 10: ").map(|(_, m)| m).expect(&e);
             assert!(!message.contains(value), "{value}: {e}");
             assert!(!message.is_empty(), "{e}");
+        }
+    }
+
+    /// Bug this prevents: a value the parser decoded before quoting it in its message, so the
+    /// raw text in the file matched nothing there: `'p\ss0rd'` came back as `"p\\ss0rd"`, and
+    /// `"\u0053\u0033cr3t"` as `"S3cr3t"`. Once a value is spanned, nothing of the parser's
+    /// message is printed — only where, and what kind of problem, in gea's own words.
+    #[test]
+    fn an_escaped_value_in_a_broken_file_is_not_echoed() {
+        let dir = tmp();
+        let path = dir.path().join(HOSTS_FILE);
+        for (text, decoded) in [
+            ("[[hosts]]\nname = \"h\"\nlogins = 'p\\ss0rd'\n", "ss0rd"),
+            ("[[hosts]]\nname = \"h\"\nlogins = \"p\\\\ss0rd\"\n", "ss0rd"),
+            ("[[hosts]]\nname = \"h\"\nlogins = \"\\u0053\\u0033cr3t\"\n", "cr3t"),
+            ("[[hosts]]\nname = \"h\"\nlogins = \"\\u0041\"\n", "A"),
+            ("[[hosts]]\nname = \"h\"\nlogins = 'q9'\n", "q9"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            let message = e.split_once(": line 3, column 10: ").map(|(_, m)| m).expect(&e);
+            assert!(!message.contains(decoded), "{text:?}: {e}");
+            assert_eq!(message, "a value of the wrong type", "{text:?}: {e}");
         }
     }
 
