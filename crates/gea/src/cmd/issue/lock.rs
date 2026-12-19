@@ -80,5 +80,14 @@ pub async fn apply(
         }
         Change::Unlock => api.issue().unlock_issue(owner, name, index).await?,
     }
-    shared::get_issue(api, slug, n).await.map(Outcome::changed)
+    // The change is made: a read that fails now must not report it as failed, or a re-run is
+    // told "already locked" about a target the first run called a failure. The issue is shown
+    // as it was read before, in its new state.
+    match shared::get_issue(api, slug, n).await {
+        Ok(now) => Ok(Outcome::changed(now)),
+        Err(e) => {
+            support::warn(&format!("#{n} was changed, but reading it back failed: {e}"));
+            Ok(Outcome::changed(Issue { is_locked: change.locks(), ..issue }))
+        }
+    }
 }
