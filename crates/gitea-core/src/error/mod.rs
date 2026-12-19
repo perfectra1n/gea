@@ -288,6 +288,55 @@ impl Attempt {
     }
 }
 
+/// What a set of status checks was asked about, as the user would type it back.
+///
+/// [`ErrorKind::ChecksPending`] and [`ErrorKind::ChecksFailed`] carry one, so their headline names
+/// the right thing and their advice re-runs the command that found them: `gea pr checks 42` for a
+/// pull request, `gea commit status main` for a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckSubject {
+    /// `gea pr checks <index>`.
+    PullRequest {
+        /// The pull request index as the user typed it, without the `#`.
+        index: String,
+    },
+    /// `gea commit status <rev>`.
+    Commit {
+        /// The revision as the user typed it, or the short SHA when they typed none.
+        rev: String,
+        /// The commit the revision resolved to: what `gea ci` is pointed at, because for
+        /// `gea ci` a branch name means that branch's open pull request.
+        sha: crate::types::CommitSha,
+    },
+}
+
+impl CheckSubject {
+    /// What to put after `gea ci logs` or `gea ci watch` so it looks at the same commit's runs:
+    /// the pull request's index, or the commit (see [`crate::types::CommitSha::as_target`]).
+    pub fn ci_target(&self) -> &str {
+        match self {
+            Self::PullRequest { index } => index,
+            Self::Commit { sha, .. } => sha.as_target(),
+        }
+    }
+
+    /// The subject in prose: `pull request 42`, `commit main`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::PullRequest { index } => format!("pull request {index}"),
+            Self::Commit { rev, .. } => format!("commit {rev}"),
+        }
+    }
+
+    /// The command that shows these checks again, without the repository flag.
+    pub fn recheck(&self) -> String {
+        match self {
+            Self::PullRequest { index } => format!("gea pr checks {index}"),
+            Self::Commit { rev, .. } => format!("gea commit status {rev}"),
+        }
+    }
+}
+
 /// One failed status check, exactly as the checks table showed it.
 ///
 /// A status check is a name, a state and a URL, and that really is all the API offers. The URL
@@ -826,19 +875,19 @@ pub enum ErrorKind {
         state: Option<String>,
         server_message: String,
     },
-    /// A pull request's status checks have not finished.
+    /// A pull request's or a commit's status checks have not finished.
     ///
     /// Deliberately not a flavour of "checks failed": nothing has failed, and the remedy is to
     /// wait rather than to fix anything. See [`ErrorKind::exit_code`] for why this is the one
     /// variant that shares an exit code with another.
     ChecksPending {
         slug: Option<RepoSlug>,
-        /// The pull request index as the user typed it, without the `#`.
-        pr: String,
+        /// What the checks were asked about.
+        subject: CheckSubject,
         /// The checks still running, when they are known. Names only.
         pending: Vec<String>,
     },
-    /// A pull request's status checks finished, and at least one of them failed.
+    /// A pull request's or a commit's status checks finished, and at least one of them failed.
     ///
     /// The counterpart to [`ErrorKind::ChecksPending`], and deliberately a separate variant from
     /// [`ErrorKind::RunFailed`]: a *status check* is not necessarily an Actions run. Anything
@@ -852,8 +901,8 @@ pub enum ErrorKind {
     /// than from a `std::process::exit` that no unit test can observe.
     ChecksFailed {
         slug: Option<RepoSlug>,
-        /// The pull request index as the user typed it, without the `#`.
-        pr: String,
+        /// What the checks were asked about.
+        subject: CheckSubject,
         /// The checks that failed. Names, and their own URLs where they published one.
         failed: Vec<FailedCheck>,
     },
@@ -1405,7 +1454,11 @@ mod tests {
     /// both mean "wait, then try again".
     #[test]
     fn pending_checks_exit_8_like_gh() {
-        let pending = ErrorKind::ChecksPending { slug: None, pr: "42".into(), pending: vec![] };
+        let pending = ErrorKind::ChecksPending {
+            slug: None,
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            pending: vec![],
+        };
         assert_eq!(pending.exit_code(), 8);
         assert_eq!(ErrorKind::RateLimited { host: "h".into(), retry_after: None }.exit_code(), 8);
     }
@@ -1447,7 +1500,7 @@ mod tests {
         };
         let checks = ErrorKind::ChecksFailed {
             slug: Some(RepoSlug::new("perf3ct", "gea")),
-            pr: "4212".into(),
+            subject: CheckSubject::PullRequest { index: "4212".into() },
             failed: vec![FailedCheck::new("build", None)],
         };
         assert_eq!(agit.exit_code(), 1, "a server refusal is not a bad command line");
@@ -1456,7 +1509,12 @@ mod tests {
         assert_ne!(agit.exit_code(), ErrorKind::Usage(String::new()).exit_code());
         assert_ne!(
             checks.exit_code(),
-            ErrorKind::ChecksPending { slug: None, pr: "4212".into(), pending: vec![] }.exit_code(),
+            ErrorKind::ChecksPending {
+                slug: None,
+                subject: CheckSubject::PullRequest { index: "4212".into() },
+                pending: vec![]
+            }
+            .exit_code(),
             "failed and pending must not be the same code: one waits, the other does not"
         );
         assert!(!agit.is_transient() && !checks.is_transient());
@@ -1545,8 +1603,12 @@ mod tests {
     #[test]
     fn the_new_variants_are_not_transient() {
         assert!(
-            !ErrorKind::ChecksPending { slug: None, pr: "1".into(), pending: vec![] }
-                .is_transient()
+            !ErrorKind::ChecksPending {
+                slug: None,
+                subject: CheckSubject::PullRequest { index: "1".into() },
+                pending: vec![]
+            }
+            .is_transient()
         );
         assert!(
             !ErrorKind::StateConflict {

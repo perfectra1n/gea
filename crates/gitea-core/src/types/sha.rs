@@ -30,6 +30,15 @@ impl CommitSha {
     pub fn abbrev(&self, len: usize) -> &str {
         abbreviate(&self.0, len)
     }
+
+    /// The shortest form that a positional taking a pull request, a branch or a commit (`gea ci
+    /// [TARGET]`) reads back as this commit: the [`short`](Self::short) id when it has a letter
+    /// in it, else the whole id, because an all-digit `1234567` is read as a pull request number
+    /// (see [`AbbrevSha::looks_like`]).
+    pub fn as_target(&self) -> &str {
+        let short = self.short();
+        if AbbrevSha::looks_like(short) { short } else { &self.0 }
+    }
 }
 
 impl fmt::Display for CommitSha {
@@ -164,6 +173,16 @@ mod tests {
         assert_eq!(short.as_str(), "abc1234");
         let forty: AbbrevSha = "A".repeat(40).parse().expect("forty hex digits");
         assert_eq!(forty.as_str(), "a".repeat(40));
+    }
+
+    /// Bug this prevents: `next: gea ci logs 1234567` for a commit whose short id is all digits,
+    /// which `gea ci` reads as pull request 1234567.
+    #[test]
+    fn a_target_is_the_short_id_unless_that_reads_as_a_number() {
+        let lettered: CommitSha = format!("f36d1a7{}", "0".repeat(33)).parse().expect("40");
+        assert_eq!(lettered.as_target(), "f36d1a7");
+        let digits: CommitSha = format!("1234567{}", "a".repeat(33)).parse().expect("40");
+        assert_eq!(digits.as_target(), digits.as_str());
     }
 
     /// A 40-digit id may abbreviate a SHA-256 commit; the prefix check accepts that answer.
