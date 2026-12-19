@@ -28,7 +28,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
-use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::args::{PrSelector, Switch, UserArg, resolve_users};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, BodyOpts, Compare, Emit, SetEdit, usage};
@@ -301,6 +301,13 @@ pub struct EditArgs {
     #[arg(short = 'B', long, value_name = "BRANCH")]
     pub base: Option<String>,
 
+    /// Let the base repository's maintainers push to the head branch
+    #[arg(long, overrides_with = "no_maintainer_edit")]
+    pub maintainer_edit: bool,
+    /// Do not let the base repository's maintainers push to the head branch
+    #[arg(long, overrides_with = "maintainer_edit")]
+    pub no_maintainer_edit: bool,
+
     /// Add a label by name. Repeatable
     #[arg(long, value_name = "NAME")]
     pub add_label: Vec<String>,
@@ -384,6 +391,9 @@ async fn edit(
     }
     if let Some(base) = &args.base {
         body.insert("base".to_owned(), Value::String(base.clone()));
+    }
+    if let Some(allow) = Switch::from_flags(args.maintainer_edit, args.no_maintainer_edit).get() {
+        body.insert("allow_maintainer_edit".to_owned(), Value::Bool(allow));
     }
     // The milestone title, the label names and the `@me` assignees are three independent
     // read-only lookups made before the patch is sent, so they run at the same time.
@@ -593,5 +603,43 @@ mod tests {
         assert_eq!(common::strip_wip("Add the thing"), "Add the thing");
         assert_eq!(common::add_wip("Add the thing"), "WIP: Add the thing");
         assert_eq!(common::add_wip("WIP: Add the thing"), "WIP: Add the thing");
+    }
+
+    /// `--maintainer-edit` / `--no-maintainer-edit` patch that one field, and nothing else.
+    #[test]
+    fn edit_maintainer_edit_switch_patches_only_that_field() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        for (flags, want) in [
+            (&["--maintainer-edit"][..], true),
+            (&["--no-maintainer-edit"][..], false),
+            // The last one typed wins.
+            (&["--no-maintainer-edit", "--maintainer-edit"][..], true),
+        ] {
+            let mut argv = vec!["pr", "edit", "7", "-R", "o/r"];
+            argv.extend_from_slice(flags);
+            testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+            let calls = testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7");
+            let sent: Value =
+                serde_json::from_str(&calls.last().expect("a patch").body_str()).unwrap();
+            assert_eq!(sent, serde_json::json!({ "allow_maintainer_edit": want }), "{flags:?}");
+        }
     }
 }

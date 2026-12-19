@@ -109,6 +109,10 @@ pub struct Args {
     #[arg(long)]
     pub fill_first: bool,
 
+    /// Take the title from the first commit and the body from every commit's whole message
+    #[arg(long, conflicts_with_all = ["fill", "fill_first"])]
+    pub fill_verbose: bool,
+
     /// Open as a draft. Gitea marks drafts with a `WIP:` title prefix
     #[arg(short = 'd', long)]
     pub draft: bool,
@@ -136,6 +140,10 @@ pub struct Args {
     /// Request a review. Repeatable; `@me` is you
     #[arg(short = 'r', long, value_name = "USER")]
     pub reviewer: Vec<UserArg>,
+
+    /// Do not let the base repository's maintainers push to the head branch
+    #[arg(long, conflicts_with = "agit")]
+    pub no_maintainer_edit: bool,
 
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
@@ -184,7 +192,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // remote-tracking ref can be any amount behind, and every commit it is missing used to
     // end up in the title and body (gea#2). Asked for only when filling, for the same reason
     // the default branch is only asked for when `--base` is missing.
-    let server_base = if args.fill || args.fill_first {
+    let server_base = if args.fill_mode().is_some() {
         api.repo()
             .get_branch(&slug.owner, &slug.name, &base)
             .await?
@@ -237,6 +245,32 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 // -------------------------------------------------------------------------------- title and body
 
 /// What the pull request will say.
+/// Which of the `--fill` flags was given: what the commits on the branch become.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// `-f/--fill`: one commit's message, or several commits' subjects as a list.
+    Subjects,
+    /// `--fill-first`: the first commit's message.
+    First,
+    /// `--fill-verbose`: every commit's whole message.
+    Verbose,
+}
+
+impl Args {
+    /// The `--fill` flavour asked for; clap keeps the three flags apart.
+    fn fill_mode(&self) -> Option<Fill> {
+        if self.fill_verbose {
+            Some(Fill::Verbose)
+        } else if self.fill_first {
+            Some(Fill::First)
+        } else if self.fill {
+            Some(Fill::Subjects)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
     pub title: String,
@@ -259,9 +293,9 @@ impl Draft {
     ) -> Result<Self> {
         let mut draft = if args.recover { load(rt, slug)? } else { Self::default() };
 
-        if args.fill || args.fill_first {
+        if let Some(mode) = args.fill_mode() {
             let range = fill_range(rt.git(), base, remote, server_base)?;
-            let filled = fill(rt.git(), args, &range.revs)?;
+            let filled = fill(rt.git(), mode, &range.revs)?;
             // Said out loud, so a fill that swept up commits the branch never had is visible
             // before it becomes a merge commit's title.
             let n = filled.commits;
@@ -340,16 +374,36 @@ fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
         .map_err(|e| usage(format!("{} is not a saved draft: {e}", path.display())))
 }
 
-/// `--fill` / `--fill-first`: a title and body from the commits on this branch.
+/// `--fill` / `--fill-first` / `--fill-verbose`: a title and body from the commits on this branch.
 ///
 /// One commit means the title is its subject and the body its message — which is what everybody
 /// means by "just use my commit". Several commits mean the subjects become a list, because gluing
-/// four commit messages together produces something no human would have written.
-fn fill(git: &dyn GitCtx, args: &Args, range: &str) -> Result<Filled> {
+/// four commit messages together produces something no human would have written — unless that is
+/// what was asked for: `--fill-verbose` keeps every message whole, oldest first, a blank line
+/// between them. Every flavour takes its title from the first commit.
+fn fill(git: &dyn GitCtx, mode: Fill, range: &str) -> Result<Filled> {
+    if mode == Fill::Verbose {
+        let messages = git.commit_messages(range)?;
+        let first = messages.first().ok_or_else(|| empty_range(range))?;
+        let title = first.subject.clone();
+        let body = messages
+            .iter()
+            .map(|m| {
+                if m.body.is_empty() {
+                    m.subject.clone()
+                } else {
+                    format!("{}\n\n{}", m.subject, m.body)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let commits = messages.len();
+        return Ok(Filled { draft: Draft { title, body }, commits });
+    }
     let subjects = git.commit_subjects(range)?;
     let commits = subjects.len();
 
-    if args.fill_first || commits == 1 {
+    if mode == Fill::First || commits == 1 {
         let first = git.first_commit_message(range)?.ok_or_else(|| empty_range(range))?;
         return Ok(Filled { draft: Draft { title: first.subject, body: first.body }, commits });
     }
@@ -453,6 +507,8 @@ async fn classic(
         body: Some(draft.body.clone()),
         base: Some(base.to_owned()),
         head: Some(head.clone()),
+        // Sent only when asked: the server's default (allowed) is left to the server.
+        allow_maintainer_edit: args.no_maintainer_edit.then_some(false),
         ..CreatePullRequestOption::default()
     };
     // Three read-only lookups that depend on nothing but the command line, so they run at the
@@ -838,9 +894,70 @@ mod tests {
             .with_log("aaa/main..HEAD", &stale)
             .with_log(&format!("{SERVER}..HEAD"), &[("fix: the only commit", "the body")]);
         let range = fill_range(&git, "main", Some("aaa"), Some(SERVER)).unwrap();
-        let filled = fill(&git, &fill_args(&[]), &range.revs).unwrap();
+        let filled = fill(&git, fill_args(&[]).fill_mode().unwrap(), &range.revs).unwrap();
         assert_eq!(filled.commits, 1);
         assert_eq!(filled.draft.title, "fix: the only commit");
         assert_eq!(filled.draft.body, "the body");
+    }
+
+    #[test]
+    fn fill_verbose_body_is_every_commit_message_oldest_first() {
+        let git = FakeGit::repo().with_log(
+            "base..HEAD",
+            &[("feat: one", "why one\nmatters"), ("fix: two", ""), ("docs: three", "words")],
+        );
+        let filled = fill(&git, Fill::Verbose, "base..HEAD").unwrap();
+        assert_eq!(filled.commits, 3);
+        assert_eq!(filled.draft.title, "feat: one");
+        assert_eq!(
+            filled.draft.body,
+            "feat: one\n\nwhy one\nmatters\n\nfix: two\n\ndocs: three\n\nwords"
+        );
+        let none = FakeGit::repo().with_log("base..HEAD", &[]);
+        assert!(fill(&none, Fill::Verbose, "base..HEAD").is_err(), "nothing to fill from");
+    }
+
+    #[test]
+    fn fill_verbose_conflicts_with_the_other_fills() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        for other in ["--fill", "--fill-first"] {
+            let parsed = <Harness as clap::Parser>::try_parse_from(["x", "--fill-verbose", other]);
+            assert!(parsed.is_err(), "--fill-verbose with {other}");
+        }
+    }
+
+    /// E10: the create request carries `allow_maintainer_edit` only when a flag says so, and
+    /// then only `false`; otherwise the server's own default applies.
+    #[test]
+    fn no_maintainer_edit_sends_false_and_default_sends_nothing() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        for (flag, want) in [(None, None), (Some("--no-maintainer-edit"), Some(false))] {
+            let fake = Arc::new(testing::on(
+                testing::transport(),
+                "POST",
+                "/api/v1/repos/o/r/pulls",
+                Canned::json(201, pr),
+            ));
+            let mut argv =
+                vec!["pr", "create", "-R", "o/r", "--title", "t", "-b", "b", "-B", "main"];
+            argv.extend(flag);
+            testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+            let sent = testing::body(&fake, "POST", "/api/v1/repos/o/r/pulls");
+            assert_eq!(
+                sent.get("allow_maintainer_edit").and_then(serde_json::Value::as_bool),
+                want,
+                "{flag:?}: {sent}"
+            );
+        }
     }
 }

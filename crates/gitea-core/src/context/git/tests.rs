@@ -368,6 +368,20 @@ fn first_commit_message_splits_subject_from_body() {
     assert_eq!(message.body, "why the thing\nis needed");
 }
 
+/// `--fill-verbose` reads every message, oldest first, each split like the first one.
+#[test]
+fn commit_messages_are_every_message_oldest_first() {
+    let git = FakeGit::repo().with_log(
+        "origin/main..HEAD",
+        &[("add the thing", "why the thing\nis needed"), ("later commit", "")],
+    );
+    let messages = git.commit_messages("origin/main..HEAD").unwrap();
+    let pairs: Vec<(&str, &str)> =
+        messages.iter().map(|m| (m.subject.as_str(), m.body.as_str())).collect();
+    assert_eq!(pairs, [("add the thing", "why the thing\nis needed"), ("later commit", "")]);
+    assert!(git.commit_messages("nothing..HEAD").unwrap().is_empty());
+}
+
 #[test]
 fn an_empty_range_has_no_first_commit() {
     let git = FakeGit::repo().with_log("origin/main..HEAD", &[]);

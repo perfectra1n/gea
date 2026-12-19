@@ -210,14 +210,22 @@ pub trait GitCtx {
 
     /// Subject and body of the *first* commit in `<range>` — `--fill-first`.
     fn first_commit_message(&self, range: &str) -> Result<Option<CommitMessage>> {
+        Ok(self.commit_messages(range)?.into_iter().next())
+    }
+
+    /// Subject and body of every commit in `<range>`, oldest first — `--fill-verbose`.
+    fn commit_messages(&self, range: &str) -> Result<Vec<CommitMessage>> {
         let out =
             self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range])?;
-        let Some(first) = out.split('\0').next().map(str::trim) else { return Ok(None) };
-        if first.is_empty() {
-            return Ok(None);
-        }
-        let (subject, body) = first.split_once('\n').unwrap_or((first, ""));
-        Ok(Some(CommitMessage { subject: subject.trim().to_owned(), body: body.trim().to_owned() }))
+        Ok(out
+            .split('\0')
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(|message| {
+                let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
+                CommitMessage { subject: subject.trim().to_owned(), body: body.trim().to_owned() }
+            })
+            .collect())
     }
 
     // ----------------------------------------------------------------------------- remotes
