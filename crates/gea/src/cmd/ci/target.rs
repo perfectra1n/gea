@@ -30,6 +30,7 @@
 //! note says so, because "CI is green" about a commit that is not the one on screen is how
 //! unpushed work gets merged untested.
 
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use gitea_client::{Api, query};
@@ -414,29 +415,31 @@ struct RunScan {
 /// in the common case of a recent commit); [`RUNS_SCAN_PAGES`] pages, reported as `capped`.
 async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<RunScan> {
     let mut runs: Vec<ActionWorkflowRun> = Vec::new();
-    let mut listed: i64 = 0;
-    for page in 1..=RUNS_SCAN_PAGES {
-        let q = query::GetWorkflowRunsQuery {
-            head_sha: Some(sha.to_string()),
-            page: Some(page),
-            limit: Some(RUNS_PAGE_SIZE),
-            ..Default::default()
-        };
-        let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
-        let got = resp.workflow_runs.len();
-        listed += got as i64;
-        let before = runs.len();
-        runs.extend(
-            resp.workflow_runs
-                .into_iter()
-                .filter(|r| r.head_sha.eq_ignore_ascii_case(sha.as_str())),
-        );
-        let matched_here = runs.len() > before;
-        if got == 0 || listed >= resp.total_count || (before > 0 && !matched_here) {
-            return Ok(RunScan { runs, capped: false });
-        }
-    }
-    Ok(RunScan { runs, capped: true })
+    let walked = support::envelope(
+        Some(RUNS_SCAN_PAGES),
+        async |page| {
+            let q = query::GetWorkflowRunsQuery {
+                head_sha: Some(sha.to_string()),
+                page: Some(page),
+                limit: Some(RUNS_PAGE_SIZE),
+                ..Default::default()
+            };
+            let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
+            Ok((resp.workflow_runs, resp.total_count))
+        },
+        |page| {
+            let before = runs.len();
+            runs.extend(page.into_iter().filter(|r| r.head_sha.eq_ignore_ascii_case(sha.as_str())));
+            let matched_here = runs.len() > before;
+            if before > 0 && !matched_here {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await?;
+    Ok(RunScan { runs, capped: walked == support::Walked::Capped })
 }
 
 /// The newest run of each workflow, failed first.
