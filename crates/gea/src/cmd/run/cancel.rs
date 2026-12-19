@@ -57,7 +57,7 @@ pub(super) async fn cancel_run(
         return Err(support::usage(format!(
             "run {} already finished ({}); nothing to cancel",
             run.id,
-            super::outcome(&run.status, &run.conclusion)
+            crate::output::table::defang_line(super::outcome(&run.status, &run.conclusion))
         )));
     }
     let (repo, id) = (api.repo(), int(run.id.get())?);

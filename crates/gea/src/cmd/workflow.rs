@@ -51,6 +51,7 @@ use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// Where Gitea looks for workflow files, in the order it prefers them.
@@ -491,21 +492,21 @@ fn check_inputs(
         match declared.iter().find(|i| &i.name == key) {
             None => support::note(
                 term,
-                &format!(
+                &defang_line(&format!(
                     "warning: {filename} declares no input {key:?} (it declares {}); sending it \
                      anyway",
                     names.join(", ")
-                ),
+                )),
             ),
             Some(input) if !input.options.is_empty() => {
                 let value = &given[key];
                 if !input.options.contains(value) {
                     support::note(
                         term,
-                        &format!(
+                        &defang_line(&format!(
                             "warning: {key} is a choice input and {value:?} is not one of {}",
                             input.options.join(", ")
-                        ),
+                        )),
                     );
                 }
             }
@@ -548,7 +549,7 @@ async fn toggle(
         workflows.disable(&slug.owner, &slug.name, &filename).await?;
     }
     let verb = if enable { "enabled" } else { "disabled" };
-    support::note(rt.term(), &format!("{verb} {filename}"));
+    support::note(rt.term(), &format!("{verb} {}", defang_line(&filename)));
     Ok(())
 }
 

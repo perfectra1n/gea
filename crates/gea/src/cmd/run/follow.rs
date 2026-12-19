@@ -28,6 +28,7 @@ use gitea_model::ActionWorkflowJob;
 use super::log_shape::split_stamp;
 use crate::args::ActionsOutcome;
 use crate::cmd::support::{self, Outage, Tick, Ticker, resolve};
+use crate::output::table::defang_line;
 
 /// What [`follow_jobs`] follows.
 #[derive(Debug, Clone, Copy)]
@@ -84,36 +85,42 @@ async fn follow_one(
     let mut seen: Vec<u8> = Vec::new();
     let mut announced = false;
     let mut outage = Outage::default();
+    // The job as last seen finished. Its log is complete only when read *after* that, so the
+    // follow ends on the first whole log read once this is set, however many tries that takes
+    // (within the outage grace): the tail is never dropped.
+    let mut finished: Option<ActionWorkflowJob> = None;
+    let name = defang_line(&job.name);
     loop {
-        // Status first: a log read after the job finished is then known to be complete.
-        if let Some(now) = outage.record(job_now(tail, job.id).await)? {
-            let finished = now.run_status().is_finished();
-            if let Some(log) = outage.record(log_so_far(tail, job.id).await)? {
-                if !log.starts_with(&seen) {
-                    return Err(support::usage(format!(
-                        "the log of job {} changed while it was followed (was it rerun?); run \
-                         `gea run logs {} --job {} --follow -R {}` again",
-                        job.id, tail.run, job.id, tail.slug
-                    )));
-                }
-                out(&lines.push(&log[seen.len()..]))?;
-                seen = log;
+        if finished.is_none()
+            && let Some(now) = outage.record(job_now(tail, job.id).await)?
+            && now.run_status().is_finished()
+        {
+            finished = Some(now);
+        }
+        if let Some(log) = outage.record(log_so_far(tail, job.id).await)? {
+            if !log.starts_with(&seen) {
+                return Err(support::usage(format!(
+                    "the log of job {} changed while it was followed (was it rerun?); run \
+                     `gea run logs {} --job {} --follow -R {}` again",
+                    job.id, tail.run, job.id, tail.slug
+                )));
             }
-            if finished {
+            out(&lines.push(&log[seen.len()..]))?;
+            seen = log;
+            if let Some(done) = &finished {
                 out(&lines.finish())?;
                 if seen.is_empty() {
                     note(&format!(
-                        "{}: never started ({})",
-                        job.name,
-                        super::outcome(&now.status, &now.conclusion)
+                        "{name}: never started ({})",
+                        defang_line(super::outcome(&done.status, &done.conclusion))
                     ));
                 }
                 return Ok(Followed::Done);
             }
-            if seen.is_empty() && !announced {
-                note(&format!("{}: waiting for it to start…", job.name));
-                announced = true;
-            }
+        }
+        if finished.is_none() && seen.is_empty() && !announced {
+            note(&format!("{name}: waiting for it to start…"));
+            announced = true;
         }
         if ticker.next().await == Tick::TimedOut {
             out(&lines.finish())?;
@@ -335,6 +342,30 @@ mod tests {
         };
         assert_eq!(follow(fake(), &[job(11, "b")], "0", false).await.1, "hello\n");
         assert_eq!(follow(fake(), &[job(11, "b")], "0", true).await.1, log);
+    }
+
+    /// Bug this prevents: the job finishing while its log read failed, and the follow returning
+    /// with the last lines never printed. The log is read again until a read succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn the_tail_after_the_job_finished_is_never_dropped() {
+        let fake = FakeTransport::new()
+            .on_sequence(
+                testing::method("GET"),
+                JOB_11,
+                vec![status("in_progress"), status("completed")],
+            )
+            .on_sequence(
+                testing::method("GET"),
+                LOG_11,
+                vec![
+                    Canned::text(200, "a\n"),
+                    Canned::json(502, r#"{"message":"bad gateway"}"#),
+                    Canned::text(200, "a\nb\nlast"),
+                ],
+            );
+        let (got, out, _) = follow(fake, &[job(11, "build")], "0", true).await;
+        assert_eq!(got.unwrap(), Followed::Done);
+        assert_eq!(out, "a\nb\nlast\n");
     }
 
     /// A job cancelled before a runner took it: nothing to print, and the note says why.

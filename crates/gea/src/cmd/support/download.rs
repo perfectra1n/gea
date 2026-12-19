@@ -15,6 +15,7 @@ use gitea_core::error::Result;
 use gitea_core::http::{ByteStream, Progress};
 
 use super::{Emit, size, usage};
+use crate::output::table::defang_line;
 use crate::output::{self, Dest, Term};
 
 /// Where downloaded files go; flattened into each download command.
@@ -78,7 +79,8 @@ impl Destination {
             return Ok(Existing::Write);
         }
         if self.skip_existing {
-            super::note(term, &format!("{} exists; skipping", path.display()));
+            let shown = defang_line(&path.display().to_string());
+            super::note(term, &format!("{shown} exists; skipping"));
             return Ok(Existing::Skip);
         }
         if self.clobber {
@@ -87,7 +89,7 @@ impl Destination {
         Err(usage(format!(
             "{} already exists; pass --clobber to overwrite it or --skip-existing to leave it \
              alone",
-            path.display()
+            defang_line(&path.display().to_string())
         )))
     }
 
@@ -210,11 +212,12 @@ pub fn report_written(
     let human = size::human(i64::try_from(bytes).unwrap_or(i64::MAX));
     match dest {
         Dest::Stdout => {
-            super::note(term, &format!("wrote {human} of {name} to stdout"));
+            super::note(term, &format!("wrote {human} of {} to stdout", defang_line(name)));
             Ok(())
         }
         Dest::File(_) if emit.machine() => Ok(()),
-        Dest::File(path) => emit.text(&format!("Downloaded {} ({human})\n", path.display())),
+        Dest::File(path) => emit
+            .text(&format!("Downloaded {} ({human})\n", defang_line(&path.display().to_string()))),
     }
 }
 
@@ -233,7 +236,11 @@ pub fn extract_zip(
 ) -> Result<Vec<PathBuf>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
-    let mut entries = Vec::with_capacity(archive.len());
+    // First pass: every entry's place, and what to do about a file already there, settled
+    // before anything is written — a refusal on the last entry must not leave the first ones
+    // half-extracted.
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
         let Some(inside) = entry.enclosed_name() else {
@@ -244,19 +251,25 @@ pub fn extract_zip(
                 dir.display()
             )));
         };
-        entries.push((i, inside, entry.is_dir()));
+        let path = dir.join(inside);
+        if entry.is_dir() {
+            dirs.push(path);
+        } else {
+            files.push((i, path));
+        }
+    }
+    let mut wanted = Vec::with_capacity(files.len());
+    for (i, path) in files {
+        if existing.check(&path, term)? == Existing::Write {
+            wanted.push((i, path));
+        }
     }
     std::fs::create_dir_all(dir).map_err(|e| usage(format!("{}: {e}", dir.display())))?;
-    let mut written = Vec::new();
-    for (i, inside, is_dir) in entries {
-        let path = dir.join(inside);
-        if is_dir {
-            std::fs::create_dir_all(&path)?;
-            continue;
-        }
-        if existing.check(&path, term)? == Existing::Skip {
-            continue;
-        }
+    for path in &dirs {
+        std::fs::create_dir_all(path)?;
+    }
+    let mut written = Vec::with_capacity(wanted.len());
+    for (i, path) in wanted {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -328,6 +341,19 @@ pub(crate) mod tests {
         assert!(extract_zip(&bytes, tmp.path(), &skip, &piped).unwrap().is_empty());
         let clobber = Destination { clobber: true, ..Destination::default() };
         assert_eq!(extract_zip(&bytes, tmp.path(), &clobber, &piped).unwrap().len(), 1);
+    }
+
+    /// Bug this prevents: an archive whose second file already exists leaving its first file
+    /// written before the refusal. Conflicts are found before any write.
+    #[test]
+    fn a_conflict_anywhere_in_the_archive_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("b.txt"), "mine").unwrap();
+        let bytes = zip_of(&[("a.txt", "new"), ("b.txt", "new")]);
+        let err = extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped());
+        assert_eq!(err.unwrap_err().exit_code(), 2);
+        assert!(!tmp.path().join("a.txt").exists(), "nothing was written");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("b.txt")).unwrap(), "mine");
     }
 
     #[test]

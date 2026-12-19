@@ -13,19 +13,21 @@
 
 use std::path::Path;
 
-use gitea_client::{Api, query};
+use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{ActionArtifact, ActionWorkflowRun};
 
+use super::artifacts::list_artifacts;
 use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, resolve_run};
 use super::{DownloadArgs, here, int};
 use crate::cmd::support::download::{self, Destination, Existing, ProgressBar};
 use crate::cmd::support::resolve::{Matching, Noun, pick};
-use crate::cmd::support::{self, Emit, usage};
+use crate::cmd::support::{self, Emit, Window, usage};
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// An artifact, called by its name.
@@ -48,9 +50,9 @@ pub(super) async fn download(
     if args.logs {
         return log_archive(emit, &term, globals, api, slug, &run, &args.dest).await;
     }
-    let q = query::GetArtifactsOfRunQuery::default();
-    let listed = api.run().artifacts(&slug.owner, &slug.name, int(run.id.get())?, &q).await?;
-    let chosen = choose(slug, &run, &listed.artifacts, &args.name)?;
+    let everything = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
+    let listed = list_artifacts(api, slug, Some(run.id), None, everything).await?;
+    let chosen = choose(slug, &run, &listed.items, &args.name)?;
     if chosen.is_empty() {
         support::note(&term, &format!("run {} has no artifacts", run.id));
         return Ok(());
@@ -58,7 +60,7 @@ pub(super) async fn download(
     let (live, expired): (Vec<&ActionArtifact>, Vec<&ActionArtifact>) =
         chosen.into_iter().partition(|a| !a.expired);
     for a in &expired {
-        support::note(&term, &format!("{} has expired; skipping", a.name));
+        support::note(&term, &format!("{} has expired; skipping", defang_line(&a.name)));
     }
     if live.is_empty() {
         return Err(Error::new(ErrorKind::StateConflict {
@@ -72,7 +74,7 @@ pub(super) async fn download(
         let (mime, mut body) =
             api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
         let size = u64::try_from(artifact.size_in_bytes).ok();
-        let bar = ProgressBar::new(&term, &artifact.name, size);
+        let bar = ProgressBar::new(&term, &defang_line(&artifact.name), size);
         if args.zip {
             let name = format!("{}.zip", artifact.name);
             let dest = args.dest.file_for(&name)?;
@@ -94,7 +96,7 @@ pub(super) async fn download(
         if !emit.machine() {
             emit.text(&format!(
                 "Downloaded {} into {} ({} files)\n",
-                artifact.name,
+                defang_line(&artifact.name),
                 into.display(),
                 written.len()
             ))?;
@@ -213,6 +215,44 @@ mod tests {
         let err = choose(&RepoSlug::new("o", "r"), &run(), &all, &["nope".into()]).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("dist, docs"), "{err}");
+    }
+
+    /// Bug this prevents: a run with more than one page of artifacts losing the rest, because
+    /// the route pages though the specification declares no page parameters.
+    #[tokio::test]
+    async fn every_page_of_a_runs_artifacts_is_read() {
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7/artifacts",
+            |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let size: i64 =
+                    call.query_param("limit").and_then(|p| p.parse().ok()).unwrap_or(30);
+                let items: Vec<String> = ((page - 1) * size + 1..=(page * size).min(70))
+                    .map(|id| format!(r#"{{"id":{id},"name":"a{id}"}}"#))
+                    .collect();
+                Canned::json(
+                    200,
+                    format!(r#"{{"total_count":70,"artifacts":[{}]}}"#, items.join(",")),
+                )
+            },
+        ));
+        let everything = Window::new(None, &GlobalOpts { paginate: true, ..GlobalOpts::default() });
+        let found = list_artifacts(
+            &testing::api(Arc::clone(&fake)),
+            &RepoSlug::new("o", "r"),
+            Some(RunId::new(7)),
+            None,
+            everything,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.items.len(), 70);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs/7/artifacts"),
+            ["page=1 limit=50", "page=2 limit=50"]
+        );
     }
 
     #[test]
