@@ -22,6 +22,7 @@ use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 use crate::args::YesArg;
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -195,19 +196,21 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    support::confirm(
-        args.yes,
-        support::Action::Fragment(&format!("delete the variable {} from {scope}", args.name)),
-    )?;
-    match &scope {
-        Scope::Repo(slug) => {
-            api.repo().delete_repo_variable(&slug.owner, &slug.name, &args.name).await?
+    // A name is acted on as typed: the delete is what finds a missing one.
+    let plan = Plan::resolve(&[args.name.as_str()], async |name: &&str| Ok(*name)).await?;
+    plan.confirm(args.yes, |name| format!("delete the variable {name} from {scope}"))?;
+    plan.run(async |name| {
+        match &scope {
+            Scope::Repo(slug) => {
+                api.repo().delete_repo_variable(&slug.owner, &slug.name, name).await?
+            }
+            Scope::Org(org) => api.org().delete_org_variable(org, name).await?,
+            Scope::User => api.user().delete_user_variable(name).await?,
         }
-        Scope::Org(org) => api.org().delete_org_variable(org, &args.name).await?,
-        Scope::User => api.user().delete_user_variable(&args.name).await?,
-    }
-    support::note(rt.term(), &format!("deleted {} from {}", args.name, scope));
-    Ok(())
+        support::note(rt.term(), &format!("deleted {name} from {scope}"));
+        Ok(())
+    })
+    .await
 }
 
 async fn fetch(api: &Api, scope: &Scope, name: &str) -> Result<ActionVariable> {
