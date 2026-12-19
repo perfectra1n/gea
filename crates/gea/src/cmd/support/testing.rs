@@ -121,6 +121,18 @@ pub fn requests(t: &FakeTransport) -> Vec<String> {
         .collect()
 }
 
+/// The `?page=` and `?limit=` of every `GET` to `path`, in order, as `page=P limit=L`: the
+/// request sequence of a walk that pages by number.
+pub fn page_requests(t: &FakeTransport, path: &str) -> Vec<String> {
+    calls(t, "GET", path)
+        .iter()
+        .map(|c| {
+            let param = |k| c.query_param(k).unwrap_or("-").to_owned();
+            format!("page={} limit={}", param("page"), param("limit"))
+        })
+        .collect()
+}
+
 /// The JSON body of the single request to `(method, path)`.
 pub fn body(t: &FakeTransport, method: &str, path: &str) -> Value {
     let calls = calls(t, method, path);
