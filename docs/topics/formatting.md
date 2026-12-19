@@ -43,6 +43,11 @@ as that takes; `--paginate` follows the list to its end. `--page N` shows the Nt
 slice of `--limit` items: `--page 2 --limit 30` is items 31 to 60. Lists that do not
 take `--page` say so rather than ignoring it.
 
+`pr list` and `repo list` filter some of their rows here rather than on the server
+(`--head`, `--search`, `--fork`, `--topic`, …), and count their pages in the rows that
+match: `--page 2` is the second `--limit` matching rows, so `--page 1` is exactly what
+the list shows without `--page`.
+
 ## The --dry-run report
 
 `--dry-run` stops at the first write and prints it, then exits 0:
