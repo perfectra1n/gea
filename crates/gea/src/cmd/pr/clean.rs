@@ -101,12 +101,18 @@ async fn tidy(
 
     if let Some(fork) = fork_slug(found)
         && let Ok(Some(fork_remote)) = crate::cmd::repo::remote_in(git, target, &fork)
-        && let Some(gone) = cleanup::drop_unused_fork_remote(git, &fork_remote, remote)
+        && let Some(outcome) = cleanup::drop_unused_fork_remote(git, &fork_remote, remote)
     {
-        support::note(
-            term,
-            &defang_line(&format!("removed the remote {gone}, which no branch uses")),
-        );
+        let said = match outcome {
+            cleanup::ForkRemote::Removed(gone) => {
+                format!("removed the remote {gone}, which no branch uses")
+            }
+            cleanup::ForkRemote::NotOurs(kept) => format!(
+                "kept the remote {kept}: no branch uses it, but gea did not add it; \
+                 `git remote remove {kept}` if you no longer need it"
+            ),
+        };
+        support::note(term, &defang_line(&said));
     }
     Ok(())
 }
@@ -284,12 +290,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unused_fork_remote_is_removed() {
+    async fn an_unused_fork_remote_gea_added_is_removed() {
+        let git = merged_checkout()
+            .with_remote("alice", "https://git.example.com/alice/r.git")
+            .with_config("remote.alice.gea-created", "true")
+            .with_local_branch("main", "111", Some("origin"));
+        clean(&git, &server(), &found("alice/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(git.action_starting_with(&["remote", "remove", "alice"]).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unused_fork_remote_the_user_added_is_kept() {
         let git = merged_checkout()
             .with_remote("alice", "https://git.example.com/alice/r.git")
             .with_local_branch("main", "111", Some("origin"));
         clean(&git, &server(), &found("alice/r", "closed"), Match::HeadSha).await.unwrap();
-        assert!(git.action_starting_with(&["remote", "remove", "alice"]).is_some());
+        assert!(git.action_starting_with(&["remote", "remove"]).is_none());
     }
 
     #[tokio::test]

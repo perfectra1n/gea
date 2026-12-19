@@ -224,6 +224,19 @@ impl FakeGit {
             name: name.to_owned(),
             tip: tip.to_owned(),
             remote: remote.map(str::to_owned),
+            upstream: remote.map(|_| name.to_owned()),
+        });
+        self
+    }
+
+    /// A local branch at `tip` that tracks `remote`'s branch `upstream`, under another name.
+    #[must_use]
+    pub fn with_tracking_branch(self, name: &str, tip: &str, remote: &str, upstream: &str) -> Self {
+        self.branches.borrow_mut().push(LocalBranch {
+            name: name.to_owned(),
+            tip: tip.to_owned(),
+            remote: Some(remote.to_owned()),
+            upstream: Some(upstream.to_owned()),
         });
         self
     }
@@ -331,7 +344,13 @@ impl GitCtx for FakeGit {
                     .borrow()
                     .iter()
                     .map(|b| {
-                        format!("{}\0{}\0{}", b.name, b.tip, b.remote.clone().unwrap_or_default())
+                        format!(
+                            "{}\0{}\0{}\0{}",
+                            b.name,
+                            b.tip,
+                            b.remote.clone().unwrap_or_default(),
+                            b.upstream.clone().unwrap_or_default()
+                        )
                     })
                     .collect();
                 return Ok(GitOutput::success().with_stdout(lines.join("\n")));

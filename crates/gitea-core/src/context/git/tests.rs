@@ -462,10 +462,13 @@ fn files_in_the_way_reads_gits_refusal() {
 fn local_branches_lists_name_tip_and_remote() {
     let git = FakeGit::repo()
         .with_local_branch("main", "aaa", Some("origin"))
-        .with_local_branch("topic", "bbb", None);
+        .with_local_branch("topic", "bbb", None)
+        .with_tracking_branch("stable", "ccc", "origin", "release/1");
     let branches = git.local_branches().unwrap();
-    assert_eq!(branches.len(), 2);
+    assert_eq!(branches.len(), 3);
     assert_eq!(branches[0].remote.as_deref(), Some("origin"));
+    assert_eq!(branches[0].upstream.as_deref(), Some("main"));
+    assert_eq!(branches[2].upstream.as_deref(), Some("release/1"));
     assert_eq!((branches[1].name.as_str(), branches[1].tip.as_str()), ("topic", "bbb"));
     assert_eq!(branches[1].remote, None);
     assert!(git.actions()[0].line().starts_with("for-each-ref --format="));

@@ -115,17 +115,22 @@ async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
 }
 
 /// `branch`'s pull request: the first in `prs` (open ones come first) whose head is this branch
-/// by name in this repository, or by commit anywhere.
+/// by name in this repository; failing that, by commit anywhere, but never for the pull
+/// request's base or the default branch ([`super::cleanup::never_by_commit`]), whose tip is the
+/// head commit after a fast-forward merge.
 fn matching<'a>(
     slug: &RepoSlug,
     branch: &LocalBranch,
     prs: &'a [PullRequest],
 ) -> Option<&'a PullRequest> {
-    prs.iter().find(|pr| {
-        let Some(head) = pr.head.as_ref() else { return false };
-        let by_name = common::head_in_repo(slug, pr) && head.r#ref == branch.name;
-        by_name || (!head.sha.is_empty() && head.sha == branch.tip)
-    })
+    let by_name = |pr: &&PullRequest| {
+        pr.head.as_ref().is_some_and(|h| common::head_in_repo(slug, pr) && h.r#ref == branch.name)
+    };
+    let by_commit = |pr: &&PullRequest| {
+        pr.head.as_ref().is_some_and(|h| !h.sha.is_empty() && h.sha == branch.tip)
+            && !super::cleanup::never_by_commit(branch, pr)
+    };
+    prs.iter().find(by_name).or_else(|| prs.iter().find(by_commit))
 }
 
 fn row(branch: &LocalBranch, current: Option<&str>, pr: Option<&PullRequest>) -> LocalRow {
@@ -293,5 +298,29 @@ mod tests {
 
     fn git_in_o_r() -> FakeGit {
         git().with_remote("origin", "https://forge.test/o/r.git")
+    }
+
+    /// After a fast-forward merge `main`'s tip is the merged pull request's head; `main` is
+    /// still not that pull request's branch.
+    #[test]
+    fn the_base_branch_is_not_matched_by_commit() {
+        let sha = "5555555555555555555555555555555555555555";
+        let pr: PullRequest = serde_json::from_str(&format!(
+            r#"{{"number":9,"state":"closed","merged":true,"head":{{"ref":"gone","sha":"{sha}","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"main","sha":"{sha}"}}}}"#
+        ))
+        .unwrap();
+        let slug = RepoSlug::new("o", "r");
+        let main = LocalBranch {
+            name: "main".into(),
+            tip: sha.into(),
+            remote: Some("origin".into()),
+            upstream: Some("main".into()),
+        };
+        assert!(matching(&slug, &main, std::slice::from_ref(&pr)).is_none());
+        let copy = LocalBranch { name: "review".into(), upstream: None, remote: None, ..main };
+        assert_eq!(
+            matching(&slug, &copy, std::slice::from_ref(&pr)).map(|p| p.number.get()),
+            Some(9)
+        );
     }
 }
