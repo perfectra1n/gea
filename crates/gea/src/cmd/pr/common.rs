@@ -30,7 +30,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::PullRequest;
 
-use crate::args::{PrRef, PrSelector, PrState, StateFilter, refuse_other_host};
+use crate::args::{PrRef, PrSelector, PrState, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::resolve::{self, PrForBranch};
 use crate::global::GlobalOpts;
@@ -102,13 +102,11 @@ async fn locate(
         return Ok(Found { slug, pr });
     };
     let (slug, index) = match selector.named() {
-        PrRef::Url { site, slug, index } => {
+        PrRef::Url(url) => {
             // One client speaks to one host: a URL on another instance is refused, as a
             // repository argument naming one is, rather than read on this one.
-            if let Some(site) = site {
-                refuse_other_host(selector.as_str(), site, rt.host())?;
-            }
-            (slug.clone(), *index)
+            let url = url.clone().on(rt.host())?;
+            (url.slug, url.page)
         }
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {

@@ -141,7 +141,7 @@ pub(crate) async fn resolve_target(
             // A number is handed back as the number; a URL as the URL, because it may name a
             // repository other than the one `-R`/the checkout resolves to.
             let selector = match sel.named() {
-                PrRef::Url { .. } => sel.to_string(),
+                PrRef::Url(_) => sel.to_string(),
                 PrRef::Number(_) | PrRef::Branch(_) => found.index().to_string(),
             };
             from_pr(found.slug, &found.pr, Some(selector))

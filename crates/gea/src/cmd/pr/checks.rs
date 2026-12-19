@@ -38,6 +38,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::config::HostKey;
 use gitea_core::context::{RepoContext, RepoSource};
 use gitea_core::error::FailedCheck;
 use gitea_core::types::RepoSlug;
@@ -124,7 +125,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 &status,
                 rt.term(),
                 &found,
-                false,
+                Hint { host: rt.host(), scoped: false },
                 &mut support::writer(globals)?,
                 &mut std::io::sink(),
             )?;
@@ -135,7 +136,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 &status,
                 rt.term(),
                 &found,
-                scoped,
+                Hint { host: rt.host(), scoped },
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
             )?;
@@ -230,7 +231,7 @@ fn write_report(
     status: &CombinedStatus,
     term: &Term,
     found: &common::Found,
-    scoped: bool,
+    hint: Hint<'_>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<()> {
@@ -238,7 +239,7 @@ fn write_report(
         return m.render(support::to_value(status)?, term, out);
     }
     out.write_all(render(status, term).as_bytes())?;
-    let footer = footer(status, &found.slug, found.index(), scoped);
+    let footer = footer(status, hint, &found.slug, found.index());
     if term.tty {
         out.write_all(footer.as_bytes())?;
         out.flush()?;
@@ -400,13 +401,27 @@ fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug) -> bool {
     context.is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !ctx.slug.same_repo(slug))
 }
 
-/// Whether a check is a Gitea Actions run of `slug` — the only kind `gea ci` can follow.
+/// What the `next:` hint needs besides the pull request.
+#[derive(Debug, Clone, Copy)]
+struct Hint<'a> {
+    /// The instance the command talks to: a run on any other is not one `gea ci` can follow.
+    host: &'a HostKey,
+    /// Whether the hint carries `-R owner/name`: see [`needs_repo_flag`].
+    scoped: bool,
+}
+
+/// Whether a check is a Gitea Actions run of `slug` on `host` — the only kind `gea ci` can
+/// follow.
 ///
 /// Parsed with the same function `RunRef` uses, so `pr checks` and `ci` cannot disagree about
 /// which URLs are runs. A run of a *different* repository (a fork's, or a reusable workflow
-/// elsewhere) is not this pull request's CI as `gea ci <pr>` sees it.
-fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
-    parse_run_url(&check.target_url).is_some_and(|u| u.slug.same_repo(slug))
+/// elsewhere) is not this pull request's CI as `gea ci <pr>` sees it, and neither is a run of
+/// the same `owner/name` on another instance, which `gea ci` would look up here as some other
+/// run.
+fn is_own_actions_run(check: &CommitStatus, host: &HostKey, slug: &RepoSlug) -> bool {
+    parse_run_url(&check.target_url)
+        .and_then(|u| u.on(host).ok())
+        .is_some_and(|u| u.slug.same_repo(slug))
 }
 
 /// What the human view prints after the table: the summary line and, when `gea ci` can help,
@@ -419,7 +434,8 @@ fn is_own_actions_run(check: &CommitStatus, slug: &RepoSlug) -> bool {
 ///
 /// The hint is only for checks posted by this repository's Actions. A failure from external CI
 /// has nothing `gea ci logs` could print, and pointing at it would send someone to an empty page.
-fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> String {
+fn footer(status: &CombinedStatus, hint: Hint<'_>, slug: &RepoSlug, pr: i64) -> String {
+    let Hint { host, scoped } = hint;
     if status.statuses.is_empty() {
         return String::new();
     }
@@ -433,7 +449,7 @@ fn footer(status: &CombinedStatus, slug: &RepoSlug, pr: i64, scoped: bool) -> St
             Tally::Pending => pending += 1,
             Tally::Skipped => skipped += 1,
         }
-        let own = is_own_actions_run(check, slug);
+        let own = is_own_actions_run(check, host, slug);
         actions_failed |= own && t == Tally::Failed;
         actions_pending |= own && t == Tally::Pending;
     }
@@ -667,6 +683,11 @@ mod tests {
         }
     }
 
+    /// The instance the pull request is on.
+    fn host() -> HostKey {
+        HostKey::parse("gitea.example.org").expect("a host")
+    }
+
     fn found() -> common::Found {
         common::Found {
             slug: RepoSlug::new("them", "proj"),
@@ -688,7 +709,8 @@ mod tests {
     /// `(stdout, stderr)` of the human path under `term`.
     fn streams(s: &CombinedStatus, term: &Term, scoped: bool) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        write_report(None, s, term, &found(), scoped, &mut out, &mut err).unwrap();
+        let hint = Hint { host: &host(), scoped };
+        write_report(None, s, term, &found(), hint, &mut out, &mut err).unwrap();
         (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
@@ -760,6 +782,30 @@ mod tests {
         insta::assert_snapshot!(out);
     }
 
+    /// Bug this prevents: a failed run of `them/proj` on another instance read as a run of this
+    /// pull request's `them/proj`, and a `next: gea ci logs` hint that would look its id up
+    /// here, where it is some other run. A full URL on this instance is still this one's run.
+    #[test]
+    fn a_run_on_another_instance_is_not_this_pull_requests_ci() {
+        for (url, own) in [
+            ("https://other.example/them/proj/actions/runs/7", false),
+            ("//other.example/them/proj/actions/runs/7", false),
+            ("https://gitea.example.org:3000/them/proj/actions/runs/7", false),
+            ("https://GITEA.example.org:443/them/proj/actions/runs/7", true),
+            ("/them/proj/actions/runs/7", true),
+        ] {
+            let mut c = actions("ci / test", "failure", 7);
+            c.target_url = url.to_owned();
+            assert_eq!(
+                is_own_actions_run(&c, &host(), &RepoSlug::new("them", "proj")),
+                own,
+                "{url}"
+            );
+            let out = human(&status(vec![c]), false);
+            assert_eq!(out.contains("next: gea ci logs 42"), own, "{url}: {out}");
+        }
+    }
+
     #[test]
     fn an_all_green_run_gets_a_summary_and_no_hint() {
         let s = status(vec![
@@ -819,8 +865,16 @@ mod tests {
 
         let mut via_report = Vec::new();
         let mut err = Vec::new();
-        write_report(Some(&triad), &s, &Term::piped(), &found(), true, &mut via_report, &mut err)
-            .unwrap();
+        write_report(
+            Some(&triad),
+            &s,
+            &Term::piped(),
+            &found(),
+            Hint { host: &host(), scoped: true },
+            &mut via_report,
+            &mut err,
+        )
+        .unwrap();
         assert!(err.is_empty(), "--json writes no summary or hint to stderr either");
         let mut before = Vec::new();
         triad.render(support::to_value(&s).unwrap(), &Term::piped(), &mut before).unwrap();

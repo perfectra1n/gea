@@ -48,6 +48,17 @@ pub fn api_at(base: &str, fake: Arc<FakeTransport>) -> Api {
     )
 }
 
+/// The repository `owner/name` on [`EXAMPLE`]'s host, as a command resolves the one it works
+/// in: what a run or pull request URL on `git.example.org` is checked against.
+pub fn here(owner: &str, name: &str) -> gitea_core::context::RepoContext {
+    gitea_core::context::RepoContext {
+        host: gitea_core::config::HostKey::parse(EXAMPLE).expect("the test host"),
+        login: None,
+        slug: gitea_core::types::RepoSlug::new(owner, name),
+        source: gitea_core::context::RepoSource::Flag,
+    }
+}
+
 /// A transport whose *unmatched* requests fail loudly.
 ///
 /// A silent fallback turns "the command built the wrong path" into "the command got an empty

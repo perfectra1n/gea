@@ -42,9 +42,11 @@
 use std::str::FromStr;
 
 use gitea_client::{Api, query};
+use gitea_core::config::HostKey;
+use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId, RunNumber};
+use gitea_core::types::{InstanceUrl, OnInstance, RepoSlug};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use crate::args::Refusal;
@@ -78,26 +80,31 @@ pub enum RunRef {
     Bare(RunId),
     /// `#3623`: explicitly the per-repository run number.
     Number(RunNumber),
-    /// A run's web URL. `run` is an id and only an id: it never falls back to a run number.
-    Url {
-        /// The run segment of the URL.
-        run: RunId,
-        /// `…/jobs/<n>`: the job with that **id**. Gitea 1.27 puts the job's id there, not its
-        /// position (measured: a run whose jobs are ids 3 and 4 links them as `jobs/3` and
-        /// `jobs/4`), and so do the `target_url`s of the commit statuses Actions posts.
-        job: Option<JobId>,
-        /// The repository the URL names. **Not** used to switch repository — `-R` does that —
-        /// only to warn when it differs from the one the command resolved.
-        slug: RepoSlug,
-    },
+    /// A run's web URL, whose run segment is an id and only an id: it never falls back to a
+    /// run number. Its repository is **not** used to switch repository (`-R` does that), only
+    /// to warn when it differs from the one the command resolved; its instance must be the one
+    /// the command talks to, which [`InstanceUrl::on`] checks before the ids can be read.
+    Url(InstanceUrl<RunPage>),
+}
+
+/// What a run URL names after its repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunPage {
+    /// The run segment of the URL.
+    pub run: RunId,
+    /// `…/jobs/<n>`: the job with that **id**. Gitea 1.27 puts the job's id there, not its
+    /// position (measured: a run whose jobs are ids 3 and 4 links them as `jobs/3` and
+    /// `jobs/4`), and so do the `target_url`s of the commit statuses Actions posts.
+    pub job: Option<JobId>,
 }
 
 impl RunRef {
-    /// The URL's job id, when the reference was a job URL.
-    pub(crate) fn url_job(&self) -> Option<JobId> {
+    /// The URL's job id, when the reference was a job URL on `host`; a URL on another instance
+    /// is a usage error.
+    pub(crate) fn url_job(&self, host: &HostKey) -> Result<Option<JobId>> {
         match self {
-            RunRef::Url { job, .. } => *job,
-            RunRef::Bare(_) | RunRef::Number(_) => None,
+            RunRef::Url(url) => Ok(url.clone().on(host)?.page.job),
+            RunRef::Bare(_) | RunRef::Number(_) => Ok(None),
         }
     }
 }
@@ -106,8 +113,9 @@ impl std::fmt::Display for RunRef {
     /// The reference as the user could type it back — what an error or a hint should quote.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RunRef::Bare(id) | RunRef::Url { run: id, .. } => write!(f, "{id}"),
+            RunRef::Bare(id) => write!(f, "{id}"),
             RunRef::Number(n) => write!(f, "#{n}"),
+            RunRef::Url(url) => write!(f, "{url}"),
         }
     }
 }
@@ -126,8 +134,8 @@ impl FromStr for RunRef {
         if let Some(n) = positive(s) {
             return Ok(RunRef::Bare(RunId::new(n)));
         }
-        if let Some(u) = parse_run_url(s) {
-            return Ok(RunRef::Url { run: u.run, job: u.job, slug: u.slug });
+        if let Some(url) = parse_run_url(s) {
+            return Ok(RunRef::Url(url));
         }
         Err(reject(raw))
     }
@@ -148,17 +156,6 @@ fn positive(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
-/// What a run URL names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunUrl {
-    /// The repository in the URL's path.
-    pub slug: RepoSlug,
-    /// The run segment: the run's id on Gitea 1.27.
-    pub run: RunId,
-    /// The `jobs/<n>` segment, when there was one: the job's id on Gitea 1.27.
-    pub job: Option<JobId>,
-}
-
 /// `https://host[/subpath]/owner/name/actions/runs/6442[/jobs/33898|/attempts/3][/][?…][#…]`,
 /// or the same without scheme and host (`/owner/name/actions/runs/6442/jobs/33898`).
 ///
@@ -167,18 +164,16 @@ pub(crate) struct RunUrl {
 /// as an Actions run, and `gea pr checks` never pointed at `gea ci`. Anything after the
 /// recognised segments is ignored rather than refused, so a link copied from a deeper page still
 /// names its run.
-pub(crate) fn parse_run_url(raw: &str) -> Option<RunUrl> {
-    let url = RepoSlug::from_web_path(raw, &["actions/runs"], |rest| {
+pub(crate) fn parse_run_url(raw: &str) -> Option<InstanceUrl<RunPage>> {
+    InstanceUrl::parse(raw, &["actions/runs"], |rest| {
         let mut segs = rest.split('/').filter(|s| !s.is_empty());
         let run = RunId::new(positive(segs.next()?)?);
         let job = match segs.next() {
             Some("jobs") => Some(JobId::new(positive(segs.next()?)?)),
             _ => None,
         };
-        Some((run, job))
-    })?;
-    let (run, job) = url.page;
-    Some(RunUrl { slug: url.slug, run, job })
+        Some(RunPage { run, job })
+    })
 }
 
 /// Whether a bare number that is not a run id may be retried as a run number. See the module
@@ -204,23 +199,29 @@ pub(crate) enum Fallback {
 ///   nothing about whether `n` was the wrong kind of number, and retrying it as one would only
 ///   hide it.
 /// * [`RunRef::Url`]: `GET …/actions/runs/{n}` and nothing else, whatever `fallback` says — the
-///   segment is an id. A note on stderr when the URL names a different repository.
+///   segment is an id. A note on stderr when the URL names a different repository, and a usage
+///   error, before any request, when it names a different instance from `here`'s.
 /// * [`RunRef::Number`]: the run with that number, or `ResourceNotFound`.
 ///
 /// The notes go through `support::warn` (stderr, always): a script that typed one thing and got
 /// another run, or a 404 it could have avoided, needs to be told even with nobody watching.
 pub(crate) async fn resolve_run(
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     r: &RunRef,
     fallback: Fallback,
 ) -> Result<ActionWorkflowRun> {
+    let slug = &here.slug;
     let id = match r {
         RunRef::Number(n) => {
             return run_by_number(api, slug, *n).await?.ok_or_else(|| number_not_found(slug, *n));
         }
         RunRef::Bare(id) => *id,
-        RunRef::Url { run, slug: named, .. } => {
+        RunRef::Url(url) => {
+            // One client speaks to one host: a run URL on another instance is refused rather
+            // than its id looked up here, where it is some other run.
+            let OnInstance { slug: named, page: RunPage { run, .. }, .. } =
+                url.clone().on(&here.host)?;
             if !named.same_repo(slug) {
                 support::warn(&format!(
                     "note: the URL names {named}, but this command is working in {slug}; \
@@ -418,17 +419,27 @@ mod tests {
         RepoSlug::new("o", "r")
     }
 
+    /// `o/r` on `git.example.org`, where the command is working.
+    fn here() -> RepoContext {
+        testing::here("o", "r")
+    }
+
+    /// What a run URL names, checked against `host`.
+    fn url_on(raw: &str, host: &str) -> Result<(RepoSlug, RunPage)> {
+        let url = parse_run_url(raw).expect("a run URL");
+        let url = url.on(&HostKey::parse(host).expect("a host"))?;
+        Ok((url.slug, url.page))
+    }
+
     #[test]
     fn every_run_reference_form_parses() {
-        let url = |run, job: Option<i64>| RunRef::Url {
-            run: RunId::new(run),
-            job: job.map(JobId::new),
-            slug: slug(),
-        };
+        let url = |run, job: Option<i64>| (RunId::new(run), job.map(JobId::new));
         let cases: &[(&str, RunRef)] = &[
             ("6442", RunRef::Bare(RunId::new(6442))),
             (" 6442 ", RunRef::Bare(RunId::new(6442))),
             ("#3623", RunRef::Number(RunNumber::new(3623))),
+        ];
+        let urls = [
             ("https://git.example.org/o/r/actions/runs/6442", url(6442, None)),
             ("https://git.example.org/o/r/actions/runs/6442/", url(6442, None)),
             ("https://git.example.org/o/r/actions/runs/6442/jobs/33898", url(6442, Some(33898))),
@@ -441,8 +452,17 @@ mod tests {
             // A subpath install: the prefix is not part of the slug.
             ("https://example.org/gitea/o/r/actions/runs/6442", url(6442, None)),
         ];
+        let host = |raw: &str| {
+            if raw.contains("/gitea/") { "example.org/gitea" } else { "git.example.org" }
+        };
         for (raw, want) in cases {
             assert_eq!(raw.parse::<RunRef>().as_ref(), Ok(want), "{raw}");
+        }
+        for (raw, (run, job)) in urls {
+            let Ok(RunRef::Url(url)) = raw.parse::<RunRef>() else { panic!("{raw} is a URL") };
+            assert_eq!(url.as_str(), raw.trim(), "{raw}");
+            let url = url.on(&HostKey::parse(host(raw)).expect("a host")).expect(raw);
+            assert_eq!((url.slug, url.page), (slug(), RunPage { run, job }), "{raw}");
         }
     }
 
@@ -475,14 +495,19 @@ mod tests {
     fn a_run_reference_prints_as_it_would_be_typed() {
         assert_eq!(RunRef::Bare(RunId::new(6442)).to_string(), "6442");
         assert_eq!(RunRef::Number(RunNumber::new(3623)).to_string(), "#3623");
+        // A URL prints as the URL: its ids mean nothing until its instance is checked.
         let u: RunRef = "https://h/o/r/actions/runs/7/jobs/1".parse().unwrap();
-        assert_eq!((u.to_string(), u.url_job()), ("7".to_owned(), Some(JobId::new(1))));
+        assert_eq!(u.to_string(), "https://h/o/r/actions/runs/7/jobs/1");
     }
 
     /// For `pr checks`: a check's `target_url` is a run only when it really is an Actions run.
     #[test]
     fn a_run_is_read_out_of_a_check_url_and_nothing_else_is() {
-        let run = |raw: &str| parse_run_url(raw).map(|u| u.run.get());
+        let run = |raw: &str| {
+            parse_run_url(raw)
+                .map(|u| u.on(&HostKey::parse("h").expect("a host")))
+                .map(|u| u.expect("on h").page.run.get())
+        };
         assert_eq!(run("https://h/o/r/actions/runs/6442/jobs/1"), Some(6442));
         // Gitea 1.27 posts Actions statuses with a path-only `target_url`. Bug this prevents:
         // `gea pr checks` treating every real Actions check as external CI, and so never
@@ -491,10 +516,8 @@ mod tests {
         assert_eq!(run("/gitea/o/r/actions/runs/6"), Some(6));
         assert_eq!(run("https://ci.example.org/builds/6442"), None);
         assert_eq!(run(""), None);
-        assert_eq!(
-            parse_run_url("https://h/them/proj/actions/runs/9").map(|u| u.slug.to_string()),
-            Some("them/proj".to_owned())
-        );
+        let (named, _) = url_on("https://h/them/proj/actions/runs/9", "h").expect("on h");
+        assert_eq!(named, RepoSlug::new("them", "proj"));
     }
 
     /// Bug this prevents: a URL copied from `https://h/Them/Proj/…` warning that it names a
@@ -524,7 +547,7 @@ mod tests {
         ));
         let run = resolve_run(
             &testing::api(fake.clone()),
-            &slug(),
+            &here(),
             &RunRef::Bare(RunId::new(6442)),
             Fallback::ToNumber,
         )
@@ -555,7 +578,7 @@ mod tests {
         ));
         let run = resolve_run(
             &testing::api(fake.clone()),
-            &slug(),
+            &here(),
             &RunRef::Bare(RunId::new(3623)),
             Fallback::ToNumber,
         )
@@ -582,7 +605,7 @@ mod tests {
         ));
         let err = resolve_run(
             &testing::api(fake),
-            &slug(),
+            &here(),
             &RunRef::Bare(RunId::new(99)),
             Fallback::ToNumber,
         )
@@ -607,7 +630,7 @@ mod tests {
         ));
         let err = resolve_run(
             &testing::api(fake.clone()),
-            &slug(),
+            &here(),
             &RunRef::Bare(RunId::new(6442)),
             Fallback::ToNumber,
         )
@@ -643,7 +666,7 @@ mod tests {
         let api = testing::api(fake.clone());
 
         let run =
-            resolve_run(&api, &slug(), &RunRef::Number(RunNumber::new(117)), Fallback::ToNumber)
+            resolve_run(&api, &here(), &RunRef::Number(RunNumber::new(117)), Fallback::ToNumber)
                 .await
                 .unwrap();
         assert_eq!(run.run_number, 117);
@@ -653,7 +676,7 @@ mod tests {
         // whole scan.
         let before = fake.call_count();
         let err =
-            resolve_run(&api, &slug(), &RunRef::Number(RunNumber::new(1000)), Fallback::ToNumber)
+            resolve_run(&api, &here(), &RunRef::Number(RunNumber::new(1000)), Fallback::ToNumber)
                 .await
                 .unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err}");
@@ -682,7 +705,7 @@ mod tests {
         ));
         let err = resolve_run(
             &testing::api(fake.clone()),
-            &slug(),
+            &here(),
             &RunRef::Number(RunNumber::new(5)),
             Fallback::ToNumber,
         )
@@ -703,8 +726,37 @@ mod tests {
         ));
         let r: RunRef =
             "https://git.example.org/other/repo/actions/runs/6442/jobs/1".parse().unwrap();
-        let run = resolve_run(&testing::api(fake), &slug(), &r, Fallback::ToNumber).await.unwrap();
+        let run = resolve_run(&testing::api(fake), &here(), &r, Fallback::ToNumber).await.unwrap();
         assert_eq!(run.id.get(), 6442);
+    }
+
+    /// Bug this prevents: a run URL on another instance read as the run with that id in this
+    /// instance's repository, which is some other run, and then rerun or deleted. Refused before
+    /// any request, and so is the job a URL on another instance names.
+    #[tokio::test]
+    async fn a_run_url_on_another_instance_is_refused_before_any_request() {
+        let fake = Arc::new(testing::transport());
+        for raw in [
+            "https://other.example/o/r/actions/runs/6442",
+            "//other.example/o/r/actions/runs/6442",
+            "https://git.example.org:3000/o/r/actions/runs/6442",
+            "https://git.example.org/sub/o/r/actions/runs/6442",
+        ] {
+            let r: RunRef = raw.parse().unwrap();
+            for fallback in [Fallback::ToNumber, Fallback::Never] {
+                let err = resolve_run(&testing::api(fake.clone()), &here(), &r, fallback)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.exit_code(), 2, "{raw}: {err}");
+                assert!(err.to_string().contains("add --host"), "{raw}: {err}");
+            }
+            assert!(r.url_job(&here().host).is_err(), "{raw}");
+        }
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
+        // The same instance, spelled with its default port and another letter case, is this one.
+        assert!(
+            url_on("https://GIT.example.org:443/o/r/actions/runs/1", "git.example.org").is_ok()
+        );
     }
 
     /// A 404 for `id`, and a run list in which a *different* run is numbered `id` — the trap the
@@ -734,7 +786,7 @@ mod tests {
         let fake = id_missing_but_number_exists(6442);
         let err = resolve_run(
             &testing::api(fake.clone()),
-            &slug(),
+            &here(),
             &RunRef::Bare(RunId::new(6442)),
             Fallback::Never,
         )
@@ -754,7 +806,7 @@ mod tests {
         let fake = id_missing_but_number_exists(6442);
         let run = resolve_run(
             &testing::api(fake),
-            &slug(),
+            &here(),
             &RunRef::Number(RunNumber::new(6442)),
             Fallback::Never,
         )
@@ -770,7 +822,7 @@ mod tests {
     async fn a_run_url_never_falls_back_to_a_run_number() {
         let fake = id_missing_but_number_exists(6442);
         let r: RunRef = "https://git.example.org/o/r/actions/runs/6442".parse().unwrap();
-        let err = resolve_run(&testing::api(fake.clone()), &slug(), &r, Fallback::ToNumber)
+        let err = resolve_run(&testing::api(fake.clone()), &here(), &r, Fallback::ToNumber)
             .await
             .unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err:?}");
@@ -847,10 +899,11 @@ mod tests {
     #[test]
     fn a_url_job_segment_is_a_job_id() {
         let u: RunRef = "https://h/o/r/actions/runs/7/jobs/13".parse().unwrap();
-        assert_eq!(u.url_job(), Some(JobId::new(13)));
+        let h = HostKey::parse("h").expect("a host");
+        assert_eq!(u.url_job(&h).unwrap(), Some(JobId::new(13)));
         let jobs = jobs();
         assert_eq!(
-            resolve_job(&jobs, &JobRef::Id(u.url_job().unwrap())).unwrap().name,
+            resolve_job(&jobs, &JobRef::Id(u.url_job(&h).unwrap().unwrap())).unwrap().name,
             "build (macos)"
         );
     }

@@ -115,6 +115,8 @@ Every command routes through `gea::output`. Never `println!` a result directly.
 
 Take a resolved `RepoContext` from `Runtime`. Never call `resolve_repo` yourself, and never parse a remote URL in a command — that logic lives in `gitea_core::context` and has a seven-form test table behind it.
 
+A web URL on the command line or in a server's answer (a pull request, a run, a comment, a commit status's `target_url`) names an instance as well as a repository. Parse it with `gitea_core::types::InstanceUrl::parse`, never by splitting the string: the repository and page it names are reachable only through `InstanceUrl::on(rt.host())`, which refuses a URL on another instance as a usage error, so a URL from `other.example` can never act on the same-named repository here.
+
 Commands that genuinely work without a repository (`gea auth`, `gea search`, `gea api`, `gea org list`) must not trigger resolution at all, so they work outside a checkout.
 
 ## Newtyped ids

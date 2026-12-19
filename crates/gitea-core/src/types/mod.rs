@@ -2,13 +2,15 @@
 
 pub mod color;
 pub mod ids;
+pub mod instance_url;
 pub mod scope;
 pub mod sha;
 pub mod slug;
 pub mod timestamp;
 
 pub use color::{HexColor, ParseColorError};
+pub use instance_url::{InstanceUrl, OnInstance, refuse_other_host};
 pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};
-pub use slug::{RepoRef, RepoSlug, WebPath, same_name};
+pub use slug::{RepoRef, RepoSlug, same_name};
 pub use timestamp::{Timestamp, opt_timestamp};

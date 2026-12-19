@@ -65,6 +65,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
+use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
@@ -277,7 +278,13 @@ fn fields_for(cmd: &Cmd) -> Fields {
 }
 
 fn slug<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoSlug> {
-    Ok(&rt.repo(globals)?.slug)
+    Ok(&here(rt, globals)?.slug)
+}
+
+/// The repository the command works in, and the instance it is on, which a run URL is checked
+/// against.
+fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
+    rt.repo(globals)
 }
 
 /// The generated client takes run and job ids as `i32` — the spec declares them `integer` with no
@@ -392,21 +399,22 @@ async fn fetch_runs(
 // ------------------------------------------------------------------------------------- view
 
 async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
 
     // `--web` is settled before anything overlaps, because it needs the run's URL and nothing
     // else: opening a browser tab should not also cost a job listing that is never read. Same
     // discipline `repo view` applies to its README.
     if args.web {
-        let run = resolve_run(api, slug, &args.run, Fallback::ToNumber).await?;
+        let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
         return open_url(rt, &run.html_url);
     }
 
     // Every remaining path needs both.
-    let (run, jobs) = fetch_view(api, slug, &args.run).await?;
+    let (run, jobs) = fetch_view(api, here, &args.run).await?;
 
     if args.log || args.log_failed {
-        let only = chosen_job(&jobs, &args.run, args.job.as_ref())?;
+        let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
         print_logs(rt, globals, api, slug, run.id, &jobs, only, args.log_failed).await?;
         return exit_status(args.exit_status, slug, &run, &jobs);
     }
@@ -490,8 +498,7 @@ fn exit_status(
 // -------------------------------------------------------------------------- rerun / delete
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (run, what) = rerun_run(api, slug, args).await?;
+    let (run, what) = rerun_run(api, here(rt, globals)?, args).await?;
     support::note(
         rt.term(),
         &format!("requested a rerun of {what}; follow it with `gea run watch {run}`"),
@@ -504,12 +511,13 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
 /// [`Fallback::Never`]: a rerun acts, so a bare id that is not a run must not quietly become the
 /// run *numbered* that. Split from [`rerun`] so a `FakeTransport` test can assert that no `POST`
 /// is ever sent for such an id.
-async fn rerun_run(api: &Api, slug: &RepoSlug, args: &RerunArgs) -> Result<(RunId, String)> {
-    let run = resolve_run(api, slug, &args.run, Fallback::Never).await?;
+async fn rerun_run(api: &Api, here: &RepoContext, args: &RerunArgs) -> Result<(RunId, String)> {
+    let slug = &here.slug;
+    let run = resolve_run(api, here, &args.run, Fallback::Never).await?;
     // `--failed` is explicit, so it outranks a job URL; `--job` cannot be combined with it.
-    let job = if !args.failed && (args.job.is_some() || args.run.url_job().is_some()) {
+    let job = if !args.failed && (args.job.is_some() || args.run.url_job(&here.host)?.is_some()) {
         let jobs = fetch_jobs(api, slug, run.id).await?;
-        chosen_job(&jobs, &args.run, args.job.as_ref())?
+        chosen_job(here, &jobs, &args.run, args.job.as_ref())?
     } else {
         None
     };
@@ -527,6 +535,7 @@ async fn rerun_run(api: &Api, slug: &RepoSlug, args: &RerunArgs) -> Result<(RunI
 /// `--job` wins over the URL because it is the more deliberate of the two: the URL is whatever
 /// page happened to be open.
 fn chosen_job(
+    here: &RepoContext,
     jobs: &[ActionWorkflowJob],
     run: &RunRef,
     job: Option<&JobRef>,
@@ -534,7 +543,7 @@ fn chosen_job(
     if let Some(j) = job {
         return resolve_job(jobs, j).map(|j| Some(j.id));
     }
-    run.url_job().map(|id| resolve_job(jobs, &JobRef::Id(id)).map(|j| j.id)).transpose()
+    run.url_job(&here.host)?.map(|id| resolve_job(jobs, &JobRef::Id(id)).map(|j| j.id)).transpose()
 }
 
 /// Which part of a finished run to run again — the three routes Gitea has for it.
@@ -578,8 +587,7 @@ pub(crate) async fn request_rerun(
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let run = delete_run(api, slug, &args.run, |prompt| {
+    let run = delete_run(api, here(rt, globals)?, &args.run, |prompt| {
         support::confirm_runtime(rt, args.yes.given(), prompt)
     })
     .await?;
@@ -596,11 +604,12 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
 /// `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
 async fn delete_run(
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     r: &RunRef,
     confirm: impl FnOnce(&str) -> Result<()>,
 ) -> Result<ActionWorkflowRun> {
-    let run = resolve_run(api, slug, r, Fallback::Never).await?;
+    let slug = &here.slug;
+    let run = resolve_run(api, here, r, Fallback::Never).await?;
     confirm(&delete_prompt(&run, slug))?;
     api.run().delete(&slug.owner, &slug.name, int(run.id.get())?).await?;
     Ok(run)
@@ -618,10 +627,10 @@ fn delete_prompt(run: &ActionWorkflowRun, slug: &RepoSlug) -> String {
 // ------------------------------------------------------------------------------------- logs
 
 async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (run, jobs) = fetch_view(api, slug, &args.run).await?;
-    let only = chosen_job(&jobs, &args.run, args.job.as_ref())?;
-    print_logs(rt, globals, api, slug, run.id, &jobs, only, args.failed).await
+    let here = here(rt, globals)?;
+    let (run, jobs) = fetch_view(api, here, &args.run).await?;
+    let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
+    print_logs(rt, globals, api, &here.slug, run.id, &jobs, only, args.failed).await
 }
 
 /// Concatenate the per-job plaintext logs.
@@ -750,19 +759,22 @@ pub(crate) async fn fetch_jobs(
 /// [`Runtime`].
 pub(crate) async fn fetch_view(
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     r: &RunRef,
 ) -> Result<(ActionWorkflowRun, Vec<ActionWorkflowJob>)> {
+    let slug = &here.slug;
     let guess = match r {
-        RunRef::Bare(id) | RunRef::Url { run: id, .. } => *id,
+        RunRef::Bare(id) => *id,
+        // Checked before either request: a URL on another instance names no run here.
+        RunRef::Url(url) => url.clone().on(&here.host)?.page.run,
         RunRef::Number(_) => {
-            let run = resolve_run(api, slug, r, Fallback::ToNumber).await?;
+            let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
             let jobs = fetch_jobs(api, slug, run.id).await?;
             return Ok((run, jobs));
         }
     };
     let (run, jobs) =
-        futures::join!(resolve_run(api, slug, r, Fallback::ToNumber), fetch_jobs(api, slug, guess));
+        futures::join!(resolve_run(api, here, r, Fallback::ToNumber), fetch_jobs(api, slug, guess));
     let run = run?;
     if run.id == guess {
         return Ok((run, jobs?));
@@ -810,10 +822,11 @@ pub(crate) async fn job_log(api: &Api, slug: &RepoSlug, job: JobId) -> Result<St
 /// * **It is interruptible.** No `SIGINT` handler is installed, so Ctrl-C keeps its default
 ///   disposition and kills the process immediately — including in the middle of a sleep.
 async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
     let interval = std::time::Duration::from_secs(args.interval);
     // The first poll is the resolution itself; every later one is by the resolved id.
-    let mut run = resolve_run(api, slug, &args.run, Fallback::ToNumber).await?;
+    let mut run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
     let id = int(run.id.get())?;
     let mut announced_wait = false;
 
@@ -850,8 +863,9 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 // ------------------------------------------------------------------------------------- jobs
 
 async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (_, jobs) = fetch_view(api, slug, &args.run).await?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
+    let (_, jobs) = fetch_view(api, here, &args.run).await?;
     let listing = Listing {
         fields: JOB_FIELDS,
         value: support::to_value(&jobs)?,
@@ -888,11 +902,12 @@ async fn artifacts(
     api: &Api,
     args: &ArtifactsArgs,
 ) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
     let limit = support::limit(None, globals);
     let mut items: Vec<gitea_model::ActionArtifact> = match &args.run {
         Some(r) => {
-            let run = resolve_run(api, slug, r, Fallback::ToNumber).await?;
+            let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
             let q = query::GetArtifactsOfRunQuery { name: args.name.clone() };
             api.run().artifacts(&slug.owner, &slug.name, int(run.id.get())?, &q).await?.artifacts
         }
@@ -1508,7 +1523,7 @@ mod tests {
         );
         let (run, jobs) = fetch_view(
             &api_for(fake.clone()),
-            &RepoSlug::new("o", "r"),
+            &crate::cmd::support::testing::here("o", "r"),
             &RunRef::Bare(RunId::new(7)),
         )
         .await
@@ -1541,7 +1556,9 @@ mod tests {
         );
         let r: RunRef = "#3623".parse().unwrap();
         let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &r).await.unwrap();
+            fetch_view(&api_for(fake.clone()), &crate::cmd::support::testing::here("o", "r"), &r)
+                .await
+                .unwrap();
         assert_eq!((run.id.get(), run.run_number), (6442, 3623));
         assert_eq!(jobs.len(), 3);
         assert_eq!(
@@ -1569,12 +1586,32 @@ mod tests {
         );
         let r: RunRef = "https://git.example.org/o/r/actions/runs/6442/jobs/23".parse().unwrap();
         let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &r).await.unwrap();
+            fetch_view(&api_for(fake.clone()), &crate::cmd::support::testing::here("o", "r"), &r)
+                .await
+                .unwrap();
         assert_eq!(run.id.get(), 6442);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
         // And the URL's `/jobs/23` is job 23 (an id, as Gitea 1.27 links it), for `view --log` and
         // `logs`.
-        assert_eq!(chosen_job(&jobs, &r, None).unwrap(), Some(JobId::new(23)));
+        assert_eq!(chosen_job(&here(), &jobs, &r, None).unwrap(), Some(JobId::new(23)));
+    }
+
+    /// Bug this prevents: a run URL on another instance shown, rerun or deleted as the run with
+    /// its id here, which is some other run. Every route refuses it before any request.
+    #[tokio::test]
+    async fn a_run_url_on_another_instance_sends_nothing() {
+        let fake = Arc::new(FakeTransport::new());
+        let api = api_for(fake.clone());
+        let r: RunRef = "https://other.example/o/r/actions/runs/6442/jobs/23".parse().unwrap();
+        let usage = |e: Error| assert_eq!(e.exit_code(), 2, "{e}");
+        usage(fetch_view(&api, &here(), &r).await.unwrap_err());
+        usage(delete_run(&api, &here(), &r, |_| Ok(())).await.unwrap_err());
+        for failed in [false, true] {
+            let args = RerunArgs { run: r.clone(), failed, job: None };
+            usage(rerun_run(&api, &here(), &args).await.unwrap_err());
+        }
+        usage(chosen_job(&here(), &jobs_6442(), &r, None).unwrap_err());
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
     }
 
     /// The reported bug: `gea run view 3623`, typed from the NUMBER column, was a bare 404. The
@@ -1597,7 +1634,7 @@ mod tests {
         );
         let (run, jobs) = fetch_view(
             &api_for(fake.clone()),
-            &RepoSlug::new("o", "r"),
+            &crate::cmd::support::testing::here("o", "r"),
             &RunRef::Bare(RunId::new(3623)),
         )
         .await
@@ -1608,6 +1645,10 @@ mod tests {
         assert!(!paths(&fake).iter().any(|p| p == "/api/v1/repos/o/r/actions/runs/6442"));
     }
 
+    fn here() -> RepoContext {
+        crate::cmd::support::testing::here("o", "r")
+    }
+
     fn jobs_6442() -> Vec<ActionWorkflowJob> {
         serde_json::from_str::<gitea_model::ActionWorkflowJobsResponse>(JOBS_6442).unwrap().jobs
     }
@@ -1616,22 +1657,30 @@ mod tests {
     #[test]
     fn logs_job_picks_the_job_by_name() {
         let jobs = jobs_6442();
-        let pick =
-            |s: &str| chosen_job(&jobs, &RunRef::Bare(RunId::new(6442)), Some(&s.parse().unwrap()));
+        let pick = |s: &str| {
+            chosen_job(&here(), &jobs, &RunRef::Bare(RunId::new(6442)), Some(&s.parse().unwrap()))
+        };
         assert_eq!(pick("lint").unwrap(), Some(JobId::new(23)));
         assert_eq!(pick("MACOS").unwrap(), Some(JobId::new(22)));
         assert_eq!(pick("21").unwrap(), Some(JobId::new(21)));
         // No `--job` and no job URL: every job.
-        assert_eq!(chosen_job(&jobs, &RunRef::Bare(RunId::new(6442)), None).unwrap(), None);
+        assert_eq!(
+            chosen_job(&here(), &jobs, &RunRef::Bare(RunId::new(6442)), None).unwrap(),
+            None
+        );
     }
 
     /// Bug this prevents: `--job build` silently printing one of a matrix's two `build` jobs.
     #[test]
     fn an_ambiguous_job_name_is_refused_naming_the_candidates() {
         let jobs = jobs_6442();
-        let err =
-            chosen_job(&jobs, &RunRef::Bare(RunId::new(6442)), Some(&"build".parse().unwrap()))
-                .unwrap_err();
+        let err = chosen_job(
+            &here(),
+            &jobs,
+            &RunRef::Bare(RunId::new(6442)),
+            Some(&"build".parse().unwrap()),
+        )
+        .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("build (linux) (id 21)"), "{msg}");
@@ -1642,14 +1691,14 @@ mod tests {
     #[test]
     fn job_flag_wins_over_a_job_url() {
         let jobs = jobs_6442();
-        let r: RunRef = "https://h/o/r/actions/runs/6442/jobs/21".parse().unwrap();
-        assert_eq!(chosen_job(&jobs, &r, None).unwrap(), Some(JobId::new(21)));
+        let r: RunRef = "https://git.example.org/o/r/actions/runs/6442/jobs/21".parse().unwrap();
+        assert_eq!(chosen_job(&here(), &jobs, &r, None).unwrap(), Some(JobId::new(21)));
         assert_eq!(
-            chosen_job(&jobs, &r, Some(&"lint".parse().unwrap())).unwrap(),
+            chosen_job(&here(), &jobs, &r, Some(&"lint".parse().unwrap())).unwrap(),
             Some(JobId::new(23))
         );
-        let past: RunRef = "https://h/o/r/actions/runs/6442/jobs/9".parse().unwrap();
-        assert_eq!(chosen_job(&jobs, &past, None).unwrap_err().exit_code(), 5);
+        let past: RunRef = "https://git.example.org/o/r/actions/runs/6442/jobs/9".parse().unwrap();
+        assert_eq!(chosen_job(&here(), &jobs, &past, None).unwrap_err().exit_code(), 5);
     }
 
     /// Bug this prevents: `run list --branch feature` printing nothing for a branch whose only CI
@@ -1704,7 +1753,7 @@ mod tests {
         let fake = id_6442_gone_but_numbered_6442_exists();
         let err = delete_run(
             &api_for(fake.clone()),
-            &RepoSlug::new("o", "r"),
+            &crate::cmd::support::testing::here("o", "r"),
             &RunRef::Bare(RunId::new(6442)),
             |_| Ok(()),
         )
@@ -1716,7 +1765,7 @@ mod tests {
         // `#6442` is explicit, and still reaches the run by its number.
         let run = delete_run(
             &api_for(fake.clone()),
-            &RepoSlug::new("o", "r"),
+            &crate::cmd::support::testing::here("o", "r"),
             &RunRef::Number(RunNumber::new(6442)),
             |_| Ok(()),
         )
@@ -1732,9 +1781,13 @@ mod tests {
         let fake = id_6442_gone_but_numbered_6442_exists();
         for failed in [false, true] {
             let args = RerunArgs { run: RunRef::Bare(RunId::new(6442)), failed, job: None };
-            let err = rerun_run(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args)
-                .await
-                .unwrap_err();
+            let err = rerun_run(
+                &api_for(fake.clone()),
+                &crate::cmd::support::testing::here("o", "r"),
+                &args,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.exit_code(), 5, "{err:?}");
         }
         assert_read_only(&fake);
@@ -1770,7 +1823,8 @@ mod tests {
         assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
         assert_eq!(v.job, Some(JobRef::Name("lint".into())));
         for sub in ["view", "rerun", "delete", "logs", "watch", "jobs", "artifacts"] {
-            let ok = Harness::try_parse_from(["gea", sub, "https://h/o/r/actions/runs/7"]);
+            let ok =
+                Harness::try_parse_from(["gea", sub, "https://git.example.org/o/r/actions/runs/7"]);
             assert!(ok.is_ok(), "{sub}");
             let Err(err) = Harness::try_parse_from(["gea", sub, "run-seven"]) else {
                 panic!("{sub} accepted a non-run")

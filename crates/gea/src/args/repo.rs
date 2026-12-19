@@ -6,8 +6,7 @@ use std::str::FromStr;
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
-use gitea_core::error::usage;
-use gitea_core::types::{RepoRef, RepoSlug};
+use gitea_core::types::{RepoRef, RepoSlug, refuse_other_host};
 
 use super::Refusal;
 
@@ -69,28 +68,6 @@ impl RepoArg {
         };
         Ok(RepoSlug::new(owner, self.name.clone()))
     }
-}
-
-/// A usage error unless `named`, a host a command-line value names, is `host`, the one the command
-/// talks to.
-///
-/// Both are compared as [`HostKey`]s, so a subpath install and a default port read as the host
-/// they are: `https://example.org:443/gitea/o/r` names `example.org/gitea`. `typed` is the value
-/// as the user wrote it, for the message. A host on the command line that is not the client's is
-/// refused rather than read as the same `owner/name` on this instance: one client speaks to one
-/// host.
-pub fn refuse_other_host(typed: &str, named: &str, host: &HostKey) -> Result<()> {
-    match HostKey::parse(named) {
-        Ok(key) if key == *host => Ok(()),
-        Ok(key) => Err(other_host(typed, key.as_str(), host)),
-        Err(_) => Err(other_host(typed, named, host)),
-    }
-}
-
-fn other_host(typed: &str, named: &str, host: &HostKey) -> gitea_core::Error {
-    usage(format!(
-        "{typed} names host {named}, but this command is talking to {host}; add --host {named}"
-    ))
 }
 
 /// The host a repository URL or `host/owner/name` names, with any subpath install's prefix:
