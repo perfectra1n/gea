@@ -28,9 +28,9 @@ use gitea_core::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{EditRepoOption, Repository};
 
-use crate::args::RepoArg;
+use crate::args::{MergeStyleUnit, RepoArg};
 use crate::cmd::support::usage;
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Compare, Emit, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -43,7 +43,9 @@ and --disable-issues to turn features on or off.
 
   gea repo edit --description 'A thing that does things'
   gea repo edit --default-branch main --delete-branch-on-merge
-  gea repo edit them/proj --visibility private --disable-wiki")]
+  gea repo edit them/proj --visibility private --disable-wiki
+  gea repo edit --disallow-merge-style merge --allow-merge-style squash
+  gea repo edit --enable-projects --autodetect-manual-merge")]
 pub struct Args {
     /// `owner/name`, a bare name in your own account, or a URL
     #[arg(value_name = "REPOSITORY")]
@@ -120,6 +122,27 @@ pub struct Args {
     /// Stop it being a template repository
     #[arg(long)]
     pub no_template: bool,
+
+    /// Turn the project boards on
+    #[arg(long, conflicts_with = "disable_projects")]
+    pub enable_projects: bool,
+    /// Turn the project boards off
+    #[arg(long)]
+    pub disable_projects: bool,
+
+    /// Allow a merge style; repeatable
+    #[arg(long = "allow-merge-style", value_name = "STYLE", value_enum)]
+    pub allow_merge_style: Vec<MergeStyleUnit>,
+    /// Forbid a merge style; repeatable
+    #[arg(long = "disallow-merge-style", value_name = "STYLE", value_enum)]
+    pub disallow_merge_style: Vec<MergeStyleUnit>,
+
+    /// Mark a pull request merged when its commits reach the base branch by a manual push
+    #[arg(long, conflicts_with = "no_autodetect_manual_merge")]
+    pub autodetect_manual_merge: bool,
+    /// Stop detecting manually merged pull requests
+    #[arg(long)]
+    pub no_autodetect_manual_merge: bool,
 }
 
 /// `--visibility`: whether the repository is private.
@@ -249,8 +272,10 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
     // A toggle is `Some` only when one of its two flags was given; `(false, false)` stays `None`
     // and so never reaches the wire.
     let toggle = |on: bool, off: bool| (on || off).then_some(on);
+    let styles = SetEdit::new(&args.allow_merge_style, &args.disallow_merge_style);
+    styles.validate_flags("--allow-merge-style", "--disallow-merge-style", Compare::Exact)?;
 
-    let body = EditRepoOption {
+    let mut body = EditRepoOption {
         description: args.description.clone(),
         website: args.website.clone(),
         default_branch: args.default_branch.clone(),
@@ -266,8 +291,20 @@ pub(crate) fn build(args: &Args) -> Result<EditRepoOption> {
         has_actions: toggle(args.enable_actions, args.disable_actions),
         has_releases: toggle(args.enable_releases, args.disable_releases),
         template: toggle(args.template, args.no_template),
+        has_projects: toggle(args.enable_projects, args.disable_projects),
+        autodetect_manual_merge: toggle(
+            args.autodetect_manual_merge,
+            args.no_autodetect_manual_merge,
+        ),
         ..EditRepoOption::default()
     };
+    // A style named by neither flag stays `None`, so it is left as it is.
+    for style in styles.add {
+        style.set(&mut body, true);
+    }
+    for style in styles.remove {
+        style.set(&mut body, false);
+    }
 
     if body == EditRepoOption::default() {
         return Err(usage(
@@ -433,6 +470,80 @@ mod tests {
                 "{pair:?}"
             );
         }
+    }
+
+    #[test]
+    fn each_merge_style_reaches_its_own_field() {
+        let table = [
+            ("merge", "allow_merge_commits"),
+            ("rebase", "allow_rebase"),
+            ("rebase-merge", "allow_rebase_explicit"),
+            ("squash", "allow_squash_merge"),
+            ("fast-forward-only", "allow_fast_forward_only_merge"),
+            ("manually-merged", "allow_manual_merge"),
+        ];
+        for (style, field) in table {
+            let allowed = build(&args(&["gea", "--allow-merge-style", style])).unwrap();
+            assert_eq!(serde_json::to_value(&allowed).unwrap(), serde_json::json!({field: true}));
+            let forbidden = build(&args(&["gea", "--disallow-merge-style", style])).unwrap();
+            assert_eq!(
+                serde_json::to_value(&forbidden).unwrap(),
+                serde_json::json!({field: false})
+            );
+        }
+    }
+
+    /// The same style allowed and forbidden has no answer a script could rely on.
+    #[test]
+    fn the_same_style_allowed_and_forbidden_is_a_usage_error() {
+        let e = build(&args(&[
+            "gea",
+            "--allow-merge-style",
+            "squash",
+            "--disallow-merge-style",
+            "squash",
+        ]))
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--allow-merge-style squash"), "{e}");
+        assert!(e.to_string().contains("--disallow-merge-style squash"), "{e}");
+    }
+
+    #[test]
+    fn projects_and_autodetect_toggle() {
+        let on = build(&args(&["gea", "--enable-projects", "--autodetect-manual-merge"])).unwrap();
+        assert_eq!((on.has_projects, on.autodetect_manual_merge), (Some(true), Some(true)));
+        let off =
+            build(&args(&["gea", "--disable-projects", "--no-autodetect-manual-merge"])).unwrap();
+        assert_eq!((off.has_projects, off.autodetect_manual_merge), (Some(false), Some(false)));
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            _args: Args,
+        }
+        for pair in [
+            ["--enable-projects", "--disable-projects"],
+            ["--autodetect-manual-merge", "--no-autodetect-manual-merge"],
+        ] {
+            assert!(<Harness as clap::Parser>::try_parse_from(["gea", pair[0], pair[1]]).is_err());
+        }
+    }
+
+    /// Bug this prevents: naming one style turning every other style off.
+    #[test]
+    fn unnamed_styles_stay_absent() {
+        let body = build(&args(&[
+            "gea",
+            "--disallow-merge-style",
+            "squash",
+            "--allow-merge-style",
+            "fast-forward-only",
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            serde_json::json!({"allow_squash_merge": false, "allow_fast_forward_only_merge": true})
+        );
     }
 
     /// Bug this prevents: `gea repo rename other/thing` being read as a rename *to* `other/thing`,

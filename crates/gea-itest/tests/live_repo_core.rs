@@ -283,6 +283,12 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
         "--enable-wiki",
         "--default-merge-style",
         "squash",
+        "--disallow-merge-style",
+        "squash",
+        "--allow-merge-style",
+        "fast-forward-only",
+        "--enable-projects",
+        "--autodetect-manual-merge",
     ])
     .assert_ok("gea repo edit");
 
@@ -301,6 +307,10 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
     );
     assert_eq!(after["has_wiki"], serde_json::json!(true), "--enable-wiki did not apply: {after}");
     assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_squash_merge"], serde_json::json!(false), "{after}");
+    assert_eq!(after["allow_fast_forward_only_merge"], serde_json::json!(true), "{after}");
+    assert_eq!(after["has_projects"], serde_json::json!(true), "{after}");
+    assert_eq!(after["autodetect_manual_merge"], serde_json::json!(true), "{after}");
 
     // Untouched settings must be exactly what they were.
     for field in ["default_branch", "has_pull_requests", "has_releases", "allow_rebase"] {
