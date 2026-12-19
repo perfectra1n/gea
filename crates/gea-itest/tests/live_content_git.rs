@@ -1554,7 +1554,7 @@ fn a_webhook_takes_its_name_and_secrets_from_files_and_hides_its_url_from_humans
 
     let listed = inst.gea(["webhook", "list", "-R", &repo.slug()]);
     listed.assert_ok("gea webhook list");
-    assert!(listed.stdout.contains("https://example.invalid/hook?…"), "{}", listed.stdout);
+    assert!(listed.stdout.contains("https://example.invalid/<redacted>"), "{}", listed.stdout);
     assert!(
         !listed.stdout.contains("pw") && !listed.stdout.contains("abc"),
         "the list shows the URL's credentials: {}",
