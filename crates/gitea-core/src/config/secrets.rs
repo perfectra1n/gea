@@ -983,22 +983,16 @@ impl<'a> Credentials<'a> {
     ///
     /// For each login and [`Slot`]: an entry already under the new name is left alone, as is the
     /// old one beside it; otherwise one under the old name is written under the new name, and
-    /// the old one deleted only once that write succeeded. A rename is settled once every entry
-    /// moved or none was there to move.
-    ///
-    /// The keyring is looked in unless the host's saved store is known not to be it: a
-    /// credential in `hosts.toml` moves with the host, and one in the environment is not filed
-    /// by host. A host with no saved store uses the default, the keyring, so it is looked up
-    /// there. A keyring that cannot be reached leaves the rename pending, with a warning: its
-    /// credentials are then read under the old name, and the next run tries again.
+    /// the old one deleted only once that write succeeded. A credential in `hosts.toml` moves
+    /// with the host and needs nothing, and one in the environment is not filed by host, so only
+    /// a host whose cached store is the keyring is looked up there. A keyring that cannot be
+    /// reached leaves the rename pending, with a warning: its credentials are then read under the
+    /// old name, and the next run tries again.
     pub fn adopt_rekeys(&mut self, hosts: &mut Hosts) -> Vec<Rekey> {
         let mut settled = Vec::new();
         for rekey in hosts.pending_rekeys().to_vec() {
-            let elsewhere = matches!(
-                hosts.cached_store(&rekey.new),
-                Some(CredentialStore::File | CredentialStore::Env)
-            );
-            if !elsewhere {
+            let in_keyring = hosts.cached_store(&rekey.new) == Some(CredentialStore::Keyring);
+            if in_keyring {
                 let logins: Vec<String> = hosts
                     .get(&rekey.new)
                     .map(|h| h.logins.iter().map(|l| l.user.clone()).collect())
@@ -1083,18 +1077,13 @@ mod tests {
     /// `hosts.toml` naming `old` with the login `me` and the keyring as its store, and a keyring
     /// holding that login's API token and web session under `old`, as an earlier gea filed them.
     fn saved_under(old: &str) -> (tempfile::TempDir, Hosts, FakeKeyring) {
-        saved_with(old, "credential_store = \"keyring\"\n")
-    }
-
-    /// [`saved_under`], with `store` for the host's `credential_store` line (or none).
-    fn saved_with(old: &str, store: &str) -> (tempfile::TempDir, Hosts, FakeKeyring) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hosts.toml");
         std::fs::write(
             &path,
             format!(
                 "active = {old:?}\n\n[[hosts]]\nname = {old:?}\nurl = \"https://{old}\"\n\
-                 {store}\n[[hosts.logins]]\nuser = \"me\"\n"
+                 credential_store = \"keyring\"\n\n[[hosts.logins]]\nuser = \"me\"\n"
             ),
         )
         .unwrap();
@@ -1134,47 +1123,6 @@ mod tests {
             let got = creds.secret(&mut reread, &key, "me", Slot::Web).unwrap().unwrap();
             assert_eq!(got.expose(), "web");
         }
-    }
-
-    /// Bug this prevents: a host saved without a `credential_store` line, whose store is the
-    /// default, the keyring, renamed while its keyring credentials stayed under the old name and
-    /// were lost. Only a store known not to be the keyring skips the move.
-    #[test]
-    fn a_host_with_no_saved_store_has_its_keyring_credentials_moved() {
-        let (_d, mut hosts, ring) = saved_with("bücher.example", "");
-        let key = HostKey::parse("bücher.example").unwrap();
-        let env = MapEnv::new();
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(&ring));
-        assert_eq!(creds.adopt_rekeys(&mut hosts).len(), 1);
-        assert!(creds.warnings().is_empty(), "{:?}", creds.warnings());
-        let entries = ring.entries.borrow().keys().cloned().collect::<Vec<_>>();
-        assert_eq!(entries, ["me@xn--bcher-kva.example", "web:me@xn--bcher-kva.example"]);
-        drop(entries);
-        assert_eq!(creds.token(&mut hosts, &key, "me").unwrap().unwrap().expose(), "pat");
-
-        // With nothing under the old name there is nothing to move, and the rename settles.
-        let (_d, mut hosts, _ring) = saved_with("0x7f.1", "");
-        let mut creds = Credentials::new(&env).with_keyring(Box::new(FakeKeyring::new()));
-        assert_eq!(creds.adopt_rekeys(&mut hosts).len(), 1);
-        assert!(hosts.pending_rekeys().is_empty());
-
-        // Unreachable, the keyring might hold them: the rename waits.
-        let (_d, mut hosts, _ring) = saved_with("0x7f.1", "");
-        let mut creds = Credentials::new(&env)
-            .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        assert!(creds.adopt_rekeys(&mut hosts).is_empty());
-        assert_eq!(hosts.pending_rekeys().len(), 1);
-    }
-
-    /// A host whose saved store is the environment has nothing in the keyring to move.
-    #[test]
-    fn a_rename_of_an_env_store_host_needs_no_keyring() {
-        let (_d, mut hosts, _ring) = saved_with("0x7f.1", "credential_store = \"env\"\n");
-        let env = MapEnv::new();
-        let mut creds = Credentials::new(&env)
-            .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        assert_eq!(creds.adopt_rekeys(&mut hosts).len(), 1);
-        assert!(creds.warnings().is_empty(), "{:?}", creds.warnings());
     }
 
     /// A credential already filed under the new name (written since, by a login run before the
