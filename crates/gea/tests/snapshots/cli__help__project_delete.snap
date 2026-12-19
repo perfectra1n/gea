@@ -18,7 +18,7 @@ Options:
           An organisation or user's boards instead of the repository's
 
       --yes
-          Do not ask for confirmation
+          Skip the confirmation
 
   -h, --help
           Print help (see a summary with '-h')

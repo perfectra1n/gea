@@ -172,7 +172,10 @@ mod tests {
     fn reads_ask_for_read_admin_and_writes_for_write_admin() {
         let list = Cmd::Cron(cron::Cmd::List);
         assert_eq!(list.scope(), "read:admin");
-        let run = Cmd::Cron(cron::Cmd::Run(cron::Run { task: "update_mirrors".into(), yes: true }));
+        let run = Cmd::Cron(cron::Cmd::Run(cron::Run {
+            task: "update_mirrors".into(),
+            yes: crate::args::YesArg { yes: true },
+        }));
         assert_eq!(run.scope(), "write:admin");
     }
 }
