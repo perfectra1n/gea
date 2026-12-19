@@ -37,9 +37,9 @@ use std::collections::BTreeMap;
 
 use crate::args::{DefaultOwner, RepoArg, YesArg, known_enum};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::resolve;
 use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -201,39 +201,38 @@ pub struct TeamRepoArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Create(a) => create(&rt, globals, &api, a).await,
-            Cmd::Edit(a) => edit(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, &api, a).await,
-            Cmd::Member(MemberCmd::List(a)) => member_list(&rt, globals, &api, a).await,
-            Cmd::Member(MemberCmd::Add(a)) => member_change(&rt, &api, a, true).await,
-            Cmd::Member(MemberCmd::Remove(a)) => member_change(&rt, &api, a, false).await,
-            Cmd::Repo(RepoCmd::List(a)) => repo_list(&rt, globals, &api, a).await,
-            Cmd::Repo(RepoCmd::Add(a)) => repo_change(&rt, &api, a, true).await,
-            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(&rt, &api, a, false).await,
+            Cmd::List(a) => list(emit, globals, &api, a).await,
+            Cmd::View(a) => view(emit, &api, a).await,
+            Cmd::Create(a) => create(rt, emit, &api, a).await,
+            Cmd::Edit(a) => edit(emit, &api, a).await,
+            Cmd::Delete(a) => delete(rt, &api, a).await,
+            Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
+            Cmd::Member(MemberCmd::Add(a)) => member_change(rt, &api, a, true).await,
+            Cmd::Member(MemberCmd::Remove(a)) => member_change(rt, &api, a, false).await,
+            Cmd::Repo(RepoCmd::List(a)) => repo_list(emit, globals, &api, a).await,
+            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true).await,
+            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("orgListTeams"),
-        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => Fields::Op("orgGetTeam"),
-        Cmd::Member(MemberCmd::List(_)) => Fields::Op("orgListTeamMembers"),
-        Cmd::Repo(RepoCmd::List(_)) => Fields::Op("orgListTeamRepos"),
+        Cmd::List(_) => FieldTable::Op("orgListTeams"),
+        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGetTeam"),
+        Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListTeamMembers"),
+        Cmd::Repo(RepoCmd::List(_)) => FieldTable::Op("orgListTeamRepos"),
         Cmd::Delete(_)
         | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_))
-        | Cmd::Repo(RepoCmd::Add(_) | RepoCmd::Remove(_)) => {
-            Fields::Prose("this command reports what it changed on stderr and prints no document")
-        }
+        | Cmd::Repo(RepoCmd::Add(_) | RepoCmd::Remove(_)) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
@@ -241,7 +240,7 @@ fn fields_for(cmd: &Cmd) -> Fields {
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(emit: &mut Emit<'_>, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let limit = support::limit(None, globals);
     // `teamSearch` is the only way to filter server-side, and it wraps its results in an envelope;
     // the plain listing is used otherwise so that no query means no envelope to unwrap.
@@ -261,14 +260,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("orgListTeams"),
-        value: support::to_value(&teams)?,
-        count: teams.len(),
-        total: None,
-        noun: "teams",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&teams)?, teams.len(), Shown::truncated("teams"), |t| {
         t.headers(["ID", "NAME", "PERMISSION", "UNITS", "ALL REPOS", "DESCRIPTION"]);
         for team in &teams {
             t.row([
@@ -283,12 +275,12 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     })
 }
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
+async fn view(emit: &mut Emit<'_>, api: &Api, args: &TeamArgs) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
-    detail(rt, globals, &team)
+    detail(emit, &team)
 }
 
-fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
+fn detail(emit: &mut Emit<'_>, team: &Team) -> Result<()> {
     let mut rows = vec![
         ("name".to_owned(), team.name.clone()),
         ("id".to_owned(), team.id.to_string()),
@@ -309,12 +301,12 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, team: &Team) -> Result<()> {
     for (unit, access) in &team.units_map {
         rows.push((format!("unit {unit}"), access.clone()));
     }
-    emit::detail(rt, globals, Fields::Op("orgGetTeam"), support::to_value(&team)?, rows)
+    emit.detail(support::to_value(&team)?, rows)
 }
 
 // ----------------------------------------------------------------------------- create / edit
 
-async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs) -> Result<()> {
+async fn create(rt: &Runtime, emit: &mut Emit<'_>, api: &Api, args: &CreateArgs) -> Result<()> {
     let units_map = if args.units.is_empty() {
         None
     } else {
@@ -339,10 +331,10 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
         rt.term(),
         &format!("created the team {} (id {}) in {}", team.name, team.id, args.org),
     );
-    detail(rt, globals, &team)
+    detail(emit, &team)
 }
 
-async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) -> Result<()> {
+async fn edit(emit: &mut Emit<'_>, api: &Api, args: &EditArgs) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
     // Gitea declares this one route's `{id}` as int32 where every other team route says int64.
     let id = i32::try_from(current.id.get()).map_err(|_| {
@@ -352,7 +344,7 @@ async fn edit(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &EditArgs) ->
         ))
     })?;
     let team = api.org().edit_team(id, &merge_edit(args, &current)?).await?;
-    detail(rt, globals, &team)
+    detail(emit, &team)
 }
 
 /// The named changes on top of the team as it is.
@@ -438,7 +430,12 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 
 // ----------------------------------------------------------------------------------- members
 
-async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
+async fn member_list(
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &TeamArgs,
+) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamMembersQuery::default();
     let members: Vec<User> = api
@@ -448,14 +445,7 @@ async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamA
         .try_collect()
         .await?;
 
-    let listing = Listing {
-        fields: Fields::Op("orgListTeamMembers"),
-        value: support::to_value(&members)?,
-        count: members.len(),
-        total: None,
-        noun: "members",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL"]);
         for u in &members {
             t.row([u.login.clone(), u.full_name.clone(), u.email.clone()]);
@@ -477,7 +467,12 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
 
 // ------------------------------------------------------------------------------ repositories
 
-async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArgs) -> Result<()> {
+async fn repo_list(
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &TeamArgs,
+) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamReposQuery::default();
     let repos: Vec<gitea_model::Repository> = api
@@ -487,23 +482,21 @@ async fn repo_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamArg
         .try_collect()
         .await?;
 
-    let listing = Listing {
-        fields: Fields::Op("orgListTeamRepos"),
-        value: support::to_value(&repos)?,
-        count: repos.len(),
-        total: None,
-        noun: "repositories",
-    };
-    emit::list(rt, globals, listing, |t| {
-        t.headers(["NAME", "VISIBILITY", "DESCRIPTION"]);
-        for r in &repos {
-            t.row([
-                r.full_name.clone(),
-                if r.private { "private".to_owned() } else { "public".to_owned() },
-                r.description.clone(),
-            ]);
-        }
-    })
+    emit.list_value(
+        support::to_value(&repos)?,
+        repos.len(),
+        Shown::truncated("repositories"),
+        |t| {
+            t.headers(["NAME", "VISIBILITY", "DESCRIPTION"]);
+            for r in &repos {
+                t.row([
+                    r.full_name.clone(),
+                    if r.private { "private".to_owned() } else { "public".to_owned() },
+                    r.description.clone(),
+                ]);
+            }
+        },
+    )
 }
 
 async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) -> Result<()> {
@@ -754,33 +747,43 @@ mod tests {
                 GlobalOpts { json: Some("id,name,permission".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("orgListTeams"),
-                value: serde_json::to_value(&teams).unwrap(),
-                count: teams.len(),
-                total: None,
-                noun: "teams",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["ID", "NAME", "PERMISSION", "UNITS", "ALL REPOS", "DESCRIPTION"]);
-                for team in &teams {
-                    t.row([
-                        team.id.to_string(),
-                        team.name.clone(),
-                        team.permission.as_str().to_owned(),
-                        unit_names(team),
-                        if team.includes_all_repositories {
-                            "yes".to_owned()
-                        } else {
-                            String::new()
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("orgListTeams"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&teams).unwrap(),
+                        teams.len(),
+                        Shown::truncated("teams"),
+                        |t| {
+                            t.headers([
+                                "ID",
+                                "NAME",
+                                "PERMISSION",
+                                "UNITS",
+                                "ALL REPOS",
+                                "DESCRIPTION",
+                            ]);
+                            for team in &teams {
+                                t.row([
+                                    team.id.to_string(),
+                                    team.name.clone(),
+                                    team.permission.as_str().to_owned(),
+                                    unit_names(team),
+                                    if team.includes_all_repositories {
+                                        "yes".to_owned()
+                                    } else {
+                                        String::new()
+                                    },
+                                    team.description.clone(),
+                                ]);
+                            }
                         },
-                        team.description.clone(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
     }

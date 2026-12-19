@@ -179,13 +179,13 @@ fn every_subcommand_describes_itself() {
 /// none, and say so before any request.
 #[test]
 fn json_fields_are_the_run_table_for_status_only() {
-    assert!(matches!(fields_for(None), Fields::Op("GetWorkflowRun")));
+    assert!(matches!(fields_for(None), FieldTable::Op("GetWorkflowRun")));
     let status = Cmd::Status(StatusArgs::default());
-    assert!(matches!(fields_for(Some(&status)), Fields::Op("GetWorkflowRun")));
+    assert!(matches!(fields_for(Some(&status)), FieldTable::Op("GetWorkflowRun")));
     for cmd in [Cmd::Logs(LogsArgs::default()), Cmd::Rerun(RerunArgs::default())] {
-        assert!(matches!(fields_for(Some(&cmd)), Fields::None(_) | Fields::Prose(_)));
-        let err = emit::discover(&testing::json_globals(""), fields_for(Some(&cmd))).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(fields_for(Some(&cmd)), FieldTable::None(_) | FieldTable::Prose(_)));
+        let err = Emit::prepare(&testing::json_globals(""), fields_for(Some(&cmd))).err();
+        assert_eq!(err.map(|e| e.exit_code()), Some(2));
     }
 }
 
@@ -423,16 +423,9 @@ fn status_human_output_for_a_commit_with_no_runs() {
 }
 
 fn json_of(selected: &[&ActionWorkflowRun], fields: &str) -> String {
-    let mut buf = Vec::new();
-    emit::list_to(
-        &mut buf,
-        &testing::term(),
-        &testing::json_globals(fields),
-        listing(selected).unwrap(),
-        |_| {},
-    )
-    .unwrap();
-    String::from_utf8(buf).unwrap()
+    testing::emitted(&testing::json_globals(fields), RUN_FIELDS, &testing::term(), |e| {
+        e.json(selected)
+    })
 }
 
 #[test]
