@@ -215,7 +215,7 @@ gea config set client_cert ~/me.pem --host git.internal
 gea config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
 ```
 
-`gea auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `gea` login.
+`gea auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `gea` login. `--all` configures every host you have a login for, `--local` writes the current repository's `.git/config` instead of your global one, and `--keep-helpers` keeps other helpers for the host (a password manager's, say) and adds gea's after them.
 
 ## Gitea features
 

@@ -160,4 +160,8 @@ pub const CASES: &[Case] = &[
     // Not an HTTP write: it records its `git config --global` steps in the dry-run log itself.
     // Its configuration comes from the test seam (`auth::common::Setup::load`).
     Case { argv: &["auth", "setup-git"], reads: &[], git: no_checkout },
+    Case { argv: &["auth", "setup-git", "--all"], reads: &[], git: no_checkout },
+    Case { argv: &["auth", "setup-git", "--keep-helpers"], reads: &[], git: no_checkout },
+    // `--local` looks for the checkout through the seam's git.
+    Case { argv: &["auth", "setup-git", "--local"], reads: &[], git: checkout },
 ];

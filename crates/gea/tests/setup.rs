@@ -761,6 +761,33 @@ fn scope_and_scopes_are_one_repeatable_flag() {
         .stderr(contains("no --scope given; the token gets write:activitypub"));
 }
 
+#[test]
+fn setup_git_all_with_host_is_a_usage_error() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    cmd(dir.path())
+        .args(["auth", "setup-git", "--all", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("drop --host"));
+}
+
+/// Bug this prevents: `--local` outside a checkout writing to whatever repository git finds, or
+/// failing with git's own "not in a git directory".
+#[test]
+fn setup_git_local_outside_a_checkout_names_cwd() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let outside = tmp();
+    cmd(dir.path())
+        .current_dir(outside.path())
+        .env("GIT_CEILING_DIRECTORIES", outside.path().parent().unwrap())
+        .args(["auth", "setup-git", "--local", "--dry-run"])
+        .assert()
+        .code(2)
+        .stderr(contains("--cwd"));
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `gea alias set X '<command>'` then `gea X`.

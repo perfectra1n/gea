@@ -447,6 +447,16 @@ impl Located {
     }
 }
 
+/// Git in `--cwd` or the current directory, for a command that runs without a [`Runtime`] (`auth
+/// setup-git --local`): reads only. Under a test seam, the seam's fake.
+pub fn work_dir_git() -> Box<dyn GitCtx> {
+    #[cfg(test)]
+    if let Some(seam) = testing::installed() {
+        return Box::new((seam.git)());
+    }
+    Box::new(checkout_git(crate::session::checkout_path(None).as_ref()))
+}
+
 /// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
 /// reading: [`guarded`] is what makes one fit to hand to a command.
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
@@ -798,7 +808,7 @@ pub mod testing {
     }
 
     /// The configuration a seam stands for: nothing in `config.toml`, and `hosts.toml` holding
-    /// [`BASE`] as the active host. For the commands that read configuration without a
+    /// [`BASE`] as the active host, with the login `tester`. For the commands that read configuration without a
     /// [`Runtime`] (`auth`'s), so they too run hermetically under a seam.
     pub fn config() -> Result<(Config, Hosts)> {
         // Paths that are never written: nothing saves, and a test that tried would fail loudly
@@ -807,6 +817,8 @@ pub mod testing {
         let mut hosts = Hosts::empty_at(&nowhere.join("hosts.toml"));
         let host = hosts.add_host(BASE)?.name.clone();
         hosts.set_active(&host)?;
+        // The login a seam runtime acts as, with no token on file: nothing here reads one.
+        hosts.add_login(&host, "tester", None, Vec::new(), None)?;
         Ok((Config::empty_at(nowhere), hosts))
     }
 

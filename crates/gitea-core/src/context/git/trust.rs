@@ -30,7 +30,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::config::Insecure;
+use crate::config::{Insecure, InstanceSettings};
 
 /// `scheme://host[:port]/path-prefix/` of a Gitea instance: no userinfo, query or fragment, and
 /// always ending in `/` so that, as a git `http.<url>` key, it matches only paths under it.
@@ -98,21 +98,33 @@ pub struct GitTls {
 }
 
 impl GitTls {
+    /// A host's stored settings as git needs them, with certificate checks as `insecure` says
+    /// (the global flag can turn them off where the setting does not).
+    pub fn for_settings(settings: &InstanceSettings, insecure: Insecure) -> Self {
+        let path = |p: &Option<crate::config::PemPath>| p.as_ref().map(|p| p.as_path().to_owned());
+        Self {
+            insecure,
+            ca_file: path(&settings.ca_file),
+            client_cert: path(&settings.client_cert),
+            client_key: path(&settings.client_key),
+        }
+    }
+
     /// Whether git needs nothing beyond its defaults.
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
 
-    /// The `-c` arguments for one root. The CA and the client certificate go only to a root on
-    /// the configured instance's own host (`home`): a learned `ROOT_URL` root naming another
-    /// host gets no more than certificate checks off, so a client certificate is never presented
-    /// to, and a private CA never trusted for, a host the user did not configure.
-    fn args_for(&self, root: &InstanceRoot, home: bool) -> Vec<String> {
+    /// The `http.<root>.<setting>` keys and values for one root: `sslVerify`, `sslCAInfo`,
+    /// `sslCert` and `sslKey`, as the settings ask. The CA and the client certificate go only to
+    /// a root on the configured instance's own host (`home`): a learned `ROOT_URL` root naming
+    /// another host gets no more than certificate checks off, so a client certificate is never
+    /// presented to, and a private CA never trusted for, a host the user did not configure.
+    pub fn settings_for(&self, root: &InstanceRoot, home: bool) -> Vec<(String, String)> {
         let key = self.client_key.as_ref().or(self.client_cert.as_ref());
         let mut out = Vec::new();
         let mut set = |name: &str, value: String| {
-            out.push("-c".to_owned());
-            out.push(format!("http.{}.{name}={value}", root.as_str()));
+            out.push((format!("http.{}.{name}", root.as_str()), value));
         };
         if !self.insecure.is_verify() {
             set("sslVerify", "false".to_owned());
@@ -130,6 +142,14 @@ impl GitTls {
             }
         }
         out
+    }
+
+    /// The `-c` arguments for one root.
+    fn args_for(&self, root: &InstanceRoot, home: bool) -> Vec<String> {
+        self.settings_for(root, home)
+            .into_iter()
+            .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")])
+            .collect()
     }
 }
 
