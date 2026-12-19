@@ -597,9 +597,12 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         ));
     }
 
-    let needs_current = a.editor || !assignees.is_empty();
-    let current =
-        if needs_current { Some(shared::get_issue(cx, a.target.number).await?) } else { None };
+    // Read up front when a flag will need it, so a missing issue is reported before stdin or
+    // an editor is consumed; the flags below then take the copy already read.
+    let mut current = Current::of(a.target.number);
+    if a.editor || !assignees.is_empty() {
+        current.get(cx).await?;
+    }
 
     let mut patch = IssuePatch::default();
     if let Some(title) = &a.title {
@@ -614,7 +617,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         patch.body = Some(body);
     }
     if a.editor {
-        let issue = current.as_ref().expect("needs_current covers --editor");
+        let issue = current.get(cx).await?;
         let seed = support::editor_seed(
             patch.title.as_deref().unwrap_or(&issue.title),
             patch.body.as_deref().unwrap_or(&issue.body),
@@ -646,7 +649,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     // Assignees are a replace-only field on the API, so "add one" has to read first. This is
     // the one place `edit` is racy, and it is racy because the endpoint offers nothing better.
     if !assignees.is_empty() {
-        let issue = current.as_ref().expect("needs_current covers assignee flags");
+        let issue = current.get(cx).await?;
         let add = resolve_users(&cx.api, assignees.add).await?;
         let remove = resolve_users(&cx.api, assignees.remove).await?;
         // Again once `@me` is a login, since `@me` and your own login are one assignee.
@@ -660,10 +663,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     // exactly the silent data loss `--add-label` exists to avoid. Every name is resolved before
     // the first write, so a typo in the second name changes nothing.
     if !labels.is_empty() {
-        let attached = match &current {
-            Some(issue) => issue.labels.clone(),
-            None => shared::get_issue(cx, a.target.number).await?.labels,
-        };
+        let attached = current.get(cx).await?.labels.clone();
         let change = support::resolve::label_change(&cx.api, cx.repo()?, &attached, labels).await?;
         if !change.add.is_empty() {
             shared::add_labels(cx, a.target.number, &change.add).await?;
@@ -682,6 +682,27 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         shared::patch_issue(cx, a.target.number, &patch).await?
     };
     emit_issue(cx, &issue, "Updated")
+}
+
+/// The issue as the server has it now, read at most once and only when a flag needs it.
+struct Current {
+    number: IssueIndex,
+    issue: Option<Issue>,
+}
+
+impl Current {
+    fn of(number: IssueIndex) -> Self {
+        Self { number, issue: None }
+    }
+
+    /// The issue, read on the first call and remembered for the rest.
+    async fn get(&mut self, cx: &Cx) -> Result<&Issue> {
+        let issue = match self.issue.take() {
+            Some(issue) => issue,
+            None => shared::get_issue(cx, self.number).await?,
+        };
+        Ok(self.issue.insert(issue))
+    }
 }
 
 // ------------------------------------------------------------------------------ pin, unpin

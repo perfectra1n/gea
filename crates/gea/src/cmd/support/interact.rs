@@ -745,12 +745,14 @@ pub fn choose(
     flag: &str,
     options: Vec<String>,
 ) -> Result<String> {
-    match options.len() {
-        0 => Err(usage(format!("no choices available for {flag}"))),
+    match <[String; 1]>::try_from(options) {
+        Err(options) if options.is_empty() => {
+            Err(usage(format!("no choices available for {flag}")))
+        }
         // Not ambiguous, so do not ask. Prompting for a single option trains people to hit
         // Enter without reading, which is how the *next* prompt gets answered wrongly.
-        1 => Ok(options.into_iter().next().expect("length checked")),
-        _ => {
+        Ok([only]) => Ok(only),
+        Err(options) => {
             if !may_prompt || !prompting(None).allowed() {
                 return Err(usage(format!(
                     "{question} Select with {flag}. Choices: {}",

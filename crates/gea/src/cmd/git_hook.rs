@@ -156,10 +156,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // file rather than behind a complaint about configuration, a blocking stdin read does not
     // belong inside the async block, and — the part that matters — `edit` with no script at all
     // must fail **before** it spends a request finding out.
-    let given = match &args.command {
-        Cmd::Edit(a) => Some(Source::read(a, &mut std::io::stdin())?),
-        _ => None,
-    };
+    let ready = Ready::read(&args.command, &mut std::io::stdin())?;
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
@@ -167,8 +164,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
 
-        match &args.command {
-            Cmd::List => {
+        match ready {
+            Ready::List => {
                 let hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
                 // Not paginated: the route answers with the whole fixed set in one response, so
                 // there is no total to claim beyond what we were handed.
@@ -180,7 +177,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 })
             }
 
-            Cmd::View(a) => {
+            Ready::View(a) => {
                 let hook = api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                 if emit.machine() {
                     return emit.one(&hook, |t| detail(t, &hook));
@@ -196,9 +193,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 emit.text(&verbatim(&hook.content))
             }
 
-            Cmd::Edit(a) => {
-                let content = match given.as_ref().expect("Edit always resolves a source") {
-                    Source::Text(t) => t.clone(),
+            Ready::Edit(a, given) => {
+                let content = match given {
+                    Source::Text(t) => t,
                     // Both the explicit `-e` and the interactive fallback need what is there
                     // now, which is the second call that makes this more than a renamed PATCH.
                     Source::Editor => {
@@ -215,7 +212,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 emit.one(&hook, |t| detail(t, &hook))
             }
 
-            Cmd::Disable(a) => {
+            Ready::Disable(a) => {
                 // Worded as what it is. "delete the pre-receive hook" would be a confirmation
                 // for something that is not about to happen.
                 support::confirm(
@@ -232,11 +229,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 ));
                 Ok(())
             }
-
-            // Refused above, before any of this ran.
-            Cmd::Delete(a) => Err(delete_is_not_what_it_sounds_like(&a.hook)),
         }
     })
+}
+
+/// A subcommand with what it reads locally already read, so `edit` with no script fails before
+/// the runtime starts.
+enum Ready<'a> {
+    List,
+    View(&'a View),
+    Edit(&'a Edit, Source),
+    Disable(&'a Disable),
+}
+
+impl<'a> Ready<'a> {
+    fn read(command: &'a Cmd, stdin: &mut dyn std::io::Read) -> Result<Self> {
+        Ok(match command {
+            Cmd::List => Self::List,
+            Cmd::View(a) => Self::View(a),
+            Cmd::Edit(a) => Self::Edit(a, Source::read(a, stdin)?),
+            Cmd::Disable(a) => Self::Disable(a),
+            // `run` refuses this before reading anything; the same refusal if it ever gets here.
+            Cmd::Delete(a) => return Err(delete_is_not_what_it_sounds_like(&a.hook)),
+        })
+    }
 }
 
 /// Where `edit`'s new script comes from, settled from the flags alone.
