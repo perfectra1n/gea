@@ -26,7 +26,7 @@ use http::{HeaderMap, Method, StatusCode};
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
 use crate::config::hosts;
-use crate::error::{Error, ErrorKind, Phase, Result, TlsProblem, local_failure};
+use crate::error::{Error, ErrorKind, Phase, Result, TlsProblem, local_failure, usage};
 
 /// A stream of response body chunks.
 ///
@@ -812,11 +812,11 @@ impl Transport for FakeTransport {
             let Some(reply) = reply else {
                 let known: Vec<String> =
                     self.routes.iter().map(|r| format!("{} {}", r.method, r.path)).collect();
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "FakeTransport has no canned response for {} {path}; registered: [{}]",
                     req.method,
                     known.join(", ")
-                ))));
+                )));
             };
             let mut headers = HeaderMap::new();
             for (n, v) in &reply.headers {
