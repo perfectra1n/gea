@@ -18,6 +18,7 @@
 //!
 //! Colour follows the **global** `--color` flag through [`Term::color`]; no leaf declares its own.
 
+use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
 
@@ -90,23 +91,55 @@ impl DiffKind {
     }
 }
 
-/// What a diff or patch leaf prints: [`render`]'s defanged and coloured view, except for a patch
-/// that is going to a file or a pipe (`off_terminal`: stdout is not a terminal, or `--output`
-/// named a file), which is the text as the client decoded it, neither defanged nor coloured.
+/// Where a diff or patch leaf's output really goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dest {
+    /// A terminal, really: `GEA_FORCE_TTY` asks for terminal layout and does not make a pipe one.
+    Terminal,
+    /// A pipe or a redirect.
+    Pipe,
+    /// The file `--output` named.
+    File,
+}
+
+impl Dest {
+    /// Where this run's output goes: `--output`'s file, else whatever stdout really is.
+    pub fn of(globals: &GlobalOpts) -> Self {
+        if globals.output.is_some() {
+            Self::File
+        } else if crate::output::tty::stdout_is_terminal() {
+            Self::Terminal
+        } else {
+            Self::Pipe
+        }
+    }
+}
+
+/// What a diff or patch leaf prints.
 ///
-/// Such a patch is input for `git am`, and one whose form feeds had become `^L`, or whose lines
-/// carried colour codes, no longer applies; there is no terminal for it to reprogram. A diff stays
-/// defanged in a pipe too, because a pipe so often ends in a pager or a log read on a terminal.
+/// * A patch going anywhere but a terminal is the text as the client decoded it, neither
+///   defanged nor coloured: it is input for `git am`, and one whose form feeds had become `^L`,
+///   or whose lines carried colour codes, no longer applies. There is no terminal for it to
+///   reprogram.
+/// * A diff saved with `--output` is defanged but never coloured, whatever the terminal the
+///   command ran in would have shown: a file is not a terminal, and `git apply` reads it.
+/// * Anything else is [`render`]'s view. A diff stays defanged in a pipe, because a pipe so often
+///   ends in a pager or a log read on a terminal, and keeps colour there only when forced.
 pub fn for_output(
     text: &str,
     term: &Term,
     kind: DiffKind,
-    off_terminal: bool,
+    dest: Dest,
     allow_escapes: bool,
 ) -> String {
-    match kind {
-        DiffKind::Patch if off_terminal => text.to_owned(),
-        DiffKind::Patch | DiffKind::Diff => render(text, term, allow_escapes),
+    match (kind, dest) {
+        (DiffKind::Patch, Dest::Pipe | Dest::File) => text.to_owned(),
+        (DiffKind::Diff, Dest::File) => {
+            render(text, &Term { color: false, ..*term }, allow_escapes)
+        }
+        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal) | (DiffKind::Diff, Dest::Pipe) => {
+            render(text, term, allow_escapes)
+        }
     }
 }
 
@@ -161,18 +194,24 @@ mod tests {
     /// matched the file. A patch off a terminal keeps its bytes; on one, and a diff anywhere,
     /// is still defanged unless asked.
     /// Colour forced into a pipe (`CLICOLOR_FORCE=1`, `--color always`) or a terminal writing to
-    /// `--output` must not reach the patch either.
+    /// `--output` must not reach a patch; a diff saved with `--output` is defanged and uncoloured.
     #[test]
     fn only_a_patch_off_a_terminal_keeps_its_bytes() {
         let patch = "+\x0cpage\n-gone\n";
-        let coloured = Term { tty: false, width: 80, color: true, hyperlinks: false };
-        assert_eq!(for_output(patch, &coloured, DiffKind::Patch, true, false), patch);
-        let tty = Term { tty: true, ..coloured };
-        assert_eq!(for_output(patch, &tty, DiffKind::Patch, true, false), patch, "--output");
-        let shown = for_output(patch, &tty, DiffKind::Patch, false, false);
+        let coloured = Term { tty: true, width: 80, color: true, hyperlinks: false };
+        for dest in [Dest::Pipe, Dest::File] {
+            assert_eq!(
+                for_output(patch, &coloured, DiffKind::Patch, dest, false),
+                patch,
+                "{dest:?}"
+            );
+        }
+        let shown = for_output(patch, &coloured, DiffKind::Patch, Dest::Terminal, false);
         assert!(shown.contains("^L") && shown.contains("\x1b["), "{shown:?}");
-        let diff = for_output(patch, &Term::piped(), DiffKind::Diff, true, false);
-        assert!(diff.contains("^L"), "a diff stays defanged in a pipe: {diff:?}");
+        let piped = for_output(patch, &coloured, DiffKind::Diff, Dest::Pipe, false);
+        assert!(piped.contains("^L"), "a diff stays defanged in a pipe: {piped:?}");
+        let saved = for_output(patch, &coloured, DiffKind::Diff, Dest::File, false);
+        assert!(saved.contains("^L") && !saved.contains('\x1b'), "{saved:?}");
     }
 
     /// Bug this prevents: colourising before sanitising, which would strip the SGR codes we just
