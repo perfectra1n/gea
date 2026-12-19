@@ -1,0 +1,213 @@
+---
+source: crates/gea/src/cmd/branch/tests.rs
+expression: "t::output_report(runs, &fake, t::checkout)"
+---
+$ gea branch list
+main	f36d1a7		default, protected
+feature	f36d1a7		
+-> ok
+
+$ gea branch list --json name,protected
+[{"name":"main","protected":true},{"name":"feature","protected":false}]
+-> ok
+
+$ gea branch list --jq .[].name
+main
+feature
+-> ok
+
+$ gea branch list --json
+commit
+effective_branch_protection_name
+enable_status_check
+name
+protected
+required_approvals
+status_check_contexts
+user_can_merge
+user_can_push
+-> ok
+
+$ gea branch list -R o/empty
+-> ok
+
+$ gea branch list -R o/empty --json name
+[]
+-> ok
+
+$ gea branch view main
+branch	main
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+message	Add the thing
+author	Alice
+updated	-
+protected	main
+required approvals	1
+status checks	-
+you can push	yes
+you can merge	yes
+-> ok
+
+$ gea branch view main --json name,user_can_push
+{"name":"main","user_can_push":true}
+-> ok
+
+$ gea branch view --json
+commit
+effective_branch_protection_name
+enable_status_check
+name
+protected
+required_approvals
+status_check_contexts
+user_can_merge
+user_can_push
+-> ok
+
+$ gea branch create topic
+branch	topic
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+message	Add the thing
+author	Alice
+updated	-
+protected	no
+required approvals	0
+status checks	-
+you can push	yes
+you can merge	yes
+-> ok
+
+$ gea branch create topic --jq .name
+topic
+-> ok
+
+$ gea branch rename feature feature-2
+-> ok
+
+$ gea branch delete feature --yes
+-> ok
+
+$ gea branch protect feature
+rule	feature
+required approvals	1
+direct pushes	no
+status checks	not required
+block on rejected reviews	no
+dismiss stale approvals	no
+require signed commits	no
+priority	0
+-> ok
+
+$ gea branch protect main --required-approvals 2 --json rule_name
+{"rule_name":"main"}
+-> ok
+
+$ gea branch protect --json
+approvals_whitelist_teams
+approvals_whitelist_username
+block_admin_merge_override
+block_on_codeowner_reviews
+block_on_official_review_requests
+block_on_outdated_branch
+block_on_rejected_reviews
+branch_name
+bypass_allowlist_teams
+bypass_allowlist_usernames
+created_at
+dismiss_stale_approvals
+enable_approvals_whitelist
+enable_bypass_allowlist
+enable_force_push
+enable_force_push_allowlist
+enable_merge_whitelist
+enable_push
+enable_push_whitelist
+enable_status_check
+force_push_allowlist_deploy_keys
+force_push_allowlist_teams
+force_push_allowlist_usernames
+ignore_stale_approvals
+merge_whitelist_teams
+merge_whitelist_usernames
+priority
+protected_file_patterns
+push_whitelist_deploy_keys
+push_whitelist_teams
+push_whitelist_usernames
+require_signed_commits
+required_approvals
+rule_name
+status_check_contexts
+unprotected_file_patterns
+updated_at
+-> ok
+
+$ gea branch unprotect main --yes
+-> ok
+
+$ gea branch protection list
+main	1	no	ci/build	1
+release/*	2	alice, team ops	-	2
+-> ok
+
+$ gea branch protection list --json rule_name,required_approvals
+[{"rule_name":"main","required_approvals":1},{"rule_name":"release/*","required_approvals":2}]
+-> ok
+
+$ gea branch protection list --json
+approvals_whitelist_teams
+approvals_whitelist_username
+block_admin_merge_override
+block_on_codeowner_reviews
+block_on_official_review_requests
+block_on_outdated_branch
+block_on_rejected_reviews
+branch_name
+bypass_allowlist_teams
+bypass_allowlist_usernames
+created_at
+dismiss_stale_approvals
+enable_approvals_whitelist
+enable_bypass_allowlist
+enable_force_push
+enable_force_push_allowlist
+enable_merge_whitelist
+enable_push
+enable_push_whitelist
+enable_status_check
+force_push_allowlist_deploy_keys
+force_push_allowlist_teams
+force_push_allowlist_usernames
+ignore_stale_approvals
+merge_whitelist_teams
+merge_whitelist_usernames
+priority
+protected_file_patterns
+push_whitelist_deploy_keys
+push_whitelist_teams
+push_whitelist_usernames
+require_signed_commits
+required_approvals
+rule_name
+status_check_contexts
+unprotected_file_patterns
+updated_at
+-> ok
+
+$ gea branch protection view release/*
+rule	release/*
+required approvals	2
+direct pushes	alice, team ops
+status checks	not required
+block on rejected reviews	no
+dismiss stale approvals	no
+require signed commits	no
+priority	2
+-> ok
+
+$ gea branch protection view main --jq .status_check_contexts
+["ci/build"]
+-> ok
+
+$ gea branch protection view nope
+-> exit 2: o/r has no branch protection rule for "nope"; it has: main, release/*

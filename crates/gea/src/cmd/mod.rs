@@ -23,6 +23,7 @@ pub mod admin;
 pub mod alias;
 pub mod auth;
 pub mod block;
+pub mod branch;
 pub mod browse;
 pub mod ci;
 pub mod commit;
@@ -46,6 +47,7 @@ pub mod package;
 pub mod policy;
 pub mod pr;
 pub mod project;
+pub mod protection;
 pub mod reaction;
 pub mod release;
 pub mod repo;
@@ -119,6 +121,9 @@ pub enum Porcelain {
     /// Gitea Actions runs
     #[command(name = "run")]
     Run(run::Args),
+    /// Branches and their protection rules
+    #[command(name = "branch")]
+    Branch(branch::Args),
     /// Commits: list, view, diff, compare, CI status
     #[command(name = "commit")]
     Commit(commit::Args),
@@ -222,6 +227,7 @@ impl Porcelain {
             Self::Project(a) => project::run(globals, a),
             Self::Release(a) => release::run(globals, a),
             Self::Run(a) => run::run(globals, a),
+            Self::Branch(a) => branch::run(globals, a),
             Self::Commit(a) => commit::run(globals, a),
             Self::Ci(a) => ci::run(globals, a),
             Self::Workflow(a) => workflow::run(globals, a),
