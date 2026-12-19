@@ -25,8 +25,9 @@
 //!
 //! [`TypedUrl::parse_site`] refuses any `@` after the authority, for a value that names a host
 //! and a repository and nothing else. Every refusal for an `@` asks for the password's
-//! characters percent-encoded, [`AMBIGUOUS_USERINFO`]; a host or port that fails after a
-//! userinfo read whole is refused for what is wrong with it.
+//! characters percent-encoded, [`AMBIGUOUS_USERINFO`], as does a value that does not parse
+//! with an `@` that can end a userinfo cut short; a host or port that fails after a userinfo
+//! read whole, or before an `@` that is in a path, is refused for what is wrong with it.
 
 use url::{ParseError, Url};
 
@@ -68,11 +69,17 @@ impl<'a> TypedUrl<'a> {
             return Err("no host part");
         }
         let credentials = authority.contains('@');
-        // An `@` after the authority is a userinfo cut short at a `/`, `?` or `#` in it, part of
-        // which the standard then reads as the host and port: a failure there is the password's,
-        // and the advice is to encode it. A userinfo read whole leaves the host and port after
-        // it to fail on their own, which is said as it is.
-        let doubtful = |why| if rest.contains('@') { AMBIGUOUS_USERINFO } else { why };
+        // An `@` after the `/`, `?` or `#` that ended the authority, with no further `/` before
+        // it, can end a userinfo cut short at that character, part of which the standard then
+        // reads as the host and port: a failure there is the password's, and the advice is to
+        // encode it. An `@` past a further `/` is in a path (`/o/r/src/branch/a@b`), and a
+        // userinfo read whole leaves the host and port after it to fail on their own; either
+        // failure is said as it is.
+        let cut_short = rest
+            .get(1..)
+            .and_then(|after_cut| after_cut.split_once('@'))
+            .is_some_and(|(before, _)| !before.contains('/'));
+        let doubtful = |why| if cut_short { AMBIGUOUS_USERINFO } else { why };
 
         // http or https as written, so a written port that is the other's default is kept;
         // anything else (`ssh`, `git`) is read with https's rules for a host, which are the
@@ -233,10 +240,20 @@ mod tests {
     /// a userinfo cut short, read as a host and a port; any other failure is given as it is.
     #[test]
     fn only_a_cut_userinfo_is_refused_with_the_encoding_advice() {
-        for value in ["https://u:Ab7k/Cd9Xy@h", "https://[u:p/x@h", "u:S3cr?tZq@:99999"] {
+        for value in [
+            "https://u:Ab7k/Cd9Xy@h",
+            "https://[u:p/x@h",
+            "u:S3cr?tZq@:99999",
+            "https://h:99999/x@y",
+            "h:99999#a?b@c/o",
+        ] {
             assert_eq!(TypedUrl::parse(value), Err(AMBIGUOUS_USERINFO), "{value}");
         }
+        // An `@` past a further `/` is in a path, not at the end of a password cut short.
         for (value, why) in [
+            ("https://h:99999/o/x@y", "port is not a number"),
+            ("https://[::zz]/o/r@main", "not an IPv6 address"),
+            ("h:99999/o/r/src/branch/a@b", "port is not a number"),
             ("https://u:p@[::zz]/o", "not an IPv6 address"),
             ("https://u:p@/o", "no host part"),
             ("u:p@w@h:notaport/o", "port is not a number"),
