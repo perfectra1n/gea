@@ -109,7 +109,7 @@ fn run_rows(term: &Term, run: &ActionWorkflowRun) -> Vec<(String, String)> {
 /// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run that finished
 /// unsuccessfully, naming the `jobs` that failed. `jobs` may be empty when the caller did not
 /// fetch them; the advice then names the run alone.
-pub(super) fn exit_status(
+pub(crate) fn exit_status(
     wanted: bool,
     here: &RepoContext,
     run: &ActionWorkflowRun,

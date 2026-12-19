@@ -565,9 +565,14 @@ mod tests {
         check_argv(&["gea", "issue", "close", "4", "--dry-run"]).expect("an API write is fine");
 
         // Following is waiting, which a dry run cannot preview.
-        let e = check_argv(&["gea", "run", "logs", "1", "--follow", "--dry-run"]).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("--follow"), "{e}");
+        for argv in [
+            &["gea", "run", "logs", "1", "--follow", "--dry-run"][..],
+            &["gea", "workflow", "run", "ci.yml", "--follow", "--dry-run"],
+        ] {
+            let e = check_argv(argv).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}");
+            assert!(e.to_string().contains("--follow"), "{argv:?}: {e}");
+        }
         check_argv(&["gea", "pr", "view", "1", "--dry-run"]).expect("so is a read");
     }
 

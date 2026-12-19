@@ -1137,3 +1137,36 @@ fn run_download_writes_the_log_archive_and_extracts_artifacts() {
     let zipped = std::fs::read(out.path().join("dist.zip")).expect("the archive");
     assert!(zipped.starts_with(b"PK\x03\x04"));
 }
+
+/// Bug this prevents: `workflow run --follow` returning before the run ends, printing nothing,
+/// or exiting 0 for a run that failed; a disabled workflow answering a dispatch with an error
+/// that does not say it is disabled; and `workflow view` showing nothing of the runs it started.
+#[test]
+fn workflow_run_follow_prints_the_jobs_log_and_exits_1_on_failure() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["workflow run", "workflow view"],
+        hits: ["ActionsDispatchWorkflow", "listWorkflowRunJobs", "downloadActionsRunJobLogs", "ActionsListWorkflowRuns"],
+    );
+    let marker = unique_marker("dispatched");
+    let script = format!("{}\nexit 1", echo_unseen(&marker));
+    let p = Pushed::new(inst, "wf-follow", "main", "[workflow_dispatch]", &[("bad", &script)]);
+    let slug = p.slug();
+
+    let followed = inst
+        .gea(["workflow", "run", "ci.yml", "--ref", "main", "--follow", "-i", "1", "-R", &slug]);
+    followed.assert_code(1, "workflow run --follow of a failing workflow");
+    assert!(followed.stdout.contains(&marker), "the job's log is printed:\n{}", followed.stdout);
+    let runs = p.wait(1, runner);
+    let id = id_of(&runs[0]);
+
+    let by_name = inst.gea(["workflow", "view", "CI", "-R", &slug]);
+    by_name.assert_ok("workflow view by display name").assert_says(&format!("run {id}"));
+    let web = inst.gea(["workflow", "view", "ci.yml", "--web", "-R", &slug]);
+    web.assert_ok("workflow view --web in a pipe").assert_says("/actions?workflow=ci.yml");
+
+    inst.gea(["workflow", "disable", "ci.yml", "-R", &slug]).assert_ok("workflow disable");
+    let refused = inst.gea(["workflow", "run", "ci.yml", "--ref", "main", "-R", &slug]);
+    refused.assert_code(2, "dispatching a disabled workflow").assert_says("workflow enable");
+}

@@ -100,7 +100,7 @@ mod rerun;
 pub(crate) mod run_ref;
 mod runners;
 mod view;
-mod watch;
+pub(crate) mod watch;
 
 #[cfg(test)]
 mod tests;
@@ -120,6 +120,7 @@ use rerun::rerun;
 pub(crate) use rerun::{Rerun, request_rerun};
 use runners::runners;
 pub(crate) use runners::{diagnose_waiting, list_runners};
+pub(crate) use view::exit_status;
 use view::view;
 use watch::watch;
 
