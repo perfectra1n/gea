@@ -581,7 +581,9 @@ impl Hosts {
     }
 
     /// Removes a host and everything under it. Moves `active` on if it named this host, however
-    /// it spells it, so the file can never reference a host that is gone.
+    /// it spells it, so the file can never reference a host that is gone: to another name saved
+    /// for the same instance when there is one ([`HostKey::same_host`]), the instance that was
+    /// in use, else to the first host left.
     pub fn remove_host(&mut self, key: &HostKey) -> bool {
         let was_active = matches!(self.active(), Ok(Some(a)) if a == key);
         let before = self.data.hosts.len();
@@ -590,7 +592,12 @@ impl Hosts {
         if removed {
             self.dirty = true;
             if was_active {
-                self.data.active = self.data.hosts.first().map(|h| h.name.clone());
+                let hosts = &self.data.hosts;
+                let next = hosts
+                    .iter()
+                    .find(|h| h.name.same_host(key.as_str(), HostPart::Site))
+                    .or_else(|| hosts.first());
+                self.data.active = next.map(|h| h.name.clone());
             }
             self.settle_active();
         }
@@ -1549,6 +1556,23 @@ mod tests {
         // Never leave `active` pointing at a host that is gone.
         assert_ne!(h.active().unwrap(), Some(&a));
         assert!(h.active().unwrap().is_some());
+    }
+
+    /// Bug this prevents: logging out one of two names saved for the one instance, while it was
+    /// active, making whichever host came first in the file active, rather than the other name
+    /// for the instance that was in use.
+    #[test]
+    fn removing_the_active_host_keeps_active_on_the_same_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = saved(
+            dir.path(),
+            &["a.example", "bücher.example", "xn--bcher-kva.example"],
+            Some("bücher.example"),
+        );
+        let mut h = Hosts::load_at(&path).unwrap();
+        let gone = h.lookup("bücher.example").unwrap();
+        assert!(h.remove_host(&gone));
+        assert_eq!(h.active().unwrap().map(HostKey::as_str), Some("xn--bcher-kva.example"));
     }
 
     #[test]
