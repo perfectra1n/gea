@@ -198,7 +198,7 @@ ci/build	success		https://ci.test/1
 -> ok
 
 $ gea pr checks 5 --json state,sha
-{"state":"success","sha":"abc"}
+{"state":"success","sha":"abc0000000000000000000000000000000000000"}
 -> ok
 
 $ gea pr checks 5 --jq .statuses[].context

@@ -1,5 +1,5 @@
 ---
-source: crates/gea/src/cmd/pr/checks.rs
+source: crates/gea/src/cmd/status_checks.rs
 expression: out
 ---
 CHECK       STATE    AGE  DETAILS
