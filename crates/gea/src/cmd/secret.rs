@@ -171,7 +171,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> Fields {
     match cmd {
         Cmd::List(_) => Fields::Op("repoListActionsSecrets"),
-        Cmd::Set(_) | Cmd::Delete(_) | Cmd::Get(_) => Fields::None,
+        Cmd::Set(_) | Cmd::Delete(_) => {
+            Fields::Prose("this command reports what it changed on stderr and prints no document")
+        }
+        Cmd::Get(_) => Fields::Prose("a secret cannot be read back"),
     }
 }
 

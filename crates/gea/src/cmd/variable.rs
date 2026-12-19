@@ -106,7 +106,9 @@ fn fields_for(cmd: &Cmd) -> Fields {
     match cmd {
         Cmd::List(_) => Fields::Op("getRepoVariablesList"),
         Cmd::Get(_) => Fields::Op("getRepoVariable"),
-        Cmd::Set(_) | Cmd::Delete(_) => Fields::None,
+        Cmd::Set(_) | Cmd::Delete(_) => {
+            Fields::Prose("this command reports what it changed on stderr and prints no document")
+        }
     }
 }
 

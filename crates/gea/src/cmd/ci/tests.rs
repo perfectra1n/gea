@@ -184,7 +184,7 @@ fn json_fields_are_the_run_table_for_status_only() {
     let status = Cmd::Status(StatusArgs::default());
     assert!(matches!(fields_for(Some(&status)), Fields::Op("GetWorkflowRun")));
     for cmd in [Cmd::Logs(LogsArgs::default()), Cmd::Rerun(RerunArgs::default())] {
-        assert!(matches!(fields_for(Some(&cmd)), Fields::None));
+        assert!(matches!(fields_for(Some(&cmd)), Fields::None(_) | Fields::Prose(_)));
         let err = emit::discover(&testing::json_globals(""), fields_for(Some(&cmd))).unwrap_err();
         assert_eq!(err.exit_code(), 2);
     }

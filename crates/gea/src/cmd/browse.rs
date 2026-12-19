@@ -66,7 +66,7 @@ pub struct Args {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `--json` has nothing to select here, and saying so beats printing a URL the user then
     // cannot filter.
-    if emit::discover(globals, emit::Fields::None)? {
+    if emit::discover(globals, emit::Fields::None("`browse` opens a page or prints its address"))? {
         return Ok(());
     }
     if let Some(t) = &args.target

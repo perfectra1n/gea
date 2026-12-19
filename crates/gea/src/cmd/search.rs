@@ -159,7 +159,7 @@ fn fields_for(cmd: &Cmd) -> Fields {
         Cmd::Issues(_) | Cmd::Prs(_) => Fields::Op("issueSearchIssues"),
         Cmd::Users(_) => Fields::Op("userGet"),
         Cmd::Topics(_) => Fields::Custom(TOPIC_FIELDS),
-        Cmd::Code(_) => Fields::None,
+        Cmd::Code(_) => Fields::Prose("Gitea's code search is a web page, not a document"),
     }
 }
 
