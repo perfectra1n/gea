@@ -30,14 +30,14 @@ pub enum Cmd {
     ///
     /// With an admin token this covers the whole instance. With an ordinary token the server
     /// answers for what that token can see, and says so by returning less — it is not an error.
-    List(List),
+    List(ListArgs),
 
     /// Create a repository owned by an existing account or organization
-    Create(Create),
+    Create(CreateArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct List {
+pub struct ListArgs {
     /// Only repositories whose name or description matches
     ///
     /// Long-only: the global `-q` is `--jq`, and clap answers a duplicate short with a panic.
@@ -62,7 +62,7 @@ pub struct List {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Create {
+pub struct CreateArgs {
     /// The repository name
     #[arg(value_name = "NAME")]
     pub name: String,
@@ -237,8 +237,8 @@ mod tests {
     use gitea_core::http::transport::Canned;
     use std::sync::Arc;
 
-    fn list_args() -> List {
-        List { query: None, owner: None, archived: false, no_archived: false, sort: None }
+    fn list_args() -> ListArgs {
+        ListArgs { query: None, owner: None, archived: false, no_archived: false, sort: None }
     }
 
     /// Bug this prevents: forgetting `private=true`, which turns an instance audit into a list of
@@ -319,7 +319,7 @@ mod tests {
             Canned::json(201, r#"{"full_name":"acme/widget","private":true}"#),
         ));
         let api = testing::api(fake.clone());
-        let args = Create {
+        let args = CreateArgs {
             name: "widget".into(),
             owner: "acme".into(),
             description: None,
