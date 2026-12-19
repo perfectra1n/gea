@@ -100,7 +100,7 @@ pub async fn delete(
             api.repo()
                 .get_tag(&slug.owner, &slug.name, t.as_str())
                 .await
-                .map_err(|e| e.retarget_not_found(Resource::Tag, t, Some(&slug)))
+                .map_err(|e| resolve::retarget_missing(e, Resource::Tag, t, &slug))
         },
         |t: &gitea_model::Tag| t.name.clone(),
     )

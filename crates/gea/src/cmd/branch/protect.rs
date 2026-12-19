@@ -24,12 +24,12 @@ use gitea_core::error::{Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{BranchProtection, CreateBranchProtectionOption, EditBranchProtectionOption};
 
-use super::read::{pushers, required_checks, rule_rows, rules};
+use super::read::{Pushers, required_checks, rule_rows, rules};
 use crate::args::{Principal, RefName, Switch, YesArg};
 use crate::cmd::protection::{self, AllowListEdit, Rule, RuleLookup, RulePattern};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, usage};
+use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -333,7 +333,7 @@ pub async fn protect(
                     api.repo()
                         .get_branch(&slug.owner, &slug.name, b.as_str())
                         .await
-                        .map_err(|e| e.retarget_not_found(Resource::Branch, b, Some(&slug)))?;
+                        .map_err(|e| resolve::retarget_missing(e, Resource::Branch, b, &slug))?;
                     decide(RulePattern::exactly(b))
                 },
                 same_rule,
@@ -390,9 +390,9 @@ fn summary(r: &BranchProtection) -> String {
         1 => "1 approval required".to_owned(),
         n => format!("{n} approvals required"),
     };
-    let push = match pushers(r).as_str() {
-        "no" => "no direct pushes".to_owned(),
-        who => format!("direct pushes: {who}"),
+    let push = match Pushers::of(r) {
+        Pushers::Nobody => "no direct pushes".to_owned(),
+        who @ (Pushers::AnyoneWithWrite | Pushers::Only(_)) => format!("direct pushes: {who}"),
     };
     let mut parts = vec![approvals, push];
     // `required_checks`'s reading: switched-off checks are not required, whatever is kept.
@@ -442,4 +442,25 @@ pub async fn unprotect(
 async fn covered_by(api: &Api, slug: &RepoSlug, typed: &str) -> Option<String> {
     let branch = api.repo().get_branch(&slug.owner, &slug.name, typed).await.ok()?;
     super::protection_hint(&branch)
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    /// Bug this prevents: `gea branch protect main --add-pusher no` confirming "no direct
+    /// pushes" for a rule that lets the user `no` push, because the summary read the words the
+    /// allow-list printed rather than the rule's switches.
+    #[test]
+    fn a_pusher_named_no_is_not_no_pushes() {
+        let only_no = BranchProtection {
+            enable_push: true,
+            enable_push_whitelist: true,
+            push_whitelist_usernames: vec!["no".to_owned()],
+            ..BranchProtection::default()
+        };
+        assert!(summary(&only_no).contains("direct pushes: no"), "{}", summary(&only_no));
+        let off = BranchProtection { enable_push: false, ..only_no };
+        assert!(summary(&off).contains("no direct pushes"), "{}", summary(&off));
+    }
 }
