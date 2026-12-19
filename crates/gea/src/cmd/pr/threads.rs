@@ -104,7 +104,7 @@ pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
                 if threads.is_empty() {
                     support::empty_note(rt.term(), "review threads");
                 }
-                let mut out = std::io::stdout().lock();
+                let mut out = crate::output::stdout();
                 out.write_all(render(&threads, rt.term()).as_bytes())?;
                 out.flush()?;
                 Ok(())
@@ -200,7 +200,7 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
                 support::machine::emit(&rt, globals, m, support::to_value(&reply)?)
             }
             _ => {
-                println!("{}", reply.html_url);
+                writeln!(crate::output::stdout(), "{}", reply.html_url)?;
                 Ok(())
             }
         }
