@@ -1,0 +1,14 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: "snap(ErrorKind::TargetsFailed\n{\n    failed:\n    vec![(\"4\".into(), \"issue #4 was not found in perf3ct/gea\".into()),\n    (\"7\".into(), \"the server answered 403: permission denied\".into()),],\n    total: 3,\n}, RequestCtx::default())"
+---
+error: 2 of 3 targets failed
+
+  failed: 4: issue #4 was not found in perf3ct/gea
+          7: the server answered 403: permission denied
+
+what to do:
+  fix what each failure names, then run the same command for only these targets:
+  1. 4 7
+  note: every target is checked before any is changed, so a failed check
+        changed nothing; a failure while acting leaves the other targets done.
