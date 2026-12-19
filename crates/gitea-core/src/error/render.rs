@@ -386,6 +386,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         Upgrade(problem) => upgrade_headline(problem),
         Io(e) => format!("a local file operation failed: {e}"),
+        TargetsFailed { failed, total } => format!("{} of {total} targets failed", failed.len()),
         Cancelled => "cancelled".to_owned(),
         DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
@@ -1790,6 +1791,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, "df -h .").and_text("  (out of space?)"))
             .todo(Line::text("2. check that the path exists and is writable by you")),
 
+        // Each target's own reason, then the retry: only what failed, since the rest is done
+        // and acting on it again is not a no-op for every verb (a second delete is a 404).
+        TargetsFailed { failed, .. } => {
+            let mut a = a;
+            for (i, (target, reason)) in failed.iter().enumerate() {
+                let line = format!("{target}: {reason}");
+                a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
+            }
+            let names: Vec<&str> = failed.iter().map(|(target, _)| target.as_str()).collect();
+            a.todo(Line::text("fix what each failure names, then run the same command for only these targets:"))
+                .todo(Line::step(1, names.join(" ")))
+                .todo(Line::note(
+                    "every target is checked before any is changed, so a failed check changed nothing; \
+                     a failure while acting leaves the other targets done.",
+                ))
+        }
+
         Cancelled => a
             .todo(Line::text("check the operation's result before retrying."))
             .todo(Line::step(1, api_command(ctx)).and_text("  (check whether the request went through)"))
@@ -2107,6 +2125,7 @@ mod tests {
             UpdateAvailable { .. } => "UpdateAvailable",
             Upgrade(_) => "Upgrade",
             Io(_) => "Io",
+            TargetsFailed { .. } => "TargetsFailed",
             Cancelled => "Cancelled",
             DryRunWithheld { .. } => "DryRunWithheld",
         }
@@ -2582,6 +2601,13 @@ mod tests {
             },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
+            TargetsFailed {
+                failed: vec![
+                    ("4".into(), "issue #4 was not found in perf3ct/gea".into()),
+                    ("7".into(), "the server answered 403: permission denied".into()),
+                ],
+                total: 3,
+            },
             Cancelled,
             DryRunWithheld { what: "POST https://git.example.org/api/v1/repos/o/r/issues".into() },
         ]
@@ -3263,6 +3289,22 @@ mod tests {
                 stderr: "remote: Gitea: user does not have permission\n\
                      ! [remote rejected] HEAD -> refs/for/main/fix-parser (non-fast-forward)"
                     .into(),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    /// Several targets, two failed: each reason on its own line under the headline's count, and
+    /// a retry that names only the failed targets, because the rest are already done.
+    #[test]
+    fn snapshot_targets_failed_lists_each_failure_and_retries_only_those() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::TargetsFailed {
+                failed: vec![
+                    ("4".into(), "issue #4 was not found in perf3ct/gea".into()),
+                    ("7".into(), "the server answered 403: permission denied".into()),
+                ],
+                total: 3,
             },
             RequestCtx::default()
         ));

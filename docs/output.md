@@ -131,7 +131,7 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
-| 1 | generic failure, including a failed check (`pr checks`) or failed CI (`ci`) |
+| 1 | generic failure, including a failed check (`pr checks`), failed CI (`ci`), or a command given several targets where any of them failed (a single target exits with its own code) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
 | 4 | authentication or authorization required |
