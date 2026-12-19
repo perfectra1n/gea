@@ -157,10 +157,11 @@ impl<T> Plan<T> {
                 }
             })
             .await;
-        // No result to give: a dry run withheld every write (the preview report is the answer),
-        // or every target failed (the error is). An empty array would read as "nothing
-        // matched".
-        if !gathered || (done.is_empty() && (withheld > 0 || result.is_err())) {
+        // No result to give: a dry run withheld a write (the preview report is the answer; an
+        // array of only the targets that needed none would read as if they were all that
+        // matched), or every target failed (the error is; an empty array would read as "nothing
+        // matched").
+        if !gathered || withheld > 0 || (done.is_empty() && result.is_err()) {
             return result;
         }
         match (emit.json(&done), result) {
@@ -408,6 +409,47 @@ mod tests {
         let (mut emit, buf) =
             testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
         let (result, _) = delete_emitting(&api, &numbers(&[1, 2]), &mut emit).await;
+        result.unwrap();
+        assert_eq!(buf.text(), "");
+    }
+
+    /// Bug this prevents: `issue close 1 2 --json number --dry-run`, with #1 already closed,
+    /// printing `[{"number":1}]`, as if #2 were not part of the operation. A dry run that withheld
+    /// any write prints no array: the preview report is the answer.
+    #[tokio::test]
+    async fn a_dry_run_that_withheld_some_writes_prints_no_partial_array() {
+        let fake = forge(None, None);
+        let api = Api::new(
+            Client::builder(BASE, Auth::token("t"))
+                .transport(Arc::new(DryRunTransport::new(fake.clone(), DryRunLog::new())))
+                .retry(RetryPolicy::none())
+                .probe_404(false)
+                .build()
+                .expect("test client"),
+        );
+        let (mut emit, buf) =
+            testing::buffered(&json("number"), ISSUES, &crate::output::Term::piped());
+        let plan = Plan::resolve(
+            &numbers(&[1, 2]),
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |issue| issue.number,
+        )
+        .await
+        .unwrap();
+        let result = plan
+            .emitting(
+                &mut |_| {},
+                &mut emit,
+                // #1 needs no write (already in the asked-for state); #2's is withheld.
+                async |issue| {
+                    if issue.number.get() != 1 {
+                        api.issue().delete("o", "r", issue.number.get()).await?;
+                    }
+                    Ok(issue)
+                },
+                |issue| format!("Deleted issue #{}\n", issue.number),
+            )
+            .await;
         result.unwrap();
         assert_eq!(buf.text(), "");
     }
