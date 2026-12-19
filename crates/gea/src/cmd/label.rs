@@ -434,7 +434,6 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArg
 
 // ------------------------------------------------------------------------------- helpers
 
-/// A label by name, with a message that lists what does exist.
 /// A colour the server sent, as `gea` prints and re-sends it: `e11d21` becomes `#e11d21`.
 ///
 /// Gitea accepts both on the way in and answers with the bare form, so normalising on the way
