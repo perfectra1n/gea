@@ -1,14 +1,14 @@
 //! `gea commit view`.
 
 use clap::Args as ClapArgs;
-use gitea_core::error::{Resource, Result};
+use gitea_core::error::Result;
 use gitea_model::Commit;
 
 use super::target;
 use crate::args::RevArg;
 use crate::cmd::diff_view::sanitize;
 use crate::cmd::support::render::{Blank, date};
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, resolve};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -57,7 +57,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         .repo()
         .get_single_commit(&slug.owner, &slug.name, &asked, &q)
         .await
-        .map_err(|e| e.retarget_not_found(Resource::Commit, &asked, Some(&slug)))?;
+        .map_err(|e| resolve::retarget_missing(e, resolve::ref_kind(&asked), &asked, &slug))?;
     emit.one_text(&commit, |term| detail(&commit, term))
 }
 

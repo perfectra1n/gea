@@ -495,11 +495,14 @@ impl CheckSubject {
     }
 
     /// The words of the command that shows these checks again, after `gea` and before the
-    /// `--host`/`-R` that [`command`](crate::error::render::command) adds.
+    /// `--host`/`-R` that [`command`](crate::error::render::command) adds. A revision is quoted
+    /// where a shell would split or expand it: a ref name may hold `$`, `(` or `;`.
     pub fn recheck(&self) -> String {
         match self {
             Self::PullRequest { index } => format!("pr checks {index}"),
-            Self::Commit { rev, .. } => format!("commit status {rev}"),
+            Self::Commit { rev, .. } => {
+                format!("commit status {}", crate::dry_run::shell_word(rev))
+            }
         }
     }
 }
@@ -1794,6 +1797,18 @@ mod tests {
         // A refusal is not a usage error: the command line was fine, the install is not ours.
         let refused = ErrorKind::Upgrade(UpgradeProblem::CargoManaged { path: "/x/gea".into() });
         assert_eq!(refused.exit_code(), 1);
+    }
+
+    /// Bug this prevents: the advice for a pending check on branch `fix$(touch x)` printing
+    /// `gea commit status fix$(touch x)`, which runs the substitution when pasted.
+    #[test]
+    fn a_recheck_quotes_the_revision() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
+        let subject = CheckSubject::Commit { rev: "fix$(touch x)".into(), sha: sha.clone() };
+        assert_eq!(subject.recheck(), "commit status 'fix$(touch x)'");
+        let plain = CheckSubject::Commit { rev: "main".into(), sha };
+        assert_eq!(plain.recheck(), "commit status main");
     }
 
     /// Matches `gh pr checks`, and the overlap with `RateLimited` is the documented intent —

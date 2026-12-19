@@ -69,7 +69,7 @@ fn server(status: &str) -> FakeTransport {
         fake,
         "GET",
         &format!("/api/v1/repos/o/r/git/commits/{SHA}.patch"),
-        Canned::text(200, "From f36d1a7 Mon Sep 17 00:00:00 2001\n"),
+        Canned::text(200, "From f36d1a7 Mon Sep 17 00:00:00 2001\n+\x0cpage\n"),
     );
     let fake = t::on(
         fake,
@@ -223,6 +223,8 @@ fn diff_patch_requests_the_patch_route() {
         t::run_captured(&["commit", "diff", SHA, "--patch"], fake.clone(), t::checkout);
     result.unwrap();
     assert!(out.starts_with("From f36d1a7"), "{out}");
+    // Piped, a patch keeps its form feed: caret notation would make `git am` reject it.
+    assert!(out.contains("+\x0cpage\n") && !out.contains("^L"), "{out:?}");
     assert_eq!(
         t::calls(&fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{SHA}.patch")).len(),
         1
@@ -268,6 +270,9 @@ fn compare_refuses_two_dots_before_any_request() {
         &["a..b...c"][..],
         &["a", "b..c"][..],
         &["a..b", "c"][..],
+        // Four or more dots split as `a...` and `.b`: a ref git would refuse, not a 404 later.
+        &["main....feature"][..],
+        &["main...."][..],
     ] {
         let refs: Vec<String> = bad.iter().map(ToString::to_string).collect();
         assert!(super::compare::CompareSpec::parse(&refs).is_err(), "{bad:?}");

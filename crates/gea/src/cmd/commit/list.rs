@@ -73,7 +73,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         ops.get_all_commits(&slug.owner, &slug.name, &query),
         |p| ops.get_all_commits_page(&slug.owner, &slug.name, &query, p),
     )
-    .await?;
+    .await
+    // A REF nothing has is named as typed, as `commit view` names it; "here" was checked above.
+    .map_err(|e| match &a.rev {
+        Some(rev) => resolve::retarget_missing(e, resolve::ref_kind(rev.as_str()), rev, &slug),
+        None => e,
+    })?;
     let shown = commits.counted("commits");
     let commits = commits.items;
     emit.list(&commits, shown, |table| super::table(table, &commits))
