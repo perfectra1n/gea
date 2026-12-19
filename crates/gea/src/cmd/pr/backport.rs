@@ -251,7 +251,8 @@ fn kept_conflict(
 }
 
 /// The command that backports the targets a kept conflict never reached: the same pull request,
-/// with the `-R` (when given), `-m` and `--keep` this run was given, every value shell-quoted.
+/// with the `--host` and `-R` (when given), `-m` and `--keep` this run was given, every value
+/// shell-quoted.
 struct Again<'a> {
     n: i64,
     globals: &'a GlobalOpts,
@@ -268,6 +269,10 @@ impl Again<'_> {
         }
         if self.args.keep {
             words.push("--keep".to_owned());
+        }
+        // `--host` too, or the pasted command reaches whichever host its shell's context does.
+        if let Some(host) = &self.globals.host {
+            words.push(format!("--host {}", quote(host)));
         }
         if let Some(repo) = &self.globals.repo {
             words.push(format!("-R {}", quote(&repo.to_string())));
@@ -769,7 +774,11 @@ mod tests {
         }
         let argv = ["x", "42", "--to", "release/1", "-m", "v 1.0", "--keep"];
         let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
-        let globals = GlobalOpts { repo: "o/r".parse().ok(), ..GlobalOpts::default() };
+        let globals = GlobalOpts {
+            repo: "o/r".parse().ok(),
+            host: Some("git.work.example".to_owned()),
+            ..GlobalOpts::default()
+        };
         let again = Again { n: 42, globals: &globals, args: &args };
         let said = "cherry-picking to release/1 conflicts".to_owned();
         let e = kept_conflict(&again, said, &failed, &skipped);
@@ -779,7 +788,8 @@ mod tests {
         assert!(said.contains("not attempted: release/2, release/3"), "{said}");
         assert!(
             said.contains(
-                "gea pr backport 42 --to release/2 --to release/3 -m 'v 1.0' --keep -R o/r"
+                "gea pr backport 42 --to release/2 --to release/3 -m 'v 1.0' --keep \
+                 --host git.work.example -R o/r"
             ),
             "{said}"
         );
