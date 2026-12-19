@@ -172,7 +172,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = crate::output::stdout();
 
         match &args.command {
             Cmd::List => {

@@ -22,6 +22,8 @@
 //! into scrollback is how one ends up in a screen recording — and its warning goes to stderr,
 //! never stdout, so `| gh secret set` stays a clean pipe.
 
+use std::io::Write;
+
 use clap::Args as ClapArgs;
 use gitea_core::config::{HostKey, Slot};
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -81,7 +83,9 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     );
-    println!("{}", cred.to_export_json()?);
+    let mut out = crate::output::stdout();
+    writeln!(out, "{}", cred.to_export_json()?)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -110,11 +114,14 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
     web_password::store(&mut setup, &key, &cred)?;
-    println!(
+    let mut out = crate::output::stdout();
+    writeln!(
+        out,
         "✓ web session for {} on {key} imported; it lapses on {}",
         cred.user,
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    );
+    )?;
+    out.flush()?;
     Ok(())
 }
 

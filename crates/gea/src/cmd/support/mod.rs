@@ -194,7 +194,9 @@ pub fn open_url(term: &Term, browser: Option<String>, url: &str) -> gitea_core::
     if !term.tty {
         // The URL is the answer when nobody is watching a browser: `gea pr view --web | cat`
         // should still tell you where it would have gone.
-        println!("{url}");
+        let mut out = crate::output::stdout();
+        writeln!(out, "{url}")?;
+        out.flush()?;
         return Ok(());
     }
     eprintln!("Opening {url} in your browser.");
