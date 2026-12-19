@@ -62,7 +62,7 @@ use crate::cmd::run_ref::parse_run_url;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::output::Term;
-use crate::output::table::Table;
+use crate::output::table::{Table, defang};
 use crate::runtime::Runtime;
 
 /// `gh`'s exit code for "the checks have not finished yet".
@@ -249,13 +249,18 @@ fn failed_checks(status: &CombinedStatus) -> Vec<FailedCheck> {
         .statuses
         .iter()
         .filter(|c| tally(c) == Tally::Failed)
-        .map(|c| FailedCheck::new(display_name(c), Some(c.target_url.clone())))
+        .map(|c| FailedCheck::new(defang(&display_name(c)), Some(defang(&c.target_url))))
         .collect()
 }
 
 /// The checks still running, by name — what `ChecksPending` prints under `still running`.
 fn pending_names(status: &CombinedStatus) -> Vec<String> {
-    status.statuses.iter().filter(|c| tally(c) == Tally::Pending).map(display_name).collect()
+    status
+        .statuses
+        .iter()
+        .filter(|c| tally(c) == Tally::Pending)
+        .map(|c| defang(&display_name(c)))
+        .collect()
 }
 
 /// The checks as a table: `CHECK STATE AGE DETAILS`, one row per check, or nothing at all when
@@ -267,11 +272,13 @@ pub fn table(status: &CombinedStatus, term: &Term) -> String {
     let mut t = Table::new(term);
     t.headers(["CHECK", "STATE", "AGE", "DETAILS"]);
     for check in &status.statuses {
+        // Anything holding a token can post a status, so its name and URL are defanged; the
+        // state cell is coloured on purpose and is a word this module chose.
         t.row([
-            display_name(check),
-            support::render::state_cell(term, state_word(check)),
+            defang(&display_name(check)),
+            support::render::state_cell(term, defang(&state_word(check))),
             support::render::ago(check.updated_at.as_ref(), Blank::Empty),
-            check.target_url.clone(),
+            defang(&check.target_url),
         ]);
     }
     t.render_to_string()

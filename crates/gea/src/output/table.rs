@@ -62,6 +62,20 @@ impl Table {
         self
     }
 
+    /// A row of text the server sent (names, messages, contexts), every cell [`defang`]ed.
+    ///
+    /// The constructor for a row of untrusted text: anything a user other than the reader chose
+    /// reaches the terminal through here, so an escape sequence in a commit author's name cannot
+    /// retitle the window. A cell styled on purpose (a coloured state) needs [`Table::row`].
+    pub fn text_row<I, S>(&mut self, cells: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.rows.push(cells.into_iter().map(|c| defang(c.as_ref())).collect());
+        self
+    }
+
     pub fn row<I, S>(&mut self, cells: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
@@ -261,6 +275,43 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
         }
     }
     assigned.into_iter().map(|w| w.unwrap_or(1).max(1)).collect()
+}
+
+/// Text a user chose (a diff, a commit message, a name), with control characters replaced by
+/// caret notation so it cannot reprogram the terminal it is printed to.
+///
+/// `\t`, `\n` and `\r` survive: a diff of a file containing tabs has to remain one, and none of the
+/// three can reprogram a terminal. Everything else in C0, plus DEL and the C1 range, becomes `^X` —
+/// visible, harmless, and reversible by eye.
+pub fn defang(text: &str) -> String {
+    if !text.chars().any(is_dangerous) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if !is_dangerous(c) {
+            out.push(c);
+            continue;
+        }
+        match u32::from(c) {
+            // C0 and DEL have the classic caret spelling: ESC is `^[`, DEL is `^?`.
+            n @ 0..=0x1f => {
+                out.push('^');
+                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
+            }
+            0x7f => out.push_str("^?"),
+            // C1 has no caret spelling; `\u{…}` is unambiguous and still obviously not text.
+            n => out.push_str(&format!("\\u{{{n:x}}}")),
+        }
+    }
+    out
+}
+
+fn is_dangerous(c: char) -> bool {
+    match c {
+        '\t' | '\n' | '\r' => false,
+        c => c.is_control(),
+    }
 }
 
 #[cfg(test)]

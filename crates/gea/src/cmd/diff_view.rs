@@ -66,40 +66,10 @@ pub fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
     out
 }
 
-/// Replace control characters with caret notation.
-///
-/// `\t`, `\n` and `\r` survive: a diff of a file containing tabs has to remain one, and none of the
-/// three can reprogram a terminal. Everything else in C0, plus DEL and the C1 range, becomes `^X` —
-/// visible, harmless, and reversible by eye.
+/// Replace control characters with caret notation, unless `allow` (the user passed
+/// `--allow-escape-sequences`): [`crate::output::table::defang`], which says what survives.
 pub fn sanitize(text: &str, allow: bool) -> String {
-    if allow || !text.chars().any(is_dangerous) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if !is_dangerous(c) {
-            out.push(c);
-            continue;
-        }
-        match u32::from(c) {
-            // C0 and DEL have the classic caret spelling: ESC is `^[`, DEL is `^?`.
-            n @ 0..=0x1f => {
-                out.push('^');
-                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
-            }
-            0x7f => out.push_str("^?"),
-            // C1 has no caret spelling; `\u{…}` is unambiguous and still obviously not text.
-            n => out.push_str(&format!("\\u{{{n:x}}}")),
-        }
-    }
-    out
-}
-
-fn is_dangerous(c: char) -> bool {
-    match c {
-        '\t' | '\n' | '\r' => false,
-        c => c.is_control(),
-    }
+    if allow { text.to_owned() } else { crate::output::table::defang(text) }
 }
 
 #[cfg(test)]

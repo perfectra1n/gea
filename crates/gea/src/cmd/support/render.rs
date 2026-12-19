@@ -54,6 +54,13 @@ pub const fn yes_no(b: bool, style: YesNo) -> &'static str {
     }
 }
 
+/// One row of a detail view whose value the server sent (a name, a message), defanged as
+/// [`crate::output::Table::text_row`] defangs a table row: the detail-view constructor for
+/// untrusted text.
+pub fn fact(key: &str, value: impl AsRef<str>) -> (String, String) {
+    (key.to_owned(), crate::output::table::defang(value.as_ref()))
+}
+
 /// `-` for an absent value, so a column never collapses.
 pub fn dash(s: &str) -> String {
     if s.trim().is_empty() { Blank::Dash.as_str().to_owned() } else { s.to_owned() }

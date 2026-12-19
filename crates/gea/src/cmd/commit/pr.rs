@@ -20,7 +20,7 @@ A short SHA is expanded first: locally when the repository is the checkout's, el
   gea commit pr f36d1a7 --json number,title")]
 pub struct Args {
     /// The commit: a full or abbreviated SHA
-    #[arg(value_name = "SHA")]
+    #[arg(value_parser = crate::args::refusing::<AbbrevSha>, value_name = "SHA")]
     pub sha: AbbrevSha,
 }
 
