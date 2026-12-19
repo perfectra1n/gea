@@ -10,11 +10,13 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::select;
-use super::target::{CiState, Resolved, ci_state};
-use crate::args::ActionsOutcome;
+use super::target::Resolved;
+use crate::args::actions::unreadable_note;
+use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{
     LOG_CONCURRENCY, diagnose_waiting, duration, fetch_jobs, outcome, workflow_file,
 };
+use crate::cmd::support;
 use crate::output::Term;
 use crate::output::color::{display_width, paint};
 
@@ -65,12 +67,12 @@ async fn detail<'a>(
     diagnose: bool,
 ) -> Result<RunView<'a>> {
     let mut view = RunView::bare(run);
-    match ci_state(run) {
-        CiState::Failed => {
+    match run.verdict() {
+        Verdict::Failed | Verdict::Unreadable => {
             let jobs = fetch_jobs(api, slug, run.id).await?;
             view.failed_jobs = jobs.into_iter().filter(|j| j.conclusion().is_failure()).collect();
         }
-        CiState::Pending if diagnose => {
+        Verdict::Pending if diagnose => {
             let jobs = fetch_jobs(api, slug, run.id).await?;
             if jobs.iter().any(|j| j.run_status().is_queued()) {
                 view.waiting = diagnose_waiting(api, slug, &jobs).await;
@@ -102,19 +104,20 @@ fn current<'v, 'a>(views: &'v [RunView<'a>]) -> impl Iterator<Item = &'v RunView
 /// The verb of the next command to suggest: `logs` when something failed, `watch` while
 /// something runs, nothing when all is well. Superseded runs are not consulted.
 pub(crate) fn next_verb(views: &[RunView<'_>]) -> Option<&'static str> {
-    let states = || current(views).map(|v| ci_state(v.run));
-    if states().any(|s| s == CiState::Failed) {
+    let states = || current(views).map(|v| v.run.verdict());
+    if states().any(Verdict::fails) {
         Some("logs")
-    } else if states().any(|s| s == CiState::Pending) {
+    } else if states().any(|s| s == Verdict::Pending) {
         Some("watch")
     } else {
         None
     }
 }
 
-/// The exit code, through the taxonomy: a failed run is `CiFailed` (1), else an unfinished one
-/// is `CiPending` (8), else success. `skipped` and unrecognised conclusions block nothing, and
-/// neither does a superseded run.
+/// The exit code, through the taxonomy: a run whose [`Verdict`] fails is `CiFailed` (1), else an
+/// unfinished one is `CiPending` (8), else success. `skipped` and `neutral` block nothing, and
+/// neither does a superseded run. A run that finished with no conclusion, or one this build does
+/// not know, fails as it does under `run view --exit-status`, after a note on stderr naming it.
 ///
 /// `slug` is the repository the advice must name with `-R`, `None` when the advice needs none:
 /// [`super::advice_slug`], the same rule the `next:` line follows.
@@ -124,8 +127,11 @@ pub(crate) fn verdict(
     slug: Option<RepoSlug>,
 ) -> Result<()> {
     let failed: Vec<FailedRun> = current(views)
-        .filter(|v| ci_state(v.run) == CiState::Failed)
+        .filter(|v| v.run.verdict().fails())
         .map(|v| {
+            if v.run.verdict() == Verdict::Unreadable {
+                support::warn(&unreadable_note(v.run.id, &v.run.conclusion));
+            }
             FailedRun::new(
                 v.run.id,
                 workflow_file(&v.run.path),
@@ -140,7 +146,7 @@ pub(crate) fn verdict(
         return Err(Error::new(ErrorKind::CiFailed { slug, target, sha, failed }));
     }
     let pending: Vec<String> = current(views)
-        .filter(|v| ci_state(v.run) == CiState::Pending)
+        .filter(|v| v.run.verdict() == Verdict::Pending)
         .map(|v| workflow_file(&v.run.path).to_owned())
         .collect();
     if !pending.is_empty() {
@@ -184,14 +190,14 @@ fn short_ref(path: &str) -> &str {
 }
 
 /// The mark and colour for a state.
-fn mark(state: CiState) -> (&'static str, anstyle::Style) {
+fn mark(state: Verdict) -> (&'static str, anstyle::Style) {
     use anstyle::AnsiColor::{Green, Red, Yellow};
     let fg = |c: anstyle::AnsiColor| anstyle::Style::new().fg_color(Some(c.into()));
     match state {
-        CiState::Failed => ("✗", fg(Red)),
-        CiState::Pending => ("●", fg(Yellow)),
-        CiState::Passed => ("✓", fg(Green)),
-        CiState::Other => ("-", anstyle::Style::new()),
+        Verdict::Failed => ("✗", fg(Red)),
+        Verdict::Pending => ("●", fg(Yellow)),
+        Verdict::Passed => ("✓", fg(Green)),
+        Verdict::Unreadable => ("?", fg(Red)),
     }
 }
 
@@ -262,7 +268,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
 
     let mut out = String::new();
     for (v, row) in views.iter().zip(&rows) {
-        let (sym, style) = mark(ci_state(v.run));
+        let (sym, style) = mark(v.run.verdict());
         let line = format!(
             "{} {}  {}  {}  {}  {}",
             paint(term, style, sym),
@@ -275,7 +281,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
         out.push_str(line.trim_end());
         out.push('\n');
         for job in &v.failed_jobs {
-            let (sym, style) = mark(CiState::Failed);
+            let (sym, style) = mark(Verdict::Failed);
             let name = cell(term, anstyle::Style::new(), &job.name, job_width);
             out.push_str(&format!("    {} {name}  job {}\n", paint(term, style, sym), job.id));
         }

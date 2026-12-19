@@ -12,10 +12,10 @@ use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
-use super::target::{self, CiState, Resolved, ci_state};
+use super::target::{self, Resolved};
 use super::view::{self, RunView};
 use super::{LogsArgs, advice_slug, no_runs, select};
-use crate::args::ActionsOutcome;
+use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support;
@@ -84,7 +84,7 @@ pub(crate) async fn pick<'a>(
     let scope: Vec<&ActionWorkflowRun> = if all || job.is_some() {
         selected.to_vec()
     } else {
-        selected.iter().copied().filter(|r| ci_state(r) == CiState::Failed).collect()
+        selected.iter().copied().filter(|r| r.verdict().fails()).collect()
     };
     let jobs: Vec<Vec<ActionWorkflowJob>> =
         futures::stream::iter(scope.iter().map(|r| fetch_jobs(api, slug, r.id)))
@@ -119,10 +119,10 @@ fn describe(p: &Picked<'_>) -> String {
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
 fn nothing_to_print(resolved: &Resolved, selected: &[&ActionWorkflowRun], all: bool) -> String {
     let sha = resolved.sha.short();
-    let count = |s: CiState| selected.iter().filter(|r| ci_state(r) == s).count();
+    let count = |s: Verdict| selected.iter().filter(|r| r.verdict() == s).count();
     if all {
         format!("the runs for {sha} have no jobs yet")
-    } else if let Some(r) = selected.iter().find(|r| ci_state(r) == CiState::Failed) {
+    } else if let Some(r) = selected.iter().find(|r| r.verdict().fails()) {
         format!(
             "{} (run {}) concluded {} but no job in it failed; `gea run view {}` shows why",
             workflow_file(&r.path),
@@ -130,10 +130,10 @@ fn nothing_to_print(resolved: &Resolved, selected: &[&ActionWorkflowRun], all: b
             r.conclusion,
             r.id
         )
-    } else if count(CiState::Pending) > 0 {
+    } else if count(Verdict::Pending) > 0 {
         format!(
             "nothing has failed for {sha} yet; {} run(s) still running",
-            count(CiState::Pending)
+            count(Verdict::Pending)
         )
     } else {
         format!("no job failed for {sha}; --all prints every job")

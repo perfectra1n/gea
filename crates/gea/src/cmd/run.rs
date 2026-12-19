@@ -460,39 +460,33 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     exit_status(args.exit_status, slug, &run, &jobs)
 }
 
-/// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run that finished
-/// without passing as `gea ci` counts it (anything but `success`, `skipped` or `neutral`), naming
-/// the `jobs` that failed. `jobs` may be empty when the caller did not fetch them; the advice
-/// then names the run alone. A conclusion that is neither passing nor a failure (empty, or one
-/// this build does not know) fails too, after a note saying which, since a script asking
-/// "did it pass" must not hear yes for an answer nobody can read.
+/// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run whose
+/// [`Verdict`](crate::args::Verdict) fails, the rule `gea ci` exits by, naming the `jobs` that
+/// failed. `jobs` may be empty when the caller did not fetch them; the advice then names the run
+/// alone. An unreadable conclusion fails after [`unreadable_note`](crate::args::actions::unreadable_note).
 fn exit_status(
     wanted: bool,
     slug: &RepoSlug,
     run: &ActionWorkflowRun,
     jobs: &[ActionWorkflowJob],
 ) -> Result<()> {
-    // Passed as `gea ci` counts it: `success`, `skipped` or `neutral`, which block nothing.
-    let conclusion = run.conclusion();
-    if !wanted || (run.run_status().is_finished() && conclusion.is_passing()) {
+    use crate::args::Verdict;
+    if !wanted {
         return Ok(());
     }
-    if !run.run_status().is_finished() {
-        return Err(support::usage(format!(
-            "run {} has not finished yet (status {}); --exit-status reports a conclusion, so \
-             either wait for it with `gea run watch {} --exit-status` or drop the flag",
-            run.id, run.status, run.id
-        )));
-    }
-    if !conclusion.is_failure() {
-        let named = match run.conclusion.trim() {
-            "" => "no conclusion".to_owned(),
-            c => format!("the conclusion {c:?}"),
-        };
-        support::warn(&format!(
-            "note: run {} finished with {named}, which is not a pass (success, skipped or              neutral); --exit-status fails it",
-            run.id
-        ));
+    match run.verdict() {
+        Verdict::Passed => return Ok(()),
+        Verdict::Pending => {
+            return Err(support::usage(format!(
+                "run {} has not finished yet (status {}); --exit-status reports a conclusion, \
+                 so either wait for it with `gea run watch {} --exit-status` or drop the flag",
+                run.id, run.status, run.id
+            )));
+        }
+        Verdict::Unreadable => {
+            support::warn(&crate::args::actions::unreadable_note(run.id, &run.conclusion));
+        }
+        Verdict::Failed => {}
     }
     Err(Error::new(ErrorKind::RunFailed {
         slug: Some(slug.clone()),
@@ -1454,21 +1448,13 @@ mod tests {
         for conclusion in ["success", "skipped", "neutral"] {
             let run = ended(conclusion);
             assert!(exit_status(true, &slug, &run, &[]).is_ok(), "{conclusion}");
-            assert_ne!(
-                crate::cmd::ci::target::ci_state(&run),
-                crate::cmd::ci::target::CiState::Failed,
-                "{conclusion}"
-            );
+            assert_ne!(run.verdict(), crate::args::actions::Verdict::Failed, "{conclusion}");
         }
         for conclusion in ["failure", "cancelled", "timed_out"] {
             let run = ended(conclusion);
             let err = exit_status(true, &slug, &run, &[]).unwrap_err();
             assert_eq!(err.exit_code(), 1, "{conclusion}: {err}");
-            assert_eq!(
-                crate::cmd::ci::target::ci_state(&run),
-                crate::cmd::ci::target::CiState::Failed,
-                "{conclusion}"
-            );
+            assert_eq!(run.verdict(), crate::args::actions::Verdict::Failed, "{conclusion}");
         }
         // Bug this prevents: a finished run with no conclusion, or one this build does not
         // know, passing `--exit-status`, so a script's "did it pass" heard yes for an answer
@@ -1477,8 +1463,8 @@ mod tests {
             let err = exit_status(true, &slug, &ended(conclusion), &[]).unwrap_err();
             assert_eq!(err.exit_code(), 1, "{conclusion:?}: {err}");
             assert_ne!(
-                crate::cmd::ci::target::ci_state(&ended(conclusion)),
-                crate::cmd::ci::target::CiState::Passed,
+                ended(conclusion).verdict(),
+                crate::args::actions::Verdict::Passed,
                 "{conclusion:?}"
             );
         }

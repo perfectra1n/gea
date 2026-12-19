@@ -41,6 +41,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ActionWorkflowRun;
 
+use crate::args::ActionsOutcome;
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
@@ -48,7 +49,7 @@ use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
-use target::{CiState, Resolved, Target, ci_state, latest_per_workflow, sort_for_display};
+use target::{Resolved, Target, latest_per_workflow, sort_for_display};
 
 /// `gea ci --help`. Set on the `Porcelain::Ci` variant, because a variant's doc comment
 /// overrides a `long_about` on the struct it wraps.
@@ -69,10 +70,12 @@ marked superseded; it never changes the exit code).
 `gea ci [TARGET]` is `gea ci status [TARGET]`. A branch named like a subcommand needs
 the explicit form: `gea ci status logs`.
 
-Exit codes: 0 when every run passed (skipped counts as passed), 1 when a run failed,
-8 while a run has not finished. The same under --json. A commit with no runs at all is
-0 for `gea ci status` (an empty listing is not an error); to gate on CI, use
-`gea ci watch`, which exits 8 when no run appears within --appear-timeout.
+Exit codes: 0 when every run passed (success, skipped or neutral), 1 when a run failed
+or finished with no conclusion or one gea does not know (a note on stderr names it), 8
+while a run has not finished; `gea run view --exit-status` judges a run by the same
+rule. The same under --json. A commit with no runs at all is 0 for `gea ci status` (an
+empty listing is not an error); to gate on CI, use `gea ci watch`, which exits 8 when
+no run appears within --appear-timeout.
 
   gea ci                     # CI for the branch you are on
   gea ci 2626                # CI for pull request #2626
@@ -427,7 +430,7 @@ pub(crate) async fn rerun_failed(
     mut say: impl FnMut(&str),
 ) -> Result<usize> {
     let mut count = 0;
-    for run in selected.iter().filter(|r| ci_state(r) == CiState::Failed) {
+    for run in selected.iter().filter(|r| r.verdict().fails()) {
         request_rerun(api, slug, run.id, Rerun::Failed).await?;
         say(&format!("reran failed jobs of {} (run {})", workflow_file(&run.path), run.id));
         count += 1;

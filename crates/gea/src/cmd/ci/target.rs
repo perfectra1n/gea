@@ -439,36 +439,6 @@ async fn scan_runs_for_sha(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Resul
     Ok(RunScan { runs, capped: true })
 }
 
-/// Where a run stands, in the order `gea ci` lists runs: what needs attention first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum CiState {
-    /// Finished with `failure`, `cancelled` or `timed_out`.
-    Failed,
-    /// Not finished: queued, waiting or in progress.
-    Pending,
-    /// Finished with `success` — or `skipped` or `neutral`, which block nothing and so count
-    /// as passing.
-    Passed,
-    /// Finished with a conclusion this build does not recognise.
-    Other,
-}
-
-/// Classify one run. The exit-code mapping (`CiFailed`/`CiPending`) and the listing order both
-/// read this, so they cannot disagree about what "failed" means.
-pub(crate) fn ci_state(run: &ActionWorkflowRun) -> CiState {
-    if !run.run_status().is_finished() {
-        return CiState::Pending;
-    }
-    let conclusion = run.conclusion();
-    if conclusion.is_failure() {
-        CiState::Failed
-    } else if conclusion.is_passing() {
-        CiState::Passed
-    } else {
-        CiState::Other
-    }
-}
-
 /// The newest run of each workflow, failed first.
 ///
 /// One commit collects several runs of the same workflow — a re-push of the same SHA, a manual
@@ -477,7 +447,7 @@ pub(crate) fn ci_state(run: &ActionWorkflowRun) -> CiState {
 /// "Same workflow" is `(path, event)`, so a workflow that runs on both `push` and `pull_request`
 /// keeps one run of each; the highest id wins, ids being allocated in creation order.
 ///
-/// Ordered failed → pending → passed → other, then by workflow file, so the line a reader needs
+/// Ordered by [`Verdict`](crate::args::Verdict) (failed → unreadable → pending → passed), then by workflow file, so the line a reader needs
 /// is the first one.
 pub(crate) fn latest_per_workflow(runs: &[ActionWorkflowRun]) -> Vec<&ActionWorkflowRun> {
     let mut latest: Vec<&ActionWorkflowRun> = Vec::new();
@@ -496,8 +466,8 @@ pub(crate) fn latest_per_workflow(runs: &[ActionWorkflowRun]) -> Vec<&ActionWork
 /// ordering.
 pub(crate) fn sort_for_display(runs: &mut [&ActionWorkflowRun]) {
     runs.sort_by(|a, b| {
-        (ci_state(a), workflow_file(&a.path), &a.event, std::cmp::Reverse(a.id.get())).cmp(&(
-            ci_state(b),
+        (a.verdict(), workflow_file(&a.path), &a.event, std::cmp::Reverse(a.id.get())).cmp(&(
+            b.verdict(),
             workflow_file(&b.path),
             &b.event,
             std::cmp::Reverse(b.id.get()),
@@ -508,6 +478,7 @@ pub(crate) fn sort_for_display(runs: &mut [&ActionWorkflowRun]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
     use gitea_core::context::git::{FakeGit, GitOutput};
     use gitea_core::http::transport::Canned;
@@ -938,18 +909,18 @@ mod tests {
             run(16, "aa.yml@refs/heads/main", "push", "completed", "neutral"),
             run(17, "ab.yml@refs/heads/main", "push", "completed", "stale"),
         ];
-        let got: Vec<(i64, CiState)> =
-            latest_per_workflow(&runs).iter().map(|r| (r.id.get(), ci_state(r))).collect();
+        let got: Vec<(i64, Verdict)> =
+            latest_per_workflow(&runs).iter().map(|r| (r.id.get(), r.verdict())).collect();
         assert_eq!(
             got,
             [
-                (13, CiState::Failed),  // ci.yml, pull_request: a different workflow key
-                (11, CiState::Failed),  // release.yml
-                (12, CiState::Pending), // lint.yml
-                (16, CiState::Passed),  // aa.yml: neutral counts as passing
-                (14, CiState::Passed),  // ci.yml push: superseded run 10 is gone
-                (15, CiState::Passed),  // skipped counts as passing
-                (17, CiState::Other),
+                (13, Verdict::Failed),     // ci.yml, pull_request: a different workflow key
+                (11, Verdict::Failed),     // release.yml
+                (17, Verdict::Unreadable), // ab.yml: fails, after the failures
+                (12, Verdict::Pending),    // lint.yml
+                (16, Verdict::Passed),     // aa.yml: neutral counts as passing
+                (14, Verdict::Passed),     // ci.yml push: superseded run 10 is gone
+                (15, Verdict::Passed),     // skipped counts as passing
             ]
         );
     }

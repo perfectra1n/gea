@@ -23,7 +23,7 @@ pub mod vocab;
 pub mod when;
 pub mod yes;
 
-pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
+pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter, Verdict};
 pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
 pub use refusal::{Refusal, refusing};

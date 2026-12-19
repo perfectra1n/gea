@@ -18,10 +18,12 @@ marked superseded; it never changes the exit code).
 `gea ci [TARGET]` is `gea ci status [TARGET]`. A branch named like a subcommand needs
 the explicit form: `gea ci status logs`.
 
-Exit codes: 0 when every run passed (skipped counts as passed), 1 when a run failed,
-8 while a run has not finished. The same under --json. A commit with no runs at all is
-0 for `gea ci status` (an empty listing is not an error); to gate on CI, use
-`gea ci watch`, which exits 8 when no run appears within --appear-timeout.
+Exit codes: 0 when every run passed (success, skipped or neutral), 1 when a run failed
+or finished with no conclusion or one gea does not know (a note on stderr names it), 8
+while a run has not finished; `gea run view --exit-status` judges a run by the same
+rule. The same under --json. A commit with no runs at all is 0 for `gea ci status` (an
+empty listing is not an error); to gate on CI, use `gea ci watch`, which exits 8 when
+no run appears within --appear-timeout.
 
   gea ci                     # CI for the branch you are on
   gea ci 2626                # CI for pull request #2626

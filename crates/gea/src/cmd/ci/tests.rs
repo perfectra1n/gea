@@ -885,3 +885,20 @@ fn run_ids_are_what_the_rerun_route_takes() {
     assert_eq!(r.id, RunId::new(6442));
     assert_ne!(r.run_number, 6442);
 }
+
+/// Bug this prevents: `gea ci` exiting 0 for a run that finished with no conclusion or one this
+/// build does not know, while `gea run view --exit-status` fails the same run. Both read one
+/// verdict, so a script's "did it pass" gets the same answer from either.
+#[test]
+fn an_unreadable_conclusion_fails_as_run_exit_status_does() {
+    for conclusion in ["", "stale", "action_required"] {
+        let runs =
+            [run(1, "ci.yml", "completed", "success"), run(2, "odd.yml", "completed", conclusion)];
+        let views: Vec<RunView<'_>> = runs.iter().map(RunView::bare).collect();
+        let err = view::verdict(&resolved(None), &views, None).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{conclusion:?}: {err}");
+        let ErrorKind::CiFailed { failed, .. } = err.kind() else { panic!("{err:?}") };
+        assert_eq!(failed.iter().map(|f| f.id.get()).collect::<Vec<_>>(), [2], "{conclusion:?}");
+        assert_eq!(view::next_verb(&views), Some("logs"), "{conclusion:?}");
+    }
+}
