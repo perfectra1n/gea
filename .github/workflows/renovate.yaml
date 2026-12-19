@@ -74,7 +74,10 @@ jobs:
           # The config file already exists, so there is nothing to onboard.
           RENOVATE_ONBOARDING: "false"
           RENOVATE_REQUIRE_CONFIG: required
-          # Commit through the API so commits show as verified.
+          # Commit through GitHub's API rather than git push. GitHub only marks these
+          # commits verified for an app token, not a personal one, so if branch
+          # protection ever requires signed commits, switch RENOVATE_TOKEN to a
+          # GitHub App token.
           RENOVATE_PLATFORM_COMMIT: enabled
           RENOVATE_DRY_RUN: ${{ inputs.dry-run && 'lookup' || '' }}
           LOG_LEVEL: ${{ inputs.log-level || 'info' }}

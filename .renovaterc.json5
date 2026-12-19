@@ -20,6 +20,16 @@
   // waits for it.
   automergeType: "pr",
 
+  // Lock file maintenance gets its own branch and schedule in Renovate, so it cannot
+  // join the weekly Cargo group; it runs on the same day instead. It rewrites
+  // Cargo.lock, which changes the shipped binary.
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["on monday"],
+    semanticCommitType: "fix",
+    semanticCommitScope: "deps",
+  },
+
   customManagers: [
     {
       // rust-toolchain.toml has no native Renovate manager, and `.mise/config.toml`
@@ -39,24 +49,36 @@
   ],
 
   packageRules: [
+    // How Renovate's commits meet release-please. release-please opens a release for
+    // any visible changelog type, and treats a `!` as a breaking change. The rules
+    // below make only updates that change the shipped binary releasable, and never
+    // mark a dependency bump as breaking for gea's own users. (`chore` is hidden in
+    // release-please-config.json, so a `chore` commit never cuts a release.)
     {
-      // The preset commits patch and digest bumps as `fix` and minors as `feat`, and
-      // release-please treats both as releasable. Only dependencies compiled into the
-      // shipped binary should cut a release; everything else (CI actions, mise tools,
-      // the Renovate runner) is a chore.
-      description: "Only bumps that change the shipped binary are releasable",
-      matchManagers: ["github-actions", "mise", "custom.regex"],
+      description: "Updates outside the shipped binary are chores: CI actions, tools, the Renovate runner, this config's preset",
+      matchManagers: ["github-actions", "mise", "custom.regex", "renovate-config"],
       semanticCommitType: "chore",
+    },
+    {
+      // The compiler and the C toolchain the dist build drives do change the shipped
+      // binary, even though they arrive through mise and the rust-toolchain.toml
+      // custom manager. Listed after the chore rule so they win.
+      description: "The Rust toolchain and the dist cmake change the shipped binary",
+      matchDepNames: ["rust", "aqua:Kitware/CMake"],
+      semanticCommitType: "fix",
+      semanticCommitScope: "toolchain",
     },
     {
       description: "Cargo dependencies change the shipped binary: one weekly release-worthy batch",
       matchManagers: ["cargo"],
-      matchUpdateTypes: ["minor", "patch", "lockFileMaintenance"],
+      matchUpdateTypes: ["minor", "patch"],
       groupName: "Cargo dependencies",
       groupSlug: "cargo-deps",
       semanticCommitType: "fix",
       semanticCommitScope: "deps",
-      schedule: ["before 6am on monday"],
+      // The whole day, not the preset's usual early-morning window: the workflow runs
+      // every six hours, so a whole day gives four chances instead of one.
+      schedule: ["on monday"],
     },
     {
       // Renovate releases several times a day; pinning its version exactly would
@@ -65,7 +87,15 @@
       matchPackageNames: ["renovatebot/github-action", "ghcr.io/renovatebot/renovate", "renovate"],
       groupName: "Renovate",
       groupSlug: "renovate",
-      schedule: ["before 6am on monday"],
+      schedule: ["on monday"],
+    },
+    {
+      // The preset prefixes every major update, and every 0.x minor, with `!`, which
+      // release-please reads as a breaking change in gea. A dependency's major version
+      // says nothing about gea's own interface, so no Renovate commit carries `!`.
+      description: "A dependency's breaking change is not gea's",
+      matchUpdateTypes: ["major", "minor", "patch", "digest", "pin", "pinDigest", "lockFileMaintenance"],
+      commitMessagePrefix: "{{semanticCommitType}}({{semanticCommitScope}}):",
     },
     {
       description: "Auto-merge non-major updates, but only after every CI check passes",
