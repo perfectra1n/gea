@@ -102,6 +102,12 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
     },
     EDITOR,
     SELECT,
+    Flag {
+        id: "follow",
+        spelled: "--follow",
+        why: "it waits on a run the dry run does not change, for as long as the run lasts",
+        elsewhere: &[],
+    },
 ];
 
 /// `--select`, refused by a dry run and by `--no-input` alike: it asks which row to act on.
@@ -538,6 +544,11 @@ mod tests {
         assert!(e.to_string().contains("--web"), "{e}");
 
         check_argv(&["gea", "issue", "close", "4", "--dry-run"]).expect("an API write is fine");
+
+        // Following is waiting, which a dry run cannot preview.
+        let e = check_argv(&["gea", "run", "logs", "1", "--follow", "--dry-run"]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--follow"), "{e}");
         check_argv(&["gea", "pr", "view", "1", "--dry-run"]).expect("so is a read");
     }
 
@@ -549,8 +560,12 @@ mod tests {
         let mut leaves = Vec::new();
         collect_commands(&crate::cli::command(), String::new(), &mut leaves);
         // A word a leaf's help for each flag contains when it has the meaning refused.
-        const MEANINGS: &[(&str, &str)] =
-            &[("web", "browser"), ("editor", "the editor"), ("select", "Pick one")];
+        const MEANINGS: &[(&str, &str)] = &[
+            ("web", "browser"),
+            ("editor", "the editor"),
+            ("select", "Pick one"),
+            ("follow", "Follow"),
+        ];
         for flag in DRY_RUN_REFUSED_FLAGS {
             let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);
             let meaning = meaning.unwrap_or_else(|| panic!("no meaning recorded for {}", flag.id));

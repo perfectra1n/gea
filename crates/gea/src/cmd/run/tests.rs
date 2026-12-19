@@ -235,7 +235,7 @@ fn the_watch_interval_cannot_be_zero() {
     );
     let m = Harness::try_parse_from(["gea", "watch", "1"]).unwrap();
     let Cmd::Watch(w) = m.command else { panic!("watch") };
-    assert_eq!(w.interval, 3);
+    assert_eq!(w.interval.get(), std::time::Duration::from_secs(3));
 }
 
 /// Bug this prevents: `run view` growing a second round trip for the jobs it was always going
@@ -323,8 +323,8 @@ async fn a_run_url_on_another_instance_sends_nothing() {
     let yes = YesArg { yes: true };
     usage(delete_runs(&api, &here(), std::slice::from_ref(&r), yes, |_| {}).await.unwrap_err());
     for failed in [false, true] {
-        let args = RerunArgs { run: r.clone(), failed, job: None };
-        usage(rerun_run(&api, &here(), &args).await.unwrap_err());
+        let args = RerunArgs { run: Some(r.clone()), failed, job: None };
+        usage(rerun_run(&api, &here(), &r, &args).await.unwrap_err());
     }
     usage(chosen_job(&here(), &jobs_6442(), &r, None).unwrap_err());
     assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
@@ -473,8 +473,9 @@ async fn delete_never_falls_back_from_a_missing_id_to_a_run_number() {
 async fn rerun_never_falls_back_from_a_missing_id_to_a_run_number() {
     let fake = id_6442_gone_but_numbered_6442_exists();
     for failed in [false, true] {
-        let args = RerunArgs { run: RunRef::Bare(RunId::new(6442)), failed, job: None };
-        let err = rerun_run(&api_for(fake.clone()), &here(), &args).await.unwrap_err();
+        let given = RunRef::Bare(RunId::new(6442));
+        let args = RerunArgs { run: Some(given.clone()), failed, job: None };
+        let err = rerun_run(&api_for(fake.clone()), &here(), &given, &args).await.unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err:?}");
     }
     assert_read_only(&fake);
@@ -507,11 +508,10 @@ fn run_positionals_take_ids_numbers_and_urls() {
     }
     let m = Harness::try_parse_from(["gea", "view", "#3623", "--log", "-j", "lint"]).unwrap();
     let Cmd::View(v) = m.command else { panic!("view") };
-    assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
+    assert_eq!(v.run, Some(RunRef::Number(RunNumber::new(3623))));
     assert_eq!(v.job, Some(JobRef::Name("lint".into())));
-    for sub in ["view", "rerun", "delete", "logs", "watch", "jobs", "artifacts"] {
-        let ok =
-            Harness::try_parse_from(["gea", sub, "https://git.example.org/o/r/actions/runs/7"]);
+    for sub in ["view", "rerun", "cancel", "delete", "logs", "watch", "jobs", "artifacts"] {
+        let ok = Harness::try_parse_from(["gea", sub, "https://h/o/r/actions/runs/7"]);
         assert!(ok.is_ok(), "{sub}");
         let Err(err) = Harness::try_parse_from(["gea", sub, "run-seven"]) else {
             panic!("{sub} accepted a non-run")
@@ -689,7 +689,6 @@ fn run_list_output_goldens() {
     insta::assert_snapshot!(report);
 }
 
-
 /// Bug this prevents: `gea --host other.example run view 6442 -R o/r --exit-status` advising
 /// `gea run view 6442 -R o/r --log-failed`, which reaches the default host. The advice names
 /// the host the run is on, as saved.
@@ -707,7 +706,6 @@ fn a_failed_run_advises_its_own_host() {
     assert!(out.contains(&format!("gea run view 6442{scope} --log-failed")), "{out}");
     assert!(out.contains(&format!("gea run logs 6442{scope}")), "{out}");
 }
-
 
 /// Bug this prevents: a hint whose flag value starts with `-` (`--head -x`) or holds a blank
 /// pasting as something else. Built with `flag_value`, each pastes back to the value given.
@@ -744,4 +742,49 @@ fn a_run_path_splits_at_the_ref_not_the_first_at() {
     assert_eq!(parts("ci.yml@"), ("ci.yml", None));
     assert_eq!(parts("@main"), ("@main", None));
     assert_eq!(workflow_file("deploy@prod.yml@main"), "deploy@prod.yml");
+}
+
+/// `run view --no-jobs` is the run alone: one request, and no job rows.
+#[test]
+fn view_no_jobs_sends_one_request() {
+    use crate::cmd::support::testing as t;
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/actions/runs/7",
+        Canned::json(
+            200,
+            r#"{"id":7,"status":"completed","conclusion":"success","display_title":"CI"}"#,
+        ),
+    ));
+    let (result, out) = t::run_captured(
+        &["run", "view", "7", "--no-jobs", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    assert!(out.contains("CI") && !out.contains("job "), "{out}");
+    assert_eq!(t::requests(&fake), ["GET /api/v1/repos/o/r/actions/runs/7"]);
+}
+
+/// A run title is text whoever pushed the commit chose: it reaches the terminal defanged.
+#[test]
+fn view_defangs_what_the_server_sent() {
+    use crate::cmd::support::testing as t;
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/actions/runs/7",
+        Canned::json(
+            200,
+            r#"{"id":7,"status":"completed","display_title":"\u001b]0;owned\u0007"}"#,
+        ),
+    ));
+    let (result, out) = t::run_captured(
+        &["run", "view", "7", "--no-jobs", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    assert!(!out.contains('\x1b') && out.contains("^[]0;owned^G"), "{out:?}");
 }

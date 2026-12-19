@@ -189,7 +189,7 @@ fn json_fields_are_the_run_table_for_status_only() {
     assert!(matches!(fields_for(None), FieldTable::Op("GetWorkflowRun")));
     let status = Cmd::Status(StatusArgs::default());
     assert!(matches!(fields_for(Some(&status)), FieldTable::Op("GetWorkflowRun")));
-    for cmd in [Cmd::Logs(LogsArgs::default()), Cmd::Rerun(RerunArgs::default())] {
+    for cmd in [Cmd::Logs(Box::default()), Cmd::Rerun(RerunArgs::default())] {
         assert!(matches!(fields_for(Some(&cmd)), FieldTable::None(_) | FieldTable::Prose(_)));
         let err = Emit::prepare(&testing::json_globals(""), fields_for(Some(&cmd))).err();
         assert_eq!(err.map(|e| e.exit_code()), Some(2));

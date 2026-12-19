@@ -4,17 +4,20 @@ use std::ops::ControlFlow;
 
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::Result;
+use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
+use super::follow::{Followed, Tail, follow_jobs};
+use super::log_shape::{failed_steps, for_terminal, shape};
+use super::pick::{Pickable, run_or_pick};
 use super::rerun::chosen_job;
 use super::run_ref::{Fallback, RunRef, resolve_run};
 use super::*;
 use crate::args::ActionsOutcome;
 use crate::cmd::support;
-use crate::cmd::support::Emit;
+use crate::cmd::support::{Emit, Ticker, Timeout};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -27,9 +30,73 @@ pub(super) async fn logs(
 ) -> Result<()> {
     let here = here(rt, globals)?;
     let slug = &here.slug;
-    let (run, jobs) = fetch_view(api, here, &args.run).await?;
-    let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-    print_logs(emit, api, slug, run.id, &jobs, only, args.failed).await
+    let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
+    let (run, jobs) = fetch_view(api, here, &given).await?;
+    let only = chosen_job(here, &jobs, &given, args.job.as_ref())?;
+    if args.follow {
+        return follow(emit, api, slug, &run, &jobs, only, args).await;
+    }
+    let pick = Pick { only, failed: args.failed, shape: args.shape };
+    print_logs(emit, api, slug, run.id, &jobs, &pick).await
+}
+
+/// `run logs --follow`: every job (or `--job`'s), tailed in job order until each finishes.
+async fn follow(
+    emit: &mut Emit,
+    api: &Api,
+    slug: &RepoSlug,
+    run: &ActionWorkflowRun,
+    jobs: &[ActionWorkflowJob],
+    only: Option<JobId>,
+    args: &LogsArgs,
+) -> Result<()> {
+    let followed: Vec<ActionWorkflowJob> =
+        jobs.iter().filter(|j| only.is_none_or(|id| j.id == id)).cloned().collect();
+    if followed.is_empty() {
+        return Err(support::usage(format!(
+            "run {} has no jobs yet; follow it with `gea run watch {}`",
+            run.id, run.id
+        )));
+    }
+    let timeout = args.timeout.unwrap_or(Timeout::NEVER);
+    let mut ticker = Ticker::start(args.interval, timeout)?;
+    let tail = Tail { api, slug, run: run.id, stamps: args.shape.timestamps };
+    let term = *emit.term();
+    let followed = follow_jobs(
+        &tail,
+        &followed,
+        &mut ticker,
+        &mut |text| emit.text(&for_terminal(&term, text)),
+        &|line| support::note(&term, line),
+    )
+    .await?;
+    match followed {
+        Followed::Done => Ok(()),
+        Followed::TimedOut => Err(Error::new(ErrorKind::StillPending {
+            what: format!("run {}", run.id),
+            waited: ticker.waited(),
+            resume: {
+                let words = format!("run logs {} --follow", run.id);
+                let cmd = gitea_core::error::render::command_with(&words, &[], None, Some(slug))
+                    .flag_value("--timeout", &timeout.to_string());
+                match only {
+                    Some(j) => cmd.flag_value("--job", &j.to_string()),
+                    None => cmd,
+                }
+            },
+        })),
+    }
+}
+
+/// Which jobs' logs to print, and how.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Pick {
+    /// Only this job (`--job`, or a pasted job URL).
+    pub only: Option<JobId>,
+    /// Only the jobs that failed, and of each, the failed steps' lines (`--failed`,
+    /// `--log-failed`).
+    pub failed: bool,
+    pub shape: LogShape,
 }
 
 /// Concatenate the per-job plaintext logs.
@@ -43,12 +110,11 @@ pub(crate) async fn print_logs(
     slug: &RepoSlug,
     run: RunId,
     jobs: &[ActionWorkflowJob],
-    only: Option<JobId>,
-    failed_only: bool,
+    pick: &Pick,
 ) -> Result<()> {
-    let wanted = logged_jobs(jobs, only, failed_only);
+    let wanted = logged_jobs(jobs, pick.only, pick.failed);
     if wanted.is_empty() {
-        let why = match (only, failed_only) {
+        let why = match (pick.only, pick.failed) {
             (Some(id), true) => format!("job {id} did not fail"),
             (Some(id), false) => format!("this run has no job {id}"),
             (None, true) => "no job in this run failed".to_owned(),
@@ -63,15 +129,36 @@ pub(crate) async fn print_logs(
     }
 
     let logs = fetch_logs(api, slug, &wanted).await?;
+    let term = *emit.term();
+    let shaped: Vec<String> = wanted
+        .iter()
+        .zip(&logs)
+        .map(|(job, text)| {
+            // `--job` asked for one job, so it is printed whole.
+            let steps = if pick.failed && pick.only.is_none() {
+                let (windows, names) = failed_steps(job);
+                if !names.is_empty() {
+                    support::note(
+                        &term,
+                        &format!("{}: failed steps: {}", job.name, names.join(", ")),
+                    );
+                }
+                windows
+            } else {
+                Vec::new()
+            };
+            shape(text, &pick.shape, &steps)
+        })
+        .collect();
 
     // A header per job, because a concatenation with no separators is unreadable once a run has
     // three jobs — and none for a run of one job, where it would only be noise above the log.
     let headed = jobs.len() > 1;
     let sections = wanted
         .iter()
-        .zip(&logs)
+        .zip(&shaped)
         .map(|(job, text)| (headed.then(|| job_header(job)), text.as_str()));
-    emit.text(&concat_logs(sections))
+    emit.text(&for_terminal(&term, &concat_logs(sections)))
 }
 
 /// The jobs whose logs `run logs` prints: `only` that one, and with `failed_only` just the ones
@@ -206,10 +293,15 @@ pub(crate) async fn fetch_logs(
 /// One job's log as text, decoded lossily: a log can carry any bytes a step printed, and failing
 /// the whole command over one of them would be worse than a replacement character.
 pub(crate) async fn job_log(api: &Api, slug: &RepoSlug, job: JobId) -> Result<String> {
+    Ok(String::from_utf8_lossy(&job_log_bytes(api, slug, job).await?).into_owned())
+}
+
+/// One job's log as the server sent it, for [`super::follow`], which compares snapshots by byte.
+pub(crate) async fn job_log_bytes(api: &Api, slug: &RepoSlug, job: JobId) -> Result<Vec<u8>> {
     let (_, mut body) = api.job().logs(&slug.owner, &slug.name, int(job.get())?).await?;
     let mut buf = Vec::new();
     while let Some(chunk) = body.next().await {
         buf.extend_from_slice(&chunk?);
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }

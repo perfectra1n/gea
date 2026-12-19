@@ -159,10 +159,7 @@ pub(super) async fn list(
         t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
         for r in runs {
             t.row([
-                support::render::state_cell(
-                    &drawn,
-                    defang_line(outcome(&r.status, &r.conclusion)),
-                ),
+                support::render::state_cell(&drawn, defang_line(outcome(&r.status, &r.conclusion))),
                 defang_line(&r.display_title),
                 defang_line(workflow_file(&r.path)),
                 defang_line(&r.head_branch),

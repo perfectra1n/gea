@@ -6,6 +6,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::ActionWorkflowJob;
 
+use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 use super::*;
 use crate::cmd::support;
@@ -19,7 +20,9 @@ pub(super) async fn rerun(
     args: &RerunArgs,
 ) -> Result<()> {
     let here = here(rt, globals)?;
-    let (run, what) = rerun_run(api, here, args).await?;
+    let slug = &here.slug;
+    let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
+    let (run, what) = rerun_run(api, here, &given, args).await?;
     let watch = here.command(&format!("run watch {run}"));
     support::note(rt.term(), &format!("requested a rerun of {what}; follow it with `{watch}`"));
     Ok(())
@@ -33,14 +36,15 @@ pub(super) async fn rerun(
 pub(super) async fn rerun_run(
     api: &Api,
     here: &RepoContext,
+    given: &RunRef,
     args: &RerunArgs,
 ) -> Result<(RunId, String)> {
     let slug = &here.slug;
-    let run = resolve_run(api, here, &args.run, Fallback::Never).await?;
+    let run = resolve_run(api, here, given, Fallback::Never).await?;
     // `--failed` is explicit, so it outranks a job URL; `--job` cannot be combined with it.
-    let job = if !args.failed && (args.job.is_some() || args.run.url_job(&here.host)?.is_some()) {
+    let job = if !args.failed && (args.job.is_some() || given.url_job(&here.host)?.is_some()) {
         let jobs = fetch_jobs(api, slug, run.id).await?;
-        chosen_job(here, &jobs, &args.run, args.job.as_ref())?
+        chosen_job(here, &jobs, given, args.job.as_ref())?
     } else {
         None
     };

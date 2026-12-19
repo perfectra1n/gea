@@ -57,10 +57,17 @@
 //! substring. An ambiguous name is refused with the candidates listed, never guessed. See
 //! `run_ref.rs` for both.
 //!
-//! # No `run cancel`
+//! # Cancelling
 //!
-//! Gitea 1.27's API has no route that cancels a run; only the web UI can. The command is absent
-//! rather than present-and-failing, and `gea run view --web` opens the page that has the button.
+//! `run cancel` asks the runner to stop the run (`POST …/cancel`), and `--hard` marks it
+//! cancelled at once (`POST …/force-cancel`) for a runner that went away and will never answer.
+//! A run that already finished is refused before either is sent.
+//!
+//! # Following, and a run picked rather than typed
+//!
+//! `run logs --follow` prints a running job's log as it grows, through the one log-tail loop in
+//! [`follow`] that `workflow run --follow` uses too. Every verb but `delete` takes its RUN as
+//! optional: on a terminal, leaving it out offers the newest runs to pick from ([`pick`]).
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::context::RepoContext;
@@ -74,13 +81,18 @@ use crate::cmd::run_ref::{JobRef, RunRef};
 
 use crate::args::{RevArg, RunStatusFilter, TimeBound, UserArg, YesArg};
 use crate::cmd::support;
-use crate::cmd::support::{Emit, FieldTable, Prepared};
+use crate::cmd::support::{Emit, FieldTable, Interval, Prepared, Timeout};
+pub(crate) use log_shape::LogShape;
 
 mod artifacts;
+mod cancel;
 mod delete;
+pub(crate) mod follow;
 mod jobs;
 mod list;
+pub(crate) mod log_shape;
 mod logs;
+pub(crate) mod pick;
 mod render;
 mod rerun;
 pub(crate) mod run_ref;
@@ -92,11 +104,12 @@ mod watch;
 mod tests;
 
 use artifacts::artifacts;
+use cancel::cancel;
 use delete::delete;
 use jobs::jobs;
 use list::list;
 use logs::logs;
-pub(crate) use logs::{concat_logs, fetch_jobs, fetch_logs, fetch_view, print_logs};
+pub(crate) use logs::{Pick, concat_logs, fetch_jobs, fetch_logs, fetch_view, print_logs};
 pub(crate) use render::{
     WorkflowPath, duration, labels, outcome, warn_if_actions_disabled, workflow_file,
 };
@@ -137,6 +150,8 @@ pub enum Cmd {
     View(ViewArgs),
     /// Run a finished run again, or only its failed jobs, or one job
     Rerun(RerunArgs),
+    /// Cancel a run that has not finished
+    Cancel(CancelArgs),
     /// Delete a finished run
     Delete(DeleteArgs),
     /// Print the logs of a run's jobs
@@ -184,8 +199,8 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
     /// Print the run's logs instead of its summary
     #[arg(long)]
     pub log: bool,
@@ -201,18 +216,23 @@ pub struct ViewArgs {
     /// Open the run in a browser instead
     #[arg(short = 'w', long)]
     pub web: bool,
+    /// Show the run alone: no job rows, and one request instead of two
+    #[arg(long = "no-jobs", conflicts_with_all = ["log", "log_failed", "job"])]
+    pub no_jobs: bool,
+    #[command(flatten)]
+    pub shape: LogShape,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct OneArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct RerunArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
     /// Only the jobs that failed, and the jobs that depend on them
     #[arg(long, conflicts_with = "job")]
     pub failed: bool,
@@ -220,6 +240,15 @@ pub struct RerunArgs {
     /// of it)
     #[arg(short = 'j', long, value_name = "JOB")]
     pub job: Option<JobRef>,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct CancelArgs {
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
+    /// Mark the run cancelled at once, without waiting for its runner to acknowledge
+    #[arg(long)]
+    pub hard: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -232,24 +261,41 @@ pub struct DeleteArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct LogsArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
     /// Only this job: its id, or its name (an unambiguous part of it)
     #[arg(short = 'j', long, value_name = "JOB")]
     pub job: Option<JobRef>,
-    /// Only the logs of jobs that failed
+    /// Only the jobs that failed, and of each only the steps that failed
     #[arg(long)]
     pub failed: bool,
+    #[command(flatten)]
+    pub shape: LogShape,
+    /// Follow the logs: wait for the jobs to start, and print new lines until they finish
+    #[arg(short = 'f', long = "follow", conflicts_with_all = ["failed", "tail"])]
+    pub follow: bool,
+    /// How long to wait between polls while following (`5`, `5s`, `1m`)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "3", requires = "follow")]
+    pub interval: Interval,
+    /// Stop following after this long, exiting 8 (`10m`, `1h`; `0` waits for ever)
+    #[arg(long, value_name = "DURATION", requires = "follow")]
+    pub timeout: Option<Timeout>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct WatchArgs {
-    /// The run: an id (6442), a run number (#3623), or the run's URL
-    pub run: RunRef,
-    /// Seconds between polls
-    #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 3,
-          value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub interval: u64,
+    /// The run: an id (6442), a run number (#3623), or the run's URL; omit to pick one
+    pub run: Option<RunRef>,
+    /// How long to wait between polls (`5`, `5s`, `1m`)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "3")]
+    pub interval: Interval,
+    /// Stop waiting after this long, exiting 8 (`10m`, `1h`; `0` waits for ever)
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<Timeout>,
+    /// Refuse, exiting 1, unless the run is of this commit: a SHA, short or whole, or a revision
+    /// such as `HEAD`
+    #[arg(long = "expect-head", value_name = "REV")]
+    pub expect_head: Option<RevArg>,
     /// Exit non-zero unless the run passed (success, skipped or neutral)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
@@ -289,6 +335,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view(rt, emit, globals, &api, a).await,
             Cmd::Rerun(a) => rerun(rt, globals, &api, a).await,
+            Cmd::Cancel(a) => cancel(rt, emit, globals, &api, a).await,
             Cmd::Delete(a) => delete(rt, globals, &api, a).await,
             Cmd::Logs(a) => logs(rt, emit, globals, &api, a).await,
             Cmd::Watch(a) => watch(rt, globals, &api, a).await,
@@ -302,7 +349,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// Which generated field table `--json` validates against, per subcommand.
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => RUN_FIELDS,
+        Cmd::List(_) | Cmd::Cancel(_) => RUN_FIELDS,
         // `--log` turns the command into a text pump, which no output flag can apply to: refused
         // before the logs are downloaded rather than after.
         Cmd::View(a) if a.log || a.log_failed => FieldTable::Prose(LOGS_ARE_TEXT),
