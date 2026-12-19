@@ -1258,7 +1258,7 @@ fn size(bytes: i64) -> String {
 }
 
 fn open_url(rt: &Runtime, url: &str) -> Result<()> {
-    crate::cmd::browse::open_or_print(rt, url, false)
+    crate::cmd::browse::open(rt, url)
 }
 
 #[cfg(test)]
