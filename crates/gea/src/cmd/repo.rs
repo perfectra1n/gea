@@ -40,6 +40,7 @@ use gitea_core::context::git::GitCtx;
 use gitea_core::types::RepoSlug;
 
 use crate::args::{DefaultOwner, RepoArg};
+use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -78,20 +79,65 @@ pub enum Cmd {
     SetDefault(set_default::Args),
 }
 
+impl Cmd {
+    /// What the verb's `--json` selects from, answered before anything is built.
+    fn fields(&self) -> FieldTable {
+        match self {
+            Self::Create(_) | Self::Fork(_) | Self::View(_) | Self::List(_) | Self::Edit(_) => {
+                FieldTable::Model(gitea_client::fields::FIELDS_REPOSITORY)
+            }
+            // Notes on stderr, a URL or a slug: these have never read the output flags.
+            Self::Clone(_)
+            | Self::Delete(_)
+            | Self::Rename(_)
+            | Self::Archive(_)
+            | Self::Unarchive(_)
+            | Self::Sync(_)
+            | Self::SetDefault(_) => FieldTable::Ignored,
+        }
+    }
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before the runtime, so a bad `--json` or `--jq` is a usage error rather than a
+    // configuration complaint, and bare `--json` needs neither token nor network.
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
+        return Ok(());
+    };
+    // The checks below read only the command line, and run before the runtime exists.
     match &args.command {
-        Cmd::Create(a) => create::run(globals, a),
-        Cmd::Clone(a) => clone::run(globals, a),
-        Cmd::Fork(a) => fork::run(globals, a),
-        Cmd::View(a) => view::run(globals, a),
-        Cmd::List(a) => list::run(globals, a),
-        Cmd::Delete(a) => archive::run_delete(globals, a),
-        Cmd::Rename(a) => edit::run_rename(globals, a),
-        Cmd::Edit(a) => edit::run(globals, a),
-        Cmd::Archive(a) => archive::run(globals, a, true),
-        Cmd::Unarchive(a) => archive::run(globals, a, false),
-        Cmd::Sync(a) => sync::run(globals, a),
-        Cmd::SetDefault(a) => set_default::run(globals, a),
+        Cmd::Create(a) => in_runtime(globals, emit, async |rt, out| create::run(rt, a, out).await),
+        Cmd::Clone(a) => in_runtime(globals, emit, async |rt, _| clone::run(rt, a).await),
+        Cmd::Fork(a) => {
+            in_runtime(globals, emit, async |rt, out| fork::run(rt, globals, a, out).await)
+        }
+        Cmd::View(a) => {
+            in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)
+        }
+        Cmd::List(a) => {
+            in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
+        }
+        Cmd::Delete(a) => {
+            in_runtime(globals, emit, async |rt, _| archive::run_delete(rt, globals, a).await)
+        }
+        Cmd::Rename(a) => {
+            let target = edit::rename_target(a)?;
+            in_runtime(globals, emit, async |rt, _| edit::run_rename(rt, globals, target).await)
+        }
+        Cmd::Edit(a) => {
+            let body = edit::build(a)?;
+            in_runtime(globals, emit, async |rt, out| edit::run(rt, globals, a, &body, out).await)
+        }
+        Cmd::Archive(a) => {
+            in_runtime(globals, emit, async |rt, _| archive::run(rt, globals, a, true).await)
+        }
+        Cmd::Unarchive(a) => {
+            in_runtime(globals, emit, async |rt, _| archive::run(rt, globals, a, false).await)
+        }
+        Cmd::Sync(a) => in_runtime(globals, emit, async |rt, _| sync::run(rt, globals, a).await),
+        Cmd::SetDefault(a) => {
+            in_runtime(globals, emit, async |rt, _| set_default::run(rt, globals, a).await)
+        }
     }
 }
 
