@@ -258,7 +258,9 @@ pub fn resolve_repo(
                          one of them"
                     ))));
                 }
-                hosts.lookup(from_flag)?
+                // One instance: the entry is the one `--host` spells, as the runtime that builds
+                // the client reads it, so the repository and the client share credentials.
+                hosts.lookup(from_host)?
             }
             (Some(from_flag), None) => hosts.lookup(from_flag)?,
             // Both arms go through `host_from_pref`, so `-R owner/name` inside a checkout picks
@@ -1097,5 +1099,35 @@ mod tests {
             let ctx = resolve(&outside, &hosts, &env, ResolveOptions::default()).expect(name);
             assert_eq!(ctx.host.as_str(), name);
         }
+    }
+
+    /// Bug this prevents: `-R host/o/r` with `--host` (or `$GITEA_HOST`) naming the same
+    /// instance under its other saved name looking the host up as `-R` spelled it, so the
+    /// repository was resolved on the entry `-R` named while the client was built for the one
+    /// `--host` named, each with its own credentials. The two agree on the instance, and the
+    /// entry is the one `--host` names, as the runtime that builds the client reads it.
+    #[test]
+    fn with_both_the_host_flag_spells_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let mut text = String::new();
+        for n in ["bücher.example", "xn--bcher-kva.example"] {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        let outside = FakeGit::not_a_repo();
+        let r: RepoRef = "xn--bcher-kva.example/them/proj".parse().unwrap();
+        let opts =
+            ResolveOptions { repo: Some(&r), host: Some("bücher.example"), ..Default::default() };
+        let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "bücher.example");
+        let env = MapEnv::new().with("GITEA_HOST", "bücher.example");
+        let opts = ResolveOptions { repo: Some(&r), ..Default::default() };
+        let ctx = resolve(&outside, &hosts, &env, opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "bücher.example");
     }
 }
