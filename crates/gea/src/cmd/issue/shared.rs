@@ -281,6 +281,47 @@ pub async fn patch_issue(
     api.client().json(Request::patch(path).json_body(patch)?).await
 }
 
+/// An issue a state change was asked of, and whether it changed or was already in that state.
+///
+/// The machine output is the issue alone: a script reads the state it is in. The line for a
+/// person says which of the two happened, so "Locked" never describes a write that was not made.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub issue: Issue,
+    pub changed: bool,
+}
+
+impl Outcome {
+    pub fn changed(issue: Issue) -> Self {
+        Self { issue, changed: true }
+    }
+
+    pub fn already(issue: Issue) -> Self {
+        Self { issue, changed: false }
+    }
+
+    /// The line for a person: `{done} issue #4 (title)` when it changed, `Issue #4 (title) is
+    /// already {state}` when it did not; then the URL. `noun` is `issue` or `pull request`.
+    pub fn line(&self, noun: &str, done: &str, state: &str) -> String {
+        let Issue { number, title, html_url, .. } = &self.issue;
+        if self.changed {
+            format!("{done} {noun} #{number} ({title})\n{html_url}\n")
+        } else {
+            let mut noun = noun.to_owned();
+            if let Some(first) = noun.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{noun} #{number} ({title}) is already {state}\n{html_url}\n")
+        }
+    }
+}
+
+impl Serialize for Outcome {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.issue.serialize(s)
+    }
+}
+
 /// A verb that acts on issues and that `gea pr` has its own spelling of, so a refusal can name
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +342,17 @@ impl IssueVerb {
             Self::Delete => "delete",
             Self::Lock => "lock",
             Self::Unlock => "unlock",
+        }
+    }
+
+    /// The state the verb leaves an issue in, for `Issue #4 is already closed`.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::Close => "closed",
+            Self::Reopen => "open",
+            Self::Delete => "deleted",
+            Self::Lock => "locked",
+            Self::Unlock => "unlocked",
         }
     }
 

@@ -12,7 +12,7 @@ use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{Issue, LockIssueOption};
 
-use super::shared;
+use super::shared::{self, Outcome};
 use crate::args::{LockReason, open_enum};
 use crate::cmd::support;
 
@@ -49,26 +49,28 @@ impl Change<'_> {
 }
 
 /// Make `change` to `issue` (an issue or a pull request) in `slug`, and answer with it as it is
-/// afterwards.
+/// afterwards, and whether it changed.
 ///
-/// One already in the wanted state is left alone, with a note on stderr, and returned as it is:
-/// the user asked for a state and it has it. A reason given for a locked conversation is not
-/// sent, and the note says so: Gitea answers a second lock with success and keeps the first
-/// reason (measured, `live_issues::a_pull_request_locks_unlocks_and_shows_its_timeline`). Both
-/// routes answer with no body, so a change is followed by a read.
-pub async fn apply(api: &Api, slug: &RepoSlug, issue: Issue, change: Change<'_>) -> Result<Issue> {
+/// One already in the wanted state is left alone and returned as it is: the user asked for a
+/// state and it has it. A reason given for a locked conversation is not sent, and a note says so:
+/// Gitea answers a second lock with success and keeps the first reason (measured,
+/// `live_issues::a_pull_request_locks_unlocks_and_shows_its_timeline`). Both routes answer with
+/// no body, so a change is followed by a read.
+pub async fn apply(
+    api: &Api,
+    slug: &RepoSlug,
+    issue: Issue,
+    change: Change<'_>,
+) -> Result<Outcome> {
     let n = issue.number;
     if issue.is_locked == change.locks() {
-        let note = match change {
-            Change::Lock(Some(_)) => format!(
+        if let Change::Lock(Some(_)) = change {
+            support::warn(&format!(
                 "#{n} is already locked, so its reason was not changed: Gitea keeps the reason a \
                  conversation was locked with; unlock it and lock it again to give another"
-            ),
-            Change::Lock(None) => format!("#{n} is already locked"),
-            Change::Unlock => format!("#{n} is already unlocked"),
-        };
-        support::warn(&note);
-        return Ok(issue);
+            ));
+        }
+        return Ok(Outcome::already(issue));
     }
     let (owner, name, index) = (&slug.owner, &slug.name, n.get());
     match change {
@@ -78,5 +80,5 @@ pub async fn apply(api: &Api, slug: &RepoSlug, issue: Issue, change: Change<'_>)
         }
         Change::Unlock => api.issue().unlock_issue(owner, name, index).await?,
     }
-    shared::get_issue(api, slug, n).await
+    shared::get_issue(api, slug, n).await.map(Outcome::changed)
 }
