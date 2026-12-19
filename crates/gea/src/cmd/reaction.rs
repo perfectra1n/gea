@@ -377,3 +377,46 @@ mod tests {
         insta::assert_snapshot!(out);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const REACTIONS: &str = r#"[{"content":"+1","user":{"id":1,"login":"ada"}},{"content":"heart","user":{"id":2,"login":"bo"}}]"#;
+    const ONE: &str = r#"{"content":"+1","user":{"id":1,"login":"ada"}}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/4/reactions",
+            t::one_page(REACTIONS),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/issues/comments/9/reactions", t::one_page("[]"));
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/issues/4/reactions", Canned::json(201, ONE));
+        let fake =
+            t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/4/reactions", Canned::json(200, "{}"));
+
+        let runs: [&[&str]; 10] = [
+            &["reaction", "list", "--issue", "4"],
+            &["reaction", "list", "--issue", "4", "--json", "content"],
+            &["reaction", "list", "--issue", "4", "--jq", ".[].content"],
+            &["reaction", "list", "--issue", "4", "--json"],
+            &["reaction", "list", "--comment", "9"],
+            &["reaction", "list", "--comment", "9", "--json", "content"],
+            &["reaction", "add", "+1", "--issue", "4"],
+            &["reaction", "add", "+1", "--issue", "4", "--json", "content"],
+            &["reaction", "remove", "+1", "--issue", "4"],
+            &["reaction", "remove", "+1", "--issue", "4", "--json", "content"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

@@ -607,3 +607,47 @@ mod tests {
         assert!(Root::try_parse_from(["git-hook", "edit", "update", "-e", "-F", "f"]).is_err());
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const HOOKS: &str = r##"[{"name":"pre-receive","is_active":true,"content":"#!/bin/sh\nexit 0"},{"name":"update","is_active":false,"content":""}]"##;
+    const PRE: &str = r##"{"name":"pre-receive","is_active":true,"content":"#!/bin/sh\nexit 0"}"##;
+    const UPDATE: &str = r#"{"name":"update","is_active":false,"content":""}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq` and bare `--json`, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/repos/o/r/hooks/git", Canned::json(200, HOOKS));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/hooks/git/pre-receive", Canned::json(200, PRE));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/hooks/git/update", Canned::json(200, UPDATE));
+        let fake =
+            t::on(fake, "PATCH", "/api/v1/repos/o/r/hooks/git/pre-receive", Canned::json(200, PRE));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/hooks/git/update", t::empty());
+
+        let runs: [&[&str]; 13] = [
+            &["git-hook", "list"],
+            &["git-hook", "list", "--json", "name,is_active"],
+            &["git-hook", "list", "--jq", ".[].name"],
+            &["git-hook", "list", "--json"],
+            &["git-hook", "view", "pre-receive"],
+            &["git-hook", "view", "pre-receive", "--json", "content"],
+            &["git-hook", "view", "update"],
+            &["git-hook", "edit", "pre-receive", "-b", "exit 0"],
+            &["git-hook", "edit", "pre-receive", "-b", "exit 0", "--jq", ".is_active"],
+            &["git-hook", "edit", "pre-receive", "-b", "exit 0", "--json"],
+            &["git-hook", "disable", "update", "--yes"],
+            &["git-hook", "disable", "update", "--yes", "--json", "name"],
+            &["git-hook", "delete", "update"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

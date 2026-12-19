@@ -1,0 +1,69 @@
+---
+source: crates/gea/src/cmd/deploy_key.rs
+expression: "report.replace(&file, \"ci.pub\")"
+---
+$ gea deploy-key list
+3	ci	read-only	SHA256:abc
+-> ok
+
+$ gea deploy-key list --json id,title
+[{"id":3,"title":"ci"}]
+-> ok
+
+$ gea deploy-key list --jq .[].fingerprint
+SHA256:abc
+-> ok
+
+$ gea deploy-key list --json
+created_at
+fingerprint
+id
+key
+key_id
+key_type
+read_only
+repository
+title
+token
+url
+-> ok
+
+$ gea deploy-key list -R o/empty
+-> ok
+
+$ gea deploy-key list -R o/empty --json id
+[]
+-> ok
+
+$ gea deploy-key view 3
+id	3
+title	ci
+access	read-only
+fingerprint	SHA256:abc
+key	ssh-ed25519 AAAA ci
+-> ok
+
+$ gea deploy-key view 3 --json title
+{"title":"ci"}
+-> ok
+
+$ gea deploy-key add ci.pub
+id	3
+title	ci
+access	read-only
+fingerprint	SHA256:abc
+key	ssh-ed25519 AAAA ci
+-> ok
+
+$ gea deploy-key add ci.pub --jq .id
+3
+-> ok
+
+$ gea deploy-key delete 3 --yes
+-> ok
+
+$ gea deploy-key delete 3 --yes --json id
+-> ok
+
+$ gea deploy-key delete 3 --json
+-> exit 2: delete deploy key 3 from o/r is destructive; pass --yes to confirm

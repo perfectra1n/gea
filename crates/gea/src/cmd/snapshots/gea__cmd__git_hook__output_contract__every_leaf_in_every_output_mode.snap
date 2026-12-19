@@ -1,0 +1,60 @@
+---
+source: crates/gea/src/cmd/git_hook.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea git-hook list
+pre-receive	active	2 lines
+update	inactive	empty
+-> ok
+
+$ gea git-hook list --json name,is_active
+[{"name":"pre-receive","is_active":true},{"name":"update","is_active":false}]
+-> ok
+
+$ gea git-hook list --jq .[].name
+pre-receive
+update
+-> ok
+
+$ gea git-hook list --json
+content
+is_active
+name
+-> ok
+
+$ gea git-hook view pre-receive
+#!/bin/sh
+exit 0
+-> ok
+
+$ gea git-hook view pre-receive --json content
+{"content":"#!/bin/sh\nexit 0"}
+-> ok
+
+$ gea git-hook view update
+-> ok
+
+$ gea git-hook edit pre-receive -b exit 0
+name	pre-receive
+active	true
+script	2 lines
+-> ok
+
+$ gea git-hook edit pre-receive -b exit 0 --jq .is_active
+true
+-> ok
+
+$ gea git-hook edit pre-receive -b exit 0 --json
+content
+is_active
+name
+-> ok
+
+$ gea git-hook disable update --yes
+-> ok
+
+$ gea git-hook disable update --yes --json name
+-> ok
+
+$ gea git-hook delete update
+-> exit 2: Git hooks cannot be deleted (fixed hooks: pre-receive, update, post-receive). Disable "update" with `gea git-hook disable update`. This clears the script; the hook remains listed with active=false.
