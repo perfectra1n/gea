@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/ci/tests.rs
+assertion_line: 917
 expression: "testing::output_report(&argv, &fake, testing::checkout)"
 ---
 $ gea ci f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
@@ -62,7 +63,7 @@ boom
 -> ok
 
 $ gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json to see it
 
 $ gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .
 -> exit 2: this command returns plain text, so --jq has nothing to work on; drop it
@@ -72,11 +73,10 @@ next: gea ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
 -> ok
 
 $ gea ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json id
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: `ci rerun` prints the next command, not a document, so there are no --json fields to select; drop --json to see it
 
 $ gea ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .
-next: gea ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
--> ok
+-> exit 2: `ci rerun` prints the next command, not a document, so --jq has nothing to work on; drop it
 
 $ gea ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
 commit f36d1a7 at f36d1a7

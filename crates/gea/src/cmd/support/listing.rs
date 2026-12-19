@@ -10,6 +10,7 @@ use std::io::Write;
 use gitea_core::error::Result;
 use serde_json::Value;
 
+use super::emit::{Emit, FieldTable, Prepared};
 use super::machine::Triad;
 use super::{fields, note, truncation_banner, usage};
 use crate::global::GlobalOpts;
@@ -29,9 +30,24 @@ pub enum Fields {
     /// A generated resource table, e.g. `gitea_client::fields::FIELDS_ISSUE`, for output that is
     /// a resource but not the whole response of any one operation.
     Table(&'static [gitea_client::meta_types::FieldSpec]),
-    /// The command produces no JSON document at all (log text, a browser URL). `--json` on one
-    /// of these is a usage error rather than an empty listing.
-    None,
+    /// The command produces text that is not a JSON document (log text, a file's source).
+    /// `--json` is refused, naming why; see [`FieldTable::None`].
+    None(&'static str),
+    /// The command prints a confirmation or nothing at all: `--json`, `--jq` and `--template`
+    /// are refused, naming why; see [`FieldTable::Prose`].
+    Prose(&'static str),
+}
+
+impl From<Fields> for FieldTable {
+    fn from(fields: Fields) -> Self {
+        match fields {
+            Fields::Op(op_id) => Self::Op(op_id),
+            Fields::Custom(specs) => Self::Local(specs),
+            Fields::Table(table) => Self::Model(table),
+            Fields::None(why) => Self::None(why),
+            Fields::Prose(why) => Self::Prose(why),
+        }
+    }
 }
 
 impl Fields {
@@ -41,34 +57,19 @@ impl Fields {
             Self::Op(op_id) => fields::for_op(op_id),
             Self::Custom(specs) => specs.to_vec(),
             Self::Table(table) => fields::for_table(table),
-            Self::None => Vec::new(),
+            Self::None(_) | Self::Prose(_) => Vec::new(),
         }
     }
 }
 
-/// Handle a bare `--json`, and validate a named field list early.
+/// Answer the output flags before any request: a bare `--json` prints the field list, and an
+/// unknown field, a bad `--jq` or `--template`, or a machine flag on a command with no document
+/// is a usage error. See [`Emit::prepare`].
 ///
 /// Returns `true` when the field listing was printed and the caller must return `Ok(())`
 /// **without making a request**.
 pub fn discover(globals: &GlobalOpts, fields: Fields) -> Result<bool> {
-    let Some(raw) = globals.json.as_deref() else { return Ok(false) };
-    let specs = fields.specs();
-    if specs.is_empty() {
-        let flag = globals.fields_flag();
-        return Err(usage(format!("this command has no selectable {flag} fields. Remove {flag}.")));
-    }
-    match project::resolve(raw, &specs)? {
-        Selection::Discover => {
-            let term = Term::detect();
-            let mut out = crate::output::stdout();
-            project::write_field_list(&specs, &term, &mut out)?;
-            out.flush()?;
-            Ok(true)
-        }
-        // Validated here so an unknown field is reported before the request rather than after
-        // it: the answer does not depend on the response, and neither should the error.
-        Selection::Fields(_) => Ok(false),
-    }
+    Ok(matches!(Emit::prepare(globals, fields.into())?, Prepared::Listed))
 }
 
 /// A collection to print.
@@ -307,8 +308,22 @@ mod tests {
         assert!(!discover(&globals(Some("username")), Fields::Op("orgGetAll")).unwrap());
         let e = discover(&globals(Some("usrname")), Fields::Op("orgGetAll")).unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        // A command with no JSON at all must say so rather than offering an empty list.
-        let e = discover(&globals(Some("")), Fields::None).unwrap_err();
+        // A command with no JSON at all must say so, and why, rather than offering an empty list.
+        let e = discover(&globals(Some("")), Fields::None("logs are text")).unwrap_err();
         assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("logs are text"), "{e}");
+    }
+
+    /// Bug this prevents: a filter on a command that prints no document being silently ignored,
+    /// which reads as success, and a typo in `--jq` failing only after the request was sent.
+    #[test]
+    fn a_filter_is_refused_before_any_request_where_it_cannot_apply() {
+        let jq = GlobalOpts { jq: Some(".".to_owned()), ..GlobalOpts::default() };
+        let e = discover(&jq, Fields::Prose("`secret set` prints no document")).unwrap_err();
+        assert!(e.to_string().contains("--jq"), "{e}");
+        // Text still takes `--jq` here; the write refuses it, as before.
+        assert!(!discover(&jq, Fields::None("logs are text")).unwrap());
+        let bad = GlobalOpts { jq: Some(".[".to_owned()), ..GlobalOpts::default() };
+        assert_eq!(discover(&bad, Fields::Op("orgGetAll")).unwrap_err().exit_code(), 2);
     }
 }

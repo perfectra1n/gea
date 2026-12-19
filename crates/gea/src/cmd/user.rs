@@ -261,7 +261,17 @@ fn fields_for(cmd: &Cmd) -> Fields {
         Cmd::Token(TokenCmd::List(_)) => Fields::Op("userGetTokens"),
         Cmd::Token(TokenCmd::Create(_)) => Fields::Op("userCreateToken"),
         Cmd::Stars(_) => Fields::Op("userCurrentListStarred"),
-        _ => Fields::None,
+        Cmd::SshKey(KeyCmd::Delete(_))
+        | Cmd::GpgKey(GpgCmd::Delete(_))
+        | Cmd::Token(TokenCmd::Delete(_))
+        | Cmd::Follow(_)
+        | Cmd::Unfollow(_)
+        | Cmd::Star(_)
+        | Cmd::Unstar(_)
+        | Cmd::Watch(_)
+        | Cmd::Unwatch(_) => {
+            Fields::Prose("this command reports what it changed on stderr and prints no document")
+        }
     }
 }
 
