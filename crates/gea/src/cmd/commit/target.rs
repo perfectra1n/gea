@@ -13,8 +13,7 @@
 //!
 //! The server's tip rather than the working tree's, because that is the commit CI ran on and
 //! other people see; the note keeps "the checks are green" from being read as being about
-//! unpushed work. `gea commit list` passes the branch name rather than its tip, so listing costs
-//! no extra request.
+//! unpushed work. `gea commit list` checks the branch the same way, then lists it by name.
 
 use gitea_client::Api;
 use gitea_core::error::{Resource, Result};
@@ -81,23 +80,31 @@ pub async fn resolve(
     Ok(Rev { slug, sha, given: rev.cloned() })
 }
 
-/// The `sha=` a list route takes for `rev`: the REF as typed, the branch or commit "here" is, or
-/// `None` (the server's default branch) outside a checkout. No request is made.
-pub fn list_from(
+/// The `sha=` a list route takes for `rev`: the REF as typed (no extra request), or `None` (the
+/// server's default branch) outside a checkout. "Here" is resolved as [`resolve`] resolves it:
+/// a branch must exist on the server (an unpushed one is "branch X not found", not an empty
+/// list), with the same note when local `HEAD` differs; it is listed by name, which is its tip.
+pub async fn list_from(
     rt: &Runtime,
     globals: &GlobalOpts,
+    api: &Api,
     rev: Option<&RevArg>,
 ) -> Result<(RepoSlug, Option<String>)> {
     let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let from = match rev {
         Some(rev) => Some(rev.to_string()),
         None => match here(rt, &ctx.source)? {
-            Some(Here::Branch(branch)) => Some(branch),
+            Some(Here::Branch(branch)) => {
+                let tip = resolve::branch_tip(api, &slug, &branch).await?;
+                resolve::note_if_local_differs(rt.git(), &branch, &tip);
+                Some(branch)
+            }
             Some(Here::Detached(sha)) => Some(sha.to_string()),
             None => None,
         },
     };
-    Ok((ctx.slug.clone(), from))
+    Ok((slug, from))
 }
 
 /// Where the checkout is, when it is the repository's checkout at all; `None` outside one, or
