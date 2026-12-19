@@ -48,10 +48,11 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
         git: checkout,
     },
-    // Nothing local belongs to it in this checkout: the first write is the head's delete.
+    // Nothing local belongs to it in this checkout, and no open pull request is based on its
+    // head: the first write is the head's delete.
     Case {
         argv: &["pr", "clean", "5", "-R", "o/r"],
-        reads: &[("/api/v1/repos/o/r/pulls/5", MERGED_PR)],
+        reads: &[("/api/v1/repos/o/r/pulls/5", MERGED_PR), ("/api/v1/repos/o/r/pulls", "[]")],
         git: checkout,
     },
     // The first write is the backport branch, started from the fetched target.

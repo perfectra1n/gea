@@ -31,7 +31,8 @@ Delete a merged or closed pull request's branches.
 
 Deletes the local branch (found by the pull request's head commit, so a renamed one
 too), switching to the base branch and fast-forwarding it first if you are on it;
-then the head branch on the server, unless it is in a fork; then a fork's remote no
+then the head branch on the server, unless it is in a fork, has moved, or open pull
+requests are based on it (deleting it would close them); then a fork's remote no
 other branch tracks. A local branch with commits the pull request does not have is
 kept, nothing is deleted, and the command exits 1.
 
@@ -75,7 +76,7 @@ async fn tidy(
 ) -> Result<()> {
     let Here { git, api, term, host } = *here;
     let n = found.pr.number;
-    if PrState::from(&found.pr) == PrState::Open {
+    if PrState::from(&found.pr).is_open() {
         return Err(usage(format!("#{n} is still open; merge or close it first")));
     }
     match cleanup::prune(git, found, remote, by) {
@@ -101,6 +102,13 @@ async fn tidy(
             resource: Some(format!("branch {branch}")),
             state: Some("moved past the pull request".to_owned()),
             server_message: cleanup::moved(branch, now, commits),
+        }));
+    }
+    if let cleanup::RemoteHead::Stacked { branch, on } = &done {
+        return Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(format!("branch {branch}")),
+            state: Some("the base of open pull requests".to_owned()),
+            server_message: cleanup::stacked(branch, on),
         }));
     }
     cleanup::note_remote_head(term, &done);
@@ -183,6 +191,7 @@ mod tests {
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
     const BRANCH: &str = "/api/v1/repos/o/r/branches/topic";
+    const PULLS: &str = "/api/v1/repos/o/r/pulls";
 
     fn found(head_repo: &str, state: &str) -> common::Found {
         let repo = |full: &str| Repository {
@@ -210,8 +219,15 @@ mod tests {
 
     /// The head branch `topic` on the server at `tip`, and its delete route.
     fn server_at(tip: &str) -> Arc<FakeTransport> {
+        stacked_on(tip, "[]")
+    }
+
+    /// [`server_at`], with these open pull requests (JSON) based on `topic`.
+    fn stacked_on(tip: &str, open: &'static str) -> Arc<FakeTransport> {
+        let fake =
+            testing::on_fn(testing::transport(), "GET", PULLS, move |c| testing::paged(c, open));
         let branch = format!(r#"{{"name":"topic","commit":{{"id":"{tip}"}}}}"#);
-        let fake = testing::on(testing::transport(), "GET", BRANCH, Canned::json(200, branch));
+        let fake = testing::on(fake, "GET", BRANCH, Canned::json(200, branch));
         let fake = testing::on(
             fake,
             "GET",
@@ -339,6 +355,41 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("still open"), "{err}");
         assert_eq!(fake.call_count(), 0);
+    }
+
+    /// A draft is an open pull request too: neither its local branch nor its head is touched.
+    #[tokio::test]
+    async fn an_open_draft_is_refused() {
+        let git = merged_checkout()
+            .with_local_branch("topic", HEAD, None)
+            .with_ancestor("refs/heads/topic", HEAD);
+        let mut draft = found("o/r", "open");
+        draft.pr.draft = true;
+        let fake = server();
+        let err = clean(&git, &fake, &draft, Match::HeadSha).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("still open"), "{err}");
+        assert!(!deleted(&git, "topic"));
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    /// Bug this prevents: deleting the head branch of #7 closing #8, which is based on it; Gitea
+    /// retargets a stacked pull request only when it deletes the branch itself, on merge.
+    #[tokio::test]
+    async fn a_head_branch_open_pull_requests_are_based_on_is_kept() {
+        let open = r#"[{"number":8,"base":{"ref":"topic"}},{"number":9,"base":{"ref":"main"}}]"#;
+        let fake = stacked_on(HEAD, open);
+        let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("#8 is based on it"), "{said}");
+        assert!(!said.contains("#9"), "an old server's unfiltered answer is filtered: {said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
+        let asked = testing::calls(&fake, "GET", PULLS);
+        assert_eq!(asked[0].query_param("base_branch").as_deref(), Some("topic"));
+        assert_eq!(asked[0].query_param("state").as_deref(), Some("open"));
     }
 
     /// A branch name is the author's text: an escape sequence in it reaches the error defanged.
