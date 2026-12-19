@@ -6,7 +6,7 @@
 //! [`crate::cmd::pr::diff`] for why that is a security property and not a formatting one.
 
 use clap::Args as ClapArgs;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use gitea_core::Result;
 use gitea_model::ChangedFile;
 
@@ -47,22 +47,15 @@ pub struct Args {
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    // A file list is not a 30-row resource: a large pull request touching 400 files should show
-    // all of them, so the default cap is the pull request's own `changed_files` when we know it.
-    let limit = args
-        .limit
-        .or(globals.limit)
-        .unwrap_or_else(|| usize::try_from(found.pr.changed_files).unwrap_or(0).max(30));
+    let limit = cap(args.limit, globals, found.pr.changed_files);
 
     let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
-    let mut stream = api
+    let files: Vec<_> = api
         .repo()
         .get_pull_request_files(&found.slug.owner, &found.slug.name, found.index(), &query)
-        .take(limit);
-    let mut files = Vec::new();
-    while let Some(item) = stream.next().await {
-        files.push(item?);
-    }
+        .take(limit)
+        .try_collect()
+        .await?;
 
     if emit.machine() {
         return emit.json(&files);
@@ -71,6 +64,19 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         support::empty_note(rt.term(), "changed files");
     }
     emit.text(&table(&files, rt.term(), args.allow_escape_sequences))
+}
+
+/// How many files to list.
+///
+/// A file list is not a 30-row resource: a large pull request touching 400 files should show all
+/// of them, so the default cap is the pull request's own `changed_files` when we know it.
+/// `--paginate` with no limit lifts the cap altogether.
+fn cap(local: Option<usize>, globals: &GlobalOpts, changed_files: i64) -> usize {
+    match local.or(globals.limit) {
+        Some(n) => n,
+        None if globals.paginate => usize::MAX,
+        None => usize::try_from(changed_files).unwrap_or(0).max(30),
+    }
 }
 
 pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> String {
@@ -113,6 +119,16 @@ mod tests {
 
     /// Bug this prevents: a rename shown as one deletion and one unrelated addition, which is how the
     /// API reports it and not how a reader wants to see it.
+    /// Bug this prevents: `pr files --paginate` stopping at the default cap.
+    #[test]
+    fn paginate_lifts_the_cap_and_a_limit_still_wins() {
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        assert_eq!(cap(None, &all, 12), usize::MAX);
+        assert_eq!(cap(Some(5), &all, 12), 5);
+        assert_eq!(cap(None, &GlobalOpts::default(), 400), 400);
+        assert_eq!(cap(None, &GlobalOpts::default(), 3), 30);
+    }
+
     #[test]
     fn a_rename_shows_both_names() {
         let mut renamed = file("src/new.rs", "renamed", 0, 0);
