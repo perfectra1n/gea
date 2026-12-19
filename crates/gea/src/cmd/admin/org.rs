@@ -12,6 +12,7 @@ use gitea_client::gitea_model::{CreateOrgOption, Organization, VisibilityMode};
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
+use crate::args::open_enum;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -44,8 +45,8 @@ pub struct Create {
     pub full_name: Option<String>,
 
     /// Who can see it: public, limited or private
-    #[arg(long, value_name = "MODE", default_value = "public")]
-    pub visibility: String,
+    #[arg(long, value_name = "MODE", default_value = "public", value_parser = open_enum::<VisibilityMode>(), hide_possible_values = true)]
+    pub visibility: VisibilityMode,
 
     /// Contact email shown on the profile
     #[arg(long, value_name = "EMAIL")]
@@ -115,7 +116,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 location: a.location.clone(),
                 repo_admin_change_team_access: Some(a.repo_admin_change_team_access),
                 username: a.name.clone(),
-                visibility: Some(VisibilityMode::from(a.visibility.as_str())),
+                visibility: Some(a.visibility.clone()),
                 website: a.website.clone(),
             };
             let org = api.admin().create_org(&a.owner, &body).await?;

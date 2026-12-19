@@ -142,7 +142,7 @@ struct Row {
 impl Row {
     fn to_json(&self) -> Value {
         json!({
-            "host": self.host.as_str(),
+            "host": self.host.to_string(),
             "url": self.url,
             "login": self.login,
             "active": self.active,
@@ -335,7 +335,9 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolic
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
     let url = entry.url.clone();
     let active_login = entry.active_login.clone();
-    let active_host = setup.hosts.active() == Some(key);
+    // An `active` naming an instance saved twice marks no host: that refusal is said by every
+    // command that uses the active host, and this one still reports each host.
+    let active_host = matches!(setup.hosts.active(), Ok(Some(a)) if a == key);
     let logins: Vec<(String, Vec<String>)> = entry
         .logins
         .iter()

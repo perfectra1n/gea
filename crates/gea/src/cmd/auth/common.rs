@@ -45,12 +45,22 @@ impl Setup {
             let (config, hosts) = crate::runtime::testing::config()?;
             return Ok(Self { config, hosts });
         }
-        let config = Config::load(env())?;
+        let config = Self::load_config()?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         for kind in hosts.take_warnings() {
             warn(&kind);
         }
         Ok(Self { config, hosts })
+    }
+
+    /// `config.toml` alone, for a command that has no use for `hosts.toml`: one that does not
+    /// load (not TOML, an instance saved twice) is then no reason for it to fail.
+    pub fn load_config() -> Result<Config> {
+        #[cfg(test)]
+        if crate::runtime::testing::active() {
+            return crate::runtime::testing::config().map(|(config, _)| config);
+        }
+        Config::load(env())
     }
 
     /// A fresh [`Credentials`] honouring the stored `credential_store` preference for `host`.

@@ -18,6 +18,7 @@
 //! how a 7% error creeps into a capacity plan. [`parse`] accepts either spelling and treats a
 //! bare `K`/`M`/`G` as binary, which is what someone typing `--limit 10G` at a shell means.
 
+use crate::cmd::support::usage;
 use gitea_core::error::Result;
 
 /// "no limit", as Gitea spells it.
@@ -93,10 +94,10 @@ pub fn parse(input: &str) -> Result<i64> {
 }
 
 fn bad(input: &str) -> gitea_core::Error {
-    gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+    usage(format!(
         "{input:?} is not a size; write bytes (1048576) or a unit (512MiB, 10G, 1.5TiB), or \
          `unlimited` / -1 for no limit"
-    )))
+    ))
 }
 
 /// `used / limit` as a percentage, or `None` when there is no limit to be a fraction of.

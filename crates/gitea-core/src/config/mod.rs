@@ -24,9 +24,9 @@ pub mod secrets;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, local_failure};
 
-pub use hosts::{HostEntry, HostKey, Hosts, Login};
+pub use hosts::{HostEntry, HostKey, HostPart, Hosts, Login, Origin};
 pub use secrets::{CredStore, CredentialStore, Credentials, Slot, Token};
 
 /// The preferences file, relative to the config directory.
@@ -194,6 +194,29 @@ pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
     Ok(etcetera::BaseStrategy::config_dir(&base).join("gea"))
 }
 
+/// The error for `text`, read from `path`, that the TOML parser refused with `e`: the file,
+/// the line and column, and the parser's message, masked.
+///
+/// Never the parser's own rendering, which quotes the broken line: a token in a config file
+/// sits on some line, and a value of the wrong type is quoted in the message itself, so both are
+/// masked where they appear (the spanned value) before anything is said.
+pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Error {
+    let span = e.span().map(|s| s.start.min(text.len())..s.end.min(text.len()));
+    let at = span.as_ref().and_then(|s| text.get(..s.start)).map(|before| {
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        format!("line {line}, column {column}: ")
+    });
+    let spanned = span.and_then(|s| text.get(s)).unwrap_or_default();
+    let secrets = [spanned, spanned.trim_matches(['"', '\''])];
+    crate::error::usage(format!(
+        "{} is not valid TOML: {}{}",
+        path.display(),
+        at.unwrap_or_default(),
+        crate::http::redact::text(e.message(), &secrets)
+    ))
+}
+
 /// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
 ///
 /// The rename is what makes this safe: a crash or a full disk mid-write leaves the previous
@@ -321,9 +344,9 @@ impl Config {
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join(CONFIG_FILE);
         let table = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("{} is not valid TOML: {e}", path.display())))
-            })?,
+            Ok(text) => {
+                toml::from_str::<toml::Table>(&text).map_err(|e| invalid_toml(&path, &text, &e))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e.into()),
         };
@@ -350,7 +373,7 @@ impl Config {
 
     pub fn save(&self) -> Result<()> {
         let text = toml::to_string_pretty(&self.table)
-            .map_err(|e| Error::new(ErrorKind::Usage(format!("cannot serialize config: {e}"))))?;
+            .map_err(|e| local_failure("cannot serialize config", e))?;
         write_atomic(&self.path, &text, None)
     }
 
@@ -365,12 +388,14 @@ impl Config {
         self.lookup(host, key).map(render_scalar)
     }
 
-    /// Sets a top-level key, or a per-host override when `host` is given.
+    /// Sets a top-level key, or a per-host override in the section named `host` when it is given:
+    /// a saved host's name as saved, else the host as [`HostKey::parse`] spells it, which is
+    /// [`Hosts::config_key`](hosts::Hosts::config_key)'s answer for a typed `--host`.
     ///
     /// Validates against [`KEYS`] and against each key's value vocabulary, so a typo like
     /// `gea config set prompt off` fails immediately instead of being silently ignored
     /// until someone wonders why prompting still happens.
-    pub fn set(&mut self, host: Option<&str>, key: &str, value: &str) -> Result<()> {
+    pub fn set(&mut self, host: Option<&HostKey>, key: &str, value: &str) -> Result<()> {
         let key = check_key(key)?;
         let value = check_value(key, value)?;
         match host {
@@ -388,7 +413,7 @@ impl Config {
                     )));
                 };
                 let entry = hosts
-                    .entry(HostKey::parse(h)?.to_string())
+                    .entry(h.as_str().to_owned())
                     .or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let Some(entry) = entry.as_table_mut() else {
                     return Err(Error::new(ErrorKind::Usage(format!(
@@ -401,21 +426,26 @@ impl Config {
         Ok(())
     }
 
-    /// Removes a key. Returns whether anything was there.
-    pub fn unset(&mut self, host: Option<&str>, key: &str) -> Result<bool> {
+    /// Removes a key: the top-level one, or with `host` (named as for [`Config::set`]) the
+    /// per-host overrides for it, from every section a read looks in, so the read finds none.
+    /// Returns whether anything was there.
+    pub fn unset(&mut self, host: Option<&HostKey>, key: &str) -> Result<bool> {
         let key = check_key(key)?;
         let Some(h) = host else {
             return Ok(self.table.remove(key).is_some());
         };
-        let h = HostKey::parse(h)?.to_string();
-        Ok(self
-            .table
-            .get_mut("hosts")
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.get_mut(&h))
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|t| t.remove(key))
-            .is_some())
+        let names: Vec<String> =
+            self.host_sections(h.as_str()).into_iter().map(|(name, _)| name.to_owned()).collect();
+        let Some(sections) = self.table.get_mut("hosts").and_then(toml::Value::as_table_mut) else {
+            return Ok(false);
+        };
+        let mut removed = false;
+        for name in names {
+            if let Some(t) = sections.get_mut(&name).and_then(toml::Value::as_table_mut) {
+                removed |= t.remove(key).is_some();
+            }
+        }
+        Ok(removed)
     }
 
     /// Every recognized key with its **effective** value — the stored value if present,
@@ -442,21 +472,34 @@ impl Config {
     }
 
     fn lookup(&self, host: Option<&str>, key: &str) -> Option<&toml::Value> {
-        // Per-host override first. A parse failure on `host` is not worth an error here:
-        // an unnormalizable host simply has no overrides.
         if let Some(h) = host
-            && let Ok(k) = HostKey::parse(h)
-            && let Some(v) = self
-                .table
-                .get("hosts")
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get(&k.to_string()))
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get(key))
+            && let Some(v) = self.host_sections(h).into_iter().find_map(|(_, t)| t.get(key))
         {
             return Some(v);
         }
         self.table.get(key)
+    }
+
+    /// The per-host sections for `host` (a saved host's name as saved, or a host as typed), in
+    /// the order each key is looked for in them: the section named exactly `host`, then every
+    /// one whose name reads as the same host ([`HostKey::same_host`]), so a section written by
+    /// hand, or by an earlier gea, under another spelling (`bücher.example`, `0x7f.1`) still
+    /// applies to each key the first does not set. A name that does not read as a host has
+    /// only the section spelled exactly as it is.
+    fn host_sections(&self, host: &str) -> Vec<(&str, &toml::Table)> {
+        let exact = host.trim();
+        let Some(sections) = self.table.get("hosts").and_then(toml::Value::as_table) else {
+            return Vec::new();
+        };
+        let named = sections.get_key_value(exact);
+        let same = sections.iter().filter(|(n, _)| {
+            n.as_str() != exact && HostKey::saved(n).same_host(host, HostPart::Site)
+        });
+        named
+            .into_iter()
+            .chain(same)
+            .filter_map(|(n, v)| v.as_table().map(|t| (n.as_str(), t)))
+            .collect()
     }
 
     // ------------------------------------------------------------------- typed getters
@@ -628,6 +671,38 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    /// Bug this prevents: a broken `config.toml` or `hosts.toml` reported with the parser's
+    /// excerpt of the broken line, so a token on that line (an unquoted one, a value of the
+    /// wrong type) was printed. The file, line, column and message are said, the message masked.
+    #[test]
+    fn a_broken_file_is_reported_without_its_line() {
+        let dir = tmp();
+        for (text, line, column) in [
+            ("[hosts.\"h\"]\ntoken = S3cr3tT0kenBBB\n", 2, 9),
+            ("[hosts.\"h\"]\nprompt = \"S3cr3tT0kenAAA\n", 2, 25),
+        ] {
+            std::fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
+            let e = Config::load_from_dir(dir.path()).expect_err(text).to_string();
+            assert!(!e.contains("S3cr3tT0ken"), "{e}");
+            let path = dir.path().join(CONFIG_FILE);
+            let want =
+                format!("{} is not valid TOML: line {line}, column {column}: ", path.display());
+            assert!(e.starts_with(&want), "{e}");
+        }
+        for (text, line, column) in [
+            ("[[hosts]]\nname = \"h\"\nlogins = \"S3cr3tT0kenCCC\"\n", 3, 10),
+            ("[[hosts]]\nname = \"h\"\ntoken = S3cr3tT0kenBBB\n", 3, 9),
+        ] {
+            let path = dir.path().join(HOSTS_FILE);
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            assert!(!e.contains("S3cr3tT0ken"), "{e}");
+            let want =
+                format!("{} is not valid TOML: line {line}, column {column}: ", path.display());
+            assert!(e.starts_with(&want), "{e}");
+        }
+    }
+
     #[test]
     fn missing_file_is_defaults_not_an_error() {
         // Regression net for: a fresh install where `gea --version` fails because there
@@ -646,7 +721,7 @@ mod tests {
         let mut c = Config::empty_at(dir.path());
         c.set(None, "editor", "hx").unwrap();
         c.set(None, "prompt", "disabled").unwrap();
-        c.set(Some("git.example.org"), "pager", "cat").unwrap();
+        c.set(Some(&HostKey::parse("git.example.org").unwrap()), "pager", "cat").unwrap();
         c.set_alias("co", "pr checkout").unwrap();
         c.save().unwrap();
 
@@ -665,10 +740,53 @@ mod tests {
         let dir = tmp();
         let mut c = Config::empty_at(dir.path());
         c.set(None, "editor", "vim").unwrap();
-        c.set(Some("git.example.org"), "editor", "hx").unwrap();
+        c.set(Some(&HostKey::parse("git.example.org").unwrap()), "editor", "hx").unwrap();
         assert_eq!(c.editor(None).as_deref(), Some("vim"));
         assert_eq!(c.editor(Some("git.example.org")).as_deref(), Some("hx"));
         assert_eq!(c.editor(Some("codeberg.org")).as_deref(), Some("vim"));
+    }
+
+    /// Bug this prevents: a per-host section saved under a host's earlier spelling no longer
+    /// applying once the parser spells internationalised names and IP addresses as it now does.
+    #[test]
+    fn a_per_host_section_under_an_earlier_spelling_still_applies() {
+        let dir = tmp();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "editor = \"vim\"\n[hosts.\"bücher.example\"]\neditor = \"hx\"\n\
+             [hosts.\"0x7f.1\"]\neditor = \"nano\"\n[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n\
+             [hosts.\"not a host\"]\neditor = \"joe\"\n",
+        )
+        .unwrap();
+        let c = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(c.editor(Some("bücher.example")).as_deref(), Some("hx"));
+        assert_eq!(c.editor(Some("xn--bcher-kva.example")).as_deref(), Some("hx"));
+        // The section under exactly the name asked for wins: a saved host's, as it is saved.
+        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("nano"));
+        assert_eq!(c.editor(Some("127.0.0.1")).as_deref(), Some("ed"));
+        assert_eq!(c.editor(Some("http://127.0.0.1/")).as_deref(), Some("nano"));
+        // A saved name that no longer reads as a host still has its own section.
+        assert_eq!(c.editor(Some("not a host")).as_deref(), Some("joe"));
+        assert_eq!(c.editor(Some("not  a host")).as_deref(), Some("vim"));
+    }
+
+    /// Bug this prevents: a key read from the first section that names the host, and from none
+    /// after it, so a hand-written section under another spelling stopped applying as soon as a
+    /// section under the host's own name held any other key. Each key is looked for in every
+    /// section that names the host, the one under its own name first.
+    #[test]
+    fn each_key_is_looked_for_in_every_section_for_the_host() {
+        let dir = tmp();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n[hosts.\"0x7f.1\"]\npager = \"cat\"\n\
+             editor = \"nano\"\n",
+        )
+        .unwrap();
+        let c = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(c.pager(Some("127.0.0.1")).as_deref(), Some("cat"));
+        assert_eq!(c.editor(Some("127.0.0.1")).as_deref(), Some("ed"));
+        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("nano"));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! What this adds over `gea raw`, which reaches the same routes: **everything is named by
 //! title.** Gitea's project routes are all `/projects/{id}/{columnID}`, and nobody knows that
 //! a board called `Roadmap` is id 3 or that its `Done` column is id 12. The same reasoning put
-//! `milestone_by_title` behind `gea milestone`, and the same corollary applies — an ambiguous
+//! `support::resolve::milestone` behind `gea milestone`, and the same corollary applies — an ambiguous
 //! title is refused with the matches listed, never guessed, because Gitea is perfectly happy
 //! to hold two boards called `Roadmap`.
 //!
@@ -17,12 +17,21 @@ pub mod ops;
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::Result;
+use gitea_core::types::HexColor;
+use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 pub use model::{Board, Card, Column, ProjectRef};
 
+use crate::args::{ColorEdit, StateFilter};
 use crate::global::GlobalOpts;
-use crate::output::Table;
+use std::io::Write;
+
+use crate::cmd::support::listing::{self, Fields};
+use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{self, usage};
+use crate::output::project::{FieldKind, FieldSpec};
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 use ops::Scope;
 
@@ -69,23 +78,6 @@ pub enum Cmd {
     Card(CardCmd),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum State {
-    Open,
-    Closed,
-    All,
-}
-
-impl State {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::All => "all",
-        }
-    }
-}
-
 /// Which starter columns a new board gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Template {
@@ -118,8 +110,8 @@ pub struct ScopeArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
     /// Which boards to show
-    #[arg(short = 's', long, value_enum, default_value_t = State::Open)]
-    pub state: State,
+    #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -131,8 +123,8 @@ pub struct NameArgs {
     #[arg(value_name = "TITLE")]
     pub title: String,
     /// Pick by id, when a title is ambiguous
-    #[arg(long, value_name = "ID")]
-    pub id: Option<i64>,
+    #[arg(value_parser = crate::args::refusing::<ProjectId>, long, value_name = "ID")]
+    pub id: Option<ProjectId>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -199,9 +191,10 @@ pub struct ColumnEditArgs {
     /// New title
     #[arg(long, value_name = "TITLE")]
     pub title: Option<String>,
-    /// New colour, as `#rrggbb` (see `column add --hex` for why it is not `--color`)
+    /// New colour, as `#rrggbb`; an empty value clears it (see `column add --hex` for why it is
+    /// not `--color`)
     #[arg(long = "hex", value_name = "RRGGBB")]
-    pub color: Option<String>,
+    pub color: Option<ColorEdit>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -245,8 +238,9 @@ pub struct ColumnAddArgs {
     /// already owns that name, and a duplicate long name makes clap **panic** rather than error.
     /// `quota rules create --bytes` names the value type for the same reason; see
     /// docs/porcelain-conventions.md.
-    #[arg(long = "hex", value_name = "RRGGBB", default_value = "")]
-    pub color: String,
+    // An empty value means no colour, as it does on `column edit`.
+    #[arg(long = "hex", value_name = "RRGGBB")]
+    pub color: Option<ColorEdit>,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -277,8 +271,8 @@ pub enum CardCmd {
 #[derive(Debug, ClapArgs)]
 pub struct CardAddArgs {
     /// Issue number
-    #[arg(value_name = "ISSUE")]
-    pub issue: i64,
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
+    pub issue: IssueIndex,
     /// Board title
     #[arg(long, value_name = "TITLE")]
     pub project: String,
@@ -292,8 +286,8 @@ pub struct CardAddArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CardMoveArgs {
     /// Issue number
-    #[arg(value_name = "ISSUE")]
-    pub issue: i64,
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
+    pub issue: IssueIndex,
     /// Column to move it into
     #[arg(long, value_name = "COLUMN")]
     pub to: String,
@@ -304,7 +298,69 @@ pub struct CardMoveArgs {
     pub scope: ScopeArgs,
 }
 
+/// `--json` selectable fields for `project list`: [`ProjectRef`] as it is printed.
+pub(crate) const LIST_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
+    FieldSpec { name: "closed", kind: FieldKind::Bool, doc: "whether the board is closed" },
+];
+
+const CARD_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "number", kind: FieldKind::Int, doc: "the issue's number, as in #42" },
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the issue's database id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the issue's title" },
+];
+
+const COLUMN_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the column's id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the column's title" },
+    FieldSpec { name: "color", kind: FieldKind::Str, doc: "its colour, or null for none" },
+    FieldSpec { name: "sorting", kind: FieldKind::Int, doc: "its position on the board" },
+    FieldSpec {
+        name: "default",
+        kind: FieldKind::Bool,
+        doc: "whether new cards land in this column",
+    },
+    FieldSpec {
+        name: "cards",
+        kind: FieldKind::Array(&FieldKind::Object(CARD_FIELDS)),
+        doc: "the issues in the column",
+    },
+];
+
+/// `--json` selectable fields for `project view`: [`Board`] as it is printed.
+pub(crate) const BOARD_FIELDS: &[FieldSpec] = &[
+    FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id" },
+    FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
+    FieldSpec {
+        name: "columns",
+        kind: FieldKind::Array(&FieldKind::Object(COLUMN_FIELDS)),
+        doc: "the board's columns, each with its cards",
+    },
+];
+
+/// The field table `--json` resolves against, for the leaves that print a document.
+fn fields_for(cmd: &Cmd) -> Option<&'static [FieldSpec]> {
+    match cmd {
+        Cmd::List(_) => Some(LIST_FIELDS),
+        Cmd::View(_) => Some(BOARD_FIELDS),
+        Cmd::Create(_)
+        | Cmd::Close(_)
+        | Cmd::Reopen(_)
+        | Cmd::Delete(_)
+        | Cmd::Column(_)
+        | Cmd::Card(_) => None,
+    }
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Before the runtime, so a bare `gea project list --json` lists the fields with no host,
+    // no token and no request.
+    if let Some(table) = fields_for(&args.cmd)
+        && listing::discover(globals, Fields::Custom(table))?
+    {
+        return Ok(());
+    }
     // The output flags are checked before anything is sent: several of these commands write and
     // then print what they wrote, and a bare `--csv` refused after the write would be a change
     // made by a command that then exits 2.
@@ -335,23 +391,33 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) ->
 
 async fn cmd_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ListArgs) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
-    let boards = ops::list(api, &scope, a.state.as_str()).await?;
+    let boards = ops::list(api, &scope, a.state).await?;
+    let mut out = support::writer(globals)?;
+    write_boards(&mut out, rt.term(), globals, &boards)?;
+    out.flush()?;
+    Ok(())
+}
 
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &boards);
+/// `project list`'s output: the boards, as a table or as machine output.
+fn write_boards(
+    out: &mut impl Write,
+    term: &Term,
+    globals: &GlobalOpts,
+    boards: &[ProjectRef],
+) -> Result<()> {
+    if globals.wants_machine_output() {
+        return emit(out, term, globals, LIST_FIELDS, &boards);
     }
-    let term = *rt.term();
-    let mut table = Table::new(&term);
+    let mut table = Table::new(term);
     table.headers(["TITLE", "STATE", "ID"]);
-    for b in &boards {
+    for b in boards {
         table.row([
             b.title.clone(),
             if b.closed { "closed" } else { "open" }.to_owned(),
             b.id.to_string(),
         ]);
     }
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    Ok(table.render(out)?)
 }
 
 async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -> Result<()> {
@@ -360,17 +426,28 @@ async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -
 
     if a.web {
         // The server's own link to the board, so there is no second way to build the URL.
-        return open::that(&found.html_url)
-            .map_err(|e| usage(format!("could not open a browser: {e}")));
+        return support::open_web(rt, &found.html_url);
     }
 
     let board = ops::view(api, &scope, &found).await?;
-    if globals.json.is_some() || globals.jq.is_some() || globals.template.is_some() {
-        return emit(rt, globals, &board);
+    let mut out = support::writer(globals)?;
+    write_board(&mut out, rt.term(), globals, &board)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// `project view`'s output: one board's columns and cards, as a table or as machine output.
+fn write_board(
+    out: &mut impl Write,
+    term: &Term,
+    globals: &GlobalOpts,
+    board: &Board,
+) -> Result<()> {
+    if globals.wants_machine_output() {
+        return emit(out, term, globals, BOARD_FIELDS, board);
     }
 
-    let term = *rt.term();
-    let mut table = Table::new(&term);
+    let mut table = Table::new(term);
     table.headers(["COLUMN", "ISSUE", "TITLE"]);
     for column in &board.columns {
         if column.cards.is_empty() {
@@ -382,8 +459,7 @@ async fn cmd_view(rt: &Runtime, globals: &GlobalOpts, api: &Api, a: &ViewArgs) -
         }
     }
     table.banner(format!("{} — {} columns", board.title, board.columns.len()));
-    let mut out = std::io::stdout();
-    table.render(&mut out).map_err(|e| usage(format!("could not write the table: {e}")))
+    Ok(table.render(out)?)
 }
 
 async fn set_state(
@@ -430,12 +506,17 @@ async fn board_of(
     Ok((scope, board))
 }
 
+/// The colour `column add` gives the new column: none for no `--hex`, or an empty one.
+fn new_column_colour(a: &ColumnAddArgs) -> Option<&HexColor> {
+    a.color.as_ref().and_then(ColorEdit::color)
+}
+
 async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd) -> Result<()> {
     match c {
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
             let found = ops::find(api, &scope, &a.project, None).await?;
-            ops::add_column(api, &scope, found.id, &a.title, &a.color).await?;
+            ops::add_column(api, &scope, found.id, &a.title, new_column_colour(a)).await?;
             println!("✓ added column {:?} to {:?}", a.title, found.title);
             Ok(())
         }
@@ -448,7 +529,7 @@ async fn cmd_column(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &ColumnCmd
             let (scope, board) =
                 board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
             let column = ops::column_of(&board, &a.column)?;
-            let (title, color) = (a.title.as_deref(), a.color.as_deref());
+            let (title, color) = (a.title.as_deref(), a.color.as_ref());
             ops::edit_column(api, &scope, board.id, column, title, color).await?;
             println!("✓ updated column {:?} on {:?}", a.column, board.title);
             Ok(())
@@ -521,7 +602,7 @@ async fn cmd_card(rt: &Runtime, globals: &GlobalOpts, api: &Api, c: &CardCmd) ->
 }
 
 /// The board an issue is already on, or the one the user named.
-async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: i64) -> Result<Board> {
+async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -> Result<Board> {
     if let Some(title) = named {
         let found = ops::find(api, scope, title, None).await?;
         return ops::view(api, scope, &found).await;
@@ -529,7 +610,7 @@ async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: i64) -> Re
     // Gitea lets an issue sit on several boards, so every open board is read and more than
     // one hit is refused rather than resolved to whichever the listing returned first.
     let mut hits = Vec::new();
-    for found in ops::list(api, scope, "open").await? {
+    for found in ops::list(api, scope, StateFilter::Open).await? {
         let board = ops::view(api, scope, &found).await?;
         if board.columns.iter().any(|c| c.cards.iter().any(|card| card.id == issue)) {
             hits.push(board);
@@ -551,22 +632,175 @@ async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: i64) -> Re
 
 /// The global id of issue `#number` in the current repository — the id every project route
 /// takes, which differs from the number the user typed as soon as an issue is transferred.
-async fn issue_id(rt: &Runtime, globals: &GlobalOpts, api: &Api, number: i64) -> Result<i64> {
+async fn issue_id(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    number: IssueIndex,
+) -> Result<IssueId> {
     let repo = rt.repo(globals)?;
-    let issue = api.issue().get_issue(&repo.slug.owner, &repo.slug.name, number).await?;
-    Ok(issue.id.get())
+    let issue = api.issue().get_issue(&repo.slug.owner, &repo.slug.name, number.get()).await?;
+    Ok(issue.id)
 }
 
-fn emit<T: serde::Serialize>(rt: &Runtime, globals: &GlobalOpts, value: &T) -> Result<()> {
-    let json = serde_json::to_value(value)
-        .map_err(|e| usage(format!("could not render that as JSON: {e}")))?;
-    // A bare `--json` must mean "the whole document" and not "project nothing" -- the latter
-    // renders `{}`, which looks like an empty board. `Triad::untabled` is that rule.
-    let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
-    let mut out = std::io::stdout();
-    triad.render(json, rt.term(), &mut out)
+/// Machine output of `value`, with `--json` resolved against `table`.
+fn emit<T: serde::Serialize>(
+    out: &mut impl Write,
+    term: &Term,
+    globals: &GlobalOpts,
+    table: &[FieldSpec],
+    value: &T,
+) -> Result<()> {
+    let json = support::to_value(value)?;
+    // `None` is a bare `--json`, whose field list is the whole answer and is already printed.
+    match Triad::for_local_table(globals, table)? {
+        Some(triad) => triad.render(json, term, out),
+        None => Ok(()),
+    }
 }
 
-fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::support::testing;
+
+    fn boards() -> Vec<ProjectRef> {
+        vec![
+            ProjectRef {
+                id: ProjectId::new(3),
+                title: "Roadmap".into(),
+                closed: false,
+                html_url: String::new(),
+            },
+            ProjectRef {
+                id: ProjectId::new(4),
+                title: "Old".into(),
+                closed: true,
+                html_url: String::new(),
+            },
+        ]
+    }
+
+    fn board() -> Board {
+        let card = |number, id, title: &str| Card {
+            number: IssueIndex::new(number),
+            id: IssueId::new(id),
+            title: title.into(),
+        };
+        let column = |id, title: &str, default, cards| Column {
+            id: gitea_core::types::ids::ColumnId::new(id),
+            title: title.into(),
+            color: None,
+            sorting: id,
+            default,
+            cards,
+        };
+        Board {
+            id: ProjectId::new(3),
+            title: "Roadmap".into(),
+            columns: vec![
+                column(11, "To Do", true, vec![card(42, 942, "add the thing"), card(7, 907, "x")]),
+                column(12, "Done", false, Vec::new()),
+            ],
+        }
+    }
+
+    /// Every output mode of `project list` and `project view` for one fixture, so a change to
+    /// either shows up as a reviewed diff.
+    #[test]
+    fn list_and_view_output_goldens() {
+        let mut report = String::new();
+        for (label, term, globals) in [
+            ("human/tty", Term::tty(100), GlobalOpts::default()),
+            ("human/piped", Term::piped(), GlobalOpts::default()),
+            ("json id,title", Term::piped(), testing::json_globals("id,title")),
+            ("jq .", Term::piped(), GlobalOpts { jq: Some(".".into()), ..Default::default() }),
+        ] {
+            let mut list = Vec::new();
+            write_boards(&mut list, &term, &globals, &boards()).expect("list renders");
+            let mut view = Vec::new();
+            write_board(&mut view, &term, &globals, &board()).expect("view renders");
+            for (what, buf) in [("list", list), ("view", view)] {
+                let text = String::from_utf8(buf).expect("utf-8");
+                report.push_str(&format!("== {what} / {label}\n{text}"));
+            }
+        }
+        insta::assert_snapshot!(report);
+    }
+
+    /// Bug this prevents: `--hex red` reaching the server, which stored it as the column's
+    /// colour, rather than being refused with the format.
+    #[test]
+    fn a_column_colour_that_is_not_hex_is_a_usage_error_naming_the_format() {
+        use clap::Parser;
+        let parse = |argv: &[&str]| crate::cli::Cli::try_parse_from(argv);
+        for argv in [
+            ["gea", "project", "column", "add", "Roadmap", "Done", "--hex", "red"],
+            ["gea", "project", "column", "edit", "Roadmap", "Done", "--hex", "red"],
+        ] {
+            let Err(e) = parse(&argv) else { panic!("{argv:?} parsed") };
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("RRGGBB"), "{e}");
+        }
+        assert!(
+            parse(&["gea", "project", "column", "add", "Roadmap", "Done", "--hex", "#0E8A16"])
+                .is_ok()
+        );
+        assert!(parse(&["gea", "project", "column", "add", "Roadmap", "Done"]).is_ok());
+    }
+
+    /// Bug this prevents: `column add --hex ""` refused as not a colour, while `column edit
+    /// --hex ""` takes it to mean no colour. On a new column it means the same: none.
+    #[test]
+    fn an_empty_colour_on_a_new_column_means_none() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: ColumnCmd,
+        }
+        let colour = |argv: &[&str]| {
+            let parsed = Harness::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let ColumnCmd::Add(a) = parsed.cmd else { panic!("add") };
+            new_column_colour(&a).map(HexColor::to_string)
+        };
+        assert_eq!(colour(&["t", "add", "Roadmap", "Done", "--hex", ""]), None);
+        assert_eq!(colour(&["t", "add", "Roadmap", "Done"]), None);
+        assert_eq!(
+            colour(&["t", "add", "Roadmap", "Done", "--hex", "#0E8A16"]).as_deref(),
+            Some("#0e8a16")
+        );
+    }
+
+    /// Bug this prevents: `gea project list | head -1` failing with a usage error (exit 2).
+    /// A reader that stops early is not a mistake on the command line; a closed pipe is an I/O
+    /// error, which the binary treats as success like every other listing.
+    #[test]
+    fn a_closed_pipe_is_an_io_error_not_a_usage_error() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let globals = GlobalOpts::default();
+        let err = write_boards(&mut Closed, &Term::piped(), &globals, &boards()).unwrap_err();
+        assert!(crate::exit::is_broken_pipe(&err), "{:?}", err.kind());
+        let err = write_board(&mut Closed, &Term::piped(), &globals, &board()).unwrap_err();
+        assert!(crate::exit::is_broken_pipe(&err), "{:?}", err.kind());
+    }
+
+    /// Bug this prevents: `--json titel` printing `[{},{}]` — a board list with nothing in it —
+    /// instead of saying the field does not exist.
+    #[test]
+    fn an_unknown_json_field_is_a_usage_error() {
+        let globals = testing::json_globals("titel");
+        let err = write_boards(&mut Vec::new(), &Term::piped(), &globals, &boards()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let err = write_board(&mut Vec::new(), &Term::piped(), &globals, &board()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+    }
 }

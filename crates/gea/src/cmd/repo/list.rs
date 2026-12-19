@@ -91,7 +91,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         if args.web {
             let who = match &owner {
                 Some(o) => o.clone(),
-                None => support::me(&api).await?,
+                None => crate::args::user::me(&api).await?,
             };
             let url =
                 format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
@@ -195,7 +195,7 @@ pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
         return false;
     }
     if let Some(topic) = &args.topic
-        && !repo.topics.iter().any(|t| t.eq_ignore_ascii_case(topic))
+        && !repo.topics.iter().any(|t| crate::cmd::support::resolve::same_name_ci(t, topic))
     {
         return false;
     }

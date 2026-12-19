@@ -40,6 +40,7 @@ use gitea_core::error::Result;
 use gitea_core::http::{Paging, Request, encode};
 use serde_json::{Map, Value};
 
+use crate::args::{UserSort, YesArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -110,8 +111,8 @@ pub struct List {
     pub two_factor: bool,
 
     /// Ordering: oldest, newest, alphabetically, reversealphabetically, recentupdate, leastupdate
-    #[arg(long, value_name = "ORDER")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "ORDER", value_parser = open_enum::<UserSort>(), hide_possible_values = true)]
+    pub sort: Option<UserSort>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -153,8 +154,8 @@ pub struct Create {
     pub send_notify: bool,
 
     /// Profile visibility: public, limited or private
-    #[arg(long, value_name = "MODE")]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "MODE", value_parser = open_enum::<VisibilityMode>(), hide_possible_values = true)]
+    pub visibility: Option<VisibilityMode>,
 
     /// Authentication source id, for an externally authenticated account
     #[arg(long, value_name = "ID")]
@@ -219,8 +220,8 @@ pub struct Edit {
     pub max_repo_creation: Option<i64>,
 
     /// Profile visibility: public, limited or private
-    #[arg(long, value_name = "MODE")]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "MODE", value_parser = open_enum::<VisibilityMode>(), hide_possible_values = true)]
+    pub visibility: Option<VisibilityMode>,
 
     /// Free-text description on the profile
     #[arg(long, value_name = "TEXT")]
@@ -244,9 +245,8 @@ pub struct Delete {
     #[arg(long)]
     pub purge: bool,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn op(cmd: &Cmd) -> &'static str {
@@ -281,7 +281,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, args: &List)
         q = q.with_is_2_fa_enabled(true);
     }
     if let Some(s) = &args.sort {
-        q = q.with_sort(s);
+        q = q.with_sort(s.as_str());
     }
 
     let cap = support::item_cap(globals);
@@ -334,7 +334,7 @@ async fn create(api: &Api, emit: &mut Emit<'_>, args: &Create) -> Result<()> {
         send_notify: Some(args.send_notify),
         source_id: args.source_id,
         username: args.username.clone(),
-        visibility: args.visibility.as_deref().map(VisibilityMode::from),
+        visibility: args.visibility.clone(),
     };
 
     let mut user = api.admin().create_user(&body).await?;
@@ -370,7 +370,7 @@ async fn delete(api: &Api, emit: &mut Emit<'_>, args: &Delete) -> Result<()> {
     } else {
         format!("delete the account {}", args.username)
     };
-    support::confirm_term(emit.term(), args.yes, &what)?;
+    support::confirm_term(emit.term(), args.yes.given(), &what)?;
 
     let q = gitea_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
     api.admin().delete_user(&args.username, &q).await?;
@@ -398,16 +398,16 @@ fn patch_from(args: &Edit) -> Map<String, Value> {
         p.insert("must_change_password".to_owned(), Value::Bool(true));
     }
     for (key, value) in [
-        ("email", &args.email),
-        ("full_name", &args.full_name),
-        ("password", &args.password),
-        ("visibility", &args.visibility),
-        ("description", &args.description),
-        ("location", &args.location),
-        ("website", &args.website),
+        ("email", args.email.as_deref()),
+        ("full_name", args.full_name.as_deref()),
+        ("password", args.password.as_deref()),
+        ("visibility", args.visibility.as_ref().map(VisibilityMode::as_str)),
+        ("description", args.description.as_deref()),
+        ("location", args.location.as_deref()),
+        ("website", args.website.as_deref()),
     ] {
         if let Some(v) = value {
-            p.insert(key.to_owned(), Value::String(v.clone()));
+            p.insert(key.to_owned(), Value::String(v.to_owned()));
         }
     }
     if let Some(n) = args.max_repo_creation {
@@ -559,7 +559,7 @@ mod tests {
         everything.email = Some("a@b".into());
         everything.full_name = Some("A".into());
         everything.password = Some("p".into());
-        everything.visibility = Some("private".into());
+        everything.visibility = Some(VisibilityMode::Private);
         everything.description = Some("d".into());
         everything.location = Some("l".into());
         everything.website = Some("w".into());

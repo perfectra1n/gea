@@ -8,12 +8,13 @@
 //! answers for the whole instance and an ordinary token answers only for what it can see. That
 //! difference is worth knowing, so the help says it: with a non-admin token this is a search of
 //! *your* repositories, and it will not error to tell you so.
-
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateRepoOption, Repository};
 use gitea_core::error::Result;
 
+use crate::args::{RepoSort, open_enum};
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -55,8 +56,8 @@ pub struct List {
     pub no_archived: bool,
 
     /// Ordering field: alpha, created, updated, size, id
-    #[arg(long, value_name = "FIELD")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
+    pub sort: Option<RepoSort>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -131,7 +132,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 q = q.with_archived(false);
             }
             if let Some(sort) = &a.sort {
-                q = q.with_sort(sort);
+                q = q.with_sort(sort.as_str());
             }
             // `--limit` reaches the server as the page size, because `/repos/search` is a
             // single-shot search rather than a walked collection.
@@ -141,11 +142,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
 
             let found = api.repo().search(&q).await?;
             let repos: Vec<Repository> = match &a.owner {
-                Some(owner) => found
-                    .data
-                    .into_iter()
-                    .filter(|r| r.owner.as_ref().is_some_and(|u| &u.login == owner))
-                    .collect(),
+                Some(owner) => found.data.into_iter().filter(|r| owned_by(r, owner)).collect(),
                 None => found.data,
             };
             emit.many(&repos, None, "repositories", |table, repos| {
@@ -210,8 +207,29 @@ fn detail(table: &mut Table, r: &Repository) {
     table.row(["ssh_url".to_owned(), r.ssh_url.clone()]);
 }
 
+/// Whether `owner` owns `repo`, its login compared as Gitea compares one: ignoring case.
+fn owned_by(repo: &Repository, owner: &str) -> bool {
+    repo.owner.as_ref().is_some_and(|u| same_name_ci(&u.login, owner))
+}
+
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: `admin repo list --owner Acme` listing nothing for the `acme`
+    /// organization, because the server's answer was filtered by exact login.
+    #[test]
+    fn the_owner_filter_ignores_case() {
+        let repo = Repository {
+            owner: Some(gitea_client::gitea_model::User {
+                login: "acme".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(super::owned_by(&repo, "Acme"));
+        assert!(!super::owned_by(&repo, "acme2"));
+        assert!(!super::owned_by(&Repository::default(), "acme"));
+    }
+
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::FakeTransport;

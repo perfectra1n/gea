@@ -22,11 +22,13 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::Result;
-use gitea_core::types::{RepoRef, RepoSlug};
+use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
 
-use crate::cmd::issue::shared::{self, Cx, LabelPatch, LabelScope, Out, label_chip};
+use crate::args::{DefaultOwner, RepoArg, YesArg};
+use crate::cmd::issue::shared::{self, Cx, LabelPatch, Out, label_chip};
 use crate::cmd::support;
+use crate::cmd::support::resolve::{self, LabelScope};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -99,8 +101,8 @@ pub struct CreateArgs {
     ///
     /// Short-only: the global `--color` (when to colourise output) already claims the long
     /// name, and clap answers a duplicate long name with a panic rather than an error.
-    #[arg(short = 'c', value_name = "HEX")]
-    pub color: Option<String>,
+    #[arg(value_parser = crate::args::refusing::<HexColor>, short = 'c', value_name = "HEX")]
+    pub color: Option<HexColor>,
 
     /// What the label means
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -125,8 +127,8 @@ pub struct EditArgs {
     pub new_name: Option<String>,
 
     /// New colour, as RRGGBB. Short-only; see `CreateArgs::color`
-    #[arg(short = 'c', value_name = "HEX")]
-    pub color: Option<String>,
+    #[arg(value_parser = crate::args::refusing::<HexColor>, short = 'c', value_name = "HEX")]
+    pub color: Option<HexColor>,
 
     /// New description
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -150,16 +152,15 @@ pub struct DeleteArgs {
     #[command(flatten)]
     pub scope: ScopeArgs,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct CloneArgs {
     /// Repository to copy labels from
-    #[arg(value_name = "OWNER/NAME", value_parser = clap::value_parser!(RepoRef))]
-    pub source: RepoRef,
+    #[arg(value_name = "OWNER/NAME")]
+    pub source: RepoArg,
 
     #[command(flatten)]
     pub scope: ScopeArgs,
@@ -196,7 +197,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Create(a) => create(&cx, &scope, a).await,
             Cmd::Edit(a) => edit(&cx, &scope, a).await,
             Cmd::Delete(a) => delete(&cx, &scope, a).await,
-            Cmd::Clone(a) => clone_from(&cx, &scope, a).await,
+            Cmd::Clone(a) => {
+                let source = a.source.complete(rt.host(), &cx.api, DefaultOwner::Me).await?;
+                clone_from(&cx, &scope, &source, a).await
+            }
         }
     })
 }
@@ -223,10 +227,8 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
         // command into a hard error.
         let owner = cx.repo()?.owner.clone();
         let org_scope = LabelScope::Org(owner.clone());
-        let (repo, org) = futures::join!(
-            shared::all_labels(&cx.api, scope),
-            shared::all_labels(&cx.api, &org_scope)
-        );
+        let (repo, org) =
+            futures::join!(resolve::labels(&cx.api, scope), resolve::labels(&cx.api, &org_scope));
         // Reassembled repository-first, organization-second, which is the order the serial
         // version produced and the order the SCOPE column is read in.
         let mut rows: Vec<(String, Label)> =
@@ -237,14 +239,10 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
         }
         rows
     } else {
-        shared::all_labels(&cx.api, scope)
-            .await?
-            .into_iter()
-            .map(|l| (scope_word(scope), l))
-            .collect()
+        resolve::labels(&cx.api, scope).await?.into_iter().map(|l| (scope_word(scope), l)).collect()
     };
 
-    // Counted before the cap is applied: `all_labels` walks the whole collection, so the total
+    // Counted before the cap is applied: `resolve::labels` walks the whole collection, so the total
     // the banner needs is already here and costs no second request.
     let total = rows.len() as u64;
     let window = support::Window::new(a.limit, globals);
@@ -272,7 +270,7 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
             cells.push(where_.clone());
         }
         cells.push(label_chip(&cx.term, label));
-        cells.push(normalise_color(&label.color));
+        cells.push(shown(&label.color));
         cells.push(label.description.clone());
         table.row(cells);
     }
@@ -300,15 +298,10 @@ fn scope_word(scope: &LabelScope) -> String {
 const DEFAULT_COLOR: &str = "#ededed";
 
 async fn create(cx: &Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
-    let color = match &a.color {
-        Some(c) => normalise_color(c),
-        None => DEFAULT_COLOR.to_owned(),
-    };
-    validate_color(&color)?;
-
+    let color = a.color.as_ref().map_or(DEFAULT_COLOR, HexColor::as_api);
     let body = gitea_model::CreateLabelOption {
         name: a.name.clone(),
-        color,
+        color: color.to_owned(),
         description: a.description.clone(),
         exclusive: Some(a.exclusive),
         is_archived: Some(false),
@@ -325,18 +318,13 @@ async fn create(cx: &Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
 // ---------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
-    let mut patch = LabelPatch {
+    let patch = LabelPatch {
         name: a.new_name.clone(),
+        color: a.color.as_ref().map(HexColor::to_string),
         description: a.description.clone(),
         exclusive: a.exclusive,
         is_archived: a.archived,
-        ..LabelPatch::default()
     };
-    if let Some(c) = &a.color {
-        let color = normalise_color(c);
-        validate_color(&color)?;
-        patch.color = Some(color);
-    }
     if patch.is_empty() {
         return Err(support::usage(
             "nothing to change; pass --name, -c/--color, -d/--description, --exclusive or \
@@ -347,7 +335,7 @@ async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
     // The edit endpoint is by id, and the user typed a name, so the id is looked up. This is
     // also the check that the label exists: a PATCH against a guessed id would hit a *different*
     // label.
-    let existing = by_name(cx, scope, &a.name).await?;
+    let existing = resolve::label(&cx.api, scope, &a.name).await?;
     let label = shared::patch_label(cx, scope, existing.id, &patch).await?;
     emit(cx, &label, "Updated", scope)
 }
@@ -355,13 +343,13 @@ async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
-    let existing = by_name(cx, scope, &a.name).await?;
+    let existing = resolve::label(&cx.api, scope, &a.name).await?;
     cx.confirm(
         &format!(
             "Delete label {:?} from {scope} (it is removed from every issue using it)",
             existing.name
         ),
-        a.yes,
+        a.yes.given(),
     )?;
     match scope {
         LabelScope::Repo(slug) => {
@@ -377,27 +365,26 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- clone
 
-async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
-    let source = RepoSlug::new(a.source.slug.owner.clone(), a.source.slug.name.clone());
-    let from = shared::all_labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
+async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArgs) -> Result<()> {
+    let from = resolve::labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
     if from.is_empty() {
         support::note(&cx.term, &format!("{source} has no labels to copy"));
         return cx.out.table(&Table::new(&cx.term));
     }
-    let existing = shared::all_labels(&cx.api, scope).await?;
+    let existing = resolve::labels(&cx.api, scope).await?;
 
     let mut created: Vec<Label> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut updated: Vec<Label> = Vec::new();
     for label in &from {
-        let hit = existing.iter().find(|l| l.name.eq_ignore_ascii_case(&label.name));
+        let hit = existing.iter().find(|l| resolve::same_name_ci(&l.name, &label.name));
         match (hit, a.overwrite) {
             // Left alone by default: a label already in use carries meaning that the source
             // repository's colour and description should not silently replace.
             (Some(_), false) => skipped.push(label.name.clone()),
             (Some(target), true) => {
                 let patch = LabelPatch {
-                    color: Some(normalise_color(&label.color)),
+                    color: Some(shown(&label.color)),
                     description: Some(label.description.clone()),
                     exclusive: Some(label.exclusive),
                     ..LabelPatch::default()
@@ -407,7 +394,7 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
             (None, _) => {
                 let body = gitea_model::CreateLabelOption {
                     name: label.name.clone(),
-                    color: normalise_color(&label.color),
+                    color: shown(&label.color),
                     description: Some(label.description.clone()),
                     exclusive: Some(label.exclusive),
                     is_archived: Some(label.is_archived),
@@ -447,51 +434,21 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, a: &CloneArgs) -> Result<()> {
 
 // ------------------------------------------------------------------------------- helpers
 
-/// A label by name, with a message that lists what does exist.
-async fn by_name(cx: &Cx, scope: &LabelScope, name: &str) -> Result<Label> {
-    let labels = shared::all_labels(&cx.api, scope).await?;
-    if let Some(hit) = labels.iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
-        return Ok(hit.clone());
-    }
-    let mut names: Vec<&str> = labels.iter().map(|l| l.name.as_str()).collect();
-    names.sort_unstable();
-    Err(support::usage(format!(
-        "{scope} has no label named {name:?}; it has: {}",
-        if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-    )))
-}
-
-/// `e11d21` and `#e11d21` both become `#e11d21`.
+/// A colour the server sent, as `gea` prints and re-sends it: `e11d21` becomes `#e11d21`.
 ///
 /// Gitea accepts both on the way in and answers with the bare form, so normalising on the way
-/// out keeps `gea label list` stable whichever way the label was created — and keeps the value
-/// paste-able back into `-c`.
-fn normalise_color(color: &str) -> String {
-    let hex = color.trim().trim_start_matches('#');
-    if hex.is_empty() { String::new() } else { format!("#{}", hex.to_ascii_lowercase()) }
-}
-
-fn validate_color(color: &str) -> Result<()> {
-    let hex = color.trim_start_matches('#');
-    // Gitea accepts 3- and 6-digit hex. Checking here rather than letting the server refuse
-    // means the message can say what the format is; the server's is "color is not valid".
-    if (hex.len() == 3 || hex.len() == 6) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(());
-    }
-    Err(support::usage(format!(
-        "{color:?} is not a colour; write it as RRGGBB or RGB hex, e.g. -c e11d21"
-    )))
+/// out keeps `gea label list` stable whichever way the label was created, and keeps the value
+/// paste-able back into `-c`. A value that is not a colour at all is shown as the server sent
+/// it rather than dropped.
+fn shown(color: &str) -> String {
+    color.parse::<HexColor>().map_or_else(|_| color.trim().to_owned(), |c| c.to_string())
 }
 
 fn emit(cx: &Cx, label: &Label, verb: &str, scope: &LabelScope) -> Result<()> {
     if cx.out.is_machine() {
         return cx.out.machine(support::to_value(label)?, &cx.term);
     }
-    cx.out.text(&format!(
-        "{verb} label {:?} ({}) in {scope}\n",
-        label.name,
-        normalise_color(&label.color)
-    ))
+    cx.out.text(&format!("{verb} label {:?} ({}) in {scope}\n", label.name, shown(&label.color)))
 }
 
 #[cfg(test)]
@@ -563,7 +520,7 @@ mod tests {
 
     /// Bug this prevents — the reported one. Against a real Gitea with 61 labels the banner
     /// said `Showing 30 labels`, which is the one thing a truncation banner must not do: claim a
-    /// count without admitting the 31 it withheld. `all_labels` walks the whole collection, so
+    /// count without admitting the 31 it withheld. `resolve::labels` walks the whole collection, so
     /// the total is already in hand before `-L` is applied and costs no second request.
     #[tokio::test]
     async fn a_truncated_list_says_how_many_it_withheld() {
@@ -729,7 +686,8 @@ mod tests {
             scope: ScopeArgs { org: None },
             overwrite: false,
         };
-        clone_from(&cx, &LabelScope::Repo(slug()), &args).await.unwrap();
+        let source = RepoSlug::new("gitea", "gitea");
+        clone_from(&cx, &LabelScope::Repo(slug()), &source, &args).await.unwrap();
 
         let posts = fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/labels");
         assert_eq!(posts.len(), 1, "only the label that did not already exist");
@@ -742,17 +700,33 @@ mod tests {
     }
 
     #[test]
-    fn colours_are_accepted_with_or_without_a_hash_and_in_three_digits() {
-        assert_eq!(normalise_color("E11D21"), "#e11d21");
-        assert_eq!(normalise_color("#e11d21"), "#e11d21");
-        assert_eq!(normalise_color(""), "");
-        assert!(validate_color("#e11d21").is_ok());
-        assert!(validate_color("fff").is_ok());
-        // A named colour is the mistake people actually make, and the message has to name the
-        // format rather than repeat the server's "color is not valid".
-        let e = validate_color("red").unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("RRGGBB"), "{e}");
+    fn server_colours_are_shown_with_a_hash_and_in_lowercase() {
+        assert_eq!(shown("E11D21"), "#e11d21");
+        assert_eq!(shown("#e11d21"), "#e11d21");
+        assert_eq!(shown("fff"), "#fff");
+        assert_eq!(shown(""), "");
+    }
+
+    /// A named colour is the mistake people actually make: it is refused while parsing the
+    /// command line, exit 2, with a message naming the format rather than the server's
+    /// "color is not valid".
+    #[test]
+    fn a_colour_flag_that_is_not_hex_is_a_usage_error_naming_the_format() {
+        use clap::Parser;
+        for argv in [
+            ["gea", "label", "create", "bug", "-c", "red"],
+            ["gea", "label", "edit", "bug", "-c", "red"],
+        ] {
+            let Err(e) = crate::cli::Cli::try_parse_from(argv) else {
+                panic!("red is not hex");
+            };
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("RRGGBB"), "{e}");
+        }
+        assert!(
+            crate::cli::Cli::try_parse_from(["gea", "label", "create", "bug", "-c", "#FFF"])
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -780,7 +754,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::piped());
-        let e = by_name(&cx, &LabelScope::Repo(slug()), "nope").await.unwrap_err();
+        let e = resolve::label(&cx.api, &LabelScope::Repo(slug()), "nope").await.unwrap_err();
         assert!(e.to_string().contains("bug, ci"), "{e}");
     }
 }

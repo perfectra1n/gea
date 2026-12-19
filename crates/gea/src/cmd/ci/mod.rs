@@ -37,10 +37,12 @@ use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::types::RepoSlug;
+use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::ActionWorkflowRun;
 
+use crate::args::actions::unreadable_reason;
+use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
@@ -48,7 +50,7 @@ use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
-use target::{CiState, Resolved, ci_state, latest_per_workflow, sort_for_display};
+use target::{Resolved, Target, latest_per_workflow, sort_for_display};
 
 /// `gea ci --help`. Set on the `Porcelain::Ci` variant, because a variant's doc comment
 /// overrides a `long_about` on the struct it wraps.
@@ -58,7 +60,7 @@ CI status, logs and reruns for a pull request, branch or commit.
 TARGET is one of:
   (nothing)        the branch you are on, as the server has it
   42, #42, a URL   a pull request
-  f36d1a7          a commit (7-40 hex characters, at least one a letter)
+  f36d1a7          a commit (7-64 hex characters, at least one a letter)
   anything else    a branch; its open pull request when it has one
 
 Every target becomes one commit, and gea ci shows the Actions runs for that commit,
@@ -69,10 +71,12 @@ marked superseded; it never changes the exit code).
 `gea ci [TARGET]` is `gea ci status [TARGET]`. A branch named like a subcommand needs
 the explicit form: `gea ci status logs`.
 
-Exit codes: 0 when every run passed (skipped counts as passed), 1 when a run failed,
-8 while a run has not finished. The same under --json. A commit with no runs at all is
-0 for `gea ci status` (an empty listing is not an error); to gate on CI, use
-`gea ci watch`, which exits 8 when no run appears within --appear-timeout.
+Exit codes: 0 when every run passed (success, skipped or neutral), 1 when a run failed
+or finished with no conclusion or one gea does not know (a note on stderr names it), 8
+while a run has not finished; `gea run view --exit-status` judges a run by the same
+rule. The same under --json. A commit with no runs at all is 0 for `gea ci status` (an
+empty listing is not an error); to gate on CI, use `gea ci watch`, which exits 8 when
+no run appears within --appear-timeout.
 
   gea ci                     # CI for the branch you are on
   gea ci 2626                # CI for pull request #2626
@@ -147,7 +151,7 @@ on them) — the route `gea run rerun --failed` takes. Runs that passed are not 
 pub struct StatusArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Also show runs a newer run of the same workflow superseded (display only: the exit code
     /// still comes from each workflow's newest run)
     #[arg(long)]
@@ -161,7 +165,7 @@ pub struct StatusArgs {
 pub struct LogsArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Every job's log, not only the failed ones
     #[arg(long, conflicts_with = "job")]
     pub all: bool,
@@ -177,7 +181,7 @@ pub struct LogsArgs {
 pub struct WatchArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Seconds between polls
     #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 5,
           value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -195,7 +199,7 @@ pub struct WatchArgs {
 pub struct RerunArgs {
     /// A pull request (42, #42, URL), a branch, or a commit. Defaults to the branch you are on
     #[arg(value_name = "TARGET")]
-    pub target: Option<String>,
+    pub target: Option<Target>,
     /// Only runs of this workflow file, e.g. `ci.yml`
     #[arg(short = 'W', long, value_name = "FILE")]
     pub workflow: Option<String>,
@@ -228,11 +232,6 @@ fn fields_for(cmd: Option<&Cmd>) -> Fields {
     }
 }
 
-/// The first seven characters of a SHA.
-pub(crate) fn sha7(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
-}
-
 /// The runs a subcommand works on: the newest per workflow (or all of them), optionally one
 /// workflow's, in the order that puts what needs attention first.
 pub(crate) fn select<'a>(
@@ -260,36 +259,53 @@ pub(crate) fn select<'a>(
 /// `-R` is added exactly when [`repo_flag`] says so, the same rule the advice of a
 /// `CiFailed`/`CiPending`/`CiNoRuns` error follows, so the `next:` line and the error under it
 /// never name two different commands.
+///
+/// Built by the same [`ci_args`](gitea_core::error::render::ci_args) as that advice, so it is as
+/// pasteable: no credentials, and shell-quoted.
 pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
-    let mut cmd = format!("gea ci {verb}");
-    if let Some(sel) = &resolved.selector {
-        cmd.push(' ');
-        cmd.push_str(sel);
-    }
-    if let Some(slug) = repo_flag(resolved, globals) {
-        cmd.push_str(&format!(" -R {slug}"));
-    }
-    cmd
+    let repo = repo_flag(resolved, globals, FollowUp::Ci);
+    let args = gitea_core::error::render::ci_args(resolved.selector.as_deref(), repo.as_ref());
+    format!("gea ci {verb}{args}")
 }
 
-/// The repository a follow-up `gea ci` command must name with `-R`, or `None` when it reaches
-/// the same one without.
+/// The command a hint or an error's advice names next, for [`repo_flag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUp {
+    /// `gea ci <verb> [target]`: a target written as a URL names its repository itself.
+    Ci,
+    /// `gea run view <id>`: a run id names no repository.
+    Run,
+}
+
+/// The repository a follow-up command must name with `-R`, or `None` when it reaches the same
+/// one without.
 ///
-/// `-R` is carried over when the user gave it, so the command runs as printed from wherever the
-/// user is — one that only works inside the checkout is not "the exact next command". It is
-/// left off when the target is a URL, which names its repository itself, and when the user gave
-/// no `-R`: the repository then came from the checkout, where the command will run again.
+/// `-R` is carried over when the user gave it, or `--host`, so the command runs as printed from
+/// wherever the user is — one that only works inside the checkout is not "the exact next
+/// command", and one that drops `--host` reaches the checkout's host there. With neither, the
+/// repository came from the checkout, where a `gea ci` command will run again; a target written
+/// as a URL names its repository, so a `gea ci` command leaves `-R` off, while a `gea run`
+/// command, whose run id names none, carries the repository the URL named.
+///
+/// The value always names the instance, as saved ([`Resolved::host`]), and is printed as
+/// `--host <saved name> -R owner/name` ([`repo_args`](gitea_core::error::render::repo_args)): a
+/// bare `-R owner/name` reaches whichever host the place it is run from does, which need not be
+/// this one, and no guess about where that is is worth a command that reaches another instance.
 ///
 /// The one source of this decision. [`hint`] prints it; the `gea ci` error variants carry it as
-/// their `slug`, which `gitea-core` renders as `-R` whenever it is set.
-pub(crate) fn repo_flag<'a>(resolved: &'a Resolved, globals: &GlobalOpts) -> Option<&'a RepoSlug> {
-    let is_url = resolved.selector.as_deref().is_some_and(|s| s.contains("://"));
-    (globals.repo.is_some() && !is_url).then_some(&resolved.slug)
-}
-
-/// The `slug` of a `gea ci` error: [`repo_flag`], as the taxonomy carries it.
-pub(crate) fn advice_slug(resolved: &Resolved, globals: &GlobalOpts) -> Option<String> {
-    repo_flag(resolved, globals).map(ToString::to_string)
+/// their `repo`, which `gitea-core` renders as `-R` whenever it is set.
+pub(crate) fn repo_flag(
+    resolved: &Resolved,
+    globals: &GlobalOpts,
+    follow_up: FollowUp,
+) -> Option<RepoRef> {
+    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
+    let named = globals.repo.is_some() || globals.host.is_some();
+    let carried = match follow_up {
+        FollowUp::Ci => named && !is_url,
+        FollowUp::Run => named || is_url,
+    };
+    carried.then(|| RepoRef { host: Some(resolved.host.to_string()), slug: resolved.slug.clone() })
 }
 
 /// The error `gea ci watch` ends with when no run appeared for the commit in time.
@@ -299,7 +315,7 @@ pub(crate) fn no_runs_error(
     workflow: Option<&str>,
 ) -> Error {
     Error::new(ErrorKind::CiNoRuns {
-        slug: advice_slug(resolved, globals),
+        repo: repo_flag(resolved, globals, FollowUp::Ci),
         target: resolved.selector.clone(),
         sha: resolved.sha.clone(),
         workflow: workflow.map(str::to_owned),
@@ -325,7 +341,7 @@ fn no_runs_message(
     runs: &[ActionWorkflowRun],
     workflow: Option<&str>,
 ) -> String {
-    let at = format!("{} ({})", sha7(&resolved.sha), resolved.label);
+    let at = format!("{} ({})", resolved.sha.short(), resolved.label);
     match workflow {
         Some(w) if !runs.is_empty() => {
             let mut have: Vec<&str> = runs.iter().map(|r| workflow_file(&r.path)).collect();
@@ -343,7 +359,7 @@ fn no_runs_message(
 // ----------------------------------------------------------------------------------- status
 
 async fn status(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &StatusArgs) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
     report(rt, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
@@ -382,7 +398,7 @@ pub(crate) async fn report(
     if selected.is_empty() {
         no_runs(rt, api, resolved, runs, workflow).await;
     }
-    view::verdict(resolved, &views, advice_slug(resolved, globals))
+    view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci))
 }
 
 /// The selected runs as `--json` prints them: the API's own objects, validated against
@@ -400,44 +416,147 @@ fn listing<'a>(selected: &[&ActionWorkflowRun]) -> Result<Listing<'a>> {
 // ------------------------------------------------------------------------------------ rerun
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
         no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
         return Ok(());
     }
-    let reran = rerun_failed(api, &resolved.slug, &selected, support::warn).await?;
-    if reran == 0 {
+    let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
+    // The reruns that went through are worth watching even when another was refused, or the
+    // token or the connection failed on a later one.
+    if reruns.reran > 0 {
+        let mut out = support::writer(globals)?;
+        writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
+        out.flush()?;
+    }
+    if reruns.into_result(&resolved, repo_flag(&resolved, globals, FollowUp::Ci))? == 0 {
         support::warn(&format!(
             "no run failed for {} ({}); there is nothing to rerun",
-            sha7(&resolved.sha),
+            resolved.sha.short(),
             resolved.label
         ));
-        return Ok(());
     }
-    let mut out = support::writer(globals)?;
-    writeln!(out, "next: {}", hint("watch", &resolved, globals))?;
-    out.flush()?;
     Ok(())
 }
 
-/// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes, and
-/// answer how many were rerun. A run that passed or is still going is not touched: rerunning a
-/// green workflow is not what "rerun CI" means, and Gitea refuses one that has not finished.
+/// What [`rerun_failed`] did: how many runs it reran, and what stopped the others.
+#[derive(Debug)]
+pub(crate) struct Reruns {
+    /// The runs whose failed jobs were rerun.
+    pub reran: usize,
+    /// What stopped the loop: a failure no other run would fare better against (a token
+    /// refused, a permission missing, the connection gone), after the reruns before it.
+    stopped: Option<Error>,
+    /// Each run the server refused to rerun, in order; each was reported as it happened.
+    refused: Vec<Error>,
+    /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
+    withheld: Option<Error>,
+    /// The failed runs skipped because their conclusion cannot be read, so there is no failed job
+    /// in them to rerun; each was reported as it was skipped.
+    unreadable: Vec<FailedRun>,
+}
+
+impl Reruns {
+    /// How many runs were rerun, or what stopped the loop, or the first refusal once every run
+    /// was tried (its own exit code: 1 for a run the server will not rerun), or the dry run's
+    /// withheld write.
+    ///
+    /// Nothing rerun while a run of `resolved` that cannot be read counts as failed is the
+    /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `repo` as [`repo_flag`]): a
+    /// failure is still there, and rerunning did nothing about it.
+    pub(crate) fn into_result(self, resolved: &Resolved, repo: Option<RepoRef>) -> Result<usize> {
+        if let Some(stopped) = self.stopped {
+            return Err(stopped);
+        }
+        match (self.refused.into_iter().next(), self.withheld) {
+            (Some(refused), _) => Err(refused),
+            (None, Some(withheld)) => Err(withheld),
+            (None, None) if self.reran == 0 && !self.unreadable.is_empty() => {
+                Err(Error::new(ErrorKind::CiFailed {
+                    repo,
+                    target: resolved.selector.clone(),
+                    sha: resolved.sha.clone(),
+                    failed: self.unreadable,
+                }))
+            }
+            (None, None) => Ok(self.reran),
+        }
+    }
+}
+
+/// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes.
+///
+/// Only a [`Verdict::Failed`] run is rerun. A run that passed or
+/// is still going is not touched: rerunning a green workflow is not what "rerun CI" means, and
+/// Gitea refuses one that has not finished. Nor is one whose conclusion cannot be read: it
+/// counts as failed for the exit code, but there is no failed job in it to rerun, so it is
+/// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A rerun the
+/// server refuses for that run alone ([`refuses_only_this_run`]) is said and the next run is
+/// tried, so one refusal does not leave the rest unrerun; any other failure — a token refused, a
+/// permission missing, the connection gone — would fail every run alike, so it stops the loop
+/// and is [`Reruns::into_result`]'s answer, with the reruns before it still counted.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
     selected: &[&ActionWorkflowRun],
     mut say: impl FnMut(&str),
-) -> Result<usize> {
-    let mut count = 0;
-    for run in selected.iter().filter(|r| ci_state(r) == CiState::Failed) {
-        request_rerun(api, slug, run.id, Rerun::Failed).await?;
-        say(&format!("reran failed jobs of {} (run {})", workflow_file(&run.path), run.id));
-        count += 1;
+) -> Reruns {
+    let mut reruns =
+        Reruns { reran: 0, stopped: None, refused: Vec::new(), withheld: None, unreadable: vec![] };
+    for run in selected.iter().filter(|r| r.verdict().fails()) {
+        let workflow = workflow_file(&run.path);
+        if run.verdict() == Verdict::Unreadable {
+            say(&format!(
+                "skipped {workflow} (run {}): it {}; there is no failed job in it to rerun",
+                run.id,
+                unreadable_reason(&run.conclusion)
+            ));
+            reruns.unreadable.push(view::failed_run(run, Vec::new()));
+            continue;
+        }
+        match request_rerun(api, slug, run.id, Rerun::Failed).await {
+            Ok(_) => {
+                say(&format!("reran failed jobs of {workflow} (run {})", run.id));
+                reruns.reran += 1;
+            }
+            Err(e) if gitea_core::dry_run::withheld(&e) => {
+                reruns.withheld = reruns.withheld.or(Some(e));
+            }
+            Err(e) if !refuses_only_this_run(&e) => {
+                reruns.stopped = Some(e);
+                break;
+            }
+            Err(e) => {
+                say(&format!(
+                    "could not rerun the failed jobs of {workflow} (run {}): {}",
+                    run.id,
+                    gitea_core::error::render::headline(e.kind())
+                ));
+                reruns.refused.push(e);
+            }
+        }
     }
-    Ok(count)
+    reruns
+}
+
+/// Whether `e` is the server refusing to rerun one run — it is not in a state to rerun, it is
+/// gone, the request about it was invalid — rather than refusing the caller or not being reached,
+/// which no other run would fare better against.
+fn refuses_only_this_run(e: &Error) -> bool {
+    match e.kind() {
+        ErrorKind::Conflict { .. }
+        | ErrorKind::StateConflict { .. }
+        | ErrorKind::Validation { .. }
+        | ErrorKind::ResourceNotFound { .. } => true,
+        ErrorKind::UnexpectedStatus { status, .. } => {
+            (400..500).contains(status) && !matches!(status, 401 | 403 | 407 | 429)
+        }
+        // Authentication and permission, transport, rate limits, the server failing, and
+        // anything a rerun's answer cannot otherwise be: the same for every run.
+        _ => false,
+    }
 }
 
 #[cfg(test)]

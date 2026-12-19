@@ -9,12 +9,14 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
-use super::target::{self, CiState, Resolved, ci_state};
-use super::view::{self, RunView, job_failed};
-use super::{LogsArgs, advice_slug, no_runs, select, sha7};
+use super::target::{self, Resolved};
+use super::view::{self, RunView};
+use super::{FollowUp, LogsArgs, no_runs, repo_flag, select};
+use crate::args::actions::unreadable_reason;
+use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support;
@@ -31,7 +33,7 @@ pub(super) async fn run(
     api: &Api,
     args: &LogsArgs,
 ) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
@@ -40,8 +42,10 @@ pub(super) async fn run(
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
     if picked.is_empty() {
-        support::warn(&nothing_to_print(&resolved, &selected, args.all));
-        return view::verdict(&resolved, &bare(&selected), advice_slug(&resolved, globals));
+        let repo = repo_flag(&resolved, globals, FollowUp::Run);
+        support::warn(&nothing_to_print(&resolved, &selected, args.all, repo.as_ref()));
+        let advice = repo_flag(&resolved, globals, FollowUp::Ci);
+        return view::verdict(&resolved, &bare(&selected), advice);
     }
     let wanted: Vec<&ActionWorkflowJob> = picked.iter().map(|(_, j)| j).collect();
     let logs = fetch_logs(api, &resolved.slug, &wanted).await?;
@@ -83,7 +87,7 @@ pub(crate) async fn pick<'a>(
     let scope: Vec<&ActionWorkflowRun> = if all || job.is_some() {
         selected.to_vec()
     } else {
-        selected.iter().copied().filter(|r| ci_state(r) == CiState::Failed).collect()
+        selected.iter().copied().filter(|r| r.verdict().fails()).collect()
     };
     let jobs: Vec<Vec<ActionWorkflowJob>> =
         futures::stream::iter(scope.iter().map(|r| fetch_jobs(api, slug, r.id)))
@@ -99,7 +103,7 @@ pub(crate) async fn pick<'a>(
         Some(r) => Ok(vec![pick_job(&pairs, job_of, describe, r)?.clone()]),
         None if all => Ok(pairs),
         None => {
-            pairs.retain(|(_, j)| job_failed(j));
+            pairs.retain(|(_, j)| j.conclusion().is_failure());
             Ok(pairs)
         }
     }
@@ -116,23 +120,36 @@ fn describe(p: &Picked<'_>) -> String {
 
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
-fn nothing_to_print(resolved: &Resolved, selected: &[&ActionWorkflowRun], all: bool) -> String {
-    let sha = sha7(&resolved.sha);
-    let count = |s: CiState| selected.iter().filter(|r| ci_state(r) == s).count();
+///
+/// The `gea run view` it names carries `-R repo` when [`repo_flag`](super::repo_flag) gives one, so it runs as
+/// printed from wherever the user is.
+pub(super) fn nothing_to_print(
+    resolved: &Resolved,
+    selected: &[&ActionWorkflowRun],
+    all: bool,
+    repo: Option<&RepoRef>,
+) -> String {
+    let sha = resolved.sha.short();
+    let count = |s: Verdict| selected.iter().filter(|r| r.verdict() == s).count();
     if all {
         format!("the runs for {sha} have no jobs yet")
-    } else if let Some(r) = selected.iter().find(|r| ci_state(r) == CiState::Failed) {
-        format!(
-            "{} (run {}) concluded {} but no job in it failed; `gea run view {}` shows why",
-            workflow_file(&r.path),
-            r.id,
-            r.conclusion,
-            r.id
-        )
-    } else if count(CiState::Pending) > 0 {
+    } else if let Some(r) = selected.iter().find(|r| r.verdict().fails()) {
+        let (workflow, id) = (workflow_file(&r.path), r.id);
+        let view = format!("gea run view {id}{}", gitea_core::error::render::repo_args(repo));
+        match r.verdict() {
+            Verdict::Unreadable => format!(
+                "{workflow} (run {id}) {}, and no job in it failed; `{view}` shows why",
+                unreadable_reason(&r.conclusion)
+            ),
+            Verdict::Failed | Verdict::Pending | Verdict::Passed => format!(
+                "{workflow} (run {id}) concluded {} but no job in it failed; `{view}` shows why",
+                r.conclusion
+            ),
+        }
+    } else if count(Verdict::Pending) > 0 {
         format!(
             "nothing has failed for {sha} yet; {} run(s) still running",
-            count(CiState::Pending)
+            count(Verdict::Pending)
         )
     } else {
         format!("no job failed for {sha}; --all prints every job")

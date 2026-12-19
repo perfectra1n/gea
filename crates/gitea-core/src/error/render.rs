@@ -26,9 +26,10 @@ use anstyle::{AnsiColor, Style};
 
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, TokenSource,
-    UpgradeProblem,
+    FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, Resource,
+    SavedNameFix, TlsProblem, TokenSource, UpgradeProblem,
 };
+use crate::types::{RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
 ///
@@ -90,6 +91,9 @@ enum Frag {
     Cmd(String),
     /// Rendered underlined.
     Url(String),
+    /// Something to find or copy as written, such as a file's path. Rendered plain, and never
+    /// wrapped, so a long one is not broken across lines.
+    Literal(String),
 }
 
 /// One line of the "what to do" section.
@@ -128,6 +132,11 @@ impl Line {
         self
     }
 
+    fn and_literal(mut self, s: impl Into<String>) -> Self {
+        self.frags.push(Frag::Literal(s.into()));
+        self
+    }
+
     fn hang(mut self, n: usize) -> Self {
         self.hang = n;
         self
@@ -144,7 +153,7 @@ impl Line {
         let mut out = String::new();
         for frag in &self.frags {
             match frag {
-                Frag::Plain(s) => out.push_str(s),
+                Frag::Plain(s) | Frag::Literal(s) => out.push_str(s),
                 Frag::Cmd(s) => out.push_str(&color.paint(s, command_style())),
                 Frag::Url(s) => out.push_str(&color.paint(s, url_style())),
             }
@@ -260,6 +269,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
+        SavedHostName { problem, .. } => problem.clone(),
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
@@ -345,17 +355,17 @@ pub fn headline(kind: &ErrorKind) -> String {
             c => format!("workflow run {run} ended in {c}"),
         },
         CiFailed { sha, failed, .. } => match failed.len() {
-            0 => format!("CI did not pass for commit {}", short_sha(sha)),
-            1 => format!("1 workflow run failed for commit {}", short_sha(sha)),
-            n => format!("{n} workflow runs failed for commit {}", short_sha(sha)),
+            0 => format!("CI did not pass for commit {}", sha.short()),
+            1 => format!("1 workflow run failed for commit {}", sha.short()),
+            n => format!("{n} workflow runs failed for commit {}", sha.short()),
         },
         CiPending { sha, pending, .. } => match pending.len() {
-            0 | 1 => format!("CI is still running for commit {}", short_sha(sha)),
-            n => format!("{n} workflow runs are still running for commit {}", short_sha(sha)),
+            0 | 1 => format!("CI is still running for commit {}", sha.short()),
+            n => format!("{n} workflow runs are still running for commit {}", sha.short()),
         },
         CiNoRuns { sha, workflow, .. } => match workflow.as_deref() {
-            Some(w) => format!("no Actions run of {w} appeared for commit {}", short_sha(sha)),
-            None => format!("no Actions run appeared for commit {}", short_sha(sha)),
+            Some(w) => format!("no Actions run of {w} appeared for commit {}", sha.short()),
+            None => format!("no Actions run appeared for commit {}", sha.short()),
         },
         PaginationDidNotTerminate { pages, .. } => {
             format!("pagination stopped after {pages} pages without reaching the end")
@@ -376,9 +386,6 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         JqCompile { .. } => "invalid --jq expression".to_owned(),
         Template { .. } => "invalid --template syntax".to_owned(),
-        PathNotFound { path, what } => {
-            format!("there is no {what} at {}", path.display())
-        }
         GitFailed { command, .. } => {
             format!("Git command failed: {}", first_words(command))
         }
@@ -433,7 +440,10 @@ fn first_words(command: &str) -> String {
 
 /// The full three-part diagnostic.
 pub fn render(err: &Error, color: Color) -> String {
-    let advice = advise(&err.kind, &err.ctx);
+    let mut advice = advise(&err.kind, &err.ctx);
+    if let Some(hint) = &err.ctx.hint {
+        advice.todo.push(Line::note(hint.clone()));
+    }
 
     let mut facts: Vec<(String, String)> = Vec::new();
     if let Some(request) = request_line(&err.ctx) {
@@ -563,38 +573,61 @@ fn settings_hint(ctx: &RequestCtx) -> String {
     format!("{}/user/settings/applications", web_base(ctx))
 }
 
-/// The first seven characters of a commit SHA, as git abbreviates one in a one-line log.
-///
-/// Character-based rather than a byte slice: the SHA reached here from outside, and slicing a
-/// string that is not the hex it should be at a non-boundary would be a panic in an error path.
-fn short_sha(sha: &str) -> String {
-    sha.chars().take(7).collect()
-}
-
 /// The arguments after `gea ci <verb>` that re-address what the user asked about: the target
 /// when there was one (none means "the branch you are on", which must stay implicit), then
-/// `-R <slug>` whenever a slug was given.
+/// `--host <saved name> -R owner/name` whenever a repository was given ([`repo_args`]).
 ///
-/// The rule here is deliberately dumb — slug present, `-R` printed — because the decision of
-/// whether the command *needs* `-R` belongs to the caller, which knows whether the user gave
-/// one and whether the target already names the repository (a pull request URL does). `gea ci`
-/// sets `slug` only when its own `next:` hint carries `-R`, so the two never disagree.
-fn ci_args(target: Option<&str>, slug: Option<&str>) -> String {
+/// The rule here is deliberately dumb — repository present, `-R` printed — because the decision
+/// of whether the command *needs* `-R` belongs to the caller, which knows whether the user gave
+/// one, whether the target already names the repository (a pull request URL does) and which
+/// instance the command talks to, which it always names with the repository. `gea ci` builds its own `next:` hint with this
+/// too, and sets `repo` only when that hint carries `-R`, so the two never disagree.
+///
+/// What is printed is meant to be pasted, so it is pasteable: a target written as a URL loses
+/// its userinfo and any sensitive query parameter rather than showing them masked (a command
+/// with `<redacted>` in it does not run), and every word is quoted where a shell would split it.
+pub fn ci_args(target: Option<&str>, repo: Option<&RepoRef>) -> String {
     let mut out = String::new();
     if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
+        let t = if crate::types::written_as_url(t) {
+            crate::http::redact::without_credentials(t)
+        } else {
+            t.to_owned()
+        };
         out.push(' ');
-        out.push_str(t);
+        out.push_str(&crate::dry_run::shell_word(&t));
     }
-    if let Some(s) = slug {
-        out.push_str(" -R ");
-        out.push_str(s);
-    }
+    out.push_str(&repo_args(repo));
     out
 }
 
+/// ` --host <host> -R owner/name`, how a `gea ci` or `gea run` command a hint or an advice names
+/// reaches `repo`: the host in `--host`, as `hosts.toml` saves it, which selects it exactly, and
+/// never folded into `-R host/owner/name`, which `-R` reads otherwise for a subpath install
+/// (`h.example/gitea/o/r` is the repository `o/r` on `h.example`). A hint's caller always sets
+/// the host: a bare `-R owner/name` reaches whichever host the place it is pasted in does. Each
+/// word quoted where a shell would split it; empty for `None`, and ` -R owner/name` for a
+/// repository with no host.
+///
+/// The one rendering of such a repository, for [`ci_args`] and for `gea ci logs`'s
+/// `gea run view` hint.
+pub fn repo_args(repo: Option<&RepoRef>) -> String {
+    let Some(r) = repo else { return String::new() };
+    let word = crate::dry_run::shell_word;
+    match &r.host {
+        Some(h) => format!(" --host {} -R {}", word(h), word(&r.slug.to_string())),
+        None => format!(" -R {}", word(&r.slug.to_string())),
+    }
+}
+
 /// One `failed:` fact for [`ErrorKind::CiFailed`]: `ci.yml (run 6442): failure — jobs: a, b — url`.
+/// A run that finished with no conclusion at all says so, rather than ending in a bare `: `.
 fn failed_run_line(run: &FailedRun) -> String {
-    let mut line = format!("{} (run {}): {}", run.workflow, run.id, run.conclusion);
+    let conclusion = match run.conclusion.trim() {
+        "" => "no conclusion",
+        c => c,
+    };
+    let mut line = format!("{} (run {}): {conclusion}", run.workflow, run.id);
     if !run.failed_jobs.is_empty() {
         line.push_str(&format!(" — jobs: {}", run.failed_jobs.join(", ")));
     }
@@ -649,19 +682,47 @@ fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
 }
 
 /// A porcelain command that lists things of this kind, for a `ResourceNotFound` remedy.
-fn list_command(kind: &str, slug: Option<&str>) -> String {
+fn list_command(kind: Resource, slug: Option<&RepoSlug>) -> String {
     let scope = slug.map(|s| format!(" -R {s}")).unwrap_or_default();
     match kind {
-        "pull request" => format!("gea pr list --state all{scope}"),
-        "issue" => format!("gea issue list --state all{scope}"),
-        "release" => format!("gea release list{scope}"),
-        "label" => format!("gea label list{scope}"),
-        "milestone" => format!("gea milestone list{scope}"),
-        "workflow run" => format!("gea run list{scope}"),
-        "team" => "gea team list".to_owned(),
-        "user" => "gea api users/search --jq '.data[].login'".to_owned(),
-        "organization" => "gea org list".to_owned(),
-        _ => match slug {
+        Resource::PullRequest => format!("gea pr list --state all{scope}"),
+        Resource::Issue => format!("gea issue list --state all{scope}"),
+        Resource::Release => format!("gea release list{scope}"),
+        Resource::Label => format!("gea label list{scope}"),
+        Resource::Milestone => format!("gea milestone list{scope}"),
+        Resource::WorkflowRun => format!("gea run list{scope}"),
+        Resource::Team => "gea team list".to_owned(),
+        Resource::User => "gea api users/search --jq '.data[].login'".to_owned(),
+        Resource::Org => "gea org list".to_owned(),
+        // No porcelain lists these on its own, so point at what does exist.
+        Resource::Asset
+        | Resource::Attachment
+        | Resource::Branch
+        | Resource::BranchProtection
+        | Resource::Collaborator
+        | Resource::Comment
+        | Resource::Commit
+        | Resource::File
+        | Resource::GpgKey
+        | Resource::Job
+        | Resource::Key
+        | Resource::Member
+        | Resource::Package
+        | Resource::PushMirror
+        | Resource::Ref
+        | Resource::Review
+        | Resource::ReviewComment
+        | Resource::Runner
+        | Resource::Secret
+        | Resource::Tag
+        | Resource::Token
+        | Resource::Topic
+        | Resource::TrackedTime
+        | Resource::Variable
+        | Resource::Webhook
+        | Resource::WikiPage
+        | Resource::Workflow
+        | Resource::Other(_) => match slug {
             Some(s) => format!("gea api repos/{s}"),
             None => "gea auth status".to_owned(),
         },
@@ -687,85 +748,111 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             ),
 
-        Connect { host, port, cause, looks_like_plaintext, scheme } => {
+        Connect { host, port, cause, scheme } => {
             let a = a
                 .fact("host", host)
                 .fact("port", if *port == 0 { String::new() } else { port.to_string() })
                 .fact("cause", cause);
             let with_port =
                 if *port == 0 { host.clone() } else { format!("{host}:{port}") };
-            if *looks_like_plaintext {
-                // The port answered — it just answered in HTTP. Telling the reader to check the
-                // port here would send them to change the one thing that is already correct.
-                a.todo(Line::text(
-                    "the server replied with HTTP, but gea used HTTPS.",
-                ))
-                .todo(Line::text("1. use an explicit HTTP address:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!("gea auth login --host http://{with_port}")))
-                .todo(Line::text("2. check the server response:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!(
-                    "curl -sS -o /dev/null -w '%{{http_code}}\\n' http://{with_port}/api/v1/version"
-                )))
-                .todo(Line::note(
-                    "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
-                ))
-            } else {
-                a.todo(Line::text(
-                    "the hostname resolved, but the connection failed.",
-                ))
-                // Both commands repeat the scheme the request used rather than asserting
-                // https. Asserting it was wrong twice over for a plain-HTTP instance: the curl
-                // went to a URL the server does not serve, and the login suggestion dropped the
-                // scheme entirely — and a bare host makes `scheme_for` guess https for anything
-                // non-loopback, so taking the advice moved the reader from this branch into the
-                // plaintext one above.
-                // Step 1 curls the address gea actually used, port and all, rather than a
-                // guessed default. It answers the question the reader has — "is it really
-                // refused, or is this gea?" — with an independent tool, and a definitive
-                // answer about the right address beats a hint about a different one.
-                .todo(Line::text("1. test the same address with curl:").hang(3))
-                .todo(Line::text("   ").and_cmd(format!(
-                    "curl -sS -o /dev/null -w '%{{http_code}}\\n' {scheme}://{with_port}/api/v1/version"
-                )))
-                .todo(
-                    Line::text("2. if the port is wrong, log in with the correct port (example: 3000):")
-                        .hang(3),
-                )
-                .todo(
-                    Line::text("   ")
-                        .and_cmd(format!("gea auth login --host {scheme}://{host}:3000")),
-                )
-                .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
-            }
+            a.todo(Line::text(
+                "the hostname resolved, but the connection failed.",
+            ))
+            // Both commands repeat the scheme the request used rather than asserting
+            // https. Asserting it was wrong twice over for a plain-HTTP instance: the curl
+            // went to a URL the server does not serve, and the login suggestion dropped the
+            // scheme entirely — and a bare host makes `scheme_for` guess https for anything
+            // non-loopback, so taking the advice moved the reader from this failure into the
+            // plaintext one.
+            // Step 1 curls the address gea actually used, port and all, rather than a
+            // guessed default. It answers the question the reader has — "is it really
+            // refused, or is this gea?" — with an independent tool, and a definitive
+            // answer about the right address beats a hint about a different one.
+            .todo(Line::text("1. test the same address with curl:").hang(3))
+            .todo(Line::text("   ").and_cmd(format!(
+                "curl -sS -o /dev/null -w '%{{http_code}}\\n' {scheme}://{with_port}/api/v1/version"
+            )))
+            .todo(
+                Line::text("2. if the port is wrong, log in with the correct port (example: 3000):")
+                    .hang(3),
+            )
+            .todo(
+                Line::text("   ")
+                    .and_cmd(format!("gea auth login --host {scheme}://{host}:3000")),
+            )
+            .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
 
-        Tls { host, cause, looks_like_private_ca } => {
+        Tls { host, cause, problem } => {
             let a = a.fact("host", host).fact("cause", cause);
-            if *looks_like_private_ca {
-                a.todo(Line::text(
-                    "this machine does not trust the server's certificate authority (CA).",
-                ))
-                .todo(Line::text("1. add the CA certificate to the system trust store, then retry"))
-                .todo(
-                    Line::text("2. or set the CA file for one command: ")
-                        .and_cmd("SSL_CERT_FILE=/path/to/ca.pem gea auth status")
-                        .hang(3),
-                )
-                .todo(Line::note(
-                    "use a trusted CA certificate. Disabling verification leaves the connection unverified.",
-                ))
-            } else {
-                a.todo(Line::text(
-                    "check for an expired certificate or a hostname mismatch.",
-                ))
-                .todo(Line::text("1. inspect the server certificate:").hang(3))
-                .todo(Line::text("   ").and_cmd(s_client_command(host)))
-                .todo(
-                    Line::text(
-                        "2. ask the server administrator to renew or correct the certificate",
+            match problem {
+                TlsProblem::UntrustedIssuer => a
+                    .todo(Line::text(
+                        "this machine does not trust the server's certificate authority (CA).",
+                    ))
+                    .todo(Line::text(
+                        "1. add the CA certificate to the system trust store, then retry",
+                    ))
+                    .todo(
+                        Line::text("2. or set the CA file for one command: ")
+                            .and_cmd("SSL_CERT_FILE=/path/to/ca.pem gea auth status")
+                            .hang(3),
                     )
-                    .hang(3),
-                )
+                    .todo(Line::note(
+                        "use a trusted CA certificate. Disabling verification leaves the connection unverified.",
+                    )),
+                TlsProblem::Certificate => a
+                    .todo(Line::text(
+                        "check for an expired certificate or a hostname mismatch.",
+                    ))
+                    .todo(Line::text("1. inspect the server certificate:").hang(3))
+                    .todo(Line::text("   ").and_cmd(s_client_command(host)))
+                    .todo(
+                        Line::text(
+                            "2. ask the server administrator to renew or correct the certificate",
+                        )
+                        .hang(3),
+                    ),
+                TlsProblem::ClientCertificate => a
+                    .todo(Line::text(
+                        "the server asks for a client certificate (mutual TLS), and gea does not present one.",
+                    ))
+                    .todo(
+                        Line::text("1. see which CAs the server accepts client certificates from:")
+                            .hang(3),
+                    )
+                    .todo(Line::text("   ").and_cmd(client_ca_command(host)))
+                    .todo(
+                        Line::text(
+                            "2. ask the server administrator to let gea in without a client certificate, or reach the instance through a proxy that presents one",
+                        )
+                        .hang(3),
+                    ),
+                // The port answered — it just answered in HTTP. Telling the reader to check the
+                // port here would send them to change the one thing that is already correct.
+                TlsProblem::Plaintext => a
+                    .todo(Line::text("the server replied with HTTP, but gea used HTTPS."))
+                    .todo(Line::text("1. use an explicit HTTP address:").hang(3))
+                    .todo(Line::text("   ").and_cmd(format!("gea auth login --host http://{host}")))
+                    .todo(Line::text("2. check the server response:").hang(3))
+                    .todo(Line::text("   ").and_cmd(format!(
+                        "curl -sS -o /dev/null -w '%{{http_code}}\\n' http://{host}/api/v1/version"
+                    )))
+                    .todo(Line::note(
+                        "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
+                    )),
+                TlsProblem::Handshake => a
+                    .todo(Line::text(
+                        "gea and the server could not agree on a TLS handshake (protocol version or cipher).",
+                    ))
+                    .todo(Line::text("1. see what the server offers:").hang(3))
+                    .todo(Line::text("   ").and_cmd(s_client_command(host)))
+                    .todo(
+                        Line::text(
+                            "2. ask the server administrator to enable TLS 1.2 or 1.3",
+                        )
+                        .hang(3),
+                    ),
             }
         }
 
@@ -788,9 +875,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
                 .hang(3),
             )
+            // What is known about the request decides whether a retry can repeat a write, so each
+            // phase says exactly that and nothing more.
             .todo(Line::note(match phase {
+                Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
+                Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
-                _ => "a write may have completed despite the timeout. Read-only requests are safe to retry.",
             })),
 
         Proxy { proxy, cause } => a
@@ -1086,6 +1176,36 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, format!("chmod 600 {}", path.display())))
             .todo(Line::note("gea will not read the file until its permissions are restricted.")),
 
+        // The headline says what is wrong with the name; the remedy is specific to it, never
+        // the generic `gea --help`, which cannot change a file.
+        SavedHostName { fix: SavedNameFix::RemoveCredentials { masked, host, path }, .. } => a
+            .todo(
+                Line::text(format!("remove the credentials from `{masked}` in "))
+                    .and_literal(path.display().to_string()),
+            )
+            .todo(
+                Line::text("a token belongs in ")
+                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+            ),
+        SavedHostName {
+            fix: SavedNameFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
+        } => {
+            let a = a.todo(
+                Line::text(format!("remove the credentials from `{masked}` in "))
+                    .and_literal(path.display().to_string()),
+            );
+            logout.iter().enumerate().fold(a, |a, (i, command)| {
+                let lead = if i == 0 { "or remove the entry with " } else { "and " };
+                a.todo(Line::text(lead).and_cmd(command.clone()))
+            })
+        }
+        SavedHostName { fix: SavedNameFix::LogOut(commands), .. } => {
+            commands.iter().enumerate().fold(a, |a, (i, command)| {
+                let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
+                a.todo(Line::text(lead).and_cmd(command.clone()))
+            })
+        }
+
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
             .fact("to", to)
@@ -1238,12 +1358,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         ResourceNotFound { kind, id, slug, server_message } => {
             let a = a
                 .fact("repository", slug.clone().map(|s| format!("{s}  (found)")).unwrap_or_default())
-                .fact(kind, id)
+                .fact(kind.name(), id)
                 .fact("server says", server_message.clone().unwrap_or_default());
             a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
             )))
-            .todo(Line::step(1, list_command(kind, slug.as_deref())))
+            .todo(Line::step(1, list_command(*kind, slug.as_ref())))
             .todo(Line::note(
                 "most issue and pull request paths use the number shown in the web UI, not the database ID.",
             ))
@@ -1342,10 +1462,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )),
 
         ChecksPending { slug, pr, pending } => {
-            let scope = slug.as_deref().map(|s| format!(" -R {s}")).unwrap_or_default();
+            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
             let a = a
                 .fact("pull request", pr)
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
@@ -1368,8 +1488,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // that failed, and gea does not know why it failed — a status check is a name, a state
         // and a URL. So the advice is the URL, and the reason there is no `gea run view` here.
         ChecksFailed { slug, pr, failed } => {
-            let scope = slug.as_deref().map(|s| format!(" -R {s}")).unwrap_or_default();
-            let mut a = a.fact("pull request", pr).fact("repository", slug.clone().unwrap_or_default());
+            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
+            let mut a = a.fact("pull request", pr).fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, FailedCheck { name, url }) in failed.iter().enumerate() {
                 let text = match url.as_deref() {
                     Some(u) => format!("{name} — {u}"),
@@ -1407,11 +1527,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         RunFailed { slug, run, conclusion, failed_jobs, url } => {
-            let scope = slug.as_deref().map(|s| format!(" -R {s}")).unwrap_or_default();
+            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
             let a = a
                 .fact("run", run)
                 .fact("ended in", conclusion)
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "failed jobs",
                     if failed_jobs.is_empty() { String::new() } else { failed_jobs.join(", ") },
@@ -1437,35 +1557,51 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // `gea run view` per run: the user asked about a commit, and `ci logs`/`ci rerun` act on
         // every failed run of it at once. The target is repeated exactly as the user gave it
         // (or omitted for "here"), so the advice resolves to the same commit when pasted back.
-        CiFailed { slug, target, sha, failed } => {
-            let args = ci_args(target.as_deref(), slug.as_deref());
+        CiFailed { repo, target, sha, failed } => {
+            let args = ci_args(target.as_deref(), repo.as_ref());
             let mut a = a
-                .fact("commit", sha)
+                .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.clone().unwrap_or_default());
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, run) in failed.iter().enumerate() {
                 let text = failed_run_line(run);
                 a = if i == 0 { a.fact("failed", text) } else { a.cont(text) };
             }
-            a.todo(Line::text("read the logs of the jobs that failed, then fix or rerun them."))
-                .todo(
-                    Line::step(1, format!("gea ci logs{args}"))
-                        .and_text("  (only the failed jobs)"),
+            // A run whose conclusion gea cannot read has no failed job to rerun, so when every
+            // failing run is one, `ci rerun` would do nothing: say why instead.
+            if !failed.is_empty() && failed.iter().all(|r| r.unreadable.is_some()) {
+                a = a.todo(Line::text(
+                    "no run here failed in a way gea can rerun: each counts as failed for a conclusion gea cannot read, and has no failed job.",
+                ));
+                for run in failed {
+                    let why = run.unreadable.as_deref().unwrap_or_default();
+                    a = a.todo(Line::text(format!("{} (run {}) {why}.", run.workflow, run.id)));
+                }
+                a.todo(
+                    Line::step(1, format!("gea ci logs{args} --all"))
+                        .and_text("  (every job's log)"),
                 )
-                .todo(
-                    Line::step(2, format!("gea ci rerun{args}"))
-                        .and_text("  (rerun only the failed jobs)"),
-                )
-                .todo(Line::note(
-                    "a failed CI run returns exit code 1, as gea pr checks does for a failed check.",
-                ))
+            } else {
+                a.todo(Line::text("read the logs of the jobs that failed, then fix or rerun them."))
+                    .todo(
+                        Line::step(1, format!("gea ci logs{args}"))
+                            .and_text("  (only the failed jobs)"),
+                    )
+                    .todo(
+                        Line::step(2, format!("gea ci rerun{args}"))
+                            .and_text("  (rerun only the failed jobs)"),
+                    )
+            }
+            .todo(Line::note(
+                "a failed CI run returns exit code 1, as gea pr checks does for a failed check.",
+            ))
         }
 
-        CiPending { slug, target, sha, pending } => {
-            let args = ci_args(target.as_deref(), slug.as_deref());
-            a.fact("commit", sha)
+        CiPending { repo, target, sha, pending } => {
+            let args = ci_args(target.as_deref(), repo.as_ref());
+            a.fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
@@ -1484,12 +1620,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // run list looks the same whether the `on:` filter skipped the push, Actions is off, or
         // Gitea is merely slow. Waiting longer is the remedy for exactly one of them, so it is
         // the command, and the rest are things to check.
-        CiNoRuns { slug, target, sha, workflow } => {
-            let args = ci_args(target.as_deref(), slug.as_deref());
+        CiNoRuns { repo, target, sha, workflow } => {
+            let args = ci_args(target.as_deref(), repo.as_ref());
             let mut a = a
-                .fact("commit", sha)
+                .fact("commit", sha.as_str())
                 .fact("target", target.clone().unwrap_or_default())
-                .fact("repository", slug.clone().unwrap_or_default())
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact("workflow", workflow.clone().unwrap_or_default())
                 .todo(Line::text("CI has not looked at this commit; the usual reasons are:"))
                 .todo(Line::text(
@@ -1657,23 +1793,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(Line::note("tablerender prints buffered rows; remaining rows are printed automatically at the end.")),
 
-        PathNotFound { path, what } => a
-            .fact("path", path.display().to_string())
-            .fact("wanted for", *what)
-            .todo(Line::text(format!(
-                "check the path to the {what}."
-            )))
-            .todo(Line::step(1, format!("ls -l {}", path.display())))
-            .todo(
-                Line::text(
-                    "2. relative paths start at the current directory, not the repository root",
-                )
-                .hang(3),
-            )
-            .todo(Line::note(
-                "check wildcard matches; some shells pass an unmatched pattern as a literal filename.",
-            )),
-
         // git's stderr goes in whole, one physical line per physical line, rather than being
         // summarised. It is the only account of what happened, and the same rule that forbids
         // discarding a server message forbids discarding this.
@@ -1814,16 +1933,13 @@ fn installer_command(tag: Option<&str>, dir: Option<&std::path::Path>, windows: 
         let _ = write!(vars, "GEA_VERSION={t} ");
     }
     if let Some(d) = dir {
-        let _ = write!(vars, "GEA_INSTALL_DIR={} ", shell_word(&d.display().to_string()));
+        let _ = write!(
+            vars,
+            "GEA_INSTALL_DIR={} ",
+            crate::dry_run::shell_word(&d.display().to_string())
+        );
     }
     format!("curl -fsSL {INSTALL_SH} | {vars}sh")
-}
-
-/// Quote a path for a POSIX shell only when it needs it, so the common case stays readable.
-fn shell_word(s: &str) -> String {
-    let plain = !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'));
-    if plain { s.to_owned() } else { format!("'{}'", s.replace('\'', "'\\''")) }
 }
 
 /// The remedy for each way `gea upgrade` can stop.
@@ -1994,6 +2110,21 @@ fn advise_upgrade(a: Advice, problem: &UpgradeProblem) -> Advice {
 /// `localhost:8443:443`, and `-servername` takes the bare name. An IP literal gets no
 /// `-servername` at all: SNI carries host names only, and `-servername [::1]` is not one.
 fn s_client_command(host: &str) -> String {
+    format!("{} </dev/null | head -20", s_client(host))
+}
+
+/// [`s_client_command`], filtered to the certificate authorities whose client certificates the
+/// server accepts: the list OpenSSL prints, under `Acceptable client certificate CA names`, when
+/// the server asks for a client certificate.
+fn client_ca_command(host: &str) -> String {
+    format!(
+        "{} </dev/null 2>/dev/null | grep -A5 'Acceptable client certificate CA names'",
+        s_client(host)
+    )
+}
+
+/// `openssl s_client -connect …` for `host`, as [`s_client_command`] describes.
+fn s_client(host: &str) -> String {
     let (name, port) = match crate::config::hosts::split_port(host) {
         Ok((name, Some(port))) => (name, port),
         Ok((name, None)) => (name, 443),
@@ -2001,7 +2132,7 @@ fn s_client_command(host: &str) -> String {
     };
     let is_ip = name.starts_with('[') || name.parse::<std::net::IpAddr>().is_ok();
     let sni = if is_ip { String::new() } else { format!(" -servername {name}") };
-    format!("openssl s_client -connect {name}:{port}{sni} </dev/null | head -20")
+    format!("openssl s_client -connect {name}:{port}{sni}")
 }
 
 #[cfg(test)]
@@ -2020,6 +2151,7 @@ mod tests {
             status: Some(403),
             token_source: Some(TokenSource::Keyring { entry: "gea:git.example.org".into() }),
             credential_kind: Some(CredentialKind::Pat),
+            hint: None,
         }
     }
 
@@ -2054,6 +2186,7 @@ mod tests {
             TwoFactorRequired { .. } => "TwoFactorRequired",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
+            SavedHostName { .. } => "SavedHostName",
             TlsVerificationDisabled => "TlsVerificationDisabled",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             NotAGitRepo => "NotAGitRepo",
@@ -2084,7 +2217,6 @@ mod tests {
             UnknownJsonField { .. } => "UnknownJsonField",
             JqCompile { .. } => "JqCompile",
             Template { .. } => "Template",
-            PathNotFound { .. } => "PathNotFound",
             GitFailed { .. } => "GitFailed",
             AgitRefused { .. } => "AgitRefused",
             UpdateAvailable { .. } => "UpdateAvailable",
@@ -2184,17 +2316,15 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "connection refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
-            // Both branches, because they give OPPOSITE advice and the gate below only
-            // guarantees a runnable command for variants it is actually handed.
-            Connect {
-                host: "172.17.0.1".into(),
-                port: 39683,
+            // A refused connection and plain HTTP on a TLS port, because they give OPPOSITE
+            // advice and the gate below only guarantees a runnable command for variants it is
+            // actually handed.
+            Tls {
+                host: "172.17.0.1:39683".into(),
                 cause: "received corrupt message of type InvalidContentType".into(),
-                looks_like_plaintext: true,
-                scheme: "https".into(),
+                problem: TlsProblem::Plaintext,
             },
             // Every other fixture here speaks https, which is exactly why the hardcoded
             // `https://` in the refused-connection advice went unnoticed. This is the case that
@@ -2203,18 +2333,27 @@ mod tests {
                 host: "192.168.1.5".into(),
                 port: 8080,
                 cause: "tcp connect error: Connection refused (os error 111)".into(),
-                looks_like_plaintext: false,
                 scheme: "http".into(),
             },
             Tls {
                 host: "git.example.org".into(),
                 cause: "invalid peer certificate: UnknownIssuer".into(),
-                looks_like_private_ca: true,
+                problem: TlsProblem::UntrustedIssuer,
             },
             Tls {
                 host: "git.example.org".into(),
                 cause: "invalid peer certificate: Expired".into(),
-                looks_like_private_ca: false,
+                problem: TlsProblem::Certificate,
+            },
+            Tls {
+                host: "git.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificate,
+            },
+            Tls {
+                host: "git.example.org".into(),
+                cause: "received fatal alert: ProtocolVersion".into(),
+                problem: TlsProblem::Handshake,
             },
             Timeout {
                 host: "git.example.org".into(),
@@ -2304,6 +2443,39 @@ mod tests {
                 path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
                 mode: 0o644,
             },
+            SavedHostName {
+                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
+                          credentials in its name; gea uses it as 'git.example.org'"
+                    .into(),
+                fix: SavedNameFix::RemoveCredentials {
+                    masked: "https://<redacted>@git.example.org".into(),
+                    host: "git.example.org".into(),
+                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+                },
+            },
+            SavedHostName {
+                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
+                          credentials in its name, and without them it names the instance \
+                          'git.example.org' is saved for; gea keeps it as written"
+                    .into(),
+                fix: SavedNameFix::RemoveCredentialsOrEntry {
+                    masked: "https://<redacted>@git.example.org".into(),
+                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+                    logout: vec![
+                        "gea auth logout --host 'https://<redacted>@git.example.org' --login a"
+                            .into(),
+                    ],
+                },
+            },
+            SavedHostName {
+                problem: "\"not a host\" is not a usable host: contains a space; hosts.toml \
+                          saves a host by that name, which only that exact name selects"
+                    .into(),
+                fix: SavedNameFix::LogOut(vec![
+                    "gea auth logout --host 'not a host' --login alice".into(),
+                    "gea auth logout --host 'not a host' --login bob".into(),
+                ]),
+            },
             TlsVerificationDisabled,
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
@@ -2361,16 +2533,16 @@ mod tests {
                 server_message: None,
             },
             ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: "4212".into(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             // The collection: no identifier in the path, and the server said why.
             ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: Some(
                     "could not find 'no-such-branch' to be a commit, branch or tag".into(),
                 ),
@@ -2378,13 +2550,13 @@ mod tests {
             // The same, with a server that said nothing usable — the remedy must not claim a
             // message is printed above when none is.
             ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             ResourceNotFound {
-                kind: "package",
+                kind: Resource::Package,
                 id: String::new(),
                 slug: None,
                 server_message: None,
@@ -2427,13 +2599,13 @@ mod tests {
                 server_message: String::new(),
             },
             ChecksPending {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 pending: vec!["build / test (pull_request)".into()],
             },
             ChecksPending { slug: None, pr: "4212".into(), pending: vec![] },
             ChecksFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 failed: vec![FailedCheck::new(
                     "build / test (pull_request)",
@@ -2448,7 +2620,7 @@ mod tests {
             },
             ChecksFailed { slug: None, pr: "4212".into(), failed: vec![] },
             RunFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 run: "918".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec!["test (ubuntu-latest)".into()],
@@ -2462,9 +2634,9 @@ mod tests {
                 url: None,
             },
             CiFailed {
-                slug: Some("perf3ct/gea".into()),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("2626".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![FailedRun::new(
                     6442,
                     "ci.yml",
@@ -2475,33 +2647,33 @@ mod tests {
             },
             // "Here": no target, so the advice must not print a stray positional.
             CiFailed {
-                slug: None,
+                repo: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![],
             },
             CiPending {
-                slug: Some("perf3ct/gea".into()),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "release.yml".into()],
             },
             CiPending {
-                slug: None,
+                repo: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec![],
             },
             CiNoRuns {
-                slug: Some("perf3ct/gea".into()),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: Some("ci.yml".into()),
             },
             CiNoRuns {
-                slug: None,
+                repo: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
             },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
@@ -2529,10 +2701,6 @@ mod tests {
                 col: Some(6),
             },
             Template { message: "unknown helper \"tablerowx\"".into(), line: 3 },
-            PathNotFound {
-                path: PathBuf::from("dist/gea-v1.2.3-linux.tar.gz"),
-                what: "release asset",
-            },
             GitFailed {
                 command: "git push origin HEAD:refs/for/main/my-topic".into(),
                 stderr: "remote: Permission to perf3ct/gea.git denied.\nfatal: unable to access 'https://git.example.org/perf3ct/gea.git/': The requested URL returned error: 403"
@@ -2687,6 +2855,28 @@ mod tests {
         ));
     }
 
+    /// Every variant's exit code, as one table a reviewer can read in a diff.
+    ///
+    /// `exit_code` has no catch-all arm, so a new variant does not compile until it is placed in
+    /// a bucket; this snapshot is where that placement becomes visible, next to every other.
+    #[test]
+    fn every_variant_has_a_pinned_exit_code() {
+        let mut table = String::new();
+        for kind in all_variants() {
+            let name = match &kind {
+                // One variant, many codes: name the problem, which is what decides it.
+                ErrorKind::Upgrade(problem) => {
+                    let debug = format!("{problem:?}");
+                    let inner = debug.split([' ', '{', '(']).next().unwrap_or_default().to_owned();
+                    format!("Upgrade({inner})")
+                }
+                other => variant_name(other).to_owned(),
+            };
+            table.push_str(&format!("{name:<28} {}\n", kind.exit_code()));
+        }
+        insta::assert_snapshot!(table);
+    }
+
     /// **The test that stops a variant shipping without a remedy.**
     ///
     /// Every `ErrorKind` must render a "what to do:" section containing at least one literal
@@ -2708,6 +2898,71 @@ mod tests {
             assert!(text.starts_with("error: "), "{name}: {text}");
             assert!(text.contains("what to do:"), "{name}: {text}");
         }
+    }
+
+    /// Bug this prevents: a `hosts.toml` warning about a saved name ending in the generic
+    /// `gea --help`, which cannot change a file. Each names its own fix: the file to remove the
+    /// credentials from, or every logout that removes the entry.
+    #[test]
+    fn a_saved_host_name_renders_its_own_fix() {
+        let render_fix = |fix: SavedNameFix| {
+            let kind = ErrorKind::SavedHostName { problem: "p".into(), fix };
+            render(&Error::new(kind), Color::Never)
+        };
+        let text = render_fix(SavedNameFix::RemoveCredentials {
+            masked: "https://<redacted>@git.example.org".into(),
+            host: "git.example.org".into(),
+            path: PathBuf::from(
+                "/a/long/enough/path/to/push/this/line/past/eighty/columns/hosts.toml",
+            ),
+        });
+        assert!(!text.contains("gea --help"), "{text}");
+        assert!(
+            text.ends_with(
+                "what to do:\n  remove the credentials from `https://<redacted>@git.example.org` \
+                 in /a/long/enough/path/to/push/this/line/past/eighty/columns/hosts.toml\n  \
+                 a token belongs in gea auth login --host git.example.org"
+            ),
+            "{text}"
+        );
+        // The host is a word of a command, quoted as one: an IPv6 literal's brackets are a glob.
+        let text = render_fix(SavedNameFix::RemoveCredentials {
+            masked: "https://<redacted>@[::1]:3000".into(),
+            host: "[::1]:3000".into(),
+            path: PathBuf::from("/h/hosts.toml"),
+        });
+        assert!(text.ends_with("gea auth login --host '[::1]:3000'"), "{text}");
+        let text = render_fix(SavedNameFix::RemoveCredentialsOrEntry {
+            masked: "https://<redacted>@git.example.org".into(),
+            path: PathBuf::from("/h/hosts.toml"),
+            logout: vec![
+                "gea auth logout --host 'https://<redacted>@git.example.org' --login a".into(),
+                "gea auth logout --host 'https://<redacted>@git.example.org' --login b".into(),
+            ],
+        });
+        assert!(!text.contains("gea --help"), "{text}");
+        assert!(
+            text.ends_with(
+                "what to do:\n  remove the credentials from `https://<redacted>@git.example.org` \
+                 in /h/hosts.toml\n  or remove the entry with \
+                 gea auth logout --host 'https://<redacted>@git.example.org' --login a\n  \
+                 and gea auth logout --host 'https://<redacted>@git.example.org' --login b"
+            ),
+            "{text}"
+        );
+        let text = render_fix(SavedNameFix::LogOut(vec![
+            "gea auth logout --host 'not a host' --login alice".into(),
+            "gea auth logout --host 'not a host' --login bob".into(),
+        ]));
+        assert!(!text.contains("gea --help"), "{text}");
+        assert!(
+            text.ends_with(
+                "what to do:\n  rename or remove the entry with \
+                 gea auth logout --host 'not a host' --login alice\n  \
+                 and gea auth logout --host 'not a host' --login bob"
+            ),
+            "{text}"
+        );
     }
 
     /// Bug this prevents: an expired OAuth session rendering the personal-access-token advice,
@@ -2822,10 +3077,51 @@ mod tests {
         assert_eq!(err.to_string(), "cancelled");
     }
 
+    /// A command's explanation of a 404 is added to the advice, and changes nothing else: the
+    /// kind, the exit code and the request survive, whichever order they were attached in.
+    #[test]
+    fn a_hint_is_the_last_note_and_keeps_the_kind_and_the_request() {
+        let kind = || ErrorKind::ResourceNotFound {
+            kind: Resource::Issue,
+            id: "42".into(),
+            slug: Some(RepoSlug::new("perf3ct", "gea")),
+            server_message: None,
+        };
+        let hinted = Error::new(kind()).with_ctx(ctx()).with_hint("time tracking may be off.");
+        assert_eq!(hinted.exit_code(), 5);
+        assert_eq!(hinted.ctx.status, Some(403));
+        let text = render(&hinted, Color::Never);
+        assert!(text.ends_with("\n  note: time tracking may be off."), "{text}");
+
+        let early = Error::new(kind()).with_hint("time tracking may be off.").with_ctx(ctx());
+        assert_eq!(render(&early, Color::Never), text);
+    }
+
     // ---------------------------------------------------------------------- snapshots
 
     fn snap(kind: ErrorKind, ctx: RequestCtx) -> String {
         render(&Error { kind: Box::new(kind), ctx: Box::new(ctx) }, Color::Never)
+    }
+
+    /// One accurate sentence per phase. Bug this prevents: a connect timeout warning that "a
+    /// write may have completed" when the connection never opened, so nothing was sent — which
+    /// sends the user to check for a change that cannot have happened.
+    #[test]
+    fn timeout_advice_matches_the_phase() {
+        let mut report = String::new();
+        for phase in [Phase::Connect, Phase::Headers, Phase::Body] {
+            let kind = ErrorKind::Timeout {
+                host: "git.example.org".into(),
+                after: Duration::from_secs(30),
+                phase,
+            };
+            let text = snap(kind, ctx());
+            if phase == Phase::Connect {
+                assert!(!text.contains("may have completed"), "{text}");
+            }
+            report.push_str(&format!("== {phase:?}\n{text}\n"));
+        }
+        insta::assert_snapshot!(report);
     }
 
     /// The worked example from the plan. This snapshot *is* the specification of the voice: if it
@@ -2943,9 +3239,9 @@ mod tests {
         c.status = Some(404);
         insta::assert_snapshot!(snap(
             ErrorKind::ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: "4212".into(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             c
@@ -2963,9 +3259,9 @@ mod tests {
         c.status = Some(404);
         insta::assert_snapshot!(snap(
             ErrorKind::ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: Some(
                     "could not find 'no-such-branch' to be a commit, branch or tag".into(),
                 ),
@@ -2984,9 +3280,9 @@ mod tests {
         c.status = Some(404);
         insta::assert_snapshot!(snap(
             ErrorKind::ResourceNotFound {
-                kind: "pull request",
+                kind: Resource::PullRequest,
                 id: String::new(),
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 server_message: None,
             },
             c
@@ -3128,7 +3424,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksPending {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 pending: vec!["build / test (pull_request)".into(), "lint".into()],
             },
@@ -3146,7 +3442,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 pr: "4212".into(),
                 failed: vec![
                     FailedCheck::new(
@@ -3212,7 +3508,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::RunFailed {
-                slug: Some("perf3ct/gea".into()),
+                slug: Some(RepoSlug::new("perf3ct", "gea")),
                 run: "918".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec!["test (ubuntu-latest)".into()],
@@ -3229,9 +3525,9 @@ mod tests {
     fn snapshot_ci_failed() {
         insta::assert_snapshot!(snap(
             ErrorKind::CiFailed {
-                slug: Some("perf3ct/gea".into()),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("2626".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![
                     FailedRun::new(
                         6442,
@@ -3247,15 +3543,50 @@ mod tests {
         ));
     }
 
+    /// Bug this prevents: advice to `gea ci rerun` a commit whose every failing run finished
+    /// with no conclusion gea can read, where `ci rerun` has no failed job to rerun and does
+    /// nothing. The advice says why instead, naming each run; with one run that did fail beside
+    /// them, `ci rerun` is still the remedy for that one.
+    #[test]
+    fn snapshot_ci_failed_with_only_unreadable_runs_does_not_advise_a_rerun() {
+        let unreadable = |id: i64, file: &str, conclusion: &str| {
+            FailedRun::new(id, file, conclusion, vec![], None).unreadable(format!(
+                "finished with the conclusion {conclusion:?}, which is not a pass"
+            ))
+        };
+        let kind = |failed| ErrorKind::CiFailed {
+            repo: None,
+            target: Some("main".into()),
+            sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
+            failed,
+        };
+        let out = snap(
+            kind(vec![unreadable(6446, "odd.yml", "stale"), unreadable(6447, "none.yml", "")]),
+            RequestCtx::default(),
+        );
+        assert!(!out.contains("gea ci rerun"), "{out}");
+        assert!(out.contains("odd.yml (run 6446) finished with the conclusion \"stale\""), "{out}");
+        insta::assert_snapshot!(out);
+
+        let mixed = snap(
+            kind(vec![
+                FailedRun::new(6442, "ci.yml", "failure", vec![], None),
+                unreadable(6446, "odd.yml", "stale"),
+            ]),
+            RequestCtx::default(),
+        );
+        assert!(mixed.contains("gea ci rerun main"), "{mixed}");
+    }
+
     /// "Here": `gea ci` with no positional. Bug this prevents: advice reading `gea ci logs  -R …`
     /// or `gea ci logs None`, either of which is a different command from the one that failed.
     #[test]
     fn snapshot_ci_failed_here_omits_the_target() {
         let out = snap(
             ErrorKind::CiFailed {
-                slug: None,
+                repo: None,
                 target: None,
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
             },
             RequestCtx::default(),
@@ -3270,9 +3601,9 @@ mod tests {
     fn snapshot_ci_pending() {
         let out = snap(
             ErrorKind::CiPending {
-                slug: Some("perf3ct/gea".into()),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 target: Some("main".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 pending: vec!["ci.yml".into(), "claude-code-review.yml".into()],
             },
             RequestCtx::default(),
@@ -3289,9 +3620,9 @@ mod tests {
     fn snapshot_ci_no_runs() {
         let out = snap(
             ErrorKind::CiNoRuns {
-                slug: None,
+                repo: None,
                 target: Some("feature/x".into()),
-                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
+                sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
             },
             RequestCtx::default(),
@@ -3301,19 +3632,6 @@ mod tests {
         assert!(!out.contains(" -R "), "{out}");
         assert!(!out.contains("--workflow names"), "{out}");
         insta::assert_snapshot!(out);
-    }
-
-    /// A local miss, next to `ResourceNotFound` above: they must not read alike, because they do
-    /// not mean alike.
-    #[test]
-    fn snapshot_path_not_found_is_local() {
-        insta::assert_snapshot!(snap(
-            ErrorKind::PathNotFound {
-                path: PathBuf::from("dist/gea-v1.2.3-linux.tar.gz"),
-                what: "release asset",
-            },
-            RequestCtx::default()
-        ));
     }
 
     /// Every line of git's stderr survives, one physical line each.
@@ -3350,12 +3668,10 @@ mod tests {
     #[test]
     fn snapshot_connect_to_a_plaintext_server() {
         insta::assert_snapshot!(snap(
-            ErrorKind::Connect {
-                host: "172.17.0.1".into(),
-                port: 39683,
+            ErrorKind::Tls {
+                host: "172.17.0.1:39683".into(),
                 cause: "received corrupt message of type InvalidContentType".into(),
-                looks_like_plaintext: true,
-                scheme: "https".into(),
+                problem: TlsProblem::Plaintext,
             },
             RequestCtx {
                 host: Some("172.17.0.1".into()),
@@ -3366,17 +3682,36 @@ mod tests {
         ));
     }
 
+    /// Bug this prevents: a server that wants a client certificate (mutual TLS) reported as an
+    /// expired or mismatched *server* certificate, with advice to renew it. The remedy is about
+    /// the certificate this end did not present, and the command shows what the server asks for.
+    #[test]
+    fn a_missing_client_certificate_is_not_the_servers_certificate() {
+        let out = snap(
+            ErrorKind::Tls {
+                host: "git.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificate,
+            },
+            RequestCtx::default(),
+        );
+        assert!(out.contains("client certificate"), "{out}");
+        assert!(!out.contains("renew"), "{out}");
+        assert!(out.contains("Acceptable client certificate CA names"), "{out}");
+        // Bug this prevents: steps that read "see which authorities the server takes client
+        // certificates from" and "a proxy that presents it", with no "it" to present.
+        insta::assert_snapshot!(out);
+    }
+
     /// The two branches must not converge: telling someone to check the port when the port is
     /// correct is the failure this split exists to prevent.
     #[test]
     fn a_plaintext_connect_does_not_blame_the_port() {
         let plain = snap(
-            ErrorKind::Connect {
-                host: "172.17.0.1".into(),
-                port: 39683,
+            ErrorKind::Tls {
+                host: "172.17.0.1:39683".into(),
                 cause: "received corrupt message of type InvalidContentType".into(),
-                looks_like_plaintext: true,
-                scheme: "https".into(),
+                problem: TlsProblem::Plaintext,
             },
             RequestCtx::default(),
         );
@@ -3388,7 +3723,6 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "connection refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
             RequestCtx::default(),
@@ -3413,7 +3747,6 @@ mod tests {
                 host: "192.168.1.5".into(),
                 port: 8080,
                 cause: "tcp connect error: Connection refused (os error 111)".into(),
-                looks_like_plaintext: false,
                 scheme: "http".into(),
             },
             RequestCtx::default(),
@@ -3436,7 +3769,6 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "connection refused".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
             RequestCtx::default(),
@@ -3452,7 +3784,6 @@ mod tests {
                 host: "git.example.org".into(),
                 port: 443,
                 cause: "tcp connect error: Connection refused (os error 111)".into(),
-                looks_like_plaintext: false,
                 scheme: "https".into(),
             },
             RequestCtx {
@@ -3582,7 +3913,7 @@ mod tests {
             ErrorKind::Tls {
                 host: "git.internal.corp".into(),
                 cause: "invalid peer certificate: UnknownIssuer".into(),
-                looks_like_private_ca: true,
+                problem: TlsProblem::UntrustedIssuer,
             },
             RequestCtx {
                 host: Some("git.internal.corp".into()),
@@ -3641,5 +3972,23 @@ mod tests {
             },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: a `gea ci` advice naming another host's repository as
+    /// `-R host/owner/name`, which for a subpath install (`h.example/gitea`) `-R` reads as the
+    /// repository `gitea/o` on `h.example`. The host goes in `--host`, as saved and quoted for a
+    /// shell, and the repository in `-R owner/name`.
+    #[test]
+    fn ci_args_name_another_host_with_host() {
+        let slug = RepoSlug::new("o", "r");
+        let on = |host: Option<&str>| RepoRef { host: host.map(str::to_owned), slug: slug.clone() };
+        for (repo, want) in [
+            (None, " main"),
+            (Some(on(None)), " main -R o/r"),
+            (Some(on(Some("h.example/gitea"))), " main --host h.example/gitea -R o/r"),
+            (Some(on(Some("bücher.example:3000"))), " main --host 'bücher.example:3000' -R o/r"),
+        ] {
+            assert_eq!(ci_args(Some("main"), repo.as_ref()), want, "{repo:?}");
+        }
     }
 }

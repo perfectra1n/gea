@@ -6,14 +6,17 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
-use gitea_core::types::RepoSlug;
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
-use super::target::{CiState, Resolved, ci_state};
-use super::{select, sha7};
+use super::select;
+use super::target::Resolved;
+use crate::args::actions::{unreadable_note, unreadable_reason};
+use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{
-    LOG_CONCURRENCY, diagnose_waiting, duration, fetch_jobs, is_queued, outcome, workflow_file,
+    LOG_CONCURRENCY, diagnose_waiting, duration, fetch_jobs, outcome, workflow_file,
 };
+use crate::cmd::support;
 use crate::output::Term;
 use crate::output::color::{display_width, paint};
 
@@ -37,11 +40,6 @@ impl<'a> RunView<'a> {
     pub(crate) fn bare(run: &'a ActionWorkflowRun) -> Self {
         Self { run, failed_jobs: Vec::new(), waiting: Vec::new(), superseded: false }
     }
-}
-
-/// A job that ended badly — the same three words that make a run [`CiState::Failed`].
-pub(crate) fn job_failed(job: &ActionWorkflowJob) -> bool {
-    matches!(job.conclusion.as_str(), "failure" | "cancelled" | "timed_out")
 }
 
 /// Fetch what the view prints under each run, [`LOG_CONCURRENCY`] runs at a time and in
@@ -69,14 +67,14 @@ async fn detail<'a>(
     diagnose: bool,
 ) -> Result<RunView<'a>> {
     let mut view = RunView::bare(run);
-    match ci_state(run) {
-        CiState::Failed => {
+    match run.verdict() {
+        Verdict::Failed | Verdict::Unreadable => {
             let jobs = fetch_jobs(api, slug, run.id).await?;
-            view.failed_jobs = jobs.into_iter().filter(job_failed).collect();
+            view.failed_jobs = jobs.into_iter().filter(|j| j.conclusion().is_failure()).collect();
         }
-        CiState::Pending if diagnose => {
+        Verdict::Pending if diagnose => {
             let jobs = fetch_jobs(api, slug, run.id).await?;
-            if jobs.iter().any(|j| is_queued(&j.status)) {
+            if jobs.iter().any(|j| j.run_status().is_queued()) {
                 view.waiting = diagnose_waiting(api, slug, &jobs).await;
             }
         }
@@ -106,51 +104,66 @@ fn current<'v, 'a>(views: &'v [RunView<'a>]) -> impl Iterator<Item = &'v RunView
 /// The verb of the next command to suggest: `logs` when something failed, `watch` while
 /// something runs, nothing when all is well. Superseded runs are not consulted.
 pub(crate) fn next_verb(views: &[RunView<'_>]) -> Option<&'static str> {
-    let states = || current(views).map(|v| ci_state(v.run));
-    if states().any(|s| s == CiState::Failed) {
+    let states = || current(views).map(|v| v.run.verdict());
+    if states().any(Verdict::fails) {
         Some("logs")
-    } else if states().any(|s| s == CiState::Pending) {
+    } else if states().any(|s| s == Verdict::Pending) {
         Some("watch")
     } else {
         None
     }
 }
 
-/// The exit code, through the taxonomy: a failed run is `CiFailed` (1), else an unfinished one
-/// is `CiPending` (8), else success. `skipped` and unrecognised conclusions block nothing, and
-/// neither does a superseded run.
+/// The exit code, through the taxonomy: a run whose [`Verdict`] fails is `CiFailed` (1), else an
+/// unfinished one is `CiPending` (8), else success. `skipped` and `neutral` block nothing, and
+/// neither does a superseded run. A run that finished with no conclusion, or one this build does
+/// not know, fails as it does under `run view --exit-status`, after a note on stderr naming it.
 ///
-/// `slug` is the repository the advice must name with `-R`, `None` when the advice needs none:
-/// [`super::advice_slug`], the same rule the `next:` line follows.
+/// `repo` is the repository the advice must name with `-R`, `None` when the advice needs none:
+/// [`super::repo_flag`], the same rule the `next:` line follows.
 pub(crate) fn verdict(
     resolved: &Resolved,
     views: &[RunView<'_>],
-    slug: Option<String>,
+    repo: Option<RepoRef>,
 ) -> Result<()> {
     let failed: Vec<FailedRun> = current(views)
-        .filter(|v| ci_state(v.run) == CiState::Failed)
+        .filter(|v| v.run.verdict().fails())
         .map(|v| {
-            FailedRun::new(
-                v.run.id.get(),
-                workflow_file(&v.run.path),
-                v.run.conclusion.clone(),
-                v.failed_jobs.iter().map(|j| j.name.clone()).collect(),
-                Some(v.run.html_url.clone()),
-            )
+            if v.run.verdict() == Verdict::Unreadable {
+                support::warn(&unreadable_note(v.run.id, &v.run.conclusion));
+            }
+            failed_run(v.run, v.failed_jobs.iter().map(|j| j.name.clone()).collect())
         })
         .collect();
     let (target, sha) = (resolved.selector.clone(), resolved.sha.clone());
     if !failed.is_empty() {
-        return Err(Error::new(ErrorKind::CiFailed { slug, target, sha, failed }));
+        return Err(Error::new(ErrorKind::CiFailed { repo, target, sha, failed }));
     }
     let pending: Vec<String> = current(views)
-        .filter(|v| ci_state(v.run) == CiState::Pending)
+        .filter(|v| v.run.verdict() == Verdict::Pending)
         .map(|v| workflow_file(&v.run.path).to_owned())
         .collect();
     if !pending.is_empty() {
-        return Err(Error::new(ErrorKind::CiPending { slug, target, sha, pending }));
+        return Err(Error::new(ErrorKind::CiPending { repo, target, sha, pending }));
     }
     Ok(())
+}
+
+/// `run` as a [`FailedRun`] of a `gea ci` error, with the jobs of it that failed; a run whose
+/// conclusion cannot be read carries [`unreadable_reason`], so the advice can say why there is
+/// nothing in it to rerun.
+pub(crate) fn failed_run(run: &ActionWorkflowRun, failed_jobs: Vec<String>) -> FailedRun {
+    let failed = FailedRun::new(
+        run.id,
+        workflow_file(&run.path),
+        run.conclusion.clone(),
+        failed_jobs,
+        Some(run.html_url.clone()),
+    );
+    match run.verdict() {
+        Verdict::Unreadable => failed.unreadable(unreadable_reason(&run.conclusion)),
+        Verdict::Failed | Verdict::Pending | Verdict::Passed => failed,
+    }
 }
 
 /// What a run is called in the view: its workflow file, qualified just enough that two
@@ -188,14 +201,14 @@ fn short_ref(path: &str) -> &str {
 }
 
 /// The mark and colour for a state.
-fn mark(state: CiState) -> (&'static str, anstyle::Style) {
+fn mark(state: Verdict) -> (&'static str, anstyle::Style) {
     use anstyle::AnsiColor::{Green, Red, Yellow};
     let fg = |c: anstyle::AnsiColor| anstyle::Style::new().fg_color(Some(c.into()));
     match state {
-        CiState::Failed => ("✗", fg(Red)),
-        CiState::Pending => ("●", fg(Yellow)),
-        CiState::Passed => ("✓", fg(Green)),
-        CiState::Other => ("-", anstyle::Style::new()),
+        Verdict::Failed => ("✗", fg(Red)),
+        Verdict::Pending => ("●", fg(Yellow)),
+        Verdict::Passed => ("✓", fg(Green)),
+        Verdict::Unreadable => ("?", fg(Red)),
     }
 }
 
@@ -228,7 +241,7 @@ pub(crate) fn render(
     term: &Term,
     next: Option<&str>,
 ) -> String {
-    let mut out = format!("{} at {}\n", resolved.label, sha7(&resolved.sha));
+    let mut out = format!("{} at {}\n", resolved.label, resolved.sha.short());
     if !views.is_empty() {
         out.push('\n');
         out.push_str(&render_runs(views, term));
@@ -266,7 +279,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
 
     let mut out = String::new();
     for (v, row) in views.iter().zip(&rows) {
-        let (sym, style) = mark(ci_state(v.run));
+        let (sym, style) = mark(v.run.verdict());
         let line = format!(
             "{} {}  {}  {}  {}  {}",
             paint(term, style, sym),
@@ -279,7 +292,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
         out.push_str(line.trim_end());
         out.push('\n');
         for job in &v.failed_jobs {
-            let (sym, style) = mark(CiState::Failed);
+            let (sym, style) = mark(Verdict::Failed);
             let name = cell(term, anstyle::Style::new(), &job.name, job_width);
             out.push_str(&format!("    {} {name}  job {}\n", paint(term, style, sym), job.id));
         }

@@ -26,6 +26,7 @@
 // genuinely broken for the only audience that sees it.
 #![allow(rustdoc::private_intra_doc_links)]
 
+use gitea_core::error::usage;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -121,10 +122,10 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
         // Unreachable in practice: the subtree was built from this very table, so anything clap
         // accepted is in it. A wrong answer here would be a table sorted differently from what
         // `lookup::op`'s binary search assumes, which is worth naming rather than unwrapping.
-        gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+        usage(format!(
             "`{group_name} {command_name}` parsed but is not in the operation table; \
              this is a bug in gea — please report it"
-        )))
+        ))
     })?;
 
     // Globals may appear at any of four depths: `gea --host x raw repo get`,

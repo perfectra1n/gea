@@ -25,7 +25,7 @@ use std::io::{BufRead, Write};
 use clap::Args as ClapArgs;
 use gitea_core::ErrorKind;
 use gitea_core::Result;
-use gitea_core::config::HostKey;
+use gitea_core::error::TlsProblem;
 use gitea_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -132,11 +132,14 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
 
+    // Every saved host on git's `host=` is a candidate, a root install among them, so a host
+    // that matches nothing here is not saved. One saved under two names is answered with nothing,
+    // and the reason goes to stderr, where the user sees why git is asking for a password.
     let key = match setup.hosts.match_prefix(host, path) {
-        Some((entry, _)) => entry.name.clone(),
-        None => {
-            let parsed = HostKey::parse(host).ok()?;
-            setup.hosts.get(&parsed).map(|e| e.name.clone())?
+        Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
+        Err(e) => {
+            common::warn(&e.kind);
+            return None;
         }
     };
     let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
@@ -201,7 +204,9 @@ fn warn_refresh_failed(kind: &ErrorKind) {
 
 fn refresh_failed_line(kind: &ErrorKind) -> String {
     match kind {
-        ErrorKind::Tls { .. } => CERTIFICATE_LIMIT.to_owned(),
+        ErrorKind::Tls {
+            problem: TlsProblem::UntrustedIssuer | TlsProblem::Certificate, ..
+        } => CERTIFICATE_LIMIT.to_owned(),
         other => format!(
             "warning: could not renew the OAuth session ({}); git gets the old token",
             gitea_core::error::render::headline(other)
@@ -221,9 +226,16 @@ mod tests {
         let tls = ErrorKind::Tls {
             host: "git.example.org".into(),
             cause: "UnknownIssuer".into(),
-            looks_like_private_ca: true,
+            problem: TlsProblem::UntrustedIssuer,
         };
         assert_eq!(refresh_failed_line(&tls), CERTIFICATE_LIMIT);
+        // A handshake the two ends cannot agree on is no certificate's fault.
+        let handshake = ErrorKind::Tls {
+            host: "git.example.org".into(),
+            cause: "received fatal alert: ProtocolVersion".into(),
+            problem: TlsProblem::Handshake,
+        };
+        assert!(!refresh_failed_line(&handshake).contains("certificate"));
         assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
     }
 

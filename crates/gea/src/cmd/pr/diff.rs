@@ -25,6 +25,7 @@ use futures::StreamExt;
 use gitea_core::Result;
 
 use super::common;
+use crate::args::PrSelector;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -46,7 +47,7 @@ Color is controlled by the global --color option.
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// List the changed file names instead of the diff
     #[arg(long, conflicts_with = "patch")]
@@ -69,7 +70,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
         if args.name_only {
             let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();

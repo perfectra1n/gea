@@ -974,6 +974,8 @@ impl Client {
                 // about them would put a wrong remedy in a 401.
                 Auth::None | Auth::Basic { .. } => None,
             },
+            // The transport knows what failed, never why: only a command can explain that.
+            hint: None,
         }
     }
 
@@ -1189,7 +1191,7 @@ impl ClientBuilder {
 
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
-        let host = authority_of(&web_base);
+        let host = crate::types::typed_url::authority_of(&web_base);
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
@@ -1236,8 +1238,11 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     // `https://https:`, and sails past every subsequent check.
     let with_scheme =
         if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
-    if authority_of(&with_scheme).is_empty() {
-        return Err(Error::new(ErrorKind::Usage(format!("{base:?} has no host"))));
+    // Read as `HostKey::parse` reads a host: one the standard reads otherwise than it was
+    // typed is refused, rather than sent to whatever host the standard makes of it.
+    if let Err(why) = crate::types::TypedUrl::parse_site(&with_scheme) {
+        let shown = redact::typed(base);
+        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}"))));
     }
     let web = with_scheme
         .trim_end_matches('/')
@@ -1245,12 +1250,6 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
         .trim_end_matches('/')
         .to_owned();
     Ok((format!("{web}/api/v1"), web))
-}
-
-fn authority_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or("").to_owned()
 }
 
 /// Both ends, because the caller compares the result against a whole literal (`null`) as well
@@ -1759,7 +1758,7 @@ mod tests {
         let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
         };
-        assert_eq!((*kind, id.as_str()), ("pull request", "4212"));
+        assert_eq!((*kind, id.as_str()), (crate::error::Resource::PullRequest, "4212"));
         assert_eq!(t.calls_to(&Method::GET, "/api/v1/repos/o/r").len(), 1, "exactly one probe");
     }
 

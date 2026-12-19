@@ -10,8 +10,30 @@
 //! still accepts for compatibility; and `https://user:pass@host` (or `https://TOKEN@host`)
 //! credentials embedded in a URL. `Sudo` is included even though it is a username rather than a secret — it names a
 //! third party the operator impersonated, which does not belong in a pasted log either.
+//!
+//! # Masking a value reads nothing
+//!
+//! A value is masked by two rules that work out nothing about the value's structure, so no
+//! parser can read it differently from them. They mask more than a parser would, and never
+//! less:
+//!
+//! 1. **The query.** Everything from the first `?` or `#` is read as `name=value` pairs, split on
+//!    `&`, `#` and any further `?`, and the value of every [`SENSITIVE_QUERY`] name is masked,
+//!    whatever its case or percent-encoding. A fragment is read the same way, for an implicit
+//!    grant's `#access_token=`. With or without a scheme: `gea api /repos/o/r?token=…` is one.
+//! 2. **The userinfo.** When the value holds an `@`, everything from the start of its authority
+//!    (after `scheme://`, after a leading `//`, or the value's start) to its **last** `@` is
+//!    masked. A password may hold any of `:`, `@`, `/`, `?` and `#`, and from the string alone
+//!    no reading of where its userinfo ends is safe: `https://u:a/b?c@h` is a password `a/b?c`.
+//!    The last `@` is never in front of the end of a userinfo.
+//!
+//! The price of rule 2 is that an `@` in a path or a query is masked as though it ended a
+//! userinfo: `https://h/o/r/src/a@b` prints as `https://<redacted>@b`, and a value without a
+//! scheme, `feature/a@b`, as `<redacted>@b`. A URL the client builds percent-encodes an `@` in its
+//! query, so this costs only the middle of a value someone typed with one in it.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// What replaces a redacted value. Deliberately not `***` — a distinctive marker is easy to
 /// grep for in a test that asserts nothing leaked.
@@ -103,7 +125,7 @@ impl<'a> BodyContext<'a> {
     /// caller has to remember to say so (see [`is_actions_secret_route`]).
     pub fn for_request(request_url: &'a str) -> Self {
         Self {
-            instance: authority(request_url),
+            instance: split_authority(request_url).map(|(_, authority, _)| host_part(authority)),
             data_is_secret: is_actions_secret_route(request_url),
         }
     }
@@ -122,14 +144,11 @@ impl BodyContext<'_> {
 /// `…/actions/secrets/NAME` and the web form's `…/settings/actions/secrets` (no trailing slash,
 /// perhaps a query) are both caught, and `…/actions/secrets-backup` is not.
 pub fn is_actions_secret_route(url: &str) -> bool {
-    let after_authority = match url.find("://") {
-        Some(i) => {
-            let rest = &url[i + 3..];
-            rest.find('/').map_or("", |j| &rest[j..])
-        }
+    let path = match split_authority(url) {
+        Some((_, _, rest)) => rest,
         None => url,
     };
-    let path = after_authority.split(['?', '#']).next().unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     segments.windows(2).any(|w| w[0] == "actions" && w[1] == "secrets")
 }
@@ -163,7 +182,7 @@ pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
 
 /// Whether `s` is one URL and nothing else: `scheme://…` with no whitespace. A body value that
 /// is one (`clone_addr`) is redacted as a URL; anything else (an issue comment) only has the
-/// URLs inside it redacted, each on its own ([`urls_in_text`]) — handing prose to [`url`] would
+/// URLs inside it redacted, each on its own ([`urls_in_text`]) — handing prose to [`url()`] would
 /// read `https://example.com or email bob@example.com` as having `example.com or email bob`
 /// for its userinfo.
 pub fn is_single_url(s: &str) -> bool {
@@ -244,32 +263,42 @@ fn is_right_delim(c: char) -> bool {
 
 /// `scheme://host/<redacted>` for an http(s) URL with a path or query that points somewhere other
 /// than `instance`; `None` for anything else (not a URL, the instance's own, nothing to hide).
+///
+/// Read off the value as [`url()`] leaves it, so the host it keeps is one the masking has already
+/// been through: whatever stood in front of the last `@` is masked before the host is looked for.
 fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     if !is_single_url(value) || !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
     }
-    let host = authority(value)?;
+    let masked = url(value);
+    let (lead, authority, rest) = split_authority(&masked)?;
+    let host = host_part(authority);
+    if host.is_empty() || rest.is_empty() || rest == "/" {
+        return None;
+    }
     if instance.is_some_and(|i| i.eq_ignore_ascii_case(host)) {
         return None;
     }
-    let scheme_end = value.find("://")? + 3;
-    let after_authority = &value[scheme_end..];
-    let rest = after_authority.find(['/', '?', '#']).map_or("", |i| &after_authority[i..]);
-    if rest.is_empty() || rest == "/" {
-        return None;
-    }
-    Some(format!("{}{host}/{MASK}", &value[..scheme_end]))
+    Some(format!("{lead}{authority}/{MASK}"))
 }
 
-/// The `host[:port]` of a URL, without any userinfo.
-fn authority(u: &str) -> Option<&str> {
-    let start = u.find("://")? + 3;
-    let rest = &u[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let auth = &rest[..end];
-    let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
-    (!host.is_empty()).then_some(host)
+/// A `scheme://` or `//` value split in front of the first `/`, `?` or `#` after its lead:
+/// `(lead, authority, rest)`. For telling a host apart and finding a path in a value the
+/// masking has been through (or one the client built), never for deciding what to mask.
+fn split_authority(value: &str) -> Option<(&str, &str, &str)> {
+    let start = authority_start(value);
+    if start == 0 {
+        return None;
+    }
+    let (lead, after) = value.split_at(start);
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    Some((lead, &after[..end], &after[end..]))
+}
+
+/// `host[:port]`: an authority after its last `@`.
+fn host_part(authority: &str) -> &str {
+    authority.rsplit('@').next().unwrap_or(authority)
 }
 
 /// [`body_value`] over a body's `(key, value)` fields.
@@ -359,85 +388,193 @@ pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Redact a URL: embedded userinfo credentials and any sensitive query parameter.
+/// Redact a URL, or any value that may be one: its userinfo and every sensitive query parameter,
+/// by the two rules of the [module docs](self), which read nothing of the value's structure.
 ///
-/// Parsing is done by hand on the string rather than through a URL type, because this must
-/// also work on malformed input — an error message printing the URL that failed to parse is
-/// exactly the case where a leak would happen.
+/// Done on the string rather than through a URL type, because this must also work on malformed
+/// input: an error message printing the URL that failed to parse is exactly the case where a
+/// leak would happen. A value without a scheme is masked too (`/repos/o/r?token=…`,
+/// `user:pass@host/owner/name`); free text belongs to [`urls_in_text`].
 pub fn url(u: &str) -> Cow<'_, str> {
-    let has_userinfo = userinfo_span(u).is_some();
-    let has_secret_query = u
-        .split_once('?')
-        .is_some_and(|(_, q)| q.split('&').any(|p| is_sensitive_query(param_name(p))));
-    if !has_userinfo && !has_secret_query {
+    let mut spans = secret_query_spans(u);
+    if let Some(span) = userinfo_span(u)
+        && !is_ssh_login(u, &span)
+    {
+        spans.push(span);
+    }
+    masked(u, spans)
+}
+
+/// `u` with each of `spans` replaced by [`MASK`], spans that overlap or abut written as one.
+fn masked(u: &str, mut spans: Vec<Range<usize>>) -> Cow<'_, str> {
+    if spans.is_empty() {
         return Cow::Borrowed(u);
     }
-
+    spans.sort_by_key(|r| r.start);
     let mut out = String::with_capacity(u.len());
-    let (before_query, query) = match u.split_once('?') {
-        Some((a, b)) => (a, Some(b)),
-        None => (u, None),
-    };
-
-    match userinfo_span(before_query) {
-        // The whole userinfo, not just a password after a `:`: `https://TOKEN@host` is how a
-        // token is commonly embedded, and from the string alone a user name cannot be told
-        // from a token. The one exception is ssh, where the user part is a login name (`git`)
-        // and never a credential, and hiding it would make a remote unrecognisable.
-        Some((start, end)) => {
-            out.push_str(&before_query[..start]);
-            let userinfo = &before_query[start..end];
-            if is_ssh(before_query) && !userinfo.contains(':') {
-                out.push_str(userinfo);
-            } else {
+    // The end of the mask written last; a span that overlaps or abuts it extends it.
+    let mut masked_to: Option<usize> = None;
+    for span in spans {
+        match masked_to {
+            Some(end) if span.start <= end => masked_to = Some(end.max(span.end)),
+            _ => {
+                out.push_str(&u[masked_to.unwrap_or(0)..span.start]);
                 out.push_str(MASK);
-            }
-            out.push_str(&before_query[end..]);
-        }
-        None => out.push_str(before_query),
-    }
-
-    if let Some(q) = query {
-        out.push('?');
-        for (i, pair) in q.split('&').enumerate() {
-            if i > 0 {
-                out.push('&');
-            }
-            let name = param_name(pair);
-            if is_sensitive_query(name) {
-                out.push_str(name);
-                out.push('=');
-                out.push_str(MASK);
-            } else {
-                out.push_str(pair);
+                masked_to = Some(span.end);
             }
         }
     }
+    out.push_str(&u[masked_to.unwrap_or(0)..]);
     Cow::Owned(out)
 }
 
-fn is_ssh(u: &str) -> bool {
-    let lower = u.to_ascii_lowercase();
-    lower.starts_with("ssh://")
-        || lower.starts_with("git+ssh://")
-        || lower.starts_with("ssh+git://")
-}
-
-fn param_name(pair: &str) -> &str {
-    pair.split_once('=').map_or(pair, |(n, _)| n)
-}
-
-/// Byte span of the `userinfo` portion of an authority, if present.
+/// A value someone typed that may be a URL, for keeping in a message, an error or a refusal:
+/// [`url()`] over the value inside any whitespace around it, which is kept as typed.
 ///
-/// The `@` must come before the first `/` of the path, or `https://host/a@b` would be read as
-/// having credentials.
-fn userinfo_span(u: &str) -> Option<(usize, usize)> {
-    let scheme_end = u.find("://").map(|i| i + 3)?;
-    let rest = &u[scheme_end..];
-    // The authority ends at the path — or at whitespace, past which nothing is the URL's.
-    let authority_end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
-    let at = rest[..authority_end].find('@')?;
-    Some((scheme_end, scheme_end + at))
+/// Called where a typed value is stored, so the credentials never sit in the type at all and
+/// every message that quotes it, now or later, quotes it masked.
+pub fn typed(value: &str) -> String {
+    let core = value.trim();
+    let start = value.len() - value.trim_start().len();
+    let (lead, trail) = (&value[..start], &value[start + core.len()..]);
+    format!("{lead}{}{trail}", url(core))
+}
+
+/// A URL with its credentials left out rather than masked, for a command meant to be pasted:
+/// no userinfo, and no sensitive query parameter. A hint that printed [`MASK`] into a command
+/// would hand the reader one that cannot run.
+///
+/// The userinfo is left out only when [`TypedUrl`](crate::types::TypedUrl) reads the value as
+/// having one, so a command never names another host than the value did: the `@` of
+/// `https://h/o/r/src/branch/a@b` is in a path, and the value keeps its host `h`. Each query pair
+/// with a value [`url()`] masks is left out. A value `TypedUrl` refuses is [`url()`]'s, masks
+/// and all: no reading of it can say which host it names.
+pub fn without_credentials(u: &str) -> String {
+    let u = u.trim();
+    let Ok(typed) = crate::types::TypedUrl::parse(u) else {
+        return url(u).into_owned();
+    };
+    let (lead, mut after) = u.split_at(authority_start(u));
+    if typed.has_credentials() {
+        let authority = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+        if let Some(at) = authority.rfind('@') {
+            after = &after[at + 1..];
+        }
+    }
+    // Only the query rule: what is left of the value has been read, and an `@` in it is no
+    // userinfo.
+    let after = masked(after, secret_query_spans(after));
+    let mut out = lead.to_owned();
+    let Some((before, query)) = after.split_once('?') else {
+        out.push_str(&after);
+        return out;
+    };
+    out.push_str(before);
+    let (query, fragment) = match query.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query, None),
+    };
+    let kept: Vec<&str> = query.split('&').filter(|p| !p.contains(MASK)).collect();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// What the masking reads as `value`'s userinfo, `@` excluded: from the start of its authority to
+/// its last `@` ([module docs](self), rule 2). `None` when the value holds no `@` after that
+/// start. For deciding whether a value carries a password; it is all [`url()`] masks.
+pub fn userinfo(value: &str) -> Option<&str> {
+    userinfo_span(value).map(|r| &value[r])
+}
+
+/// Where a value's authority starts: after a `scheme://`, after a leading `//`, or at the start.
+fn authority_start(value: &str) -> usize {
+    match value.split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => scheme.len() + 3,
+        _ if value.starts_with("//") => 2,
+        _ => 0,
+    }
+}
+
+/// RFC 3986's `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn is_scheme(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Rule 2: from the authority's start to the last `@`. `None` when nothing stands there.
+fn userinfo_span(value: &str) -> Option<Range<usize>> {
+    let start = authority_start(value);
+    let at = value.rfind('@')?;
+    (at > start).then_some(start..at)
+}
+
+/// Rule 1: the value of each sensitive parameter, from the first `?` or `#` on.
+///
+/// A pair starts after any `?`, `&` or `#`, so `?a=1?token=x` still masks `x`. A sensitive value
+/// ends only at `&`, `#` or the end: a server reads a `?` inside a value as part of it, so
+/// `token=Ab12?Cd34` masks `Ab12?Cd34` whole.
+fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
+    let Some(q) = value.find(['?', '#']) else { return Vec::new() };
+    let mut spans = Vec::new();
+    let mut piece = q + 1;
+    let ends = value[piece..]
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '&' | '#' | '?'))
+        .map(|(i, _)| q + 1 + i)
+        .chain(std::iter::once(value.len()));
+    for end in ends {
+        if let Some((name, v)) = value[piece..end].split_once('=')
+            && !v.is_empty()
+            && is_sensitive_query(&percent_decoded(name))
+        {
+            let start = piece + name.len() + 1;
+            let value_end = value[start..].find(['&', '#']).map_or(value.len(), |i| start + i);
+            spans.push(start..value_end);
+        }
+        piece = end + 1;
+    }
+    spans
+}
+
+/// `%XX` decoded, as a server decodes a parameter's name before it looks it up. Bytes that do not
+/// decode to UTF-8 come out replaced, which no sensitive name contains.
+fn percent_decoded(s: &str) -> Cow<'_, str> {
+    if !s.contains('%') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Whether the userinfo `span` of `value` is an ssh login name, left alone: under an ssh scheme,
+/// the user part is a login (`git`) and never a credential, and hiding it would make a remote
+/// unrecognisable. Only a plain name is one; anything a password could hold is masked.
+fn is_ssh_login(value: &str, span: &Range<usize>) -> bool {
+    let lower = value[..span.start].to_ascii_lowercase();
+    let ssh = ["ssh://", "git+ssh://", "ssh+git://"].contains(&lower.as_str());
+    ssh && !value[span.clone()].contains([':', '@', '/', '?', '#'])
 }
 
 /// Last-resort scrub of free text that may embed a known secret.
@@ -463,6 +600,240 @@ pub fn text<'a>(s: &'a str, secrets: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every shape a password has been printed in part from: one with a `?`, an `@`, a `/`, a `#`
+    /// or a `:` in it, a token with a `/` in it, a `/`-split secret, and a schemeless one in front
+    /// of `owner/name`. Each with the fragments of it that must never be printed.
+    const LEAKY: &[(&str, &[&str])] = &[
+        ("https://u:S3cr?tZq9@h/o/r", &["S3cr", "tZq9"]),
+        ("https://u:Pq8x@ssW0rdQ@h/o/r", &["Pq8x", "ssW0rdQ"]),
+        ("https://u:Ab7k/Cd9Xy@h/o/r", &["Ab7k", "Cd9Xy"]),
+        ("https://u:Hj4m#Kp2Wz@h/o/r", &["Hj4m", "Kp2Wz"]),
+        ("https://u:Kx3v:Lm8Ty@h/o/r", &["Kx3v", "Lm8Ty"]),
+        ("https://u:Pw3d@Qs5x/Ry7z@h/o", &["Pw3d", "Qs5x", "Ry7z"]),
+        ("https://Tk9Qm2/Xv7Lp@h/o/r", &["Tk9Qm2", "Xv7Lp"]),
+        ("https://Ab3q/Cd4w/Ef5z@h", &["Ab3q", "Cd4w", "Ef5z"]),
+        ("//u:S3cr?tZq9@h/o/r", &["S3cr", "tZq9"]),
+        ("//Tk9Qm2/Xv7Lp@h/o/r", &["Tk9Qm2", "Xv7Lp"]),
+        ("u:S3cr?tZq9@h/o/r", &["S3cr", "tZq9"]),
+        ("u:Hj4m#Kp2Wz@h/o/r", &["Hj4m", "Kp2Wz"]),
+        ("u:Pw3d@Qs5x/Ry7z@h", &["Pw3d", "Qs5x", "Ry7z"]),
+        ("Tk9Qm2/Xv7Lp@h/o/r", &["Tk9Qm2", "Xv7Lp"]),
+        ("Ab3q/Cd4w/Ef5z@h", &["Ab3q", "Cd4w", "Ef5z"]),
+        ("u:Pw7Rk3@o/r", &["Pw7Rk3"]),
+        ("https://h/x?token=a@Qz8Vt4", &["Qz8Vt4"]),
+        ("https://h/x?token=Ab12?Cd34", &["Ab12", "Cd34"]),
+        ("o/r?token=Ab12?Cd34", &["Ab12", "Cd34"]),
+    ];
+
+    /// Bug this prevents: a password printed in part because the masking first worked out where
+    /// the userinfo ends, and a parser read it as ending somewhere else. The userinfo rule reads
+    /// nothing: from the authority's start to the last `@`, so it covers every one of these
+    /// passwords, however a parser would split it.
+    #[test]
+    fn the_userinfo_rule_covers_every_password() {
+        for (value, fragments) in LEAKY {
+            let span = userinfo_span(value);
+            let covered = span.clone().map_or("", |r| &value[r]);
+            let query: Vec<&str> =
+                secret_query_spans(value).into_iter().map(|r| &value[r]).collect();
+            for fragment in *fragments {
+                assert!(
+                    covered.contains(fragment) || query.iter().any(|q| q.contains(fragment)),
+                    "{value}: {fragment} outside {span:?} and {query:?}"
+                );
+            }
+        }
+    }
+
+    /// Bug this prevents: a token in a query printed by `gea api … --dry-run`, because the query
+    /// was masked only behind a `scheme://`. Every sensitive parameter's value is masked, whatever
+    /// the case of its name, wherever in the query it sits, with or without a scheme, and in a
+    /// fragment too (an implicit grant's `#access_token=`); the rest is kept.
+    #[test]
+    fn the_query_rule_masks_every_sensitive_value_and_keeps_the_rest() {
+        for (value, kept) in [
+            ("https://h/x?token=Qz8Vt4", "https://h/x?token=<redacted>"),
+            (
+                "https://h/x?page=1&access_token=Qz8Vt4",
+                "https://h/x?page=1&access_token=<redacted>",
+            ),
+            ("/repos/o/r/x?private_token=Qz8Vt4", "/repos/o/r/x?private_token=<redacted>"),
+            ("repos/o/r?ToKeN=Qz8Vt4#frag", "repos/o/r?ToKeN=<redacted>#frag"),
+            (
+                "https://h/x?Access_Token=Qz8Vt4&page=2#f",
+                "https://h/x?Access_Token=<redacted>&page=2#f",
+            ),
+            (
+                "https://h/x#access_token=Qz8Vt4&state=s",
+                "https://h/x#access_token=<redacted>&state=s",
+            ),
+            ("https://h/x?%74oken=Qz8Vt4", "https://h/x?%74oken=<redacted>"),
+            ("https://h/x?a=1?token=Qz8Vt4", "https://h/x?a=1?token=<redacted>"),
+            ("?a=1?token=Qz8Vt4", "?a=1?token=<redacted>"),
+            ("https://h/x?token=Qz8Vt4?Cd34", "https://h/x?token=<redacted>"),
+            ("https://h/x?token=Qz8Vt4?Cd34&page=2", "https://h/x?token=<redacted>&page=2"),
+            ("https://h/x?token=Ab12?Qz8Vt4#f", "https://h/x?token=<redacted>#f"),
+            ("https://h/x?token=", "https://h/x?token="),
+            ("https://h/x?page=2", "https://h/x?page=2"),
+        ] {
+            assert_eq!(url(value), kept, "{value}");
+            assert_eq!(typed(value), kept, "{value}");
+            assert!(!without_credentials(value).contains("Qz8Vt4"), "{value}");
+        }
+    }
+
+    /// Bug this prevents: a command built for a URL with an `@` in its path aimed at another
+    /// host: `https://h/o/r/src/branch/a@b` lost what the masking took for a userinfo and came
+    /// out `https://b`. Only credentials the URL is read as having are left out; a URL with
+    /// none is kept as it is, apart from a sensitive query parameter.
+    #[test]
+    fn leaving_out_credentials_never_changes_the_host() {
+        for (value, kept) in [
+            ("https://h/o/r/src/branch/a@b", "https://h/o/r/src/branch/a@b"),
+            ("https://h/o/r/src/branch/a@b?token=Qz8Vt4&x=1", "https://h/o/r/src/branch/a@b?x=1"),
+            ("https://h/o/r/pulls/1#a@b", "https://h/o/r/pulls/1#a@b"),
+            ("https://u:P@ssW0rdQ@h/o/r/pulls/1", "https://h/o/r/pulls/1"),
+            ("//TOKEN@h:3000/o/r", "//h:3000/o/r"),
+            ("u:p@h/o/r?token=Qz8Vt4", "h/o/r"),
+            ("https://h/o/r?a=1?token=Qz8Vt4#f", "https://h/o/r#f"),
+            ("https://h/o/r?next=a@b&token=Qz8Vt4", "https://h/o/r?next=a@b"),
+        ] {
+            assert_eq!(without_credentials(value), kept, "{value}");
+        }
+        // Read as no URL at all, a value keeps its masks rather than lose a host.
+        assert_eq!(without_credentials("https://u:S3cr?tZq9@h/o"), "https://<redacted>@h/o");
+    }
+
+    /// Every masker, every shape: no fragment of any password survives.
+    #[test]
+    fn no_masker_prints_a_fragment_of_any_shape() {
+        for (value, fragments) in LEAKY {
+            let mut said =
+                vec![url(value).into_owned(), typed(value), typed(&format!(" {value}\n"))];
+            // A command is built for a value read as a host and a path, and names that host: a
+            // value `TypedUrl` reads with no userinfo comes back as it is (see
+            // `leaving_out_credentials_never_changes_the_host`). Every other one loses them.
+            //
+            // The exemption is deliberate, and it is why `https://Ab3q/Cd4w/Ef5z@h` comes back
+            // whole from `without_credentials` alone: the standard reads it as host `ab3q` with
+            // path `/Cd4w/Ef5z@h`, so stripping a "userinfo" there would aim the command at a
+            // different host than the one the command used. It cannot leak in practice: every
+            // argument that takes a host refuses an `@` after the authority before any parse, so
+            // such a value reaches a hint only after the command accepted `ab3q` as its host; and
+            // every other masker (`url`, `typed`, `text`, `urls_in_text`, `body_value`,
+            // `json_body`) still hides it, as this loop checks.
+            let bare = crate::types::TypedUrl::parse(value).is_ok_and(|t| !t.has_credentials());
+            if !bare {
+                said.push(without_credentials(value));
+            }
+            if value.contains("://") {
+                said.push(text(value, &[]).into_owned());
+                said.push(urls_in_text(&format!("see {value} now")).into_owned());
+                said.push(body_value(BodyContext::default(), "clone_addr", value));
+                said.push(body_value(BodyContext::default(), "target_url", value));
+                let mut json = serde_json::json!({ "url": value, "body": format!("({value})") });
+                json_body(BodyContext::for_request("https://h/api/v1/x"), &mut json);
+                said.push(json.to_string());
+            }
+            for out in said {
+                for fragment in *fragments {
+                    assert!(!out.contains(fragment), "{value:?} kept {fragment:?}: {out}");
+                }
+            }
+        }
+    }
+
+    /// The price of a rule that reads nothing: an `@` in a path or a query is masked as if it
+    /// ended a userinfo, since `https://h/o/r@x` cannot be told from a password `h/o/r` on host
+    /// `x`. Masking more is safe; a URL the client builds itself percent-encodes the `@` in a
+    /// query, so it is a value someone typed that loses its middle.
+    #[test]
+    fn an_at_in_a_path_or_a_query_is_masked_as_userinfo() {
+        assert_eq!(
+            url("https://h/o/r/contents/mail@example.txt"),
+            "https://<redacted>@example.txt"
+        );
+        assert_eq!(url("https://h/o/r?next=a@b"), "https://<redacted>@b");
+        assert_eq!(typed("feature/a@b"), "<redacted>@b");
+        assert_eq!(url("https://h/o/r?q=a%40b"), "https://h/o/r?q=a%40b");
+    }
+
+    /// Bug this prevents: a typed URL's credentials kept in an error, a refusal or a selector,
+    /// in every shape a value is typed in, a scheme-relative or schemeless one included.
+    #[test]
+    fn a_typed_value_loses_its_credentials_in_every_shape() {
+        for (value, kept) in [
+            ("https://user:pass@h/o/r/pulls/1", "https://<redacted>@h/o/r/pulls/1"),
+            ("//user:pass@h/o/r/pulls/1", "//<redacted>@h/o/r/pulls/1"),
+            ("user:pass@h/o/r", "<redacted>@h/o/r"),
+            ("TOKEN@h/o/r", "<redacted>@h/o/r"),
+            ("https://h/o/r/pulls/1?token=pass", "https://h/o/r/pulls/1?token=<redacted>"),
+            ("o/r", "o/r"),
+            // An `@` in a value without a scheme is masked as a userinfo's end, a branch's included.
+            ("feature/a@b", "<redacted>@b"),
+            ("42", "42"),
+        ] {
+            assert_eq!(typed(value), kept, "{value}");
+        }
+    }
+
+    /// Bug this prevents: a password with a `?`, an `@`, a `:`, a `#` or a `/` in it printed in
+    /// part, because the masking read the userinfo as ending at its first `@`, or took the `?`
+    /// for the start of the query, while the parsers read it as ending at the last `@`. Every
+    /// shape of URL, every redactor: no fragment of the password survives.
+    #[test]
+    fn no_fragment_of_a_password_survives_any_redactor() {
+        for (password, fragments) in [
+            ("S3cr?tZq9", &["S3cr", "tZq9"][..]),
+            ("Pq8x@ssW0rdQ", &["Pq8x", "ssW0rdQ"]),
+            ("Ab7k/Cd9Xy", &["Ab7k", "Cd9Xy"]),
+            ("Hj4m#Kp2Wz", &["Hj4m", "Kp2Wz"]),
+            ("Kx3v:Lm8Ty", &["Kx3v", "Lm8Ty"]),
+        ] {
+            for shape in [
+                "https://u:{}@h/o/r/pulls/1",
+                "https://u:{}@h:3000",
+                "https://u:{}@h?x=1",
+                "https://u:{}@",
+                "//u:{}@h/o/r",
+                "u:{}@h/o/r",
+                "u:{}@:99999",
+                " https://u:{}@h/o/r ",
+            ] {
+                let value = shape.replace("{}", password);
+                let mut said = vec![typed(&value)];
+                // Free text is scrubbed of what reads as a URL in it: `scheme://…`.
+                if value.trim().contains("://") {
+                    said.push(text(&value, &[]).into_owned());
+                    said.push(url(value.trim()).into_owned());
+                    said.push(urls_in_text(&format!("see {value} now")).into_owned());
+                    said.push(body_value(BodyContext::default(), "clone_addr", value.trim()));
+                }
+                for out in said {
+                    for fragment in fragments {
+                        assert!(!out.contains(fragment), "{value:?} kept {fragment:?}: {out}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bug this prevents: a space or a newline in front of a scheme-relative or a bare
+    /// `user:pass@host/…` value (a paste, a quoted shell word) hiding its credentials from the
+    /// masking, because the authority was read from the first character on. The whitespace is
+    /// kept as typed; only what it surrounds is read.
+    #[test]
+    fn whitespace_around_a_typed_value_does_not_defeat_the_masking() {
+        for (value, kept) in [
+            (" //user:pass@h/o/r/pulls/1", " //<redacted>@h/o/r/pulls/1"),
+            ("\t user:pass@h/o/r\n", "\t <redacted>@h/o/r\n"),
+            ("  https://user:pass@h/o/r  ", "  https://<redacted>@h/o/r  "),
+            (" o/r ", " o/r "),
+        ] {
+            assert_eq!(typed(value), kept, "{value:?}");
+        }
+    }
 
     /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
     /// because each URL's start was found by scanning from the beginning of the text. A body of
@@ -503,11 +874,13 @@ mod tests {
         assert!(is_single_url("https://bob:tok@h/o/r.git"));
         assert!(!is_single_url("see https://h/o/r"));
         assert!(!is_single_url("://nothing"));
-        // userinfo never reaches across whitespace, even when handed prose.
+        // Prose is for `urls_in_text`, which hands `url` one URL at a time; `url` handed prose
+        // reads it as one value, and masks up to its last `@`.
         assert_eq!(
-            url("https://example.com or bob@example.com"),
+            urls_in_text("https://example.com or bob@example.com"),
             "https://example.com or bob@example.com"
         );
+        assert_eq!(url("https://example.com or bob@example.com"), "https://<redacted>@example.com");
         // The free-text scrubber, which error messages use, follows the same rule.
         assert_eq!(text(comment, &[]), comment);
         assert_eq!(text(leaky, &[]), "clone from https://<redacted>@h/o/r.git then build");
@@ -623,14 +996,6 @@ mod tests {
         // An ssh login name is not a credential, and hiding it would hide the remote.
         assert_eq!(url("ssh://git@git.example.org/o/r.git"), "ssh://git@git.example.org/o/r.git");
         assert_eq!(url("ssh://git:pw@h/o/r.git"), "ssh://<redacted>@h/o/r.git");
-    }
-
-    /// `@` after the authority is part of the path, not credentials — redacting there would
-    /// corrupt a legitimate URL.
-    #[test]
-    fn at_sign_in_path_is_not_mistaken_for_credentials() {
-        let u = "https://git.example.org/api/v1/repos/o/r/contents/mail@example.txt";
-        assert!(matches!(url(u), Cow::Borrowed(_)), "should not have rewritten {u}");
     }
 
     #[test]

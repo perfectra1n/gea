@@ -29,6 +29,7 @@ use gitea_core::web::{WebCredential, session};
 
 use crate::cmd::auth::common::{self, Setup, warn};
 use crate::cmd::auth::web_password;
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -63,13 +64,13 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     // A terminal is not a destination for this. `--force` is the flag that already means
     // "yes, really write that to my terminal" everywhere else in the tool.
     if crate::output::tty::stdout_is_terminal() && !globals.force {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set GEA_WEB_SESSION`), \
              redirect it, or pass --force if you really want it on screen.",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
-        ))));
+        )));
     }
 
     // stderr, so stdout stays a clean pipe.
@@ -136,8 +137,4 @@ fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)>
         crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
     Ok((key, login))
-}
-
-fn usage(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::Usage(msg.into()))
 }

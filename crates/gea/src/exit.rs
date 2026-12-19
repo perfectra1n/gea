@@ -29,8 +29,13 @@ pub enum Fail {
 }
 
 impl From<clap::Error> for Fail {
+    /// A value clap refused, whichever parser refused it, is `gea`'s usage error; anything else
+    /// clap refused (an unknown flag, a missing argument) keeps clap's rendering.
     fn from(e: clap::Error) -> Self {
-        Fail::Clap(Box::new(e))
+        match crate::args::Refusal::of_clap(&e) {
+            Some(refusal) => Fail::Run(refusal.into()),
+            None => Fail::Clap(Box::new(e)),
+        }
     }
 }
 
@@ -307,6 +312,9 @@ fn clone_kindless(kind: &ErrorKind) -> ErrorKind {
         }
         ErrorKind::CredFilePermissions { path, mode } => {
             ErrorKind::CredFilePermissions { path: path.clone(), mode: *mode }
+        }
+        ErrorKind::SavedHostName { problem, fix } => {
+            ErrorKind::SavedHostName { problem: problem.clone(), fix: fix.clone() }
         }
         ErrorKind::UnknownHost { given, known } => {
             ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }

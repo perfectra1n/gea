@@ -86,7 +86,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let slug = rt.repo(globals)?.slug.clone();
         let root = format!("{}/{}/{}", rt.client().web_base(), slug.owner, slug.name);
-        let url = build_url(&root, args, &resolve_ref(&rt, globals, args, &slug).await?)?;
+        let url = build_url(&root, args, &resolve_ref(&rt, args, &slug).await?)?;
         open_or_print(&rt, &url, args.no_browser)
     })
 }
@@ -96,12 +96,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// Order: `--commit`, `--branch`, the branch currently checked out, the repository's default
 /// branch. Only the last of these costs a request, and it is reached only when someone browses a
 /// file from outside a checkout — otherwise the command stays offline.
-async fn resolve_ref(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    slug: &RepoSlug,
-) -> Result<Ref> {
+async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> {
     if let Some(sha) = &args.commit {
         return Ok(Ref::Commit(sha.clone()));
     }
@@ -113,13 +108,9 @@ async fn resolve_ref(
     if !looks_like_path(args.target.as_deref()) {
         return Ok(Ref::None);
     }
-    if let Ok(Some(branch)) = rt.git().current_branch() {
-        return Ok(Ref::Branch(branch));
-    }
-    let api = gitea_client::Api::new(rt.client().clone());
-    let repo = api.repo().get(&slug.owner, &slug.name).await?;
-    let _ = globals;
-    Ok(Ref::Branch(repo.default_branch))
+    let branch =
+        support::resolve::current_or_default_branch(rt.git(), &support::api(rt), slug).await?;
+    Ok(Ref::Branch(branch))
 }
 
 /// What a file path is anchored to.

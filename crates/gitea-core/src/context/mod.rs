@@ -129,7 +129,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             RESOLVED_BASE => {
                 for url in remote.urls() {
                     if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                        return Ok(Some(host.clone()));
+                        return hosts.lookup_seen(host.as_str()).map(Some);
                     }
                 }
             }
@@ -139,10 +139,9 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             other => {
                 if let Ok(r) = other.parse::<RepoRef>()
                     && let Some(h) = &r.host
-                    && let Ok(key) = HostKey::parse(h)
-                    && hosts.contains(&key)
+                    && let Some(saved) = hosts.resolve(h)?
                 {
-                    return Ok(Some(key));
+                    return Ok(Some(saved.name.clone()));
                 }
             }
         }
@@ -151,7 +150,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     for remote in &remotes {
         for url in remote.urls() {
             if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                return Ok(Some(host.clone()));
+                return hosts.lookup_seen(host.as_str()).map(Some);
             }
         }
     }
@@ -245,6 +244,8 @@ pub fn resolve_repo(
 
     // ---------------------------------------------------------------- 1. -R/--repo
     if let Some(r) = opts.repo {
+        // A host inside `-R` is looked up as typed, as `--host` is ([`Hosts::lookup`]): exactly a
+        // saved name selects that entry, any other spelling of an instance saved twice is refused.
         let host = match (&r.host, &host_pref) {
             (Some(from_flag), Some((from_host, label))) => {
                 let a = HostKey::parse(from_flag)?;
@@ -257,9 +258,11 @@ pub fn resolve_repo(
                          one of them"
                     ))));
                 }
-                a
+                // One instance: the entry is the one `--host` spells, as the runtime that builds
+                // the client reads it, so the repository and the client share credentials.
+                hosts.lookup(from_host)?
             }
-            (Some(from_flag), None) => HostKey::parse(from_flag)?,
+            (Some(from_flag), None) => hosts.lookup(from_flag)?,
             // Both arms go through `host_from_pref`, so `-R owner/name` inside a checkout picks
             // up that checkout's host instead of `active`.
             (None, _) => host_from_pref(hosts, &host_pref, git, env)?,
@@ -278,7 +281,7 @@ pub fn resolve_repo(
             Error::new(ErrorKind::Usage(format!("${} is not a repository: {e}", found.name)))
         })?;
         let host = match &r.host {
-            Some(h) => HostKey::parse(h)?,
+            Some(h) => hosts.lookup(h)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
         return finish(
@@ -379,7 +382,7 @@ pub fn resolve_repo(
             )))
         })?;
         let host = match &r.host {
-            Some(h) => HostKey::parse(h)?,
+            Some(h) => hosts.lookup(h)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
         return finish(
@@ -477,15 +480,9 @@ fn explicit_or(
     matched: &HostKey,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => {
-            let key = HostKey::parse(h)?;
-            if hosts.contains(&key) {
-                Ok(key)
-            } else {
-                Err(Error::new(ErrorKind::UnknownHost { given: h.clone(), known: hosts.known() }))
-            }
-        }
-        None => Ok(matched.clone()),
+        Some((h, _)) => hosts.lookup(h),
+        // Matched from a remote, which names the instance: refused when it is saved twice.
+        None => hosts.lookup_seen(matched.as_str()),
     }
 }
 
@@ -503,14 +500,7 @@ fn host_from_pref(
     env: &dyn Env,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => {
-            let key = HostKey::parse(h)?;
-            if hosts.contains(&key) {
-                Ok(key)
-            } else {
-                Err(Error::new(ErrorKind::UnknownHost { given: h.clone(), known: hosts.known() }))
-            }
-        }
+        Some((h, _)) => hosts.lookup(h),
         None => match host_from_remotes(hosts, git)? {
             Some(key) => Ok(key),
             None => hosts.resolve_host(None, env),
@@ -526,12 +516,8 @@ fn finish(
     slug: RepoSlug,
     source: RepoSource,
 ) -> Result<RepoContext> {
-    if !hosts.contains(&host) {
-        return Err(Error::new(ErrorKind::UnknownHost {
-            given: host.to_string(),
-            known: hosts.known(),
-        }));
-    }
+    // The saved host, under the name its credentials are filed under, however `host` spells it.
+    let host = hosts.lookup(host.as_str())?;
     // An explicitly requested login that does not exist is a usage error; an absent default
     // is not, because the auth layer reports that far better than we can here.
     let login = match login {
@@ -843,6 +829,31 @@ mod tests {
         assert_eq!(ctx.slug.to_string(), "me/proj");
     }
 
+    /// Bug this prevents: `-R` or `$GEA_REPO` naming a repository on a subpath install by its
+    /// URL (`https://example.org/gitea/o/r`) looked up on `example.org`, which is not saved, so
+    /// the saved `example.org/gitea` was never found. The prefix is part of the host.
+    #[test]
+    fn a_subpath_install_resolves_through_the_repo_flag_and_variable() {
+        let hosts = hosts_with(&["https://example.org/gitea", "example.org"]);
+        let outside = FakeGit::not_a_repo();
+        for typed in ["https://example.org/gitea/them/proj", "example.org/gitea/them/proj.git"] {
+            let r: RepoRef = typed.parse().unwrap();
+            let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+            let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).expect(typed);
+            assert_eq!(
+                (ctx.host.as_str(), ctx.slug.to_string().as_str()),
+                ("example.org/gitea", "them/proj")
+            );
+            let env = MapEnv::new().with("GEA_REPO", typed);
+            let ctx = resolve(&outside, &hosts, &env, ResolveOptions::default()).expect(typed);
+            assert_eq!(ctx.host.as_str(), "example.org/gitea", "{typed}");
+        }
+        let r: RepoRef = "https://example.org/them/proj".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+        let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "example.org", "a root install is its own host");
+    }
+
     #[test]
     fn explicit_login_that_does_not_exist_is_a_usage_error() {
         let git = FakeGit::repo().with_remote("origin", "https://git.example.org/me/proj.git");
@@ -1067,5 +1078,81 @@ mod tests {
         assert_eq!(host_from_remotes(&hosts, &git).unwrap(), None);
         let git = FakeGit::repo().with_remote("origin", "https://github.com/me/proj.git");
         assert_eq!(host_from_remotes(&hosts, &git).unwrap(), None);
+    }
+
+    /// Bug this prevents: a host inside `-R`, `$GEA_REPO` or `gea repo set-default`'s value read
+    /// into its normal spelling before it was looked up, so it selected whichever of two names
+    /// saved for one instance was spelled that way, where the same host typed in `--host` is
+    /// refused naming both. Each is looked up as typed: exactly a saved name selects that entry,
+    /// any other spelling of a host saved twice is refused.
+    #[test]
+    fn a_host_inside_a_repository_is_looked_up_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let mut text = String::new();
+        for n in ["bücher.example", "xn--bcher-kva.example"] {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        let none = MapEnv::new();
+        let outside = FakeGit::not_a_repo();
+        let refused = |r: Result<RepoContext>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(e.contains("hosts.toml has both"), "{what}: {e}");
+        };
+
+        let r: RepoRef = "BÜCHER.example/them/proj".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+        refused(resolve(&outside, &hosts, &none, opts), "-R");
+        let env = MapEnv::new().with("GEA_REPO", "https://BÜCHER.example/them/proj");
+        refused(resolve(&outside, &hosts, &env, ResolveOptions::default()), "$GEA_REPO");
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://elsewhere.example/me/proj.git")
+            .with_config(&resolved_key("origin"), "BÜCHER.example/them/proj");
+        refused(resolve(&git, &hosts, &none, ResolveOptions::default()), "gea-resolved");
+
+        for name in ["bücher.example", "xn--bcher-kva.example"] {
+            let r: RepoRef = format!("{name}/them/proj").parse().unwrap();
+            let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+            let ctx = resolve(&outside, &hosts, &none, opts).expect(name);
+            assert_eq!(ctx.host.as_str(), name);
+            let env = MapEnv::new().with("GEA_REPO", &format!("https://{name}/them/proj"));
+            let ctx = resolve(&outside, &hosts, &env, ResolveOptions::default()).expect(name);
+            assert_eq!(ctx.host.as_str(), name);
+        }
+    }
+
+    /// Bug this prevents: `-R host/o/r` with `--host` (or `$GITEA_HOST`) naming the same
+    /// instance under its other saved name looking the host up as `-R` spelled it, so the
+    /// repository was resolved on the entry `-R` named while the client was built for the one
+    /// `--host` named, each with its own credentials. The two agree on the instance, and the
+    /// entry is the one `--host` names, as the runtime that builds the client reads it.
+    #[test]
+    fn with_both_the_host_flag_spells_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let mut text = String::new();
+        for n in ["bücher.example", "xn--bcher-kva.example"] {
+            text.push_str(&format!(
+                "[[hosts]]\nname = \"{n}\"\nurl = \"https://{n}\"\nactive_login = \"me\"\n\
+                 [[hosts.logins]]\nuser = \"me\"\n\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        let outside = FakeGit::not_a_repo();
+        let r: RepoRef = "xn--bcher-kva.example/them/proj".parse().unwrap();
+        let opts =
+            ResolveOptions { repo: Some(&r), host: Some("bücher.example"), ..Default::default() };
+        let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "bücher.example");
+        let env = MapEnv::new().with("GITEA_HOST", "bücher.example");
+        let opts = ResolveOptions { repo: Some(&r), ..Default::default() };
+        let ctx = resolve(&outside, &hosts, &env, opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "bücher.example");
     }
 }

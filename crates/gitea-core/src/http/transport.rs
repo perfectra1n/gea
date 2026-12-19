@@ -25,7 +25,8 @@ use http::{HeaderMap, Method, StatusCode};
 
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
-use crate::error::{Error, ErrorKind, Phase, Result};
+use crate::config::hosts;
+use crate::error::{Error, ErrorKind, Phase, Result, TlsProblem, local_failure};
 
 /// A stream of response body chunks.
 ///
@@ -284,9 +285,7 @@ impl ReqwestTransport {
             .danger_accept_invalid_certs(tls == TlsPolicy::AcceptInvalidCerts)
             .redirect(redirect_policy(tls))
             .build()
-            .map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("could not initialise the HTTP client: {e}")))
-            })?;
+            .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
         Ok(Self { inner })
     }
 
@@ -426,9 +425,7 @@ fn scheme_of(url: &str) -> String {
 }
 
 fn host_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest).to_owned()
+    crate::types::typed_url::authority_of(url)
 }
 
 /// Split a reqwest failure into the taxonomy the renderer can give advice for.
@@ -451,15 +448,20 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
     }
 
     let chain = error_chain(e);
-    let lower = chain.to_ascii_lowercase();
+    // What the failure was is read from its causes alone. reqwest's own message names the
+    // request URL, and a repository called `certificate-manager` or `proxy` must not decide it.
+    let lower =
+        std::error::Error::source(e).map(error_chain).unwrap_or_default().to_ascii_lowercase();
 
     if e.is_timeout() {
-        // No response head yet, so nothing was necessarily processed: retryable for
-        // idempotent methods.
+        // A timeout opening the connection (the TCP connect or the TLS handshake) sent nothing.
+        // Any other came before a response head, so nothing was necessarily processed. Both are
+        // retryable for idempotent methods; only the first is safe to repeat for a write.
+        let phase = if e.is_connect() { Phase::Connect } else { Phase::Headers };
         return Error::new(ErrorKind::Timeout {
             host: host.to_owned(),
             after: Duration::ZERO,
-            phase: Phase::Headers,
+            phase,
         });
     }
 
@@ -467,19 +469,11 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
         return Error::new(ErrorKind::Dns { host: host.to_owned() });
     }
 
-    if is_tls(&lower) {
-        return Error::new(ErrorKind::Tls {
-            host: host.to_owned(),
-            cause: chain,
-            // `UnknownIssuer` is what rustls reports for a certificate signed by a CA that is
-            // not in the trust store — i.e. the corporate/self-hosted case, which has a
-            // completely different remedy from an expired or mismatched certificate.
-            looks_like_private_ca: lower.contains("unknownissuer")
-                || lower.contains("unknown issuer")
-                || lower.contains("self-signed")
-                || lower.contains("self signed")
-                || lower.contains("unable to get local issuer"),
-        });
+    // A TLS failure that a second attempt would meet again is `Tls`, which is never retried.
+    // A handshake that was only interrupted (cut short, reset, timed out) falls through to
+    // `Connect`, which the retry policy may repeat.
+    if let Some(problem) = tls_problem(&lower) {
+        return Error::new(ErrorKind::Tls { host: host.to_owned(), cause: chain, problem });
     }
 
     if lower.contains("proxy") {
@@ -488,22 +482,18 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
 
     if e.is_connect() || e.is_request() {
         let (h, port) = split_port(host);
-        let looks_like_plaintext = reads_as_plaintext(&chain);
         return Error::new(ErrorKind::Connect {
             host: h,
             port,
             cause: chain,
-            looks_like_plaintext,
             scheme: scheme.to_owned(),
         });
     }
 
-    let looks_like_plaintext = reads_as_plaintext(&chain);
     Error::new(ErrorKind::Connect {
         host: host.to_owned(),
         port: 0,
         cause: chain,
-        looks_like_plaintext,
         scheme: scheme.to_owned(),
     })
 }
@@ -530,12 +520,71 @@ fn is_dns(lower: &str) -> bool {
         || lower.contains("no such host")
 }
 
-fn is_tls(lower: &str) -> bool {
-    lower.contains("tls")
-        || lower.contains("certificate")
-        || lower.contains("handshake")
+/// The TLS failure an error chain (lowercased) records, when it is one a second attempt would
+/// meet again: a certificate this machine does not accept, a server answering in plain HTTP, or
+/// two ends that cannot agree on a handshake.
+///
+/// `None` for anything else, including a handshake that was only interrupted (the peer closed
+/// or reset the connection, or it ran out of time) or an alert such as `InternalError`: those
+/// may go differently on the next attempt, and are connection failures the retry policy can
+/// repeat.
+fn tls_problem(lower: &str) -> Option<TlsProblem> {
+    // Before the trust failures, whose `certificate` match these alerts would otherwise meet:
+    // the server refusing the certificate this end did not present is no fault of its own.
+    if asks_for_a_client_certificate(lower) {
+        return Some(TlsProblem::ClientCertificate);
+    }
+    if is_trust_failure(lower) {
+        // `UnknownIssuer` is what rustls reports for a certificate signed by a CA that is not in
+        // the trust store — i.e. the corporate/self-hosted case, which has a completely
+        // different remedy from an expired or mismatched certificate.
+        let private_ca = lower.contains("unknownissuer")
+            || lower.contains("unknown issuer")
+            || lower.contains("self-signed")
+            || lower.contains("self signed")
+            || lower.contains("unable to get local issuer");
+        return Some(if private_ca {
+            TlsProblem::UntrustedIssuer
+        } else {
+            TlsProblem::Certificate
+        });
+    }
+    if reads_as_plaintext(lower) {
+        return Some(TlsProblem::Plaintext);
+    }
+    let refused = [
+        "handshakefailure",
+        "handshake failure",
+        "protocolversion",
+        "protocol version",
+        "peer is incompatible",
+        "peerincompatible",
+        "corrupt message",
+        "no shared cipher",
+        "insufficientsecurity",
+    ];
+    refused.iter().any(|sign| lower.contains(sign)).then_some(TlsProblem::Handshake)
+}
+
+/// Whether an error chain (lowercased) is the server's alert that it wants a client
+/// certificate: rustls names the alerts `CertificateRequired` and `BadCertificate`, OpenSSL
+/// `tlsv13 alert certificate required` and `sslv3 alert bad certificate`.
+fn asks_for_a_client_certificate(lower: &str) -> bool {
+    ["certificaterequired", "certificate required", "badcertificate", "bad certificate"]
+        .iter()
+        .any(|alert| lower.contains(alert))
+}
+
+/// Whether an error chain (lowercased) is a certificate or trust failure.
+fn is_trust_failure(lower: &str) -> bool {
+    lower.contains("certificate")
         || lower.contains("invalid peer")
         || lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("self-signed")
+        || lower.contains("self signed")
+        || lower.contains("unable to get local issuer")
+        || lower.contains("notvalidforname")
 }
 
 /// Flatten a `source()` chain into one line, deduplicating the repetition that
@@ -553,12 +602,12 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     parts.join(": ")
 }
 
+/// `host[:port]` as the host and the port, with `0` for no port or one that does not parse:
+/// the error names the host either way, and `0` reads as "not given".
 fn split_port(authority: &str) -> (String, u16) {
-    match authority.rsplit_once(':') {
-        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => {
-            (h.to_owned(), p.parse().unwrap_or(0))
-        }
-        _ => (authority.to_owned(), 0),
+    match hosts::split_port(authority) {
+        Ok((h, port)) => (h.to_owned(), port.unwrap_or(0)),
+        Err(_) => (authority.to_owned(), 0),
     }
 }
 
@@ -732,17 +781,14 @@ impl FakeTransport {
     }
 }
 
-/// Does this connect failure look like TLS talking to a plain-HTTP server?
+/// Does this error chain (lowercased) look like TLS talking to a plain-HTTP server?
 ///
 /// rustls reports it as `received corrupt message of type InvalidContentType`: it read the first
 /// bytes of an HTTP response where a TLS record should have been. The distinction is worth
 /// drawing because the usual remedy for a failed connect is to check the port, and here the port
 /// is right — it is `https://` that is wrong.
-fn reads_as_plaintext(cause: &str) -> bool {
-    let c = cause.to_ascii_lowercase();
-    c.contains("invalidcontenttype")
-        || c.contains("invalid content type")
-        || (c.contains("corrupt message") && !c.contains("certificate"))
+fn reads_as_plaintext(lower: &str) -> bool {
+    lower.contains("invalidcontenttype") || lower.contains("invalid content type")
 }
 
 impl Transport for FakeTransport {
@@ -901,6 +947,159 @@ mod tests {
         t.execute(get(&format!("http://127.0.0.1:{port}/start"))).await
     }
 
+    /// Bug this prevents: a TLS failure other than an untrusted certificate (a handshake the
+    /// server cut short, a protocol error, an alert such as `InternalError`) classified as `Tls`,
+    /// which is never retried, so one blip failed an idempotent read a second attempt would have
+    /// answered. Only a certificate or trust failure, the same on every attempt, is `Tls`.
+    ///
+    /// And the other way: a handshake the two ends can never agree on (no common protocol
+    /// version, a handshake-failure alert, a reply that is not TLS, plain HTTP on a TLS port)
+    /// was a retried `Connect`, so every attempt met the same refusal and the advice was about
+    /// the network. Those are `Tls`, never retried, with advice about TLS.
+    #[test]
+    fn only_an_interrupted_handshake_is_retried() {
+        use TlsProblem::*;
+        let classes = [
+            ("invalid peer certificate: unknownissuer", Some(UntrustedIssuer)),
+            (
+                "error:0a000086:ssl routines::certificate verify failed: self-signed certificate",
+                Some(UntrustedIssuer),
+            ),
+            ("invalid peer certificate: expired", Some(Certificate)),
+            // The server's alerts about the certificate this end did not present.
+            ("received fatal alert: certificaterequired", Some(ClientCertificate)),
+            ("received fatal alert: badcertificate", Some(ClientCertificate)),
+            ("error:0a000412:ssl routines::sslv3 alert bad certificate", Some(ClientCertificate)),
+            (
+                "error:0a00045c:ssl routines::tlsv13 alert certificate required",
+                Some(ClientCertificate),
+            ),
+            ("tls handshake eof: invalid peer certificate: notvalidforname", Some(Certificate)),
+            ("received corrupt message of type invalidcontenttype", Some(Plaintext)),
+            ("received fatal alert: handshakefailure", Some(Handshake)),
+            ("received fatal alert: protocolversion", Some(Handshake)),
+            ("tls: peer is incompatible: protocol version", Some(Handshake)),
+            ("peer is incompatible: nocipherSuitesInCommon", Some(Handshake)),
+            ("received corrupt message of type messagetoolarge", Some(Handshake)),
+            ("tls handshake eof", None),
+            (
+                "client error (connect): tls handshake: connection reset by peer (os error 104)",
+                None,
+            ),
+            ("tls: unexpected eof while reading", None),
+            ("connection closed before message completed", None),
+            ("received fatal alert: internalerror", None),
+            ("connection refused (os error 111)", None),
+        ];
+        for (chain, want) in classes {
+            assert_eq!(tls_problem(&chain.to_ascii_lowercase()), want, "{chain}");
+        }
+    }
+
+    /// End to end: a server that answers the ClientHello in plain HTTP is a `Tls` failure that
+    /// says so, and the retry policy does not repeat it.
+    #[tokio::test]
+    async fn a_plain_http_server_on_a_tls_port_is_tls_and_not_retried() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut hello = [0u8; 512];
+                let _ = stream.read(&mut hello);
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let t =
+            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("plain");
+        let ErrorKind::Tls { problem, host, .. } = err.kind() else { panic!("{:?}", err.kind()) };
+        assert_eq!(
+            (*problem, host.as_str()),
+            (TlsProblem::Plaintext, &*format!("127.0.0.1:{port}"))
+        );
+        let policy = crate::http::retry::RetryPolicy::default();
+        let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
+        assert!(!decision.is_retry(), "{decision:?}");
+    }
+
+    /// Bug this prevents: a connection that never finished opening reported as a timeout waiting
+    /// for a response, whose advice says the request was sent and a write may have completed,
+    /// when nothing was sent at all.
+    #[tokio::test]
+    async fn a_timeout_opening_the_connection_is_a_connect_phase_timeout() {
+        // Accepts, then never answers the ClientHello: the TLS handshake, part of opening the
+        // connection, runs into the connect timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(4).flatten().collect();
+            std::thread::sleep(Duration::from_secs(5));
+            drop(held);
+        });
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(200))
+            .build()
+            .expect("client");
+        let t = ReqwestTransport::from_client(client);
+        let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("timeout");
+        match err.kind() {
+            ErrorKind::Timeout { phase, .. } => assert_eq!(*phase, Phase::Connect),
+            other => panic!("{other:?}"),
+        }
+        let rendered = crate::error::render::render(&err, crate::error::render::Color::Never);
+        assert!(rendered.contains("nothing was sent"), "{rendered}");
+    }
+
+    /// The same, end to end: a listener that closes every connection before answering the
+    /// ClientHello is a `Connect` failure, which the retry policy repeats for an idempotent read.
+    #[tokio::test]
+    async fn a_server_closing_during_the_handshake_is_a_retryable_connect_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                drop(stream);
+            }
+        });
+        let t =
+            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        let err = t.execute(get(&format!("https://127.0.0.1:{port}/"))).await.expect_err("closed");
+        assert!(matches!(err.kind(), ErrorKind::Connect { .. }), "{:?}", err.kind());
+        let policy = crate::http::retry::RetryPolicy::default();
+        let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
+        assert!(decision.is_retry(), "{decision:?}");
+    }
+
+    /// Bug this prevents: the request URL, which reqwest's own message carries, steering the
+    /// classification. A repository named `certificate-manager` whose connection was reset was
+    /// read as a certificate failure, never retried, with advice about the trust store; one named
+    /// like a proxy was read as a proxy failure. Only the error's causes are read.
+    #[tokio::test]
+    async fn the_request_url_never_decides_what_a_transport_failure_was() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                drop(stream);
+            }
+        });
+        let t =
+            ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("transport");
+        for path in [
+            "api/v1/repos/o/certificate-manager",
+            "api/v1/repos/o/unknownissuer-self-signed",
+            "api/v1/repos/o/proxy",
+        ] {
+            let url = format!("https://127.0.0.1:{port}/{path}");
+            let err = t.execute(get(&url)).await.expect_err("closed");
+            assert!(matches!(err.kind(), ErrorKind::Connect { .. }), "{path}: {:?}", err.kind());
+            let policy = crate::http::retry::RetryPolicy::default();
+            let decision = policy.on_transport(&http::Method::GET, err.kind(), 1, true, 0.5);
+            assert!(decision.is_retry(), "{path}: {decision:?}");
+        }
+    }
+
     #[test]
     fn only_the_same_origin_or_an_https_upgrade_of_the_host_is_followed() {
         let u = |s: &str| reqwest::Url::parse(s).expect("a url");
@@ -1025,7 +1224,11 @@ mod tests {
         assert_eq!(host_of("https://git.example.org/api/v1/user"), "git.example.org");
         assert_eq!(host_of("http://localhost:3000/api/v1"), "localhost:3000");
         assert_eq!(host_of("https://a:b@git.example.org/x"), "git.example.org");
+        // Bug this prevents: the part of a password after an `@` named as the host.
+        assert_eq!(host_of("https://u:P@ssW0rdQ@git.example.org/x"), "git.example.org");
         assert_eq!(split_port("localhost:3000"), ("localhost".to_owned(), 3000));
         assert_eq!(split_port("git.example.org"), ("git.example.org".to_owned(), 0));
+        assert_eq!(split_port("[::1]:3000"), ("[::1]".to_owned(), 3000));
+        assert_eq!(split_port("host:junk"), ("host:junk".to_owned(), 0));
     }
 }

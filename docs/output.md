@@ -72,6 +72,8 @@ On a terminal the listing gains aligned type and description columns; piped, it 
 
 Field discovery also **short-circuits before any HTTP request**, so it needs neither authentication nor network. Asking what fields exist should not require a working token.
 
+Every command with `--json` answers a bare `--json` this way. `project list` and `project view` did not until they gained field tables: a bare `--json` on them printed the whole document, and now lists their fields like every other command.
+
 ## Divergence 3: no `comfy-table`, and no box drawing
 
 Output is space-padded columns with no borders, which is `gh`'s look. There is exactly one `Table` implementation, shared by the default human renderer and the `tablerender` template helper — two width algorithms would inevitably drift, and then `--template` output would not line up with default output for the same data.

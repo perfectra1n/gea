@@ -26,11 +26,13 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::Result;
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
+use crate::args::{YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -96,8 +98,8 @@ pub struct CreateArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// Who can see it
-    #[arg(long, value_name = "WHEN", value_parser = VisibilityMode::KNOWN.to_vec())]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "WHEN", value_parser = known_enum::<VisibilityMode>())]
+    pub visibility: Option<VisibilityMode>,
     /// Website
     #[arg(long, value_name = "URL")]
     pub website: Option<String>,
@@ -121,8 +123,8 @@ pub struct EditArgs {
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
     /// Who can see it
-    #[arg(long, value_name = "WHEN", value_parser = VisibilityMode::KNOWN.to_vec())]
-    pub visibility: Option<String>,
+    #[arg(long, value_name = "WHEN", value_parser = known_enum::<VisibilityMode>())]
+    pub visibility: Option<VisibilityMode>,
     /// Website
     #[arg(long, value_name = "URL")]
     pub website: Option<String>,
@@ -139,9 +141,8 @@ pub struct DeleteArgs {
     /// The organization's name
     #[arg(value_name = "ORG")]
     pub org: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -175,9 +176,8 @@ pub struct MemberRemoveArgs {
     /// The user to remove
     #[arg(value_name = "USER")]
     pub user: String,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -231,7 +231,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     }
     let listing = Listing {
         fields: Fields::Op("orgGetAll"),
-        value: serde_json::to_value(&orgs).map_err(encode_failed)?,
+        value: support::to_value(&orgs)?,
         count: orgs.len(),
         total: None,
         noun: "organizations",
@@ -259,7 +259,7 @@ fn detail(rt: &Runtime, globals: &GlobalOpts, org: &Organization) -> Result<()> 
         rt,
         globals,
         Fields::Op("orgGet"),
-        serde_json::to_value(org).map_err(encode_failed)?,
+        support::to_value(&org)?,
         vec![
             ("name".to_owned(), org.username.clone()),
             ("full name".to_owned(), org.full_name.clone()),
@@ -283,7 +283,7 @@ async fn create(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &CreateArgs
         website: args.website.clone(),
         location: args.location.clone(),
         email: args.email.clone(),
-        visibility: args.visibility.as_deref().map(VisibilityMode::from),
+        visibility: args.visibility.clone(),
         // Gitea's own default. Sent explicitly because the field is not an `Option` in the
         // generated model, so "not set" and "false" are the same bytes on the wire either way.
         repo_admin_change_team_access: Some(false),
@@ -313,9 +313,11 @@ fn merge_edit(args: &EditArgs, current: &Organization) -> EditOrgOption {
         website: Some(args.website.clone().unwrap_or_else(|| current.website.clone())),
         location: Some(args.location.clone().unwrap_or_else(|| current.location.clone())),
         email: Some(args.email.clone().unwrap_or_else(|| current.email.clone())),
-        visibility: Some(VisibilityMode::from(
-            args.visibility.as_deref().unwrap_or(current.visibility.as_str()),
-        )),
+        visibility: Some(
+            args.visibility
+                .clone()
+                .unwrap_or_else(|| VisibilityMode::from(current.visibility.as_str())),
+        ),
         repo_admin_change_team_access: Some(current.repo_admin_change_team_access),
     }
 }
@@ -323,7 +325,7 @@ fn merge_edit(args: &EditArgs, current: &Organization) -> EditOrgOption {
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the organization {} and every repository in it", args.org),
     )?;
     api.org().delete(&args.org).await?;
@@ -354,7 +356,7 @@ async fn member_list(
     }
     let listing = Listing {
         fields: Fields::Op("orgListMembers"),
-        value: serde_json::to_value(&members).map_err(encode_failed)?,
+        value: support::to_value(&members)?,
         count: members.len(),
         total: None,
         noun: "members",
@@ -375,17 +377,20 @@ async fn member_list(
 /// Add a member — which means adding them to a team.
 async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()> {
     let Some(team_name) = &args.team else {
-        let teams = crate::cmd::team::names(api, &args.org).await.unwrap_or_default();
-        return Err(Error::new(ErrorKind::Usage(format!(
+        let teams: Vec<String> = support::resolve::teams(api, &args.org)
+            .await
+            .map(|teams| teams.into_iter().map(|t| t.name).collect())
+            .unwrap_or_default();
+        return Err(usage(format!(
             "organization membership requires joining a team. Select one with --team.{}",
             if teams.is_empty() {
                 String::new()
             } else {
                 format!(" {} has: {}", args.org, teams.join(", "))
             }
-        ))));
+        )));
     };
-    let team = crate::cmd::team::resolve(api, &args.org, team_name).await?;
+    let team = support::resolve::team(api, &args.org, team_name).await?;
     api.org().add_team_member(team.id.get(), &args.user).await?;
     support::note(
         rt.term(),
@@ -397,16 +402,12 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
 async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Result<()> {
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("remove {} from {} (and from every team in it)", args.user, args.org),
     )?;
     api.org().delete_member(&args.org, &args.user).await?;
     support::note(rt.term(), &format!("removed {} from {}", args.user, args.org));
     Ok(())
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
 }
 
 #[cfg(test)]
@@ -532,7 +533,8 @@ mod tests {
                 Canned::json(200, "[]"),
             ],
         ));
-        let names = crate::cmd::team::names(&api_for(fake), "acme").await.unwrap();
+        let teams = support::resolve::teams(&api_for(fake), "acme").await.unwrap();
+        let names: Vec<&str> = teams.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["Owners", "Dev"]);
     }
 

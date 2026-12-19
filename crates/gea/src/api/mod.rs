@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Result, usage};
 use gitea_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
 use serde_json::Value;
 
@@ -412,6 +412,7 @@ fn endpoint_path(
     rt: &Runtime,
     globals: &GlobalOpts,
 ) -> Result<(String, Vec<(String, String)>)> {
+    refuse_a_url(endpoint)?;
     let substituted = substitute(endpoint, rt, globals)?;
     let trimmed = substituted.trim();
     if trimmed.is_empty() {
@@ -422,6 +423,23 @@ fn endpoint_path(
         None => (trimmed, Vec::new()),
     };
     Ok((strip_api_prefix(path), query))
+}
+
+/// A usage error for an endpoint written as a URL (`https://host/api/v1/user`, `//host/…`).
+///
+/// The endpoint is a path on the instance `--host` picks, so a URL would be sent as a path under
+/// `/api/v1`, its host and any credentials in it quoted back in the failure. It is refused
+/// before anything is sent, and quoted with its credentials masked.
+fn refuse_a_url(endpoint: &str) -> Result<()> {
+    let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
+    if !gitea_core::types::written_as_url(path) {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "{:?} is a URL, and `gea api` takes a path on the instance, such as `gea api user` or \
+         `gea api repos/{{owner}}/{{repo}}`; pick the instance with --host",
+        redact::typed(endpoint)
+    )))
 }
 
 /// The `k=v&k=v` half of a typed endpoint, decoded.
@@ -485,7 +503,10 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
-            "branch" => rt.branch()?,
+            "branch" => crate::cmd::support::resolve::current_branch(
+                rt.git(),
+                "the branch in the path instead of {branch}",
+            )?,
             other => {
                 return Err(usage(format!(
                     "{{{other}}} is not a placeholder gea substitutes; \
@@ -502,10 +523,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(stdin, &mut buf)
-            .map_err(|e| usage(format!("--input -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return crate::cmd::support::read_stdin_bytes("--input -", stdin);
     }
     std::fs::read(source).map_err(|e| usage(format!("--input {source}: {e}")))
 }
@@ -569,10 +587,6 @@ fn looks_like_json(body: &[u8]) -> bool {
     matches!(body.iter().find(|b| !b.is_ascii_whitespace()), Some(b'{' | b'['))
 }
 
-fn usage(msg: String) -> Error {
-    Error::new(ErrorKind::Usage(msg))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +602,27 @@ mod tests {
         let m = Harness::command().try_get_matches_from(words).unwrap_or_else(|e| panic!("{e}"));
         let h = Harness::from_arg_matches(&m).unwrap();
         (h.api, m)
+    }
+
+    /// Bug this prevents: `gea api https://user:pass@host/api/v1/user` sent as the path
+    /// `/api/v1/https://user:pass@host/…` to the configured host, and the password printed back
+    /// in the connection failure. A URL is refused before anything is sent, quoted masked.
+    #[test]
+    fn an_endpoint_written_as_a_url_is_refused_masked() {
+        for url in [
+            "https://user:pass@h/api/v1/user",
+            "//user:pass@h/api/v1/user",
+            " //user:pass@h/user?x=1",
+        ] {
+            let e = refuse_a_url(url).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{url}: {e}");
+            assert!(!e.to_string().contains("pass@"), "{url}: {e}");
+            assert!(e.to_string().contains("--host"), "{url}: {e}");
+        }
+        // A query may carry a URL as a value; the path is what must not be one.
+        for path in ["user", "/user", "repos/o/r/issues?next=https://h/x"] {
+            refuse_a_url(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
     }
 
     #[test]

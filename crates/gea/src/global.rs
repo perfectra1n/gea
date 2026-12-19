@@ -33,6 +33,8 @@ use gitea_core::config::ColorPref;
 use gitea_core::error::{Result, usage};
 use gitea_core::types::RepoRef;
 
+use crate::args::Refusal;
+
 pub use crate::cmd::policy::Effect;
 pub use crate::session::Report;
 
@@ -132,12 +134,12 @@ impl Page {
 }
 
 impl FromStr for Page {
-    type Err = String;
+    type Err = Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         s.parse::<NonZeroU32>()
             .map(Self)
-            .map_err(|_| format!("{s:?} is not a page number; pages start at 1"))
+            .map_err(|_| Refusal::new(format!("{s:?} is not a page number; pages start at 1")))
     }
 }
 
@@ -153,12 +155,12 @@ impl WorkDir {
 }
 
 impl FromStr for WorkDir {
-    type Err = String;
+    type Err = Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         let path = PathBuf::from(s);
         if !path.is_dir() {
-            return Err(format!("{s} is not a directory"));
+            return Err(Refusal::new(format!("{s} is not a directory")));
         }
         // `std::path::absolute`, and nothing more. Not `canonicalize`: on Windows it answers
         // with a `\\?\` verbatim path, which `git` and most programs given it as a working
@@ -169,7 +171,7 @@ impl FromStr for WorkDir {
         // to resolve, exactly as `is_dir` did; on Windows it normalises, as Windows itself does.
         // Absolute is all a working directory needs, for a relative path to be joined onto it
         // only once.
-        std::path::absolute(&path).map(Self).map_err(|e| format!("{s}: {e}"))
+        std::path::absolute(&path).map(Self).map_err(|e| Refusal::new(format!("{s}: {e}")))
     }
 }
 
@@ -422,7 +424,7 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
         Arg::new(REPO)
             .value_name("OWNER/NAME")
             .action(ArgAction::Set)
-            .value_parser(value_parser!(RepoRef))
+            .value_parser(crate::args::refusing::<RepoRef>)
             .help("Repository to act on: owner/name, host/owner/name, or a URL"),
         "repo",
         Some('R'),
