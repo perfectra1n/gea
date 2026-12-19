@@ -203,13 +203,16 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         None
     };
 
+    // A team that cannot review here is refused before the editor opens and before anything is
+    // sent: validate first, so no typed description is lost to a usage error.
+    if !args.web {
+        super::reviewers::check(&api, &slug, &args.reviewer.iter().collect::<Vec<_>>()).await?;
+    }
     let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
     if args.web {
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
-    // A team that cannot review here is refused before the pull request is opened.
-    super::reviewers::check(&api, &slug, &args.reviewer.iter().collect::<Vec<_>>()).await?;
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
