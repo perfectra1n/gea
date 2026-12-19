@@ -219,10 +219,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Disable(a) => {
                 // Worded as what it is. "delete the pre-receive hook" would be a confirmation
                 // for something that is not about to happen.
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("empty the {} git hook on {slug}, so it stops running", a.hook),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!(
+                        "empty the {} git hook on {slug}, so it stops running",
+                        a.hook
+                    )),
                 )?;
                 api.repo().delete_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                 emit.done(&format!(

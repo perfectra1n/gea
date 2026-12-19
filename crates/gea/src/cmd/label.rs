@@ -345,12 +345,12 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 
 async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
     let existing = resolve::label(&cx.api, scope, &a.name).await?;
-    cx.confirm(
-        &format!(
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!(
             "Delete label {:?} from {scope} (it is removed from every issue using it)",
             existing.name
-        ),
-        a.yes.given(),
+        )),
     )?;
     match scope {
         LabelScope::Repo(slug) => {

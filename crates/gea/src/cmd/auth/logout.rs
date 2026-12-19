@@ -33,6 +33,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // removed.
     let key =
         crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    // No runtime here, so the host's `prompt` setting is adopted by hand.
+    crate::session::adopt_host_prompt(setup.config.prompt(Some(key.as_str())));
     // A saved host with no login (written by hand, or left by an older gea) has nothing to log
     // out; logging out of it removes the entry, which is how every advice to remove one says to.
     // One adopted from the environment for this run was never saved: nothing is removed.
@@ -43,12 +45,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         (Some(_) | None, _) => {}
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
-
-    support::confirm_question(
-        support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
-        args.yes.given(),
-        &format!("Log {login} out of {key}?"),
-    )?;
+    support::confirm(args.yes, support::Action::Question(&format!("Log {login} out of {key}?")))?;
 
     let mut creds = setup.credentials(Some(&key));
     // `forget` before `remove_login`, not after: the file store finds the token *through* the
@@ -116,11 +113,8 @@ fn remove_bare_host(
     setup: &mut Setup,
     key: &HostKey,
 ) -> Result<()> {
-    support::confirm_question(
-        support::interact::may_prompt_for(&setup.config, Some(key.as_str())),
-        args.yes.given(),
-        &format!("Remove {key}, which has no logins, from hosts.toml?"),
-    )?;
+    let question = format!("Remove {key}, which has no logins, from hosts.toml?");
+    support::confirm(args.yes, support::Action::Question(&question))?;
     let mut creds = setup.credentials(Some(key));
     forget_bare_host(&mut creds, &mut setup.hosts, key)?;
     setup.hosts.save_if_dirty()?;
