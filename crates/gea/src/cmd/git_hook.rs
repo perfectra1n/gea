@@ -205,8 +205,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                         // `.sh`, so the editor highlights what is, in fact, a shell script.
-                        let editor = support::editor::command(&rt)?;
-                        support::interact::edit_text(&editor, &seed(&current), "sh")?
+                        support::Interact::of(&rt).edit(&seed(&current), support::Ext::Shell)?
                     }
                 };
                 let body = EditGitHookOption { content: Some(content) };
@@ -269,7 +268,7 @@ impl Source {
             // `--no-input`, each saying why.
             // The host's `prompt = "disabled"` is checked when the editor opens, once the
             // configuration is loaded; everything else is known now.
-            support::interact::editor_allowed(false)?;
+            support::interact::editor_allowed()?;
             return Ok(Self::Editor);
         }
         if support::may_prompt() {

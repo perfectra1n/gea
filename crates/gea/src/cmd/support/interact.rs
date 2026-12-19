@@ -24,6 +24,7 @@
 use std::io::IsTerminal;
 
 use gitea_core::config::{Config, Prompt};
+use gitea_core::context::GitCtx;
 use gitea_core::error::{Error, ErrorKind, Result};
 
 use super::usage;
@@ -300,10 +301,11 @@ pub fn ask_with_help(
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
 /// shares, [`refusal`] for an [`Asking::Editor`]. Everything that stops a prompt stops it —
 /// a dry run of a write, `--no-input`, `GEA_PROMPT_DISABLED`, the host's `prompt = "disabled"`
-/// (`config_disabled`) — except the lack of a terminal: a GUI editor (`code --wait`) needs none.
-/// Where the editor's streams go is [`editor_stdio`]'s question.
-pub fn editor_allowed(config_disabled: bool) -> Result<()> {
-    match refusal(Asking::Editor, config_disabled) {
+/// (which the session carries once a runtime has adopted it) — except the lack of a terminal: a
+/// GUI editor (`code --wait`) needs none. Where the editor's streams go is [`editor_stdio`]'s
+/// question.
+pub fn editor_allowed() -> Result<()> {
+    match refusal(Asking::Editor, false) {
         None => Ok(()),
         Some(why) => Err(usage(format!("an editor cannot be opened: {why}"))),
     }
@@ -326,7 +328,7 @@ enum EditorStdio {
 ///    JSON dry-run report, which points stdout at stderr) still gets a working editor.
 /// 3. otherwise, if stdin is a terminal (Windows with stdout redirected) or the editor was chosen
 ///    for gea or git (`GEA_EDITOR`, `editor` in config.toml, `GIT_EDITOR`, `core.editor`; see
-///    [`super::editor::EditorSource::is_chosen`]): the editor inherits gea's streams and runs. A
+///    [`EditorSource::is_chosen`]): the editor inherits gea's streams and runs. A
 ///    chosen editor may be a GUI one (`code --wait`) that needs no terminal.
 /// 4. otherwise — no terminal at all, and only `VISUAL`, `EDITOR` or the platform default to run,
 ///    which CI images export without meaning anything by it — a usage error naming `-b/--body`
@@ -338,7 +340,7 @@ fn editor_stdio(
     stdin_tty: bool,
     stdout_tty: bool,
     open_tty: impl FnOnce() -> Option<std::fs::File>,
-    source: super::editor::EditorSource,
+    source: EditorSource,
 ) -> Result<EditorStdio> {
     if stdin_tty && stdout_tty {
         return Ok(EditorStdio::Inherit);
@@ -429,21 +431,23 @@ fn split_windows_command(s: &str) -> Vec<String> {
     words
 }
 
-/// Run `command` on a private temporary file holding `seed`, and return what the user saved.
+/// Open `editor` (a command, with its arguments) on a temporary file holding `seed`, and return
+/// what came back. The one editor launcher, reached through [`Interact::edit`], so the rules
+/// above, the private temporary file, and the streams the editor runs on cannot differ between
+/// `-e/--editor`, the editor fallbacks, `git-hook edit` and the `times` notes.
 ///
-/// The single editor launcher: `-e/--editor`, the editor fallbacks, `git-hook edit` and the
-/// `times` notes all come through here, so the rules above, the private temporary file, and the
-/// streams the editor runs on cannot differ between them. `ext` gives the file a suffix so the
-/// editor picks the right syntax.
-pub fn edit_text(editor: &super::editor::Editor, seed: &str, ext: &str) -> Result<String> {
-    editor_allowed(editor.prompt_disabled())?;
+/// An editor that exits non-zero usually means the user aborted (`:cq`), and
+/// sending whatever was in the buffer would publish something they rejected, so that is a usage
+/// error saying nothing was sent.
+fn edit_text(editor: &Editor, seed: &str, ext: Ext) -> Result<String> {
+    editor_allowed()?;
     let stdio = editor_stdio(
         std::io::stdin().is_terminal(),
         crate::output::tty::stdout_is_terminal(),
         controlling_tty,
         editor.source(),
     )?;
-    edit_on(&stdio, editor.command(), seed, ext)
+    edit_on(&stdio, editor.command(), seed, ext.extension())
 }
 
 fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<String> {
@@ -467,6 +471,183 @@ fn edit_on(stdio: &EditorStdio, command: &str, seed: &str, ext: &str) -> Result<
         )));
     }
     Ok(text?)
+}
+
+/// What an editor buffer holds. The temporary file's extension says so, which is how an editor
+/// picks its highlighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ext {
+    /// A body, a comment, a wiki page: `.md`.
+    Markdown,
+    /// A git hook's script: `.sh`.
+    Shell,
+}
+
+impl Ext {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Shell => "sh",
+        }
+    }
+}
+
+/// Where the editor command came from, one link of the chain on [`EditorCmd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    GeaEditor,
+    /// `editor` in `config.toml`.
+    Config,
+    GitEditor,
+    /// `git config core.editor`.
+    CoreEditor,
+    Visual,
+    Editor,
+    /// Nothing named one: `vi`, or `notepad` on Windows.
+    PlatformDefault,
+}
+
+impl EditorSource {
+    /// Whether someone chose this editor for gea or for git, deliberately enough to run it with
+    /// no terminal at all (it may be `code --wait`).
+    ///
+    /// `GEA_EDITOR`, `editor` in config.toml and `GIT_EDITOR` are each set for this purpose.
+    /// `core.editor` counts too: it lives in a git config file someone wrote by hand or with
+    /// `git config`, for exactly this job, and CI images do not ship one. `VISUAL` and `EDITOR`
+    /// do not count: they are exported wholesale by shell profiles and CI images, usually naming
+    /// a terminal editor, so finding them says nothing about whether a terminal-less run is
+    /// wanted. The platform default never counts: `vi` with no terminal can only hang or fail
+    /// obscurely.
+    pub fn is_chosen(self) -> bool {
+        match self {
+            Self::GeaEditor | Self::Config | Self::GitEditor | Self::CoreEditor => true,
+            Self::Visual | Self::Editor | Self::PlatformDefault => false,
+        }
+    }
+}
+
+/// An editor to open: the command, and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editor {
+    command: String,
+    source: EditorSource,
+}
+
+impl Editor {
+    /// The command, with its arguments, as the user wrote it.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// Which link of the chain named it.
+    pub fn source(&self) -> EditorSource {
+        self.source
+    }
+
+    /// A chosen editor (`GEA_EDITOR`), for tests.
+    #[cfg(test)]
+    pub fn plain(command: &str) -> Self {
+        Self { command: command.to_owned(), source: EditorSource::GeaEditor }
+    }
+}
+
+/// The editor to run, by the one order every editor in gea uses: gea's own settings, then git's
+/// documented order (`git help var`, `GIT_EDITOR`):
+///
+/// `GEA_EDITOR` → `gea config get editor` → `GIT_EDITOR` → `git config core.editor` → `VISUAL`
+/// → `EDITOR` → `vi` (`notepad` on Windows).
+///
+/// Split so the `git` half runs only when an editor is really opened: building one costs no
+/// subprocess, which matters to a command (`issue list`) that carries one in case it needs it
+/// and almost never does. `core.editor` is consulted here rather than in `gitea_core::config`
+/// because it is the one link in the chain that needs a `GitCtx`, and `Config` deliberately does
+/// not depend on git.
+#[derive(Debug, Clone)]
+pub struct EditorCmd {
+    /// `GEA_EDITOR`, the configured editor, `GIT_EDITOR`: what outranks `core.editor`.
+    explicit: Option<(String, EditorSource)>,
+    /// `VISUAL` → `EDITOR` → the platform default: what `core.editor` outranks.
+    fallback: (String, EditorSource),
+}
+
+impl EditorCmd {
+    /// The chain for the runtime's host and the process environment.
+    pub fn of(rt: &Runtime) -> Self {
+        Self::from_env(&crate::env::PROCESS, rt.config().editor(Some(rt.host().as_str())))
+    }
+
+    /// The chain from an environment and the configured editor, minus the `core.editor` link
+    /// [`EditorCmd::resolve`] adds.
+    fn from_env(env: &dyn gitea_core::config::Env, configured: Option<String>) -> Self {
+        let set = |name: &str, source| {
+            env.get(name).filter(|e| !e.trim().is_empty()).map(|e| (e, source))
+        };
+        let explicit = set("GEA_EDITOR", EditorSource::GeaEditor)
+            .or(configured.filter(|e| !e.trim().is_empty()).map(|e| (e, EditorSource::Config)))
+            .or_else(|| set("GIT_EDITOR", EditorSource::GitEditor));
+        let fallback = set("VISUAL", EditorSource::Visual)
+            .or_else(|| set("EDITOR", EditorSource::Editor))
+            .unwrap_or_else(|| {
+                let default = if cfg!(windows) { "notepad" } else { "vi" };
+                (default.to_owned(), EditorSource::PlatformDefault)
+            });
+        Self { explicit, fallback }
+    }
+
+    /// A fixed, chosen editor, for tests.
+    #[cfg(test)]
+    fn fixed(command: &str) -> Self {
+        Self {
+            explicit: Some((command.to_owned(), EditorSource::GeaEditor)),
+            fallback: (command.to_owned(), EditorSource::GeaEditor),
+        }
+    }
+
+    /// The editor to run, reading `core.editor` from `git` only if nothing outranks it.
+    pub fn resolve(&self, git: &dyn GitCtx) -> Result<Editor> {
+        let (command, source) = match &self.explicit {
+            Some(e) => e.clone(),
+            None => match git.config_get("core.editor")? {
+                Some(e) if !e.trim().is_empty() => (e, EditorSource::CoreEditor),
+                _ => self.fallback.clone(),
+            },
+        };
+        Ok(Editor { command, source })
+    }
+}
+
+/// What a command needs to hand the user something to do: the editor (with the checkout whose
+/// `core.editor` it may read). Built once per command from the runtime; questions and
+/// confirmations need nothing from it, because the session already holds their gate.
+pub struct Interact {
+    editor: EditorCmd,
+    /// For the `core.editor` read: `--cwd`'s checkout, or the current directory's.
+    git: Box<dyn GitCtx>,
+}
+
+impl Interact {
+    pub fn of(rt: &Runtime) -> Self {
+        Self { editor: EditorCmd::of(rt), git: rt.git_here() }
+    }
+
+    /// An `Interact` whose editor is `editor`, outside any checkout, for unit tests.
+    #[cfg(test)]
+    pub fn for_test(editor: &str) -> Self {
+        Self {
+            editor: EditorCmd::fixed(editor),
+            git: Box::new(gitea_core::context::git::FakeGit::not_a_repo()),
+        }
+    }
+
+    /// Whether a question may be asked now. See [`prompting`].
+    pub fn can_prompt(&self) -> bool {
+        prompting(None).allowed()
+    }
+
+    /// Open the editor on `seed`, as an `ext` file, and return what came back.
+    pub fn edit(&self, seed: &str, ext: Ext) -> Result<String> {
+        edit_text(&self.editor.resolve(self.git.as_ref())?, seed, ext)
+    }
 }
 
 /// Confirm by having the user type `expected` back, for the one action with no undo.
@@ -670,6 +851,64 @@ mod tests {
         assert_ne!(prompting(None), Prompting::Disabled(Why::Config), "a new command starts over");
     }
 
+    /// Bug this prevents: every command that might edit spawning `git config core.editor` up
+    /// front. The git half of the resolution runs only when an editor is opened, and not at all
+    /// when `GEA_EDITOR` or the configuration already decided.
+    #[test]
+    fn the_editor_asks_git_only_when_it_must() {
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "hx");
+        let explicit = EditorCmd {
+            explicit: Some(("nano".into(), EditorSource::GeaEditor)),
+            fallback: ("vi".into(), EditorSource::PlatformDefault),
+        };
+        assert_eq!(explicit.resolve(&git).unwrap().command(), "nano");
+        let open =
+            EditorCmd { explicit: None, fallback: ("vi".into(), EditorSource::PlatformDefault) };
+        assert_eq!(open.resolve(&git).unwrap().command(), "hx");
+        assert_eq!(open.resolve(&git).unwrap().source(), EditorSource::CoreEditor);
+        let default = open.resolve(&FakeGit::repo()).unwrap();
+        assert_eq!((default.command(), default.source()), ("vi", EditorSource::PlatformDefault));
+        assert!(!default.source().is_chosen(), "the default is nobody's choice");
+    }
+
+    /// The one order, link by link, for every command that opens an editor (`issue`, `pr`,
+    /// `wiki`, `git-hook`, …): each source wins over everything after it.
+    #[test]
+    fn the_editor_order_is_gea_then_git_then_the_environment() {
+        use gitea_core::config::MapEnv;
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "core");
+        let all = MapEnv::new()
+            .with("GEA_EDITOR", "gea-env")
+            .with("GIT_EDITOR", "git-env")
+            .with("VISUAL", "visual")
+            .with("EDITOR", "editor");
+        let pick = |env: &MapEnv, configured: Option<&str>, git: &FakeGit| {
+            EditorCmd::from_env(env, configured.map(str::to_owned))
+                .resolve(git)
+                .unwrap()
+                .command()
+                .to_owned()
+        };
+        let no_gea = all.clone().with("GEA_EDITOR", "");
+        let no_git_env = no_gea.clone().with("GIT_EDITOR", "");
+        let no_visual = no_git_env.clone().with("VISUAL", "");
+        let platform = if cfg!(windows) { "notepad" } else { "vi" };
+        let table: &[(&str, &MapEnv, Option<&str>, &FakeGit, &str)] = &[
+            ("GEA_EDITOR first", &all, Some("config"), &git, "gea-env"),
+            ("then the configured editor", &no_gea, Some("config"), &git, "config"),
+            ("then GIT_EDITOR", &no_gea, None, &git, "git-env"),
+            ("then core.editor", &no_git_env, None, &git, "core"),
+            ("then VISUAL", &no_git_env, None, &FakeGit::repo(), "visual"),
+            ("then EDITOR", &no_visual, None, &FakeGit::repo(), "editor"),
+            ("then the platform's", &MapEnv::new(), None, &FakeGit::repo(), platform),
+        ];
+        for (case, env, configured, git, want) in table {
+            assert_eq!(pick(env, *configured, git), *want, "{case}");
+        }
+    }
+
     /// Ctrl-C is a cancellation (exit 130), not a failure of the command.
     #[test]
     fn an_interrupted_prompt_is_cancelled_and_anything_else_is_a_usage_error() {
@@ -720,7 +959,7 @@ mod tests {
     /// for a chosen editor when there is no terminal at all; refused for the platform default.
     #[test]
     fn the_editor_s_streams_follow_the_one_rule() {
-        use super::super::editor::EditorSource::{
+        use super::EditorSource::{
             Config, CoreEditor, Editor, GeaEditor, GitEditor, PlatformDefault, Visual,
         };
         let file = || tempfile::tempfile().ok();
@@ -818,8 +1057,10 @@ mod tests {
         }
         assert_eq!(refusal(Asking::Editor, true), Some(Why::Config));
         assert_eq!(refusal(Asking::Question, true), Some(Why::Config));
-        let e = editor_allowed(true).unwrap_err();
+        crate::session::adopt_host_prompt(Prompt::Disabled);
+        let e = editor_allowed().unwrap_err();
         assert!(e.to_string().contains("prompt = \"disabled\""), "{e}");
+        crate::session::begin(&crate::global::GlobalOpts::default());
         if !streams_are_terminals() {
             assert_eq!(refusal(Asking::Question, false), Some(Why::NotATerminal));
             assert_eq!(refusal(Asking::Editor, false), None, "an editor needs no terminal");
@@ -849,10 +1090,7 @@ mod tests {
             ("ask_yes_no", ask_yes_no(n, "q").map(drop)),
             ("confirm", confirm(YesArg::default(), Action::Question("q"))),
             ("confirm_typed", confirm_typed(YesArg::default(), "o/r", "pass --yes".into())),
-            (
-                "edit_text",
-                edit_text(&super::super::editor::Editor::plain("true"), "", "md").map(drop),
-            ),
+            ("edit_text", edit_text(&Editor::plain("true"), "", Ext::Markdown).map(drop)),
         ];
         crate::session::begin(&crate::global::GlobalOpts::default());
         // The confirmations and `choose` answer with their own refusal (naming `--yes`, or the
@@ -962,7 +1200,7 @@ mod tests {
         let refused = ask(Needed::Flag("--title"), "Title", None).unwrap_err().to_string();
         assert!(refused.contains("--no-input") && refused.contains("--title"), "{refused}");
         assert!(
-            edit_text(&super::super::editor::Editor::plain("true"), "", "md")
+            edit_text(&Editor::plain("true"), "", Ext::Markdown)
                 .unwrap_err()
                 .to_string()
                 .contains("--no-input")
