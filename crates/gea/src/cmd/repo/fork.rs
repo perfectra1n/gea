@@ -244,7 +244,9 @@ fn source_url(rt: &Runtime, source: &RepoSlug, protocol: GitProtocol) -> Result<
         // No API field to read here, so this is assembled: `git@<host>:<owner>/<name>.git` is the
         // shape Gitea advertises, and `insteadOf` rules still get their say. An `ssh_host`
         // names the host, as for every SSH remote gea writes.
-        let url = format!("git@{}:{source}.git", rt.client().host());
+        // The host name alone: the API's port is not the SSH server's, and in this scp-like
+        // form anything after the `:` is the path.
+        let url = format!("git@{}:{source}.git", rt.host().host());
         return Ok(match rt.remote_target().ssh_host {
             Some(alias) => with_ssh_host(&url, alias).unwrap_or(url),
             None => url,

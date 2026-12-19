@@ -232,8 +232,8 @@ pub fn with_ssh_host(ssh_url: &str, alias: &SshHost) -> Option<String> {
         }
         None => {
             let user = user_of(t.split_once(':')?.0);
-            let (_, tail) = split_scp(strip_userinfo(t))?;
-            (None, user, None, tail)
+            let (_, path) = split_scp(strip_userinfo(t))?;
+            (None, user, None, path)
         }
     };
     let host = alias.host();
@@ -555,7 +555,6 @@ mod tests {
         let forge = alias("ssh.example.org:2222");
         let known = [RemoteTarget { key: &keys[0], ssh_host: Some(&forge) }];
         assert_eq!(matched(resolve("ssh://git@ssh.example.org:2222/o/r", &known)).1, "o/r");
-        assert_eq!(matched(resolve("git@ssh.example.org:2222/o/r.git", &known)).1, "o/r");
         for other in ["ssh://git@ssh.example.org:22/o/r", "git@ssh.example.org:o/r.git"] {
             assert!(
                 matches!(resolve(other, &known), Resolution::UnknownHost { .. }),
@@ -586,7 +585,6 @@ mod tests {
         let forge = alias("work-forge");
         let cases = [
             ("git@ssh.example:o/r.git", "git@work-forge:o/r.git"),
-            ("git@ssh.example:2222/o/r.git", "git@work-forge:2222/o/r.git"),
             ("ssh://git@ssh.example:2222/o/r.git", "ssh://git@work-forge:2222/o/r.git"),
             ("ssh://git@ssh.example/o/r.git", "ssh://git@work-forge/o/r.git"),
             ("ssh.example:o/r.git", "work-forge:o/r.git"),
@@ -600,6 +598,11 @@ mod tests {
             Some("ssh://git@ssh.example.org:2200/o/r.git")
         );
         assert_eq!(with_ssh_host("https://forge/o/r.git", &forge), None);
+        // An scp-like tail is a path: an owner `2024` stays an owner, never a port.
+        assert_eq!(
+            with_ssh_host("git@ssh.example:2024/r.git", &forge).as_deref(),
+            Some("git@work-forge:2024/r.git")
+        );
         // What gea writes resolves again through the alias.
         let keys = [key("git.example.org")];
         let known = [RemoteTarget { key: &keys[0], ssh_host: Some(&forge) }];
