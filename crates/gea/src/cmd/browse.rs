@@ -331,3 +331,24 @@ mod tests {
         assert!(args(None).no_browser);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    /// What `-n` prints, and what the output flags do to it.
+    #[test]
+    fn the_address_in_every_output_mode() {
+        let runs: [&[&str]; 6] = [
+            &["browse", "-n"],
+            &["browse", "-n", "42"],
+            &["browse", "-n", "--releases"],
+            &["browse", "-n", "--json"],
+            &["browse", "-n", "--json", "url"],
+            &["browse", "-n", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(t::transport()), t::checkout));
+    }
+}
