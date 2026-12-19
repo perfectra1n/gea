@@ -58,7 +58,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
             Some(from) => from.clone(),
             None => resolve::default_branch(&api, &slug).await?,
         };
-        let mut url = support::WebUrl::root(rt).repo(&slug)?.segment("commits")?.segment(&from)?;
+        let mut url = support::WebUrl::root(rt)
+            .repo(&slug)?
+            .segment("commits")?
+            .path(&encode::path_like(&from)?);
         if let Some(path) = a.path.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty())
         {
             url = url.path(&encode::path_like(path)?);
@@ -83,13 +86,24 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         ..Default::default()
     };
     let ops = api.repo();
-    let commits = support::fetch(
+    let fetched = support::fetch(
         globals,
         a.limit,
         ops.get_all_commits(&slug.owner, &slug.name, &query),
         |p| ops.get_all_commits_page(&slug.owner, &slug.name, &query, p),
     )
-    .await?;
+    .await;
+    let commits = match fetched {
+        Ok(commits) => commits,
+        // With `--path`, the server answers "no commit touched it" with a 404; the refs were
+        // checked above, so that is an empty list, not a missing ref.
+        Err(e) if a.path.is_some() && resolve::is_missing(&e) => support::Fetched {
+            items: Vec::new(),
+            total: Some(0),
+            window: support::Window::new(a.limit, globals),
+        },
+        Err(e) => return Err(e),
+    };
     let shown = commits.counted("commits");
     let commits = commits.items;
     emit.list(&commits, shown, |table| super::table(table, &commits))

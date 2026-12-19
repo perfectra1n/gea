@@ -2,6 +2,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::{Resource, Result};
+use gitea_core::http::encode;
 use gitea_core::types::CommitSha;
 use gitea_core::types::sha::abbreviate;
 use gitea_model::{Branch, BranchProtection};
@@ -144,11 +145,12 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
     };
     if a.web {
         return support::Interact::of(rt).open(
+            // A branch's `/` stays a `/`, as Gitea writes its own links.
             &support::WebUrl::root(rt)
                 .repo(&slug)?
                 .segment("src")?
                 .segment("branch")?
-                .segment(&name)?,
+                .path(&encode::path_like(&name)?),
         );
     }
     let branch = api
