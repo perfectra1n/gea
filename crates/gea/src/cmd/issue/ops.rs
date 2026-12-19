@@ -1556,6 +1556,20 @@ mod tests {
         assert_eq!(writes(&fake), ["PUT /api/v1/repos/o/r/issues/1/lock"]);
     }
 
+    /// A reason given for a locked issue is not sent: Gitea would answer 204 and keep the old
+    /// one, so the command says the reason was not changed instead of implying it was.
+    #[test]
+    fn a_new_reason_for_a_locked_issue_writes_nothing() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "2", "-r", "spam", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
     /// A pull request is refused before anything is written, naming the `pr` spelling.
     #[test]
     fn unlock_refuses_a_pull_request() {
