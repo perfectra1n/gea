@@ -373,3 +373,46 @@ mod tests {
         assert_eq!(json, "{\"topics\":[\"cli\",\"gitea\",\"rust\"]}\n");
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let topics = Canned::json(200, r#"{"topics":["cli","rust"]}"#);
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/topics", topics);
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty/topics",
+            Canned::json(200, r#"{"topics":[]}"#),
+        );
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/topics/cli", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/topics/cli", t::empty());
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/topics", t::empty());
+
+        let runs: [&[&str]; 14] = [
+            &["topic", "list"],
+            &["topic", "list", "--json", "topics"],
+            &["topic", "list", "--jq", ".topics[0]"],
+            &["topic", "list", "--json"],
+            &["topic", "list", "-R", "o/empty"],
+            &["topic", "list", "-R", "o/empty", "--json", "topics"],
+            &["topic", "add", "cli"],
+            &["topic", "add", "cli", "--json", "topics"],
+            &["topic", "add", "cli", "--jq", ".topics"],
+            &["topic", "remove", "cli"],
+            &["topic", "remove", "cli", "--jq", ".topics"],
+            &["topic", "set", "cli", "rust"],
+            &["topic", "set", "cli", "rust", "--json"],
+            &["topic", "set", "cli", "rust", "--jq", ".topics | length"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

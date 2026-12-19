@@ -1028,3 +1028,46 @@ mod tests {
         assert_eq!(fake.call_count(), 0, "sent {:?}", fake.calls());
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const HOOK: &str = r#"{"id":4,"type":"gitea","config":{"url":"https://ci.test/hook","content_type":"json"},"events":["push"],"active":true}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let list = format!("[{HOOK}]");
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/hooks", t::one_page(&list));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/hooks", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/hooks", Canned::json(201, HOOK));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/hooks/4", t::empty());
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/hooks/4/tests", t::empty());
+
+        let runs: [&[&str]; 15] = [
+            &["webhook", "list"],
+            &["webhook", "list", "--json", "id,active"],
+            &["webhook", "list", "--jq", ".[].config.url"],
+            &["webhook", "list", "--json"],
+            &["webhook", "list", "--org", "acme"],
+            &["webhook", "list", "--org", "acme", "--json", "id"],
+            &["webhook", "view", "4"],
+            &["webhook", "view", "4", "--json", "events"],
+            &["webhook", "create", "--url", "https://ci.test/hook"],
+            &["webhook", "create", "--url", "https://ci.test/hook", "--jq", ".id"],
+            &["webhook", "edit", "4", "--url", "https://ci.test/hook", "--clear-authorization"],
+            &["webhook", "edit", "4", "--clear-authorization", "--json", "id"],
+            &["webhook", "delete", "4", "--yes"],
+            &["webhook", "delete", "4", "--yes", "--json", "id"],
+            &["webhook", "test", "4", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

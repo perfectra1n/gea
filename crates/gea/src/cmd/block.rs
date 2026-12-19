@@ -246,3 +246,35 @@ mod tests {
         assert_eq!(fake.call_count(), 1);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const BLOCKED: &str = r#"[{"id":7,"login":"mallory","full_name":"Mallory M"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/user/blocks", t::one_page(BLOCKED));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/blocks", t::one_page("[]"));
+        let fake = t::on(fake, "PUT", "/api/v1/user/blocks/mallory", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/user/blocks/mallory", t::empty());
+
+        let runs: [&[&str]; 10] = [
+            &["block", "list"],
+            &["block", "list", "--json", "login"],
+            &["block", "list", "--jq", ".[].login"],
+            &["block", "list", "--json"],
+            &["block", "list", "--org", "acme"],
+            &["block", "list", "--org", "acme", "--json", "login"],
+            &["block", "add", "mallory"],
+            &["block", "add", "mallory", "--json", "login"],
+            &["block", "remove", "mallory"],
+            &["block", "remove", "mallory", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}

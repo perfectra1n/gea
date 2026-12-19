@@ -372,3 +372,48 @@ mod tests {
         insta::assert_snapshot!(out);
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const KEYS: &str = r#"[{"id":3,"title":"ci","key":"ssh-ed25519 AAAA ci","fingerprint":"SHA256:abc","read_only":true}]"#;
+    const KEY: &str = r#"{"id":3,"title":"ci","key":"ssh-ed25519 AAAA ci","fingerprint":"SHA256:abc","read_only":true}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("ci.pub");
+        std::fs::write(&file, "ssh-ed25519 AAAA ci\n").expect("a key file");
+        let file = file.display().to_string();
+
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/keys", t::one_page(KEYS));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/keys", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/keys/3", Canned::json(200, KEY));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/keys", Canned::json(201, KEY));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/keys/3", t::empty());
+
+        let runs: [&[&str]; 13] = [
+            &["deploy-key", "list"],
+            &["deploy-key", "list", "--json", "id,title"],
+            &["deploy-key", "list", "--jq", ".[].fingerprint"],
+            &["deploy-key", "list", "--json"],
+            &["deploy-key", "list", "-R", "o/empty"],
+            &["deploy-key", "list", "-R", "o/empty", "--json", "id"],
+            &["deploy-key", "view", "3"],
+            &["deploy-key", "view", "3", "--json", "title"],
+            &["deploy-key", "add", &file],
+            &["deploy-key", "add", &file, "--jq", ".id"],
+            &["deploy-key", "delete", "3", "--yes"],
+            &["deploy-key", "delete", "3", "--yes", "--json", "id"],
+            &["deploy-key", "delete", "3", "--json"],
+        ];
+        let report = t::output_report(&runs, &Arc::new(fake), t::checkout);
+        insta::assert_snapshot!(report.replace(&file, "ci.pub"));
+    }
+}
