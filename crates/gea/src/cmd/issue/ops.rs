@@ -35,7 +35,7 @@ use super::{
     Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
     PinArgs, TargetArgs, ViewArgs,
 };
-use crate::cmd::support::resolve::IdFallback;
+use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::{self, Compare, SetEdit, usage};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -246,12 +246,17 @@ fn save_draft(draft: &Draft) -> Option<std::path::PathBuf> {
 
 async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate> {
     let templates = cx.api.repo().get_issue_templates(cx.owner()?, cx.name()?).await?;
-    let hit = templates
-        .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name) || t.file_name.eq_ignore_ascii_case(name));
+    // By the name the web UI shows, else by file name (`bug.md`).
+    let by = |key: fn(&gitea_model::IssueTemplate) -> &str| {
+        pick(&templates, name, key, Matching::IgnoreCase)
+    };
+    let hit = by(|t| t.name.as_str()).or_else(|miss| match miss {
+        Miss::None { .. } => by(|t| t.file_name.as_str()),
+        ambiguous @ Miss::Ambiguous { .. } => Err(ambiguous),
+    });
     match hit {
-        Some(t) => Ok(t.clone()),
-        None => {
+        Ok(t) => Ok(t.clone()),
+        Err(Miss::None { .. }) => {
             let mut names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
             names.sort_unstable();
             Err(support::usage(format!(
@@ -260,6 +265,12 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
                 if names.is_empty() { "none".to_owned() } else { names.join(", ") }
             )))
         }
+        Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
+            "{} has {} issue templates called {name:?} ({}); pass the file name of one",
+            cx.repo()?,
+            hits.len(),
+            hits.iter().map(|t| t.file_name.as_str()).collect::<Vec<_>>().join(", ")
+        ))),
     }
 }
 
@@ -1515,5 +1526,30 @@ mod tests {
         assert!(err.to_string().contains("--remove-assignee tester` cancel out"), "{err}");
         let writes: Vec<_> = fake.calls().into_iter().filter(|c| c.method != "GET").collect();
         assert!(writes.is_empty(), "wrote {writes:?}");
+    }
+
+    /// A template is named by its title or its file name, ignoring case; a miss lists the
+    /// titles there are.
+    #[tokio::test]
+    async fn a_template_is_found_by_title_or_file_name() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/perf3ct/gea/issue_templates",
+            Canned::json(
+                200,
+                r#"[{"name":"Bug report","file_name":"bug.md"},{"name":"Feature","file_name":"feature.yaml"}]"#,
+            ),
+        ));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake, &buf, &globals, crate::output::Term::piped());
+        assert_eq!(pick_template(&cx, "bug REPORT").await.unwrap().file_name, "bug.md");
+        assert_eq!(pick_template(&cx, "FEATURE.yaml").await.unwrap().name, "Feature");
+        let err = pick_template(&cx, "docs").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"perf3ct/gea has no issue template called "docs"; it has: Bug report, Feature"#
+        );
     }
 }
