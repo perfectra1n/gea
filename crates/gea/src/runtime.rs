@@ -96,7 +96,7 @@ impl Runtime {
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(globals, seam);
+            return testing::runtime(seam);
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
@@ -784,7 +784,7 @@ pub mod testing {
         installed().is_some()
     }
 
-    pub(super) fn runtime(_globals: &GlobalOpts, seam: Seam) -> Result<Runtime> {
+    pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
