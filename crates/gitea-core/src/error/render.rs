@@ -390,6 +390,11 @@ pub fn headline(kind: &ErrorKind) -> String {
         Upgrade(problem) => upgrade_headline(problem),
         Io(e) => format!("a local file operation failed: {e}"),
         TargetsFailed { failed, total } => format!("{} of {total} targets failed", failed.len()),
+        PartlyDone { what, failed, .. } => format!(
+            "{what}, but {} step{} after it failed",
+            failed.len(),
+            if failed.len() == 1 { "" } else { "s" }
+        ),
         Cancelled => "cancelled".to_owned(),
         DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
@@ -1828,6 +1833,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ))
         }
 
+        // What ran, what failed and why, then the commands that finish the job, in order.
+        PartlyDone { done, failed, retry, .. } => {
+            let mut a = a;
+            for (i, step) in done.iter().enumerate() {
+                a = if i == 0 { a.fact("done", step.clone()) } else { a.cont(step.clone()) };
+            }
+            for (i, (step, reason)) in failed.iter().enumerate() {
+                let line = format!("{step}: {reason}");
+                a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
+            }
+            a = a.todo(Line::text("finish the rest with:"));
+            for (i, cmd) in retry.iter().enumerate() {
+                a = a.todo(Line::step(i + 1, cmd.clone()));
+            }
+            a
+        }
+
         Cancelled => a
             .todo(Line::text("check the operation's result before retrying."))
             .todo(Line::step(1, api_command(ctx)).and_text("  (check whether the request went through)"))
@@ -2147,6 +2169,7 @@ mod tests {
             Upgrade(_) => "Upgrade",
             Io(_) => "Io",
             TargetsFailed { .. } => "TargetsFailed",
+            PartlyDone { .. } => "PartlyDone",
             Cancelled => "Cancelled",
             DryRunWithheld { .. } => "DryRunWithheld",
         }
@@ -2633,6 +2656,12 @@ mod tests {
                     ("7".into(), "the server answered 403: permission denied".into()),
                 ],
                 total: 3,
+            },
+            PartlyDone {
+                what: "acme/x was created".into(),
+                done: vec!["clone it into x".into()],
+                failed: vec![("give team devs access".into(), "the server answered 403".into())],
+                retry: vec!["gea raw repo add-team acme x devs".into()],
             },
             Cancelled,
             DryRunWithheld { what: "POST https://git.example.org/api/v1/repos/o/r/issues".into() },
@@ -3331,6 +3360,28 @@ mod tests {
                     ("7".into(), "the server answered 403: permission denied".into()),
                 ],
                 total: 3,
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    /// The main write done, a later step failed: what ran, what failed, and the commands that
+    /// finish the job, in order.
+    #[test]
+    fn snapshot_partly_done_lists_the_steps_and_the_retries_in_order() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::PartlyDone {
+                what: "acme/x was created".into(),
+                done: vec!["clone it into x".into()],
+                failed: vec![
+                    ("give team devs access".into(), "the server answered 403: forbidden".into()),
+                    ("add remote origin in /src/x".into(), "origin points elsewhere".into()),
+                ],
+                retry: vec![
+                    "gea raw repo add-team acme x devs".into(),
+                    "git -C /src/x remote set-url origin https://h/acme/x.git".into(),
+                    "git -C /src/x push -u origin HEAD".into(),
+                ],
             },
             RequestCtx::default()
         ));
