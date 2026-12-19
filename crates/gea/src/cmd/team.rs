@@ -53,6 +53,7 @@ use crate::cmd::support::resolve;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -285,7 +286,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&teams)?, teams.len(), Shown::truncated("teams"), |t| {
         t.headers(["ID", "NAME", "PERMISSION", "UNITS", "ALL REPOS", "DESCRIPTION"]);
         for team in &teams {
-            t.row([
+            t.text_row([
                 team.id.to_string(),
                 team.name.clone(),
                 team.permission.as_str().to_owned(),
@@ -304,9 +305,9 @@ async fn view(emit: &mut Emit, api: &Api, args: &TeamArgs) -> Result<()> {
 
 fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
     let mut rows = vec![
-        ("name".to_owned(), team.name.clone()),
+        ("name".to_owned(), defang_line(&team.name)),
         ("id".to_owned(), team.id.to_string()),
-        ("description".to_owned(), team.description.clone()),
+        ("description".to_owned(), defang_line(&team.description)),
         ("permission".to_owned(), team.permission.as_str().to_owned()),
         ("units".to_owned(), unit_names(team)),
         (
@@ -464,7 +465,7 @@ fn owners_refusal(org: &str, team: &Team) -> gitea_core::Error {
         "{} is the owners team of {org}: it always has full access to every repository, and it \
          cannot be renamed or deleted (only its description can change). Create another team for \
          narrower access: `gea team create {} NAME --permission read`",
-        team.name,
+        defang_line(&team.name),
         support::shell_quote(org)
     ))
 }
@@ -484,11 +485,13 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
         args.yes,
         support::Action::Fragment(&format!(
             "delete the team {} (id {}) from {}",
-            team.name, team.id, args.org
+            defang_line(&team.name),
+            team.id,
+            args.org
         )),
     )?;
     api.org().delete_team(team.id.get()).await?;
-    support::note(rt.term(), &format!("deleted the team {}", team.name));
+    support::note(rt.term(), &format!("deleted the team {}", defang_line(&team.name)));
     Ok(())
 }
 
@@ -509,7 +512,7 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL"]);
         for u in &members {
-            t.row([u.login.clone(), u.full_name.clone(), u.email.clone()]);
+            t.text_row([&u.login, &u.full_name, &u.email]);
         }
     })
 }
@@ -518,10 +521,13 @@ async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) ->
     let team = resolve::team(api, &args.org, &args.team).await?;
     if add {
         api.org().add_team_member(team.id.get(), &args.user).await?;
-        support::note(rt.term(), &format!("added {} to {}", args.user, team.name));
+        support::note(rt.term(), &format!("added {} to {}", args.user, defang_line(&team.name)));
     } else {
         api.org().remove_team_member(team.id.get(), &args.user).await?;
-        support::note(rt.term(), &format!("removed {} from {}", args.user, team.name));
+        support::note(
+            rt.term(),
+            &format!("removed {} from {}", args.user, defang_line(&team.name)),
+        );
     }
     Ok(())
 }
@@ -547,7 +553,7 @@ async fn repo_list(
         |t| {
             t.headers(["NAME", "VISIBILITY", "DESCRIPTION"]);
             for r in &repos {
-                t.row([
+                t.text_row([
                     r.full_name.clone(),
                     if r.private { "private".to_owned() } else { "public".to_owned() },
                     r.description.clone(),
@@ -571,10 +577,16 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     }
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
-        support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));
+        support::note(
+            rt.term(),
+            &format!("gave {} access to {}/{}", defang_line(&team.name), owner, name),
+        );
     } else {
         api.org().remove_team_repository(team.id.get(), &owner, &name).await?;
-        support::note(rt.term(), &format!("removed {}'s access to {}/{}", team.name, owner, name));
+        support::note(
+            rt.term(),
+            &format!("removed {}'s access to {}/{}", defang_line(&team.name), owner, name),
+        );
     }
     Ok(())
 }

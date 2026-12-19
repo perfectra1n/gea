@@ -383,7 +383,7 @@ async fn ssh_list(
 pub(crate) fn ssh_key_table(t: &mut crate::output::Table, keys: &[PublicKey]) {
     t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
     for k in keys {
-        t.row([
+        t.text_row([
             k.id.to_string(),
             k.title.clone(),
             key_type(&k.key),

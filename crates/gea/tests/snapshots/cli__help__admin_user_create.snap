@@ -19,7 +19,7 @@ Options:
 
       --password <PASSWORD>
           The initial password, inline (it lands in shell history; prefer --password-file). Without
-          either, asked for twice on a terminal, or read as one line piped into stdin
+          either, asked for twice on a terminal; off one, --password-file is required
 
       --password-file <FILE>
           Read the initial password from the first line of a file; `-` reads stdin

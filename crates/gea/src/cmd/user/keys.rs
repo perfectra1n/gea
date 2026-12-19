@@ -27,6 +27,7 @@ use crate::args::Refusal;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::resolve::{Matching, Noun, pick};
 use crate::cmd::support::{self, Emit, FileArg, Shape, shell_quote};
+use crate::output::table::defang_line;
 
 /// A key as typed: its numeric id, as `list` prints it, or its name (an SSH key's title, a GPG
 /// key's key id). All digits is an id.
@@ -174,15 +175,15 @@ pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs) -> Result<
         support::to_value(key)?,
         vec![
             ("id".to_owned(), key.id.to_string()),
-            ("title".to_owned(), key.title.clone()),
-            ("type".to_owned(), key.key.split_whitespace().next().unwrap_or_default().to_owned()),
-            ("fingerprint".to_owned(), key.fingerprint.clone()),
+            ("title".to_owned(), defang_line(&key.title)),
+            ("type".to_owned(), defang_line(key.key.split_whitespace().next().unwrap_or_default())),
+            ("fingerprint".to_owned(), defang_line(&key.fingerprint)),
             (
                 "read only".to_owned(),
                 support::render::yes_no(key.read_only, YesNo::YesNo).to_owned(),
             ),
             ("added".to_owned(), support::render::ago(key.created_at.as_ref(), Blank::Empty)),
-            ("key".to_owned(), key.key.clone()),
+            ("key".to_owned(), defang_line(&key.key)),
         ],
     )
 }
@@ -199,8 +200,8 @@ pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs) -> Result<
         support::to_value(key)?,
         vec![
             ("id".to_owned(), key.id.to_string()),
-            ("key id".to_owned(), key.key_id.clone()),
-            ("emails".to_owned(), emails.join(", ")),
+            ("key id".to_owned(), defang_line(&key.key_id)),
+            ("emails".to_owned(), defang_line(&emails.join(", "))),
             ("verified".to_owned(), support::render::yes_no(key.verified, YesNo::YesNo).to_owned()),
             ("can sign".to_owned(), support::render::yes_no(key.can_sign, YesNo::YesNo).to_owned()),
             ("added".to_owned(), support::render::ago(key.created_at.as_ref(), Blank::Empty)),
@@ -230,12 +231,12 @@ pub async fn gpg_verify(emit: &mut Emit, api: &Api, args: &GpgVerifyArgs) -> Res
     let body = VerifyGpgKey { key_id: args.key_id.as_str(), armored_signature: &signature };
     let req = Request::post("/user/gpg_key_verify").scope("write:user").json_body(&body)?;
     let key: GpgKey = api.client().json(req).await?;
-    emit.done(&format!("verified GPG key {} (id {})", key.key_id, key.id));
+    emit.done(&format!("verified GPG key {} (id {})", defang_line(&key.key_id), key.id));
     emit.detail(
         support::to_value(&key)?,
         vec![
             ("id".to_owned(), key.id.to_string()),
-            ("key id".to_owned(), key.key_id.clone()),
+            ("key id".to_owned(), defang_line(&key.key_id)),
             ("verified".to_owned(), support::render::yes_no(key.verified, YesNo::YesNo).to_owned()),
         ],
     )

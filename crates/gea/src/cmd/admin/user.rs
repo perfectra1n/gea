@@ -37,7 +37,8 @@
 //!
 //! `create` and `edit` take `--password-file FILE` (`-` reads the first line of stdin) beside
 //! `--password`, which still works but lands in shell history and says so. `create` with neither
-//! asks twice on a terminal, and otherwise reads one piped line; `edit` never asks, because an
+//! asks twice on a terminal, and otherwise refuses naming `--password-file` (stdin is read only
+//! when `--password-file -` asks for it); `edit` never asks, because an
 //! edit that did not name a password must not change it.
 //!
 //! # Keys and badges
@@ -60,6 +61,7 @@ use crate::args::{Switch, UserSort, YesArg, open_enum};
 use crate::cmd::support::interact::{Ask, InDryRun, Needed, SecretAsk, SecretSource};
 use crate::cmd::support::{self, Emit, FieldTable, FileArg, Interact, Shape, WebUrl};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -198,7 +200,7 @@ pub struct CreateArgs {
     pub email: String,
 
     /// The initial password, inline (it lands in shell history; prefer --password-file).
-    /// Without either, asked for twice on a terminal, or read as one line piped into stdin.
+    /// Without either, asked for twice on a terminal; off one, --password-file is required.
     #[arg(long, value_name = "PASSWORD")]
     pub password: Option<String>,
 
@@ -439,7 +441,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs)
     emit.list(&users, shown, |table| {
         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
         for u in &users {
-            table.row([
+            table.text_row([
                 u.login.clone(),
                 u.email.clone(),
                 if u.is_admin { "admin" } else { "user" }.to_owned(),
@@ -527,13 +529,15 @@ async fn create(api: &Api, emit: &mut Emit, args: &CreateArgs, may_prompt: bool)
     };
 
     let mut user = api.admin().create_user(&body).await?;
-    emit.done(&format!("created account {}", user.login));
+    emit.done(&format!("created account {}", defang_line(&user.login)));
 
     let after = AfterCreate { admin: args.admin, prohibit_login: args.prohibit_login };
     if let Some(patch) = after.patch() {
-        user = send_patch(api, &args.username, patch).await?;
+        user = send_patch(api, &args.username, patch)
+            .await
+            .map_err(|e| after.unfinished(e, &user.login))?;
         for done in after.done(&user.login) {
-            emit.done(&done);
+            emit.done(&defang_line(&done));
         }
     }
 
@@ -558,6 +562,41 @@ impl AfterCreate {
             p.insert("prohibit_login".to_owned(), Value::Bool(true));
         }
         (!p.is_empty()).then_some(p)
+    }
+
+    /// A follow-up that failed, as what it is: the account exists, without the settings that
+    /// were asked for. With `--prohibit-login` that means the account **can sign in**, which
+    /// the error says in so many words, with the command that finishes the job. A withheld
+    /// dry-run write passes through.
+    fn unfinished(self, e: gitea_core::Error, login: &str) -> gitea_core::Error {
+        if gitea_core::dry_run::withheld(&e) {
+            return e;
+        }
+        let who = defang_line(login);
+        let mut steps = Vec::new();
+        let mut flags = Vec::new();
+        if self.prohibit_login {
+            steps.push(format!("prohibit sign-in ({who} CAN sign in now)"));
+            flags.push("--prohibit-login");
+        }
+        if self.admin {
+            steps.push(format!("make {who} a site administrator"));
+            flags.push("--admin");
+        }
+        let reason = match server_words(e.kind()) {
+            Some(said) => format!("{e} ({})", defang_line(said)),
+            None => e.to_string(),
+        };
+        gitea_core::Error::new(gitea_core::ErrorKind::PartlyDone {
+            what: format!("created the account {who}"),
+            done: vec![format!("created the account {who}")],
+            failed: steps.into_iter().map(|step| (step, reason.clone())).collect(),
+            retry: vec![format!(
+                "gea admin user edit {} {}",
+                support::shell_quote(login),
+                flags.join(" ")
+            )],
+        })
     }
 
     /// What the follow-up did, one note each.
@@ -589,7 +628,7 @@ async fn edit(api: &Api, emit: &mut Emit, args: &EditArgs) -> Result<()> {
     }
     let changed: Vec<&str> = patch.keys().map(String::as_str).collect();
     let user = send_patch(api, &args.username, patch.clone()).await?;
-    emit.done(&format!("updated {} ({})", user.login, changed.join(", ")));
+    emit.done(&format!("updated {} ({})", defang_line(&user.login), changed.join(", ")));
     emit.one(&user, |t| detail(t, &user))
 }
 
@@ -666,7 +705,9 @@ async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Res
 
 /// The password a create or edit sends: `--password` (with a note that it lands in shell
 /// history), then `--password-file` (its first line), then — on a create only, `ask` being
-/// `Some(may_prompt)` — asked for twice on a terminal, or read as one piped line.
+/// `Some(may_prompt)` — asked for twice on a terminal. Stdin is read only when
+/// `--password-file -` says so: with no terminal and no flag, the answer is a usage error naming
+/// `--password-file`, never a read of whatever happens to be on stdin.
 ///
 /// Under a dry run nothing is read or asked: the request it would travel in is withheld.
 fn password(
@@ -688,20 +729,41 @@ fn password(
             shape: Shape::FirstLine,
         })
     });
+    let may_ask = ask.unwrap_or(false) && support::interact::prompting(None).allowed();
+    if given.is_none() && !may_ask && !crate::session::previews_writes() {
+        return Err(support::usage(MISSING_PASSWORD));
+    }
     support::interact::read_secret(
         given,
         &SecretAsk {
-            may_prompt: ask.unwrap_or(false),
+            may_prompt: may_ask,
             needed: Needed::Flag("--password-file"),
             prompt: "Initial password:",
-            missing: "creating an account needs a password, and none was given or piped in; \
-                      pass --password-file FILE (`-` reads one line of stdin)",
+            missing: MISSING_PASSWORD,
             piped: Shape::FirstLine,
             ask: Ask::Confirmed,
             in_dry_run: InDryRun::Mask,
         },
     )
 }
+
+/// What the server said, for an error whose kind carries it: kept in a partial failure's report
+/// rather than swallowed.
+fn server_words(kind: &gitea_core::ErrorKind) -> Option<&str> {
+    use gitea_core::ErrorKind;
+    match kind {
+        ErrorKind::ServerError { server_message, .. } | ErrorKind::Forbidden { server_message } => {
+            Some(server_message.as_str())
+        }
+        ErrorKind::Validation { server_message, .. } => server_message.as_deref(),
+        _ => None,
+    }
+    .filter(|said| !said.is_empty())
+}
+
+/// The refusal for a create with no password and nobody to ask.
+const MISSING_PASSWORD: &str = "creating an account needs a password, and gea cannot ask for one \
+                                here; pass --password-file FILE (`-` reads one line of stdin)";
 
 /// The words an operator scans for: whether the account can sign in at all.
 fn state_of(u: &User) -> String {
@@ -719,15 +781,15 @@ fn state_of(u: &User) -> String {
 }
 
 fn detail(table: &mut Table, u: &User) {
-    table.row(["login".to_owned(), u.login.clone()]);
-    table.row(["id".to_owned(), u.id.to_string()]);
-    table.row(["email".to_owned(), u.email.clone()]);
-    table.row(["full_name".to_owned(), u.full_name.clone()]);
-    table.row(["site_admin".to_owned(), u.is_admin.to_string()]);
-    table.row(["state".to_owned(), state_of(u)]);
-    table.row(["visibility".to_owned(), u.visibility.to_string()]);
+    table.text_row(["login".to_owned(), u.login.clone()]);
+    table.text_row(["id".to_owned(), u.id.to_string()]);
+    table.text_row(["email".to_owned(), u.email.clone()]);
+    table.text_row(["full_name".to_owned(), u.full_name.clone()]);
+    table.text_row(["site_admin".to_owned(), u.is_admin.to_string()]);
+    table.text_row(["state".to_owned(), state_of(u)]);
+    table.text_row(["visibility".to_owned(), u.visibility.to_string()]);
     if !u.login_name.is_empty() {
-        table.row(["login_name".to_owned(), u.login_name.clone()]);
+        table.text_row(["login_name".to_owned(), u.login_name.clone()]);
     }
 }
 
@@ -976,14 +1038,17 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: prompting for a password in CI and hanging the job. With nothing to
-    /// ask and nothing piped, the refusal names the file flag.
+    /// Bug this prevents: prompting for a password in CI and hanging the job, or reading
+    /// whatever a CI step left on stdin as the password. Off a terminal, with no flag, the
+    /// refusal names `--password-file` and nothing is read.
     #[test]
-    fn no_password_no_pipe_no_terminal_names_password_file() {
+    fn a_missing_password_off_a_terminal_names_the_flag() {
+        let e = password(&Term::piped(), None, None, Some(false)).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--password-file"), "{e}");
         crate::session::begin(&GlobalOpts { no_input: true, ..GlobalOpts::default() });
         let e = password(&Term::piped(), None, None, Some(true)).unwrap_err();
         crate::session::begin(&GlobalOpts::default());
-        assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--password-file"), "{e}");
     }
 
@@ -1074,6 +1139,42 @@ mod tests {
         let (result, _) = testing::run_captured(&argv, Arc::clone(&fake), testing::checkout);
         result.unwrap();
         assert_eq!(testing::calls(&fake, "PATCH", "/api/v1/admin/users/ada").len(), 1);
+    }
+
+    /// **Security.** `--prohibit-login` is a second request; when it fails, the account exists
+    /// and can sign in. The error must say so, exit 1, and give the command that closes it.
+    #[test]
+    fn a_failed_prohibit_login_says_the_account_can_sign_in() {
+        let fake = testing::on(
+            FakeTransport::new(),
+            "POST",
+            "/api/v1/admin/users",
+            Canned::json(201, r#"{"login":"ada"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/admin/users/ada",
+            Canned::json(500, r#"{"message":"database is locked"}"#),
+        ));
+        let argv = [
+            "admin",
+            "user",
+            "create",
+            "ada",
+            "--email",
+            "a@x",
+            "--password",
+            "pw",
+            "--prohibit-login",
+        ];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(shown.contains("ada CAN sign in now"), "{shown}");
+        assert!(shown.contains("gea admin user edit ada --prohibit-login"), "{shown}");
+        assert!(shown.contains("database is locked"), "{shown}");
     }
 
     #[test]
