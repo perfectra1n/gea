@@ -106,7 +106,7 @@ pub struct ViewArgs {
 #[command(long_about = "\
 Create a wiki page.
 
-Supply the body with -b, -F (file or - for stdin), or -e ($EDITOR).
+Supply the body with -b, -F (file or - for stdin), or -e (the editor).
 With -e and no title argument, the editor's first line becomes the title.
 
   gea wiki create Home -b 'Welcome.'

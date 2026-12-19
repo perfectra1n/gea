@@ -106,7 +106,7 @@ pub struct CreateArgs {
     #[arg(short = 'F', long = "body-file", value_name = "FILE")]
     pub body_file: Option<String>,
 
-    /// Compose in $EDITOR; the first line is the title
+    /// Compose in the editor; the first line is the title
     #[arg(short = 'e', long)]
     pub editor: bool,
 
@@ -207,7 +207,7 @@ pub struct CommentArgs {
     #[arg(short = 'F', long = "body-file", value_name = "FILE")]
     pub body_file: Option<String>,
 
-    /// Compose the comment in $EDITOR
+    /// Compose the comment in the editor
     #[arg(short = 'e', long)]
     pub editor: bool,
 
@@ -238,7 +238,7 @@ pub struct EditArgs {
     #[arg(short = 'F', long = "body-file", value_name = "FILE")]
     pub body_file: Option<String>,
 
-    /// Edit title and body in $EDITOR, prefilled with the current ones
+    /// Edit title and body in the editor, prefilled with the current ones
     #[arg(short = 'e', long)]
     pub editor: bool,
 

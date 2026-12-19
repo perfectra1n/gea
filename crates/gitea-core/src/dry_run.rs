@@ -38,9 +38,10 @@ use serde_json::Value;
 
 use crate::context::git::{GitCtx, GitIo, GitOutput, Remote};
 use crate::error::{Error, ErrorKind, Result};
+use crate::http::Source;
 use crate::http::multipart::Part;
+use crate::http::redact::{self, BodyContext};
 use crate::http::transport::{HttpRequest, OutBody, Response, Transport};
-use crate::http::{Source, redact};
 
 /// Everything a dry run withheld, in the order it was withheld.
 ///
@@ -202,19 +203,18 @@ impl Transport for DryRunTransport {
 
 /// The record of a request, built from what would have gone on the wire.
 pub fn describe_request(req: &HttpRequest) -> WithheldRequest {
-    let secret_data = req.url.contains("/actions/secrets/");
     WithheldRequest {
         method: req.method.clone(),
         url: redact::url(&req.url).into_owned(),
-        body: describe_body(&req.body, secret_data),
+        body: describe_body(&req.body, BodyContext::for_request(&req.url)),
     }
 }
 
-/// Describe a request body. `secret_data` marks an Actions secret, whose `data` is the secret.
-pub fn describe_body(body: &OutBody, secret_data: bool) -> WithheldBody {
+/// Describe a request body, masked for where it is going (see [`redact::body_value`]).
+pub fn describe_body(body: &OutBody, cx: BodyContext<'_>) -> WithheldBody {
     match body {
         OutBody::Empty => WithheldBody::None,
-        OutBody::Bytes { mime, data } => describe_bytes(mime, data, secret_data),
+        OutBody::Bytes { mime, data } => describe_bytes(mime, data, cx),
         OutBody::Stream { mime, src, .. } => {
             WithheldBody::Described(format!("{mime} body from {}", describe_source(src)))
         }
@@ -225,12 +225,12 @@ pub fn describe_body(body: &OutBody, secret_data: bool) -> WithheldBody {
     }
 }
 
-fn describe_bytes(mime: &str, data: &[u8], secret_data: bool) -> WithheldBody {
+fn describe_bytes(mime: &str, data: &[u8], cx: BodyContext<'_>) -> WithheldBody {
     let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if (essence == "application/json" || essence.ends_with("+json"))
         && let Ok(mut value) = serde_json::from_slice::<Value>(data)
     {
-        redact::json_body(&mut value, secret_data);
+        redact::json_body(cx, &mut value);
         return WithheldBody::Json(value);
     }
     if essence == "application/x-www-form-urlencoded" {
@@ -242,24 +242,25 @@ fn describe_bytes(mime: &str, data: &[u8], secret_data: bool) -> WithheldBody {
                 (form_decode(k), form_decode(v))
             })
             .collect();
-        return form(&decoded);
+        return form(cx, &decoded);
     }
     WithheldBody::Described(format!("{} bytes of {mime}", data.len()))
 }
 
-/// Describe a web-route request body, as [`crate::web::WebClient`] would have sent it.
-pub fn describe_web_body(body: &crate::web::client::WebBody) -> WithheldBody {
+/// Describe a web-route request body, as [`crate::web::WebClient`] would have sent it to `url`.
+pub fn describe_web_body(url: &str, body: &crate::web::client::WebBody) -> WithheldBody {
     use crate::web::client::WebBody;
+    let cx = BodyContext::for_request(url);
     match body {
         WebBody::None => WithheldBody::None,
-        WebBody::Form(fields) => form(fields),
-        WebBody::Json(data) => describe_bytes("application/json", data, false),
+        WebBody::Form(fields) => form(cx, fields),
+        WebBody::Json(data) => describe_bytes("application/json", data, cx),
     }
 }
 
 /// Form fields as a dry run shows them: every value through [`redact::body_pairs`].
-fn form(fields: &[(String, String)]) -> WithheldBody {
-    WithheldBody::Form(redact::body_pairs(fields.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
+fn form(cx: BodyContext<'_>, fields: &[(String, String)]) -> WithheldBody {
+    WithheldBody::Form(redact::body_pairs(cx, fields.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
 }
 
 /// Decode one half of a form pair, with the same rules the query string uses. A value that does
@@ -313,7 +314,11 @@ impl<G: GitCtx> DryRunGit<G> {
 
 impl<G: GitCtx> GitCtx for DryRunGit<G> {
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
-        if git_reads_only(argv) { self.inner.exec(argv, io) } else { Err(self.withhold(argv)) }
+        if git_reads_only(argv) {
+            self.inner.exec(&read_argv(argv), io)
+        } else {
+            Err(self.withhold(argv))
+        }
     }
 
     fn git_dir(&self) -> Result<Option<PathBuf>> {
@@ -349,6 +354,41 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
     }
 }
 
+/// Options a fetch runs with under a dry run, so that it adds objects and changes nothing a user
+/// can see: no tags, no pruning, no `FETCH_HEAD`, no submodules, and — `--refmap=` with the
+/// refspecs on the command line — no remote-tracking ref updated either. A command that needs
+/// what it fetched resolves it by object id, never through a ref (`pr create --fill`, `pr
+/// merge`'s head check), so it still finds it.
+pub const DRY_RUN_FETCH: &[&str] = &[
+    "--no-tags",
+    "--no-prune",
+    "--no-prune-tags",
+    "--no-write-fetch-head",
+    "--no-recurse-submodules",
+    "--refmap=",
+];
+
+/// The argv a read actually runs with during a dry run, decided here once for every read:
+///
+/// - `--no-optional-locks` (git's spelling of `GIT_OPTIONAL_LOCKS=0`), so a read such as
+///   `status` does not refresh the index behind an editor's back;
+/// - a `fetch` gets [`DRY_RUN_FETCH`].
+pub fn read_argv(argv: &[OsString]) -> Vec<OsString> {
+    let words: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let sub_at = words.len() - skip_global_options(&words).len();
+    let mut out: Vec<OsString> = Vec::with_capacity(argv.len() + 1 + DRY_RUN_FETCH.len());
+    out.push("--no-optional-locks".into());
+    out.extend(argv[..sub_at].iter().cloned());
+    if let Some(sub) = argv.get(sub_at) {
+        out.push(sub.clone());
+        if sub == "fetch" {
+            out.extend(DRY_RUN_FETCH.iter().map(OsString::from));
+        }
+        out.extend(argv[sub_at + 1..].iter().cloned());
+    }
+    out
+}
+
 fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
@@ -369,8 +409,10 @@ enum Positionals {
     Any,
     /// At most this many (`symbolic-ref NAME` reads; `symbolic-ref NAME REF` writes).
     AtMost(usize),
-    /// A remote and refspecs, none naming a local destination (`src:dst` writes `dst`).
-    NoLocalDestination,
+    /// A remote and at least one refspec, none naming a local destination (`src:dst` writes
+    /// `dst`). Without a refspec git fetches the configured ones, which update remote-tracking
+    /// refs, and `--refmap=` cannot stop that (git refuses it without command-line refspecs).
+    RefspecsWithoutDestination,
 }
 
 /// Every read-only form gea, or anything built on its `GitCtx`, is allowed to run during a dry
@@ -538,13 +580,13 @@ const READ_FORMS: &[ReadForm] = &[
         ],
         positionals: Positionals::AtMost(0),
     },
-    // A fetch moves only remote-tracking refs, the way a GET moves only bytes — unless a refspec
-    // names a local destination. `--prune`, `--tags`, `--depth`, `--unshallow` and the rest are
-    // not listed, so each is a write.
+    // A fetch of named refspecs, none with a local destination, run with [`DRY_RUN_FETCH`]
+    // ([`read_argv`]) adds objects and moves no ref. `--prune`, `--tags`, `--depth`,
+    // `--unshallow` and the rest are not listed, so each is a write.
     ReadForm {
         sub: "fetch",
         flags: &["--quiet", "-q", "--no-tags", "--progress"],
-        positionals: Positionals::NoLocalDestination,
+        positionals: Positionals::RefspecsWithoutDestination,
     },
 ];
 
@@ -594,8 +636,9 @@ fn form_allows(form: &ReadForm, args: &[String]) -> bool {
     match form.positionals {
         Positionals::Any => true,
         Positionals::AtMost(n) => positionals.len() <= n,
-        Positionals::NoLocalDestination => {
-            positionals.iter().skip(1).all(|p| !(p.contains(':') && !p.contains("://")))
+        Positionals::RefspecsWithoutDestination => {
+            positionals.len() >= 2
+                && positionals.iter().skip(1).all(|p| !(p.contains(':') && !p.contains("://")))
         }
     }
 }
@@ -719,7 +762,7 @@ mod tests {
                 mime: "application/x-www-form-urlencoded".into(),
                 data: Bytes::from_static(b"user_name=bob&password=hunter%202"),
             },
-            false,
+            BodyContext::default(),
         );
         assert_eq!(
             form,
@@ -742,17 +785,137 @@ mod tests {
                     b"clone_addr=https%3A%2F%2Fbob%3Atok123secret%40h%2Fo%2Fr",
                 ),
             },
-            false,
+            BodyContext::default(),
         );
-        let web = describe_web_body(&crate::web::client::WebBody::Form(vec![(
-            "clone_addr".into(),
-            "https://bob:tok123secret@h/o/r".into(),
-        )]));
+        let web = describe_web_body(
+            "https://h/o/r/settings",
+            &crate::web::client::WebBody::Form(vec![(
+                "clone_addr".into(),
+                "https://bob:tok123secret@h/o/r".into(),
+            )]),
+        );
         for body in [urlencoded, web] {
             let WithheldBody::Form(pairs) = body else { panic!("a form") };
             assert!(!pairs[0].1.contains("tok123secret"), "{pairs:?}");
-            assert!(pairs[0].1.contains("bob"), "the user name is kept: {pairs:?}");
+            assert!(!pairs[0].1.contains("bob"), "the whole userinfo is masked: {pairs:?}");
         }
+    }
+
+    /// Bug this prevents: `gea webhook create --url https://hooks.slack.com/services/…
+    /// --dry-run` printing the receiver's secret, which for Slack, Discord and the like is the
+    /// URL's path itself.
+    #[test]
+    fn a_foreign_webhook_url_keeps_only_its_host() {
+        let slack = "https://hooks.slack.com/services/T000/B000/XXXXsecretXXXX";
+        let discord = "https://discord.com/api/webhooks/1234/tok_SECRET_value";
+        let r = describe_request(&req(
+            Method::POST,
+            "https://git.example.org/api/v1/repos/o/r/hooks",
+            json(&format!(
+                r#"{{"type":"slack","config":{{"url":"{slack}","content_type":"json"}},"target_url":"{discord}"}}"#
+            )),
+        ));
+        let WithheldBody::Json(v) = r.body else { panic!("JSON") };
+        assert_eq!(v["config"]["url"], format!("https://hooks.slack.com/{}", redact::MASK));
+        assert_eq!(v["target_url"], format!("https://discord.com/{}", redact::MASK));
+        assert_eq!(v["config"]["content_type"], "json", "other settings are untouched");
+
+        // The instance's own URLs are repositories and users, which the reader needs to see.
+        let own = describe_request(&req(
+            Method::POST,
+            "https://git.example.org/api/v1/repos/migrate",
+            json(r#"{"clone_url":"https://git.example.org/o/r.git"}"#),
+        ));
+        let WithheldBody::Json(v) = own.body else { panic!("JSON") };
+        assert_eq!(v["clone_url"], "https://git.example.org/o/r.git");
+
+        // A form, through the web routes, follows the same rule.
+        let web = describe_web_body(
+            "https://git.example.org/o/r/settings/hooks/slack/new",
+            &crate::web::client::WebBody::Form(vec![("payload_url".into(), slack.into())]),
+        );
+        let WithheldBody::Form(pairs) = web else { panic!("a form") };
+        assert!(!pairs[0].1.contains("secret"), "{pairs:?}");
+    }
+
+    /// The argv rewrite every dry-run read goes through: one place, so no read can forget it.
+    #[test]
+    fn a_dry_run_read_takes_no_optional_locks_and_a_fetch_moves_no_ref() {
+        let words = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(
+            words(read_argv(&os(&["status", "--porcelain"]))),
+            ["--no-optional-locks", "status", "--porcelain"]
+        );
+        assert_eq!(
+            words(read_argv(&os(&["-c", "http.x=y", "fetch", "--quiet", "origin", "main"]))),
+            [
+                "--no-optional-locks",
+                "-c",
+                "http.x=y",
+                "fetch",
+                "--no-tags",
+                "--no-prune",
+                "--no-prune-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--refmap=",
+                "--quiet",
+                "origin",
+                "main",
+            ]
+        );
+        // The wrapper runs exactly the rewritten argv.
+        let git = DryRunGit::new(FakeGit::repo(), DryRunLog::new(), None);
+        git.fetch(&crate::context::git::FetchSpec::new("origin").with_refspec("main")).unwrap();
+        let ran = git.inner.actions()[0].argv.join(" ");
+        assert!(ran.starts_with("--no-optional-locks fetch --no-tags"), "{ran}");
+        assert!(ran.contains("--refmap= origin main"), "{ran}");
+    }
+
+    /// The rewrite against a real `git`: a fetch under a dry run brings the commit in, so a
+    /// command can resolve it by id, and leaves every ref, tag and `FETCH_HEAD` as it was.
+    #[test]
+    fn a_dry_run_fetch_changes_no_ref_in_a_real_repository() {
+        use crate::context::git::GitCli;
+        let run = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let up = tmp.path().join("up");
+        std::fs::create_dir(&up).unwrap();
+        run(&up, &["init", "-q"]);
+        run(&up, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        run(tmp.path(), &["clone", "-q", "up", "down"]);
+        run(&up, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        run(&up, &["tag", "v2"]);
+        let new_commit = run(&up, &["rev-parse", "HEAD"]);
+        let down = tmp.path().join("down");
+        let refs = || run(&down, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let before = refs();
+
+        let git = DryRunGit::new(GitCli::in_dir(&down), DryRunLog::new(), None);
+        git.fetch(&crate::context::git::FetchSpec::new("origin").with_refspec("main").quiet())
+            .expect("a read runs");
+
+        assert_eq!(refs(), before, "no ref, tag or remote-tracking branch moved");
+        assert!(!down.join(".git/FETCH_HEAD").exists(), "no FETCH_HEAD");
+        assert!(git.rev_exists(&format!("{new_commit}^{{commit}}")).unwrap(), "fetched by id");
     }
 
     #[test]
@@ -762,7 +925,7 @@ mod tests {
                 parts: vec![Part::file("attachment", "/tmp/a.zip")],
                 progress: Default::default(),
             },
-            false,
+            BodyContext::default(),
         );
         let WithheldBody::Described(text) = body else { panic!("described") };
         assert!(text.contains("attachment = a.zip (/tmp/a.zip)"), "{text}");
@@ -787,11 +950,11 @@ mod tests {
             &["rev-parse", "--verify", "--quiet", "abc^{commit}"],
             &["config", "--get-regexp", "remote\\..*\\.url"],
             &["remote", "get-url", "origin"],
-            &["fetch", "--quiet", "origin"],
+            &["fetch", "--quiet", "origin", "main"],
             &["tag", "--list", "v*"],
             // How `GitCli` carries `--insecure-skip-tls-verify`'s trusted roots, should they ever
             // reach an argv: git's own options, skipped before the subcommand is classified.
-            &["-c", "http.https://h/.sslVerify=false", "fetch", "origin"],
+            &["-c", "http.https://h/.sslVerify=false", "fetch", "origin", "main"],
         ];
         let writes: &[&[&str]] = &[
             &["push", "origin", "main"],
@@ -803,6 +966,8 @@ mod tests {
             &["branch", "new-branch"],
             &["fetch", "origin", "pull/5/head:pr-5"],
             &["fetch", "--prune", "origin"],
+            // No refspec: the configured ones would move remote-tracking refs.
+            &["fetch", "--quiet", "origin"],
             &["symbolic-ref", "HEAD", "refs/heads/x"],
             &["worktree", "add", "p"],
             &["reset", "--hard", "x"],
@@ -851,7 +1016,7 @@ mod tests {
         let line = log.entries()[0].to_string();
         assert_eq!(
             line,
-            "git -C /work/r push 'https://bob:<redacted>@h/o/r.git' HEAD:refs/for/main/topic"
+            "git -C /work/r push 'https://<redacted>@h/o/r.git' HEAD:refs/for/main/topic"
         );
         assert!(withheld(&git.config_set_local("gea.repo", "o/r").unwrap_err()));
     }

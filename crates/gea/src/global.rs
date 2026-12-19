@@ -34,6 +34,7 @@ use gitea_core::error::{Result, usage};
 use gitea_core::types::RepoRef;
 
 pub use crate::cmd::policy::Effect;
+pub use crate::session::Report;
 
 pub use crate::output::Encoding;
 
@@ -103,17 +104,7 @@ pub struct GlobalOpts {
     /// `--cwd DIR`: where to look for the git repository.
     pub cwd: Option<WorkDir>,
     /// How a dry run's report is written, decided once by [`GlobalOpts::validate`].
-    pub report: ReportFormat,
-}
-
-/// How `--dry-run` writes what it withheld.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ReportFormat {
-    /// `Dry run: would send …` lines.
-    #[default]
-    Text,
-    /// `{"dry_run":true,"requests":[…]}`, chosen by `--json` or `--jq`.
-    Json,
+    pub report: Report,
 }
 
 /// `--page N`: a 1-based page number, parsed at the command line so `0` and `-1` never get
@@ -233,7 +224,7 @@ impl GlobalOpts {
             page: one::<Page>(m, PAGE),
             no_input: flag(m, NO_INPUT),
             cwd: one::<WorkDir>(m, CWD),
-            report: ReportFormat::Text,
+            report: Report::Text,
         }
     }
 
@@ -279,7 +270,7 @@ impl GlobalOpts {
             page: self.page.or(other.page),
             no_input: self.no_input || other.no_input,
             cwd: self.cwd.or(other.cwd),
-            report: if self.report == ReportFormat::Json { self.report } else { other.report },
+            report: if self.report == Report::Text { other.report } else { self.report },
         }
     }
 
@@ -319,10 +310,14 @@ impl GlobalOpts {
         // JSON. A bare `--json` means only that — not "list the fields" — so it is consumed here,
         // once, and no command sees it: field discovery and `gea api`'s refusal of a bare
         // `--json` never fire. A read-only leaf has no report to format; its `--json` keeps its
-        // usual meaning.
-        if self.dry_run && effect == Effect::MayWrite && (self.json.is_some() || self.jq.is_some())
+        // usual meaning. `--jq` goes the same way: it filters the report, and the command never
+        // sees it.
+        if self.dry_run
+            && effect == Effect::MayWrite
+            && self.report == Report::Text
+            && (self.json.is_some() || self.jq.is_some())
         {
-            self.report = ReportFormat::Json;
+            self.report = Report::Json { jq: self.jq.take() };
             if self.json.as_deref() == Some("") {
                 self.json = None;
             }
@@ -769,16 +764,33 @@ mod tests {
     fn a_bare_json_under_a_dry_run_asks_for_the_json_report() {
         let mut g = parse(&["gea", "--dry-run", "--json"]);
         g.validate(Effect::MayWrite).unwrap();
-        assert_eq!(g.report, ReportFormat::Json);
+        assert_eq!(g.report, Report::Json { jq: None });
         assert_eq!(g.json, None, "no command sees a bare --json to answer");
 
         let mut g = parse(&["gea", "--dry-run", "--json", "number"]);
         g.validate(Effect::MayWrite).unwrap();
-        assert_eq!((g.report, g.json.as_deref()), (ReportFormat::Json, Some("number")));
+        assert_eq!((g.report, g.json.as_deref()), (Report::Json { jq: None }, Some("number")));
 
         let mut g = parse(&["gea", "--json"]);
         g.validate(Effect::MayWrite).unwrap();
-        assert_eq!((g.report, g.json.as_deref()), (ReportFormat::Text, Some("")));
+        assert_eq!((g.report, g.json.as_deref()), (Report::Text, Some("")));
+    }
+
+    /// Bug this prevents: a write's `--jq` applied both to the dry-run report and, had the
+    /// command printed anything, to its own output. Under a dry run of a write it is the
+    /// report's alone; a read keeps it.
+    #[test]
+    fn jq_under_a_dry_run_belongs_to_the_report_of_a_write() {
+        let mut g = parse(&["gea", "--dry-run", "--jq", ".requests"]);
+        g.validate(Effect::MayWrite).unwrap();
+        assert_eq!(g.report, Report::Json { jq: Some(".requests".into()) });
+        assert_eq!(g.jq, None, "taken from the command");
+        g.validate(Effect::MayWrite).expect("validating twice is harmless");
+        assert_eq!(g.report, Report::Json { jq: Some(".requests".into()) }, "and kept");
+
+        let mut g = parse(&["gea", "--dry-run", "--jq", ".[0]"]);
+        g.validate(Effect::ReadOnly).unwrap();
+        assert_eq!((g.report, g.jq.as_deref()), (Report::Text, Some(".[0]")));
     }
 
     /// Bug this prevents: `gea pr view 1 --dry-run --json` printing the human view, because the
@@ -788,7 +800,7 @@ mod tests {
         for words in [&["gea", "--dry-run", "--json"][..], &["gea", "--dry-run", "--jq", "."]] {
             let mut g = parse(words);
             g.validate(Effect::ReadOnly).unwrap();
-            assert_eq!(g.report, ReportFormat::Text, "{words:?}");
+            assert_eq!(g.report, Report::Text, "{words:?}");
         }
         let mut g = parse(&["gea", "--dry-run", "--json"]);
         g.validate(Effect::ReadOnly).unwrap();

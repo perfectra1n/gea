@@ -316,7 +316,7 @@ mod tests {
         collect_commands(&crate::cli::command(), String::new(), &mut leaves);
         // A word a leaf's help for each flag contains when it has the meaning refused.
         const MEANINGS: &[(&str, &str)] =
-            &[("web", "browser"), ("editor", "$EDITOR"), ("follow", "follow")];
+            &[("web", "browser"), ("editor", "the editor"), ("follow", "follow")];
         for flag in DRY_RUN_REFUSED_FLAGS {
             let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);
             let meaning = meaning.unwrap_or_else(|| panic!("no meaning recorded for {}", flag.id));

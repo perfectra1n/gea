@@ -436,37 +436,14 @@ impl Config {
 
     // ------------------------------------------------------------------- typed getters
 
-    /// The configured editor, if any. See [`Config::resolved_editor`] for the full chain.
+    /// The configured editor, if any. The full chain, which also reads the environment and
+    /// `core.editor`, is the binary's (`gea`'s `support::editor`), where a `GitCtx` is to hand.
     pub fn editor(&self, host: Option<&str>) -> Option<String> {
         self.string(host, "editor")
     }
 
-    /// Editor to launch: config → `$VISUAL` → `$EDITOR` → `vi` (`notepad` on Windows).
-    ///
-    /// `git config core.editor` is deliberately *not* consulted here; that would make
-    /// `Config` depend on [`crate::context::git`], and the binary can layer it in where it
-    /// already has a `GitCtx`.
-    pub fn resolved_editor(&self, host: Option<&str>, env: &dyn Env) -> String {
-        self.editor(host)
-            .or_else(|| env.get("VISUAL"))
-            .or_else(|| env.get("EDITOR"))
-            .unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "vi".into() })
-    }
-
     pub fn pager(&self, host: Option<&str>) -> Option<String> {
         self.string(host, "pager")
-    }
-
-    /// Pager to launch: `$GEA_PAGER` → `$PAGER` → config → `less`.
-    ///
-    /// Environment before config is `gh`'s order and matters for one-off overrides
-    /// (`GEA_PAGER=cat gea pr list`). An empty `$PAGER` counts as unset, not as "no
-    /// pager" — pass `--no-pager` for that.
-    pub fn resolved_pager(&self, host: Option<&str>, env: &dyn Env) -> String {
-        env.get("GEA_PAGER")
-            .or_else(|| env.get("PAGER"))
-            .or_else(|| self.pager(host))
-            .unwrap_or_else(|| "less".into())
     }
 
     /// Default: [`Prompt::Enabled`]. An unrecognised stored value falls back to the default
@@ -702,16 +679,6 @@ mod tests {
         let dir = tmp();
         std::fs::write(dir.path().join(CONFIG_FILE), "editor = ").unwrap();
         assert!(Config::load_from_dir(dir.path()).is_err());
-    }
-
-    #[test]
-    fn pager_env_beats_config() {
-        let dir = tmp();
-        let mut c = Config::empty_at(dir.path());
-        c.set(None, "pager", "less").unwrap();
-        let env = MapEnv::new().with("GEA_PAGER", "cat");
-        assert_eq!(c.resolved_pager(None, &env), "cat");
-        assert_eq!(c.resolved_pager(None, &MapEnv::new()), "less");
     }
 
     #[test]

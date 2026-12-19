@@ -298,7 +298,9 @@ pub fn edit_text(command: &str, seed: &str, ext: &str) -> Result<String> {
     editor_allowed()?;
     let mut argv = crate::output::pager::split_command(command);
     if argv.is_empty() {
-        return Err(usage("no editor is configured; set $EDITOR or `gea config set editor <cmd>`"));
+        return Err(usage(
+            "no editor is configured; set GEA_EDITOR, or `gea config set editor <cmd>`; `gea help environment` lists the order",
+        ));
     }
     let program = argv.remove(0);
     let path = super::fs::write_private(
@@ -370,8 +372,9 @@ pub fn choose(
 }
 
 /// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
-/// cancellation: the caller decides what it means. Callers check the gate first.
+/// cancellation: the caller decides what it means.
 pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
+    ensure_allowed(needed)?;
     prompted(needed, inquire::Confirm::new(question).with_default(false).prompt())
 }
 
@@ -542,6 +545,61 @@ mod tests {
         let mut config = Config::empty_at(dir.path());
         config.set(None, "prompt", "disabled").unwrap();
         assert!(!may_prompt_for(&config, None));
+    }
+
+    /// Bug this prevents: a question helper that forgot the gate (`ask_yes_no` did) and so
+    /// waited at a prompt under `--no-input`. Every helper is run, and each must refuse.
+    #[test]
+    fn every_question_helper_refuses_under_no_input() {
+        crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
+        let n = Needed::Flag("--x");
+        let two = vec!["a".to_owned(), "b".to_owned()];
+        let refusals: Vec<(&str, Result<()>)> = vec![
+            ("ask", ask(n, "q", None).map(drop)),
+            ("ask_with_help", ask_with_help(n, "q", None, Some("h")).map(drop)),
+            ("secret", secret(n, "q").map(drop)),
+            ("secret_with_help", secret_with_help(n, "q", Some("h")).map(drop)),
+            ("secret_confirmed", secret_confirmed(n, "q").map(drop)),
+            ("select", select(n, "q", &two).map(drop)),
+            ("choose", choose(true, "q", "--x", two.clone()).map(drop)),
+            ("ask_yes_no", ask_yes_no(n, "q").map(drop)),
+            ("confirm", confirm(true, false, "q", "pass --yes".into())),
+            ("confirm_typed", confirm_typed(true, false, "o/r", "pass --yes".into())),
+            ("edit_text", edit_text("true", "", "md").map(drop)),
+        ];
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        // The confirmations and `choose` answer with their own refusal (naming `--yes`, or the
+        // flag and the choices); every other helper says why it cannot ask, which a prompt that
+        // failed for want of a terminal would not.
+        const OWN_REFUSAL: &[(&str, &str)] =
+            &[("confirm", "--yes"), ("confirm_typed", "--yes"), ("choose", "Select with --x")];
+        for (name, result) in refusals {
+            let e = result.expect_err(name);
+            assert_eq!(e.exit_code(), 2, "{name}: {e}");
+            let expected =
+                OWN_REFUSAL.iter().find(|(n, _)| *n == name).map_or("--no-input", |(_, e)| *e);
+            assert!(e.to_string().contains(expected), "{name}: {e}");
+        }
+    }
+
+    /// The other half of the test above, for a helper not yet written: every function here that
+    /// builds an `inquire` prompt passes the gate (`ensure_allowed`, or `prompting` with its own
+    /// refusal) first.
+    #[test]
+    fn every_prompt_built_here_is_behind_the_gate() {
+        let src = include_str!("interact.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let mut ungated = Vec::new();
+        for f in code.split("\npub fn ").skip(1) {
+            let body = f.split("\nfn ").next().unwrap_or(f);
+            let builds = ["Text::new(", "Password::new(", "Select::new(", "Confirm::new("]
+                .iter()
+                .any(|p| body.contains(p));
+            if builds && !(body.contains("ensure_allowed(") || body.contains("prompting(None)")) {
+                ungated.push(f.split('(').next().unwrap_or(f).to_owned());
+            }
+        }
+        assert!(ungated.is_empty(), "prompts without the gate: {ungated:?}");
     }
 
     /// Bug this prevents: a command asking a question through `inquire` itself, or deciding on

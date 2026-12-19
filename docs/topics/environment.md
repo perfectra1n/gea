@@ -56,7 +56,7 @@ The three switches are the exception: `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTE
     GEA_CONFIG_DIR           where config.toml and hosts.toml live
     GEA_CREDENTIAL_STORE     where tokens are kept: keyring, file or env
     GEA_WEB_SESSION          a web session exported with `gea auth export --web`, for CI
-    GEA_EDITOR               the editor, overriding config.toml
+    GEA_EDITOR               the editor, overriding everything below
     GEA_PAGER                the pager, overriding config.toml
     GEA_PROMPT_DISABLED      switch: never prompt, like --no-input
     GEA_FORCE_TTY            format for a terminal even when piped; a number sets the width
@@ -68,9 +68,20 @@ The three switches are the exception: `GEA_PROMPT_DISABLED`, `GEA_NO_COMPAT_NOTE
     NO_COLOR                 no colour
     CLICOLOR_FORCE           colour even when piped; CLICOLOR=0 turns automatic colour off
     COLUMNS                  the terminal width, when it cannot be measured
-    VISUAL, EDITOR           the editor, when neither config.toml nor GEA_EDITOR names one
+    GIT_EDITOR, VISUAL, EDITOR
+                             the editor, in git's order; see "The editor" below
     PAGER                    the pager, likewise
     BROWSER                  the browser for --web, when config.toml names none
+
+## The editor
+
+`-e/--editor`, and every other editor gea opens, runs the first of:
+
+    GEA_EDITOR → editor in config.toml → GIT_EDITOR → git config core.editor
+      → VISUAL → EDITOR → vi (notepad on Windows)
+
+gea's own two settings come first; the rest is git's documented order, so an editor set
+up for commit messages is the one gea opens too. An empty variable is skipped.
 
 ## Errors as JSON
 

@@ -77,7 +77,7 @@ requires an admin token. `disable` clears a hook's script; the hook remains list
   gea git-hook view pre-receive > pre-receive.sh
   gea git-hook edit pre-receive -F pre-receive.sh
   cat hook.sh | gea git-hook edit update -F -
-  gea git-hook edit post-receive -e            # opens $EDITOR on what is there now
+  gea git-hook edit post-receive -e            # opens the editor on what is there now
   gea git-hook disable pre-receive --yes";
 
 #[derive(Debug, Subcommand)]
@@ -119,7 +119,7 @@ pub struct Edit {
     #[arg(short = 'F', long, value_name = "FILE", conflicts_with = "editor")]
     pub body_file: Option<std::path::PathBuf>,
 
-    /// Open $EDITOR on the hook's current script
+    /// Open the editor (see `gea help environment`) on the hook's current script
     #[arg(short = 'e', long)]
     pub editor: bool,
 }

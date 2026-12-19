@@ -19,6 +19,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | self-update | none (use the package manager) | `gea upgrade` | `gea` is installed by a script, so there is no package manager to ask |
 | dry run | per command (`--dry-run` on a few) | global `--dry-run` | Withheld at the transport, so every write command has it |
 | `--page`, `--csv`, `--no-input`, `--cwd` | not in `gh` | global flags | From the official Gitea CLI (`gt`); see 9 below |
+| editor | `GH_EDITOR` → config → `GIT_EDITOR` → `VISUAL` → `EDITOR` → `nano` | `GEA_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi` | git's own order after gea's settings; see 10 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -169,6 +170,10 @@ These come from the official Gitea CLI (`gt`), so a script written for it carrie
 - **`--no-input`** never prompts and never opens an editor; a missing value is a usage error naming its flag. `GEA_PROMPT_DISABLED` does the same from the environment.
 - **`--cwd DIR`** runs git in DIR: the checkout is found there, and a path that names a checkout (the directory `repo clone` or `repo fork --clone` clones into, `pr checkout --worktree`, `repo create --source`) is relative to it. Files a command reads or writes (`-F file`, `--output`) stay relative to the shell's directory.
 - **`GEA_ERROR_FORMAT=json`** reports a failure as one line of JSON on stderr, and every `GEA_` variable may also be spelled `GITEA_CLI_`, the prefix `gt` uses. `GITEA_INSTANCE_URL`, and inside Gitea Actions `GITEA_SERVER_URL`, name the instance as a last resort, when nothing else does: `GEA_HOST`/`GITEA_HOST`, the checkout's remote and `hosts.toml` all win over them. See `gea help environment`.
+
+## 10. The editor follows git's order, `core.editor` included
+
+`gea` opens the first of `GEA_EDITOR` → `editor` in `config.toml` → `GIT_EDITOR` → `git config core.editor` → `VISUAL` → `EDITOR` → `vi` (`notepad` on Windows). `gh` reads `GH_EDITOR`, its config, then `GIT_EDITOR`, `VISUAL` and `EDITOR`, and falls back to `nano`; it never reads `core.editor`. `gea` works on git checkouts and opens the editor for text that often ends up in a commit or a pull request, so after its own two settings it follows git's documented order exactly (`git help var`), and an editor configured once for git is the one `gea` opens. The last resort is git's too: `vi`.
 
 And several groups have no GitHub counterpart to copy from, so their shape is `gea`'s own following the same verbs: `times`, `stopwatch`, `wiki`, `mirror`, `package`, `transfer`, `nodeinfo`, `block`.
 

@@ -290,7 +290,7 @@ pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
 ///
 /// The flag meanings are fixed by `docs/porcelain-conventions.md` and copied exactly:
 /// `-b/--body` is inline, `-F/--body-file` reads a file with `-` meaning stdin, and
-/// `-e/--editor` opens `$EDITOR`.
+/// `-e/--editor` opens the editor ([`crate::cmd::support::editor::command`]).
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct BodyOpts {
     /// Body text, inline
@@ -301,7 +301,7 @@ pub struct BodyOpts {
     #[arg(short = 'F', long = "body-file", value_name = "PATH", conflicts_with = "body")]
     pub body_file: Option<String>,
 
-    /// Compose the body in $EDITOR
+    /// Compose the body in the editor (see `gea help environment`)
     #[arg(short = 'e', long, conflicts_with_all = ["body", "body_file"])]
     pub editor: bool,
 }

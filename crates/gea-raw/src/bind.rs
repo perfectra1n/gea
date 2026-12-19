@@ -79,18 +79,17 @@ impl PlannedRequest {
     /// operation sends nothing at all, so this is the whole of its output.
     pub fn withheld(&self, api_base: &str) -> Withheld {
         let url = format!("{}{}", api_base.trim_end_matches('/'), self.path_and_query());
-        let secret_data = self.path.contains("/actions/secrets/");
         Withheld::Request(WithheldRequest {
             method: Method::from_bytes(self.method().as_bytes()).unwrap_or(Method::POST),
             url: redact::url(&url).into_owned(),
-            body: self.withheld_body(secret_data),
+            body: self.withheld_body(redact::BodyContext::for_request(&url)),
         })
     }
 
-    fn withheld_body(&self, secret_data: bool) -> WithheldBody {
+    fn withheld_body(&self, cx: redact::BodyContext<'_>) -> WithheldBody {
         if !self.uploads.is_empty() || !self.form.is_empty() {
             let uploads = self.uploads.iter().map(|(n, p)| format!("{n} = {}", p.display()));
-            let masked = redact::body_pairs(self.form.iter().map(|(n, v)| (*n, v.as_str())));
+            let masked = redact::body_pairs(cx, self.form.iter().map(|(n, v)| (*n, v.as_str())));
             let fields = masked.into_iter().map(|(n, v)| format!("{n}={v}"));
             return WithheldBody::Described(format!(
                 "multipart form: {}",
@@ -100,7 +99,7 @@ impl PlannedRequest {
         // Masked the same way whatever the content type: the body is built as a JSON value
         // either way, and a secret is no less a secret for being sent as text.
         let Some(mut v) = self.body.clone() else { return WithheldBody::None };
-        redact::json_body(&mut v, secret_data);
+        redact::json_body(cx, &mut v);
         match self.content_type() {
             Some(ct) if !ct.contains("json") => WithheldBody::Described(format!("{ct} body: {v}")),
             Some(_) | None => WithheldBody::Json(v),

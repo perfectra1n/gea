@@ -46,7 +46,7 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 | --- | --- |
 | `-b/--body <text>` | Body text inline |
 | `-F/--body-file <path>` | Body from a file; **`-` means stdin** |
-| `-e/--editor` | Open `$EDITOR`; **first line is the title, the rest is the body** |
+| `-e/--editor` | Open the editor (`GEA_EDITOR` → config → `GIT_EDITOR` → `core.editor` → `VISUAL` → `EDITOR` → `vi`, resolved only by `support::editor`); **first line is the title, the rest is the body** |
 | `-w/--web` | Open in a browser instead of acting |
 | `--title` | Title. **There is no `-t`** — `-t` is the global `--template` |
 | `-l/--label` | Repeatable |

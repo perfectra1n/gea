@@ -51,8 +51,10 @@ take `--page` say so rather than ignoring it.
       }
     Dry run: would run git push origin HEAD:refs/for/main/topic
 
-Values under secret-looking keys (`password`, `token`, `secret`, …) and `?token=` in
-URLs are masked. With `--json` or `--jq` the report is JSON instead:
+Values under secret-looking keys (`password`, `token`, `secret`, …), `?token=` and any
+`user@` in URLs are masked. A URL under a key ending in `url` (a webhook's target) that
+points anywhere but the instance shows only `scheme://host/<redacted>`: for Slack, Discord
+and the like the path is the secret. With `--json` or `--jq` the report is JSON instead:
 
     {"dry_run":true,"requests":[{"method":"POST","url":"…","body":{…}},{"command":"git push …"}]}
 

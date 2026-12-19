@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use gitea_core::dry_run::DryRunLog;
 
-use crate::global::{GlobalOpts, ReportFormat};
+use crate::global::GlobalOpts;
 use crate::output::Dest;
 
 thread_local! {
@@ -45,10 +45,11 @@ pub struct DryRun {
     dest: Dest,
 }
 
-/// How a dry run's report is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How a dry run's report is written, decided once by [`GlobalOpts::validate`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Report {
     /// One `Dry run: would …` block per withheld write.
+    #[default]
     Text,
     /// `{"dry_run":true,"requests":[…]}`, through `--jq` when one was given. Chosen by `--json`
     /// or `--jq`: a script that asked for JSON from the command gets JSON from its dry run.
@@ -75,10 +76,7 @@ impl DryRun {
 pub fn begin(globals: &GlobalOpts) {
     let dry_run = globals.dry_run.then(|| DryRun {
         log: DryRunLog::new(),
-        report: match globals.report {
-            ReportFormat::Json => Report::Json { jq: globals.jq.clone() },
-            ReportFormat::Text => Report::Text,
-        },
+        report: globals.report.clone(),
         dest: crate::output::dest_for(globals.output.as_deref()),
     });
     let work_dir = globals.cwd.as_ref().map(|d| d.path().to_path_buf());
@@ -160,8 +158,7 @@ mod tests {
 
         begin(&GlobalOpts {
             dry_run: true,
-            jq: Some(".requests".into()),
-            report: ReportFormat::Json,
+            report: Report::Json { jq: Some(".requests".into()) },
             ..GlobalOpts::default()
         });
         assert_eq!(

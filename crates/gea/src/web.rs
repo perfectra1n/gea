@@ -205,7 +205,7 @@ pub(crate) async fn request(
         return Err(dry_run.log().withhold(Withheld::Request(WithheldRequest {
             method,
             url: gitea_core::http::redact::url(&url).into_owned(),
-            body: gitea_core::dry_run::describe_web_body(&body),
+            body: gitea_core::dry_run::describe_web_body(&url, &body),
         })));
     }
     let mut cred = rt

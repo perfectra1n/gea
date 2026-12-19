@@ -102,7 +102,7 @@ mod tests {
     fn a_password_in_a_clone_url_never_survives_an_error_message() {
         let out = text("fatal: could not read from 'https://me:s3cr3ttoken@forge/o/r.git'");
         assert!(!out.contains("s3cr3ttoken"), "{out}");
-        assert!(out.contains("me:<redacted>@forge"), "{out}");
+        assert!(out.contains("<redacted>@forge"), "{out}");
         // Everything around the URL is untouched, including the quotes.
         assert!(out.starts_with("fatal: could not read from '"), "{out}");
         assert!(out.ends_with("'"), "{out}");
@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn argv_redacts_each_argument() {
         let line = argv(&["clone", "https://me:tok3nvalue@forge/o/r.git", "dir"]);
-        assert_eq!(line, "clone https://me:<redacted>@forge/o/r.git dir");
+        assert_eq!(line, "clone https://<redacted>@forge/o/r.git dir");
     }
 
     /// `?token=` is still accepted by Gitea, so a URL carrying one is just as leaky.

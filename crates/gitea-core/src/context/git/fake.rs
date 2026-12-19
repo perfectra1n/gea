@@ -203,7 +203,10 @@ impl GitCtx for FakeGit {
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
         let args: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         self.actions.borrow_mut().push(GitAction { argv: args.clone(), io });
-        let as_str: Vec<&str> = args.iter().map(String::as_str).collect();
+        // A dry run prefixes every read with `--no-optional-locks`; the reads below are
+        // recognised the same with or without it.
+        let as_str: Vec<&str> =
+            args.iter().map(String::as_str).skip_while(|a| *a == "--no-optional-locks").collect();
 
         // The derived reads, recognised by the exact argv their provided method builds.
         match as_str.as_slice() {

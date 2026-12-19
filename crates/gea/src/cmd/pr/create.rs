@@ -46,7 +46,7 @@
 //!
 //! # `--recover`
 //!
-//! A `create` that fails after the user wrote three paragraphs in `$EDITOR` has destroyed work. So
+//! A `create` that fails after the user wrote three paragraphs in the editor has destroyed work. So
 //! the title and body are written to a recovery file *before* the request goes out, the failure
 //! message names it, and `--recover` replays it. Small feature; it is the difference between
 //! shrugging and swearing.

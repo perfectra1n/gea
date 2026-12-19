@@ -120,7 +120,8 @@ pub struct BodyOpts {
     #[arg(short = 'F', long = "body-file", value_name = "FILE", conflicts_with = "body")]
     pub body_file: Option<String>,
 
-    /// Open $EDITOR; the first line becomes the title and the rest the body
+    /// Open the editor (see `gea help environment`); the first line becomes the title and the
+    /// rest the body
     #[arg(short = 'e', long, conflicts_with_all = ["body", "body_file"])]
     pub editor: bool,
 }
@@ -151,9 +152,11 @@ pub fn edit(rt: &Runtime, seed: &str) -> Result<String> {
     super::interact::edit_text(&command(rt)?, seed, "md")
 }
 
-/// The editor to run: `GEA_EDITOR` → `gea config get editor` → `git config core.editor` →
-/// `$VISUAL` → `$EDITOR` → `vi` (`notepad` on Windows). The one resolution every editor in gea
-/// uses.
+/// The editor to run, by the one order every editor in gea uses: gea's own settings, then git's
+/// documented order (`git help var`, `GIT_EDITOR`):
+///
+/// `GEA_EDITOR` → `gea config get editor` → `GIT_EDITOR` → `git config core.editor` → `VISUAL`
+/// → `EDITOR` → `vi` (`notepad` on Windows).
 pub fn command(rt: &Runtime) -> Result<String> {
     EditorChoice::of(rt).resolve(rt.git())
 }
@@ -166,19 +169,27 @@ pub fn command(rt: &Runtime) -> Result<String> {
 /// in the chain that needs a `GitCtx`, and `Config` deliberately does not depend on git.
 #[derive(Debug, Clone)]
 pub struct EditorChoice {
-    /// `GEA_EDITOR`, or the configured editor: what outranks `core.editor`.
+    /// `GEA_EDITOR`, the configured editor, `GIT_EDITOR`: what outranks `core.editor`.
     explicit: Option<String>,
-    /// `$VISUAL` → `$EDITOR` → the platform default: what `core.editor` outranks.
+    /// `VISUAL` → `EDITOR` → the platform default: what `core.editor` outranks.
     fallback: String,
 }
 
 impl EditorChoice {
     pub fn of(rt: &Runtime) -> Self {
-        let host = rt.host().as_str();
-        let explicit = crate::env::var("GEA_EDITOR")
-            .filter(|e| !e.trim().is_empty())
-            .or_else(|| rt.config().editor(Some(host)));
-        let fallback = rt.config().resolved_editor(Some(host), &crate::env::PROCESS);
+        Self::from(&crate::env::PROCESS, rt.config().editor(Some(rt.host().as_str())))
+    }
+
+    /// The chain from an environment and the configured editor, minus the `core.editor` link
+    /// [`EditorChoice::resolve`] adds.
+    fn from(env: &dyn gitea_core::config::Env, configured: Option<String>) -> Self {
+        let set = |name: &str| env.get(name).filter(|e| !e.trim().is_empty());
+        let explicit = set("GEA_EDITOR")
+            .or(configured.filter(|e| !e.trim().is_empty()))
+            .or_else(|| set("GIT_EDITOR"));
+        let fallback = set("VISUAL")
+            .or_else(|| set("EDITOR"))
+            .unwrap_or_else(|| if cfg!(windows) { "notepad".to_owned() } else { "vi".to_owned() });
         Self { explicit, fallback }
     }
 
@@ -216,6 +227,33 @@ mod tests {
         let open = EditorChoice { explicit: None, fallback: "vi".into() };
         assert_eq!(open.resolve(&git).unwrap(), "hx");
         assert_eq!(open.resolve(&FakeGit::repo()).unwrap(), "vi");
+    }
+
+    /// The documented order, link by link: each source wins over everything after it.
+    #[test]
+    fn the_editor_order_is_gea_then_git_then_the_environment() {
+        use gitea_core::config::MapEnv;
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_config("core.editor", "core");
+        let all = MapEnv::new()
+            .with("GEA_EDITOR", "gea-env")
+            .with("GIT_EDITOR", "git-env")
+            .with("VISUAL", "visual")
+            .with("EDITOR", "editor");
+        let pick = |env: &MapEnv, configured: Option<&str>, git: &FakeGit| {
+            EditorChoice::from(env, configured.map(str::to_owned)).resolve(git).unwrap()
+        };
+        assert_eq!(pick(&all, Some("config"), &git), "gea-env");
+        let no_gea = all.clone().with("GEA_EDITOR", "");
+        assert_eq!(pick(&no_gea, Some("config"), &git), "config");
+        assert_eq!(pick(&no_gea, None, &git), "git-env");
+        let no_git_env = no_gea.clone().with("GIT_EDITOR", "");
+        assert_eq!(pick(&no_git_env, None, &git), "core");
+        assert_eq!(pick(&no_git_env, None, &FakeGit::repo()), "visual");
+        let no_visual = no_git_env.clone().with("VISUAL", "");
+        assert_eq!(pick(&no_visual, None, &FakeGit::repo()), "editor");
+        let platform = if cfg!(windows) { "notepad" } else { "vi" };
+        assert_eq!(pick(&MapEnv::new(), None, &FakeGit::repo()), platform);
     }
 
     /// Bug this prevents: treating the whole editor buffer as the title, or as the body. The
