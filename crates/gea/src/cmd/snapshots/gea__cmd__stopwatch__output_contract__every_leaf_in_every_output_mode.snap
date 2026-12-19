@@ -1,0 +1,54 @@
+---
+source: crates/gea/src/cmd/stopwatch.rs
+expression: report
+---
+$ gea stopwatch status
+them/proj#42	5100	Make it faster
+-> ok
+
+$ gea stopwatch status --json issue_index,seconds
+{"issue_index":42,"seconds":5100}
+-> ok
+
+$ gea stopwatch status --jq .seconds
+5100
+-> ok
+
+$ gea stopwatch status --json
+created
+duration
+issue_index
+issue_title
+repo_name
+repo_owner_name
+seconds
+-> ok
+
+$ gea stopwatch start 42 -R them/proj
+-> ok
+
+$ gea stopwatch start 42 -R them/proj --json seconds
+{"seconds":5100}
+-> ok
+
+$ gea stopwatch stop
+-> ok
+
+$ gea stopwatch stop --json issue_index
+{"issue_index":42}
+-> ok
+
+$ gea stopwatch cancel --yes --jq .duration
+1h25m0s
+-> ok
+
+$ gea stopwatch status
+-> ok
+
+$ gea stopwatch status --json seconds
+[]
+-> ok
+
+$ gea stopwatch status --jq length
+0
+-> ok
