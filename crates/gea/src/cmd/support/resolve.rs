@@ -17,12 +17,13 @@ use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{LabelId, MilestoneId};
 /// Whether two names are one name, ignoring case: the one case rule every name comparison in
-/// `gea` uses, [`pick`]'s [`Matching::IgnoreCase`] and [`Compare::IgnoreCase`] included. Unicode
-/// aware, so `Ärger` is `ärger`.
+/// `gea` uses, [`pick`]'s [`Matching::IgnoreCase`] and `SetEdit`'s
+/// [`Compare::IgnoreCase`](super::set_edit::Compare::IgnoreCase) included. Unicode aware, so
+/// `Ärger` is `ärger`.
 pub use gitea_core::types::same_name_ci;
 use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
 
-use super::set_edit::{Compare, SetEdit};
+use super::set_edit::SetEdit;
 use super::usage;
 use crate::args::StateFilter;
 
@@ -219,14 +220,25 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
         return Ok(Vec::new());
     }
     let (repo, org) = usable_labels(api, slug, names).await?;
+    ids_among(&repo, &org, slug, names)
+}
+
+/// The ids of the labels `names` name among `repo` and `org`, the labels [`usable_labels`] read:
+/// the repository's first, then the organization's.
+fn ids_among(
+    repo: &[Label],
+    org: &[Label],
+    slug: &RepoSlug,
+    names: &[String],
+) -> Result<Vec<LabelId>> {
     names
         .iter()
         .map(|name| {
-            let hit = match pick(&repo, name, label_name, Matching::IgnoreCase) {
+            let hit = match pick(repo, name, label_name, Matching::IgnoreCase) {
                 Err(Miss::None { .. }) => {
-                    pick(&org, name, label_name, Matching::IgnoreCase).map_err(|miss| match miss {
+                    pick(org, name, label_name, Matching::IgnoreCase).map_err(|miss| match miss {
                         // Name both scopes' labels: either would have done.
-                        Miss::None { .. } => no_label(&repo, &org),
+                        Miss::None { .. } => no_label(repo, org),
                         ambiguous @ Miss::Ambiguous { .. } => ambiguous,
                     })
                 }
@@ -302,53 +314,58 @@ pub async fn label_change(
     current: &[Label],
     labels: SetEdit<'_>,
 ) -> Result<LabelChange> {
-    let named = |names: &[String], label: &Label| {
-        names.iter().any(|n| Compare::IgnoreCase.same(n, &label.name))
-    };
-    let remove: Vec<LabelId> =
-        current.iter().filter(|l| named(labels.remove, l)).map(|l| l.id).collect();
-    let unattached: Vec<String> = labels
-        .remove
+    let (change, notes) = plan_label_change(api, slug, current, labels).await?;
+    let term = crate::output::Term::detect();
+    for note in notes {
+        super::note(&term, &note);
+    }
+    Ok(change)
+}
+
+/// [`label_change`]'s work, and the notes it prints once every name is settled: a name that is
+/// refused means no note is printed for an earlier one. The labels there are are read at most
+/// once (the repository's, then the organization's only when a name needs them), however many
+/// names are removed and added.
+async fn plan_label_change(
+    api: &Api,
+    slug: &RepoSlug,
+    current: &[Label],
+    labels: SetEdit<'_>,
+) -> Result<(LabelChange, Vec<String>)> {
+    let attached = |name: &String| current.iter().any(|l| same_name_ci(name, &l.name));
+    let remove: Vec<LabelId> = current
         .iter()
-        .filter(|name| !current.iter().any(|l| Compare::IgnoreCase.same(name, &l.name)))
-        .cloned()
+        .filter(|l| labels.remove.iter().any(|n| same_name_ci(n, &l.name)))
+        .map(|l| l.id)
         .collect();
-    not_attached(api, slug, &unattached).await?;
-    let missing: Vec<String> = labels
-        .add
-        .iter()
-        .filter(|name| !current.iter().any(|l| Compare::IgnoreCase.same(name, &l.name)))
-        .cloned()
-        .collect();
+    let unattached: Vec<String> = labels.remove.iter().filter(|n| !attached(n)).cloned().collect();
+    let missing: Vec<String> = labels.add.iter().filter(|n| !attached(n)).cloned().collect();
     let mut result: Vec<LabelId> =
         current.iter().map(|l| l.id).filter(|id| !remove.contains(id)).collect();
+    let looked_up: Vec<String> = unattached.iter().chain(&missing).cloned().collect();
+    if looked_up.is_empty() {
+        return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
+    }
+    let (repo, org) = usable_labels(api, slug, &looked_up).await?;
+
+    // A `--remove-label` that matches no attached label: a note for each label there is, and a
+    // refusal for a name no label has.
+    let exists = |name: &String| repo.iter().chain(&org).any(|l| same_name_ci(name, &l.name));
+    if let Some(name) = unattached.iter().find(|n| !exists(n)) {
+        return Err(no_label(&repo, &org).into_error(LABEL, name, slug, |l| l.id.to_string()));
+    }
     let mut add = Vec::new();
-    for id in label_ids(api, slug, &missing).await? {
+    for id in ids_among(&repo, &org, slug, &missing)? {
         if !result.contains(&id) {
             result.push(id);
             add.push(id);
         }
     }
-    Ok(LabelChange { add, remove, result })
-}
-
-/// `--remove-label` names that match no attached label: a note for each label there is, and a
-/// refusal for a name no label has.
-async fn not_attached(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<()> {
-    if names.is_empty() {
-        return Ok(());
-    }
-    let (repo, org) = usable_labels(api, slug, names).await?;
-    let exists =
-        |name: &String| repo.iter().chain(&org).any(|l| Compare::IgnoreCase.same(name, &l.name));
-    if let Some(name) = names.iter().find(|n| !exists(n)) {
-        return Err(no_label(&repo, &org).into_error(LABEL, name, slug, |l| l.id.to_string()));
-    }
-    let term = crate::output::Term::detect();
-    for name in names {
-        super::note(&term, &format!("label {name:?} is not attached; nothing to remove"));
-    }
-    Ok(())
+    let notes = unattached
+        .iter()
+        .map(|name| format!("label {name:?} is not attached; nothing to remove"))
+        .collect();
+    Ok((LabelChange { add, remove, result }, notes))
 }
 
 // ------------------------------------------------------------------------------- milestones
@@ -804,6 +821,56 @@ mod tests {
                 .contains(r#"o/r has no label named "nope"; it has: Bug, bug, dup, dup, org-only"#),
             "{err}"
         );
+    }
+
+    /// Bug this prevents: an edit that removed a label it did not carry and added another read
+    /// the labels twice, and printed "not attached" for the removal before refusing a later
+    /// name, so the note described an edit that never happened.
+    #[tokio::test]
+    async fn a_label_edit_reads_the_labels_once_and_notes_only_an_edit_it_makes() {
+        use crate::cmd::support::testing;
+        let current = attached(&[(10, "Bug")]);
+        let owned = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // A listing is read from its first page on; a page past the first is the same read.
+        let reads = |fake: &gitea_core::http::FakeTransport| {
+            let first = |path| {
+                let calls = testing::calls(fake, "GET", path);
+                calls.iter().filter(|c| !c.query.contains("page=")).count()
+            };
+            (first("/api/v1/repos/o/r/labels"), first("/api/v1/orgs/o/labels"))
+        };
+        let slug = RepoSlug::new("o", "r");
+
+        // Removing a label that is attached (`bug`, as `Bug`) and one that is not, and adding an
+        // organization label: one read of each scope, and a note for the one not attached.
+        let fake = label_routes();
+        let api = testing::api(fake.clone());
+        let (remove, add) = (owned(&["dup", "bug"]), owned(&["org-only"]));
+        let (c, notes) =
+            plan_label_change(&api, &slug, &current, SetEdit::new(&add, &remove)).await.unwrap();
+        assert_eq!((c.add, c.remove), (vec![LabelId::new(11)], vec![LabelId::new(10)]));
+        assert_eq!(reads(&fake), (1, 1), "{:?}", fake.calls());
+        assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);
+
+        // Names the repository has: its labels only, once.
+        let fake = label_routes();
+        let api = testing::api(fake.clone());
+        let (remove, add) = (owned(&["dup"]), owned(&["bug"]));
+        plan_label_change(&api, &slug, &current, SetEdit::new(&add, &remove)).await.unwrap();
+        assert_eq!(reads(&fake), (1, 0), "{:?}", fake.calls());
+
+        // A later name refused, whether a removal or an addition: an error, and no note for the
+        // removal before it.
+        for (remove, add) in [(&["dup", "nope"][..], &[][..]), (&["dup"][..], &["nope"][..])] {
+            let fake = label_routes();
+            let api = testing::api(fake.clone());
+            let (remove, add) = (owned(remove), owned(add));
+            let err = plan_label_change(&api, &slug, &current, SetEdit::new(&add, &remove))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(r#"no label named "nope""#), "{err}");
+            assert_eq!(reads(&fake), (1, 1), "{:?}", fake.calls());
+        }
     }
 
     /// Bug this prevents: `-l dup` attaching whichever of two labels called `dup` the server
