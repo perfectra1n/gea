@@ -577,7 +577,11 @@ async fn edit(
                 extras.skip(&mut steps, "pr", this);
             }
         }
-        updated = api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await?;
+        // A failed read shows the pull request as the `PATCH` answered, reported with the steps.
+        match api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await {
+            Ok(read) => updated = read,
+            Err(e) => steps.fail(format!("read pull request #{this} again to show it"), e)?,
+        }
     }
     Ok((updated, notes, steps))
 }
@@ -745,6 +749,51 @@ mod tests {
                 serde_json::from_str(&calls.last().expect("a patch").body_str()).unwrap();
             assert_eq!(sent, want);
         }
+    }
+
+    /// Bug this prevents: `pr edit <URL of another repository's pull request>` printing a retry
+    /// with no `-R`, which, pasted in the checkout, edits the checkout's pull request 5. A
+    /// repository other than the checkout's is named in the retry.
+    #[test]
+    fn a_retry_for_a_pull_request_named_by_url_names_its_repository() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let at = "/api/v1/repos/acme/other";
+        let pr = r#"{"number":5,"title":"t","state":"open","html_url":"https://forge.test/acme/other/pulls/5"}"#;
+        let issue = |n: i64| {
+            Canned::json(200, format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#))
+        };
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            &format!("{at}/pulls/5"),
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(fake, "GET", &format!("{at}/issues/9"), issue(9));
+        let fake = testing::on(fake, "GET", &format!("{at}/issues/5"), issue(5));
+        let fake = testing::on_fn(fake, "GET", &format!("{at}/issues/5/dependencies"), |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", &format!("{at}/issues/5/blocks"), |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            &format!("{at}/issues/5/blocks"),
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let argv = ["pr", "edit", "https://forge.test/acme/other/pulls/5", "--add-blocks", "9"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let gitea_core::ErrorKind::PartlyDone { retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(retry, &["gea pr edit 5 --add-blocks 9 --host forge.test -R acme/other"]);
     }
 
     /// `pr lock` and `pr timeline` use the issue routes, addressed by the pull request's
