@@ -386,3 +386,53 @@ fn every_leaf_in_every_output_mode() {
     let (printed, saved) = t::printed_and_saved(&["commit", "view", "main"], &fake, t::checkout);
     assert_eq!(printed, saved);
 }
+
+fn unpushed_checkout() -> FakeGit {
+    FakeGit::repo().with_branch("local-only").with_remote("origin", "https://forge.test/o/r.git")
+}
+
+/// "Here" is the same for every verb: a branch the server does not have is not found, not an
+/// empty list or the default branch's history.
+#[test]
+fn list_of_an_unpushed_branch_is_branch_not_found() {
+    let fake = Arc::new(t::on(
+        server(&green()),
+        "GET",
+        "/api/v1/repos/o/r/branches/local-only",
+        Canned::json(404, r#"{"message":"branch does not exist"}"#),
+    ));
+    let (result, _) = t::run_captured(&["commit", "list"], fake.clone(), unpushed_checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5);
+    assert!(err.to_string().contains("local-only"), "{err}");
+    assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/commits").is_empty());
+}
+
+/// **Security.** A commit's author name and subject are whatever the committer typed; an escape
+/// sequence in either must reach the terminal as caret notation, in the list and in the view.
+#[test]
+fn author_names_and_subjects_are_defanged() {
+    let hostile = commit_json()
+        .replace(r#""login":"alice""#, r#""login":"""#)
+        .replace(r#""name":"Alice""#, r#""name":"Al\u001b]0;owned\u0007ice""#)
+        .replace("Add the thing", "Add\\u001b[2J the thing");
+    let fake = t::on_fn(server(&green()), "GET", "/api/v1/repos/o/hostile/commits", {
+        let hostile = hostile.clone();
+        move |c| t::paged(c, &format!("[{hostile}]"))
+    });
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/hostile/git/commits/main",
+        Canned::json(200, hostile),
+    ));
+    for argv in [
+        &["commit", "list", "-R", "o/hostile"][..],
+        &["commit", "view", "main", "-R", "o/hostile"][..],
+    ] {
+        let (result, out) = t::run_captured(argv, fake.clone(), t::checkout);
+        result.unwrap();
+        assert!(!out.contains('\x1b') && !out.contains('\x07'), "{argv:?}: {out:?}");
+        assert!(out.contains("Al^[]0;owned^Gice"), "{argv:?}: {out:?}");
+    }
+}
