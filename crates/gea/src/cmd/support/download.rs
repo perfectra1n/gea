@@ -260,7 +260,7 @@ impl<R: Read + Seek> Unpack<R> {
         let mut archive = zip::ZipArchive::new(reader)
             .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
         let mut dirs = Vec::new();
-        let mut placed = Vec::new();
+        let mut placed: Vec<(usize, PathBuf)> = Vec::new();
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(|e| bad_archive(&e))?;
             let Some(inside) = entry.enclosed_name() else {
@@ -274,6 +274,12 @@ impl<R: Read + Seek> Unpack<R> {
             let path = dir.join(inside);
             if entry.is_dir() {
                 dirs.push(path);
+            } else if placed.iter().any(|(_, p)| *p == path) {
+                // The second copy would silently replace the first.
+                return Err(usage(format!(
+                    "the archive holds {} twice; nothing was extracted",
+                    defang_line(&format!("{:?}", entry.name()))
+                )));
             } else {
                 placed.push((i, path));
             }
@@ -373,6 +379,18 @@ pub(crate) mod tests {
         }
         w.finish().unwrap();
         buf.into_inner()
+    }
+
+    /// Bug this prevents: an archive holding one path twice, the second copy silently
+    /// replacing the first.
+    #[test]
+    fn a_path_the_archive_holds_twice_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = zip_of(&[("a.txt", "one"), ("./a.txt", "two")]);
+        let err =
+            extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped()).unwrap_err();
+        assert!(err.to_string().contains("twice"), "{err}");
+        assert!(!tmp.path().join("a.txt").exists());
     }
 
     #[test]
