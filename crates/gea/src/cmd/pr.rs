@@ -27,6 +27,7 @@
 //! `--template` owns `-t`), `pr diff` uses the global `--color`, `pr checkout --force` is `-f`, and
 //! `-L` is declared per command while `--limit` stays global. Each one says so in its own help.
 
+pub mod backport;
 pub mod checkout;
 pub mod checks;
 pub mod clean;
@@ -106,6 +107,8 @@ pub enum Cmd {
     UpdateBranch(update::Args),
     /// Delete a merged or closed pull request's branches
     Clean(clean::Args),
+    /// Cherry-pick a merged pull request onto other branches
+    Backport(backport::Args),
 }
 
 impl Cmd {
@@ -114,6 +117,7 @@ impl Cmd {
         use gitea_client::fields;
         match self {
             Self::List(a) if a.local => FieldTable::Local(local::FIELDS),
+            Self::Backport(_) => FieldTable::Model(fields::FIELDS_PULL_REQUEST),
             Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
@@ -218,6 +222,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         Cmd::UpdateBranch(a) => {
             in_runtime(globals, emit, async |rt, _| update::run(rt, globals, a).await)
+        }
+        Cmd::Backport(a) => {
+            a.check()?;
+            in_runtime(globals, emit, async |rt, out| backport::run(rt, globals, a, out).await)
         }
         Cmd::Clean(a) => in_runtime(globals, emit, async |rt, _| clean::run(rt, globals, a).await),
     }
