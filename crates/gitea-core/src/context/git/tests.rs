@@ -429,3 +429,10 @@ fn the_trait_is_object_safe() {
     dynamic.checkout(&Checkout::Rev("main".into())).expect("checkout through a trait object");
     assert_eq!(lines(&git), ["checkout main"]);
 }
+
+/// Untracked files do not make the tree dirty for a checkout or a fast-forward.
+#[test]
+fn tracked_clean_ignores_untracked_files() {
+    assert!(FakeGit::repo().with_status("?? notes.txt\n").tracked_clean().unwrap());
+    assert!(!FakeGit::repo().with_status(" M f.rs\n?? notes.txt\n").tracked_clean().unwrap());
+}
