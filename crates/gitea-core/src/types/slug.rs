@@ -5,6 +5,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::types::authority::{AMBIGUOUS_USERINFO, Authority, Form};
+
 /// A repository reference: `owner/name`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RepoSlug {
@@ -111,25 +113,30 @@ impl FromStr for RepoRef {
         let t = s.trim();
         let err = |reason| ParseSlugError { input: crate::http::redact::typed(s), reason };
 
-        // A full URL: strip the scheme and any credentials, then treat the rest as
-        // host/path. Credentials are dropped and never retained, so they cannot leak into
-        // a log line or an error message.
-        let rest = if let Some((_scheme, r)) = t.split_once("://") {
-            r.split_once('@').map_or(r, |(_creds, after)| after)
-        } else {
-            t
-        };
-
-        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
-        match parts.as_slice() {
-            [owner, name] => {
-                Ok(Self { host: None, slug: RepoSlug::new(*owner, name.trim_end_matches(".git")) })
-            }
-            // 3+ segments: the first is the host, the last two are owner/name. Anything
-            // between is a subpath install (Gitea's ROOT_URL may carry a path prefix)
-            // and is not part of the slug.
-            [host, .., owner, name] if !host.is_empty() => Ok(Self {
-                host: Some((*host).to_owned()),
+        // A full URL, or `host/owner/name`: the host is read past any credentials, which are
+        // dropped and never retained, so they cannot leak into a log line or an error message.
+        // Where the credentials end is the one reading every parser and redactor shares.
+        let url = Authority::parse(t, Form::Url);
+        let parts: Vec<&str> = t.trim_end_matches('/').split('/').collect();
+        if url.is_none()
+            && let [owner, name] = parts.as_slice()
+        {
+            return Ok(Self {
+                host: None,
+                slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
+            });
+        }
+        let at = url.unwrap_or_else(|| Authority::any(t));
+        if at.ambiguous {
+            return Err(err(AMBIGUOUS_USERINFO));
+        }
+        let path: Vec<&str> = at.path().trim_end_matches('/').split('/').skip(1).collect();
+        match path.as_slice() {
+            // The last two segments are owner/name. Anything between the host and them is a
+            // subpath install (Gitea's ROOT_URL may carry a path prefix) and is not part of the
+            // slug.
+            [.., owner, name] if !at.host.is_empty() && !owner.is_empty() => Ok(Self {
+                host: Some(at.host.to_owned()),
                 slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
             }),
             _ => Err(err("expected owner/name or host/owner/name")),
@@ -175,6 +182,30 @@ mod tests {
         let r: RepoRef = "https://user:secret@git.example.org/o/r".parse().unwrap();
         assert_eq!(r.host.as_deref(), Some("git.example.org"));
         assert!(!r.to_string().contains("secret"));
+    }
+
+    /// Bug this prevents: the userinfo of a URL read as ending at its first `@`, and that of a
+    /// value written without a scheme not read at all, so `u:pass@h/o/r` kept `u:pass@h` for its
+    /// host and printed it. Every shape drops the whole userinfo, and one whose userinfo cannot
+    /// be told from its path is refused, masked.
+    #[test]
+    fn a_password_with_any_special_character_is_never_kept() {
+        for typed in [
+            "https://u:P@ssW0rdQ@git.example.org/o/r",
+            "https://u:S3cr?tZq@git.example.org/o/r",
+            "//u:Kx3v:Lm8Ty@git.example.org/o/r",
+            "u:P@ssW0rdQ@git.example.org/o/r",
+            "TOKEN@git.example.org/sub/o/r.git",
+        ] {
+            let r: RepoRef = typed.parse().unwrap_or_else(|e| panic!("{typed}: {e}"));
+            assert_eq!(r.host.as_deref(), Some("git.example.org"), "{typed}");
+            assert_eq!(r.slug.to_string(), "o/r", "{typed}");
+        }
+        for typed in ["https://u:Ab7k/Cd9Xy@git.example.org/o/r", "u:Ab7k/Cd9Xy@h/o/r"] {
+            let e = typed.parse::<RepoRef>().expect_err(typed).to_string();
+            assert!(!e.contains("Ab7k") && !e.contains("Cd9Xy"), "{e}");
+            assert!(e.contains("%2F"), "{e}");
+        }
     }
 
     #[test]

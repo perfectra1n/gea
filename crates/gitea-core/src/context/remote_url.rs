@@ -29,6 +29,7 @@
 
 use crate::config::{HostKey, hosts};
 use crate::types::RepoSlug;
+use crate::types::authority::{Authority, Form};
 
 /// A remote URL, decomposed. Credentials are dropped during parsing and never stored, so no
 /// field of this struct can leak a token into a log line or a `--debug` dump.
@@ -127,11 +128,13 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
 
     let (host, port, path) = match scheme {
         Some(_) => {
-            // scheme://[user[:pass]@]host[:port]/path
-            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let authority = strip_userinfo(authority);
-            let (host, port) = split_host_port(authority)?;
-            (host, port, path.to_owned())
+            // scheme://[user[:pass]@]host[:port]/path, read as every parser reads it.
+            let at = Authority::parse(t, Form::Absolute)?;
+            if at.ambiguous {
+                return None;
+            }
+            let (host, port) = split_host_port(at.host)?;
+            (host, port, at.path().trim_start_matches('/').to_owned())
         }
         None => {
             // scp-like: [user@]host:[port/]path

@@ -425,9 +425,7 @@ fn scheme_of(url: &str) -> String {
 }
 
 fn host_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest).to_owned()
+    crate::types::authority::Authority::any(url).host.to_owned()
 }
 
 /// Split a reqwest failure into the taxonomy the renderer can give advice for.
@@ -1226,6 +1224,8 @@ mod tests {
         assert_eq!(host_of("https://git.example.org/api/v1/user"), "git.example.org");
         assert_eq!(host_of("http://localhost:3000/api/v1"), "localhost:3000");
         assert_eq!(host_of("https://a:b@git.example.org/x"), "git.example.org");
+        // Bug this prevents: the part of a password after an `@` named as the host.
+        assert_eq!(host_of("https://u:P@ssW0rdQ@git.example.org/x"), "git.example.org");
         assert_eq!(split_port("localhost:3000"), ("localhost".to_owned(), 3000));
         assert_eq!(split_port("git.example.org"), ("git.example.org".to_owned(), 0));
         assert_eq!(split_port("[::1]:3000"), ("[::1]".to_owned(), 3000));

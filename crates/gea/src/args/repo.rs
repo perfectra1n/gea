@@ -7,6 +7,7 @@ use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
 use gitea_core::http::redact;
+use gitea_core::types::authority::Authority;
 use gitea_core::types::{RepoRef, RepoSlug, refuse_other_host};
 
 use super::Refusal;
@@ -75,12 +76,10 @@ impl RepoArg {
 /// The host a repository URL or `host/owner/name` names, with any subpath install's prefix:
 /// everything in front of the last two segments, without the scheme or credentials.
 fn site_of(typed: &str) -> Option<String> {
-    let t = typed.trim();
-    let rest = t.split_once("://").map_or(t, |(_scheme, r)| r);
-    let (authority, path) = rest.split_once('/')?;
-    // Userinfo ends at the authority's last `@`, as `HostKey::parse` reads it.
-    let authority = authority.rsplit_once('@').map_or(authority, |(_creds, a)| a);
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // Userinfo ends where every parser reads it to, `HostKey::parse` included.
+    let at = Authority::any(typed.trim());
+    let authority = at.host;
+    let segments: Vec<&str> = at.path().split('/').filter(|s| !s.is_empty()).collect();
     let prefix = segments.get(..segments.len().checked_sub(2)?)?;
     Some(std::iter::once(authority).chain(prefix.iter().copied()).collect::<Vec<_>>().join("/"))
 }

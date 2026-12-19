@@ -1250,10 +1250,9 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     Ok((format!("{web}/api/v1"), web))
 }
 
+/// `host[:port]`, past any userinfo, as every parser reads it.
 fn authority_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or("").to_owned()
+    crate::types::authority::Authority::any(url).host.to_owned()
 }
 
 /// Both ends, because the caller compares the result against a whole literal (`null`) as well

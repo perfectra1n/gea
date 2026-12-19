@@ -34,6 +34,7 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
+use gitea_core::types::authority::Authority;
 use gitea_model::{PushMirror, Repository};
 
 use crate::args::{YesArg, duration};
@@ -278,11 +279,9 @@ async fn add(
 /// Gitea stores the remote address verbatim, so a password in the URL is persisted server-side
 /// *and* is now in the user's shell history. `--username`/`--password` keep it out of both.
 fn credentials_in_address(address: &str) -> Option<String> {
-    let after_scheme = address.split_once("://").map(|(_, rest)| rest).unwrap_or(address);
-    let authority = after_scheme.split('/').next().unwrap_or("");
     // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
     // what makes it a password.
-    let (userinfo, _) = authority.split_once('@')?;
+    let userinfo = Authority::any(address.trim()).userinfo?;
     if !userinfo.contains(':') {
         return None;
     }

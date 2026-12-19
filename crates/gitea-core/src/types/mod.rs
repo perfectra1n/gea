@@ -1,5 +1,6 @@
 //! Shared domain types used by both the hand-written runtime and the generated code.
 
+pub mod authority;
 pub mod color;
 pub mod ids;
 pub mod instance_url;

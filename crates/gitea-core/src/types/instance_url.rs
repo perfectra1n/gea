@@ -14,6 +14,7 @@ use crate::config::HostKey;
 use crate::error::{Result, usage};
 use crate::http::redact;
 use crate::types::RepoSlug;
+use crate::types::authority::{Authority, Form};
 
 /// Whether `raw` is written as a URL: it has a scheme (`https://…`) or is scheme-relative
 /// (`//host/…`), whitespace around it aside. Such a value is never a branch, a name or an id
@@ -72,14 +73,12 @@ impl<T> InstanceUrl<T> {
         mut read: impl FnMut(&'a str) -> Option<T>,
     ) -> Option<Self> {
         let url = url.trim();
-        // After a scheme, or a leading `//` (a scheme-relative URL), comes an authority.
-        let after_scheme = url.split_once("://").map(|(_scheme, rest)| rest);
-        let (authority, path) = match after_scheme.or_else(|| url.strip_prefix("//")) {
-            Some(rest) => {
-                let (authority, path) = rest.split_once('/')?;
-                // Userinfo ends at the authority's last `@`, and is never kept.
-                (Some(authority.rsplit_once('@').map_or(authority, |(_creds, a)| a)), path)
-            }
+        // After a scheme, or a leading `//` (a scheme-relative URL), comes an authority, whose
+        // userinfo is never kept. A value whose userinfo cannot be told from its path is not one
+        // this reads.
+        let (authority, path) = match Authority::parse(url, Form::Url) {
+            Some(parts) if parts.ambiguous => return None,
+            Some(parts) => (Some(parts.host), parts.path().strip_prefix('/')?),
             None => (None, url.strip_prefix('/')?),
         };
         let path = path.split(['?', '#']).next().unwrap_or_default();
@@ -199,6 +198,10 @@ mod tests {
         assert_eq!(parse("https://h/o/r/actions/runs/7", pulls), None);
         // Path-only means a leading `/`; a bare `owner/name/…` is not a URL.
         assert_eq!(parse("o/r/actions/runs/7", runs), None);
+        // The userinfo ends at its last `@`, whatever is in the password; one whose end cannot
+        // be told from the path is not a URL this reads.
+        assert_eq!(parse("https://u:P@ss?x@h/o/r/pulls/42", pulls), hit("o/r", "42"));
+        assert_eq!(parse("https://u:Ab/Cd@h/o/r/pulls/42", pulls), None);
         // The marker needs an owner and a name in front of it.
         assert_eq!(parse("https://h/r/pulls/42", pulls), None);
         assert_eq!(parse("https://h", pulls), None);

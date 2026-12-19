@@ -13,6 +13,8 @@
 
 use std::borrow::Cow;
 
+use crate::types::authority::{Authority, Form};
+
 /// What replaces a redacted value. Deliberately not `***` — a distinctive marker is easy to
 /// grep for in a test that asserts nothing leaked.
 pub const MASK: &str = "<redacted>";
@@ -122,14 +124,10 @@ impl BodyContext<'_> {
 /// `…/actions/secrets/NAME` and the web form's `…/settings/actions/secrets` (no trailing slash,
 /// perhaps a query) are both caught, and `…/actions/secrets-backup` is not.
 pub fn is_actions_secret_route(url: &str) -> bool {
-    let after_authority = match url.find("://") {
-        Some(i) => {
-            let rest = &url[i + 3..];
-            rest.find('/').map_or("", |j| &rest[j..])
-        }
-        None => url,
+    let path = match Authority::parse(url, Form::Absolute) {
+        Some(a) => a.path(),
+        None => url.split(['?', '#']).next().unwrap_or(""),
     };
-    let path = after_authority.split(['?', '#']).next().unwrap_or("");
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     segments.windows(2).any(|w| w[0] == "actions" && w[1] == "secrets")
 }
@@ -253,23 +251,16 @@ fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String
     if instance.is_some_and(|i| i.eq_ignore_ascii_case(host)) {
         return None;
     }
-    let scheme_end = value.find("://")? + 3;
-    let after_authority = &value[scheme_end..];
-    let rest = after_authority.find(['/', '?', '#']).map_or("", |i| &after_authority[i..]);
-    if rest.is_empty() || rest == "/" {
+    let parts = Authority::parse(value, Form::Absolute)?;
+    if parts.rest.is_empty() || parts.rest == "/" {
         return None;
     }
-    Some(format!("{}{host}/{MASK}", &value[..scheme_end]))
+    Some(format!("{}{host}/{MASK}", parts.lead))
 }
 
 /// The `host[:port]` of a URL, without any userinfo.
 fn authority(u: &str) -> Option<&str> {
-    let start = u.find("://")? + 3;
-    let rest = &u[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let auth = &rest[..end];
-    let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
-    (!host.is_empty()).then_some(host)
+    Authority::parse(u, Form::Absolute).map(|a| a.host).filter(|h| !h.is_empty())
 }
 
 /// [`body_value`] over a body's `(key, value)` fields.
@@ -363,57 +354,14 @@ pub fn header_map(map: &http::HeaderMap) -> Vec<(String, String)> {
 ///
 /// Parsing is done by hand on the string rather than through a URL type, because this must
 /// also work on malformed input — an error message printing the URL that failed to parse is
-/// exactly the case where a leak would happen.
+/// exactly the case where a leak would happen. Where the userinfo ends is
+/// [`Authority::parse`]'s reading, the one every parser shares, so a password with a `?`, an
+/// `@` or a `/` in it is masked whole.
 pub fn url(u: &str) -> Cow<'_, str> {
-    let has_userinfo = userinfo_span(u).is_some();
-    let has_secret_query = u
-        .split_once('?')
-        .is_some_and(|(_, q)| q.split('&').any(|p| is_sensitive_query(param_name(p))));
-    if !has_userinfo && !has_secret_query {
-        return Cow::Borrowed(u);
+    match Authority::parse(u, Form::Absolute) {
+        Some(parts) => masked(&parts).map_or(Cow::Borrowed(u), Cow::Owned),
+        None => Cow::Borrowed(u),
     }
-
-    let mut out = String::with_capacity(u.len());
-    let (before_query, query) = match u.split_once('?') {
-        Some((a, b)) => (a, Some(b)),
-        None => (u, None),
-    };
-
-    match userinfo_span(before_query) {
-        // The whole userinfo, not just a password after a `:`: `https://TOKEN@host` is how a
-        // token is commonly embedded, and from the string alone a user name cannot be told
-        // from a token. The one exception is ssh, where the user part is a login name (`git`)
-        // and never a credential, and hiding it would make a remote unrecognisable.
-        Some((start, end)) => {
-            out.push_str(&before_query[..start]);
-            let userinfo = &before_query[start..end];
-            if is_ssh(before_query) && !userinfo.contains(':') {
-                out.push_str(userinfo);
-            } else {
-                out.push_str(MASK);
-            }
-            out.push_str(&before_query[end..]);
-        }
-        None => out.push_str(before_query),
-    }
-
-    if let Some(q) = query {
-        out.push('?');
-        for (i, pair) in q.split('&').enumerate() {
-            if i > 0 {
-                out.push('&');
-            }
-            let name = param_name(pair);
-            if is_sensitive_query(name) {
-                out.push_str(name);
-                out.push('=');
-                out.push_str(MASK);
-            } else {
-                out.push_str(pair);
-            }
-        }
-    }
-    Cow::Owned(out)
 }
 
 /// A value someone typed that may be a URL, for keeping in a message, an error or a refusal:
@@ -429,28 +377,91 @@ pub fn typed(value: &str) -> String {
     let core = value.trim();
     let start = value.len() - value.trim_start().len();
     let (lead, trail) = (&value[..start], &value[start + core.len()..]);
-    format!("{lead}{}{trail}", typed_core(core))
+    let core = masked(&Authority::any(core)).unwrap_or_else(|| core.to_owned());
+    format!("{lead}{core}{trail}")
 }
 
-/// [`typed`] for a value with no whitespace around it.
-fn typed_core(value: &str) -> String {
-    let masked = url(value);
-    if masked.contains("://") {
-        return masked.into_owned();
-    }
-    let (lead, rest) = match masked.strip_prefix("//") {
-        Some(rest) => ("//", rest),
-        None => ("", masked.as_ref()),
+/// A URL with its credentials left out rather than masked, for a command meant to be pasted:
+/// no userinfo, and no sensitive query parameter. A hint that printed [`MASK`] into a command
+/// would hand the reader one that cannot run.
+pub fn without_credentials(u: &str) -> String {
+    let Some(parts) = Authority::parse(u, Form::Url) else { return u.to_owned() };
+    let (before, query) = match parts.rest.split_once('?') {
+        Some((before, query)) => (before, Some(query)),
+        None => (parts.rest, None),
     };
-    let authority_end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
-    match rest[..authority_end].rfind('@') {
-        Some(at) => format!("{lead}{MASK}{}", &rest[at..]),
-        None => masked.into_owned(),
+    let mut out = format!("{}{}{before}", parts.lead, parts.host);
+    if let Some(query) = query {
+        let (query, fragment) = match query.split_once('#') {
+            Some((q, f)) => (q, Some(f)),
+            None => (query, None),
+        };
+        let kept: Vec<&str> =
+            query.split('&').filter(|p| !is_sensitive_query(param_name(p))).collect();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+        if let Some(fragment) = fragment {
+            out.push('#');
+            out.push_str(fragment);
+        }
     }
+    out
 }
 
-fn is_ssh(u: &str) -> bool {
-    let lower = u.to_ascii_lowercase();
+/// `parts` with its userinfo and every sensitive query parameter masked; `None` when there is
+/// neither, so a clean value is handed back as it came.
+fn masked(parts: &Authority<'_>) -> Option<String> {
+    let has_secret_query = parts
+        .rest
+        .split_once('?')
+        .is_some_and(|(_, q)| q.split('&').any(|p| is_sensitive_query(param_name(p))));
+    if parts.userinfo.is_none() && !has_secret_query {
+        return None;
+    }
+
+    let mut out = String::with_capacity(parts.lead.len() + parts.host.len() + parts.rest.len());
+    out.push_str(parts.lead);
+    // The whole userinfo, not just a password after a `:`: `https://TOKEN@host` is how a token
+    // is commonly embedded, and from the string alone a user name cannot be told from a token.
+    // The one exception is ssh, where the user part is a login name (`git`) and never a
+    // credential, and hiding it would make a remote unrecognisable.
+    if let Some(userinfo) = parts.userinfo {
+        if is_ssh(parts.lead) && !userinfo.contains(':') && !parts.ambiguous {
+            out.push_str(userinfo);
+        } else {
+            out.push_str(MASK);
+        }
+        out.push('@');
+    }
+    out.push_str(parts.host);
+
+    match parts.rest.split_once('?') {
+        Some((before, q)) => {
+            out.push_str(before);
+            out.push('?');
+            for (i, pair) in q.split('&').enumerate() {
+                if i > 0 {
+                    out.push('&');
+                }
+                let name = param_name(pair);
+                if is_sensitive_query(name) {
+                    out.push_str(name);
+                    out.push('=');
+                    out.push_str(MASK);
+                } else {
+                    out.push_str(pair);
+                }
+            }
+        }
+        None => out.push_str(parts.rest),
+    }
+    Some(out)
+}
+
+fn is_ssh(lead: &str) -> bool {
+    let lower = lead.to_ascii_lowercase();
     lower.starts_with("ssh://")
         || lower.starts_with("git+ssh://")
         || lower.starts_with("ssh+git://")
@@ -458,19 +469,6 @@ fn is_ssh(u: &str) -> bool {
 
 fn param_name(pair: &str) -> &str {
     pair.split_once('=').map_or(pair, |(n, _)| n)
-}
-
-/// Byte span of the `userinfo` portion of an authority, if present.
-///
-/// The `@` must come before the first `/` of the path, or `https://host/a@b` would be read as
-/// having credentials.
-fn userinfo_span(u: &str) -> Option<(usize, usize)> {
-    let scheme_end = u.find("://").map(|i| i + 3)?;
-    let rest = &u[scheme_end..];
-    // The authority ends at the path — or at whitespace, past which nothing is the URL's.
-    let authority_end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
-    let at = rest[..authority_end].find('@')?;
-    Some((scheme_end, scheme_end + at))
 }
 
 /// Last-resort scrub of free text that may embed a known secret.
@@ -512,6 +510,47 @@ mod tests {
             ("42", "42"),
         ] {
             assert_eq!(typed(value), kept, "{value}");
+        }
+    }
+
+    /// Bug this prevents: a password with a `?`, an `@`, a `:`, a `#` or a `/` in it printed in
+    /// part, because the masking read the userinfo as ending at its first `@`, or took the `?`
+    /// for the start of the query, while the parsers read it as ending at the last `@`. Every
+    /// shape of URL, every redactor: no fragment of the password survives.
+    #[test]
+    fn no_fragment_of_a_password_survives_any_redactor() {
+        for (password, fragments) in [
+            ("S3cr?tZq9", &["S3cr", "tZq9"][..]),
+            ("Pq8x@ssW0rdQ", &["Pq8x", "ssW0rdQ"]),
+            ("Ab7k/Cd9Xy", &["Ab7k", "Cd9Xy"]),
+            ("Hj4m#Kp2Wz", &["Hj4m", "Kp2Wz"]),
+            ("Kx3v:Lm8Ty", &["Kx3v", "Lm8Ty"]),
+        ] {
+            for shape in [
+                "https://u:{}@h/o/r/pulls/1",
+                "https://u:{}@h:3000",
+                "https://u:{}@h?x=1",
+                "https://u:{}@",
+                "//u:{}@h/o/r",
+                "u:{}@h/o/r",
+                "u:{}@:99999",
+                " https://u:{}@h/o/r ",
+            ] {
+                let value = shape.replace("{}", password);
+                let mut said = vec![typed(&value)];
+                // Free text is scrubbed of what reads as a URL in it: `scheme://…`.
+                if value.trim().contains("://") {
+                    said.push(text(&value, &[]).into_owned());
+                    said.push(url(value.trim()).into_owned());
+                    said.push(urls_in_text(&format!("see {value} now")).into_owned());
+                    said.push(body_value(BodyContext::default(), "clone_addr", value.trim()));
+                }
+                for out in said {
+                    for fragment in fragments {
+                        assert!(!out.contains(fragment), "{value:?} kept {fragment:?}: {out}");
+                    }
+                }
+            }
         }
     }
 

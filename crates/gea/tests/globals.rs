@@ -558,21 +558,46 @@ fn a_mistyped_field_fails_with_and_without_a_dry_run() {
         .stderr(contains("empty name"));
 }
 
+/// Passwords for the leak tests, each with the fragments that must not come back: one plain, and
+/// one with each character that can end a userinfo early in some reading — `?`, `@`, `/`, `#`,
+/// `:` — whose halves on either side of it are distinctive enough to search the output for.
+const PASSWORDS: [(&str, &[&str]); 6] = [
+    ("hunter2-in-the-url", &["hunter2-in-the-url"]),
+    ("S3cr?tZq9", &["S3cr", "tZq9"]),
+    ("Pq8x@ssW0rdQ", &["Pq8x", "ssW0rdQ"]),
+    ("Ab7k/Cd9Xy", &["Ab7k", "Cd9Xy"]),
+    ("Hj4m#Kp2Wz", &["Hj4m", "Kp2Wz"]),
+    ("Kx3v:Lm8Ty", &["Kx3v", "Lm8Ty"]),
+];
+
 /// Bug this prevents: a password typed inside a URL coming back in the refusal of that URL. Every
 /// argument that takes a URL (a pull request, a comment, a `gea ci` target, a repository, a run,
 /// an issue, `status --exclude`, an endpoint, a host, a mirror's address) is handed one with
 /// `user:password@` in each shape a URL is typed (`https://`, scheme-relative `//`, bare, with
 /// whitespace around it), on another instance and on this one, and the password must appear in
 /// neither the text nor the JSON form of whatever the command answers.
+///
+/// Each of [`PASSWORDS`] is tried, and no fragment of it may come back: the masking and the
+/// parsers once disagreed on where the userinfo ends, and printed the half of a password the
+/// masking took for a host, a query or a path.
 #[test]
 fn a_password_in_a_url_never_comes_back_in_a_refusal() {
-    const SECRET: &str = "hunter2-in-the-url";
-    let other = format!("https://user:{SECRET}@other.example");
-    let here = format!("https://user:{SECRET}@127.0.0.1:9");
-    let relative = format!("//user:{SECRET}@other.example");
-    let bare = format!("user:{SECRET}@other.example");
+    // The passwords side by side: a `status` case waits out its retries for seconds.
+    std::thread::scope(|scope| {
+        for (password, fragments) in PASSWORDS {
+            scope.spawn(move || no_fragment_comes_back(&url_argument_cases(password), fragments));
+        }
+    });
+}
+
+/// Every URL-taking argument, handed `user:{secret}@` in each shape a URL is typed.
+fn url_argument_cases(secret: &str) -> Vec<Vec<String>> {
+    let other = format!("https://user:{secret}@other.example");
+    let here = format!("https://user:{secret}@127.0.0.1:9");
+    let relative = format!("//user:{secret}@other.example");
+    let bare = format!("user:{secret}@other.example");
     let comment = |base: &str, tail: &str| format!("{base}/o/r/pulls/1{tail}");
-    let cases: Vec<Vec<String>> = [
+    vec![
         // A pull request, in every `gea pr` positional.
         vec!["pr".into(), "view".into(), comment(&other, "")],
         vec!["pr".into(), "view".into(), comment(&relative, "")],
@@ -624,81 +649,35 @@ fn a_password_in_a_url_never_comes_back_in_a_refusal() {
         vec!["issue".into(), "list".into(), "--host".into(), bare.clone()],
         vec!["mirror".into(), "add".into(), format!("{bare}/o/r.git"), "-R".into(), "o/r".into()],
     ]
-    .into_iter()
-    .collect();
-    no_fragment_comes_back(&cases, &[SECRET]);
 }
 
 /// Bug this prevents: a host that does not parse (no host after the credentials, a port that is
 /// no number) quoted back whole, password and all, in the refusal of it. A host is typed in
 /// `--host` (globally, and to `auth login` and `config`), in `$GEA_HOST`, and as the host of a
-/// `-R` repository.
+/// `-R` repository; each is tried with every one of [`PASSWORDS`].
 #[test]
 fn a_password_in_a_malformed_host_never_comes_back() {
-    const SECRET: &str = "hunter2-in-the-host";
-    let hosts = [
-        format!("https://user:{SECRET}@"),
-        format!("user:{SECRET}@:99999"),
-        format!("https://user:{SECRET}@h:notaport/"),
-    ];
-    let mut cases: Vec<Vec<String>> = Vec::new();
-    for host in &hosts {
-        cases.push(vec![
-            "issue".into(),
-            "list".into(),
-            "-R".into(),
-            "o/r".into(),
-            "--host".into(),
-            host.clone(),
-        ]);
-        cases.push(vec![
-            "auth".into(),
-            "login".into(),
-            "--host".into(),
-            host.clone(),
-            "--with-token".into(),
-        ]);
-        cases.push(vec![
-            "config".into(),
-            "get".into(),
-            "pager".into(),
-            "--host".into(),
-            host.clone(),
-        ]);
-        cases.push(vec!["issue".into(), "list".into(), "-R".into(), format!("{host}/o/r")]);
-    }
-    no_fragment_comes_back(&cases, &[SECRET]);
-    // `$GEA_HOST`, which no flag overrides here.
-    for host in &hosts {
-        let out = cmd(tmp().path())
-            .env("GEA_HOST", host)
-            .env("GEA_TOKEN", "t")
-            .args(["issue", "list", "-R", "o/r"])
-            .output()
-            .expect("runs");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!out.status.success(), "{host}: {said}");
-        assert!(!said.contains(SECRET), "{host}: {said}");
-    }
-}
-
-/// Runs each of `cases` in text and JSON error formats; none may succeed, and none may print any
-/// of `fragments`.
-fn no_fragment_comes_back(cases: &[Vec<String>], fragments: &[&str]) {
-    let dir = tmp();
-    let mut leaked = Vec::new();
-    for argv in cases {
-        for format in ["text", "json"] {
-            let out = cmd(dir.path())
-                .current_dir(dir.path())
-                .env("GEA_HOST", NOWHERE)
+    for (password, fragments) in PASSWORDS {
+        let hosts = [
+            format!("https://user:{password}@"),
+            format!("user:{password}@:99999"),
+            format!("https://user:{password}@h:notaport/"),
+        ];
+        let mut cases: Vec<Vec<String>> = Vec::new();
+        for host in &hosts {
+            let host = host.clone();
+            cases.push(["issue", "list", "-R", "o/r", "--host", &host].map(String::from).into());
+            cases.push(["auth", "login", "--host", &host, "--with-token"].map(String::from).into());
+            cases.push(["config", "get", "pager", "--host", &host].map(String::from).into());
+            cases.push(vec!["issue".into(), "list".into(), "-R".into(), format!("{host}/o/r")]);
+        }
+        no_fragment_comes_back(&cases, fragments);
+        // `$GEA_HOST`, which no flag overrides here.
+        for host in &hosts {
+            let out = cmd(tmp().path())
+                .env("GEA_HOST", host)
                 .env("GEA_TOKEN", "t")
-                .env("GEA_ERROR_FORMAT", format)
-                .args(argv)
+                .args(["issue", "list", "-R", "o/r"])
                 .output()
                 .expect("runs");
             let said = format!(
@@ -706,11 +685,50 @@ fn no_fragment_comes_back(cases: &[Vec<String>], fragments: &[&str]) {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert!(!out.status.success(), "{format} {argv:?} succeeded:\n{said}");
-            if let Some(fragment) = fragments.iter().find(|f| said.contains(*f)) {
-                leaked.push(format!("{format} {argv:?} kept {fragment:?}:\n{said}"));
-            }
+            assert!(!out.status.success(), "{host}: {said}");
+            assert!(!fragments.iter().any(|f| said.contains(f)), "{host}: {said}");
         }
     }
-    assert!(leaked.is_empty(), "the password came back:\n{}", leaked.join("\n"));
+}
+
+/// Runs each of `cases` in text and JSON error formats; none may succeed, and none may print any
+/// of `fragments`.
+fn no_fragment_comes_back(cases: &[Vec<String>], fragments: &[&str]) {
+    let dir = tmp();
+    // One thread per case: each runs the binary twice, and there are hundreds.
+    let found: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = cases
+            .iter()
+            .map(|argv| {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    let mut found = Vec::new();
+                    for format in ["text", "json"] {
+                        let out = cmd(dir)
+                            .current_dir(dir)
+                            .env("GEA_HOST", NOWHERE)
+                            .env("GEA_TOKEN", "t")
+                            .env("GEA_ERROR_FORMAT", format)
+                            .args(argv)
+                            .output()
+                            .expect("runs");
+                        let said = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        if out.status.success() {
+                            found.push(format!("{format} {argv:?} succeeded:\n{said}"));
+                        }
+                        if let Some(fragment) = fragments.iter().find(|f| said.contains(*f)) {
+                            found.push(format!("{format} {argv:?} kept {fragment:?}:\n{said}"));
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        runs.into_iter().flat_map(|run| run.join().expect("a case ran")).collect()
+    });
+    assert!(found.is_empty(), "the password came back:\n{}", found.join("\n"));
 }

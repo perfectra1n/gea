@@ -31,6 +31,7 @@ use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
 use crate::error::{Error, ErrorKind, Result, local_failure};
 use crate::types::Scope;
+use crate::types::authority::{AMBIGUOUS_USERINFO, Authority};
 
 // ------------------------------------------------------------------------------ HostKey
 
@@ -66,12 +67,13 @@ impl HostKey {
             Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}")))
         };
 
-        let rest = t.split_once("://").map_or(t, |(_scheme, r)| r);
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        // Userinfo ends at the last '@' of the authority; a password may contain ':' but
-        // not an unescaped '@', so `rsplit_once` is the safe split.
-        let authority = authority.rsplit_once('@').map_or(authority, |(_creds, a)| a);
-        let authority = authority.to_ascii_lowercase();
+        // Where the userinfo ends is the one reading every parser and redactor shares.
+        let parts = Authority::any(t);
+        if parts.ambiguous {
+            return Err(bad(AMBIGUOUS_USERINFO));
+        }
+        let path = parts.path();
+        let authority = parts.host.to_ascii_lowercase();
 
         let (host, port) = split_port(&authority).map_err(bad)?;
         if host.is_empty() {
@@ -81,7 +83,7 @@ impl HostKey {
         // IP literal, or a `.local` mDNS name, so anything stricter than "no whitespace"
         // would reject setups that work. An unreachable host reports a DNS error, which is a
         // far clearer diagnosis than a validation message from here.
-        if host.contains(' ') {
+        if t.contains(char::is_whitespace) {
             return Err(bad("contains a space"));
         }
 
@@ -925,6 +927,24 @@ mod tests {
             assert!(!e.contains("hunter2"), "{e}");
             assert!(e.contains("<redacted>@"), "{e}");
         }
+    }
+
+    /// Bug this prevents: a password with an `@` or a `?` in it splitting the authority in the
+    /// wrong place, so part of it became the host; and one with a `/` in it read as a host and
+    /// a path. The whole userinfo is dropped, and a value whose userinfo cannot be told from its
+    /// path is refused.
+    #[test]
+    fn host_key_drops_the_whole_userinfo_and_refuses_an_ambiguous_one() {
+        for typed in [
+            "https://u:P@ssW0rdQ@git.example.org",
+            "https://u:S3cr?tZq@git.example.org/",
+            "u:Kx3v:Lm8Ty@git.example.org",
+            "https://u:Hj4m#Kp2Wz@git.example.org?x=1",
+        ] {
+            assert_eq!(HostKey::parse(typed).expect(typed).as_str(), "git.example.org", "{typed}");
+        }
+        let e = HostKey::parse("https://u:Ab7k/Cd9Xy@git.example.org").expect_err("ambiguous");
+        assert!(e.to_string().contains("%2F"), "{e}");
     }
 
     #[test]
