@@ -22,7 +22,7 @@ use gitea_core::types::{CommitSha, RepoSlug};
 
 use crate::args::RevArg;
 use crate::cmd::support::resolve::{self, Here};
-use crate::cmd::support::{self, not_found};
+use crate::cmd::support::{self, not_found, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -160,10 +160,15 @@ async fn on_server(api: &Api, slug: &RepoSlug, sha: CommitSha) -> Result<CommitS
 /// * Anything else is looked up: `git rev-parse --verify <rev>^{commit}` in the checkout when
 ///   `git` is given (so `HEAD` means the commit on screen), else — or when the checkout does not
 ///   know it — the server's commit lookup, which takes branch and tag names too.
-/// * A value of 4 to 39 hex digits (`f36d`, `1234567`) is taken for a short commit id, and the
-///   answer, from either source, must **start with what was typed**: both lookups also resolve
-///   ref names, and a branch called `cafe` answering with its tip would otherwise pass for
-///   commit `cafe…`. Such a branch is reached as `refs/heads/cafe`.
+/// * A value of 4 to 39 hex digits (`f36d`, `cafe`, `1234567`) may be a short commit id *or* a
+///   branch or tag name, so it is resolved both ways: as a ref (the checkout's
+///   `refs/heads/`/`refs/tags/` when `git` is given, else the server's branch and tag), and as a
+///   commit prefix (an answer that starts with what was typed). One answer is used as it is; two
+///   that differ are refused as ambiguous, naming both forms, where git only warns — a watch
+///   guarding the wrong commit is worse than a question; neither is not found.
+///
+/// The commit lookup itself prefers ref names (on the server as in git), so a prefix shadowed by
+/// a ref of the same name is not seen as a separate commit: that case resolves to the ref.
 ///
 /// Pass `git` only when the repository is the checkout's ([`resolve::from_checkout`]).
 pub async fn revision(
@@ -176,23 +181,87 @@ pub async fn revision(
     if let Ok(full) = typed.parse::<CommitSha>() {
         return Ok(full);
     }
-    let short = short_sha(typed);
-    let accept = |full: CommitSha| match &short {
-        Some(prefix) => full.as_str().starts_with(prefix.as_str()).then_some(full),
-        None => Some(full),
+    let git = match git {
+        Some(g) if g.git_dir()?.is_some() => Some(g),
+        Some(_) | None => None,
     };
+    if let Some(prefix) = short_sha(typed) {
+        let as_ref = ref_tip(git, api, slug, typed).await?;
+        let as_commit = commit_prefix(git, api, slug, rev, &prefix).await?;
+        return match (as_ref, as_commit) {
+            (Some((kind, tip)), Some(commit)) if tip != commit => Err(usage(format!(
+                "{typed} is both a {kind} (at {}) and a commit prefix ({}); pass refs/{}/{typed} \
+                 or the full SHA",
+                tip.short(),
+                commit.short(),
+                if kind == "tag" { "tags" } else { "heads" }
+            ))),
+            (Some((_, tip)), _) => Ok(tip),
+            (None, Some(commit)) => Ok(commit),
+            (None, None) => Err(not_found(Resource::Commit, rev, slug)),
+        };
+    }
     if let Some(git) = git
-        && git.git_dir()?.is_some()
+        && let Some(full) = local_commit(git, typed)?
     {
-        let out = git.try_run(&["rev-parse", "--verify", &format!("{typed}^{{commit}}")])?;
-        if out.ok
-            && let Some(full) = out.stdout.parse::<CommitSha>().ok().and_then(accept)
-        {
-            return Ok(full);
+        return Ok(full);
+    }
+    commit_of(api, slug, rev).await
+}
+
+/// `git rev-parse --verify <rev>^{commit}`, when the checkout has it.
+fn local_commit(git: &dyn GitCtx, rev: &str) -> Result<Option<CommitSha>> {
+    let out = git.try_run(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+    Ok(if out.ok { out.stdout.parse::<CommitSha>().ok() } else { None })
+}
+
+/// The commit `name` names as a branch or a tag: the checkout's when it has one, else the
+/// server's. `("branch" | "tag", tip)`.
+async fn ref_tip(
+    git: Option<&dyn GitCtx>,
+    api: &Api,
+    slug: &RepoSlug,
+    name: &str,
+) -> Result<Option<(&'static str, CommitSha)>> {
+    if let Some(git) = git {
+        for (kind, space) in [("branch", "refs/heads"), ("tag", "refs/tags")] {
+            if let Some(tip) = local_commit(git, &format!("{space}/{name}"))? {
+                return Ok(Some((kind, tip)));
+            }
         }
     }
-    let found = commit_of(api, slug, rev).await?;
-    accept(found).ok_or_else(|| not_found(Resource::Commit, rev, slug))
+    match resolve::branch_tip(api, slug, name).await {
+        Ok(tip) => return Ok(Some(("branch", tip))),
+        Err(e) if resolve::is_missing(&e) => {}
+        Err(e) => return Err(e),
+    }
+    match api.repo().get_tag(&slug.owner, &slug.name, name).await {
+        Ok(tag) => Ok(tag.commit.and_then(|c| c.sha.parse().ok()).map(|tip| ("tag", tip))),
+        Err(e) if resolve::is_missing(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The commit whose id starts with `prefix`: the checkout's answer, else the server's, either
+/// accepted only when it does start with it.
+async fn commit_prefix(
+    git: Option<&dyn GitCtx>,
+    api: &Api,
+    slug: &RepoSlug,
+    rev: &RevArg,
+    prefix: &str,
+) -> Result<Option<CommitSha>> {
+    let starts = |full: &CommitSha| full.as_str().starts_with(prefix);
+    if let Some(git) = git
+        && let Some(full) = local_commit(git, prefix)?.filter(starts)
+    {
+        return Ok(Some(full));
+    }
+    match commit_of(api, slug, rev).await {
+        Ok(full) => Ok(Some(full).filter(starts)),
+        Err(e) if resolve::is_missing(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// `typed`, lowercased, when it could be a short commit id: 4 to 39 hex digits.
@@ -259,34 +328,6 @@ mod tests {
         assert!(q.contains("files=false") && q.contains("stat=false"), "{q}");
     }
 
-    /// The reported bug: `run list --commit f36d1a7` sent the seven digits as `head_sha`, which
-    /// Gitea compares whole, so it matched nothing. A short id is expanded first.
-    #[tokio::test]
-    async fn a_short_sha_is_expanded_and_must_start_with_what_was_typed() {
-        let fake = Arc::new(on(
-            testing::transport(),
-            "GET",
-            "/api/v1/repos/o/r/git/commits/f36d1a7",
-            Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
-        ));
-        let sha = revision(None, &testing::api(fake), &RepoSlug::new("o", "r"), &rev("f36d1a7"))
-            .await
-            .unwrap();
-        assert_eq!(sha.as_str(), SHA);
-
-        // A branch named like a commit answers with its tip, which is not this commit.
-        let fake = Arc::new(on(
-            testing::transport(),
-            "GET",
-            "/api/v1/repos/o/r/git/commits/deadbee",
-            Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
-        ));
-        let err = revision(None, &testing::api(fake), &RepoSlug::new("o", "r"), &rev("deadbee"))
-            .await
-            .unwrap_err();
-        assert_eq!(err.exit_code(), 5, "{err}");
-    }
-
     #[tokio::test]
     async fn a_full_sha_needs_no_lookup() {
         let git = FakeGit::repo();
@@ -300,39 +341,85 @@ mod tests {
         assert_eq!(fake.call_count(), 0);
     }
 
-    /// An all-digit or very short hex value is a candidate short id too, and the server's answer
-    /// must start with it — `1234` naming a branch whose tip is another commit is not a match.
+    const OTHER: &str = "1234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// A server where `typed` is (or is not) a branch at `branch`, and where the commit lookup
+    /// of `typed` answers `commit` (or 404). No tag of that name.
+    fn server(
+        typed: &str,
+        branch: Option<&str>,
+        commit: Option<&str>,
+    ) -> Arc<gitea_core::http::FakeTransport> {
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = on(
+            testing::transport(),
+            "GET",
+            &format!("/api/v1/repos/o/r/branches/{typed}"),
+            match branch {
+                Some(tip) => {
+                    Canned::json(200, format!(r#"{{"name":"{typed}","commit":{{"id":"{tip}"}}}}"#))
+                }
+                None => missing(),
+            },
+        );
+        let fake = on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{typed}"), missing());
+        Arc::new(on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/git/commits/{typed}"),
+            match commit {
+                Some(sha) => Canned::json(200, format!(r#"{{"sha":"{sha}"}}"#)),
+                None => missing(),
+            },
+        ))
+    }
+
+    async fn resolved(
+        fake: Arc<gitea_core::http::FakeTransport>,
+        typed: &str,
+    ) -> Result<CommitSha> {
+        revision(None, &testing::api(fake), &RepoSlug::new("o", "r"), &rev(typed)).await
+    }
+
+    /// The reported bug: `run list --commit f36d1a7` sent the seven digits as `head_sha`, which
+    /// Gitea compares whole, so it matched nothing. A short id is expanded first.
     #[tokio::test]
-    async fn every_short_hex_value_is_prefix_checked() {
-        let answer = |typed: &str| {
-            Arc::new(on(
-                testing::transport(),
-                "GET",
-                &format!("/api/v1/repos/o/r/git/commits/{typed}"),
-                Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
-            ))
-        };
-        for (typed, ok) in [("f36d", true), ("F36D1A7", true), ("1234", false), ("1234567", false)]
-        {
-            let got =
-                revision(None, &testing::api(answer(typed)), &RepoSlug::new("o", "r"), &rev(typed))
-                    .await;
-            assert_eq!(got.is_ok(), ok, "{typed}: {got:?}");
-            if let Err(e) = got {
-                assert_eq!(e.exit_code(), 5, "{typed}");
-            }
-        }
-        // In a checkout too: a local answer that does not start with it is not this commit.
-        let git =
-            FakeGit::repo().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
-        let got = revision(
-            Some(&git),
-            &testing::api(answer("1234")),
-            &RepoSlug::new("o", "r"),
-            &rev("1234"),
-        )
-        .await;
-        assert_eq!(got.unwrap_err().exit_code(), 5);
+    async fn a_plain_short_sha_is_expanded() {
+        let got = resolved(server("f36d1a7", None, Some(SHA)), "f36d1a7").await.unwrap();
+        assert_eq!(got.as_str(), SHA);
+        let got = resolved(server("F36D", None, Some(SHA)), "F36D").await.unwrap();
+        assert_eq!(got.as_str(), SHA, "case does not matter for an id");
+    }
+
+    /// A branch named `cafe` keeps working: its tip does not start with `cafe`, so the commit
+    /// lookup (which the server answers with the branch) is no second candidate.
+    #[tokio::test]
+    async fn a_hex_named_branch_is_that_branch() {
+        let got = resolved(server("cafe", Some(SHA), Some(SHA)), "cafe").await.unwrap();
+        assert_eq!(got.as_str(), SHA);
+    }
+
+    /// A branch `1234567` and a different commit starting `1234567`: refused, naming both.
+    #[tokio::test]
+    async fn a_branch_and_a_different_commit_prefix_are_ambiguous() {
+        let err = resolved(server("1234567", Some(SHA), Some(OTHER)), "1234567").await.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("both a branch") && msg.contains("refs/heads/1234567"), "{msg}");
+        // The same commit both ways is no ambiguity.
+        let got = resolved(server("1234567", Some(OTHER), Some(OTHER)), "1234567").await.unwrap();
+        assert_eq!(got.as_str(), OTHER);
+    }
+
+    /// Neither a ref nor a commit prefix: not found. A commit answer that does not start with
+    /// what was typed is not a prefix match.
+    #[tokio::test]
+    async fn a_hex_value_that_is_neither_is_not_found() {
+        assert_eq!(resolved(server("beef", None, None), "beef").await.unwrap_err().exit_code(), 5);
+        assert_eq!(
+            resolved(server("1234", None, Some(SHA)), "1234").await.unwrap_err().exit_code(),
+            5
+        );
     }
 
     /// A revision nothing has is "commit X not found" (exit 5), not a bare 404.
