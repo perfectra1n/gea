@@ -14,25 +14,33 @@
 //! `SCOPE` column when both scopes are shown — otherwise "I created it and it vanished" is the
 //! only conclusion available.
 //!
-//! # `clone`
+//! # `clone`, `import` and `create --update-existing`
 //!
-//! `gea label clone <owner/name>` copies labels from another repository, which is the one
-//! thing in this group that no single API call does: it is a list plus one create per label,
-//! with existing names skipped so that re-running it is safe.
+//! Each makes the scope hold some labels: copied from another repository, read from a label
+//! file ([`file`]), or the one on the command line. None of them is a single API call, and all
+//! three go through one engine, [`sync`], which leaves existing names alone unless told to
+//! update them, so re-running any of them is safe.
 
-use clap::{Args as ClapArgs, Subcommand};
+pub mod file;
+pub mod sync;
+
+use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use gitea_core::error::Result;
 use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
 
-use crate::args::{DefaultOwner, RepoArg, YesArg};
+use crate::args::{DefaultOwner, RepoArg, SortOrder, YesArg};
 use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{self, LabelScope};
 use crate::cmd::support::targets::Plan;
+use crate::cmd::support::{FileArg, Shape, value_file};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
+
+use file::{LabelFile, LabelSpec};
+use sync::{OnExisting, SyncReport};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -47,10 +55,19 @@ Manage repository and organization labels.
 Use --org to manage organization labels. They are available to the organization's
 repositories but are only listed here with --org.
 
+A label file has one label per line, as Gitea's label templates do:
+`#rrggbb name ; description ; exclusive,archived`, the last two optional.
+
   gea label list
+  gea label list -S bug --sort name --order desc
+  gea label list --web
   gea label create bug -c e11d21 -d 'Something is broken'
+  gea label create bug -c b60205 --update-existing
   gea label edit bug --name defect
+  gea label delete wontfix duplicate --yes
   gea label clone gitea/gitea
+  gea label export > labels.txt
+  gea label import labels.txt -R acme/other --update-existing
   gea label list --org acme";
 
 #[derive(Debug, Subcommand)]
@@ -61,21 +78,34 @@ pub enum Cmd {
     Create(CreateArgs),
     /// Change a label's name, colour or description
     Edit(EditArgs),
-    /// Delete a label
+    /// Delete labels
     Delete(DeleteArgs),
     /// Copy labels from another repository
     Clone(CloneArgs),
+    /// Write the labels as a label file
+    Export(ExportArgs),
+    /// Create labels from a label file
+    Import(ImportArgs),
 }
 
 /// `--org acme` moves every subcommand to the organization's labels.
-#[derive(Debug, ClapArgs, Clone)]
+#[derive(Debug, Default, ClapArgs, Clone)]
 pub struct ScopeArgs {
     /// Work on this organization's labels instead of the repository's
     #[arg(long, value_name = "ORG")]
     pub org: Option<String>,
 }
 
-#[derive(Debug, ClapArgs)]
+/// What `label list --sort` orders by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LabelSort {
+    /// When the label was made (its id)
+    Created,
+    /// Its name, ignoring case
+    Name,
+}
+
+#[derive(Debug, Default, ClapArgs)]
 pub struct ListArgs {
     #[command(flatten)]
     pub scope: ScopeArgs,
@@ -87,6 +117,22 @@ pub struct ListArgs {
     /// Also show the organization's labels alongside the repository's
     #[arg(long, conflicts_with = "org")]
     pub include_org: bool,
+
+    /// Only labels whose name or description contains this text, ignoring case
+    #[arg(short = 'S', long, value_name = "TEXT")]
+    pub search: Option<String>,
+
+    /// Sort the labels; the server's order when omitted
+    #[arg(long, value_enum, value_name = "FIELD")]
+    pub sort: Option<LabelSort>,
+
+    /// Ascending or descending, with --sort
+    #[arg(long, value_enum, value_name = "ORDER", requires = "sort")]
+    pub order: Option<SortOrder>,
+
+    /// Open the labels page in a browser
+    #[arg(short = 'w', long)]
+    pub web: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -112,6 +158,10 @@ pub struct CreateArgs {
     /// Make the label mutually exclusive within its `scope/` prefix (Gitea-only)
     #[arg(long)]
     pub exclusive: bool,
+
+    /// Update the label of this name if there is one, instead of refusing
+    #[arg(long)]
+    pub update_existing: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -146,9 +196,9 @@ pub struct EditArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The label to delete, by name
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    /// The labels to delete, by name. All are checked before any is deleted
+    #[arg(value_name = "NAME", required = true, num_args = 1..)]
+    pub names: Vec<String>,
 
     #[command(flatten)]
     pub scope: ScopeArgs,
@@ -167,9 +217,43 @@ pub struct CloneArgs {
     #[command(flatten)]
     pub scope: ScopeArgs,
 
-    /// Overwrite a label of the same name instead of leaving it alone
-    #[arg(long)]
-    pub overwrite: bool,
+    /// Update a label of the same name instead of leaving it alone
+    #[arg(long, alias = "overwrite")]
+    pub update_existing: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ExportArgs {
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ImportArgs {
+    /// The label file; '-' reads stdin
+    #[arg(value_name = "FILE")]
+    pub file: FileArg,
+
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+
+    /// Update labels that already exist instead of leaving them alone
+    #[arg(long, alias = "overwrite")]
+    pub update_existing: bool,
+}
+
+impl Cmd {
+    fn scope(&self) -> &ScopeArgs {
+        match self {
+            Self::List(a) => &a.scope,
+            Self::Create(a) => &a.scope,
+            Self::Edit(a) => &a.scope,
+            Self::Delete(a) => &a.scope,
+            Self::Clone(a) => &a.scope,
+            Self::Export(a) => &a.scope,
+            Self::Import(a) => &a.scope,
+        }
+    }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -178,18 +262,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     else {
         return Ok(());
     };
+    // The whole file is read and checked before the runtime exists: a bad row changes nothing.
+    let wanted = match &args.command {
+        Cmd::Import(a) => Some(value_file::read_value("FILE", &a.file, Shape::Verbatim)?.parse()?),
+        _ => None,
+    };
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         // `--org` genuinely needs no repository, and resolving one anyway would make
         // `gea label list --org acme` fail outside a checkout for no reason.
-        let scope_args = match &args.command {
-            Cmd::List(a) => &a.scope,
-            Cmd::Create(a) => &a.scope,
-            Cmd::Edit(a) => &a.scope,
-            Cmd::Delete(a) => &a.scope,
-            Cmd::Clone(a) => &a.scope,
-        };
+        let scope_args = args.command.scope();
         let cx = &mut match &scope_args.org {
             Some(_) => Cx::global(&rt, globals, emit),
             None => Cx::in_repo(&rt, globals, emit)?,
@@ -205,6 +288,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let source = source_of(cx, rt.host(), &scope, a).await?;
                 clone_from(cx, &scope, &source, a).await
             }
+            Cmd::Export(_) => export(cx, &scope).await,
+            Cmd::Import(a) => match &wanted {
+                Some(file) => import(cx, &scope, file, a).await,
+                None => Ok(()),
+            },
         }
     })
 }
@@ -216,9 +304,23 @@ fn scope_of(cx: &Cx, args: &ScopeArgs) -> Result<LabelScope> {
     })
 }
 
+/// `-u/--update-existing`, as the sync engine takes it.
+fn on_existing(update: bool) -> OnExisting {
+    if update { OnExisting::Update } else { OnExisting::Skip }
+}
+
 // ---------------------------------------------------------------------------------- list
 
 async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -> Result<()> {
+    if a.web {
+        let url = match scope {
+            LabelScope::Repo(slug) => cx.web.clone().repo(slug)?.segment("labels")?,
+            LabelScope::Org(org) => {
+                cx.web.clone().segment("org")?.segment(org)?.path("settings/labels")
+            }
+        };
+        return cx.interact.open(&url);
+    }
     let mut rows: Vec<(String, Label)> = if a.include_org {
         // Two independent scope walks, so they run at the same time rather than one after the
         // other.
@@ -245,6 +347,14 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
     } else {
         resolve::labels(&cx.api, scope).await?.into_iter().map(|l| (scope_word(scope), l)).collect()
     };
+    // The label routes take no search and no sort, so both happen here, on every label, before
+    // the window is cut.
+    if let Some(text) = &a.search {
+        rows.retain(|(_, l)| matches(l, text));
+    }
+    if let Some(sort) = a.sort {
+        sort_labels(&mut rows, sort, a.order.unwrap_or(SortOrder::Asc));
+    }
 
     // Counted before the cap is applied: `resolve::labels` walks the whole collection, so the total
     // the banner needs is already here and costs no second request.
@@ -254,7 +364,11 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
 
     let labels: Vec<&Label> = rows.iter().map(|(_, l)| l).collect();
     if rows.is_empty() && !cx.emit.machine() {
-        support::note(&cx.term, &window.empty_note(Some(total), format!("no labels in {scope}")));
+        let otherwise = match &a.search {
+            Some(text) => format!("no labels in {scope} match {text:?}"),
+            None => format!("no labels in {scope}"),
+        };
+        support::note(&cx.term, &window.empty_note(Some(total), otherwise));
     }
     let term = *cx.emit.term();
     cx.emit.one(&labels, |table| {
@@ -285,6 +399,23 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
     })
 }
 
+/// `-S/--search`: the text in the name or the description, ignoring case.
+fn matches(label: &Label, text: &str) -> bool {
+    let text = text.to_lowercase();
+    label.name.to_lowercase().contains(&text) || label.description.to_lowercase().contains(&text)
+}
+
+/// `--sort` and `--order`. Stable, so labels that compare equal keep the server's order.
+fn sort_labels(rows: &mut [(String, Label)], sort: LabelSort, order: SortOrder) {
+    match sort {
+        LabelSort::Created => rows.sort_by_key(|(_, l)| l.id),
+        LabelSort::Name => rows.sort_by_key(|(_, l)| l.name.to_lowercase()),
+    }
+    if order == SortOrder::Desc {
+        rows.reverse();
+    }
+}
+
 fn scope_word(scope: &LabelScope) -> String {
     match scope {
         LabelScope::Repo(_) => "repo".to_owned(),
@@ -301,21 +432,29 @@ fn scope_word(scope: &LabelScope) -> String {
 const DEFAULT_COLOR: &str = "#ededed";
 
 async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
-    let color = a.color.as_ref().map_or(DEFAULT_COLOR, HexColor::as_api);
-    let body = gitea_model::CreateLabelOption {
+    let spec = LabelSpec {
         name: a.name.clone(),
-        color: color.to_owned(),
-        description: a.description.clone(),
-        exclusive: Some(a.exclusive),
-        is_archived: Some(false),
+        color: a.color.clone().map_or_else(|| DEFAULT_COLOR.parse(), Ok).map_err(|e| {
+            support::usage(format!("the default colour {DEFAULT_COLOR} did not parse: {e}"))
+        })?,
+        description: a.description.clone().unwrap_or_default(),
+        exclusive: a.exclusive,
+        archived: false,
     };
-    let label = match scope {
-        LabelScope::Repo(slug) => {
-            cx.api.issue().create_label(&slug.owner, &slug.name, &body).await?
-        }
-        LabelScope::Org(org) => cx.api.org().create_label(org, &body).await?,
-    };
-    emit(cx, &label, "Created", scope)
+    // Gitea would make a second label of the same name, which `-l bug` can then never tell
+    // apart from the first, so the name is checked before the write.
+    let report = sync::sync(cx, scope, &[spec], on_existing(a.update_existing)).await?;
+    if let Some(taken) = report.skipped.first() {
+        return Err(support::usage(format!(
+            "{scope} already has a label called {taken:?}; pass --update-existing to update it, \
+             or `gea label edit {taken:?}` to change it"
+        )));
+    }
+    match (report.created.first(), report.updated.first()) {
+        (Some(label), _) => emit(cx, label, "Created", scope),
+        (None, Some(label)) => emit(cx, label, "Updated", scope),
+        (None, None) => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------------- edit
@@ -347,8 +486,8 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 
 async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
     let plan = Plan::resolve(
-        &[a.name.as_str()],
-        async |name: &&str| resolve::label(&cx.api, scope, name).await,
+        &a.names,
+        async |name: &String| resolve::label(&cx.api, scope, name).await,
         |label| label.id,
     )
     .await?;
@@ -358,19 +497,24 @@ async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
             existing.name
         )
     })?;
-    plan.run(async |existing| {
-        match scope {
-            LabelScope::Repo(slug) => {
-                cx.api.issue().delete_label(&slug.owner, &slug.name, existing.id.get()).await?
+    let api = &cx.api;
+    plan.run_emitting(
+        &mut cx.emit,
+        async |existing| {
+            match scope {
+                LabelScope::Repo(slug) => {
+                    api.issue().delete_label(&slug.owner, &slug.name, existing.id.get()).await?
+                }
+                LabelScope::Org(org) => api.org().delete_label(org, existing.id.get()).await?,
             }
-            LabelScope::Org(org) => cx.api.org().delete_label(org, existing.id.get()).await?,
-        }
-        cx.emit.one_text(&existing, |_| format!("Deleted label {:?} from {scope}\n", existing.name))
-    })
+            Ok(existing)
+        },
+        |existing| format!("Deleted label {:?} from {scope}\n", existing.name),
+    )
     .await
 }
 
-// --------------------------------------------------------------------------------- clone
+// --------------------------------------------------------------------- clone and import
 
 /// The repository `clone` copies from: a bare name is one of the owner whose labels are being
 /// filled, the repository's or `--org`'s, as `OWNER/NAME` in the help says.
@@ -396,72 +540,55 @@ async fn clone_from(
         let none: [&Label; 0] = [];
         return cx.emit.one_text(&none, |_| String::new());
     }
-    let existing = resolve::labels(&cx.api, scope).await?;
-
-    let mut created: Vec<Label> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
-    let mut updated: Vec<Label> = Vec::new();
-    for label in &from {
-        let hit = existing.iter().find(|l| resolve::same_name_ci(&l.name, &label.name));
-        match (hit, a.overwrite) {
-            // Left alone by default: a label already in use carries meaning that the source
-            // repository's colour and description should not silently replace.
-            (Some(_), false) => skipped.push(label.name.clone()),
-            (Some(target), true) => {
-                let patch = LabelPatch {
-                    color: Some(shown(&label.color)),
-                    description: Some(label.description.clone()),
-                    exclusive: Some(label.exclusive),
-                    ..LabelPatch::default()
-                };
-                updated.push(shared::patch_label(cx, scope, target.id, &patch).await?);
-            }
-            (None, _) => {
-                let body = gitea_model::CreateLabelOption {
-                    name: label.name.clone(),
-                    color: shown(&label.color),
-                    description: Some(label.description.clone()),
-                    exclusive: Some(label.exclusive),
-                    is_archived: Some(label.is_archived),
-                };
-                created.push(match scope {
-                    LabelScope::Repo(slug) => {
-                        cx.api.issue().create_label(&slug.owner, &slug.name, &body).await?
-                    }
-                    LabelScope::Org(org) => cx.api.org().create_label(org, &body).await?,
-                });
-            }
-        }
-    }
-
-    let touched: Vec<&Label> = created.iter().chain(updated.iter()).collect();
-    cx.emit.one_text(&touched, |_| clone_summary(source, scope, touched.len(), &skipped))
+    let wanted = from.iter().map(LabelSpec::try_from).collect::<Result<Vec<_>>>()?;
+    let report = sync::sync(cx, scope, &wanted, on_existing(a.update_existing)).await?;
+    let headline = |n: usize| format!("Copied {n} label{} from {source} to {scope}", plural(n));
+    emit_report(cx, &report, headline)
 }
 
-/// What `label clone` did, for a human: how many it copied, and what it left alone.
-fn clone_summary(
-    source: &RepoSlug,
-    scope: &LabelScope,
-    copied: usize,
-    skipped: &[String],
-) -> String {
-    let mut text = format!(
-        "Copied {} label{} from {source} to {scope}\n",
-        copied,
-        if copied == 1 { "" } else { "s" }
-    );
-    if !skipped.is_empty() {
-        // Three parts, not one pronoun: "they already exist" wants the subject form and
-        // "replace them" the object form, so one substitution cannot serve both.
-        let (subject, verb, object) =
-            if skipped.len() == 1 { ("it", "exists", "it") } else { ("they", "exist", "them") };
-        text.push_str(&format!(
-            "Left {} alone because {subject} already {verb} (pass --overwrite to replace \
-             {object})\n",
-            skipped.join(", ")
-        ));
+async fn import(cx: &mut Cx, scope: &LabelScope, file: &LabelFile, a: &ImportArgs) -> Result<()> {
+    let report = sync::sync(cx, scope, file.specs(), on_existing(a.update_existing)).await?;
+    let headline = |n: usize| format!("Imported {n} label{} into {scope}", plural(n));
+    emit_report(cx, &report, headline)
+}
+
+/// What a sync did: the labels it wrote under machine output; for a human, `headline` with
+/// how many, and what it left alone.
+fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> String) -> Result<()> {
+    let touched = report.touched();
+    cx.emit.one_text(&touched, |_| {
+        let mut text = format!("{}\n", headline(touched.len()));
+        let skipped = &report.skipped;
+        if !skipped.is_empty() {
+            // Three parts, not one pronoun: "they already exist" wants the subject form and
+            // "update them" the object form, so one substitution cannot serve both.
+            let (subject, verb, object) =
+                if skipped.len() == 1 { ("it", "exists", "it") } else { ("they", "exist", "them") };
+            text.push_str(&format!(
+                "Left {} alone because {subject} already {verb} (pass --update-existing to \
+                 update {object})\n",
+                skipped.join(", ")
+            ));
+        }
+        text
+    })
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+// -------------------------------------------------------------------------------- export
+
+async fn export(cx: &mut Cx, scope: &LabelScope) -> Result<()> {
+    let labels = resolve::labels(&cx.api, scope).await?;
+    if cx.emit.machine() {
+        return cx.emit.json(&labels);
     }
-    text
+    if labels.is_empty() {
+        support::note(&cx.term, &format!("{scope} has no labels"));
+    }
+    cx.emit.text(&LabelFile::render(&labels)?)
 }
 
 // ------------------------------------------------------------------------------- helpers
@@ -540,7 +667,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: false };
+        let args = ListArgs {
+            scope: ScopeArgs { org: None },
+            limit: None,
+            include_org: false,
+            ..ListArgs::default()
+        };
         list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -555,7 +687,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: Some(1), include_org: false };
+        let args = ListArgs {
+            scope: ScopeArgs { org: None },
+            limit: Some(1),
+            include_org: false,
+            ..ListArgs::default()
+        };
         list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
         let out = text(&buf);
@@ -576,8 +713,12 @@ mod tests {
             let buf = Buffer::default();
             let globals = GlobalOpts::default();
             let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-            let args =
-                ListArgs { scope: ScopeArgs { org: None }, limit: Some(cap), include_org: false };
+            let args = ListArgs {
+                scope: ScopeArgs { org: None },
+                limit: Some(cap),
+                include_org: false,
+                ..ListArgs::default()
+            };
             list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
             assert!(text(&buf).starts_with(expected), "-L {cap}: {}", text(&buf));
         }
@@ -598,7 +739,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake.clone(), &buf, &globals, Term::tty(80));
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: true };
+        let args = ListArgs {
+            scope: ScopeArgs { org: None },
+            limit: None,
+            include_org: true,
+            ..ListArgs::default()
+        };
 
         list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
 
@@ -620,7 +766,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts { json: Some("name,color".to_owned()), ..GlobalOpts::default() };
         let mut cx = cx(fake, &buf, &globals, Term::piped());
-        let args = ListArgs { scope: ScopeArgs { org: None }, limit: None, include_org: false };
+        let args = ListArgs {
+            scope: ScopeArgs { org: None },
+            limit: None,
+            include_org: false,
+            ..ListArgs::default()
+        };
         list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
         insta::assert_snapshot!("list_json", text(&buf));
     }
@@ -688,7 +839,7 @@ mod tests {
         let args = |source: &str| CloneArgs {
             source: source.parse().unwrap(),
             scope: ScopeArgs { org: None },
-            overwrite: false,
+            update_existing: false,
         };
         let acme_web = LabelScope::Repo(RepoSlug::new("acme", "web"));
         let got = source_of(&cx, &host, &acme_web, &args("templates")).await.unwrap();
@@ -738,7 +889,7 @@ mod tests {
         let args = CloneArgs {
             source: "gitea/gitea".parse().unwrap(),
             scope: ScopeArgs { org: None },
-            overwrite: false,
+            update_existing: false,
         };
         let source = RepoSlug::new("gitea", "gitea");
         clone_from(&mut cx, &LabelScope::Repo(slug()), &source, &args).await.unwrap();
@@ -748,9 +899,161 @@ mod tests {
         assert!(posts[0].body_str().contains(r#""name":"ci""#), "{}", posts[0].body_str());
         assert!(
             fake.calls().iter().all(|c| c.method.as_str() != "PATCH"),
-            "nothing is overwritten without --overwrite"
+            "nothing is overwritten without --update-existing"
         );
         insta::assert_snapshot!("clone_human", text(&buf));
+    }
+
+    fn label(id: i64, name: &str, description: &str) -> Label {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "color": "e11d21", "description": description
+        }))
+        .unwrap()
+    }
+
+    fn rows(labels: &[Label]) -> Vec<(String, Label)> {
+        labels.iter().map(|l| ("repo".to_owned(), l.clone())).collect()
+    }
+
+    fn names(rows: &[(String, Label)]) -> Vec<&str> {
+        rows.iter().map(|(_, l)| l.name.as_str()).collect()
+    }
+
+    #[test]
+    fn search_matches_name_or_description_ignoring_case() {
+        let all = [label(1, "Bug", ""), label(2, "docs", "a BUGFIX note"), label(3, "ci", "")];
+        let hits: Vec<&str> =
+            all.iter().filter(|l| matches(l, "bug")).map(|l| l.name.as_str()).collect();
+        assert_eq!(hits, ["Bug", "docs"]);
+    }
+
+    #[test]
+    fn sort_name_desc_then_created() {
+        let mut r = rows(&[label(2, "beta", ""), label(1, "Alpha", ""), label(3, "gamma", "")]);
+        sort_labels(&mut r, LabelSort::Name, SortOrder::Desc);
+        assert_eq!(names(&r), ["gamma", "beta", "Alpha"]);
+        sort_labels(&mut r, LabelSort::Created, SortOrder::Asc);
+        assert_eq!(names(&r), ["Alpha", "beta", "gamma"]);
+    }
+
+    /// `-S` and `--sort` happen before `-L`: the window cuts the sorted, filtered list.
+    #[tokio::test]
+    async fn sort_name_desc_then_limit() {
+        let fake = Arc::new(label_routes());
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = ListArgs {
+            limit: Some(1),
+            sort: Some(LabelSort::Name),
+            order: Some(SortOrder::Desc),
+            ..ListArgs::default()
+        };
+        list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
+        assert_eq!(text(&buf), "[{\"name\":\"ci\"}]\n");
+    }
+
+    /// Bug this prevents: deleting the labels before a typo and then stopping.
+    #[tokio::test]
+    async fn delete_checks_every_name_before_deleting_any() {
+        let fake = Arc::new(label_routes());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            names: Vec::from(["bug".to_owned(), "nope".to_owned()]),
+            scope: ScopeArgs::default(),
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap_err();
+        // The one failure's own code: an unknown name is a usage error.
+        assert_eq!(e.exit_code(), 2);
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing was deleted");
+    }
+
+    #[tokio::test]
+    async fn web_with_org_opens_the_org_label_settings() {
+        let fake = Arc::new(FakeTransport::new());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = ListArgs { web: true, ..ListArgs::default() };
+        // Piped, so the address is printed rather than opened.
+        list(&mut cx, &globals, &LabelScope::Org("acme".to_owned()), &args).await.unwrap();
+        list(&mut cx, &globals, &LabelScope::Repo(slug()), &args).await.unwrap();
+        assert_eq!(fake.call_count(), 0, "--web reads nothing");
+    }
+
+    /// Bug this prevents: `label create` making a second label of a name the scope has, which
+    /// Gitea allows and `-l bug` can then never tell apart.
+    #[tokio::test]
+    async fn create_refuses_a_taken_name_unless_updating() {
+        let fake = Arc::new(label_routes().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/labels/4",
+            Canned::json(200, r#"{"id":4,"name":"bug","color":"b60205"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let mut args = CreateArgs {
+            name: "BUG".to_owned(),
+            scope: ScopeArgs::default(),
+            color: Some("b60205".parse().unwrap()),
+            description: None,
+            exclusive: false,
+            update_existing: false,
+        };
+        let e = create(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap_err();
+        assert!(e.to_string().contains("--update-existing"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"));
+
+        args.update_existing = true;
+        let fake = Arc::new(label_routes().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/labels/4",
+            Canned::json(200, r#"{"id":4,"name":"bug","color":"b60205"}"#),
+        ));
+        let mut cx = super::tests::cx(fake, &buf, &globals, Term::piped());
+        create(&mut cx, &LabelScope::Repo(slug()), &args).await.unwrap();
+        assert_eq!(text(&buf), "Updated label \"bug\" (#b60205) in perf3ct/gea\n");
+    }
+
+    #[test]
+    fn overwrite_still_works_as_an_alias() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Root {
+            #[command(subcommand)]
+            command: Cmd,
+        }
+        for verb in ["clone", "import"] {
+            let root = Root::try_parse_from(["label", verb, "a/b", "--overwrite"]).unwrap();
+            match root.command {
+                Cmd::Clone(a) => assert!(a.update_existing),
+                Cmd::Import(a) => assert!(a.update_existing),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Bug this prevents: an import that writes the first rows of a file and then stops on a
+    /// typo. The file is parsed whole before the runtime exists.
+    #[test]
+    fn nothing_is_written_when_the_file_has_a_bad_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.txt");
+        std::fs::write(&path, "#e11d21 bug\n#zzzzzz broken\n").unwrap();
+        let fake = Arc::new(FakeTransport::new());
+        let argv = ["label", "import", path.to_str().unwrap()];
+        let (result, _) = crate::cmd::support::testing::run_captured(
+            &argv,
+            fake.clone(),
+            crate::cmd::support::testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert!(e.to_string().starts_with("line 2: "), "{e}");
+        assert_eq!(fake.call_count(), 0);
     }
 
     #[test]
@@ -849,6 +1152,7 @@ mod output_contract {
         let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/labels/4", Canned::json(200, BUG));
         let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/labels/5", Canned::json(200, BUG));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/labels/4", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/labels/5", t::empty());
         let fake = t::on(
             fake,
             "GET",
@@ -861,7 +1165,12 @@ mod output_contract {
         );
         let fake = t::on(fake, "GET", "/api/v1/repos/other/none/labels", t::one_page("[]"));
 
-        let runs: [&[&str]; 30] = [
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("labels.txt");
+        std::fs::write(&file, "#e11d21 bug ;Something is broken\n#00ff00 feature\n")
+            .expect("a label file");
+        let file = file.display().to_string();
+        let runs: [&[&str]; 39] = [
             &["label", "list"],
             &["label", "list", "--json", "name,color"],
             &["label", "list", "--jq", ".[].name"],
@@ -872,9 +1181,9 @@ mod output_contract {
             &["label", "list", "--include-org", "--json", "name"],
             &["label", "list", "--org", "acme"],
             &["label", "list", "--org", "acme", "--jq", ".[].name"],
-            &["label", "create", "bug", "-c", "e11d21"],
-            &["label", "create", "bug", "--json", "id,name"],
-            &["label", "create", "bug", "--jq", ".color"],
+            &["label", "create", "triage", "-c", "e11d21"],
+            &["label", "create", "triage", "--json", "id,name"],
+            &["label", "create", "triage", "--jq", ".color"],
             &["label", "create", "bug", "--org", "acme"],
             &["label", "edit", "bug", "-d", "Something is broken"],
             &["label", "edit", "bug", "-d", "Something is broken", "--json", "description"],
@@ -892,7 +1201,17 @@ mod output_contract {
             &["label", "clone", "other/src", "--overwrite"],
             &["label", "clone", "other/src", "--overwrite", "--json", "name"],
             &["label", "list", "-L", "1"],
+            &["label", "list", "-S", "BROKEN"],
+            &["label", "list", "--sort", "name", "--order", "desc", "--json", "name"],
+            &["label", "list", "-S", "nothing-matches"],
+            &["label", "export"],
+            &["label", "export", "--json", "name,color"],
+            &["label", "import", &file],
+            &["label", "import", &file, "--update-existing", "--json", "name"],
+            &["label", "delete", "bug", "docs", "--yes"],
+            &["label", "delete", "bug", "docs", "--yes", "--json", "name"],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let report = t::output_report(&runs, &Arc::new(fake), t::checkout);
+        insta::assert_snapshot!(report.replace(&file, "[labels.txt]"));
     }
 }
