@@ -59,8 +59,11 @@ impl HostKey {
     /// full URL.
     pub fn parse(input: &str) -> Result<Self> {
         let t = input.trim();
+        // Quoted masked: a host typed as a URL may carry a password, and a malformed one is
+        // exactly the case that is quoted back.
         let bad = |why: &str| {
-            Error::new(ErrorKind::Usage(format!("{input:?} is not a usable host: {why}")))
+            let shown = crate::http::redact::typed(input);
+            Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}")))
         };
 
         let rest = t.split_once("://").map_or(t, |(_scheme, r)| r);
@@ -912,6 +915,16 @@ mod tests {
         assert!(HostKey::parse("").is_err());
         assert!(HostKey::parse("host:notaport").is_err());
         assert!(HostKey::parse("host name").is_err());
+    }
+
+    /// Bug this prevents: a host that does not parse quoted back with the password typed in it.
+    #[test]
+    fn a_refused_host_is_quoted_without_its_credentials() {
+        for typed in ["https://user:hunter2-in-the-host@", "user:hunter2-in-the-host@:99999"] {
+            let e = HostKey::parse(typed).expect_err(typed).to_string();
+            assert!(!e.contains("hunter2"), "{e}");
+            assert!(e.contains("<redacted>@"), "{e}");
+        }
     }
 
     #[test]

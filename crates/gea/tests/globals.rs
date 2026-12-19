@@ -567,7 +567,6 @@ fn a_mistyped_field_fails_with_and_without_a_dry_run() {
 #[test]
 fn a_password_in_a_url_never_comes_back_in_a_refusal() {
     const SECRET: &str = "hunter2-in-the-url";
-    let dir = tmp();
     let other = format!("https://user:{SECRET}@other.example");
     let here = format!("https://user:{SECRET}@127.0.0.1:9");
     let relative = format!("//user:{SECRET}@other.example");
@@ -627,8 +626,72 @@ fn a_password_in_a_url_never_comes_back_in_a_refusal() {
     ]
     .into_iter()
     .collect();
+    no_fragment_comes_back(&cases, &[SECRET]);
+}
+
+/// Bug this prevents: a host that does not parse (no host after the credentials, a port that is
+/// no number) quoted back whole, password and all, in the refusal of it. A host is typed in
+/// `--host` (globally, and to `auth login` and `config`), in `$GEA_HOST`, and as the host of a
+/// `-R` repository.
+#[test]
+fn a_password_in_a_malformed_host_never_comes_back() {
+    const SECRET: &str = "hunter2-in-the-host";
+    let hosts = [
+        format!("https://user:{SECRET}@"),
+        format!("user:{SECRET}@:99999"),
+        format!("https://user:{SECRET}@h:notaport/"),
+    ];
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for host in &hosts {
+        cases.push(vec![
+            "issue".into(),
+            "list".into(),
+            "-R".into(),
+            "o/r".into(),
+            "--host".into(),
+            host.clone(),
+        ]);
+        cases.push(vec![
+            "auth".into(),
+            "login".into(),
+            "--host".into(),
+            host.clone(),
+            "--with-token".into(),
+        ]);
+        cases.push(vec![
+            "config".into(),
+            "get".into(),
+            "pager".into(),
+            "--host".into(),
+            host.clone(),
+        ]);
+        cases.push(vec!["issue".into(), "list".into(), "-R".into(), format!("{host}/o/r")]);
+    }
+    no_fragment_comes_back(&cases, &[SECRET]);
+    // `$GEA_HOST`, which no flag overrides here.
+    for host in &hosts {
+        let out = cmd(tmp().path())
+            .env("GEA_HOST", host)
+            .env("GEA_TOKEN", "t")
+            .args(["issue", "list", "-R", "o/r"])
+            .output()
+            .expect("runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "{host}: {said}");
+        assert!(!said.contains(SECRET), "{host}: {said}");
+    }
+}
+
+/// Runs each of `cases` in text and JSON error formats; none may succeed, and none may print any
+/// of `fragments`.
+fn no_fragment_comes_back(cases: &[Vec<String>], fragments: &[&str]) {
+    let dir = tmp();
     let mut leaked = Vec::new();
-    for argv in &cases {
+    for argv in cases {
         for format in ["text", "json"] {
             let out = cmd(dir.path())
                 .current_dir(dir.path())
@@ -644,8 +707,8 @@ fn a_password_in_a_url_never_comes_back_in_a_refusal() {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(!out.status.success(), "{format} {argv:?} succeeded:\n{said}");
-            if said.contains(SECRET) {
-                leaked.push(format!("{format} {argv:?}:\n{said}"));
+            if let Some(fragment) = fragments.iter().find(|f| said.contains(*f)) {
+                leaked.push(format!("{format} {argv:?} kept {fragment:?}:\n{said}"));
             }
         }
     }

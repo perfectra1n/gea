@@ -1239,7 +1239,8 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     let with_scheme =
         if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
     if authority_of(&with_scheme).is_empty() {
-        return Err(Error::new(ErrorKind::Usage(format!("{base:?} has no host"))));
+        let shown = redact::typed(base);
+        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} has no host"))));
     }
     let web = with_scheme
         .trim_end_matches('/')
