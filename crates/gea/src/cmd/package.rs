@@ -856,3 +856,88 @@ mod tests {
         assert_eq!(shell_word(""), "''");
     }
 }
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const PACKAGES: &str = r#"[
+      {"id":1,"name":"mycrate","version":"1.2.3","type":"cargo","created_at":null,
+       "html_url":"https://git.example.org/acme/-/packages/cargo/mycrate/1.2.3",
+       "repository":{"full_name":"acme/thing","name":"thing","id":9,"owner":{"login":"acme"}}},
+      {"id":2,"name":"web","version":"sha-abc","type":"container","created_at":null,
+       "html_url":"https://git.example.org/acme/-/packages/container/web/sha-abc",
+       "repository":null}
+    ]"#;
+    const ONE: &str = r#"{"id":1,"name":"mycrate","version":"1.2.3","type":"cargo",
+       "created_at":null,"html_url":"https://git.example.org/acme/-/packages/cargo/mycrate/1.2.3",
+       "owner":{"login":"acme"},"creator":{"login":"alice"},
+       "repository":{"full_name":"acme/thing","name":"thing","id":9,"owner":{"login":"acme"}}}"#;
+    const FILES: &str = r#"[{"id":1,"name":"mycrate-1.2.3.crate","size":20480,
+       "sha256":"0123456789abcdef0123456789abcdef","md5":"","sha1":"","sha512":""}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty lists, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        use gitea_core::http::transport::Canned;
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(PACKAGES));
+        let fake = t::on(fake, "GET", "/api/v1/packages/nobody", t::one_page("[]"));
+        let fake =
+            t::on(fake, "GET", "/api/v1/packages/acme/cargo/mycrate/1.2.3", Canned::json(200, ONE));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/packages/acme/cargo/mycrate/1.2.3/files",
+            Canned::json(200, FILES),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/packages/acme/cargo/empty/0.1.0",
+            Canned::json(200, r#"{"id":3,"name":"empty","version":"0.1.0","type":"cargo"}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/packages/acme/cargo/empty/0.1.0/files",
+            Canned::json(200, "[]"),
+        );
+        let view: &[&str] = &["mycrate", "1.2.3", "--owner", "acme", "--type", "cargo"];
+        let with = |verb: &'static str, extra: &[&'static str]| -> Vec<&'static str> {
+            let mut v = vec!["package", verb];
+            v.extend_from_slice(view);
+            v.extend_from_slice(extra);
+            v
+        };
+        let runs = [
+            vec!["package", "list", "acme"],
+            vec!["package", "list", "acme", "--json", "name,version"],
+            vec!["package", "list", "acme", "--jq", ".[].name"],
+            vec!["package", "list", "acme", "--json"],
+            vec!["package", "list", "nobody"],
+            vec!["package", "list", "nobody", "--json", "name"],
+            with("view", &[]),
+            with("view", &["--json", "name,type"]),
+            with("view", &["--jq", ".html_url"]),
+            with("view", &["--json"]),
+            with("files", &[]),
+            with("files", &["--json", "name,size"]),
+            with("files", &["--jq", ".[].sha256"]),
+            with("files", &["--json"]),
+            vec!["package", "files", "empty", "0.1.0", "--owner", "acme", "--type", "cargo"],
+            vec![
+                "package", "files", "empty", "0.1.0", "--owner", "acme", "--type", "cargo",
+                "--json", "name",
+            ],
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        insta::assert_snapshot!(t::output_report(
+            &runs,
+            &Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo
+        ));
+    }
+}

@@ -510,3 +510,57 @@ mod tests {
         assert_ne!(elapsed(&w), w.duration);
     }
 }
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const RUNNING: &str = r#"[{"issue_index":42,"issue_title":"Make it faster",
+      "repo_name":"proj","repo_owner_name":"them","seconds":5100,"duration":"1h25m0s",
+      "created":null}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and nothing running, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let running =
+            t::on(t::transport(), "GET", "/api/v1/user/stopwatches", t::one_page(RUNNING));
+        let running =
+            t::on(running, "POST", "/api/v1/repos/them/proj/issues/42/stopwatch/stop", t::empty());
+        let running = t::on(
+            running,
+            "DELETE",
+            "/api/v1/repos/them/proj/issues/42/stopwatch/delete",
+            t::empty(),
+        );
+        let idle = t::on(t::transport(), "GET", "/api/v1/user/stopwatches", t::one_page("[]"));
+        let git = gitea_core::context::git::FakeGit::not_a_repo;
+        let mut report = t::output_report(
+            &[
+                &["stopwatch", "status"],
+                &["stopwatch", "status", "--json", "issue_index,seconds"],
+                &["stopwatch", "status", "--jq", ".seconds"],
+                &["stopwatch", "status", "--json"],
+                &["stopwatch", "start", "42", "-R", "them/proj"],
+                &["stopwatch", "start", "42", "-R", "them/proj", "--json", "seconds"],
+                &["stopwatch", "stop"],
+                &["stopwatch", "stop", "--json", "issue_index"],
+                &["stopwatch", "cancel", "--yes", "--jq", ".duration"],
+            ],
+            &Arc::new(running),
+            git,
+        );
+        report.push_str(&t::output_report(
+            &[
+                &["stopwatch", "status"],
+                &["stopwatch", "status", "--json", "seconds"],
+                &["stopwatch", "status", "--jq", "length"],
+            ],
+            &Arc::new(idle),
+            git,
+        ));
+        insta::assert_snapshot!(report);
+    }
+}
