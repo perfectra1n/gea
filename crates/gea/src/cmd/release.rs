@@ -1115,6 +1115,33 @@ mod tests {
         insta::assert_snapshot!("view_human", text(&buf));
     }
 
+    /// The list on a terminal: padded columns and the counted banner.
+    #[tokio::test]
+    async fn list_renders_a_table_with_a_banner_on_a_terminal() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":50}"#),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases",
+                    Vec::from([
+                        Canned::json(200, format!("[{RELEASE}]")),
+                        Canned::json(200, "[]".to_owned()),
+                    ]),
+                ),
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake, &buf, &globals, Term::tty(80));
+        let args = ListArgs { limit: None, draft: None, prerelease: None };
+        list(&cx, &globals, &args).await.unwrap();
+        insta::assert_snapshot!("list_human", text(&buf));
+    }
+
     /// Bug this prevents: a missing tag reported without its request. Re-pointing the 404 at
     /// the release the user named rebuilt the error from scratch, which dropped the `request:`
     /// line and the status along with the classifier's work.
@@ -1448,5 +1475,139 @@ mod tests {
         };
         assert_eq!(edit(&cx, &args).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const RELEASE: &str = r#"{
+        "id": 3, "tag_name": "v1.0.0", "name": "First", "draft": false, "prerelease": false,
+        "body": "notes here", "html_url": "https://forge.test/o/r/releases/tag/v1.0.0",
+        "author": {"login": "alice"},
+        "assets": [
+            {"id": 11, "name": "gea-x86_64.tar.gz", "size": 2048, "download_count": 7,
+             "browser_download_url": "https://forge.test/o/r/releases/download/v1.0.0/gea-x86_64.tar.gz"},
+            {"id": 12, "name": "checksums.txt", "size": 64, "download_count": 1,
+             "browser_download_url": "https://forge.test/o/r/releases/download/v1.0.0/checksums.txt"}
+        ]
+    }"#;
+    const BARE: &str = r#"{"id": 4, "tag_name": "v0.1.0", "name": "", "draft": true,
+        "prerelease": false, "body": "", "html_url": "https://forge.test/o/r/releases/tag/v0.1.0",
+        "assets": []}"#;
+    const ASSET: &str = r#"{"id": 13, "name": "notes.txt", "size": 5, "download_count": 0,
+        "browser_download_url": "https://forge.test/o/r/releases/download/v1.0.0/notes.txt"}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/releases",
+            t::one_page(&format!("[{RELEASE},{BARE}]")),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/releases", t::one_page("[]"));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/releases/tags/v1.0.0",
+            Canned::json(200, RELEASE),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/releases/tags/v0.1.0", Canned::json(200, BARE));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/releases/3", Canned::json(200, RELEASE));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/releases", Canned::json(201, RELEASE));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/releases/3", Canned::json(200, RELEASE));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3/assets/12", t::empty());
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/releases/3/assets", Canned::json(201, ASSET));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/../../o/r/releases/download/v1.0.0/gea-x86_64.tar.gz",
+            Canned::bytes(200, "application/octet-stream", "TARBALL"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/../../o/r/releases/download/v1.0.0/checksums.txt",
+            Canned::bytes(200, "text/plain", "deadbeef\n"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/archive/v1.0.0.tar.gz",
+            Canned::bytes(200, "text/plain", "ARCHIVE\n"),
+        );
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let root = dir.path().display().to_string();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "notes").expect("an asset to upload");
+        let file = file.display().to_string();
+        let (all, one, both) =
+            (format!("{root}/all"), format!("{root}/one"), format!("{root}/both"));
+
+        let runs: Vec<Vec<&str>> = vec![
+            vec!["release", "list"],
+            vec!["release", "list", "--json", "tag_name,draft"],
+            vec!["release", "list", "--jq", ".[].tag_name"],
+            vec!["release", "list", "--json"],
+            vec!["release", "list", "-R", "o/empty"],
+            vec!["release", "list", "-R", "o/empty", "--json", "id"],
+            vec!["release", "view", "v1.0.0"],
+            vec!["release", "view", "v0.1.0"],
+            vec!["release", "view", "v1.0.0", "--json", "tag_name,name"],
+            vec!["release", "view", "v1.0.0", "--jq", ".assets[].name"],
+            vec!["release", "view", "v1.0.0", "--json"],
+            vec!["release", "create", "v1.0.0", "-n", "notes here"],
+            vec!["release", "create", "v1.0.0", "-n", "notes here", "--json", "id,tag_name"],
+            vec!["release", "create", "v1.0.0", "-n", "notes here", "--jq", ".assets | length"],
+            vec!["release", "create", "v1.0.0", &file],
+            vec!["release", "edit", "v1.0.0", "--title", "First"],
+            vec!["release", "edit", "v1.0.0", "--title", "First", "--json", "name"],
+            vec!["release", "edit", "v1.0.0", "--title", "First", "--jq", ".html_url"],
+            vec!["release", "delete", "v1.0.0", "--yes"],
+            vec!["release", "delete", "v1.0.0", "--yes", "--json", "tag_name"],
+            vec!["release", "delete", "v1.0.0", "--yes", "--jq", ".id"],
+            vec!["release", "delete-asset", "v1.0.0", "checksums.txt", "--yes"],
+            vec![
+                "release",
+                "delete-asset",
+                "v1.0.0",
+                "checksums.txt",
+                "--yes",
+                "--json",
+                "id,name",
+            ],
+            vec!["release", "delete-asset", "v1.0.0", "checksums.txt", "--yes", "--jq", ".size"],
+            vec!["release", "delete-asset", "v1.0.0", "checksums.txt", "--json"],
+            vec!["release", "upload", "v1.0.0", &file],
+            vec!["release", "upload", "v1.0.0", &file, "--json", "name,size"],
+            vec!["release", "upload", "v1.0.0", &file, "--jq", ".[].name"],
+            vec!["release", "upload", "v1.0.0", &file, "--json"],
+            vec!["release", "download", "v1.0.0", "-D", &all],
+            vec!["release", "download", "v1.0.0", "-D", &one, "-p", "*.txt", "--json", "id"],
+            vec!["release", "download", "v1.0.0", "-D", &all, "--skip-existing"],
+            vec!["release", "download", "v1.0.0", "-D", &both, "--jq", "."],
+            vec!["release", "download", "v0.1.0"],
+            vec!["release", "download", "v1.0.0", "-A", "tar.gz", "-O", "-"],
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        let report = t::output_report(&runs, &Arc::new(fake), t::checkout);
+        insta::assert_snapshot!(report.replace(&root, "[tmp]"));
     }
 }
