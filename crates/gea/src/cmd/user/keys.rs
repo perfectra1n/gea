@@ -1,0 +1,366 @@
+//! `gea user ssh-key view`, `gea user gpg-key view|token|verify`.
+//!
+//! # Proving a GPG key is yours
+//!
+//! Gitea marks a GPG key verified once you sign a token it hands out with that key. That is three
+//! steps with `gpg` in the middle, and one pipe:
+//!
+//! ```text
+//! gea user gpg-key token | gpg -a --default-key KEY-ID --detach-sig | gea user gpg-key verify KEY-ID -
+//! ```
+//!
+//! `verify` builds its own request: the generated `verify_gpg_key()` sends no body, because
+//! Gitea's specification declares none, but the handler reads `key_id` and `armored_signature`
+//! from a JSON body.
+
+use std::fmt;
+use std::str::FromStr;
+
+use clap::Args as ClapArgs;
+use futures::TryStreamExt;
+use gitea_client::{Api, query};
+use gitea_core::error::Result;
+use gitea_core::http::Request;
+use gitea_model::{GpgKey, PublicKey};
+
+use crate::args::Refusal;
+use crate::cmd::support::render::{Blank, YesNo};
+use crate::cmd::support::resolve::{Matching, Noun, pick};
+use crate::cmd::support::{self, Emit, FileArg, Shape, shell_quote};
+
+/// A key as typed: its numeric id, as `list` prints it, or its name (an SSH key's title, a GPG
+/// key's key id). All digits is an id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRef {
+    Id(i64),
+    Name(String),
+}
+
+impl FromStr for KeyRef {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        if s.is_empty() {
+            return Err(Refusal::new("a key is named by its id or its title, not an empty value"));
+        }
+        Ok(match s.parse::<i64>() {
+            Ok(id) if s.bytes().all(|b| b.is_ascii_digit()) => Self::Id(id),
+            Ok(_) | Err(_) => Self::Name(s.to_owned()),
+        })
+    }
+}
+
+impl fmt::Display for KeyRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(id) => write!(f, "{id}"),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+/// A GPG key id as `gpg --list-keys --keyid-format long` prints it: 16 hex digits (or the short
+/// 8), stored upper-case as Gitea reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpgKeyId(String);
+
+impl GpgKeyId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for GpgKeyId {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
+        let hex = s.strip_prefix("0x").unwrap_or(s);
+        if matches!(hex.len(), 8 | 16) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(Self(hex.to_ascii_uppercase()))
+        } else {
+            Err(Refusal::new(format!(
+                "{s:?} is not a GPG key id; give the 16 hex digits `gpg --list-keys --keyid-format \
+                 long` prints"
+            )))
+        }
+    }
+}
+
+impl fmt::Display for GpgKeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct KeyViewArgs {
+    /// The key's id, as `list` prints it, or its title
+    #[arg(value_name = "ID | TITLE")]
+    pub key: KeyRef,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct GpgViewArgs {
+    /// The key's id, as `list` prints it, or its GPG key id
+    #[arg(value_name = "ID | KEY-ID")]
+    pub key: KeyRef,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct GpgVerifyArgs {
+    /// The GPG key id (16 hex digits), as `gpg --list-keys --keyid-format long` shows it
+    #[arg(value_name = "KEY-ID")]
+    pub key_id: GpgKeyId,
+    /// The armoured signature of `gea user gpg-key token`'s output; `-` (or a pipe) reads stdin
+    #[arg(value_name = "SIGNATURE-FILE")]
+    pub signature: Option<FileArg>,
+}
+
+/// SSH key titles, as resolution messages say them.
+const SSH_KEY: Noun = Noun { one: "SSH key", many: "SSH keys", called: "titled", keys: "titles" };
+/// GPG keys, which have no title: they are called by their key id.
+const GPG_KEY: Noun =
+    Noun { one: "GPG key", many: "GPG keys", called: "with key id", keys: "key ids" };
+
+/// Your SSH keys, from `/user/keys`.
+async fn my_ssh_keys(api: &Api) -> Result<Vec<PublicKey>> {
+    api.user().current_list_keys(&query::UserCurrentListKeysQuery::default()).try_collect().await
+}
+
+/// Your GPG keys, from `/user/gpg_keys`.
+async fn my_gpg_keys(api: &Api) -> Result<Vec<GpgKey>> {
+    api.user()
+        .current_list_gpg_keys(&query::UserCurrentListGpgKeysQuery::default())
+        .try_collect()
+        .await
+}
+
+/// Which of your keys a lookup is among: the words its refusal uses, and the command that lists
+/// them.
+struct Keys {
+    noun: Noun,
+    list: &'static str,
+}
+
+const SSH_KEYS: Keys = Keys { noun: SSH_KEY, list: "gea user ssh-key list" };
+const GPG_KEYS: Keys = Keys { noun: GPG_KEY, list: "gea user gpg-key list" };
+
+/// The one item `key` names in `items`: by id, or by name under the name-matching rule (case
+/// ignored, an exact match wins).
+fn find<'a, T>(
+    items: &'a [T],
+    key: &KeyRef,
+    keys: &Keys,
+    id_of: impl Fn(&T) -> i64,
+    name_of: impl Fn(&T) -> &str,
+) -> Result<&'a T> {
+    let noun = keys.noun;
+    match key {
+        KeyRef::Id(id) => items.iter().find(|k| id_of(k) == *id).ok_or_else(|| {
+            support::usage(format!(
+                "you have no {} with id {id}; list yours with `{}`",
+                noun.one, keys.list
+            ))
+        }),
+        KeyRef::Name(name) => pick(items, name, &name_of, Matching::IgnoreCase)
+            .map_err(|miss| miss.into_error(noun, name, &"your account", |k| id_of(k).to_string())),
+    }
+}
+
+pub async fn ssh_view(emit: &mut Emit, api: &Api, args: &KeyViewArgs) -> Result<()> {
+    let keys = my_ssh_keys(api).await?;
+    let key = find(&keys, &args.key, &SSH_KEYS, |k| k.id.get(), |k| k.title.as_str())?;
+    emit.detail(
+        support::to_value(key)?,
+        vec![
+            ("id".to_owned(), key.id.to_string()),
+            ("title".to_owned(), key.title.clone()),
+            ("type".to_owned(), key.key.split_whitespace().next().unwrap_or_default().to_owned()),
+            ("fingerprint".to_owned(), key.fingerprint.clone()),
+            (
+                "read only".to_owned(),
+                support::render::yes_no(key.read_only, YesNo::YesNo).to_owned(),
+            ),
+            ("added".to_owned(), support::render::ago(key.created_at.as_ref(), Blank::Empty)),
+            ("key".to_owned(), key.key.clone()),
+        ],
+    )
+}
+
+pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs) -> Result<()> {
+    let keys = my_gpg_keys(api).await?;
+    let key = find(&keys, &args.key, &GPG_KEYS, |k| k.id, |k| k.key_id.as_str())?;
+    let emails: Vec<String> = key
+        .emails
+        .iter()
+        .map(|e| if e.verified { e.email.clone() } else { format!("{} (unverified)", e.email) })
+        .collect();
+    emit.detail(
+        support::to_value(key)?,
+        vec![
+            ("id".to_owned(), key.id.to_string()),
+            ("key id".to_owned(), key.key_id.clone()),
+            ("emails".to_owned(), emails.join(", ")),
+            ("verified".to_owned(), support::render::yes_no(key.verified, YesNo::YesNo).to_owned()),
+            ("can sign".to_owned(), support::render::yes_no(key.can_sign, YesNo::YesNo).to_owned()),
+            ("added".to_owned(), support::render::ago(key.created_at.as_ref(), Blank::Empty)),
+            ("expires".to_owned(), support::render::ago(key.expires_at.as_ref(), Blank::Empty)),
+        ],
+    )
+}
+
+/// The token to sign, alone on stdout so it can be piped straight into `gpg`.
+pub async fn gpg_token(emit: &mut Emit, api: &Api) -> Result<()> {
+    let token = api.user().get_verification_token().await?;
+    emit.line(token.trim())
+}
+
+/// The body of `POST /user/gpg_key_verify`, which the specification does not declare.
+#[derive(Debug, serde::Serialize)]
+struct VerifyGpgKey<'a> {
+    key_id: &'a str,
+    armored_signature: &'a str,
+}
+
+/// The armour every detached signature `gpg -a` writes starts with.
+const ARMOR: &str = "-----BEGIN PGP SIGNATURE-----";
+
+pub async fn gpg_verify(emit: &mut Emit, api: &Api, args: &GpgVerifyArgs) -> Result<()> {
+    let signature = read_signature(args)?;
+    let body = VerifyGpgKey { key_id: args.key_id.as_str(), armored_signature: &signature };
+    let req = Request::post("/user/gpg_key_verify").scope("write:user").json_body(&body)?;
+    let key: GpgKey = api.client().json(req).await?;
+    emit.done(&format!("verified GPG key {} (id {})", key.key_id, key.id));
+    emit.detail(
+        support::to_value(&key)?,
+        vec![
+            ("id".to_owned(), key.id.to_string()),
+            ("key id".to_owned(), key.key_id.clone()),
+            ("verified".to_owned(), support::render::yes_no(key.verified, YesNo::YesNo).to_owned()),
+        ],
+    )
+}
+
+/// The signature from its file, `-`, or a pipe; refused before any request when it is not an
+/// armoured signature, and, with nothing to read, refused with the recipe that makes one.
+fn read_signature(args: &GpgVerifyArgs) -> Result<String> {
+    let signature = match &args.signature {
+        Some(file) => support::value_file::read_value("SIGNATURE-FILE", file, Shape::Verbatim)?,
+        None => support::value_file::read_piped(&recipe(&args.key_id), Shape::Verbatim)?,
+    };
+    if signature.contains(ARMOR) {
+        Ok(signature)
+    } else {
+        Err(support::usage(format!(
+            "that is not an armoured signature (no {ARMOR} line); {}",
+            recipe(&args.key_id)
+        )))
+    }
+}
+
+/// How to make and send the signature, as one pipe.
+fn recipe(key_id: &GpgKeyId) -> String {
+    let id = shell_quote(key_id.as_str());
+    format!(
+        "sign the token and pipe the signature in: `gea user gpg-key token | gpg -a --default-key \
+         {id} --detach-sig | gea user gpg-key verify {id} -`"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use super::*;
+    use crate::cmd::support::testing as t;
+
+    const SSH: &str = r#"[{"id":4,"title":"laptop","key":"ssh-ed25519 AAAA a@b","fingerprint":"SHA256:l"},
+                          {"id":9,"title":"desk","key":"ssh-ed25519 BBBB a@c","fingerprint":"SHA256:d"}]"#;
+
+    #[test]
+    fn a_key_is_an_id_when_all_digits_and_a_name_otherwise() {
+        assert_eq!("42".parse::<KeyRef>().unwrap(), KeyRef::Id(42));
+        assert_eq!("laptop".parse::<KeyRef>().unwrap(), KeyRef::Name("laptop".into()));
+        assert_eq!("-3".parse::<KeyRef>().unwrap(), KeyRef::Name("-3".into()));
+        assert!("".parse::<KeyRef>().is_err());
+        assert_eq!("0xabcdef0123456789".parse::<GpgKeyId>().unwrap().as_str(), "ABCDEF0123456789");
+        assert!("abc".parse::<GpgKeyId>().is_err());
+    }
+
+    #[test]
+    fn view_by_title_and_by_id() {
+        let fake = Arc::new(t::on(t::transport(), "GET", "/api/v1/user/keys", t::one_page(SSH)));
+        for key in ["9", "desk", "DESK"] {
+            let (result, out) = t::run_captured(
+                &["user", "ssh-key", "view", key, "--json", "id,title"],
+                Arc::clone(&fake),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+                serde_json::json!({"id": 9, "title": "desk"}),
+                "{key}"
+            );
+        }
+        let (result, _) =
+            t::run_captured(&["user", "ssh-key", "view", "nope"], Arc::clone(&fake), t::checkout);
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("desk, laptop"), "{e}");
+    }
+
+    /// The body Gitea's handler reads, which the specification does not declare.
+    #[test]
+    fn verify_posts_key_id_and_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sig.asc");
+        let sig = "-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n";
+        std::fs::write(&path, sig).unwrap();
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "POST",
+            "/api/v1/user/gpg_key_verify",
+            Canned::json(200, r#"{"id":3,"key_id":"ABCDEF0123456789","verified":true}"#),
+        ));
+        let file = path.display().to_string();
+        let (result, _) = t::run_captured(
+            &["user", "gpg-key", "verify", "abcdef0123456789", &file],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::body(&fake, "POST", "/api/v1/user/gpg_key_verify"),
+            serde_json::json!({"key_id": "ABCDEF0123456789", "armored_signature": sig})
+        );
+    }
+
+    #[test]
+    fn a_non_armored_signature_is_refused_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sig.txt");
+        std::fs::write(&path, "not a signature\n").unwrap();
+        let fake = Arc::new(t::transport());
+        let file = path.display().to_string();
+        let (result, _) = t::run_captured(
+            &["user", "gpg-key", "verify", "ABCDEF0123456789", &file],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("gea user gpg-key token | gpg -a"), "{e}");
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    /// With nothing piped and no file, the refusal is the recipe, never a wait on a terminal.
+    #[test]
+    fn verify_without_a_signature_prints_the_recipe() {
+        let id: GpgKeyId = "ABCDEF0123456789".parse().unwrap();
+        let r = recipe(&id);
+        assert!(r.contains("--default-key ABCDEF0123456789"), "{r}");
+        assert!(r.contains("gea user gpg-key verify ABCDEF0123456789 -"), "{r}");
+    }
+}
