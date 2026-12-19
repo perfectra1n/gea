@@ -66,13 +66,13 @@ The same value in both lists (`--add-label bug --remove-label bug`) is a usage e
 
 ## Global behaviours every command inherits
 
-Five global flags change what a command does without the command asking for them. Each has **one typed entry point**, and a command uses that entry point or nothing at all; reaching around it is how a flag ends up honoured by forty commands and silently ignored by the forty-first.
+Several global flags change what a command does without the command asking for them. Each has **one typed entry point**, and a command uses that entry point or nothing at all; reaching around it is how a flag ends up honoured by forty commands and silently ignored by the forty-first.
 
 | Behaviour | What a new command does | Enforced by |
 | --- | --- | --- |
 | `--dry-run` | **Nothing**, if every change it makes is an API request through `Runtime` (or `runtime::client_builder`) or a `git` command through `rt.git()` / `rt.git_in(dir)`. Both seams withhold writes and the command stops at its first one. | `cmd/dry_run_tests`: every porcelain leaf must be a write with a `Case`, listed in `cmd::policy::READ_ONLY`, or refused |
 | `--csv` | **Nothing**, if its JSON output goes through the shared triad (`support::machine::Triad`, `Emit`, `listing`). CSV is an encoding of the `--json` pipeline over the same field table. | `tests/globals.rs`, `output::csv` |
-| `--page` | A list drains through `support::page::Window` and is added to `cmd::policy::PAGED`. | `cmd::policy::check` refuses `--page` on every other leaf |
+| `--limit`, `--paginate`, `--page` | A list fetches through `support::fetch` (an `ItemStream` plus its `_page` twin, asked for the banner's total only when the list came back full) or drains through `support::Window`; a route that wraps its pages in an object (`{data}`, `{total_count, …}`) goes through `support::pages`. All three honour `-L`/`--limit` and `--paginate`. A list that takes `--page` is added to `cmd::policy::PAGED`. | `cmd::policy::check` refuses `--page` on every other leaf |
 | `--no-input` | Ask whether it may prompt through `support::can_prompt(rt)` / `support::may_prompt()` (both go through `interact::prompting`, which returns a typed `Prompting` with the reason). Never test a TTY yourself. | `interact::prompting`; an explicit `--editor` is refused by `cmd::policy` |
 | `GEA_ERROR_FORMAT` | **Nothing**: return a `gitea_core::Error`. `exit::report` writes it as text or as one JSON line. | `exit::ErrorFormat` |
 

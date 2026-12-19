@@ -198,7 +198,7 @@ async fn list(
 ) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let files = discover(api, &slug, args.git_ref.as_deref()).await?;
-    let limit = support::limit(None, globals);
+    let limit = support::Window::new(None, globals).cap();
 
     // `take(limit)` before any fetching, so `--limit` still caps the number of requests rather
     // than only the number of rows printed.

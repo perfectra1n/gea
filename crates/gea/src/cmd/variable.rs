@@ -15,7 +15,6 @@
 //!   GET and removes an error nobody can act on.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
@@ -119,23 +118,19 @@ async fn list(
     args: &ListArgs,
 ) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let vars: Vec<ActionVariable> = match &scope {
         Scope::Repo(slug) => {
             let q = query::GetRepoVariablesListQuery::default();
-            api.repo()
-                .get_repo_variables_list(&slug.owner, &slug.name, &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.repo().get_repo_variables_list(&slug.owner, &slug.name, &q)).await?
         }
         Scope::Org(org) => {
             let q = query::GetOrgVariablesListQuery::default();
-            api.org().get_org_variables_list(org, &q).take(limit).try_collect().await?
+            window.drain(api.org().get_org_variables_list(org, &q)).await?
         }
         Scope::User => {
             let q = query::GetUserVariablesListQuery::default();
-            api.user().get_user_variables_list(&q).take(limit).try_collect().await?
+            window.drain(api.user().get_user_variables_list(&q)).await?
         }
     };
 
