@@ -21,7 +21,7 @@ pub struct ListArgs {
     /// Maximum number of threads (default 30). The long form is the global `--limit`
     #[arg(short = 'L', value_name = "N")]
     pub limit: Option<usize>,
-    /// Mark everything that was listed as read, once it has been printed
+    /// Mark the unread threads that were listed as read, once printed; pinned ones stay pinned
     #[arg(long = "mark-read")]
     pub mark_read: bool,
 }
@@ -55,7 +55,7 @@ pub(super) async fn list(
     emit.list_value(
         support::to_value(&threads)?,
         threads.len(),
-        Shown::truncated("notifications"),
+        Shown::truncated("notifications").paged(window),
         |t| {
             t.headers(HEADERS);
             for n in &threads {
@@ -78,9 +78,28 @@ pub(super) async fn list(
         // whichever request *finished* first, which is nondeterministic run to run. `buffered`
         // yields in input order, so the reported failure is the first listed thread that refused —
         // the same one the sequential loop reported.
-        mark_each(api, threads.iter().map(|n| NotificationId::new(n.id)), ThreadState::Read)
-            .await?;
-        support::note(rt.term(), &format!("marked {} read", super::count(threads.len())));
+        //
+        // Unread ones only: `to-status=read` replaces a pinned status, so marking every listed
+        // thread (under `-a` or `-s pinned`) would unpin the threads the user kept, which
+        // `view --mark-read` never does either.
+        let unread: Vec<NotificationId> = threads
+            .iter()
+            .filter(|n| ThreadState::from(*n) == ThreadState::Unread)
+            .map(|n| NotificationId::new(n.id))
+            .collect();
+        mark_each(api, unread.iter().copied(), ThreadState::Read).await?;
+        let kept = threads.len() - unread.len();
+        let note = match (unread.len(), kept) {
+            (_, 0) => format!("marked {} read", super::count(unread.len())),
+            (0, _) => {
+                "nothing unread to mark; read and pinned threads are left as they are".to_owned()
+            }
+            (marked, kept) => format!(
+                "marked {} read; {kept} already read or pinned left as they are",
+                super::count(marked)
+            ),
+        };
+        support::note(rt.term(), &note);
     }
     Ok(())
 }
@@ -160,12 +179,45 @@ mod tests {
         assert!(q.contains("all=true") && !q.contains("status-types"), "{q}");
     }
 
+    /// Bug this prevents: `-a --mark-read` sending `to-status=read` for a pinned thread, which
+    /// unpins it, and for one already read.
+    #[test]
+    fn mark_read_marks_only_the_unread_threads_listed() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on_fn(fake, "GET", "/api/v1/notifications", |c| {
+            t::paged(
+                c,
+                r#"[{"id":1,"unread":true},{"id":2,"unread":false,"pinned":true},
+                    {"id":3,"unread":false}]"#,
+            )
+        });
+        let fake = Arc::new(t::on_fn(fake, "PATCH", "/api/v1/notifications/threads/1", |_| {
+            Canned::json(205, r#"{"id":1}"#)
+        }));
+        t::run_captured(
+            &["notification", "list", "-a", "--mark-read"],
+            Arc::clone(&fake),
+            t::checkout,
+        )
+        .0
+        .unwrap();
+        let patched: Vec<String> =
+            fake.calls().iter().filter(|c| c.method == "PATCH").map(|c| c.path.clone()).collect();
+        assert_eq!(patched, ["/api/v1/notifications/threads/1"]);
+    }
+
     #[test]
     fn a_backwards_window_is_refused_before_any_request() {
         let fake = server();
-        let argv = ["notification", "watch", "--since", "2026-02-01", "--until", "2026-01-01"];
+        let argv = ["notification", "list", "--since", "2026-02-01", "--until", "2026-01-01"];
         let e = t::run_captured(&argv, Arc::clone(&fake), t::checkout).0.unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("swap them"), "{e}");
         assert!(fake.calls().is_empty());
     }
 
