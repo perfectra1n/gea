@@ -29,7 +29,10 @@ pub fn parse_dotenv(text: &str) -> Result<DotEnv, Refusal> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let line = line
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(line, str::trim_start);
         let refuse = |why: &str| Refusal::new(format!("line {}: {why}", n + 1));
         let Some((name, rest)) = line.split_once('=') else {
             return Err(refuse("expected NAME=value"));
@@ -75,8 +78,13 @@ fn value(rest: &str) -> Result<String, String> {
         }
         return Err("a double quote is not closed".to_owned());
     }
-    let bare = rest.split_once(" #").map_or(rest, |(v, _)| v);
-    Ok(bare.trim_end().to_owned())
+    // A comment starts at a `#` after whitespace (a space or a tab); one inside a word is the
+    // value's.
+    let comment = rest
+        .char_indices()
+        .find(|&(i, c)| c == '#' && rest[..i].ends_with(char::is_whitespace))
+        .map_or(rest.len(), |(i, _)| i);
+    Ok(rest[..comment].trim_end().to_owned())
 }
 
 /// After a closing quote only a comment may follow. The refusal never quotes the text: it is
@@ -104,6 +112,8 @@ export REGION = eu-west # where
 LITERAL='a \\n stays'
 DOUBLE=\"two\\nlines \\\"quoted\\\"\"
 EMPTY=
+export\tTABBED=eu-west\t# primary
+HASHED=a#b
 ";
         let DotEnv(pairs) = parse_dotenv(text).unwrap();
         let get = |k: &str| pairs.iter().find(|e| e.name == k).map(|e| e.value.as_str());
@@ -112,6 +122,8 @@ EMPTY=
         assert_eq!(get("LITERAL"), Some("a \\n stays"));
         assert_eq!(get("DOUBLE"), Some("two\nlines \"quoted\""));
         assert_eq!(get("EMPTY"), Some(""));
+        assert_eq!(get("TABBED"), Some("eu-west"));
+        assert_eq!(get("HASHED"), Some("a#b"));
         assert_eq!(pairs.iter().find(|e| e.name == "REGION").map(|e| e.line), Some(4));
 
         for (bad, line) in [
