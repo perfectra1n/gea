@@ -23,7 +23,7 @@ use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 use crate::args::YesArg;
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -87,32 +87,37 @@ pub struct DeleteArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::Get(a) => get(&rt, globals, &api, a).await,
-            Cmd::Set(a) => set(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, globals, &api, a).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::Get(a) => get(rt, emit, globals, &api, a).await,
+            Cmd::Set(a) => set(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete(rt, globals, &api, a).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("getRepoVariablesList"),
-        Cmd::Get(_) => Fields::Op("getRepoVariable"),
-        Cmd::Set(_) | Cmd::Delete(_) => {
-            Fields::Prose("this command reports what it changed on stderr and prints no document")
-        }
+        Cmd::List(_) => FieldTable::Op("getRepoVariablesList"),
+        Cmd::Get(_) => FieldTable::Op("getRepoVariable"),
+        Cmd::Set(_) | Cmd::Delete(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let limit = support::limit(None, globals);
     let vars: Vec<ActionVariable> = match &scope {
@@ -134,14 +139,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         }
     };
 
-    let listing = Listing {
-        fields: Fields::Op("getRepoVariablesList"),
-        value: support::to_value(&vars)?,
-        count: vars.len(),
-        total: None,
-        noun: "variables",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&vars)?, vars.len(), Shown::truncated("variables"), |t| {
         t.headers(["NAME", "VALUE"]);
         for v in &vars {
             t.row([v.name.clone(), v.data.clone()]);
@@ -149,15 +147,18 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     })
 }
 
-async fn get(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GetArgs) -> Result<()> {
+async fn get(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &GetArgs,
+) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let var = fetch(api, &scope, &args.name).await?;
     // Two columns rather than the bare value, because `--jq .data` (or `--json data`) is the
     // scriptable form and a human wants to see which name they asked for.
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("getRepoVariable"),
+    emit.detail(
         support::to_value(&var)?,
         vec![("name".to_owned(), var.name.clone()), ("value".to_owned(), var.data.clone())],
     )
@@ -451,22 +452,25 @@ mod tests {
                 GlobalOpts { json: Some("name,data".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("getRepoVariablesList"),
-                value: serde_json::to_value(&vars).unwrap(),
-                count: vars.len(),
-                total: None,
-                noun: "variables",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["NAME", "VALUE"]);
-                for v in &vars {
-                    t.row([v.name.clone(), v.data.clone()]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("getRepoVariablesList"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&vars).unwrap(),
+                        vars.len(),
+                        Shown::truncated("variables"),
+                        |t| {
+                            t.headers(["NAME", "VALUE"]);
+                            for v in &vars {
+                                t.row([v.name.clone(), v.data.clone()]);
+                            }
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
     }

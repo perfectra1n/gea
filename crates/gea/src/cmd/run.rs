@@ -79,7 +79,7 @@ use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, YesArg};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 
 /// How many job logs [`print_logs`] fetches at once.
 ///
@@ -90,10 +90,10 @@ pub(crate) const LOG_CONCURRENCY: usize = 6;
 
 /// The field tables `--json` validates against. Items, never the envelopes the list endpoints
 /// wrap them in, because what the commands print is the items.
-pub(crate) const RUN_FIELDS: Fields = Fields::Op("GetWorkflowRun");
-pub(crate) const JOB_FIELDS: Fields = Fields::Op("getWorkflowJob");
-const ARTIFACT_FIELDS: Fields = Fields::Op("getArtifact");
-const RUNNER_FIELDS: Fields = Fields::Op("getRepoRunner");
+pub(crate) const RUN_FIELDS: FieldTable = FieldTable::Op("GetWorkflowRun");
+pub(crate) const JOB_FIELDS: FieldTable = FieldTable::Op("getWorkflowJob");
+const ARTIFACT_FIELDS: FieldTable = FieldTable::Op("getArtifact");
+const RUNNER_FIELDS: FieldTable = FieldTable::Op("getRepoRunner");
 /// Why a log pump has no `--json` fields.
 pub(crate) const LOGS_ARE_TEXT: &str = "job logs are text, not a JSON document";
 
@@ -245,39 +245,38 @@ pub struct RunnersArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so `gea run list --json` needs no host, no token and no network.
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Rerun(a) => rerun(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, globals, &api, a).await,
-            Cmd::Logs(a) => logs(&rt, globals, &api, a).await,
-            Cmd::Watch(a) => watch(&rt, globals, &api, a).await,
-            Cmd::Jobs(a) => jobs(&rt, globals, &api, a).await,
-            Cmd::Artifacts(a) => artifacts(&rt, globals, &api, a).await,
-            Cmd::Runners(a) => runners(&rt, globals, &api, a).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
+            Cmd::Rerun(a) => rerun(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete(rt, globals, &api, a).await,
+            Cmd::Logs(a) => logs(rt, emit, globals, &api, a).await,
+            Cmd::Watch(a) => watch(rt, globals, &api, a).await,
+            Cmd::Jobs(a) => jobs(rt, emit, globals, &api, a).await,
+            Cmd::Artifacts(a) => artifacts(rt, emit, globals, &api, a).await,
+            Cmd::Runners(a) => runners(rt, emit, globals, &api, a).await,
         }
     })
 }
 
 /// Which generated field table `--json` validates against, per subcommand.
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => RUN_FIELDS,
         // `--log` turns the command into a text pump, and `--json` cannot apply to it.
-        Cmd::View(a) if a.log || a.log_failed => Fields::None(LOGS_ARE_TEXT),
+        Cmd::View(a) if a.log || a.log_failed => FieldTable::None(LOGS_ARE_TEXT),
         Cmd::View(_) => RUN_FIELDS,
         Cmd::Jobs(_) => JOB_FIELDS,
         Cmd::Artifacts(_) => ARTIFACT_FIELDS,
         Cmd::Runners(_) => RUNNER_FIELDS,
-        Cmd::Logs(_) => Fields::None(LOGS_ARE_TEXT),
+        Cmd::Logs(_) => FieldTable::None(LOGS_ARE_TEXT),
         Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
-            Fields::Prose("this command reports on stderr and prints no document")
+            FieldTable::Prose("this command reports on stderr and prints no document")
         }
     }
 }
@@ -301,7 +300,13 @@ pub(crate) fn int(id: i64) -> Result<i32> {
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let slug = slug(rt, globals)?;
     let limit = support::limit(None, globals);
     let response = fetch_runs(api, slug, args, limit).await?;
@@ -323,28 +328,26 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         );
     }
 
-    let listing = Listing {
-        fields: RUN_FIELDS,
-        value: support::to_value(&runs)?,
-        count: runs.len(),
-        total: Some(response.total_count),
-        noun: "runs",
-    };
-    emit::list(rt, globals, listing, |t| {
-        t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
-        for r in runs {
-            t.row([
-                color::autocolor(rt.term(), outcome(&r.status, &r.conclusion)),
-                r.display_title.clone(),
-                workflow_file(&r.path).to_owned(),
-                r.head_branch.clone(),
-                r.event.clone(),
-                r.id.to_string(),
-                r.run_number.to_string(),
-                support::ago(r.started_at.as_ref()),
-            ]);
-        }
-    })
+    emit.list_value(
+        support::to_value(&runs)?,
+        runs.len(),
+        Shown::truncated("runs").total(u64::try_from(response.total_count).ok()),
+        |t| {
+            t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
+            for r in runs {
+                t.row([
+                    color::autocolor(rt.term(), outcome(&r.status, &r.conclusion)),
+                    r.display_title.clone(),
+                    workflow_file(&r.path).to_owned(),
+                    r.head_branch.clone(),
+                    r.event.clone(),
+                    r.id.to_string(),
+                    r.run_number.to_string(),
+                    support::ago(r.started_at.as_ref()),
+                ]);
+            }
+        },
+    )
 }
 
 /// What to say when `--branch` matched nothing.
@@ -403,7 +406,13 @@ async fn fetch_runs(
 
 // ------------------------------------------------------------------------------------- view
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ViewArgs,
+) -> Result<()> {
     let here = here(rt, globals)?;
     let slug = &here.slug;
 
@@ -420,7 +429,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 
     if args.log || args.log_failed {
         let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-        print_logs(rt, globals, api, slug, run.id, &jobs, only, args.log_failed).await?;
+        print_logs(emit, api, slug, run.id, &jobs, only, args.log_failed).await?;
         return exit_status(args.exit_status, slug, &run, &jobs);
     }
 
@@ -454,7 +463,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         ));
     }
 
-    emit::detail(rt, globals, RUN_FIELDS, support::to_value(&run)?, rows)?;
+    emit.detail(support::to_value(&run)?, rows)?;
 
     // Only when something is actually stuck, because it costs requests.
     if jobs.iter().any(|j| j.run_status().is_queued()) {
@@ -643,11 +652,18 @@ fn delete_prompt(run: &ActionWorkflowRun, slug: &RepoSlug) -> String {
 
 // ------------------------------------------------------------------------------------- logs
 
-async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) -> Result<()> {
+async fn logs(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &LogsArgs,
+) -> Result<()> {
     let here = here(rt, globals)?;
+    let slug = &here.slug;
     let (run, jobs) = fetch_view(api, here, &args.run).await?;
     let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-    print_logs(rt, globals, api, &here.slug, run.id, &jobs, only, args.failed).await
+    print_logs(emit, api, slug, run.id, &jobs, only, args.failed).await
 }
 
 /// Concatenate the per-job plaintext logs.
@@ -655,10 +671,8 @@ async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) ->
 /// Gitea has no run-level log route at all, only one per job, so walking the jobs is the only way
 /// to get a run's logs — and it produces something you can pipe into `grep -n`, which is the whole
 /// reason a porcelain command exists here rather than `gea raw job logs` once per job.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn print_logs(
-    rt: &Runtime,
-    globals: &GlobalOpts,
+    emit: &mut Emit<'_>,
     api: &Api,
     slug: &RepoSlug,
     run: RunId,
@@ -688,7 +702,7 @@ pub(crate) async fn print_logs(
         .iter()
         .zip(&logs)
         .map(|(job, text)| (headed.then(|| job_header(job)), text.as_str()));
-    emit::text(rt, globals, &concat_logs(sections))
+    emit.text(&concat_logs(sections))
 }
 
 /// The jobs whose logs `run logs` prints: `only` that one, and with `failed_only` just the ones
@@ -879,18 +893,17 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 
 // ------------------------------------------------------------------------------------- jobs
 
-async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
+async fn jobs(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &OneArgs,
+) -> Result<()> {
     let here = here(rt, globals)?;
     let slug = &here.slug;
     let (_, jobs) = fetch_view(api, here, &args.run).await?;
-    let listing = Listing {
-        fields: JOB_FIELDS,
-        value: support::to_value(&jobs)?,
-        count: jobs.len(),
-        total: None,
-        noun: "jobs",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&jobs)?, jobs.len(), Shown::truncated("jobs"), |t| {
         t.headers(["ID", "NAME", "STATUS", "RUNS-ON", "ATTEMPT", "RUNNER"]);
         for j in &jobs {
             t.row([
@@ -915,6 +928,7 @@ async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> 
 
 async fn artifacts(
     rt: &Runtime,
+    emit: &mut Emit<'_>,
     globals: &GlobalOpts,
     api: &Api,
     args: &ArtifactsArgs,
@@ -935,14 +949,7 @@ async fn artifacts(
     };
     items.truncate(limit);
 
-    let listing = Listing {
-        fields: ARTIFACT_FIELDS,
-        value: support::to_value(&items)?,
-        count: items.len(),
-        total: None,
-        noun: "artifacts",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("artifacts"), |t| {
         t.headers(["ID", "NAME", "SIZE", "RUN", "EXPIRED", "AGE"]);
         for a in &items {
             t.row([
@@ -959,7 +966,13 @@ async fn artifacts(
 
 // ---------------------------------------------------------------------------------- runners
 
-async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersArgs) -> Result<()> {
+async fn runners(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RunnersArgs,
+) -> Result<()> {
     let limit = support::limit(None, globals);
     let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
         slug(rt, globals).cloned()
@@ -984,14 +997,7 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
     };
     items.truncate(limit);
 
-    let listing = Listing {
-        fields: RUNNER_FIELDS,
-        value: support::to_value(&items)?,
-        count: items.len(),
-        total: None,
-        noun: "runners",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("runners"), |t| {
         t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
         for r in &items {
             t.row([
@@ -2004,33 +2010,31 @@ mod tests {
                 GlobalOpts { json: Some("id,status,conclusion".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: RUN_FIELDS,
-                value: serde_json::to_value(&runs).unwrap(),
-                count: runs.len(),
-                total: Some(7),
-                noun: "runs",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers([
-                    "STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE",
-                ]);
-                for r in &runs {
-                    t.row([
-                        outcome(&r.status, &r.conclusion).to_owned(),
-                        r.display_title.clone(),
-                        workflow_file(&r.path).to_owned(),
-                        r.head_branch.clone(),
-                        r.event.clone(),
-                        r.id.to_string(),
-                        r.run_number.to_string(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(&globals, RUN_FIELDS, &term, |e| {
+                e.list_value(
+                    serde_json::to_value(&runs).unwrap(),
+                    runs.len(),
+                    Shown::truncated("runs").total(Some(7)),
+                    |t| {
+                        t.headers([
+                            "STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE",
+                        ]);
+                        for r in &runs {
+                            t.row([
+                                outcome(&r.status, &r.conclusion).to_owned(),
+                                r.display_title.clone(),
+                                workflow_file(&r.path).to_owned(),
+                                r.head_branch.clone(),
+                                r.event.clone(),
+                                r.id.to_string(),
+                                r.run_number.to_string(),
+                                String::new(),
+                            ]);
+                        }
+                    },
+                )
+            });
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
     }
