@@ -316,8 +316,30 @@ impl Holder<'_> {
 /// else each exact name plus everything a glob matches, in the server's order.
 ///
 /// An exact name that is not there, or patterns that match nothing, are usage errors listing
-/// what exists, because the exit code is what a script checks.
+/// what exists, because the exit code is what a script checks. So are two picked attachments of
+/// one name (Gitea accepts them): both would be saved to one file, the second refused as
+/// existing or, with `--clobber`, silently replacing the first.
 pub fn select<'a>(
+    holder: &Holder<'_>,
+    items: &'a [Attachment],
+    names: &[String],
+    patterns: &[String],
+) -> Result<Vec<&'a Attachment>> {
+    let picked = pick(holder, items, names, patterns)?;
+    for (i, a) in picked.iter().enumerate() {
+        if picked[..i].iter().any(|earlier| earlier.name == a.name) {
+            return Err(support::usage(format!(
+                "{} has several {}s called {:?}, which would be saved to one file; rename one \
+                 of them first",
+                holder.name, holder.noun, a.name
+            )));
+        }
+    }
+    Ok(picked)
+}
+
+/// [`select`]'s picking, before the check for two of one name.
+fn pick<'a>(
     holder: &Holder<'_>,
     items: &'a [Attachment],
     names: &[String],
@@ -414,13 +436,26 @@ pub async fn write_stream(
     output::guard_binary(mime, term, dest, force)?;
     let mut sink = output::open_dest(dest)?;
     let mut total = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        total += chunk.len() as u64;
-        sink.write_all(&chunk)?;
-        bar.set(total, None);
+    let written: Result<()> = async {
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk?;
+            total += chunk.len() as u64;
+            sink.write_all(&chunk)?;
+            bar.set(total, None);
+        }
+        sink.flush()?;
+        Ok(())
     }
-    sink.flush()?;
+    .await;
+    if let Err(e) = written {
+        // A half-written file would pass for the download next time: refused as existing, or
+        // kept by `--skip-existing`. Removed, so a rerun fetches it again.
+        drop(sink);
+        if let Dest::File(path) = dest {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(e);
+    }
     Ok(total)
 }
 
@@ -584,6 +619,40 @@ mod tests {
         );
         let e = select(&RELEASE, &[], &["c.zip".to_owned()], &[]).unwrap_err();
         assert!(e.to_string().ends_with("it has: none"), "{e}");
+    }
+
+    /// Bug this prevents: two assets of one name (Gitea accepts them) downloaded to one file,
+    /// the second refused as existing after the first was written, or with `--clobber` silently
+    /// replacing it.
+    #[test]
+    fn two_picked_attachments_of_one_name_are_refused() {
+        let items = [attachment("a.tgz"), attachment("b.zip"), attachment("a.tgz")];
+        let e = select(&RELEASE, &items, &[], &[]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().starts_with("v1.0.0 has several assets called \"a.tgz\""), "{e}");
+        // A pick that leaves the twins out is fine.
+        assert_eq!(select(&RELEASE, &items, &["b.zip".to_owned()], &[]).unwrap().len(), 1);
+    }
+
+    /// Bug this prevents: a download that failed halfway leaving a truncated file, which the
+    /// next run then refused as existing or kept with `--skip-existing`.
+    #[tokio::test]
+    async fn a_failed_download_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.tgz");
+        let dest = Dest::File(path.clone());
+        let chunks: Vec<Result<bytes::Bytes>> = vec![
+            Ok(bytes::Bytes::from_static(b"half")),
+            Err(gitea_core::Error::new(gitea_core::error::ErrorKind::Cancelled)),
+        ];
+        let mut body: ByteStream = Box::pin(futures::stream::iter(chunks));
+        let bar = ProgressBar::for_transfer(&Term::piped(), "x.tgz", None);
+        let e =
+            write_stream("application/octet-stream", &mut body, &dest, &Term::piped(), false, &bar)
+                .await
+                .unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Cancelled), "{e}");
+        assert!(!path.exists(), "the partial file was left behind");
     }
 
     #[test]
