@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/run.rs
+assertion_line: 2011
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea run list
@@ -82,7 +83,7 @@ testing
 -> ok
 
 $ gea run view 7 --log --json id
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json to see it
 
 $ gea run logs 7
 ==> build (job 11, success)
@@ -100,7 +101,7 @@ $ gea run logs 7 --jq .
 -> exit 2: this command returns plain text, so --jq has nothing to work on; drop it
 
 $ gea run logs 7 --json
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json to see it
 
 $ gea run jobs 7
 11	build	success	ubuntu-latest	1	r1
@@ -128,7 +129,7 @@ $ gea run runners --json name,status
 -> ok
 
 $ gea run delete 7 --yes --json
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: this command reports on stderr and prints no document, so there are no --json fields to select; drop --json to see it
 
 $ gea run watch 7 --jq .
--> ok
+-> exit 2: this command reports on stderr and prints no document, so --jq has nothing to work on; drop it

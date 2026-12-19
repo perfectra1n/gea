@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/org.rs
+assertion_line: 647
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea org list
@@ -84,7 +85,7 @@ $ gea org delete acme --yes
 -> ok
 
 $ gea org delete acme --yes --json id
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
 
 $ gea org member list acme
 ada	Ada L	ada@acme.test	yes
@@ -98,4 +99,4 @@ $ gea org member list acme --public
 -> ok
 
 $ gea org member remove acme ada --yes --jq .
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it

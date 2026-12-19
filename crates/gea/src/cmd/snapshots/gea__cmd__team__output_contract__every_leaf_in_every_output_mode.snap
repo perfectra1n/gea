@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/team.rs
+assertion_line: 840
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea team list acme
@@ -70,7 +71,7 @@ $ gea team delete acme core --yes
 -> ok
 
 $ gea team delete acme core --yes --json id
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
 
 $ gea team member list acme core
 ada	Ada L	ada@acme.test
@@ -84,7 +85,7 @@ $ gea team member add acme core ada
 -> ok
 
 $ gea team member add acme core ada --jq .
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
 
 $ gea team repo list acme core
 acme/anvil	private	Heavy

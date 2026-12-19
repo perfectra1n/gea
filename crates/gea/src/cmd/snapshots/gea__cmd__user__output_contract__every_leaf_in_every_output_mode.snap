@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/user.rs
+assertion_line: 1101
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea user view
@@ -81,7 +82,7 @@ $ gea user ssh-key delete 5 --yes
 -> ok
 
 $ gea user ssh-key delete 5 --yes --json id
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
 
 $ gea user gpg-key list
 6	ABCDEF	ada@forge.test	yes	yes	
@@ -111,10 +112,10 @@ $ gea user follow bob
 -> ok
 
 $ gea user follow bob --json
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
 
 $ gea user follow bob --jq .
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
 
 $ gea user stars --json
 allow_fast_forward_only_merge
