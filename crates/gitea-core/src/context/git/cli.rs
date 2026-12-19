@@ -236,6 +236,7 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::git::{Checkout, in_the_way};
 
     fn args_of(git: &GitCli) -> Vec<String> {
         git.command(&[OsString::from("fetch"), OsString::from("origin")])
@@ -261,6 +262,70 @@ mod tests {
             args_of(&GitCli::in_dir("/tmp").with_trusted_roots(roots)),
             ["-c", "http.https://git.example.org/gitea/.sslVerify=false", "fetch", "origin"]
         );
+    }
+
+    /// `git` in `dir`, which must succeed.
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repository on `main` whose branch `other` tracks `local.toml` and `dir/f`, while the
+    /// work tree holds an ignored `local.toml` and an ignored *file* named `dir`, where `other`
+    /// needs a directory. Answers its root.
+    fn ignored_in_the_way_of_other() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.join("sub")).expect("a subdirectory");
+        std::fs::write(root.join("sub/keep.txt"), "k\n").expect("a tracked file");
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "base"]);
+        git_ok(root, &["checkout", "-q", "-b", "other"]);
+        std::fs::create_dir(root.join("dir")).expect("dir/");
+        std::fs::write(root.join("dir/f"), "theirs\n").expect("the target's dir/f");
+        std::fs::write(root.join("local.toml"), "theirs\n").expect("the target's file");
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "track local.toml and dir/f"]);
+        git_ok(root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join(".git/info/exclude"), "local.toml\ndir\n").expect("ignore");
+        std::fs::write(root.join("local.toml"), "mine\n").expect("the ignored file");
+        std::fs::write(root.join("dir"), "mine\n").expect("a file where a directory goes");
+        repo
+    }
+
+    /// Bug this prevents: git replacing ignored files a checkout or a fast-forward brings in,
+    /// which a guard predicting it missed from a subdirectory, under `diff.relative`, or for a
+    /// file where the target needs a directory. git itself refuses now, naming every one, from
+    /// wherever gea runs, and nothing is touched.
+    #[test]
+    fn git_refuses_to_overwrite_ignored_files_from_anywhere() {
+        let repo = ignored_in_the_way_of_other();
+        let root = repo.path();
+        git_ok(root, &["config", "diff.relative", "true"]);
+        for dir in [root.to_path_buf(), root.join("sub")] {
+            let git = GitCli::in_dir(&dir);
+            let e = git.checkout(&Checkout::Rev("other".into())).expect_err("in the way");
+            assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
+            let e = git.merge_ff_only("other").expect_err("in the way, not diverged");
+            assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
+            let reset = Checkout::new_branch("main").from_point("other").forced(true);
+            let e = git.checkout(&reset).expect_err("in the way");
+            assert_eq!(in_the_way(&e).unwrap(), ["dir", "local.toml"], "from {dir:?}");
+        }
+        assert_eq!(std::fs::read_to_string(root.join("local.toml")).unwrap(), "mine\n");
+        assert_eq!(std::fs::read_to_string(root.join("dir")).unwrap(), "mine\n");
+        let git = GitCli::in_dir(root);
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("main"));
+        // Moved aside, the same commands go through.
+        std::fs::remove_file(root.join("local.toml")).expect("move it aside");
+        std::fs::remove_file(root.join("dir")).expect("move it aside");
+        assert!(git.merge_ff_only("other").unwrap(), "a fast-forward");
     }
 
     #[test]

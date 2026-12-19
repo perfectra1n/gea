@@ -327,8 +327,10 @@ impl Checkout {
         }
     }
 
+    /// The arguments, with `--no-overwrite-ignore` always: git otherwise replaces an ignored
+    /// file the target tracks without a word, and lets git itself refuse instead, naming it.
     pub fn argv(&self) -> Vec<OsString> {
-        let mut argv: Vec<OsString> = vec!["checkout".into()];
+        let mut argv: Vec<OsString> = vec!["checkout".into(), "--no-overwrite-ignore".into()];
         match self {
             Self::Rev(rev) => argv.push(OsString::from(rev)),
             Self::Detach(rev) => {
@@ -420,17 +422,23 @@ mod tests {
         let render = |c: Checkout| -> Vec<String> {
             c.argv().iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
-        assert_eq!(render(Checkout::Rev("main".into())), ["checkout", "main"]);
+        assert_eq!(
+            render(Checkout::Rev("main".into())),
+            ["checkout", "--no-overwrite-ignore", "main"]
+        );
         assert_eq!(
             render(Checkout::Detach("FETCH_HEAD".into())),
-            ["checkout", "--detach", "FETCH_HEAD"]
+            ["checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD"]
         );
         assert_eq!(
             render(Checkout::new_branch("pr/7").from_point("FETCH_HEAD")),
-            ["checkout", "-b", "pr/7", "FETCH_HEAD"]
+            ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD"]
         );
         // `-B` and not `-b --force`: the latter is not a thing, and would fail at runtime.
-        assert_eq!(render(Checkout::new_branch("pr/7").forced(true)), ["checkout", "-B", "pr/7"]);
+        assert_eq!(
+            render(Checkout::new_branch("pr/7").forced(true)),
+            ["checkout", "--no-overwrite-ignore", "-B", "pr/7"]
+        );
     }
 
     /// Bug this prevents: an error that printed nothing because `git merge --ff-only` put its

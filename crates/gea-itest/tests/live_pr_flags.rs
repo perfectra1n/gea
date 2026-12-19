@@ -394,3 +394,40 @@ fn pr_checkout_again_fast_forwards_the_current_branch() {
     inst.gea_in(reviewer.path(), ["pr", "checkout", &index, "-R", &repo.slug()])
         .assert_code(2, "a diverged checked-out branch");
 }
+
+/// Bug this prevents: `gea pr checkout` (a fast-forward, and `-f`'s reset) silently replacing an
+/// ignored local file that the pull request starts tracking. Real git decides what is ignored,
+/// so this runs against a real clone.
+#[test]
+fn pr_checkout_refuses_to_overwrite_an_ignored_file_the_head_tracks() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr checkout"], hits: ["repoGetPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "prco-ignored");
+    let author = Scratch::new("ign-author");
+    let reviewer = Scratch::new("ign-reviewer");
+    repo.clone_to(author.path());
+    commit_and_push(author.path(), "feature", "f.txt", "1\n", "first");
+    let index = open(&repo, "feature", "starts tracking local.toml").to_string();
+
+    repo.clone_to(reviewer.path());
+    inst.gea_in(reviewer.path(), ["pr", "checkout", &index, "-R", &repo.slug()])
+        .assert_ok("the first gea pr checkout");
+    let exclude = reviewer.path().join(".git/info/exclude");
+    std::fs::write(&exclude, "local.toml\n").expect("ignore local.toml");
+    let mine = reviewer.path().join("local.toml");
+    std::fs::write(&mine, "mine\n").expect("write the ignored file");
+
+    commit_and_push(author.path(), "feature", "local.toml", "theirs\n", "track local.toml");
+    let slug = repo.slug();
+    for extra in [None, Some("-f")] {
+        let mut argv = vec!["pr", "checkout", index.as_str(), "-R", slug.as_str()];
+        argv.extend(extra);
+        inst.gea_in(reviewer.path(), argv).assert_code(2, "an ignored file in the way");
+        assert_eq!(std::fs::read_to_string(&mine).expect("still there"), "mine\n", "{extra:?}");
+    }
+
+    std::fs::remove_file(&mine).expect("move it aside");
+    inst.gea_in(reviewer.path(), ["pr", "checkout", &index, "-R", &repo.slug()])
+        .assert_ok("nothing in the way any more");
+    assert_eq!(std::fs::read_to_string(&mine).expect("the head's"), "theirs\n");
+}

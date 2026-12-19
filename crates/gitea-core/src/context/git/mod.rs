@@ -372,7 +372,13 @@ pub trait GitCtx {
 
     /// `git merge --ff-only <target>`, reporting "it would not fast-forward" as `false`.
     fn merge_ff_only(&self, target: &str) -> Result<bool> {
-        self.succeeds(&["merge", "--ff-only", target])
+        let args = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+        let out = self.try_run(&args)?;
+        // Untracked or ignored files in the way are not a divergence: the caller says which.
+        if !out.ok && files_in_the_way(&out.stderr).is_some() {
+            return Err(failed(&args, &out));
+        }
+        Ok(out.ok)
     }
 
     /// `git reset --hard <target>`. Destroys uncommitted work — check [`GitCtx::is_clean`]
@@ -414,6 +420,26 @@ pub trait GitCtx {
             return Err(failed(argv, &out));
         }
         Ok(out)
+    }
+}
+
+/// The files git refused to overwrite, from its stderr: `checkout` and `merge` stop with "The
+/// following untracked working tree files would be overwritten by …" and the paths, one per
+/// tab-indented line. With `--no-overwrite-ignore` that includes ignored files, which git would
+/// otherwise replace without a word. `None` when git stopped for another reason.
+pub fn files_in_the_way(stderr: &str) -> Option<Vec<String>> {
+    let mut lines = stderr.lines().skip_while(|l| !l.contains("untracked working tree files"));
+    lines.next()?;
+    let paths: Vec<String> = lines.map_while(|l| l.strip_prefix('\t')).map(str::to_owned).collect();
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// [`files_in_the_way`] for a failed git command: the paths when `err` is git refusing to
+/// overwrite untracked or ignored files.
+pub fn in_the_way(err: &Error) -> Option<Vec<String>> {
+    match err.kind() {
+        ErrorKind::GitFailed { stderr, .. } => files_in_the_way(stderr),
+        _ => None,
     }
 }
 

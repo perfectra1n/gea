@@ -63,6 +63,8 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
+    in_the_way: Vec<String>,
 
     // ---- what an unrecognised invocation returns
     responses: RefCell<VecDeque<GitOutput>>,
@@ -193,6 +195,26 @@ impl FakeGit {
         self
     }
 
+    /// Files in the way of the next `checkout` or `merge --ff-only`, which git refuses to
+    /// overwrite (with `--no-overwrite-ignore`, ignored ones too), naming them.
+    #[must_use]
+    pub fn with_in_the_way(mut self, paths: &[&str]) -> Self {
+        self.in_the_way.extend(paths.iter().map(|p| (*p).to_owned()));
+        self
+    }
+
+    /// git's refusal to overwrite [`FakeGit::with_in_the_way`]'s files, as `what` says it.
+    fn refused(&self, what: &str) -> GitOutput {
+        let paths: String = self.in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
+        GitOutput::failure(
+            1,
+            format!(
+                "error: The following untracked working tree files would be overwritten by \
+                 {what}:\n{paths}Please move or remove them before you switch branches.\nAborting"
+            ),
+        )
+    }
+
     /// Make `git merge --ff-only` refuse, as it does on a diverged branch.
     #[must_use]
     pub fn with_diverged_branch(mut self) -> Self {
@@ -286,7 +308,13 @@ impl GitCtx for FakeGit {
                     self.status.lines().filter(|l| !l.starts_with("??")).collect();
                 return Ok(GitOutput::success().with_stdout(tracked.join("\n")));
             }
-            ["merge", "--ff-only", _] => {
+            ["checkout", "--no-overwrite-ignore", ..] if !self.in_the_way.is_empty() => {
+                return Ok(self.refused("checkout"));
+            }
+            ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
+                if !self.in_the_way.is_empty() {
+                    return Ok(self.refused("merge"));
+                }
                 return Ok(if self.ff_only_succeeds {
                     GitOutput::success()
                 } else {

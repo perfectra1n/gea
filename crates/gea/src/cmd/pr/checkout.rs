@@ -99,14 +99,14 @@ fn checkout(
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
         let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
-        git.checkout(&Checkout::Detach(head))?;
+        common::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
 
     let branch = local_branch(args, pr);
     update_branch(git, remote, pr, &branch, args.force)?;
-    git.checkout(&Checkout::Rev(branch.clone()))?;
+    common::in_the_way(git.checkout(&Checkout::Rev(branch.clone())), "checkout")?;
 
     // Only for a pull request whose head branch is in the base repository. See the module docs.
     if common::head_in_repo(slug, pr) {
@@ -145,7 +145,9 @@ fn checkout(
 /// This is what `gt pr checkout --update` does, and gea does it on every run. The branch that is
 /// checked out needs another route: `git fetch` will not write the current branch, forced or not,
 /// so its head is fetched into no ref and the branch moved by `merge --ff-only` (or, with `-f`,
-/// `reset --hard`, only on a working tree with no changes and no untracked files).
+/// `checkout -B` onto it, only on a working tree with no changes and no untracked files). Both
+/// leave an ignored file the head tracks alone (`--no-overwrite-ignore`) and refuse, naming it,
+/// where `reset --hard` would replace it.
 fn update_branch(
     git: &dyn GitCtx,
     remote: &str,
@@ -162,15 +164,18 @@ fn update_branch(
             return Ok(());
         }
         if force {
-            // Untracked files count here: `reset --hard` overwrites one the head tracks. Ignored
-            // files are not listed by `status`, so one the head tracks is not protected.
+            // `-f` is about the branch's history, not the files being edited: a change or an
+            // untracked file stops it. An ignored file the head tracks is git's to refuse.
             if !git.is_clean()? {
                 return Err(usage(format!(
                     "{branch} is checked out and has uncommitted changes or untracked files, \
                      which -f could discard; commit or stash them (`git stash -u`) first"
                 )));
             }
-            return git.reset_hard(&head);
+            // `reset --hard` would replace an ignored file the head tracks without a word;
+            // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
+            let reset = Checkout::new_branch(branch).from_point(head).forced(true);
+            return common::in_the_way(git.checkout(&reset), "checkout");
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !git.is_ancestor(branch, &head)? {
@@ -182,7 +187,7 @@ fn update_branch(
                  run `gea pr checkout {index}` again to fast-forward it"
             )));
         }
-        if git.merge_ff_only(&head)? {
+        if common::in_the_way(git.merge_ff_only(&head), "fast-forward")? {
             return Ok(());
         }
         return Err(diverged(branch, index));
@@ -504,7 +509,7 @@ mod tests {
         let git = current_feature();
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only fresh^{commit}"), "{lines}");
+        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
         assert!(!lines.contains(":feature"), "no refspec into the checked-out branch: {lines}");
     }
 
@@ -519,11 +524,14 @@ mod tests {
             !git.command_lines().join("\n").contains("merge --ff-only"),
             "refused before merging"
         );
-        // With -f, a clean checkout is reset to the pull request's tip.
+        // With -f, a clean checkout is moved onto the pull request's tip.
         let git = diverged_feature();
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("reset --hard fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
+            "{lines}"
+        );
     }
 
     /// A dirty working tree on a branch that could fast-forward is its own refusal, not a
@@ -548,17 +556,47 @@ mod tests {
         assert!(!git.command_lines().join("\n").contains("merge --ff-only"));
     }
 
+    /// Bug this prevents: `-f` (and a fast-forward, which treats ignored files as expendable too)
+    /// silently replacing an ignored local file, say a `config/local.toml` the pull request
+    /// starts tracking. Both moves leave it to git (`--no-overwrite-ignore`), and git's refusal
+    /// is a usage error naming the file; nothing is reset with `reset --hard`.
+    #[test]
+    fn an_ignored_file_the_head_tracks_blocks_a_reset_and_a_fast_forward() {
+        for (git, force) in [(diverged_feature(), true), (current_feature(), false)] {
+            let git = git.with_in_the_way(&["config/local.toml"]);
+            let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", force)
+                .unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains("config/local.toml"), "{e}");
+            let lines = git.command_lines().join("\n");
+            assert!(!lines.contains("reset --hard"), "{lines}");
+        }
+        // With nothing in the way, `-f` moves the branch onto the head.
+        let git = diverged_feature();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(
+            lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
+            "{lines}"
+        );
+    }
+
     /// Untracked files do not block a fast-forward, which refuses to overwrite one itself. They
-    /// do block `-f`: `reset --hard` would silently replace one the head tracks.
+    /// do block `-f`, which is about the branch's history and leaves the files being worked on
+    /// to the user.
     #[test]
     fn untracked_files_block_a_reset_but_not_a_fast_forward() {
         let git = current_feature().with_status("?? scratch.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
-        assert!(git.command_lines().join("\n").contains("merge --ff-only fresh^{commit}"));
+        assert!(
+            git.command_lines()
+                .join("\n")
+                .contains("merge --ff-only --no-overwrite-ignore fresh^{commit}")
+        );
         let git = diverged_feature().with_status("?? scratch.txt\n");
         let e =
             update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap_err();
         assert!(e.to_string().contains("untracked files"), "{e}");
-        assert!(!git.command_lines().join("\n").contains("reset --hard"), "nothing reset");
+        assert!(!git.command_lines().join("\n").contains("-B feature"), "nothing reset");
     }
 }

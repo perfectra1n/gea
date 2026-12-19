@@ -216,7 +216,11 @@ fn checkout_covers_switching_detaching_and_creating() {
     git.checkout(&Checkout::new_branch("pr/7").from_point("FETCH_HEAD")).expect("create");
     assert_eq!(
         lines(&git),
-        ["checkout main", "checkout --detach FETCH_HEAD", "checkout -b pr/7 FETCH_HEAD",]
+        [
+            "checkout --no-overwrite-ignore main",
+            "checkout --no-overwrite-ignore --detach FETCH_HEAD",
+            "checkout --no-overwrite-ignore -b pr/7 FETCH_HEAD",
+        ]
     );
 }
 
@@ -415,7 +419,7 @@ fn a_silent_failure_still_names_the_command_and_the_exit_code() {
     let git = FakeGit::repo().with_response(GitOutput::failure(129, String::new()));
     let err = git.checkout(&Checkout::Rev("main".into())).unwrap_err();
     let (command, stderr, status) = git_failed(&err);
-    assert_eq!(command, "git checkout main");
+    assert_eq!(command, "git checkout --no-overwrite-ignore main");
     assert!(stderr.is_empty(), "{stderr}");
     assert_eq!(status, Some(129));
 }
@@ -427,7 +431,7 @@ fn the_trait_is_object_safe() {
     let git = FakeGit::repo();
     let dynamic: &dyn GitCtx = &git;
     dynamic.checkout(&Checkout::Rev("main".into())).expect("checkout through a trait object");
-    assert_eq!(lines(&git), ["checkout main"]);
+    assert_eq!(lines(&git), ["checkout --no-overwrite-ignore main"]);
 }
 
 /// Untracked files do not make the tree dirty for a checkout or a fast-forward.
@@ -435,4 +439,20 @@ fn the_trait_is_object_safe() {
 fn tracked_clean_ignores_untracked_files() {
     assert!(FakeGit::repo().with_status("?? notes.txt\n").tracked_clean().unwrap());
     assert!(!FakeGit::repo().with_status(" M f.rs\n?? notes.txt\n").tracked_clean().unwrap());
+}
+/// git's refusal to overwrite untracked or ignored files is read back as the paths it names;
+/// any other failure, a divergence included, is not.
+#[test]
+fn files_in_the_way_reads_gits_refusal() {
+    let said = "error: The following untracked working tree files would be overwritten by \
+                checkout:\n\tconfig/local.toml\n\tdir\nPlease move or remove them before you \
+                switch branches.\nAborting\n";
+    assert_eq!(files_in_the_way(said).unwrap(), ["config/local.toml", "dir"]);
+    assert!(files_in_the_way("fatal: Not possible to fast-forward, aborting.").is_none());
+
+    let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
+    let e = git.merge_ff_only("origin/main").expect_err("not a divergence");
+    assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
+    let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
+    assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
 }
