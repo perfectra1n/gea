@@ -189,8 +189,13 @@ pub trait GitCtx {
     }
 
     /// `git status --porcelain`, trimmed. Empty means a clean work tree.
+    ///
+    /// Untracked files are asked for explicitly: with `status.showUntrackedFiles=no` a plain
+    /// `status` hides them, and a caller about to `reset --hard` would take a tree whose
+    /// untracked files the reset overwrites for a clean one.
     fn porcelain_status(&self) -> Result<String> {
-        Ok(self.run(&["status", "--porcelain"])?.stdout.trim().to_owned())
+        let out = self.run(&["status", "--porcelain", "--untracked-files=normal"])?;
+        Ok(out.stdout.trim().to_owned())
     }
 
     /// Whether the work tree has no uncommitted changes.
@@ -199,7 +204,11 @@ pub trait GitCtx {
     }
 
     /// Whether no *tracked* file has uncommitted changes. Untracked files do not count: a
-    /// checkout, reset or merge leaves them alone (git refuses one it would overwrite itself).
+    /// checkout or merge leaves them alone (git refuses one it would overwrite itself). Not before
+    /// `reset --hard`, which overwrites an untracked file the target tracks: ask [`is_clean`]
+    /// there.
+    ///
+    /// [`is_clean`]: GitCtx::is_clean
     fn tracked_clean(&self) -> Result<bool> {
         let out = self.run(&["status", "--porcelain", "--untracked-files=no"])?;
         Ok(out.stdout.trim().is_empty())

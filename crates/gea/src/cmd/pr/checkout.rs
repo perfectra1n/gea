@@ -145,7 +145,7 @@ fn checkout(
 /// This is what `gt pr checkout --update` does, and gea does it on every run. The branch that is
 /// checked out needs another route: `git fetch` will not write the current branch, forced or not,
 /// so its head is fetched into no ref and the branch moved by `merge --ff-only` (or, with `-f`,
-/// `reset --hard`, only on a clean working tree).
+/// `reset --hard`, only on a working tree with no changes and no untracked files).
 fn update_branch(
     git: &dyn GitCtx,
     remote: &str,
@@ -162,10 +162,12 @@ fn update_branch(
             return Ok(());
         }
         if force {
-            if !git.tracked_clean()? {
+            // Untracked files count here: `reset --hard` overwrites one the head tracks. Ignored
+            // files are not listed by `status`, so one the head tracks is not protected.
+            if !git.is_clean()? {
                 return Err(usage(format!(
-                    "{branch} is checked out and has uncommitted changes, which -f would \
-                     discard; commit or stash them first"
+                    "{branch} is checked out and has uncommitted changes or untracked files, \
+                     which -f could discard; commit or stash them (`git stash -u`) first"
                 )));
             }
             return git.reset_hard(&head);
@@ -546,14 +548,17 @@ mod tests {
         assert!(!git.command_lines().join("\n").contains("merge --ff-only"));
     }
 
-    /// Untracked files never block a fast-forward or `-f`: only tracked changes do.
+    /// Untracked files do not block a fast-forward, which refuses to overwrite one itself. They
+    /// do block `-f`: `reset --hard` would silently replace one the head tracks.
     #[test]
-    fn untracked_files_do_not_block_a_fast_forward_or_a_reset() {
+    fn untracked_files_block_a_reset_but_not_a_fast_forward() {
         let git = current_feature().with_status("?? scratch.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
         assert!(git.command_lines().join("\n").contains("merge --ff-only fresh^{commit}"));
         let git = diverged_feature().with_status("?? scratch.txt\n");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
-        assert!(git.command_lines().join("\n").contains("reset --hard fresh^{commit}"));
+        let e =
+            update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap_err();
+        assert!(e.to_string().contains("untracked files"), "{e}");
+        assert!(!git.command_lines().join("\n").contains("reset --hard"), "nothing reset");
     }
 }

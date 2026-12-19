@@ -262,7 +262,7 @@ impl GitCtx for FakeGit {
                 let pair = ((*a).to_owned(), (*b).to_owned());
                 return Ok(ok_or_no(self.ancestors.contains(&pair)));
             }
-            ["status", "--porcelain"] => {
+            ["status", "--porcelain", "--untracked-files=normal"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
             }
             ["status", "--porcelain", "--untracked-files=no"] => {
