@@ -777,13 +777,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "the server asks for a client certificate (mutual TLS), and gea does not present one.",
                     ))
                     .todo(
-                        Line::text("1. see which authorities the server takes client certificates from:")
+                        Line::text("1. see which CAs the server accepts client certificates from:")
                             .hang(3),
                     )
                     .todo(Line::text("   ").and_cmd(client_ca_command(host)))
                     .todo(
                         Line::text(
-                            "2. ask the server administrator to let gea in without one, or reach the instance through a proxy that presents it",
+                            "2. ask the server administrator to let gea in without a client certificate, or reach the instance through a proxy that presents one",
                         )
                         .hang(3),
                     ),
@@ -2029,8 +2029,9 @@ fn s_client_command(host: &str) -> String {
     format!("{} </dev/null | head -20", s_client(host))
 }
 
-/// [`s_client_command`], filtered to the authorities the server takes client certificates
-/// from, which OpenSSL lists when the server asks for one.
+/// [`s_client_command`], filtered to the certificate authorities whose client certificates the
+/// server accepts: the list OpenSSL prints, under `Acceptable client certificate CA names`, when
+/// the server asks for a client certificate.
 fn client_ca_command(host: &str) -> String {
     format!(
         "{} </dev/null 2>/dev/null | grep -A5 'Acceptable client certificate CA names'",
@@ -3479,6 +3480,9 @@ mod tests {
         assert!(out.contains("client certificate"), "{out}");
         assert!(!out.contains("renew"), "{out}");
         assert!(out.contains("Acceptable client certificate CA names"), "{out}");
+        // Bug this prevents: steps that read "see which authorities the server takes client
+        // certificates from" and "a proxy that presents it", with no "it" to present.
+        insta::assert_snapshot!(out);
     }
 
     /// The two branches must not converge: telling someone to check the port when the port is
