@@ -103,52 +103,57 @@ struct Draft {
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
-        let prefill: Vec<(&str, &str)> =
-            [("title", a.title.as_deref()), ("body", a.body.as_deref())]
-                .into_iter()
-                .filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| (k, v)))
-                .collect();
-        let url = cx.web.clone().repo(cx.repo()?).path("issues/new").query(&prefill);
-        return cx.interact.open(&url);
+        return open_new_issue_page(cx, a);
     }
-
-    let mut draft = Draft {
-        labels: a.label.clone(),
-        assignees: a.assignee.clone(),
-        milestone: a.milestone.clone(),
-        ..Draft::default()
+    let draft = compose(cx, a).await?;
+    let body = create_option(cx, &draft).await?;
+    let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
+        Ok(i) => i,
+        // A dry run's withheld request is not a failure: there is no draft to rescue.
+        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+        Err(e) => {
+            // Never swallow the server's reason; add the draft path and re-raise.
+            if let Some(path) = save_draft(&draft) {
+                support::warn(&format!(
+                    "the issue was not created; your draft is at {} — retry with `gea issue \
+                     create --recover {}`",
+                    path.display(),
+                    path.display()
+                ));
+            }
+            return Err(e);
+        }
     };
+    emit_issue(cx, &issue, "Created")
+}
 
+/// `--web`: the new-issue page, prefilled with whatever title and body were given.
+fn open_new_issue_page(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
+    let prefill: Vec<(&str, &str)> = [("title", a.title.as_deref()), ("body", a.body.as_deref())]
+        .into_iter()
+        .filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| (k, v)))
+        .collect();
+    let url = cx.web.clone().repo(cx.repo()?).path("issues/new").query(&prefill);
+    cx.interact.open(&url)
+}
+
+/// The draft the flags describe, layered in order: a recovered draft, then a template, then the
+/// body and title flags, then the editor, then a prompt for a title still missing.
+async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Draft> {
     // `--recover` first, so a template and explicit flags can still override the recovered
     // draft rather than being overridden by it.
-    if let Some(path) = &a.recover {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
-        let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-            support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
-        })?;
-        draft = Draft {
-            labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
-            assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
-            milestone: a.milestone.clone().or(saved.milestone),
-            title: saved.title,
-            body: saved.body,
-        };
-    }
+    let mut draft = match &a.recover {
+        Some(path) => recovered(a, path)?,
+        None => Draft {
+            labels: a.label.clone(),
+            assignees: a.assignee.clone(),
+            milestone: a.milestone.clone(),
+            ..Draft::default()
+        },
+    };
 
     if let Some(name) = &a.template {
-        let chosen = pick_template(cx, name).await?;
-        if draft.title.is_empty() {
-            draft.title = chosen.title;
-        }
-        if draft.body.is_empty() {
-            draft.body = chosen.content;
-        }
-        for label in chosen.labels {
-            if !draft.labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
-                draft.labels.push(label);
-            }
-        }
+        apply_template(&mut draft, pick_template(cx, name).await?);
     }
 
     if let Some(body) = (BodySource {
@@ -175,22 +180,65 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         draft.body = body;
     }
 
-    if draft.title.trim().is_empty() {
-        if !support::may_prompt() {
-            return Err(support::usage(
-                "an issue needs a title; pass --title, or -e/--editor to write one (the first \
-                 line is the title)",
-            ));
-        }
-        draft.title = support::interact::ask(Needed::Flag("--title"), "Title", None)?;
-        if draft.title.trim().is_empty() {
-            return Err(support::usage("an issue needs a title"));
+    ensure_title(&mut draft)?;
+    Ok(draft)
+}
+
+/// The draft saved at `path` by a failed create, with any label, assignee or milestone flag
+/// given now taking precedence over the saved one.
+fn recovered(a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
+    let saved: Draft = serde_json::from_str(&text).map_err(|e| {
+        support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
+    })?;
+    Ok(Draft {
+        labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
+        assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
+        milestone: a.milestone.clone().or(saved.milestone),
+        title: saved.title,
+        body: saved.body,
+    })
+}
+
+/// Fill what the draft lacks from `template`, and add its labels to the draft's.
+fn apply_template(draft: &mut Draft, template: gitea_model::IssueTemplate) {
+    if draft.title.is_empty() {
+        draft.title = template.title;
+    }
+    if draft.body.is_empty() {
+        draft.body = template.content;
+    }
+    for label in template.labels {
+        if !draft.labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
+            draft.labels.push(label);
         }
     }
+}
 
-    // Named labels and a named milestone are resolved before anything is written, so a typo is
-    // a validation error naming the labels that do exist rather than a half-created issue.
-    //
+/// Refuse a draft with no title, asking for one first where a prompt is allowed.
+fn ensure_title(draft: &mut Draft) -> Result<()> {
+    if !draft.title.trim().is_empty() {
+        return Ok(());
+    }
+    if !support::may_prompt() {
+        return Err(support::usage(
+            "an issue needs a title; pass --title, or -e/--editor to write one (the first line \
+             is the title)",
+        ));
+    }
+    draft.title = support::interact::ask(Needed::Flag("--title"), "Title", None)?;
+    if draft.title.trim().is_empty() {
+        return Err(support::usage("an issue needs a title"));
+    }
+    Ok(())
+}
+
+/// The request body for `draft`, its names resolved to ids.
+///
+/// Named labels and a named milestone are resolved before anything is written, so a typo is a
+/// validation error naming the labels that do exist rather than a half-created issue.
+async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssueOption> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
     // correctness choice: today a bad label name always beats a bad milestone title because the
@@ -214,35 +262,14 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let milestone = resolved.1?;
     let assignees = resolved.2?;
 
-    let mut body = gitea_model::CreateIssueOption {
+    Ok(gitea_model::CreateIssueOption {
         title: draft.title.clone(),
         body: Some(draft.body.clone()),
-        assignees: Some(assignees.clone()),
+        assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
+        milestone: milestone.map(|m| m.get()),
         ..gitea_model::CreateIssueOption::default()
-    };
-    if let Some(m) = &milestone {
-        body.milestone = Some(m.get());
-    }
-
-    let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
-        Ok(i) => i,
-        // A dry run's withheld request is not a failure: there is no draft to rescue.
-        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-        Err(e) => {
-            // Never swallow the server's reason; add the draft path and re-raise.
-            if let Some(path) = save_draft(&draft) {
-                support::warn(&format!(
-                    "the issue was not created; your draft is at {} — retry with `gea issue \
-                     create --recover {}`",
-                    path.display(),
-                    path.display()
-                ));
-            }
-            return Err(e);
-        }
-    };
-    emit_issue(cx, &issue, "Created")
+    })
 }
 
 /// Save a draft as a new private file in the temporary directory, returning where.
@@ -586,6 +613,48 @@ async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
+    let assignees = validate_edit(a)?;
+
+    // Read up front when a flag will need it, so a missing issue is reported before stdin or
+    // an editor is consumed; the flags below then take the copy already read.
+    let mut current = Current::of(a.target.number);
+    if a.editor || !assignees.is_empty() {
+        current.get(cx).await?;
+    }
+
+    let mut patch = IssuePatch::default();
+    edit_text(cx, a, &mut current, &mut patch).await?;
+
+    if let Some(title) = &a.milestone {
+        patch.milestone = Some(
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get(),
+        );
+    }
+    if a.remove_milestone {
+        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the
+        // whole reason this body is a sparse patch.
+        patch.milestone = Some(0);
+    }
+
+    if !assignees.is_empty() {
+        patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
+    }
+
+    edit_labels(cx, a, &mut current).await?;
+
+    let issue = if patch.is_empty() {
+        shared::get_issue(cx, a.target.number).await?
+    } else {
+        shared::patch_issue(cx, a.target.number, &patch).await?
+    };
+    emit_issue(cx, &issue, "Updated")
+}
+
+/// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
+/// answer its assignee edit.
+fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
@@ -605,15 +674,16 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
              --remove-milestone",
         ));
     }
+    Ok(assignees)
+}
 
-    // Read up front when a flag will need it, so a missing issue is reported before stdin or
-    // an editor is consumed; the flags below then take the copy already read.
-    let mut current = Current::of(a.target.number);
-    if a.editor || !assignees.is_empty() {
-        current.get(cx).await?;
-    }
-
-    let mut patch = IssuePatch::default();
+/// The title and body `edit` sends: from the flags, then from the editor seeded with them.
+async fn edit_text(
+    cx: &mut Cx,
+    a: &EditArgs,
+    current: &mut Current,
+    patch: &mut IssuePatch,
+) -> Result<()> {
     if let Some(title) = &a.title {
         patch.title = Some(title.clone());
     }
@@ -641,56 +711,48 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         patch.title = Some(title);
         patch.body = Some(body);
     }
+    Ok(())
+}
 
-    if let Some(title) = &a.milestone {
-        patch.milestone = Some(
-            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
-                .await?
-                .get(),
-        );
-    }
-    if a.remove_milestone {
-        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the
-        // whole reason this body is a sparse patch.
-        patch.milestone = Some(0);
-    }
+/// The whole assignee set after `assignees` is applied to the issue's current one.
+///
+/// Assignees are a replace-only field on the API, so "add one" has to read first. This is the
+/// one place `edit` is racy, and it is racy because the endpoint offers nothing better.
+async fn edited_assignees(
+    cx: &Cx,
+    assignees: &SetEdit<'_, UserArg>,
+    current: &mut Current,
+) -> Result<Vec<String>> {
+    let issue = current.get(cx).await?;
+    let add = resolve_users(&cx.api, assignees.add).await?;
+    let remove = resolve_users(&cx.api, assignees.remove).await?;
+    // Again once `@me` is a login, since `@me` and your own login are one assignee.
+    let resolved = SetEdit::new(&add, &remove);
+    resolved.validate("assignee", Compare::IgnoreCase)?;
+    let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
+    Ok(resolved.apply(who, Compare::IgnoreCase))
+}
 
-    // Assignees are a replace-only field on the API, so "add one" has to read first. This is
-    // the one place `edit` is racy, and it is racy because the endpoint offers nothing better.
-    if !assignees.is_empty() {
-        let issue = current.get(cx).await?;
-        let add = resolve_users(&cx.api, assignees.add).await?;
-        let remove = resolve_users(&cx.api, assignees.remove).await?;
-        // Again once `@me` is a login, since `@me` and your own login are one assignee.
-        let resolved = SetEdit::new(&add, &remove);
-        resolved.validate("assignee", Compare::IgnoreCase)?;
-        let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
-        patch.assignees = Some(resolved.apply(who, Compare::IgnoreCase));
+/// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
+/// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
+/// resolved before the first write, so a typo in the second name changes nothing.
+async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<()> {
+    let labels = SetEdit::new(&a.add_label, &a.remove_label);
+    if labels.is_empty() {
+        return Ok(());
     }
-
-    // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
-    // exactly the silent data loss `--add-label` exists to avoid. Every name is resolved before
-    // the first write, so a typo in the second name changes nothing.
-    if !labels.is_empty() {
-        let attached = current.get(cx).await?.labels.clone();
-        let change = support::resolve::label_change(&cx.api, cx.repo()?, &attached, labels).await?;
-        if !change.add.is_empty() {
-            shared::add_labels(cx, a.target.number, &change.add).await?;
-        }
-        for id in change.remove {
-            cx.api
-                .issue()
-                .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
-                .await?;
-        }
+    let attached = current.get(cx).await?.labels.clone();
+    let change = support::resolve::label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+    if !change.add.is_empty() {
+        shared::add_labels(cx, a.target.number, &change.add).await?;
     }
-
-    let issue = if patch.is_empty() {
-        shared::get_issue(cx, a.target.number).await?
-    } else {
-        shared::patch_issue(cx, a.target.number, &patch).await?
-    };
-    emit_issue(cx, &issue, "Updated")
+    for id in change.remove {
+        cx.api
+            .issue()
+            .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
+            .await?;
+    }
+    Ok(())
 }
 
 /// The issue as the server has it now, read at most once and only when a flag needs it.
