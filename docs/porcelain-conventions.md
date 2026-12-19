@@ -109,7 +109,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Table cells | `support::render::{ago, date, local_time, rfc3339, yes_no, state_cell, label_chip, markdown, dash}` |
 | Poll until something finishes, `-i/--interval`, `--timeout` | `support::Interval` / `support::Timeout` as the flag types (bare seconds or `5s`, `10m`; `--timeout 0` = no deadline); `Ticker::start(interval, timeout)?` and `ticker.next().await` → `Tick::{Poll, TimedOut}`; `Outage::record(result)?` around each poll; `poll::changes` for `name: before → after` lines; a timed-out wait is `ErrorKind::StillPending { what, waited: ticker.waited(), resume }` (exit 8) |
 | A usage error | `support::usage(..)`; a missing value that cannot be asked for: `support::missing(flag, what)` |
-| A 404 that names what the user typed | `err.retarget_not_found(Resource::…, id, Some(slug))`; extra advice: `err.with_hint(..)`; a local miss: `support::not_found(Resource::…, id, slug)`; test with `err.is_not_found()` |
+| A 404 that names what the user typed | `err.retarget_not_found(Resource::…, id, Some(slug))` (`resolve::retarget_missing(err, Resource::…, id, slug)` for either 404 shape); extra advice: `err.with_hint(..)`; a local miss: `support::not_found(Resource::…, id, slug)`; test with `err.is_not_found()` |
 | A unit test of a whole command line | `testing::run_captured(argv, fake, testing::checkout)`; the group's whole output contract in one snapshot: `testing::output_report`; a fake server: `testing::{transport, on, one_page, calls, body}` |
 
 ### Values and secrets from a file or stdin

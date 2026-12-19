@@ -270,7 +270,10 @@ pub struct AllowListEdit {
 impl AllowListEdit {
     /// `edit` with `@me` resolved, in one `GET /user` however many say it (none when nobody
     /// does). Call [`SetEdit::validate`] on `edit` first.
-    pub async fn resolve(api: &Api, edit: SetEdit<'_, Principal>) -> Result<Self> {
+    ///
+    /// `@me` and a login can name one user, so the resolved lists are checked again: the same
+    /// user or team added and removed is the cancel-out usage error `flag` names (`pusher`).
+    pub async fn resolve(api: &Api, edit: SetEdit<'_, Principal>, flag: &str) -> Result<Self> {
         let side = async |list: &[Principal]| -> Result<(Vec<String>, Vec<String>)> {
             let (users, teams) = Principal::split(list);
             let users: Vec<UserArg> = users.into_iter().cloned().collect();
@@ -279,6 +282,8 @@ impl AllowListEdit {
         };
         let (add_users, add_teams) = side(edit.add).await?;
         let (remove_users, remove_teams) = side(edit.remove).await?;
+        SetEdit::new(&add_users, &remove_users).validate(flag, Compare::IgnoreCase)?;
+        SetEdit::new(&add_teams, &remove_teams).validate(flag, Compare::IgnoreCase)?;
         Ok(Self { add_users, remove_users, add_teams, remove_teams })
     }
 
@@ -314,9 +319,28 @@ impl AllowListEdit {
         !(self.remove_users.is_empty() && self.remove_teams.is_empty())
     }
 
-    /// The logins this edit adds, for checking what the server kept.
-    pub fn added_users(&self) -> &[String] {
-        &self.add_users
+    /// The users and teams (`team NAME`) this edit added that the allow-list `(users, teams)`
+    /// the server answered with does not hold.
+    pub fn dropped(&self, users: &[String], teams: &[String]) -> Vec<String> {
+        let kept = |held: &[String], name: &str| held.iter().any(|h| h.eq_ignore_ascii_case(name));
+        self.add_users
+            .iter()
+            .filter(|u| !kept(users, u))
+            .cloned()
+            .chain(self.add_teams.iter().filter(|t| !kept(teams, t)).map(|t| format!("team {t}")))
+            .collect()
+    }
+
+    /// Warn (on stderr, always) about each of [`AllowListEdit::dropped`]: Gitea drops a user who
+    /// cannot read the repository, and a team without access, without an error. `rule` names the
+    /// rule in the warning, defanged with the rest.
+    pub fn warn_dropped(&self, users: &[String], teams: &[String], rule: &str) {
+        for name in self.dropped(users, teams) {
+            crate::cmd::support::warn(&crate::output::table::defang(&format!(
+                "warning: Gitea did not keep {name} on the allow-list of {rule}; a user must be \
+                 able to read the repository, and a team must have access to it"
+            )));
+        }
     }
 }
 
@@ -462,5 +486,54 @@ mod tests {
         let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(!text.contains("belongs to the user"), "{text}");
         assert!(text.contains("could not read the organization acme"), "{text}");
+    }
+
+    fn edit_of(add: &[&str], remove: &[&str]) -> AllowListEdit {
+        let owned = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        AllowListEdit {
+            add_users: owned(add),
+            remove_users: owned(remove),
+            add_teams: vec!["ops".to_owned()],
+            remove_teams: vec![],
+        }
+    }
+
+    /// What the server dropped from an allow-list is named, users and teams alike.
+    #[test]
+    fn dropped_names_each_addition_the_server_did_not_keep() {
+        let edit = edit_of(&["alice", "bob"], &[]);
+        assert_eq!(edit.dropped(&["ALICE".to_owned()], &[]), ["bob", "team ops"]);
+        assert!(
+            edit.dropped(&["alice".to_owned(), "bob".to_owned()], &["ops".to_owned()]).is_empty()
+        );
+    }
+
+    /// `@me` and the login it resolves to cancel out like any other pair.
+    #[tokio::test]
+    async fn me_and_my_login_cancel_out_after_resolving() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/user",
+            Canned::json(200, r#"{"id":1,"login":"tester"}"#),
+        ));
+        let add = principals(&["@me"]);
+        let remove = principals(&["Tester"]);
+        let err =
+            AllowListEdit::resolve(&testing::api(fake), SetEdit::new(&add, &remove), "pusher")
+                .await
+                .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("cancel out"), "{err}");
+    }
+
+    /// A pattern in a "no such rule" refusal is the server's text, defanged.
+    #[test]
+    fn a_miss_lists_the_patterns_defanged() {
+        let rules = [tag_rule(3, "v\u{1b}]0;x\u{7}*")];
+        let x = RulePattern::glob("x*").expect("a glob");
+        let err = require(&rules, RuleLookup::Pattern(&x), &RepoSlug::new("o", "r")).unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains('\u{1b}') && text.contains("v^[]0;x^G*"), "{text:?}");
     }
 }

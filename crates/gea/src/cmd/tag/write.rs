@@ -7,7 +7,7 @@ use gitea_model::CreateTagOption;
 use super::read::tag_rows;
 use crate::args::{RefName, RevArg, YesArg};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, usage};
+use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -72,7 +72,13 @@ pub async fn create(
         target: a.target.as_ref().map(ToString::to_string),
         message: a.message.clone(),
     };
-    let tag = support::api(rt).repo().create_tag(&slug.owner, &slug.name, &option).await?;
+    let tag = support::api(rt).repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(
+        |e| match a.target.as_ref().filter(|_| resolve::is_missing(&e)) {
+            // The new tag cannot be missing; what is, is the ref it would point at.
+            Some(target) => resolve::retarget_missing(e, Resource::Commit, target, &slug),
+            None => e,
+        },
+    )?;
     let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
     emit.done(&format!("Created {kind} {} of {slug}", tag.name));
     emit.detail(support::to_value(&tag)?, tag_rows(&tag))

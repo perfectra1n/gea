@@ -9,8 +9,8 @@ use super::Refusal;
 /// line so a name git would refuse never reaches the server as an opaque 422.
 ///
 /// Refused: empty; a leading `-` (it would read as a flag) or `/`; a trailing `/`, `.` or
-/// `.lock`; `..`, `//`, `@{`, a lone `@`; a component starting with `.`; whitespace, a control
-/// character, or any of `~ ^ : ? * [ \`.
+/// `.lock`; `..`, `//`, `@{`, a lone `@`; a component starting with `.`; an ASCII space or
+/// control character, or any of `~ ^ : ? * [ \`. Anything else git accepts is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RefName(String);
 
@@ -70,8 +70,10 @@ fn why_not(name: &str) -> Option<&'static str> {
     if name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock")) {
         return Some("a component starts with '.' or ends with '.lock'");
     }
-    if name.chars().any(|c| c.is_whitespace() || c.is_control() || FORBIDDEN.contains(&c)) {
-        return Some("it contains whitespace, a control character, or one of ~ ^ : ? * [ \\");
+    // Exactly git's set: ASCII space and control characters (DEL included). Other Unicode
+    // spaces and the C1 range are bytes git accepts in a ref name.
+    if name.chars().any(|c| c == ' ' || c.is_ascii_control() || FORBIDDEN.contains(&c)) {
+        return Some("it contains a space, a control character, or one of ~ ^ : ? * [ \\");
     }
     None
 }
@@ -82,7 +84,18 @@ mod tests {
 
     #[test]
     fn refname_follows_check_ref_format() {
-        let ok = ["main", "feat/x", "release/1.2", "v1.2.0", "a-b_c", "ünïcode", "x.y"];
+        // A no-break space and a C1 character are bytes git accepts; only ASCII ones are refused.
+        let ok = [
+            "main",
+            "feat/x",
+            "release/1.2",
+            "v1.2.0",
+            "a-b_c",
+            "ünïcode",
+            "x.y",
+            "a\u{a0}b",
+            "a\u{85}b",
+        ];
         for name in ok {
             assert_eq!(name.parse::<RefName>().map(|r| r.to_string()).ok().as_deref(), Some(name));
         }
@@ -109,6 +122,7 @@ mod tests {
             "a\\b",
             "tab\tx",
             "a/b.lock/c",
+            "del\u{7f}",
         ];
         for name in bad {
             let err = gitea_core::Error::from(name.parse::<RefName>().expect_err(name));

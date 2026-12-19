@@ -134,7 +134,10 @@ impl<T> Miss<'_, T> {
         id_of: impl Fn(&T) -> String,
     ) -> Error {
         match self {
-            Miss::None { mut known } => {
+            Miss::None { known } => {
+                // The names are the server's, and so are whatever control characters they hold.
+                let mut known: Vec<String> =
+                    known.into_iter().map(crate::output::table::defang).collect();
                 known.sort_unstable();
                 usage(format!(
                     "{place} has no {} {} {name:?}; it has: {}",
@@ -149,7 +152,10 @@ impl<T> Miss<'_, T> {
                 hits.len(),
                 noun.many,
                 noun.called,
-                hits.iter().map(|hit| id_of(hit)).collect::<Vec<_>>().join(", "),
+                hits.iter()
+                    .map(|hit| crate::output::table::defang(&id_of(hit)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 noun.keys,
             )),
         }
