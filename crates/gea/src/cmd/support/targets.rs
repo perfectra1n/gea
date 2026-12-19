@@ -41,16 +41,41 @@ impl<T> Plan<T> {
     /// All of them are checked even after one fails, so the error lists every bad target at
     /// once. With one target its own error is returned unchanged; with several, the failures
     /// become [`ErrorKind::TargetsFailed`], each named by the raw target's `Display`.
-    pub async fn resolve<R: Display>(
+    ///
+    /// Two raw targets that resolve to one thing (`key` gives what a resolved target *is*: an
+    /// id, not the text typed) are acted on once, in first-seen order, with a note on stderr.
+    /// Acting twice would fail the second time on what the first already did.
+    pub async fn resolve<R: Display, K: PartialEq>(
+        raw: &[R],
+        resolve: impl AsyncFnMut(&R) -> Result<T>,
+        key: impl Fn(&T) -> K,
+    ) -> Result<Self> {
+        Self::resolve_reporting(raw, resolve, key, &mut |line| super::warn(line)).await
+    }
+
+    /// [`Plan::resolve`], with the note about a merged duplicate sent to `report`.
+    async fn resolve_reporting<R: Display, K: PartialEq>(
         raw: &[R],
         mut resolve: impl AsyncFnMut(&R) -> Result<T>,
+        key: impl Fn(&T) -> K,
+        report: &mut dyn FnMut(&str),
     ) -> Result<Self> {
         let total = raw.len();
-        let mut targets = Vec::with_capacity(total);
+        let mut targets: Vec<Target<T>> = Vec::with_capacity(total);
         let mut failed = Vec::new();
         for r in raw {
             match resolve(r).await {
-                Ok(value) => targets.push(Target { label: r.to_string(), value }),
+                Ok(value) => {
+                    let label = r.to_string();
+                    let id = key(&value);
+                    match targets.iter().find(|t| key(&t.value) == id) {
+                        Some(first) => report(&format!(
+                            "`{}` and `{label}` name the same target; acting on it once",
+                            first.label
+                        )),
+                        None => targets.push(Target { label, value }),
+                    }
+                }
                 Err(e) if total == 1 => return Err(e),
                 Err(e) => failed.push((r.to_string(), e.to_string())),
             }
@@ -168,9 +193,11 @@ mod tests {
     /// What `issue delete` does through a plan: check, act, report on stdout; the failure lines
     /// go to `report` and the result is returned whole.
     async fn delete(api: &Api, raw: &[IssueIndex], emit: &mut Emit) -> (Result<()>, Vec<String>) {
-        let plan = match Plan::resolve(raw, async |n: &IssueIndex| {
-            api.issue().get_issue("o", "r", n.get()).await
-        })
+        let plan = match Plan::resolve(
+            raw,
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |issue| issue.number,
+        )
         .await
         {
             Ok(plan) => plan,
@@ -282,6 +309,37 @@ mod tests {
         assert_eq!(buf.text(), "", "nothing was deleted, so nothing says it was");
         assert!(deletes(&fake).is_empty(), "a dry run sends no write");
         assert_eq!(log.entries().len(), 3, "every target's write is in the preview");
+    }
+
+    /// Bug this prevents: `label delete bug Bug` or `issue delete 1 '#1'` deleting once and then
+    /// failing on the second, already-deleted target, so a command that did what was asked exited
+    /// 1. Targets are merged by what they resolve to, not by their text, and the merge is said.
+    #[tokio::test]
+    async fn two_names_for_one_target_act_once_with_a_note() {
+        let fake = forge(None, None);
+        let api = testing::api(fake.clone());
+        let mut notes = Vec::new();
+        let raw = ["1", "#1", "2"];
+        let plan = Plan::resolve_reporting(
+            &raw,
+            async |n: &&str| {
+                let n: IssueIndex = n.parse().map_err(|_| gitea_core::error::usage("a number"))?;
+                api.issue().get_issue("o", "r", n.get()).await
+            },
+            |issue| issue.number,
+            &mut |l| notes.push(l.to_owned()),
+        )
+        .await
+        .unwrap();
+        let mut acted = Vec::new();
+        plan.run_reporting(&mut |_| {}, async |issue| {
+            acted.push(issue.number.get());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(acted, [1, 2], "first-seen order, each once");
+        assert_eq!(notes, ["`1` and `#1` name the same target; acting on it once"]);
     }
 
     /// Several targets are confirmed in one question naming each; a single target keeps the
