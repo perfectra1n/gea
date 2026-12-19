@@ -725,7 +725,12 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             },
         )
         .await;
-    let outcome = Cleanup { repo: &repo, deleted: deleted_tags, left: left.into_inner() };
+    let outcome = Cleanup {
+        repo: &repo,
+        deleted: deleted_tags,
+        left: left.into_inner(),
+        untagged: untagged.into_inner(),
+    };
     outcome.into_result(result)
 }
 
@@ -736,6 +741,8 @@ struct Cleanup<'a> {
     deleted: Vec<String>,
     /// Tags whose releases were deleted but which were not, with why.
     left: Vec<(String, StepFailure)>,
+    /// Tags whose releases had none to delete (a draft's), so no tag delete is claimed for them.
+    untagged: Vec<String>,
 }
 
 impl Cleanup<'_> {
@@ -750,10 +757,11 @@ impl Cleanup<'_> {
         if self.left.is_empty() {
             return result;
         }
-        let Cleanup { repo, deleted, left } = self;
+        let Cleanup { repo, deleted, left, untagged } = self;
         match result {
             Ok(()) => {
-                let kept = |tag: &String| left.iter().any(|(t, _)| t == tag);
+                let kept =
+                    |tag: &String| left.iter().any(|(t, _)| t == tag) || untagged.contains(tag);
                 let done = deleted
                     .iter()
                     .map(|tag| format!("delete release {tag}"))
@@ -896,6 +904,18 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     }
     let names = upload_names(&a.assets, a.name.as_ref().map(AttachmentName::as_str))?;
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    // Every name is checked against the release before the first upload, so a refusal (exit 2)
+    // still means nothing was sent.
+    if !a.clobber {
+        let taken = a
+            .assets
+            .iter()
+            .zip(&names)
+            .find(|(_, name)| release.assets.iter().any(|asset| asset.name == name.as_str()));
+        if let Some((path, name)) = taken {
+            return Err(asset_taken(name, path));
+        }
+    }
 
     let mut uploaded = Vec::new();
     for (path, name) in a.assets.iter().zip(&names) {
@@ -936,6 +956,18 @@ fn upload_names(paths: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> 
     Ok(names)
 }
 
+/// Uploading `path` as `name`, which the release already has, without `--clobber`.
+///
+/// `Usage`, not `ErrorKind::Conflict`: nothing has been sent, so a headline saying the *server*
+/// refused a conflict would point at the wrong place.
+fn asset_taken(name: &str, path: &Path) -> Error {
+    support::usage(format!(
+        "an asset called {name:?} is already attached to this release (uploading {}); pass \
+         --clobber to replace it",
+        path.display()
+    ))
+}
+
 async fn upload_one(
     cx: &Cx,
     release: ReleaseId,
@@ -946,13 +978,7 @@ async fn upload_one(
 ) -> Result<Attachment> {
     if let Some(old) = existing.iter().find(|a| a.name == name) {
         if !clobber {
-            // `Usage`, not `ErrorKind::Conflict`: nothing has been sent, so a headline saying
-            // the *server* refused a conflict would point at the wrong place.
-            return Err(support::usage(format!(
-                "an asset called {name:?} is already attached to this release (uploading {}); \
-                 pass --clobber to replace it",
-                path.display()
-            )));
+            return Err(asset_taken(name, path));
         }
         // Deleted first: Gitea happily accepts two assets with the same name, and a release
         // with two `gea-x86_64.tar.gz` files is worse than a failed upload.
@@ -1500,6 +1526,35 @@ mod tests {
         };
         delete(&mut cx, &args).await.unwrap();
         assert_eq!(text(&buf), "Deleted release v1.0.0, which had no git tag\n");
+    }
+
+    /// Bug this prevents: `upload v1 a.tgz checksums.txt` uploading a.tgz and only then
+    /// refusing checksums.txt as already attached, so exit 2 no longer meant nothing was sent.
+    #[tokio::test]
+    async fn upload_checks_every_name_against_the_release_before_sending() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.tgz", "checksums.txt"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("\"checksums.txt\" is already attached"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing was uploaded");
     }
 
     /// Bug this prevents: `upload v1 linux/app.tgz mac/app.tgz` making two assets of one name,
