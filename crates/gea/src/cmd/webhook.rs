@@ -341,7 +341,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Edit(a) => {
             SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
             let config = config_from(&a.field)?;
-            refuse_secret_on_edit(&config, a.secret_file.as_ref())?;
+            refuse_secret_on_edit(&config, a.secret_file.as_ref(), &support::reach_args(globals))?;
             let header = a
                 .authorization_header_file
                 .as_ref()
@@ -730,15 +730,20 @@ fn create_config(args: &CreateArgs) -> Result<(BTreeMap<String, String>, Option<
 const SECRET: &str = "secret";
 
 /// D7: Gitea's `editHook` never reads `config.secret` (see the module docs), so an edit that
-/// carries one would report success and change nothing. Refused before any request.
-fn refuse_secret_on_edit(config: &BTreeMap<String, String>, file: Option<&FileArg>) -> Result<()> {
+/// carries one would report success and change nothing. Refused before any request. `reach` is
+/// [`support::reach_args`], for the commands the refusal names.
+fn refuse_secret_on_edit(
+    config: &BTreeMap<String, String>,
+    file: Option<&FileArg>,
+    reach: &str,
+) -> Result<()> {
     if file.is_none() && !config.contains_key(SECRET) {
         return Ok(());
     }
-    Err(support::usage(
+    Err(support::usage(format!(
         "Gitea cannot change a hook's signing secret; delete and recreate the hook \
-         (`gea webhook delete ID` then `gea webhook create … --secret-file FILE`)",
-    ))
+         (`gea{reach} webhook delete ID` then `gea{reach} webhook create … --secret-file FILE`)"
+    )))
 }
 
 /// A secret named by a file flag, shaped as a token is (one trailing newline dropped). Under a
@@ -792,7 +797,7 @@ fn warn_if_name_dropped(sent: Option<&HookName>, hook: &Hook) {
     {
         crate::cmd::support::warn(&format!(
             "warning: webhook {} came back without the name {}; this Gitea may not support hook \
-             names (`gea nodeinfo` shows its version)",
+             names",
             hook.id,
             crate::output::table::defang_line(name.as_str())
         ));

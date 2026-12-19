@@ -348,6 +348,7 @@ async fn list(
     emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::List).await?;
+    let reach = support::reach_args(globals);
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
@@ -359,7 +360,7 @@ async fn list(
         args.name.as_deref(),
     )
     .await
-    .map_err(|e| explain(e, &owner))?;
+    .map_err(|e| explain(e, &reach, &owner))?;
 
     if args.linked {
         // The API has no "linked to this repository" filter, so it is applied here. Named
@@ -368,7 +369,7 @@ async fn list(
         packages.retain(|p| p.repository.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name)));
     }
 
-    let shown = Shown::counted("packages").when_empty(nothing(&owner, args));
+    let shown = Shown::counted("packages").when_empty(nothing(&reach, &owner, args));
     emit.list(&packages, shown, |t| fill_list(t, &packages))
 }
 
@@ -388,7 +389,7 @@ pub(crate) fn fill_list(t: &mut Table, packages: &[Package]) {
     }
 }
 
-fn nothing(owner: &str, args: &ListArgs) -> String {
+fn nothing(reach: &str, owner: &str, args: &ListArgs) -> String {
     let mut filters: Vec<String> = Vec::new();
     if let Some(t) = &args.r#type {
         filters.push(format!("type {t}"));
@@ -405,7 +406,7 @@ fn nothing(owner: &str, args: &ListArgs) -> String {
         format!(" matching {}", filters.join(" and "))
     };
     format!(
-        "{owner} has no packages{suffix}. Publish with the registry's own tool, such as cargo publish, npm publish, or docker push, or upload to the generic registry with gea package upload."
+        "{owner} has no packages{suffix}. Publish with the registry's own tool, such as cargo publish, npm publish, or docker push, or upload to the generic registry with gea{reach} package upload."
     )
 }
 
@@ -516,7 +517,7 @@ async fn files(
         .package()
         .list_package_files(&owner, &found.r#type, &found.name, &found.version)
         .await
-        .map_err(|e| explain(e, &owner))?;
+        .map_err(|e| explain(e, &reach, &owner))?;
 
     let shown = Shown::counted("files").when_empty(format!(
         "{} {} has no files recorded",
@@ -576,7 +577,9 @@ async fn versions(
         |p| ops.list_package_versions_page(&owner, &kind, &name, &query, p),
     )
     .await
-    .map_err(|e| explain_missing(e, &owner, &name, None, Some(&kind)))?;
+    .map_err(|e| {
+        explain_missing(e, &support::reach_args(globals), &owner, &name, None, Some(&kind))
+    })?;
     let shown = fetched.counted("versions");
     let versions = fetched.items;
     emit.list(&versions, shown, |t| fill_versions(t, &versions))
@@ -752,7 +755,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     api.package()
         .delete_package_version(&owner, &found.r#type, &found.name, &found.version)
         .await
-        .map_err(|e| explain(e, &owner))?;
+        .map_err(|e| explain(e, &reach, &owner))?;
     support::note(
         rt.term(),
         &format!(
@@ -809,7 +812,7 @@ async fn delete_all(
     api.package()
         .delete_package(owner, &package.r#type, &package.name)
         .await
-        .map_err(|e| explain(e, owner))?;
+        .map_err(|e| explain(e, reach, owner))?;
     support::note(
         rt.term(),
         &format!(
@@ -1031,12 +1034,16 @@ fn digest(path: &std::path::Path) -> std::io::Result<(u64, String)> {
 
 /// The version's files, or none when the version does not exist yet (which the first upload
 /// creates).
-async fn version_files(api: &Api, target: &Target<'_>) -> Result<Vec<gitea_model::PackageFile>> {
+async fn version_files(
+    api: &Api,
+    reach: &str,
+    target: &Target<'_>,
+) -> Result<Vec<gitea_model::PackageFile>> {
     let Target { owner, name, version } = *target;
     match api.package().list_package_files(owner, GENERIC, name, version).await {
         Ok(files) => Ok(files),
         Err(e) if e.is_not_found() => Ok(Vec::new()),
-        Err(e) => Err(explain(e, owner)),
+        Err(e) => Err(explain(e, reach, owner)),
     }
 }
 
@@ -1055,7 +1062,7 @@ async fn upload(
     // A version keeps its files. A name it holds with this very content is skipped, so a re-run
     // after a partial upload converges; a name it holds with other content is refused before
     // anything is sent, rather than stopping halfway with some files in.
-    let existing = version_files(api, &target).await?;
+    let existing = version_files(api, &reach, &target).await?;
     let mut done: Vec<String> = Vec::new();
     let mut to_send: Vec<&Upload> = Vec::new();
     for file in files {
@@ -1119,7 +1126,7 @@ async fn upload(
             Err(e) => {
                 // Whatever failed, the version may hold the file anyway (a proxy timing out on
                 // a PUT that landed): read what it holds before saying what happened.
-                let now = version_files(api, &target).await.unwrap_or_default();
+                let now = version_files(api, &reach, &target).await.unwrap_or_default();
                 match file.held_in(&now) {
                     Held::Same => support::warn(&format!(
                         "note: the upload of {} reported a failure, but the version holds it \
@@ -1218,7 +1225,7 @@ async fn upload_failed(
              of Gitea (nginx's client_max_body_size, for one); Gitea's own size and quota limits \
              answer 403",
         ),
-        _ => explain(e, owner),
+        _ => explain(e, reach, owner),
     }
 }
 
@@ -1415,10 +1422,10 @@ async fn resolve(
             .package()
             .get_package(owner, t, name, v)
             .await
-            .map_err(|e| explain_missing(e, owner, name, Some(v), Some(t)));
+            .map_err(|e| explain_missing(e, reach, owner, name, Some(v), Some(t)));
     }
 
-    let candidates = named_versions(api, owner, r#type, name).await?;
+    let candidates = named_versions(api, reach, owner, r#type, name).await?;
     let candidates = match version {
         None => candidates,
         Some(v) => same_version(candidates, v),
@@ -1426,7 +1433,9 @@ async fn resolve(
 
     match <[Package; 1]>::try_from(candidates) {
         Ok([only]) => Ok(only),
-        Err(candidates) if candidates.is_empty() => Err(missing(owner, name, version, r#type)),
+        Err(candidates) if candidates.is_empty() => {
+            Err(missing(reach, owner, name, version, r#type))
+        }
         Err(candidates) => Err(ambiguous(verb, reach, owner, name, &candidates)),
     }
 }
@@ -1479,9 +1488,9 @@ async fn whole(
         .list_package_versions(owner, &kind, &name, &query)
         .try_collect()
         .await
-        .map_err(|e| explain_missing(e, owner, &name, None, Some(&kind)))?;
+        .map_err(|e| explain_missing(e, again.reach, owner, &name, None, Some(&kind)))?;
     if versions.is_empty() {
-        return Err(missing(owner, &name, None, Some(&kind)));
+        return Err(missing(again.reach, owner, &name, None, Some(&kind)));
     }
     Ok(Whole { name, r#type: kind, versions })
 }
@@ -1509,14 +1518,14 @@ async fn package_type(
     if let Some(t) = given {
         return Ok((t.as_str().to_owned(), name.to_owned()));
     }
-    let rows = named_versions(api, owner, None, name).await?;
+    let rows = named_versions(api, again.reach, owner, None, name).await?;
     let mut kinds: Vec<(&str, &str)> =
         rows.iter().map(|p| (p.r#type.as_str(), p.name.as_str())).collect();
     kinds.sort_unstable();
     kinds.dedup();
     match kinds.as_slice() {
         [(kind, server_name)] => Ok(((*kind).to_owned(), (*server_name).to_owned())),
-        [] => Err(missing(owner, name, None, None)),
+        [] => Err(missing(again.reach, owner, name, None, None)),
         several => {
             let lines: String = several
                 .iter()
@@ -1547,6 +1556,7 @@ async fn package_type(
 /// an owner with many packages cannot make a real package look missing.
 async fn named_versions(
     api: &Api,
+    reach: &str,
     owner: &str,
     r#type: Option<&str>,
     name: &str,
@@ -1561,7 +1571,7 @@ async fn named_versions(
         .list_packages(owner, &query)
         .try_collect()
         .await
-        .map_err(|e| explain(e, owner))?;
+        .map_err(|e| explain(e, reach, owner))?;
     Ok(named(rows, name))
 }
 
@@ -1601,7 +1611,13 @@ fn named(rows: Vec<Package>, name: &str) -> Vec<Package> {
 
 /// No package by that name (and version, and type), found locally: there was no server reply to
 /// quote, so it is a not-found with the advice, never a usage error.
-fn missing(owner: &str, name: &str, version: Option<&str>, r#type: Option<&str>) -> Error {
+fn missing(
+    reach: &str,
+    owner: &str,
+    name: &str,
+    version: Option<&str>,
+    r#type: Option<&str>,
+) -> Error {
     explain_missing(
         Error::new(ErrorKind::ResourceNotFound {
             kind: Resource::Package,
@@ -1611,6 +1627,7 @@ fn missing(owner: &str, name: &str, version: Option<&str>, r#type: Option<&str>)
             // Discovered locally: there was no server reply to quote.
             server_message: None,
         }),
+        reach,
         owner,
         name,
         version,
@@ -1679,6 +1696,7 @@ fn ambiguous(verb: Verb, reach: &str, owner: &str, name: &str, candidates: &[Pac
 
 fn explain_missing(
     e: Error,
+    reach: &str,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -1687,7 +1705,7 @@ fn explain_missing(
     match &*e.kind {
         // The route itself is missing (an older Gitea, or the registry switched off): not a
         // missing package.
-        ErrorKind::RouteNotFound { .. } => return explain(e, owner),
+        ErrorKind::RouteNotFound { .. } => return explain(e, reach, owner),
         _ if !e.is_not_found() => return e,
         _ => {}
     }
@@ -1697,18 +1715,20 @@ fn explain_missing(
         _ => name.to_owned(),
     };
     e.with_hint(format!(
-        "{owner} has no package {what}. Check the user or organization name, then run `gea package list {}`.",
+        "{owner} has no package {what}. Check the user or organization name, then run `gea{reach} package list {}`.",
         word(owner)
     ))
 }
 
-fn explain(e: Error, owner: &str) -> Error {
+/// A failed package request explained. `reach` is [`support::reach_args`], for the commands the
+/// hints name.
+fn explain(e: Error, reach: &str, owner: &str) -> Error {
     match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => e.with_hint(
+        ErrorKind::RouteNotFound { .. } => e.with_hint(format!(
             "this instance did not answer the package endpoint; the registry can be switched off \
-             with [packages] ENABLED = false in app.ini. `gea nodeinfo` shows what the instance \
-             is running.",
-        ),
+             with [packages] ENABLED = false in app.ini. `gea{reach} nodeinfo` shows what the \
+             instance is running."
+        )),
         ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
             "no such owner {owner:?}, or they have no package registry. Packages belong to a user \
              or an organization, never to a repository."
@@ -1928,6 +1948,7 @@ mod tests {
                 org: None,
                 server_message: None,
             }),
+            " --host forge.test",
             "acme",
             "mycrate",
             Some("1.0.0"),
@@ -1937,7 +1958,8 @@ mod tests {
         assert!(matches!(*e.kind, ErrorKind::ResourceNotFound { .. }), "{:?}", e.kind);
         assert_eq!(e.ctx.status, Some(404));
         let msg = rendered(&e);
-        assert!(msg.contains("gea package list acme"), "{msg}");
+        // The command it names reaches the instance this one ran against.
+        assert!(msg.contains("gea --host forge.test package list acme"), "{msg}");
         assert!(msg.contains("organization name"), "{msg}");
     }
 
@@ -1953,6 +1975,7 @@ mod tests {
                 org: None,
                 server_message: None,
             }),
+            "",
             "acme",
         );
         assert_eq!(owner.exit_code(), 5);
@@ -1965,6 +1988,7 @@ mod tests {
                 path: "/packages/acme".to_owned(),
                 instance: None,
             }),
+            "",
             "acme",
         );
         assert_eq!(route.exit_code(), 5);
