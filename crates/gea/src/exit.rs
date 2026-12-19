@@ -342,6 +342,12 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
         ErrorKind::Warning { problem, fix } => {
             ErrorKind::Warning { problem: problem.clone(), fix: fix.clone() }
         }
+        ErrorKind::ConnectionSetting { host, key, path, reason } => ErrorKind::ConnectionSetting {
+            host: host.clone(),
+            key: *key,
+            path: path.clone(),
+            reason: reason.clone(),
+        },
         ErrorKind::UnknownHost { given, known } => {
             ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
         }
@@ -465,6 +471,12 @@ mod tests {
                 reason: None,
             },
             ErrorKind::TlsVerificationDisabled { source: gitea_core::http::InsecureSource::Flag },
+            ErrorKind::ConnectionSetting {
+                host: "git.example.org".into(),
+                key: gitea_core::config::InstanceKey::CaFile,
+                path: Some("/h/ca.pem".into()),
+                reason: "the path is not text".into(),
+            },
             crate::cmd::alias::already_set("co", "aliases.toml"),
             crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
             crate::cmd::auth::login::login_ignored("alice", "bob", &host),
