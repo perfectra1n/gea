@@ -281,7 +281,14 @@ pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
     }
 }
 
-/// Standard output, as a command's primary output reaches it.
+/// Standard output, as a command's primary output reaches it: the one way anything a command
+/// prints gets to stdout (a source scan in this module's tests keeps it that way).
+///
+/// A dry run of a write with `--json` or `--jq` promises that stdout carries the JSON report and
+/// nothing else, so `gea … --dry-run --json | jq` always parses (see
+/// [`crate::session::report_owns_stdout`]). The report is written by `crate::exit` after the
+/// command, to [`process_stdout`]; whatever the command prints on the way here (a table, a "nothing
+/// to do" line) goes to stderr instead, where a person still sees it.
 ///
 /// Under test, a thread that installed a [`capture::Buffer`] gets that instead, which is how a
 /// whole command run in-process has what it printed asserted on.
@@ -290,7 +297,26 @@ pub fn stdout() -> Box<dyn Write> {
     if let Some(buf) = capture::installed() {
         return Box::new(buf);
     }
-    Box::new(io::stdout())
+    match Stream::current() {
+        Stream::Stdout => Box::new(io::stdout()),
+        Stream::Stderr => Box::new(io::stderr()),
+    }
+}
+
+/// The process stream a command's output reaches through [`stdout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// The process's stdout: the usual case.
+    Stdout,
+    /// stderr, because the dry run's JSON report owns stdout.
+    Stderr,
+}
+
+impl Stream {
+    /// Where [`stdout`] writes in this invocation.
+    pub fn current() -> Self {
+        if crate::session::report_owns_stdout() { Self::Stderr } else { Self::Stdout }
+    }
 }
 
 /// The process's own standard output, bypassing [`stdout`]: for the dry-run report, which comes
