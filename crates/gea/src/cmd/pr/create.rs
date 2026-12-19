@@ -223,11 +223,10 @@ pub async fn run(
         Ok(pr) => pr,
         Err(e) => {
             if let Some(path) = &recovery {
-                eprintln!(
-                    "your title and body were saved; re-run with --recover to reuse them \
-                     ({})",
+                support::warn(&format!(
+                    "your title and body were saved; re-run with --recover to reuse them ({})",
                     path.display()
-                );
+                ));
             }
             return Err(e);
         }
@@ -563,7 +562,8 @@ async fn agit(
     // too, but through the error `push_agit` returns rather than ahead of it, so that its text is
     // redacted first — see "Where a refusal is printed" in the module docs.
     if !outcome.stderr.trim().is_empty() {
-        eprint!("{}", outcome.stderr);
+        // Verbatim: `warn` supplies the newline git's own output already ends with.
+        support::warn(outcome.stderr.strip_suffix('\n').unwrap_or(&outcome.stderr));
     }
 
     // Everything past this point is a READ, and the write already succeeded. Nothing here may
