@@ -924,6 +924,41 @@ fn config_path_names_the_files_in_use() {
     assert_eq!(unset.stdout, "enabled\tdefault\n");
 }
 
+/// `git_protocol = ssh` makes `repo clone` use the `ssh_url` the server advertises, and
+/// `--https` takes it back. Under `--dry-run`, so the clone itself (which would need an SSH
+/// server and a key) is reported rather than run.
+#[test]
+fn git_protocol_ssh_makes_clone_use_the_ssh_url() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["config set", "repo clone"], hits: ["repoGet"]);
+
+    let repo = TestRepo::create(inst, "git-protocol");
+    let (code, body) = repo.api("GET", "", None);
+    assert_eq!(code, 200, "{body}");
+    let found: serde_json::Value = serde_json::from_str(&body).expect("a repository");
+    let ssh_url = found["ssh_url"].as_str().expect("an ssh_url").to_owned();
+    let clone_url = found["clone_url"].as_str().expect("a clone_url").to_owned();
+    assert!(!ssh_url.is_empty() && ssh_url != clone_url, "the instance advertises SSH: {body}");
+
+    let cfg = Config::new("git-protocol");
+    // The harness's GEA_HOST/GEA_TOKEN authenticate; only the configuration directory is ours.
+    let env = [("GEA_CONFIG_DIR", cfg.path.as_str())];
+    let here = Scratch::new("git-protocol");
+    inst.gea_env(here.path(), &env, ["config", "set", "git_protocol", "ssh"])
+        .assert_ok("gea config set git_protocol ssh");
+
+    let ssh = inst.gea_env(here.path(), &env, ["repo", "clone", &repo.slug(), "--dry-run"]);
+    ssh.assert_ok("gea repo clone --dry-run under git_protocol = ssh");
+    ssh.assert_says(&ssh_url);
+
+    let https =
+        inst.gea_env(here.path(), &env, ["repo", "clone", &repo.slug(), "--https", "--dry-run"]);
+    https.assert_ok("gea repo clone --https --dry-run");
+    https.assert_says(&clone_url);
+    assert!(!https.stdout.contains(&ssh_url), "--https still used SSH:\n{}", https.stdout);
+    assert!(!here.path().join(&repo.name).exists(), "a dry run cloned");
+}
+
 // ------------------------------------------------------------------------------------- alias
 
 /// The claim the whole alias feature makes: `gea alias set X '<command>'` then `gea X` runs that

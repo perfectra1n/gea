@@ -852,9 +852,9 @@ pub mod testing {
         SEAM.with(|s| s.borrow().clone())
     }
 
-    /// The configuration a seam stands for: nothing in `config.toml`, and `hosts.toml` holding
-    /// [`BASE`] as the active host, with the login `tester`. For the commands that read configuration without a
-    /// [`Runtime`] (`auth`'s), so they too run hermetically under a seam.
+    /// The configuration a seam stands for: the settings [`configure`] set in `config.toml`, and
+    /// `hosts.toml` holding [`BASE`] as the active host, with the login `tester`. For the commands
+    /// that read configuration without a [`Runtime`] (`auth`'s), so they too run hermetically under a seam.
     pub fn config() -> Result<(Config, Hosts)> {
         // Paths that are never written: nothing saves, and a test that tried would fail loudly
         // on a directory that does not exist rather than litter the real one.
