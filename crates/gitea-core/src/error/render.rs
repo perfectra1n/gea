@@ -1945,14 +1945,21 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Proof::Token => a
                     .todo(Line::text(format!("to log in as {asked}, use a token {asked} created:")))
                     .todo(Line::text("").and_cmd(login(""))),
+                // The key to sign with is one on `asked`'s account: named by its fingerprint
+                // in ssh-agent, which lists them, or by its file.
                 Proof::SshKey => a
                     .todo(Line::text(format!(
-                        "to log in as {asked}, sign with a key on {asked}'s account, held by \
-                         ssh-agent or in a file (--ssh-key FILE):"
+                        "to log in as {asked}, sign with one of {asked}'s keys; list the agent's:"
                     )))
-                    .todo(Line::text("").and_cmd(login(" --ssh-agent-key"))),
+                    .todo(Line::text("").and_cmd("ssh-add -l"))
+                    .todo(Line::text("then: ").and_cmd(login(" --ssh-agent-key SHA256:…")))
+                    .todo(Line::text("or, for a key file: ").and_cmd(login(" --ssh-key FILE"))),
             }
         }
+        Warning { fix: WarningFix::SavedAs { host }, .. } => a.todo(
+            Line::text("see how it is saved: ")
+                .and_cmd(format!("gea auth status --host {}", crate::dry_run::shell_word(host))),
+        ),
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
@@ -3814,6 +3821,7 @@ mod tests {
             ReplaceAlias { .. } => "ReplaceAlias",
             CorrectAlias { .. } => "CorrectAlias",
             LogInAs { .. } => "LogInAs",
+            SavedAs { .. } => "SavedAs",
             Unset(_) => "Unset",
             SetOneOf { .. } => "SetOneOf",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
@@ -3853,6 +3861,7 @@ mod tests {
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
             SetAgain { key: crate::config::InstanceKey::CaFile, host: "git.example.org".into() },
+            SavedAs { host: "git.example.org".into() },
             SetOrDropHeader {
                 var: "PROXY_TOKEN".into(),
                 header: "x-proxy".into(),
@@ -3867,7 +3876,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 12, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 13, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -4202,8 +4211,9 @@ mod tests {
                 host: "git.example.org".into(),
                 with: Proof::SshKey,
             },
-            "  to log in as alice, sign with a key on alice's account, held by ssh-agent or\n  \
-             in a file (--ssh-key FILE):\n  gea auth login --host git.example.org --ssh-agent-key",
+            "  to log in as alice, sign with one of alice's keys; list the agent's:\n  \
+             ssh-add -l\n  then: gea auth login --host git.example.org --ssh-agent-key SHA256:…\n  \
+             or, for a key file: gea auth login --host git.example.org --ssh-key FILE",
         );
         // The host as one shell word, so the command pastes whatever the saved name is.
         ends(

@@ -467,9 +467,12 @@ fn store_token(
         let me = common::whoami(&client).await?;
 
         // Compared as the saved logins are looked up, exactly: `--login Alice` for alice is
-        // filed under `alice`, which a later `--login Alice` would not find, so it is said.
+        // filed under `alice`, which a later `--login Alice` would not find, so it is said. A
+        // minted token is the account `--login` signed in as, so for one only a difference in
+        // case is worth saying.
         if let Some(asked) = globals.login.as_deref()
             && asked != me.login
+            && (created.is_none() || asked.eq_ignore_ascii_case(&me.login))
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
@@ -582,8 +585,18 @@ fn read_stdin_token() -> Result<String> {
 }
 
 /// The warning for `--login asked` given a credential that authenticates as `actual`: it is
-/// filed under `actual`, and one filed under `asked` is a token `asked` created.
+/// filed under `actual`, and one filed under `asked` is a token `asked` created. When the two
+/// differ only in case they are one account, and the warning says only how it is saved.
 pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, proof: Proof) -> ErrorKind {
+    if asked.eq_ignore_ascii_case(actual) {
+        return ErrorKind::Warning {
+            problem: format!(
+                "the login is saved as {actual}, as the account spells it, not {asked}: later \
+                 commands name it --login {actual}"
+            ),
+            fix: WarningFix::SavedAs { host: host.to_string() },
+        };
+    }
     let what = proof.noun();
     ErrorKind::Warning {
         problem: format!(
@@ -597,6 +610,22 @@ pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, proof: Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--login Alice` for alice's credential told it was ignored, and sent
+    /// to make a token alice created, which is the one it already has.
+    #[test]
+    fn a_login_that_differs_only_in_case_is_told_how_it_is_saved() {
+        let host = HostKey::parse("git.example.org").unwrap();
+        let ErrorKind::Warning { problem, fix } =
+            login_ignored("Alice", "alice", &host, Proof::Token)
+        else {
+            panic!("a warning")
+        };
+        assert!(problem.contains("--login alice") && !problem.contains("ignored"), "{problem}");
+        assert_eq!(fix, WarningFix::SavedAs { host: "git.example.org".into() });
+        let other = login_ignored("bob", "alice", &host, Proof::Token);
+        assert!(matches!(other, ErrorKind::Warning { fix: WarningFix::LogInAs { .. }, .. }));
+    }
 
     /// Bug this prevents: a trailing newline surviving into the `Authorization` header, so
     /// `gea auth login --with-token < token.txt` fails with a 401 that blames the token rather

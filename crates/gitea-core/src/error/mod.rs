@@ -486,6 +486,9 @@ pub enum WarningFix {
     /// someone else: one filed under `asked` is a token `asked` created, or a key on `asked`'s
     /// account, logged in with on `host`.
     LogInAs { asked: String, host: String, with: Proof },
+    /// A login was saved under the account's own spelling of its name: `gea auth status` on
+    /// `host` shows it.
+    SavedAs { host: String },
     /// Environment variables gea reads that only the shell that set them can clear.
     Unset(Vec<String>),
     /// The environment variable `var` holds a value gea does not read: set it to one of
