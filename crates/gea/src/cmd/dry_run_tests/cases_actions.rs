@@ -8,6 +8,10 @@ const RUN: &str = r#"{"id":6442,"run_number":12,"status":"completed","conclusion
 /// Run 6443, still going, for `run cancel`.
 const RUN_IN_PROGRESS: &str = r#"{"id":6443,"run_number":13,"status":"in_progress","path":"ci.yml@refs/heads/main","event":"push"}"#;
 
+/// `REGION=eu-west` and `API_KEY="hunter2"`, for `--env-file`.
+const ENV_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/actions.env");
+
 /// Two runners: `r1` enabled, `r2` disabled.
 const RUNNERS: &str = r#"{"total_count":2,"runners":[{"id":1,"name":"r1","status":"online"},{"id":2,"name":"r2","status":"offline","disabled":true}]}"#;
 
@@ -107,6 +111,16 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
     Case { argv: &["secret", "delete", "TOKEN", "--yes", "-R", "o/r"], reads: &[], git: checkout },
+    Case {
+        argv: &["secret", "set", "--env-file", ENV_FILE, "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
+    Case {
+        argv: &["variable", "set", "--env-file", ENV_FILE, "-d", "from a file", "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
     // ----------------------------------------------------------------------------- variable
     Case {
         argv: &["variable", "set", "REGION", "eu-west", "-R", "o/r"],

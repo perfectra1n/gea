@@ -193,6 +193,7 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("user view", FieldTable::Model(f::FIELDS_USER)),
     ("variable get", FieldTable::Model(f::FIELDS_ACTION_VARIABLE)),
     ("variable list", FieldTable::Model(f::FIELDS_ACTION_VARIABLE)),
+    ("variable view", FieldTable::Model(f::FIELDS_ACTION_VARIABLE)),
     ("webhook create", FieldTable::Model(f::FIELDS_HOOK)),
     ("webhook edit", FieldTable::Model(f::FIELDS_HOOK)),
     ("webhook list", FieldTable::Model(f::FIELDS_HOOK)),

@@ -4,10 +4,10 @@ expression: help
 ---
 Create or update a variable
 
-Usage: gea variable set [OPTIONS] <NAME> [VALUE]
+Usage: gea variable set [OPTIONS] [NAME] [VALUE]
 
 Arguments:
-  <NAME>
+  [NAME]
           The variable's name
 
   [VALUE]
@@ -23,6 +23,12 @@ Options:
 
   -F, --body-file <FILE>
           Read the value from a file; `-` means stdin
+
+  -f, --env-file <FILE>
+          Set every NAME=value of a dotenv file; `-` reads stdin
+
+  -d, --description <TEXT>
+          A description shown next to the name. Kept as it is when left out
 
   -h, --help
           Print help (see a summary with '-h')
