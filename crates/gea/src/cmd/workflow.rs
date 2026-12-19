@@ -484,7 +484,12 @@ async fn follow(
     }
     let run = api.run().view(&slug.owner, &slug.name, run::int(id.get())?).await?;
     match run::watch::poll(&term, api, slug, run, &mut ticker).await? {
-        run::watch::Watched::Finished(run) => run::exit_status(true, slug, &run, &jobs),
+        // The jobs as they ended, not as they were when the follow began, so a failure names
+        // the jobs that failed.
+        run::watch::Watched::Finished(run) => {
+            let ended = run::fetch_jobs(api, slug, id).await?;
+            run::exit_status(true, slug, &run, &ended)
+        }
         run::watch::Watched::TimedOut(_) => Err(pending(&ticker)),
     }
 }
@@ -1092,7 +1097,9 @@ mod tests {
             "/api/v1/repos/o/r/actions/runs/7/jobs",
             Canned::json(
                 200,
-                r#"{"total_count":1,"jobs":[{"id":11,"name":"build","status":"completed"}]}"#,
+                format!(
+                    r#"{{"total_count":1,"jobs":[{{"id":11,"name":"build","status":"completed","conclusion":"{conclusion}"}}]}}"#
+                ),
             ),
         );
         let fake = t::on(
@@ -1148,7 +1155,12 @@ mod tests {
             t::checkout,
         );
         assert_eq!(out, "hello\n");
-        assert_eq!(result.unwrap_err().exit_code(), 1);
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        match err.kind() {
+            ErrorKind::RunFailed { failed_jobs, .. } => assert_eq!(failed_jobs, &["build"]),
+            other => panic!("{other:?}"),
+        }
         let (result, out) = t::run_captured(
             &["workflow", "run", "ci.yml", "--ref", "main", "--follow", "-R", "o/r"],
             dispatchable("active", "success"),
