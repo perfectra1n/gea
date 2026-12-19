@@ -464,8 +464,8 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
          List its files with `gea package files {} {}`.",
-        shell_word(&p.name),
-        shell_word(&p.version)
+        word(&p.name),
+        word(&p.version)
     );
     o
 }
@@ -493,8 +493,11 @@ async fn files(
         .await
         .map_err(|e| explain(e, &owner))?;
 
-    let shown = Shown::counted("files")
-        .when_empty(format!("{} {} has no files recorded", found.name, found.version));
+    let shown = Shown::counted("files").when_empty(format!(
+        "{} {} has no files recorded",
+        defang_line(&found.name),
+        defang_line(&found.version)
+    ));
     emit.list(&files, shown, |t| fill_files(t, &files))?;
     if emit.machine() || files.is_empty() {
         return Ok(());
@@ -536,7 +539,7 @@ async fn versions(
         owner.as_str(),
         &args.name,
         args.r#type.as_ref(),
-        &format!("versions {}", shell_word(&args.name)),
+        &format!("versions {}", word(&args.name)),
     )
     .await?;
     let query = gitea_client::query::ListPackageVersionsQuery::default();
@@ -574,7 +577,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
         &owner,
         &args.name,
         args.r#type.as_ref(),
-        &format!("link {} {}", shell_word(&args.name), shell_word(&args.repo)),
+        &format!("link {} {}", word(&args.name), word(&args.repo)),
     )
     .await?;
     let shown = defang_line(&package.name);
@@ -602,7 +605,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
                 e.with_hint(format!(
                     "{owner} has no repository {repo:?}, or the package {shown} is gone. List the \
                      repositories with `gea repo list {}`.",
-                    shell_word(&owner)
+                    word(&owner)
                 ))
             } else {
                 e
@@ -620,7 +623,7 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
         &owner,
         &args.name,
         args.r#type.as_ref(),
-        &format!("unlink {}", shell_word(&args.name)),
+        &format!("unlink {}", word(&args.name)),
     )
     .await?;
     // Sent even when no version shows a link: Gitea leaves the repository out of a package it
@@ -714,7 +717,7 @@ async fn delete_all(rt: &Runtime, api: &Api, owner: &str, args: &DeleteArgs) -> 
         owner,
         &args.name,
         args.r#type.as_ref(),
-        &format!("delete {} --all", shell_word(&args.name)),
+        &format!("delete {} --all", word(&args.name)),
     )
     .await?;
     let count = package.versions.len();
@@ -1035,7 +1038,8 @@ async fn upload(
                     )),
                     held => {
                         let e = upload_failed(api, e, &target, file, held).await;
-                        return Err(partly_uploaded(e, &target, &done, &to_send[i..]));
+                        let reach = support::Reach::of(globals);
+                        return Err(partly_uploaded(e, &target, &done, &to_send[i..], reach));
                     }
                 }
             }
@@ -1128,15 +1132,24 @@ async fn token_works(api: &Api) -> bool {
 /// told exactly what it now holds, why the next file failed (with that error's request, hint and
 /// exit code), and the command that uploads the rest — which skips anything already stored, so
 /// running it converges. Before anything is in the version, the failure is reported as it is.
-fn partly_uploaded(e: Error, target: &Target<'_>, done: &[String], rest: &[&Upload]) -> Error {
+///
+/// `reach` is [`support::Reach`], so the retry reaches the same instance as the same user.
+fn partly_uploaded(
+    e: Error,
+    target: &Target<'_>,
+    done: &[String],
+    rest: &[&Upload],
+    reach: support::Reach<'_>,
+) -> Error {
     let ([failed, ..], false) = (rest, done.is_empty()) else { return e };
-    let retry = gitea_core::error::render::Command::new("package upload")
-        .operand(target.name)
-        .operand(target.version);
+    let retry = reach
+        .command("package upload")
+        .operand(&defang_line(target.name))
+        .operand(&defang_line(target.version));
     let retry = rest
         .iter()
         .fold(retry, |cmd, file| cmd.operand(&file.path.display().to_string()))
-        .flag_value("--owner", target.owner);
+        .flag_value("--owner", &defang_line(target.owner));
     Error::new(ErrorKind::PartlyDone {
         what: format!(
             "{} of {} files are in {}",
@@ -1158,13 +1171,20 @@ fn immutable(owner: &str, name: &str, version: &str, file: &str) -> Error {
     usage(format!(
         "{file} already exists in {name} {version}; packages are immutable — upload a new \
          version, or delete this one with `gea package delete {} {} --type generic --owner {}`",
-        shell_word(name),
-        shell_word(version),
-        shell_word(owner)
+        word(name),
+        word(version),
+        word(owner)
     ))
 }
 
 // ------------------------------------------------------------------------------------ shared
+
+/// `s` as one shell word for a command printed in a hint, with any control character escaped
+/// first: package names, versions and types come from the server (a version is checked only for
+/// surrounding space), and a quoted word still carries a raw escape sequence to the terminal.
+fn word(s: &str) -> String {
+    shell_word(&defang_line(s))
+}
 
 /// Whether a command reads an owner's packages or writes to them, which the note naming an
 /// inferred owner says: for a write it is the only sign of where the change lands.
@@ -1261,11 +1281,11 @@ async fn resolve(
             .map_err(|e| explain_missing(e, owner, name, Some(v), Some(t)));
     }
 
-    let candidates: Vec<Package> = named_versions(api, owner, r#type, name)
-        .await?
-        .into_iter()
-        .filter(|p| version.is_none_or(|v| p.version == v))
-        .collect();
+    let candidates = named_versions(api, owner, r#type, name).await?;
+    let candidates = match version {
+        None => candidates,
+        Some(v) => same_version(candidates, v),
+    };
 
     match <[Package; 1]>::try_from(candidates) {
         Ok([only]) => Ok(only),
@@ -1300,9 +1320,9 @@ impl Whole {
     fn command(&self, verb: &str, owner: &str) -> String {
         format!(
             "gea package {verb} {} --type {} --owner {}",
-            shell_word(&self.name),
-            shell_word(&self.r#type),
-            shell_word(owner)
+            word(&self.name),
+            word(&self.r#type),
+            word(owner)
         )
     }
 }
@@ -1357,11 +1377,7 @@ async fn package_type(
             let lines: String = several
                 .iter()
                 .map(|(kind, _)| {
-                    format!(
-                        "\n  gea package {again} --type {} --owner {}",
-                        shell_word(kind),
-                        shell_word(owner)
-                    )
+                    format!("\n  gea package {again} --type {} --owner {}", word(kind), word(owner))
                 })
                 .collect();
             Err(usage(format!(
@@ -1397,6 +1413,26 @@ async fn named_versions(
         .await
         .map_err(|e| explain(e, owner))?;
     Ok(named(rows, name))
+}
+
+/// The versions of `candidates` that are `version`, by the case rule Gitea's lookup follows: in a
+/// package holding that exact spelling, only it; in any other, every version equal ignoring case.
+fn same_version(candidates: Vec<Package>, version: &str) -> Vec<Package> {
+    let exact: Vec<(String, String)> = candidates
+        .iter()
+        .filter(|p| p.version == version)
+        .map(|p| (p.r#type.clone(), p.name.clone()))
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|p| {
+            if exact.iter().any(|(t, n)| *t == p.r#type && *n == p.name) {
+                p.version == version
+            } else {
+                same_name_ci(&p.version, version)
+            }
+        })
+        .collect()
 }
 
 /// The case rule for package names, applied in each registry on its own (each is its own
@@ -1455,15 +1491,15 @@ impl Verb {
 /// Lists them, because the user's next command is one of these lines and retyping the whole
 /// invocation from `--help` is friction they do not need.
 fn ambiguous(verb: Verb, owner: &str, name: &str, candidates: &[Package]) -> Error {
-    let owner = shell_word(owner);
+    let owner = word(owner);
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
         lines.push_str(&format!(
             "\n  gea package {} {} {} --type {} --owner {owner}",
             verb.as_str(),
-            shell_word(&p.name),
-            shell_word(&p.version),
-            shell_word(&p.r#type)
+            word(&p.name),
+            word(&p.version),
+            word(&p.r#type)
         ));
     }
     if candidates.len() > 20 {
@@ -1477,8 +1513,8 @@ fn ambiguous(verb: Verb, owner: &str, name: &str, candidates: &[Package]) -> Err
         if let [kind] = kinds.as_slice() {
             lines.push_str(&format!(
                 "\nor every version at once:\n  gea package delete {} --all --type {} --owner {owner}",
-                shell_word(name),
-                shell_word(kind)
+                word(name),
+                word(kind)
             ));
         }
     }
@@ -1838,6 +1874,33 @@ mod whole_package {
         assert_eq!(err.exit_code(), 2, "{err}");
         let text = err.to_string();
         assert!(text.contains("--type generic") && text.contains("--type npm"), "{text}");
+    }
+
+    /// A version is matched as Gitea looks it up: ignoring case, an exact spelling winning.
+    #[test]
+    fn a_version_is_found_ignoring_case_without_type() {
+        let one = r#"[{"id":1,"name":"tool","version":"v1.0-RC1","type":"generic"}]"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(one));
+        let fake = t::on(fake, "DELETE", "/api/v1/packages/acme/generic/tool/v1.0-RC1", t::empty());
+        let (result, fake) =
+            run(&["package", "delete", "tool", "v1.0-rc1", "--owner", "acme", "--yes"], fake);
+        result.unwrap();
+        assert_eq!(
+            t::requests(&fake).last().map(String::as_str),
+            Some("DELETE /api/v1/packages/acme/generic/tool/v1.0-RC1")
+        );
+    }
+
+    /// Server text in a suggested command is defanged before it is quoted: a quoted word still
+    /// carries a raw escape sequence to the terminal.
+    #[test]
+    fn suggested_commands_carry_no_raw_control_characters() {
+        let two = r#"[{"id":1,"name":"tool","version":"1.0\u001b]0;x\u0007","type":"generic"},
+                      {"id":2,"name":"tool","version":"2.0","type":"generic"}]"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(two));
+        let (result, _) = run(&["package", "view", "tool", "--owner", "acme"], fake);
+        let text = result.unwrap_err().to_string();
+        assert!(!text.contains('\u{1b}') && text.contains("^["), "{text:?}");
     }
 
     /// The suggested commands repeat the verb the user ran, not `versions`.

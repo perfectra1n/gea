@@ -679,6 +679,9 @@ impl Client {
     /// means. `scope` is the token scope the route needs, so a 403 names it as a generated
     /// operation's would. A failure's `request:` line names `path`, not an `/api/v1/…` path that
     /// does not exist.
+    ///
+    /// Refused under `--sudo`: Gitea reads the `Sudo` header only on `/api/v1`, so the registry
+    /// would act as the token's own user, a write by someone other than the one named.
     pub async fn root_empty(
         &self,
         method: Method,
@@ -686,6 +689,13 @@ impl Client {
         body: Body,
         scope: &'static str,
     ) -> Result<()> {
+        if let Some(user) = &self.inner.creds.sudo {
+            return Err(usage(format!(
+                "{} does not honour --sudo: Gitea's package registry acts as the token's own user, \
+                 not {user}; run this with {user}'s own token instead",
+                path.as_str()
+            )));
+        }
         let (mut req, url) = self.web_request(method, &self.root_url(path))?;
         req.body = body;
         req.scope = Some(scope);
@@ -2643,6 +2653,22 @@ mod tests {
 
     /// The package registry is at `/api/packages/…` on the web root: the API base must not be
     /// prepended, the credential must be sent, and the file must be streamed, not buffered.
+    /// Bug this prevents: `--sudo bob package upload` storing the file as the admin, because the
+    /// registry ignores `Sudo`. Refused before anything is sent.
+    #[tokio::test]
+    async fn root_empty_refuses_sudo_before_sending() {
+        let fake = Arc::new(FakeTransport::new());
+        let creds = Credentials::new(Auth::token("tok")).with_sudo("bob");
+        let c = Client::builder("https://git.example.org", creds)
+            .transport(fake.clone())
+            .build()
+            .unwrap();
+        let path = RootPath::new(["api", "packages", "acme", "generic", "t", "1", "f"]).unwrap();
+        let e = c.root_empty(Method::PUT, &path, Body::None, "write:package").await.unwrap_err();
+        assert!(e.to_string().contains("--sudo"), "{e}");
+        assert!(fake.calls().is_empty());
+    }
+
     #[tokio::test]
     async fn root_empty_puts_to_the_web_root_not_api_v1() {
         let t = Arc::new(FakeTransport::new().on(
