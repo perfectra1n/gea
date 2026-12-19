@@ -26,6 +26,17 @@
 //! team read back from the server always has a populated map, sending the list beside it — as
 //! this command did against 1.27 — fails every edit. So `--unit` is translated here: each named
 //! unit gets the `--permission` level, which is exactly what the server itself does with `units`.
+//!
+//! `--unit` is typed ([`UnitGrant`]): `repo.code=write`, `code=read`, `wiki=none`, or a bare
+//! `repo.code` at `--permission`'s level. On `edit` the named units are merged over the team's
+//! current map, so `--unit repo.wiki=none` takes one unit away and leaves the rest alone.
+//!
+//! # The owners team cannot be narrowed, renamed or deleted
+//!
+//! Every organization has one team with permission `owner`. Gitea ignores access changes to it,
+//! finds it by name (so renaming it leaves the organization with no owners team), and it always
+//! reaches every repository. So `edit` of anything but its description, `delete`, and
+//! `repo remove` on it are refused before any request.
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
@@ -34,7 +45,8 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
-use crate::args::{DefaultOwner, RepoArg, YesArg, known_enum};
+use crate::args::team_unit::merge_units;
+use crate::args::{DefaultOwner, RepoArg, Switch, UnitGrant, UnitLevel, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve;
@@ -123,9 +135,10 @@ pub struct CreateArgs {
     /// What members may do in the team's repositories
     #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
     pub permission: Option<PermissionLevel>,
-    /// A unit the team can reach, e.g. `repo.code`; repeatable
-    #[arg(long = "unit", value_name = "UNIT")]
-    pub units: Vec<String>,
+    /// A unit and its level, e.g. `repo.code=write`, or a bare `repo.code` at --permission's
+    /// level; repeatable
+    #[arg(long = "unit", value_name = "UNIT[=LEVEL]")]
+    pub units: Vec<UnitGrant>,
     /// Give the team every repository in the organization, including future ones
     #[arg(long = "all-repositories")]
     pub all_repositories: bool,
@@ -151,15 +164,22 @@ pub struct EditArgs {
     /// What members may do in the team's repositories
     #[arg(long, value_name = "LEVEL", value_parser = known_enum::<PermissionLevel>())]
     pub permission: Option<PermissionLevel>,
-    /// Replace the team's units, e.g. `--unit repo.code --unit repo.issues`
-    #[arg(long = "unit", value_name = "UNIT")]
-    pub units: Vec<String>,
+    /// Change one unit's level, e.g. `--unit repo.code=write` or `--unit repo.wiki=none`; the
+    /// units you do not name keep theirs. A bare `--unit repo.code` takes --permission's level
+    #[arg(long = "unit", value_name = "UNIT[=LEVEL]")]
+    pub units: Vec<UnitGrant>,
     /// Give the team every repository in the organization
     #[arg(long = "all-repositories", conflicts_with = "no_all_repositories")]
     pub all_repositories: bool,
     /// Stop giving the team every repository in the organization
     #[arg(long = "no-all-repositories")]
     pub no_all_repositories: bool,
+    /// Let members create repositories in the organization
+    #[arg(long = "can-create-repos", conflicts_with = "no_can_create_repos")]
+    pub can_create_repos: bool,
+    /// Stop members creating repositories in the organization
+    #[arg(long = "no-can-create-repos")]
+    pub no_can_create_repos: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -312,12 +332,8 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
     let units_map = if args.units.is_empty() {
         None
     } else {
-        let level = args.permission.as_ref().map(PermissionLevel::as_str).ok_or_else(|| {
-            gitea_core::error::usage(
-                "--unit needs --permission, to say what the team may do in those units",
-            )
-        })?;
-        Some(units_at(&args.units, level))
+        let default = unit_level(args.permission.as_ref())?;
+        Some(merge_units(&BTreeMap::new(), &args.units, default)?)
     };
     let body = CreateTeamOption {
         name: args.name.clone(),
@@ -338,6 +354,9 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
 
 async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
+    if is_owners(&current) && narrows(args, &current) {
+        return Err(owners_refusal(&args.org, &current));
+    }
     // Gitea declares this one route's `{id}` as int32 where every other team route says int64.
     let id = i32::try_from(current.id.get()).map_err(|_| {
         gitea_core::error::usage(format!(
@@ -353,29 +372,18 @@ async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs) -> Result<()> {
 ///
 /// Note `units`: an empty `--unit` list means "leave them alone", not "remove them all". Removing
 /// every unit from a team makes its repositories invisible to its members, which is not something
-/// to do by omission.
+/// to do by omission; named units are merged over the current map ([`merge_units`]).
 ///
 /// The units go out as `units_map` only (see the module docs), and the server ignores
-/// `permission` whenever a map is present, so `--permission` without `--unit` is applied by
-/// re-levelling the units the team can already reach. Units at `none` stay at `none`: changing a
-/// level must not quietly grant access to a unit the team was kept out of.
+/// `permission` whenever a map is present, so `--permission` is applied by re-levelling the units
+/// the team can already reach, before any `--unit` is merged. Units at `none` stay at `none`:
+/// changing a level must not quietly grant access to a unit the team was kept out of.
 fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
     let team_level =
         Some(&current.permission).filter(|p| **p != AccessMode::None).map(AccessMode::as_str);
     let level = args.permission.as_ref().map(PermissionLevel::as_str).or(team_level);
-    let units_map = if !args.units.is_empty() {
-        let level = level.ok_or_else(|| {
-            gitea_core::error::usage(format!(
-                "the team {} sets its access per unit, so --unit needs --permission to say what \
-                 the team may do in those units",
-                current.name
-            ))
-        })?;
-        Some(units_at(&args.units, level))
-    } else if current.units_map.is_empty() {
-        None
-    } else if let Some(new) = args.permission.as_ref().map(PermissionLevel::as_str) {
-        Some(
+    let relevelled = match args.permission.as_ref().map(PermissionLevel::as_str) {
+        Some(new) if !current.units_map.is_empty() => Some(
             current
                 .units_map
                 .iter()
@@ -384,9 +392,17 @@ fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
                     (unit.clone(), access.to_owned())
                 })
                 .collect(),
-        )
+        ),
+        Some(_) | None => None,
+    };
+    let units_map = if !args.units.is_empty() {
+        let default = unit_level(level.map(PermissionLevel::from).as_ref())?;
+        let base = relevelled.as_ref().unwrap_or(&current.units_map);
+        Some(merge_units(base, &args.units, default)?)
+    } else if current.units_map.is_empty() {
+        None
     } else {
-        Some(current.units_map)
+        Some(relevelled.unwrap_or(current.units_map))
     };
     Ok(EditTeamOption {
         name: args.name.clone().unwrap_or(current.name),
@@ -394,22 +410,63 @@ fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
         // `none` is what Gitea reports for a team whose access is set per unit, and it rejects
         // `none` as a requested level, so it is never echoed back.
         permission: level.map(PermissionLevel::from),
-        includes_all_repositories: if args.all_repositories {
-            Some(true)
-        } else if args.no_all_repositories {
-            Some(false)
-        } else {
-            Some(current.includes_all_repositories)
-        },
-        can_create_org_repo: Some(current.can_create_org_repo),
+        includes_all_repositories: Some(
+            Switch::from_flags(args.all_repositories, args.no_all_repositories)
+                .get()
+                .unwrap_or(current.includes_all_repositories),
+        ),
+        can_create_org_repo: Some(
+            Switch::from_flags(args.can_create_repos, args.no_can_create_repos)
+                .get()
+                .unwrap_or(current.can_create_org_repo),
+        ),
         units_map,
         ..Default::default()
     })
 }
 
-/// Every named unit at one access level — what Gitea itself makes of the deprecated `units` list.
-fn units_at(units: &[String], level: &str) -> BTreeMap<String, String> {
-    units.iter().map(|u| (u.clone(), level.to_owned())).collect()
+/// The level a bare `--unit` takes from `permission`: `read` or `write`, or none (which
+/// [`merge_units`] refuses for a bare grant). `admin` covers every unit, so units beside it are
+/// refused.
+fn unit_level(permission: Option<&PermissionLevel>) -> Result<Option<UnitLevel>> {
+    // The level's own word: `PermissionLevel` is an open enum that may grow.
+    match permission.map(PermissionLevel::as_str) {
+        None => Ok(None),
+        Some("admin") => Err(support::usage(
+            "admin access covers every unit, so it takes no --unit; give --permission read or \
+             write to set units one by one",
+        )),
+        Some(word) => {
+            word.parse().map(Some).map_err(|r: crate::args::Refusal| support::usage(r.to_string()))
+        }
+    }
+}
+
+/// The organization's owners team: Gitea marks it, and only it, with permission `owner`.
+fn is_owners(team: &Team) -> bool {
+    team.permission == AccessMode::Owner
+}
+
+/// Whether an edit changes anything on the owners team beyond its description.
+fn narrows(args: &EditArgs, current: &Team) -> bool {
+    args.name.as_deref().is_some_and(|n| n != current.name)
+        || args.permission.is_some()
+        || !args.units.is_empty()
+        || args.all_repositories
+        || args.no_all_repositories
+        || args.can_create_repos
+        || args.no_can_create_repos
+}
+
+/// The refusal for narrowing, renaming or deleting the owners team, before any request.
+fn owners_refusal(org: &str, team: &Team) -> gitea_core::Error {
+    support::usage(format!(
+        "{} is the owners team of {org}: it always has full access to every repository, and it \
+         cannot be renamed or deleted (only its description can change). Create another team for \
+         narrower access: `gea team create {} NAME --permission read`",
+        team.name,
+        support::shell_quote(org)
+    ))
 }
 
 /// The units a team can reach, for display: those whose level in `units_map` is not `none`.
@@ -420,6 +477,9 @@ fn unit_names(team: &Team) -> String {
 
 async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
+    if is_owners(&team) {
+        return Err(owners_refusal(&args.org, &team));
+    }
     support::confirm(
         args.yes,
         support::Action::Fragment(&format!(
@@ -506,6 +566,9 @@ async fn repo_change(rt: &Runtime, api: &Api, args: &TeamRepoArgs, add: bool) ->
     in_org(&slug, &args.repo, &args.org)?;
     let (owner, name) = (slug.owner, slug.name);
     let team = resolve::team(api, &args.org, &args.team).await?;
+    if !add && is_owners(&team) {
+        return Err(owners_refusal(&args.org, &team));
+    }
     if add {
         api.org().add_team_repository(team.id.get(), &owner, &name).await?;
         support::note(rt.term(), &format!("gave {} access to {}/{}", team.name, owner, name));
@@ -606,7 +669,7 @@ mod tests {
             name: "Dev".into(),
             description: "old".into(),
             permission: "write".into(),
-            units_map: units_at(&["repo.code".into(), "repo.issues".into()], "write"),
+            units_map: units_at(&["repo.code", "repo.issues"], "write"),
             includes_all_repositories: true,
             can_create_org_repo: true,
             ..Default::default()
@@ -620,6 +683,8 @@ mod tests {
             units: vec![],
             all_repositories: false,
             no_all_repositories: false,
+            can_create_repos: false,
+            no_can_create_repos: false,
         };
         let body = merge_edit(&args, current.clone()).unwrap();
         assert_eq!(body.name, "Dev", "an omitted --name must not rename the team to \"\"");
@@ -658,6 +723,8 @@ mod tests {
             units: vec![],
             all_repositories: false,
             no_all_repositories: false,
+            can_create_repos: false,
+            no_can_create_repos: false,
         };
         let wire = serde_json::to_value(merge_edit(&args, current.clone()).unwrap()).unwrap();
         assert!(wire.get("units").is_none(), "the deprecated list rode along: {wire}");
@@ -671,12 +738,141 @@ mod tests {
         let body = merge_edit(&relevel, current.clone()).unwrap();
         assert_eq!(body.units_map.unwrap()["repo.wiki"], "none", "a level change granted access");
 
-        // --unit replaces the set; with no level anywhere to take it from, it is a usage error.
-        let replace = EditArgs { permission: None, units: vec!["repo.issues".into()], ..relevel };
-        assert_eq!(merge_edit(&replace, current.clone()).unwrap_err().exit_code(), 2);
-        let replace = EditArgs { permission: Some(PermissionLevel::Write), ..replace };
-        let body = merge_edit(&replace, current.clone()).unwrap();
-        assert_eq!(body.units_map, Some(units_at(&["repo.issues".into()], "write")));
+        // A bare --unit with no level anywhere to take it from is a usage error.
+        let bare = EditArgs { permission: None, units: vec![grant("repo.issues")], ..relevel };
+        assert_eq!(merge_edit(&bare, current.clone()).unwrap_err().exit_code(), 2);
+    }
+
+    fn grant(s: &str) -> UnitGrant {
+        s.parse().unwrap()
+    }
+
+    /// Every named unit at one access level, for fixtures.
+    fn units_at(units: &[&str], level: &str) -> BTreeMap<String, String> {
+        units.iter().map(|u| ((*u).to_owned(), level.to_owned())).collect()
+    }
+
+    fn edit_args(f: impl FnOnce(&mut EditArgs)) -> EditArgs {
+        let mut args = EditArgs {
+            org: "acme".into(),
+            team: "Dev".into(),
+            name: None,
+            description: None,
+            permission: None,
+            units: vec![],
+            all_repositories: false,
+            no_all_repositories: false,
+            can_create_repos: false,
+            no_can_create_repos: false,
+        };
+        f(&mut args);
+        args
+    }
+
+    fn dev() -> Team {
+        Team {
+            id: TeamId::new(7),
+            name: "Dev".into(),
+            permission: "none".into(),
+            units_map: units_at(&["repo.code", "repo.issues"], "read"),
+            can_create_org_repo: true,
+            ..Default::default()
+        }
+    }
+
+    /// D4: `--unit` changes the units it names and leaves the others at their level, where it
+    /// used to replace the whole set and silently take every other unit away.
+    #[test]
+    fn edit_merges_named_units_over_the_current_map() {
+        let args = edit_args(|a| a.units = vec![grant("repo.code=write")]);
+        let body = merge_edit(&args, dev()).unwrap();
+        let units = body.units_map.unwrap();
+        assert_eq!(units["repo.code"], "write");
+        assert_eq!(units["repo.issues"], "read", "an unnamed unit lost its level");
+        assert!(serde_json::to_value(&body.units).unwrap().is_null());
+    }
+
+    #[test]
+    fn none_removes_a_unit() {
+        let args = edit_args(|a| a.units = vec![grant("issues=none")]);
+        let units = merge_edit(&args, dev()).unwrap().units_map.unwrap();
+        assert_eq!(units["repo.issues"], "none");
+        assert_eq!(units["repo.code"], "read");
+    }
+
+    #[test]
+    fn can_create_repos_toggle_on_edit() {
+        let off = edit_args(|a| a.no_can_create_repos = true);
+        assert_eq!(merge_edit(&off, dev()).unwrap().can_create_org_repo, Some(false));
+        let untouched = edit_args(|_| {});
+        assert_eq!(merge_edit(&untouched, dev()).unwrap().can_create_org_repo, Some(true));
+    }
+
+    /// `admin` covers every unit; units beside it would be ignored by Gitea, so they are refused.
+    #[test]
+    fn units_beside_admin_are_refused() {
+        let args = edit_args(|a| {
+            a.permission = Some(PermissionLevel::Admin);
+            a.units = vec![grant("code")];
+        });
+        assert_eq!(merge_edit(&args, dev()).unwrap_err().exit_code(), 2);
+    }
+
+    const OWNERS: &str =
+        r#"[{"id":1,"name":"Owners","permission":"owner","includes_all_repositories":true}]"#;
+
+    /// D5: a change to the owners team's access, name or existence is refused before any write.
+    #[test]
+    fn owners_team_edit_of_permission_sends_nothing() {
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/teams",
+            testing::one_page(OWNERS),
+        ));
+        for argv in [
+            &["team", "edit", "acme", "Owners", "--permission", "read"][..],
+            &["team", "edit", "acme", "Owners", "--name", "Bosses"],
+            &["team", "edit", "acme", "Owners", "--unit", "code=read"],
+        ] {
+            let (result, _) = testing::run_captured(argv, Arc::clone(&fake), testing::checkout);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains("owners team"), "{e}");
+        }
+        assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+    }
+
+    #[test]
+    fn owners_team_delete_is_refused() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/teams",
+            testing::one_page(OWNERS),
+        );
+        let fake = Arc::new(testing::on(fake, "PATCH", "/api/v1/teams/1", Canned::json(200, "{}")));
+        let (result, _) = testing::run_captured(
+            &["team", "delete", "acme", "Owners", "--yes"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        let (result, _) = testing::run_captured(
+            &["team", "repo", "remove", "acme", "Owners", "anvil"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(fake.calls().iter().all(|c| c.method == "GET"), "{:?}", fake.calls());
+
+        // Its description is still the owners' to change.
+        let (result, _) = testing::run_captured(
+            &["team", "edit", "acme", "Owners", "-d", "the people in charge"],
+            Arc::clone(&fake),
+            testing::checkout,
+        );
+        result.unwrap();
     }
 
     /// `team repo add` completes a bare name with the organization, and refuses a name from a
@@ -725,7 +921,7 @@ mod tests {
                 id: TeamId::new(1),
                 name: "Owners".into(),
                 permission: "owner".into(),
-                units_map: units_at(&["repo.code".into()], "owner"),
+                units_map: units_at(&["repo.code"], "owner"),
                 includes_all_repositories: true,
                 description: "the org's owners".into(),
                 ..Default::default()
@@ -734,7 +930,7 @@ mod tests {
                 id: TeamId::new(7),
                 name: "Dev".into(),
                 permission: "write".into(),
-                units_map: units_at(&["repo.code".into(), "repo.issues".into()], "write"),
+                units_map: units_at(&["repo.code", "repo.issues"], "write"),
                 ..Default::default()
             },
         ];
