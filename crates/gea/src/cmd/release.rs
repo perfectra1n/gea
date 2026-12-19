@@ -39,6 +39,7 @@ use crate::cmd::support;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 use crate::output::{self, Dest, Table, Term};
 use crate::runtime::Runtime;
@@ -573,43 +574,49 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
-            "Delete {} {} and its {} asset(s) from {}",
-            kind(&release),
+    let plan = Plan::resolve(&[a.target.tag.as_str()], async |tag: &&str| {
+        shared::release_by_tag(cx, tag).await
+    })
+    .await?;
+    let repo = cx.repo()?.to_string();
+    plan.confirm(a.yes, |release| {
+        format!(
+            "Delete {} {} and its {} asset(s) from {repo}",
+            kind(release),
             release.tag_name,
-            release.assets.len(),
-            cx.repo()?
-        )),
-    )?;
-    cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
-    if a.cleanup_tag {
-        cx.api.repo().delete_tag(cx.owner()?, cx.name()?, &release.tag_name).await?;
-    }
+            release.assets.len()
+        )
+    })?;
     let tag = if a.cleanup_tag { " and its git tag" } else { "" };
-    cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
+    plan.run(async |release| {
+        cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
+        if a.cleanup_tag {
+            cx.api.repo().delete_tag(cx.owner()?, cx.name()?, &release.tag_name).await?;
+        }
+        cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
+    })
+    .await
 }
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    let asset = shared::asset_by_name(&release, &a.name)
-        .ok_or_else(|| unknown_asset(&release, &a.name))?
-        .clone();
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
-            "Delete asset {:?} from {}",
-            asset.name, release.tag_name
-        )),
-    )?;
-    cx.api
-        .repo()
-        .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
-        .await?;
-    cx.emit
-        .one_text(&asset, |_| format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name))
+    let plan = Plan::resolve(&[a.name.as_str()], async |name: &&str| {
+        shared::asset_by_name(&release, name).cloned().ok_or_else(|| unknown_asset(&release, name))
+    })
+    .await?;
+    plan.confirm(a.yes, |asset| {
+        format!("Delete asset {:?} from {}", asset.name, release.tag_name)
+    })?;
+    plan.run(async |asset| {
+        cx.api
+            .repo()
+            .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
+            .await?;
+        cx.emit.one_text(&asset, |_| {
+            format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name)
+        })
+    })
+    .await
 }
 
 fn unknown_asset(release: &Release, name: &str) -> Error {
