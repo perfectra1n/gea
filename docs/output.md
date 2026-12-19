@@ -109,6 +109,8 @@ gea api 'repos/{owner}/{repo}/issues' --paginate --slurp --jq 'length'
 gea issue list --limit 500
 ```
 
+Every porcelain list reads `-L`/`--limit` and `--paginate` the same way: it shows 30 items by default, `-L N` or `--limit N` changes that, and `--paginate` with no limit shows the whole collection. The lists whose routes wrap each page in an object (`search`, the Actions lists) are walked page by page to the same rules. The lists [gh-differences.md](gh-differences.md#9-global-flags-gh-does-not-have) names under `--page` also take `--page N`, and every other command refuses it rather than quietly printing page 1.
+
 Gitea's specification declares **no `Link` header anywhere**, which is the mechanism the live API actually paginates with, so pagination is discovered at runtime and every signal is treated as optional. Iteration stops on the first of six rules:
 
 | | rule |
@@ -154,6 +156,10 @@ A check that fails keeps the ordinary codes — 6 when github.com could not be r
 The same holds for `gea ci status` on a commit with no Actions runs: it notes that on stderr and exits 0. To gate on CI, use `gea ci watch`, which waits up to `--appear-timeout` for a run to appear and exits 8 (`CiNoRuns`) when none does, so `gea ci watch && gea pr merge` never merges a commit CI did not look at.
 
 `SIGPIPE` is restored to its default disposition at startup, so `gea pr list | head -1` exits 0 silently instead of panicking with "failed printing to stdout".
+
+## `--output`
+
+`--output FILE` writes to FILE whatever the command would have written to stdout — the table, the document, the URL, the log — and nothing reaches stdout. Porcelain commands write there through the one output facade, so a new command honours it without trying. The file is opened once per run, on the first write, so a command that prints several things keeps all of them, and a command that fails before printing leaves an existing file untouched. Notes and warnings still go to stderr. The path is relative to the shell's directory, not to `--cwd`.
 
 ## `--csv`
 
