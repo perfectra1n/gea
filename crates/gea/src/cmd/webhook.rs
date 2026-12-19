@@ -476,7 +476,7 @@ async fn edit(
         AuthChoice::Ask => ask()?,
     };
 
-    let mut merged = current.config.clone();
+    let mut merged = current.config;
     merged.extend(config);
     if let Some(url) = &args.url {
         merged.insert("url".to_owned(), url.clone());
@@ -486,8 +486,8 @@ async fn edit(
     }
 
     // Event names are matched exactly by the server, so they are compared exactly here.
-    let events = SetEdit::new(&args.add_event, &args.remove_event)
-        .apply(current.events.clone(), Compare::Exact);
+    let events =
+        SetEdit::new(&args.add_event, &args.remove_event).apply(current.events, Compare::Exact);
 
     let active = match (args.active, args.inactive) {
         (true, _) => true,
@@ -498,9 +498,7 @@ async fn edit(
     let body = EditHookOption {
         active: Some(active),
         authorization_header: Some(auth.into_header()),
-        branch_filter: Some(
-            args.branch_filter.clone().unwrap_or_else(|| current.branch_filter.clone()),
-        ),
+        branch_filter: Some(args.branch_filter.clone().unwrap_or(current.branch_filter)),
         config: Some(merged),
         events: Some(events),
         name: None,
