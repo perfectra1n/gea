@@ -22,6 +22,12 @@ const SIGN_REQUEST: u8 = 13;
 const SIGN_RESPONSE: u8 = 14;
 const RSA_SHA2_512: u32 = 4;
 
+/// How long the agent may take to answer, before gea gives up on it rather than hang every
+/// command: long enough for a key added with `ssh-add -c` to be confirmed, short enough that a
+/// wedged or forwarded-and-gone agent is an error, not a stall.
+#[cfg(unix)]
+const AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A key held by ssh-agent.
 #[derive(Debug)]
 pub struct AgentSigner {
@@ -153,9 +159,23 @@ fn exchange(
     kind: u8,
     payload: &[u8],
 ) -> std::result::Result<Vec<u8>, SignFailure> {
+    exchange_within(socket, kind, payload, AGENT_TIMEOUT)
+}
+
+/// [`exchange`], giving the agent `timeout` for each read and write.
+#[cfg(unix)]
+fn exchange_within(
+    socket: &std::path::Path,
+    kind: u8,
+    payload: &[u8],
+    timeout: std::time::Duration,
+) -> std::result::Result<Vec<u8>, SignFailure> {
     use std::io::{Read, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
         .map_err(|_| SignFailure::AgentUnavailable)?;
+    // A read or write that times out fails like any other, as an agent that did not sign.
+    stream.set_read_timeout(Some(timeout)).map_err(|_| SignFailure::AgentUnavailable)?;
+    stream.set_write_timeout(Some(timeout)).map_err(|_| SignFailure::AgentUnavailable)?;
     let len = u32::try_from(payload.len() + 1).map_err(|_| SignFailure::AgentRefused)?;
     let mut frame = Vec::with_capacity(payload.len() + 5);
     frame.extend_from_slice(&len.to_be_bytes());
@@ -209,12 +229,29 @@ fn take_string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 #[cfg(unix)]
 mod tests {
     use std::io::{Read, Write};
+    use std::time::Duration;
 
     use ssh_key::private::Ed25519Keypair;
 
     use super::*;
     use crate::config::MapEnv;
     use crate::http::sign::FileSigner;
+
+    /// Bug this prevents: an agent that takes the request and never answers (a wedged forwarded
+    /// socket, a confirm-only key with nobody to confirm) hanging every command for good.
+    #[test]
+    fn a_silent_agent_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Accepts, reads nothing, answers nothing; holds the connection open until the test ends.
+        let held = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+        let started = std::time::Instant::now();
+        let got = exchange_within(&path, REQUEST_IDENTITIES, &[], Duration::from_millis(200));
+        assert_eq!(got, Err(SignFailure::AgentRefused));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        drop(held);
+    }
 
     /// A one-key-per-seed fake agent on a Unix socket in a temporary directory, answering
     /// `REQUEST_IDENTITIES` with `keys` and signing with the first of them.
