@@ -44,7 +44,7 @@ use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
-use crate::cmd::support::{Emit, FieldTable, Prepared};
+use crate::cmd::support::{Emit, FieldTable, Interval, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -181,9 +181,8 @@ pub struct WatchArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<Target>,
     /// Seconds between polls
-    #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 5,
-          value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub interval: u64,
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "5")]
+    pub interval: Interval,
     /// Seconds to wait for a first run to appear before giving up
     #[arg(long = "appear-timeout", value_name = "SECONDS", default_value_t = 60,
           value_parser = clap::value_parser!(u64).range(0..=86400))]
