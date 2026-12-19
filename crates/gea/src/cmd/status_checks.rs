@@ -49,6 +49,7 @@
 //! A view that only summarises (`pr status`) calls [`combined`] and [`summary`].
 
 use std::io::Write;
+use std::ops::ControlFlow;
 
 use gitea_client::Api;
 use gitea_core::config::HostKey;
@@ -135,11 +136,38 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// an AGit pull request whose commits have been garbage-collected, and for a fork whose objects were
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on. A caller that needs the commit to exist checks that first.
+///
+/// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
+/// passes a commit whose failed check is on the second.
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
-    let query = gitea_client::query::RepoGetCombinedStatusByRefQuery::default();
-    match api.repo().get_combined_status_by_ref(&slug.owner, &slug.name, sha.as_str(), &query).await
-    {
-        Ok(status) => Ok(status),
+    let ops = api.repo();
+    let mut first: Option<CombinedStatus> = None;
+    let mut statuses = Vec::new();
+    let walked = support::envelope(
+        None,
+        async |page| {
+            let query = gitea_client::query::RepoGetCombinedStatusByRefQuery::default()
+                .with_limit(support::PAGE_SIZE)
+                .with_page(page);
+            let mut got = ops
+                .get_combined_status_by_ref(&slug.owner, &slug.name, sha.as_str(), &query)
+                .await?;
+            let items = std::mem::take(&mut got.statuses);
+            let total = got.total_count;
+            first.get_or_insert(got);
+            Ok((items, total))
+        },
+        |items| {
+            statuses.extend(items);
+            ControlFlow::Continue(())
+        },
+    )
+    .await;
+    match walked {
+        Ok(_) => Ok(match first {
+            Some(status) => CombinedStatus { statuses, ..status },
+            None => CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() },
+        }),
         Err(e) if e.is_not_found() => {
             Ok(CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() })
         }
@@ -422,6 +450,32 @@ mod tests {
 
     fn on_main() -> CheckSubject {
         CheckSubject::Commit { rev: "main".into(), sha: sha() }
+    }
+
+    /// Bug this prevents: a commit with more statuses than one page exiting 0 because the
+    /// failed check was on page 2. Every page is read before the verdict.
+    #[tokio::test]
+    async fn every_page_of_statuses_is_read() {
+        use crate::cmd::support::testing as t;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let id = sha.to_string();
+        let fake = std::sync::Arc::new(t::on_fn(t::transport(), "GET", &path, move |c| {
+            let page = c.query_param("page").and_then(|p| p.parse::<u32>().ok()).unwrap_or(1);
+            let (context, state) =
+                if page == 1 { ("build", "success") } else { ("lint", "failure") };
+            gitea_core::http::transport::Canned::json(
+                200,
+                format!(
+                    r#"{{"sha":"{id}","state":"failure","total_count":2,"statuses":[{{"id":{page},"context":"{context}","status":"{state}"}}]}}"#
+                ),
+            )
+        }));
+        let api = t::api_at(t::EXAMPLE, fake.clone());
+        let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
+        assert_eq!(got.statuses.len(), 2, "{got:?}");
+        assert_eq!(verdict(&got), Verdict::Failed);
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 2);
     }
 
     /// **The exit-code test.** `gh pr checks` exits 8 while checks are running, and every wrapper
