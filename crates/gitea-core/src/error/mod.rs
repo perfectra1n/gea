@@ -172,6 +172,7 @@ impl std::error::Error for Error {
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
+            | StillPending { .. }
             | PaginationDidNotTerminate { .. }
             | RateLimited { .. }
             | Forbidden { .. }
@@ -933,6 +934,22 @@ pub enum ErrorKind {
         /// The workflow file the user restricted to with `--workflow`, if any.
         workflow: Option<String>,
     },
+    /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
+    /// failed.
+    ///
+    /// The one "still pending" for every watch or follow loop that reaches its `--timeout`
+    /// (`gea run watch`, `gea run logs --follow`, `gea pr checks --watch`), so a script reads
+    /// all of them the same way: exit 8, as pending checks and pending CI are, and the advice is
+    /// the command that resumes the wait. A loop with a richer verdict of its own
+    /// ([`ErrorKind::ChecksPending`], [`ErrorKind::CiPending`]) may keep it.
+    StillPending {
+        /// What is pending, as a sentence's subject: `run 6442`, `the checks on pull request 42`.
+        what: String,
+        /// How long the command waited before giving up.
+        waited: Duration,
+        /// The command that resumes the wait, as the user would type it.
+        resume: String,
+    },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
     ///
@@ -1128,6 +1145,8 @@ impl ErrorKind {
     /// `gea pr checks` reads `gea ci` the same way: 1 means look at a log, 8 means wait.
     /// [`ErrorKind::CiNoRuns`] is 8 too: CI has produced no result yet, and the one cause that
     /// is not a misconfiguration — a push Gitea has not processed — is cured by waiting.
+    /// [`ErrorKind::StillPending`] is 8 for the same reason: a wait reached its deadline with
+    /// nothing failed, and the remedy is to wait longer.
     ///
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
@@ -1165,7 +1184,11 @@ impl ErrorKind {
                 FetchFailure::Other => 1,
             },
 
-            RateLimited { .. } | ChecksPending { .. } | CiPending { .. } | CiNoRuns { .. } => 8,
+            RateLimited { .. }
+            | ChecksPending { .. }
+            | CiPending { .. }
+            | CiNoRuns { .. }
+            | StillPending { .. } => 8,
 
             Cancelled => 130,
 
