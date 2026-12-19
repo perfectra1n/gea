@@ -793,3 +793,72 @@ mod tests {
         assert!(msg.contains("ENABLE_TIMETRACKING"), "{msg}");
     }
 }
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const ENTRIES: &str = r#"[
+      {"id":7,"time":5100,"user_name":"alice","created":null,
+       "issue":{"number":42,"title":"Make it faster",
+                "repository":{"full_name":"them/proj","name":"proj","owner":"them","id":1}}},
+      {"id":8,"time":900,"user_name":"bob","created":null,
+       "issue":{"number":42,"title":"Make it faster",
+                "repository":{"full_name":"them/proj","name":"proj","owner":"them","id":1}}}
+    ]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/issues/42/times",
+            t::one_page(ENTRIES),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/proj/issues/43/times", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/proj/times", t::one_page(ENTRIES));
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/them/proj/issues/42/times",
+            gitea_core::http::transport::Canned::json(
+                200,
+                r#"{"id":9,"time":5100,"user_name":"alice","created":null}"#,
+            ),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/them/proj/issues/42/times/9", t::empty());
+        let r = ["-R", "them/proj"];
+        let line = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter().copied().chain(r.iter().copied()).collect()
+        };
+        let runs = [
+            line(&["times", "list", "42"]),
+            line(&["times", "list", "42", "--json", "id,time,user_name"]),
+            line(&["times", "list", "42", "--jq", ".[].user_name"]),
+            line(&["times", "list", "42", "--json"]),
+            line(&["times", "list", "43"]),
+            line(&["times", "list", "43", "--json", "id"]),
+            line(&["times", "list"]),
+            line(&["times", "list", "--total"]),
+            line(&["times", "list", "--total", "--json", "duration,seconds"]),
+            line(&["times", "list", "--total", "--jq", ".entries"]),
+            line(&["times", "list", "--total", "--json"]),
+            line(&["times", "add", "42", "1h25m"]),
+            line(&["times", "add", "42", "1h25m", "--json", "id,time"]),
+            line(&["times", "add", "42", "1h25m", "--jq", ".user_name"]),
+            line(&["times", "add", "42", "1h25m", "--json"]),
+            line(&["times", "delete", "42", "9", "--yes"]),
+            line(&["times", "delete", "42", "9", "--yes", "--json", "id"]),
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        insta::assert_snapshot!(t::output_report(
+            &runs,
+            &Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo
+        ));
+    }
+}
