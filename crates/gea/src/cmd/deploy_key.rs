@@ -82,13 +82,13 @@ pub struct Add {
 #[derive(Debug, ClapArgs)]
 pub struct View {
     /// The key's numeric id, as shown by `gea deploy-key list`
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<KeyId>, value_name = "ID")]
     pub id: KeyId,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct Delete {
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<KeyId>, value_name = "ID")]
     pub id: KeyId,
     #[command(flatten)]
     pub yes: YesArg,

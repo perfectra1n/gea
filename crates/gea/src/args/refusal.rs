@@ -6,6 +6,7 @@
 //! parsing into its type changes when it is refused, never how the refusal reads.
 
 use std::fmt;
+use std::str::FromStr;
 
 use gitea_core::error::usage;
 use gitea_core::{Error, ErrorKind};
@@ -27,6 +28,20 @@ impl Refusal {
         }
         std::error::Error::source(e)?.downcast_ref::<Self>()
     }
+}
+
+/// The value parser for a type whose own parse error is not a [`Refusal`]: the `gitea_core` types
+/// (`IssueIndex` and the other ids, `HexColor`, `AbbrevSha`, `RepoRef`), whose crate cannot name
+/// `gea`'s refusal. The parse error's message becomes the refusal's.
+///
+/// `#[arg(value_parser = crate::args::refusing::<IssueIndex>)]`. Without it clap reports the
+/// error in its own layout, outside `GEA_ERROR_FORMAT`; a test walks every argument to hold this.
+pub fn refusing<T>(s: &str) -> Result<T, Refusal>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    s.parse().map_err(|e: T::Err| Refusal::new(e.to_string()))
 }
 
 impl fmt::Display for Refusal {

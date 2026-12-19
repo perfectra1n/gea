@@ -94,7 +94,7 @@ Include a duration unit: 1h25m, 90m, 2h, 45s, 1.5h, or 3d.
   gea times add '#42' 90m --user bob")]
 pub struct AddArgs {
     /// Issue number, as you see it: 42 or #42
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 
     /// How long: 1h25m, 90m, 2h, 1.5h, 3d
@@ -119,7 +119,7 @@ totals contain duration, entries, and seconds.
   gea times list --all  # every repository you can see — works outside a checkout")]
 pub struct ListArgs {
     /// Issue number; omit for the whole repository
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: Option<IssueIndex>,
 
     /// List time across all accessible repositories
@@ -155,11 +155,11 @@ Delete a time entry.
 Use the entry ID from `gea times list`, not the issue number.")]
 pub struct DeleteArgs {
     /// Issue the entry is on
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 
     /// Entry id, from `gea times list`
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<TrackedTimeId>, value_name = "ID")]
     pub id: TrackedTimeId,
 
     #[command(flatten)]
@@ -171,7 +171,7 @@ pub struct DeleteArgs {
 Delete all time entries on an issue, for every user. This cannot be undone.")]
 pub struct ResetArgs {
     /// Issue to clear
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 
     #[command(flatten)]

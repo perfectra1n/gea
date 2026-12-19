@@ -47,6 +47,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId, RunNumber};
 use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
+use crate::args::Refusal;
 use crate::cmd::run::int;
 use crate::cmd::support;
 use crate::cmd::support::resolve::{Matching, Miss, pick};
@@ -112,11 +113,9 @@ impl std::fmt::Display for RunRef {
 }
 
 impl FromStr for RunRef {
-    type Err = String;
+    type Err = Refusal;
 
-    /// The error is a `String` because that is what clap renders as the reason after
-    /// `invalid value '…' for '<RUN>'`, and naming every accepted form there is the fix for the
-    /// old "is not a number".
+    /// The refusal names every accepted form, which is the fix for the old "is not a number".
     fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
         let s = raw.trim();
         if let Some(n) = s.strip_prefix('#') {
@@ -134,8 +133,8 @@ impl FromStr for RunRef {
     }
 }
 
-fn reject(raw: &str) -> String {
-    format!("{raw:?} is not a run: {RUN_FORMS}")
+fn reject(raw: &str) -> Refusal {
+    Refusal::new(format!("{raw:?} is not a run: {RUN_FORMS}"))
 }
 
 /// A strictly positive decimal integer, and nothing else — no sign, no whitespace, no `0x`.
@@ -330,19 +329,18 @@ impl std::fmt::Display for JobRef {
 }
 
 impl FromStr for JobRef {
-    type Err = String;
+    type Err = Refusal;
 
-    /// A string error for clap, as with [`RunRef`].
     fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
         let s = raw.trim();
         if s.is_empty() {
-            return Err("expected a job id (`33898`) or a job name (`build`)".to_owned());
+            return Err(Refusal::new("expected a job id (`33898`) or a job name (`build`)"));
         }
         if s.bytes().all(|b| b.is_ascii_digit()) {
             return s
                 .parse::<i64>()
                 .map(|id| JobRef::Id(JobId::new(id)))
-                .map_err(|_| format!("{s} is not a job id"));
+                .map_err(|_| Refusal::new(format!("{s} is not a job id")));
         }
         Ok(JobRef::Name(s.to_owned()))
     }
@@ -469,7 +467,7 @@ mod tests {
             "o/r/actions/runs/6442",
         ] {
             let err = raw.parse::<RunRef>().expect_err(raw);
-            assert!(err.contains(RUN_FORMS), "{raw}: {err}");
+            assert!(err.to_string().contains(RUN_FORMS), "{raw}: {err}");
         }
     }
 

@@ -88,7 +88,7 @@ pub enum Cmd {
 #[derive(Debug, ClapArgs)]
 pub struct TargetArgs {
     /// Issue number, as you would write it: 42 or '#42'
-    #[arg(value_name = "NUMBER", value_parser = clap::value_parser!(IssueIndex))]
+    #[arg(value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub number: IssueIndex,
 }
 
@@ -213,7 +213,7 @@ pub struct CommentArgs {
 
     /// Edit an existing comment instead of adding one. This is a comment id — a database id,
     /// not an issue number — as printed by `gea issue view --comments`
-    #[arg(long, value_name = "COMMENT-ID", value_parser = clap::value_parser!(CommentId))]
+    #[arg(long, value_name = "COMMENT-ID", value_parser = crate::args::refusing::<CommentId>)]
     pub edit: Option<CommentId>,
 
     /// Open the issue in a browser to comment there
@@ -303,11 +303,11 @@ pub struct DependsArgs {
     pub target: TargetArgs,
 
     /// The other issue must be finished first
-    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(IssueIndex))]
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub blocked_by: Option<IssueIndex>,
 
     /// This issue must be finished before the other one
-    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(IssueIndex))]
+    #[arg(long, value_name = "NUMBER", value_parser = crate::args::refusing::<IssueIndex>)]
     pub blocks: Option<IssueIndex>,
 }
 

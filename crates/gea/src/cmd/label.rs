@@ -101,7 +101,7 @@ pub struct CreateArgs {
     ///
     /// Short-only: the global `--color` (when to colourise output) already claims the long
     /// name, and clap answers a duplicate long name with a panic rather than an error.
-    #[arg(short = 'c', value_name = "HEX")]
+    #[arg(value_parser = crate::args::refusing::<HexColor>, short = 'c', value_name = "HEX")]
     pub color: Option<HexColor>,
 
     /// What the label means
@@ -127,7 +127,7 @@ pub struct EditArgs {
     pub new_name: Option<String>,
 
     /// New colour, as RRGGBB. Short-only; see `CreateArgs::color`
-    #[arg(short = 'c', value_name = "HEX")]
+    #[arg(value_parser = crate::args::refusing::<HexColor>, short = 'c', value_name = "HEX")]
     pub color: Option<HexColor>,
 
     /// New description

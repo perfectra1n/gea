@@ -67,7 +67,7 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct MarkArgs {
     /// Thread ids, as printed by `list`. Omit them to act on everything unread
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<NotificationId>, value_name = "ID")]
     pub ids: Vec<NotificationId>,
     /// Act on every thread, including ones already read
     #[arg(short = 'a', long)]
@@ -77,7 +77,7 @@ pub struct MarkArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ThreadArgs {
     /// The thread's id
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<NotificationId>, value_name = "ID")]
     pub id: NotificationId,
 }
 

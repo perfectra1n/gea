@@ -98,7 +98,7 @@ pub struct Args {
 
     /// The commit on the base branch that already contains this pull request's changes
     /// (required with -s manually-merged)
-    #[arg(long, value_name = "SHA")]
+    #[arg(value_parser = crate::args::refusing::<AbbrevSha>, long, value_name = "SHA")]
     pub commit: Option<AbbrevSha>,
 }
 

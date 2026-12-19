@@ -128,7 +128,7 @@ pub struct Common {
 #[derive(Debug, ClapArgs)]
 pub struct One {
     /// The webhook's numeric id, as shown by `gea webhook list`
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
     pub scope: Scope,
@@ -136,7 +136,7 @@ pub struct One {
 
 #[derive(Debug, ClapArgs)]
 pub struct Delete {
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     #[command(flatten)]
     pub scope: Scope,
@@ -146,7 +146,7 @@ pub struct Delete {
 
 #[derive(Debug, ClapArgs)]
 pub struct Test {
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
     /// Pretend the push was to this ref
     #[arg(long, value_name = "REF")]
@@ -196,7 +196,7 @@ pub struct Create {
 
 #[derive(Debug, ClapArgs)]
 pub struct Edit {
-    #[arg(value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<HookId>, value_name = "ID")]
     pub id: HookId,
 
     /// Where to POST the payload

@@ -26,7 +26,7 @@ pub mod yes;
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter};
 pub use color::ColorEdit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
-pub use refusal::Refusal;
+pub use refusal::{Refusal, refusing};
 pub use repo::{DefaultOwner, RepoArg, refuse_other_host};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
@@ -104,5 +104,115 @@ mod tests {
         for (path, long) in strict {
             assert!(!accepts_unknown(path, long), "{path:?} --{long} must reject an unknown value");
         }
+    }
+
+    /// Every argument of every command, with the path of subcommand names that reaches it.
+    fn every_argument() -> Vec<(String, clap::Arg)> {
+        fn walk(cmd: &clap::Command, path: &str, out: &mut Vec<(String, clap::Arg)>) {
+            // A global argument is propagated to every subcommand: it is probed once, at the root.
+            let root = path == "gea";
+            for arg in cmd.get_arguments().filter(|a| root || !a.is_global_set()) {
+                out.push((path.to_owned(), arg.clone()));
+            }
+            for sub in cmd.get_subcommands() {
+                walk(sub, &format!("{path} {}", sub.get_name()), out);
+            }
+        }
+        let mut cmd = crate::cli::command();
+        cmd.build();
+        let mut out = Vec::new();
+        walk(&cmd, "gea", &mut out);
+        out
+    }
+
+    /// Whether clap parses this argument with one of its own parsers, a number or a path, whose
+    /// refusals are clap's to word.
+    fn is_clap_builtin(parser: &clap::builder::ValueParser) -> bool {
+        use std::any::TypeId;
+        let id = parser.type_id();
+        [
+            TypeId::of::<String>(),
+            TypeId::of::<std::ffi::OsString>(),
+            TypeId::of::<std::path::PathBuf>(),
+            TypeId::of::<bool>(),
+            TypeId::of::<u8>(),
+            TypeId::of::<u16>(),
+            TypeId::of::<u32>(),
+            TypeId::of::<u64>(),
+            TypeId::of::<usize>(),
+            TypeId::of::<i8>(),
+            TypeId::of::<i16>(),
+            TypeId::of::<i32>(),
+            TypeId::of::<i64>(),
+            TypeId::of::<isize>(),
+            TypeId::of::<f64>(),
+        ]
+        .into_iter()
+        .any(|builtin| id == builtin)
+    }
+
+    /// Bug this prevents: a typed value refused in clap's layout (`error: invalid value 'red' for
+    /// '--hex <RRGGBB>'`) and outside `GEA_ERROR_FORMAT=json`, because its type's parse error was
+    /// not a [`super::Refusal`]. Every argument is fed values some typed parser refuses; whatever
+    /// a value parser of ours refuses must come back as `gea`'s own usage error, exit 2, in text
+    /// and in JSON alike. clap's own refusals of a closed set (`[possible values: ..]`) are not
+    /// value validation and keep clap's rendering.
+    #[test]
+    fn every_refused_value_is_a_gea_usage_error() {
+        let invalid = [
+            "",
+            " ",
+            "zz-unheard-of",
+            "!!",
+            "#",
+            "-5",
+            "0",
+            "1.5",
+            "a/b",
+            "a/b/c/d/e/f",
+            "/",
+            "99999999999999999999999",
+            "ggg",
+            "@",
+        ];
+        let mut offenders = Vec::new();
+        let mut refused = 0;
+        for (path, arg) in every_argument() {
+            if !arg.get_action().takes_values() || is_clap_builtin(arg.get_value_parser()) {
+                continue;
+            }
+            let alone = clap::Arg::new("v")
+                .long("v")
+                .allow_hyphen_values(true)
+                .value_parser(arg.get_value_parser().clone());
+            let probe = clap::Command::new("t").arg(alone);
+            for value in invalid {
+                let Err(e) = probe.clone().try_get_matches_from(["t", "--v", value]) else {
+                    continue;
+                };
+                if e.kind() != clap::error::ErrorKind::ValueValidation {
+                    continue;
+                }
+                let name = format!(
+                    "{path} {} {value:?} ({:?})",
+                    arg.get_id(),
+                    arg.get_value_parser().type_id()
+                );
+                match crate::exit::Fail::from(e) {
+                    crate::exit::Fail::Run(err) => {
+                        refused += 1;
+                        assert_eq!(err.exit_code(), 2, "{name}: {err}");
+                        let json = crate::exit::error_json(&err);
+                        assert_eq!(json["error"]["code"], 2, "{name}: {json}");
+                        assert_eq!(json["error"]["kind"], "usage", "{name}: {json}");
+                        let message = json["error"]["message"].as_str().unwrap_or_default();
+                        assert!(!message.contains("invalid value"), "{name}: {json}");
+                    }
+                    crate::exit::Fail::Clap(e) => offenders.push(format!("{name}: {e}")),
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "refused in clap's layout:\n{}", offenders.join("\n"));
+        assert!(refused > 0, "no typed parser refused anything; the probe values are stale");
     }
 }

@@ -82,7 +82,7 @@ Start timing an issue.
 If another timer is running, stop or cancel it first.")]
 pub struct StartArgs {
     /// Issue number, as you see it: 42 or #42
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
 }
 
@@ -93,7 +93,7 @@ Stop the timer and save the elapsed time.
 No issue argument or checkout is required.")]
 pub struct StopArgs {
     /// Placeholder so `--json` has a document; see the group help
-    #[arg(hide = true, value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, hide = true, value_name = "ISSUE")]
     pub issue: Option<IssueIndex>,
 }
 
@@ -104,7 +104,7 @@ Stop the timer and discard the elapsed time. This cannot be undone.
 Use `gea stopwatch stop` to save the time instead.")]
 pub struct CancelArgs {
     /// Placeholder so an explicit issue can still be named
-    #[arg(hide = true, value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, hide = true, value_name = "ISSUE")]
     pub issue: Option<IssueIndex>,
 
     #[command(flatten)]

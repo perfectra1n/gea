@@ -26,7 +26,7 @@ use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 
 use super::common;
-use crate::args::PrSelector;
+use crate::args::{PrSelector, Refusal};
 use crate::cmd::support::{self, BodyOpts, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -89,16 +89,20 @@ pub struct LineComment {
 ///
 /// That order is what lets the text contain both characters freely, which review prose does; the
 /// cost is a path containing `=`, which nobody has.
-fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, String> {
-    let shape = || format!("{raw:?} is not PATH:LINE=TEXT");
+fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, Refusal> {
+    let shape = || Refusal::new(format!("{raw:?} is not PATH:LINE=TEXT"));
     let (spec, body) = raw.split_once('=').ok_or_else(shape)?;
     let (path, line) = spec.rsplit_once(':').ok_or_else(shape)?;
     let line: i64 = line.trim().parse().map_err(|_| shape())?;
     if path.is_empty() || line < 1 {
-        return Err(format!("{raw:?}: the path must be non-empty and the line at least 1"));
+        return Err(Refusal::new(format!(
+            "{raw:?}: the path must be non-empty and the line at least 1"
+        )));
     }
     if body.trim().is_empty() {
-        return Err(format!("{raw:?}: an inline comment needs some text after the ="));
+        return Err(Refusal::new(format!(
+            "{raw:?}: an inline comment needs some text after the ="
+        )));
     }
     Ok(LineComment { path: path.to_owned(), line, body: body.to_owned() })
 }

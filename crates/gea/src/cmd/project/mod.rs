@@ -123,7 +123,7 @@ pub struct NameArgs {
     #[arg(value_name = "TITLE")]
     pub title: String,
     /// Pick by id, when a title is ambiguous
-    #[arg(long, value_name = "ID")]
+    #[arg(value_parser = crate::args::refusing::<ProjectId>, long, value_name = "ID")]
     pub id: Option<ProjectId>,
     #[command(flatten)]
     pub scope: ScopeArgs,
@@ -238,7 +238,7 @@ pub struct ColumnAddArgs {
     /// already owns that name, and a duplicate long name makes clap **panic** rather than error.
     /// `quota rules create --bytes` names the value type for the same reason; see
     /// docs/porcelain-conventions.md.
-    #[arg(long = "hex", value_name = "RRGGBB")]
+    #[arg(value_parser = crate::args::refusing::<HexColor>, long = "hex", value_name = "RRGGBB")]
     pub color: Option<HexColor>,
     #[command(flatten)]
     pub scope: ScopeArgs,
@@ -270,7 +270,7 @@ pub enum CardCmd {
 #[derive(Debug, ClapArgs)]
 pub struct CardAddArgs {
     /// Issue number
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
     /// Board title
     #[arg(long, value_name = "TITLE")]
@@ -285,7 +285,7 @@ pub struct CardAddArgs {
 #[derive(Debug, ClapArgs)]
 pub struct CardMoveArgs {
     /// Issue number
-    #[arg(value_name = "ISSUE")]
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
     pub issue: IssueIndex,
     /// Column to move it into
     #[arg(long, value_name = "COLUMN")]
