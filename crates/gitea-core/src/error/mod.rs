@@ -195,6 +195,45 @@ impl std::error::Error for Error {
     }
 }
 
+/// Why one step of a [`ErrorKind::PartlyDone`] failed: the reason, and what the error that
+/// stopped it carried — the request it was answering, its hint, and its exit code — so a partial
+/// report loses none of what the error alone would have said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepFailure {
+    /// One line: the error's message, the server's words included where it had them.
+    pub reason: String,
+    /// `PUT /api/packages/…`, when the step was a request.
+    pub request: Option<String>,
+    /// The command's own explanation, as [`Error::with_hint`] attached it.
+    pub hint: Option<String>,
+    /// The error's exit code.
+    pub exit: i32,
+}
+
+impl StepFailure {
+    /// The failure `err` describes, with `reason` as its one line.
+    pub fn new(reason: impl Into<String>, err: &Error) -> Self {
+        let request = match (&err.ctx.method, &err.ctx.path) {
+            (Some(method), Some(path)) => Some(format!("{method} {path}")),
+            (None, _) | (_, None) => None,
+        };
+        Self { reason: reason.into(), request, hint: err.ctx.hint.clone(), exit: err.exit_code() }
+    }
+}
+
+impl From<&Error> for StepFailure {
+    fn from(err: &Error) -> Self {
+        Self::new(err.to_string(), err)
+    }
+}
+
+impl From<&str> for StepFailure {
+    /// A reason with no error behind it: exit 1, nothing more to show.
+    fn from(reason: &str) -> Self {
+        Self { reason: reason.to_owned(), request: None, hint: None, exit: 1 }
+    }
+}
+
 /// What we know about the request that failed. Every field is optional because errors can
 /// originate before a request exists (config problems) or after it is gone (decode errors).
 #[derive(Debug, Default, Clone)]
@@ -1069,13 +1108,15 @@ pub enum ErrorKind {
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
     /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
-    /// with its one-line reason, and `retry` the commands, in order, that finish the job (the
-    /// failed steps and those that needed them). Exit 1: a partial success, never a usage error,
-    /// because what the command line asked for is partly in place.
+    /// with why ([`StepFailure`]: its reason, the request and hint of the error that stopped it,
+    /// and that error's exit code), and `retry` the commands, in order, that finish the job (the
+    /// failed steps and those that needed them). The exit code is the first failed step's, so a
+    /// missing scope still exits 4; never a usage error's 2, because what the command line asked
+    /// for is partly in place, so that (and an unknown cause) is 1.
     PartlyDone {
         what: String,
         done: Vec<String>,
-        failed: Vec<(String, String)>,
+        failed: Vec<(String, StepFailure)>,
         retry: Vec<String>,
     },
     Cancelled,
@@ -1225,8 +1266,12 @@ impl ErrorKind {
             | AgitRefused { .. } => 1,
             // Some of several targets failed; each one's own code is in the per-target report.
             TargetsFailed { .. } => 1,
-            // The main write is done; what is left is listed with its retry.
-            PartlyDone { .. } => 1,
+            // The main write is done; what is left is listed with its retry, under the exit
+            // class of what stopped it (a usage refusal cannot describe a half-done write).
+            PartlyDone { failed, .. } => match failed.first().map(|(_, f)| f.exit) {
+                Some(code) if code != 0 && code != 2 => code,
+                Some(_) | None => 1,
+            },
             // A credential store or web session that needs attention, which is not the
             // token-was-refused condition 4 reports.
             WebSessionMissing { .. }
@@ -1567,6 +1612,28 @@ mod tests {
 
     /// None of the new variants may be retried by the transport: they describe a settled
     /// outcome, not a flaky one.
+    /// A partial success keeps the exit class of what stopped it (a missing scope is still 4),
+    /// except a usage refusal, which cannot describe a write that is half done: that is 1.
+    #[test]
+    fn partly_done_exits_with_its_first_failure_and_never_as_usage() {
+        let partly = |exit: i32| {
+            Error::new(ErrorKind::PartlyDone {
+                what: "x".into(),
+                done: vec![],
+                failed: vec![(
+                    "y".into(),
+                    StepFailure { reason: "z".into(), request: None, hint: None, exit },
+                )],
+                retry: vec![],
+            })
+        };
+        assert_eq!(partly(4).exit_code(), 4);
+        assert_eq!(partly(2).exit_code(), 1);
+        let scope = Error::new(ErrorKind::Usage("u".into())).with_hint("h");
+        let why = StepFailure::from(&scope);
+        assert_eq!((why.hint.as_deref(), why.exit), (Some("h"), 2));
+    }
+
     #[test]
     fn the_new_variants_are_not_transient() {
         assert!(

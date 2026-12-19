@@ -587,10 +587,11 @@ impl AfterCreate {
             Some(said) => format!("{e} ({})", defang_line(said)),
             None => e.to_string(),
         };
+        let why = gitea_core::error::StepFailure::new(reason, &e);
         gitea_core::Error::new(gitea_core::ErrorKind::PartlyDone {
             what: format!("created the account {who}"),
             done: vec![format!("created the account {who}")],
-            failed: steps.into_iter().map(|step| (step, reason.clone())).collect(),
+            failed: steps.into_iter().map(|step| (step, why.clone())).collect(),
             retry: vec![format!(
                 "gea admin user edit {} {}",
                 support::shell_quote(login),
@@ -1170,11 +1171,14 @@ mod tests {
         ];
         let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
         let e = result.unwrap_err();
-        assert_eq!(e.exit_code(), 1, "{e}");
+        // The exit class of what stopped it: a server error's.
+        assert_eq!(e.exit_code(), 7, "{e}");
         let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(shown.contains("ada CAN sign in now"), "{shown}");
         assert!(shown.contains("gea admin user edit ada --prohibit-login"), "{shown}");
         assert!(shown.contains("database is locked"), "{shown}");
+        // The failed request is kept, as the error alone would have shown it.
+        assert!(shown.contains("request: PATCH /api/v1/admin/users/ada"), "{shown}");
     }
 
     #[test]
