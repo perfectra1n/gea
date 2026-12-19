@@ -16,8 +16,9 @@
 //! unpushed work. `gea commit list` checks the branch the same way, then lists it by name.
 
 use gitea_client::Api;
+use gitea_core::context::git::GitCtx;
 use gitea_core::error::{Resource, Result};
-use gitea_core::types::{CommitSha, RepoSlug};
+use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 
 use crate::args::RevArg;
 use crate::cmd::support::resolve::{self, Here};
@@ -151,7 +152,158 @@ async fn on_server(api: &Api, slug: &RepoSlug, sha: CommitSha) -> Result<CommitS
     }
 }
 
+/// The commit any revision names — a whole id, a short one, `HEAD~2`, a branch or a tag — as
+/// a whole id, for a command that filters or compares by commit (`run list --commit`,
+/// `run watch --expect-head`).
+///
+/// * A whole id (40 or 64 hex digits) is used as typed: no request.
+/// * A short id (hex with a letter in it, see [`AbbrevSha::looks_like`]) goes through
+///   [`resolve::expand_sha`]: the checkout first, the server second, and the answer must start
+///   with what was typed.
+/// * Anything else is a revision: `git rev-parse --verify <rev>^{commit}` in the checkout when
+///   `git` is given (so `HEAD` means the commit on screen), else — or when the checkout does not
+///   know it — the server's commit lookup, which takes branch and tag names too.
+///
+/// Pass `git` only when the repository is the checkout's ([`resolve::from_checkout`]).
+pub async fn revision(
+    git: Option<&dyn GitCtx>,
+    api: &Api,
+    slug: &RepoSlug,
+    rev: &RevArg,
+) -> Result<CommitSha> {
+    let typed = rev.as_str();
+    if let Ok(full) = typed.parse::<CommitSha>() {
+        return Ok(full);
+    }
+    if AbbrevSha::looks_like(typed)
+        && let Ok(short) = typed.parse::<AbbrevSha>()
+    {
+        return resolve::expand_sha(git, api, slug, &short).await;
+    }
+    if let Some(git) = git
+        && git.git_dir()?.is_some()
+    {
+        let out = git.try_run(&["rev-parse", "--verify", &format!("{typed}^{{commit}}")])?;
+        if out.ok
+            && let Ok(full) = out.stdout.parse::<CommitSha>()
+        {
+            return Ok(full);
+        }
+    }
+    commit_of(api, slug, rev).await
+}
+
 /// The commit's web page, which is where `-w` goes for a single commit.
 pub fn web_page(rt: &Runtime, rev: &Rev) -> support::WebUrl {
     support::WebUrl::root(rt).repo(&rev.slug).segment("commit").segment(rev.sha.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::context::git::{FakeGit, GitOutput};
+    use gitea_core::http::transport::Canned;
+
+    use super::*;
+    use crate::cmd::support::testing::{self, on};
+
+    const SHA: &str = "f36d1a7c2b9e4d8a1f0e3c5b7a9d2e4f6a8c0b1d";
+
+    fn rev(s: &str) -> RevArg {
+        s.parse().unwrap()
+    }
+
+    /// `run list --commit HEAD` in a checkout: the commit on screen, asked of git, no request.
+    #[tokio::test]
+    async fn a_revision_is_resolved_by_git_in_a_checkout() {
+        let git =
+            FakeGit::repo().with_response(GitOutput::success().with_stdout(format!("{SHA}\n")));
+        let fake = Arc::new(testing::transport());
+        let sha = revision(
+            Some(&git),
+            &testing::api(fake.clone()),
+            &RepoSlug::new("o", "r"),
+            &rev("HEAD"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sha.as_str(), SHA);
+        assert_eq!(git.command_lines(), ["rev-parse --verify HEAD^{commit}"]);
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    /// Outside a checkout (or `-R` naming another repository) a branch name is the server's.
+    #[tokio::test]
+    async fn a_revision_outside_a_checkout_asks_the_server() {
+        let fake = Arc::new(on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/git/commits/main",
+            Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
+        ));
+        let sha =
+            revision(None, &testing::api(fake.clone()), &RepoSlug::new("o", "r"), &rev("main"))
+                .await
+                .unwrap();
+        assert_eq!(sha.as_str(), SHA);
+        let q = &fake.calls()[0].query;
+        assert!(q.contains("files=false") && q.contains("stat=false"), "{q}");
+    }
+
+    /// The reported bug: `run list --commit f36d1a7` sent the seven digits as `head_sha`, which
+    /// Gitea compares whole, so it matched nothing. A short id is expanded first.
+    #[tokio::test]
+    async fn a_short_sha_is_expanded_and_must_start_with_what_was_typed() {
+        let fake = Arc::new(on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/git/commits/f36d1a7",
+            Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
+        ));
+        let sha = revision(None, &testing::api(fake), &RepoSlug::new("o", "r"), &rev("f36d1a7"))
+            .await
+            .unwrap();
+        assert_eq!(sha.as_str(), SHA);
+
+        // A branch named like a commit answers with its tip, which is not this commit.
+        let fake = Arc::new(on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/git/commits/deadbee",
+            Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#)),
+        ));
+        let err = revision(None, &testing::api(fake), &RepoSlug::new("o", "r"), &rev("deadbee"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_full_sha_needs_no_lookup() {
+        let git = FakeGit::repo();
+        let fake = Arc::new(testing::transport());
+        let sha =
+            revision(Some(&git), &testing::api(fake.clone()), &RepoSlug::new("o", "r"), &rev(SHA))
+                .await
+                .unwrap();
+        assert_eq!(sha.as_str(), SHA);
+        assert!(git.command_lines().is_empty());
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    /// A revision nothing has is "commit X not found" (exit 5), not a bare 404.
+    #[tokio::test]
+    async fn an_unknown_revision_is_not_found() {
+        let fake = Arc::new(on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/git/commits/nope",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        ));
+        let err = revision(None, &testing::api(fake), &RepoSlug::new("o", "r"), &rev("nope"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+    }
 }
