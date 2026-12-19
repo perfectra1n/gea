@@ -770,7 +770,12 @@ async fn edit(
 }
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.
-async fn patch(rt: &Runtime, slug: &RepoSlug, index: i64, body: Value) -> Result<PullRequest> {
+pub(super) async fn patch(
+    rt: &Runtime,
+    slug: &RepoSlug,
+    index: i64,
+    body: Value,
+) -> Result<PullRequest> {
     let path = format!(
         "/repos/{}/{}/pulls/{}",
         encode::seg(&slug.owner)?,
@@ -1198,7 +1203,7 @@ mod tests {
         for (flag, want) in [
             (
                 &["--deadline", "2026-12-31"][..],
-                serde_json::json!({"due_date": "2026-12-31T23:59:59Z"}),
+                serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"}),
             ),
             (&["--remove-deadline"][..], serde_json::json!({"unset_due_date": true})),
         ] {

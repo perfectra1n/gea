@@ -2635,8 +2635,9 @@ fn a_pull_request_locks_unlocks_and_shows_its_timeline() {
 // ---------------------------------------------------------------- fields on create and edit
 
 /// A due date set on create reads back the same as the same date set on edit: Gitea moves an
-/// edited due date to the end of its day and stores a created one as sent, so gea sends the end
-/// of the day from both. `--ref` lands, and `--remove-deadline` / `--remove-ref` clear.
+/// edited due date to the end of its day in the offset it was written in and stores a created
+/// one as sent, so gea sends a create the instant an edit lands on. `--ref` lands, and
+/// `--remove-deadline` / `--remove-ref` clear.
 #[test]
 fn an_issue_deadline_set_on_create_matches_one_set_on_edit() {
     let inst = instance_or_skip!();

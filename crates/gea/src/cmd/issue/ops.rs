@@ -1938,7 +1938,7 @@ mod tests {
         );
         result.unwrap();
         let sent = testing::body(&fake, "POST", ISSUES);
-        assert_eq!(sent["due_date"], "2026-12-31T23:59:59Z", "{sent}");
+        assert_eq!(sent["due_date"], "2026-12-31T10:59:59Z", "on the 31st everywhere: {sent}");
         assert_eq!(sent["ref"], "main", "{sent}");
     }
 
@@ -1970,7 +1970,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
-            serde_json::json!({"due_date": "2026-12-31T23:59:59Z"})
+            serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"})
         );
         let (result, _) = testing::run_captured(
             &["issue", "edit", "1", "--remove-ref", "-R", "o/r"],

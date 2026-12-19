@@ -63,9 +63,7 @@ use gitea_core::error::render::Command;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{
-    CreatePullRequestOption, EditPullRequestOption, PullRequest, PullReviewRequestOptions,
-};
+use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
 use super::common;
 use crate::args::{StateFilter, UserArg, resolve_users};
@@ -590,11 +588,13 @@ async fn finish(
             }
         }
     }
-    let Some(due) = args.deadline.due().filter(|_| args.agit) else {
+    let Some(due) = args.deadline.deadline.filter(|_| args.agit) else {
         return Ok(pr);
     };
-    let option = EditPullRequestOption { due_date: Some(due), ..EditPullRequestOption::default() };
-    let edited = api.repo().edit_pull_request(&slug.owner, &slug.name, n.get(), &option).await;
+    // The edit form, as `pr edit --deadline` sends it, so it lands on the instant a create's
+    // would have.
+    let body = support::to_value(&meta::DueDate::Set(due))?;
+    let edited = super::state::patch(rt, slug, n.get(), body).await;
     let retry = Command::new(&format!("pr edit {n}")).flag(&format!("--deadline {due}"));
     match edited {
         Ok(edited) => {
