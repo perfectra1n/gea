@@ -344,12 +344,17 @@ impl GitCtx for FakeGit {
                     .borrow()
                     .iter()
                     .map(|b| {
+                        // `%(upstream)` is the whole ref, as git prints it.
+                        let full = match (b.remote.as_deref(), b.upstream.as_deref()) {
+                            (Some("."), Some(up)) => format!("refs/heads/{up}"),
+                            (Some(remote), Some(up)) => format!("refs/remotes/{remote}/{up}"),
+                            (None, _) | (_, None) => String::new(),
+                        };
                         format!(
-                            "{}\0{}\0{}\0{}",
+                            "{}\0{}\0{}\0{full}",
                             b.name,
                             b.tip,
                             b.remote.clone().unwrap_or_default(),
-                            b.upstream.clone().unwrap_or_default()
                         )
                     })
                     .collect();
