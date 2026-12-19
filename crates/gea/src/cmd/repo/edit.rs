@@ -22,6 +22,8 @@
 //! the hand-built body is gone. The first test below is kept as the regression net: if the emitter
 //! ever reverts, it fails before anybody's repository does.
 
+use std::io::Write;
+
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::Result;
@@ -228,7 +230,7 @@ pub fn run_rename(globals: &GlobalOpts, args: &RenameArgs) -> Result<()> {
                 updated.full_name
             ),
         );
-        println!("{}", updated.html_url);
+        writeln!(crate::output::stdout(), "{}", updated.html_url)?;
         Ok(())
     })
 }

@@ -12,6 +12,8 @@
 //!   would change every `--json` field name for one filter — see `docs/output.md` on never
 //!   inventing field names.
 
+use std::io::Write;
+
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
@@ -116,7 +118,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 if prs.is_empty() {
                     support::empty_note(rt.term(), &format!("{} pull requests", args.state));
                 }
-                print!("{}", table(&prs, rt.term()));
+                crate::output::stdout().write_all(table(&prs, rt.term()).as_bytes())?;
                 Ok(())
             }
         }

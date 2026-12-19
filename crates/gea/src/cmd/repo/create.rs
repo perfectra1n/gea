@@ -9,6 +9,8 @@
 //! Everything else this command does is orchestration: one API call, then up to four `git`
 //! invocations for `--source`, `--push` and `--clone`.
 
+use std::io::Write;
+
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -334,7 +336,7 @@ fn report(
         // The URL and nothing else, on stdout: it is the one piece of output a script wants to
         // capture, and `gh repo create` prints the same thing.
         _ => {
-            println!("{}", repo.html_url);
+            writeln!(crate::output::stdout(), "{}", repo.html_url)?;
             Ok(())
         }
     }
