@@ -91,9 +91,15 @@ impl Filter {
     }
 
     /// What to do with one run, newest first: a run created before `--since` ends the scan,
-    /// since every later one is older still.
+    /// since every later one is older still. A run the server sent with no creation time is
+    /// placed by its start, and one with neither is outside any window: kept, it would make
+    /// `--since` and `--until` quietly match everything.
     fn judge(&self, run: &ActionWorkflowRun) -> Scan {
-        let created = run.created_at.filter(|t| !t.is_unset()).map(|t| t.as_jiff());
+        let set = |t: Option<gitea_core::types::Timestamp>| t.filter(|t| !t.is_unset());
+        let created = set(run.created_at).or_else(|| set(run.started_at)).map(|t| t.as_jiff());
+        if created.is_none() && (self.since.is_some() || self.until.is_some()) {
+            return Scan::Skip;
+        }
         if let (Some(since), Some(created)) = (self.since, created)
             && created < since.as_jiff()
         {
@@ -433,6 +439,23 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(ids(&found), [498, 497]);
+    }
+
+    /// Bug this prevents: a run with no creation time slipping past `--since` and `--until`.
+    #[test]
+    fn a_run_with_no_time_is_outside_a_time_window() {
+        let since = "2026-09-10T09:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let filter = Filter { since: Some(Timestamp::from_jiff(since)), ..Filter::default() };
+        let timeless = ActionWorkflowRun::default();
+        assert_eq!(filter.judge(&timeless), Scan::Skip);
+        assert_eq!(Filter::default().judge(&timeless), Scan::Keep);
+        let started = ActionWorkflowRun {
+            started_at: Some(Timestamp::from_jiff(
+                since.checked_add(jiff::Span::new().hours(1)).unwrap(),
+            )),
+            ..ActionWorkflowRun::default()
+        };
+        assert_eq!(filter.judge(&started), Scan::Keep);
     }
 
     /// The whole command: a short `--commit` is expanded before the query, and `--json` lists
