@@ -169,6 +169,8 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("branch protection list"),
     Reads::only("branch protection view"),
     Reads::only("branch view"),
+    // Bare `gea ci [TARGET]` is `gea ci status`.
+    Reads::only("ci"),
     Reads::only("ci logs"),
     Reads::only("ci status"),
     Reads::only("ci watch"),
@@ -463,8 +465,7 @@ mod tests {
 
     #[test]
     fn every_refused_leaf_exists_in_the_tree() {
-        let mut leaves = Vec::new();
-        collect(&crate::cli::command(), String::new(), &mut leaves);
+        let leaves = crate::cli::leaf_paths(&crate::cli::command());
         for refused in DRY_RUN_REFUSED {
             assert!(leaves.iter().any(|l| l == refused.leaf), "{} is not a command", refused.leaf);
         }
@@ -548,22 +549,6 @@ mod tests {
             result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert!(out.contains("two") && !out.contains("one"), "{argv:?} printed {out:?}");
             assert_eq!(out.lines().count(), 1, "{argv:?} printed {out:?}");
-        }
-    }
-
-    fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
-        let mut children = cmd.get_subcommands().peekable();
-        if children.peek().is_none() {
-            out.push(path);
-            return;
-        }
-        for sub in children {
-            let next = if path.is_empty() {
-                sub.get_name().to_owned()
-            } else {
-                format!("{path} {}", sub.get_name())
-            };
-            collect(sub, next, out);
         }
     }
 

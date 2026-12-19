@@ -35,32 +35,27 @@ fn tree() -> clap::Command {
 
 /// Every leaf command, as the space-joined path a user types after `gea`.
 ///
-/// A leaf is a subcommand with no subcommands of its own — `pr list`, `admin user create`. Groups
-/// are not leaves: `gea pr` alone prints help and does nothing, so it has no behaviour to cover.
+/// A leaf is a subcommand with no subcommands of its own — `pr list`, `admin user create` — or a
+/// group that also runs when given no verb (`gea ci`); see
+/// [`gea::cli::leaf_paths`]. Plain groups are not leaves: `gea pr` alone prints help and does
+/// nothing, so it has no behaviour to cover.
 fn leaves() -> Vec<String> {
-    let root = tree();
-    let mut out = Vec::new();
-    for group in root.get_subcommands() {
-        collect(group, group.get_name().to_owned(), &mut out);
-    }
+    let mut out: Vec<String> =
+        gea::cli::leaf_paths(&tree()).into_iter().filter(|l| l != "help").collect();
     out.sort();
     out
 }
 
-fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
-    // clap synthesises a `help` subcommand under every parent. It is not a gea command, has no
-    // implementation to cover, and would inflate the inventory by one entry per group.
-    if cmd.get_name() == "help" {
-        return;
+/// Bug this prevents: a group that runs on its own (`gea ci`) missing
+/// from the inventory, so its bare form needs no live test, no dry-run class and no coverage.
+#[test]
+fn a_group_with_its_own_arguments_is_also_a_leaf() {
+    let leaves = leaves();
+    assert!(leaves.iter().any(|l| l == "ci"), "ci is not a leaf: {leaves:?}");
+    for verb in ["ci status", "ci logs"] {
+        assert!(leaves.iter().any(|l| l == verb), "{verb} is not a leaf");
     }
-    let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
-    if children.peek().is_none() {
-        out.push(path);
-        return;
-    }
-    for sub in children {
-        collect(sub, format!("{path} {}", sub.get_name()), out);
-    }
+    assert!(!leaves.iter().any(|l| l == "pr"), "a plain group is not a leaf");
 }
 
 /// Renders `--help` for a leaf through the real root.
@@ -121,31 +116,19 @@ fn the_global_flags_reach_every_leaf_command() {
 #[test]
 fn every_leaf_command_documents_itself() {
     let root = tree();
-    let mut undocumented: Vec<String> = Vec::new();
-    for group in root.get_subcommands() {
-        check_about(group, group.get_name().to_owned(), &mut undocumented);
-    }
+    let undocumented: Vec<String> = leaves()
+        .into_iter()
+        .filter(|leaf| {
+            let cmd = gea::cli::find_command(&root, leaf).expect("a leaf is in the tree");
+            cmd.get_about().is_none_or(|a| a.to_string().trim().is_empty())
+        })
+        .map(|leaf| format!("  gea {leaf}"))
+        .collect();
     assert!(
         undocumented.is_empty(),
         "these leaf commands have no `about`:\n{}",
         undocumented.join("\n")
     );
-}
-
-fn check_about(cmd: &clap::Command, path: String, undocumented: &mut Vec<String>) {
-    if cmd.get_name() == "help" {
-        return;
-    }
-    let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
-    if children.peek().is_none() {
-        if cmd.get_about().is_none_or(|a| a.to_string().trim().is_empty()) {
-            undocumented.push(format!("  gea {path}"));
-        }
-        return;
-    }
-    for sub in children {
-        check_about(sub, format!("{path} {}", sub.get_name()), undocumented);
-    }
 }
 
 /// A floor, deliberately not an equality.

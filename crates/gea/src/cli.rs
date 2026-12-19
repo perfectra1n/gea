@@ -74,6 +74,39 @@ pub fn command() -> clap::Command {
         .arg(remote_nudge_arg())
 }
 
+/// Every leaf under `root`, as the space-joined path a user types after it: `pr list`,
+/// `admin user create`.
+///
+/// A leaf is a command that runs. That is a command with no subcommands, and also a group that
+/// runs on its own when given no verb (`args_conflicts_with_subcommands`): `gea ci` shows CI and
+/// `gea pr review 42 -a` reviews, so each is a leaf at its own path as well as the parent of
+/// its verbs. The porcelain inventory, the dry-run classification, `--page` and the schema all
+/// count leaves through this one walk, so they cannot disagree about what a leaf is.
+///
+/// clap's synthesised `help` subcommand is skipped below the top level; at the top, `help` is
+/// `gea help` and callers decide.
+pub fn leaf_paths(root: &clap::Command) -> Vec<String> {
+    fn walk(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
+        let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
+        if children.peek().is_none() || cmd.is_args_conflicts_with_subcommands_set() {
+            out.push(path.clone());
+        }
+        for sub in children {
+            walk(sub, format!("{path} {}", sub.get_name()), out);
+        }
+    }
+    let mut out = Vec::new();
+    for group in root.get_subcommands() {
+        walk(group, group.get_name().to_owned(), &mut out);
+    }
+    out
+}
+
+/// The command at `path` (as [`leaf_paths`] spells it) under `root`.
+pub fn find_command<'a>(root: &'a clap::Command, path: &str) -> Option<&'a clap::Command> {
+    path.split(' ').try_fold(root, |cmd, word| cmd.find_subcommand(word))
+}
+
 /// A command line parsed by the derive root.
 pub struct Parsed {
     pub cli: Cli,

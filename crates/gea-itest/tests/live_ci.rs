@@ -131,7 +131,7 @@ fn a_failed_push_run_is_reported_logged_and_rerun_through_gea_ci() {
     let inst = instance_or_skip!();
     let runner = runner_or_skip!(inst);
     cover!(
-        porcelain: ["ci status", "ci watch", "ci logs", "ci rerun"],
+        porcelain: ["ci", "ci status", "ci watch", "ci logs", "ci rerun"],
         hits: [
             "getWorkflowRuns", "listWorkflowRunJobs", "repoGetBranch", "repoListPullRequests",
             "downloadActionsRunJobLogs", "rerunFailedWorkflowRun",
