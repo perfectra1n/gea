@@ -140,7 +140,10 @@ impl<T> Miss<'_, T> {
         id_of: impl Fn(&T) -> String,
     ) -> Error {
         match self {
-            Miss::None { mut known } => {
+            Miss::None { known } => {
+                // The names are the server's, and so are whatever control characters they hold.
+                let mut known: Vec<String> =
+                    known.into_iter().map(crate::output::table::defang_line).collect();
                 known.sort_unstable();
                 usage(format!(
                     "{place} has no {} {} {name:?}; it has: {}",
@@ -150,7 +153,9 @@ impl<T> Miss<'_, T> {
                 ))
             }
             Miss::Ambiguous { hits } => {
-                let ids: Vec<String> = hits.iter().map(|hit| id_of(hit)).collect();
+                // Ids are server text (a rule's id is its pattern), so defanged like any.
+                let ids: Vec<String> =
+                    hits.iter().map(|hit| crate::output::table::defang_line(&id_of(hit))).collect();
                 usage(format!(
                     "{place} has {} {} {} {name:?} (ids {}); Gitea does not require {} to be \
                      unique, and gea will not guess which you meant. {}",

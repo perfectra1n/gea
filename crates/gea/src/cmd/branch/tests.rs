@@ -529,6 +529,79 @@ fn server_text_in_branch_views_is_defanged() {
     }
 }
 
+/// **Review: one reading of required checks.** Checks switched off are "not required" in the
+/// branch view and the rule list alike, whatever contexts the server still keeps.
+#[test]
+fn switched_off_checks_read_not_required_everywhere() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/branches/main",
+        Canned::json(
+            200,
+            branch("main", true).replace(
+                r#""status_check_contexts":[]"#,
+                r#""enable_status_check":false,"status_check_contexts":["stale/check"]"#,
+            ),
+        ),
+    );
+    let fake = Arc::new(server_from(t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/branch_protections",
+        Canned::json(200, format!("[{OPEN_RULE}]")),
+    )));
+    for argv in [&["branch", "view", "main"][..], &["branch", "protection", "list"][..]] {
+        let (result, out) = t::run_captured(argv, fake.clone(), t::checkout);
+        result.unwrap();
+        assert!(out.contains("not required") && !out.contains("stale/check"), "{argv:?}: {out}");
+    }
+}
+
+/// A `--source` nothing has is the ref that is missing, not the branch being made.
+#[test]
+fn create_from_a_missing_source_names_the_source() {
+    let fake = Arc::new(server_from(t::on(
+        t::transport(),
+        "POST",
+        "/api/v1/repos/o/r/branches",
+        Canned::json(404, r#"{"message":"old branch does not exist"}"#),
+    )));
+    let (result, _) =
+        t::run_captured(&["branch", "create", "topic", "-s", "nope"], fake, t::checkout);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 5);
+    assert!(err.to_string().contains("commit nope"), "{err}");
+}
+
+/// A check named twice is required once.
+#[test]
+fn a_new_rule_requires_each_check_once() {
+    let (result, _, fake) = run(&[
+        "branch",
+        "protect",
+        "feature",
+        "--add-status-check",
+        "ci/x",
+        "--add-status-check",
+        "ci/x",
+    ]);
+    result.unwrap();
+    let body = t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections");
+    assert_eq!(body["status_check_contexts"], json!(["ci/x"]));
+}
+
+/// `@me` and the login it is cancel out, refused before any write.
+#[test]
+fn me_added_and_my_login_removed_is_refused() {
+    let (result, _, fake) =
+        run(&["branch", "protect", "main", "--add-pusher", "@me", "--remove-pusher", "tester"]);
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("cancel out"), "{err}");
+    assert!(writes(&fake).is_empty());
+}
+
 /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
 #[test]
 fn every_leaf_in_every_output_mode() {

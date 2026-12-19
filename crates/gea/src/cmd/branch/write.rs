@@ -79,7 +79,10 @@ pub async fn create(
     };
     let branch: Branch =
         api.repo().create_branch(&slug.owner, &slug.name, &option).await.map_err(|e| {
-            if matches!(e.kind(), ErrorKind::Conflict { .. }) {
+            if let Some(source) = a.source.as_ref().filter(|_| resolve::is_missing(&e)) {
+                // The new branch cannot be missing; what is, is the ref it starts from.
+                resolve::retarget_missing(e, Resource::Commit, source, &slug)
+            } else if matches!(e.kind(), ErrorKind::Conflict { .. }) {
                 e.with_hint(format!("{} already exists: `gea branch view {}`", a.branch, a.branch))
             } else {
                 e

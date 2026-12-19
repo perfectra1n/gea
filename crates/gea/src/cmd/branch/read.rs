@@ -181,7 +181,7 @@ pub(crate) fn branch_rows(b: &Branch) -> Vec<(String, String)> {
             if b.protected { dash(&b.effective_branch_protection_name) } else { "no".to_owned() },
         ),
         row("required approvals", b.required_approvals.to_string()),
-        row("status checks", dash(&b.status_check_contexts.join(", "))),
+        row("status checks", required_checks(b.enable_status_check, &b.status_check_contexts)),
         row("you can push", yes_no(b.user_can_push, YesNo::YesNo).to_owned()),
         row("you can merge", yes_no(b.user_can_merge, YesNo::YesNo).to_owned()),
     ]
@@ -206,7 +206,7 @@ pub async fn protection_list(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit
                 protection::Rule::pattern(r).to_owned(),
                 r.required_approvals.to_string(),
                 pushers(r),
-                dash(&r.status_check_contexts.join(", ")),
+                required_checks(r.enable_status_check, &r.status_check_contexts),
                 r.priority.to_string(),
             ]);
         }
@@ -223,6 +223,13 @@ pub async fn protection_view(
     let all = rules(&support::api(rt), &slug).await?;
     let rule = protection::require(&all, RuleLookup::LiteralBranch(&a.rule), &slug)?;
     emit.detail(support::to_value(rule)?, rule_rows(rule))
+}
+
+/// The status checks a rule (or a branch's effective rule) requires, in words: `not required`
+/// when checks are switched off, whatever contexts the server still keeps, else the contexts.
+/// The one reading for the list, the branch view and the rule view.
+pub(crate) fn required_checks(enabled: bool, contexts: &[String]) -> String {
+    if enabled { dash(&contexts.join(", ")) } else { "not required".to_owned() }
 }
 
 /// Who may push straight to a protected branch, in words: `no`, `anyone with write`, or names.
@@ -250,14 +257,7 @@ pub(crate) fn rule_rows(r: &BranchProtection) -> Vec<(String, String)> {
         row("rule", protection::Rule::pattern(r).to_owned()),
         row("required approvals", r.required_approvals.to_string()),
         row("direct pushes", pushers(r)),
-        row(
-            "status checks",
-            if r.enable_status_check {
-                dash(&r.status_check_contexts.join(", "))
-            } else {
-                "not required".to_owned()
-            },
-        ),
+        row("status checks", required_checks(r.enable_status_check, &r.status_check_contexts)),
         row(
             "block on rejected reviews",
             yes_no(r.block_on_rejected_reviews, YesNo::YesNo).to_owned(),
