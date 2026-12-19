@@ -326,7 +326,10 @@ pub async fn label_change(
 /// refused means no note is printed for an earlier one. The labels there are are read at most
 /// once (the repository's, then the organization's only when a name needs them), however many
 /// names are removed and added.
-async fn plan_label_change(
+///
+/// For a caller with more to settle before it writes (`gea pr edit`), which prints the notes
+/// itself once everything has gone through.
+pub async fn plan_label_change(
     api: &Api,
     slug: &RepoSlug,
     current: &[Label],

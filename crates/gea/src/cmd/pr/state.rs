@@ -311,91 +311,10 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
     assignees.validate("assignee", Compare::IgnoreCase)?;
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-
-        // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
-        // an editor that discards the existing description is a trap, not a convenience.
-        let supplied = args.body.resolve(&rt, &found.pr.body)?;
-        let mut body = Map::new();
-        if let Some(title) = args.title.clone().or(supplied.title) {
-            body.insert("title".to_owned(), Value::String(title));
+        let (updated, notes) = edit(&rt, globals, args, labels, assignees).await?;
+        for line in &notes {
+            support::note(rt.term(), line);
         }
-        if let Some(text) = supplied.body {
-            body.insert("body".to_owned(), Value::String(text));
-        }
-        if let Some(base) = &args.base {
-            body.insert("base".to_owned(), Value::String(base.clone()));
-        }
-        // The milestone title, the label names and the `@me` assignees are three independent
-        // read-only lookups made before the patch is sent, so they run at the same time.
-        //
-        // `join!` with a fixed unwrap order rather than `try_join!`: today a bad milestone title
-        // always beats a bad label name because the milestone was looked up first, and
-        // `try_join!` returns the first error to *occur* — so `-m nope -l nope` would report a
-        // different problem depending on which response arrived first.
-        //
-        // The `--add-assignee @me --remove-assignee @me` pair is joined too: it was two identical
-        // `GET /user` requests, one after the other, for one answer.
-        let resolve_milestone = async {
-            match &args.milestone {
-                None => Ok(None),
-                Some(title) if title.trim().is_empty() => Ok(Some(0)),
-                Some(title) => {
-                    support::resolve::milestone_id(&api, &found.slug, title, IdFallback::Accept)
-                        .await
-                        .map(|id| Some(id.get()))
-                }
-            }
-        };
-        let resolve_labels = async {
-            if labels.is_empty() {
-                return Ok(None);
-            }
-            support::resolve::label_change(&api, &found.slug, &found.pr.labels, labels)
-                .await
-                .map(|change| Some(change.result))
-        };
-        let resolve_assignees = async {
-            if assignees.is_empty() {
-                return Ok::<_, Error>(None);
-            }
-            let (add, remove) = futures::join!(
-                resolve_users(&api, assignees.add),
-                resolve_users(&api, assignees.remove)
-            );
-            let (add, remove) = (add?, remove?);
-            // Again once `@me` is a login, since `@me` and your own login are one assignee.
-            let resolved = SetEdit::new(&add, &remove);
-            resolved.validate("assignee", Compare::IgnoreCase)?;
-            let names = resolved.apply(
-                found.pr.assignees.iter().map(|u| u.login.clone()).collect(),
-                Compare::IgnoreCase,
-            );
-            Ok(Some(names))
-        };
-        let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
-
-        // Inserted in the order the serial version inserted them, so the patch body is
-        // byte-identical.
-        if let Some(id) = resolved.0? {
-            body.insert("milestone".to_owned(), Value::from(id));
-        }
-        if let Some(ids) = resolved.1? {
-            let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
-            body.insert("labels".to_owned(), Value::from(ids));
-        }
-        if let Some(names) = resolved.2? {
-            body.insert("assignees".to_owned(), Value::from(names));
-        }
-
-        if body.is_empty() {
-            return Err(usage(
-                "no changes specified; see `gea pr edit --help` for settings".to_owned(),
-            ));
-        }
-
-        let updated = patch(&rt, &found.slug, found.index(), Value::Object(body)).await?;
         match &wanted {
             support::machine::Wanted::Machine(m) => {
                 support::machine::emit(&rt, globals, m, support::to_value(&updated)?)
@@ -407,6 +326,106 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             }
         }
     })
+}
+
+/// `pr edit`'s work: resolve every flag, send the one `PATCH`, and answer the pull request as it
+/// now is with the notes about the edit (a `--remove-label` naming a label that is not attached).
+/// The notes come back only once every lookup has succeeded and the `PATCH` has too, so a
+/// refused edit prints no note about a change it never made.
+async fn edit(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &EditArgs,
+    labels: SetEdit<'_>,
+    assignees: SetEdit<'_, UserArg>,
+) -> Result<(PullRequest, Vec<String>)> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
+    // an editor that discards the existing description is a trap, not a convenience.
+    let supplied = args.body.resolve(rt, &found.pr.body)?;
+    let mut body = Map::new();
+    if let Some(title) = args.title.clone().or(supplied.title) {
+        body.insert("title".to_owned(), Value::String(title));
+    }
+    if let Some(text) = supplied.body {
+        body.insert("body".to_owned(), Value::String(text));
+    }
+    if let Some(base) = &args.base {
+        body.insert("base".to_owned(), Value::String(base.clone()));
+    }
+    // The milestone title, the label names and the `@me` assignees are three independent
+    // read-only lookups made before the patch is sent, so they run at the same time.
+    //
+    // `join!` with a fixed unwrap order rather than `try_join!`: today a bad milestone title
+    // always beats a bad label name because the milestone was looked up first, and
+    // `try_join!` returns the first error to *occur* — so `-m nope -l nope` would report a
+    // different problem depending on which response arrived first.
+    //
+    // The `--add-assignee @me --remove-assignee @me` pair is joined too: it was two identical
+    // `GET /user` requests, one after the other, for one answer.
+    let resolve_milestone = async {
+        match &args.milestone {
+            None => Ok(None),
+            Some(title) if title.trim().is_empty() => Ok(Some(0)),
+            Some(title) => {
+                support::resolve::milestone_id(&api, &found.slug, title, IdFallback::Accept)
+                    .await
+                    .map(|id| Some(id.get()))
+            }
+        }
+    };
+    let resolve_labels = async {
+        if labels.is_empty() {
+            return Ok(None);
+        }
+        support::resolve::plan_label_change(&api, &found.slug, &found.pr.labels, labels)
+            .await
+            .map(|(change, notes)| Some((change.result, notes)))
+    };
+    let resolve_assignees = async {
+        if assignees.is_empty() {
+            return Ok::<_, Error>(None);
+        }
+        let (add, remove) = futures::join!(
+            resolve_users(&api, assignees.add),
+            resolve_users(&api, assignees.remove)
+        );
+        let (add, remove) = (add?, remove?);
+        // Again once `@me` is a login, since `@me` and your own login are one assignee.
+        let resolved = SetEdit::new(&add, &remove);
+        resolved.validate("assignee", Compare::IgnoreCase)?;
+        let names = resolved.apply(
+            found.pr.assignees.iter().map(|u| u.login.clone()).collect(),
+            Compare::IgnoreCase,
+        );
+        Ok(Some(names))
+    };
+    let resolved = futures::join!(resolve_milestone, resolve_labels, resolve_assignees);
+
+    // Inserted in the order the serial version inserted them, so the patch body is
+    // byte-identical.
+    if let Some(id) = resolved.0? {
+        body.insert("milestone".to_owned(), Value::from(id));
+    }
+    let mut notes = Vec::new();
+    if let Some((ids, label_notes)) = resolved.1? {
+        let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
+        body.insert("labels".to_owned(), Value::from(ids));
+        notes = label_notes;
+    }
+    if let Some(names) = resolved.2? {
+        body.insert("assignees".to_owned(), Value::from(names));
+    }
+
+    if body.is_empty() {
+        return Err(usage(
+            "no changes specified; see `gea pr edit --help` for settings".to_owned(),
+        ));
+    }
+
+    let updated = patch(rt, &found.slug, found.index(), Value::Object(body)).await?;
+    Ok((updated, notes))
 }
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.
@@ -464,6 +483,75 @@ mod tests {
             assert!(err.to_string().contains(pair), "{err}");
             assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
         }
+    }
+
+    /// Bug this prevents: `pr edit --remove-label x` printing "label x is not attached" for an
+    /// edit that was then refused (a milestone title no milestone has) or whose `PATCH` failed,
+    /// so the user read a note about a change that never happened. The notes come back only with
+    /// the updated pull request.
+    #[test]
+    fn label_notes_come_back_only_after_every_lookup_and_the_patch_succeed() {
+        use std::sync::Arc;
+
+        use clap::Parser;
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+        use crate::runtime::testing as seam;
+
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            edit: EditArgs,
+        }
+        let pr = r#"{"number":7,"html_url":"https://forge.test/o/r/pulls/7","labels":[]}"#;
+        let routes = |patch: Canned| {
+            let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+            let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
+            let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+                testing::paged(c, r#"[{"id":2,"name":"dup"}]"#)
+            });
+            let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/milestones", |c| {
+                testing::paged(c, r#"[{"id":5,"title":"1.0"}]"#)
+            });
+            Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/o/r/pulls/7", patch))
+        };
+        let run = |argv: &[&str], fake: Arc<FakeTransport>| {
+            seam::install(seam::Seam { transport: fake, git: testing::checkout });
+            let globals = GlobalOpts::default();
+            let line = Line::try_parse_from(argv).expect("parses");
+            let (labels, assignees) = (
+                SetEdit::new(&line.edit.add_label, &line.edit.remove_label),
+                SetEdit::new(&line.edit.add_assignee, &line.edit.remove_assignee),
+            );
+            let tokio = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let result = tokio.block_on(async {
+                let rt = Runtime::new(&globals)?;
+                edit(&rt, &globals, &line.edit, labels, assignees).await
+            });
+            seam::clear();
+            result
+        };
+
+        let fake = routes(Canned::json(200, pr));
+        let err = run(&["edit", "7", "--remove-label", "dup", "-m", "nope"], fake.clone())
+            .expect_err("no milestone is called nope");
+        assert!(err.to_string().contains("nope"), "{err}");
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7").is_empty());
+
+        let fake = routes(Canned::json(500, r#"{"message":"boom"}"#));
+        run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake)
+            .expect_err("the PATCH fails");
+
+        let fake = routes(Canned::json(200, pr));
+        let (updated, notes) =
+            run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
+        assert_eq!(updated.number.get(), 7);
+        assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);
     }
 
     /// `ready` is a title edit, in both directions, and must be a no-op when nothing would change —
