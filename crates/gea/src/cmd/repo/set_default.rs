@@ -76,30 +76,27 @@ impl Candidate {
     }
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        // Every path here writes or reads git config in *this* checkout, so unlike the rest of the
-        // group there is no `-R` shortcut: without a work tree there is nothing to configure.
-        gitea_core::context::require_git_repo(rt.git())?;
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+    // Every path here writes or reads git config in *this* checkout, so unlike the rest of the
+    // group there is no `-R` shortcut: without a work tree there is nothing to configure.
+    gitea_core::context::require_git_repo(rt.git())?;
 
-        if args.view {
-            return view(&rt, globals);
-        }
-        if args.unset {
-            return unset(&rt);
-        }
+    if args.view {
+        return view(rt, globals);
+    }
+    if args.unset {
+        return unset(rt);
+    }
 
-        let candidates = candidates(&rt)?;
-        match &args.repo {
-            Some(arg) => {
-                let api = support::api(&rt);
-                let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
-                record(&rt, &candidates, &slug)
-            }
-            None => pick(&rt, &candidates),
+    let candidates = candidates(rt)?;
+    match &args.repo {
+        Some(arg) => {
+            let api = support::api(rt);
+            let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
+            record(rt, &candidates, &slug)
         }
-    })
+        None => pick(rt, &candidates),
+    }
 }
 
 /// `--view`: what is resolved, and which rule produced it.
