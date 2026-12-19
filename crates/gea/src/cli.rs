@@ -262,10 +262,6 @@ fn is_unknown_remote(e: &clap::Error) -> bool {
 mod tests {
     use super::*;
 
-    fn root() -> clap::Command {
-        command()
-    }
-
     /// The hazard this test exists for. A `--remote` added the obvious way — as one more entry in
     /// `global::args`, which marks everything `.global(true)` — is propagated into every
     /// subcommand, and clap answers a duplicate long name with a **panic**. Five commands already
@@ -274,7 +270,7 @@ mod tests {
     /// same check that would otherwise fire in a user's terminal.
     #[test]
     fn the_hidden_remote_nudge_does_not_collide_with_the_real_per_command_remote() {
-        root().debug_assert();
+        command().debug_assert();
 
         // Each of these has a genuine `--remote`; it must still parse, untouched.
         for argv in [
@@ -283,7 +279,7 @@ mod tests {
             &["gea", "repo", "create", "widget", "-r", "origin"][..],
             &["gea", "repo", "fork", "--remote"][..],
         ] {
-            let m = root().try_get_matches_from(argv);
+            let m = command().try_get_matches_from(argv);
             assert!(m.is_ok(), "{argv:?} must parse: {:?}", m.err().map(|e| e.to_string()));
         }
     }
@@ -292,7 +288,7 @@ mod tests {
     /// command runs.
     #[test]
     fn a_leading_remote_is_answered_with_the_repo_flag_instead_of_silence() {
-        let m = root()
+        let m = command()
             .try_get_matches_from(["gea", "--remote", "origin", "pr", "list"])
             .expect("the hidden argument accepts it");
         let given = m.try_get_one::<String>(REMOTE_NUDGE).ok().flatten().cloned();
@@ -314,16 +310,16 @@ mod tests {
             &["gea", "issue", "list", "--remote=origin"][..],
             &["gea", "repo", "view", "--remote", "upstream"][..],
         ] {
-            let e = root().try_get_matches_from(argv).expect_err("clap must refuse it");
+            let e = command().try_get_matches_from(argv).expect_err("clap must refuse it");
             assert!(is_unknown_remote(&e), "{argv:?} was not recognised as a --remote: {e}");
         }
 
         // ...and nothing else is mistaken for it.
-        let e = root()
+        let e = command()
             .try_get_matches_from(["gea", "pr", "list", "--remotely"])
             .expect_err("clap must refuse it");
         assert!(!is_unknown_remote(&e), "{e}");
-        let e = root()
+        let e = command()
             .try_get_matches_from(["gea", "pr", "list", "--nosuchflag"])
             .expect_err("clap must refuse it");
         assert!(!is_unknown_remote(&e), "{e}");
@@ -333,7 +329,7 @@ mod tests {
     /// produce an error for clap to reinterpret.
     #[test]
     fn the_nudge_never_fires_where_remote_is_real() {
-        let ok = root().try_get_matches_from(["gea", "pr", "create", "--remote", "upstream"]);
+        let ok = command().try_get_matches_from(["gea", "pr", "create", "--remote", "upstream"]);
         assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
     }
 
@@ -341,7 +337,7 @@ mod tests {
     /// `gea --help` would grow five entries `gh` does not have.
     #[test]
     fn the_tea_aliases_are_not_subcommands_of_the_root() {
-        let root = root();
+        let root = command();
         for (name, _) in crate::cmd::alias::BUILTIN {
             assert!(
                 !root.get_subcommands().any(|c| c.get_name() == *name),
@@ -354,7 +350,7 @@ mod tests {
     /// argv, and the rewritten argv is what the root then sees.
     #[test]
     fn every_tea_alias_expands_to_something_the_root_accepts() {
-        let root = root();
+        let root = command();
         for (name, expansion) in crate::cmd::alias::BUILTIN {
             let mut argv = vec!["gea".to_owned()];
             argv.extend(expansion.split_whitespace().map(str::to_owned));
