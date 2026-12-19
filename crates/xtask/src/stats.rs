@@ -33,7 +33,7 @@ use crate::Result;
 use crate::swagger::{ParamIn, Spec};
 
 /// The version these expectations were verified against.
-pub const EXPECTED_VERSION: &str = "28.4.0";
+pub const EXPECTED_VERSION: &str = "28.5.0";
 
 pub struct Stats {
     pub paths: usize,
