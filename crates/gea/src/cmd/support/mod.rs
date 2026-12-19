@@ -27,7 +27,7 @@
 //! 1. **`--json` field discovery answers before any HTTP request.** Bare `--json` prints the
 //!    field list to stdout and exits 0 (`docs/output.md`, divergence 2), and it must work with
 //!    no token, no network, and no configured host. Every entry point that resolves `--json`
-//!    ([`emit::Json::resolve`], [`listing::discover`], [`machine::Triad`]'s callers) is called
+//!    ([`emit::Emit::prepare`], [`listing::discover`], [`machine::Triad`]'s callers) is called
 //!    *before* the runtime is built.
 //! 2. **A command never decides its own presentation.** The machine-versus-human fork lives in
 //!    one of the facades here, so a group cannot accidentally print a table into a pipe or a
@@ -36,13 +36,13 @@
 //! 4. **Prompting needs stdin *and* stdout to be real terminals**, per
 //!    `docs/porcelain-conventions.md`. [`interact`].
 //!
-//! # Two facades, not one
+//! # One facade
 //!
-//! [`emit::Emit`] borrows a writer; [`listing::list`] opens `--output`'s destination itself.
-//! They are not merged because the difference is real — `Emit` is what makes a command testable
-//! without a `Runtime`, and `listing` is what lets a command render into a file. Both sit on the
-//! same [`machine::Triad`] and the same [`fields`] adapter, which is where the duplication that
-//! mattered actually was.
+//! [`emit::Emit`] is the output facade: [`emit::Emit::prepare`] answers `--json` against a
+//! [`emit::FieldTable`] before the runtime exists, and the bound `Emit` decides between the
+//! machine document and the human view, writing to `--output` or stdout (or, in a test, a
+//! buffer). [`listing`] and [`machine::plan`] are older entry points onto the same
+//! [`machine::Triad`] and the same [`fields`] adapter, still used by some groups.
 
 use std::io::Write;
 
@@ -68,7 +68,7 @@ pub mod testing;
 pub use editor::{
     BodyOpts, TitleBody, edit, editor_seed, read_flagged, read_source, split_editor_text,
 };
-pub use emit::{Emit, Json};
+pub use emit::{Emit, FieldTable, Json, Prepared, Shown, Sink};
 pub use interact::{
     can_prompt, confirm_action, confirm_question, confirm_runtime, confirm_term, may_prompt,
 };
