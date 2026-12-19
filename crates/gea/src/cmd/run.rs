@@ -413,7 +413,7 @@ async fn view(
     // discipline `repo view` applies to its README.
     if args.web {
         let run = resolve_run(api, slug, &args.run, Fallback::ToNumber).await?;
-        return support::open_web(rt, &run.html_url);
+        return support::Interact::of(rt).open(&run.html_url);
     }
 
     // Every remaining path needs both.

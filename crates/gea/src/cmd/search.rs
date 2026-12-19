@@ -306,7 +306,7 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
             rt.client().web_base(),
             gitea_core::http::encode::query(&query)
         );
-        return support::open_web(rt, &url);
+        return support::Interact::of(rt).open(&url);
     }
     Err(no_code_api(&query))
 }
