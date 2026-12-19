@@ -293,11 +293,6 @@ pub fn defang_block(text: &str) -> String {
     escape(text, Keep::Layout)
 }
 
-/// Text a user chose (a diff, a commit message, a name): [`defang_block`].
-pub fn defang(text: &str) -> String {
-    defang_block(text)
-}
-
 /// Which harmless control characters survive [`escape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Keep {
@@ -358,6 +353,11 @@ fn is_invisible_format(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A block keeps its layout (`\t`, `\n`) and loses the rest of the controls.
+    #[test]
+    fn a_block_keeps_its_layout() {
+        assert_eq!(defang_block("a\tb\nc\x1b"), "a\tb\nc^[");
+    }
 
     use super::*;
 

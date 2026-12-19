@@ -67,9 +67,9 @@ pub fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
 }
 
 /// Replace control characters with caret notation, unless `allow` (the user passed
-/// `--allow-escape-sequences`): [`crate::output::table::defang`], which says what survives.
+/// `--allow-escape-sequences`): [`crate::output::table::defang_block`], which says what survives.
 pub fn sanitize(text: &str, allow: bool) -> String {
-    if allow { text.to_owned() } else { crate::output::table::defang(text) }
+    if allow { text.to_owned() } else { crate::output::table::defang_block(text) }
 }
 
 #[cfg(test)]

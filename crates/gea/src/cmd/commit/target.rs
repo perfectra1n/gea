@@ -100,7 +100,7 @@ pub async fn list_from(
                 resolve::note_if_local_differs(rt.git(), &branch, &tip);
                 Some(branch)
             }
-            Some(Here::Detached(sha)) => Some(sha.to_string()),
+            Some(Here::Detached(sha)) => Some(on_server(api, &slug, sha).await?.to_string()),
             None => None,
         },
     };
@@ -127,7 +127,7 @@ pub async fn commit_of(api: &Api, slug: &RepoSlug, rev: &RevArg) -> Result<Commi
         .repo()
         .get_single_commit(&slug.owner, &slug.name, rev.as_str(), &q)
         .await
-        .map_err(|e| e.retarget_not_found(Resource::Commit, rev, Some(slug)))?;
+        .map_err(|e| resolve::retarget_missing(e, Resource::Commit, rev, slug))?;
     commit.sha.parse().map_err(|_| not_found(Resource::Commit, rev, slug))
 }
 

@@ -43,12 +43,27 @@ impl CompareSpec {
     /// `["BASE...HEAD"]` or `["BASE", "HEAD"]`. `BASE..HEAD` is a usage error naming the
     /// three-dot form, because Gitea has no two-dot comparison and silently giving the three-dot
     /// answer to a two-dot question is how a review misses commits.
+    ///
+    /// Each side is one ref: a side holding `..` is a range, not a ref, and is refused in either
+    /// form, as is a spec with more than one `...`, which has no single reading.
     pub fn parse(refs: &[String]) -> Result<Self> {
-        let rev = |s: &str| s.parse::<RevArg>().map_err(gitea_core::Error::from);
+        let side = |s: &str| -> Result<RevArg> {
+            if s.contains("..") {
+                return Err(usage(format!(
+                    "{s} is a range, not a ref; pass BASE...HEAD with one ref on each side"
+                )));
+            }
+            s.parse::<RevArg>().map_err(gitea_core::Error::from)
+        };
         match refs {
             [one] => {
+                if one.matches("...").count() > 1 {
+                    return Err(usage(format!(
+                        "{one} has more than one `...`; pass BASE...HEAD, or BASE and HEAD"
+                    )));
+                }
                 if let Some((base, head)) = one.split_once("...") {
-                    return Ok(Self { base: rev(base)?, head: rev(head)? });
+                    return Ok(Self { base: side(base)?, head: side(head)? });
                 }
                 if one.contains("..") {
                     return Err(usage(format!(
@@ -58,7 +73,7 @@ impl CompareSpec {
                 }
                 Err(usage(format!("{one} is one ref; pass BASE...HEAD, or BASE and HEAD")))
             }
-            [base, head] => Ok(Self { base: rev(base)?, head: rev(head)? }),
+            [base, head] => Ok(Self { base: side(base)?, head: side(head)? }),
             _ => Err(usage("pass BASE...HEAD, or BASE and HEAD")),
         }
     }
