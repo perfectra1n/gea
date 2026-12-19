@@ -10,13 +10,12 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::types::RepoSlug;
 use gitea_core::{Result, http::Mime};
 use gitea_model::Repository;
 
 use crate::args::RepoArg;
-use crate::cmd::support::{self, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
 use crate::output::{Term, table::Table};
@@ -51,41 +50,37 @@ pub struct Args {
     pub no_readme: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_REPOSITORY))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
 
-        if args.web {
-            // No repository fetch: the web URL is derivable, and `--web` should not fail because
-            // the API is slow when all the user wanted was a browser tab.
-            let url = format!("{}/{slug}", rt.client().web_base().trim_end_matches('/'));
-            return support::open_web(&rt, &url);
-        }
+    if args.web {
+        // No repository fetch: the web URL is derivable, and `--web` should not fail because
+        // the API is slow when all the user wanted was a browser tab.
+        let url = format!("{}/{slug}", rt.client().web_base().trim_end_matches('/'));
+        return support::open_web(rt, &url);
+    }
 
-        // Decided *before* either request goes out, so `--json`/`--jq`/`--template` still costs
-        // exactly one call: forty kilobytes of prose in front of a data pipeline is not a
-        // feature, and a README fetch started speculatively and thrown away is worse than the
-        // serial one it replaced.
-        let want_readme = rt.term().tty && !args.no_readme && !emit.machine();
+    // Decided *before* either request goes out, so `--json`/`--jq`/`--template` still costs
+    // exactly one call: forty kilobytes of prose in front of a data pipeline is not a
+    // feature, and a README fetch started speculatively and thrown away is worse than the
+    // serial one it replaced.
+    let want_readme = rt.term().tty && !args.no_readme && !emit.machine();
 
-        let (repo, readme) = fetch(&api, &slug, args.r#ref.as_deref(), want_readme).await?;
-        if emit.machine() {
-            return emit.json(&repo);
-        }
+    let (repo, readme) = fetch(&api, &slug, args.r#ref.as_deref(), want_readme).await?;
+    if emit.machine() {
+        return emit.json(&repo);
+    }
 
-        let mut out = crate::output::stdout();
-        out.write_all(render(&repo, readme.as_deref(), rt.term()).as_bytes())?;
-        out.flush()?;
-        Ok(())
-    })
+    let mut out = crate::output::stdout();
+    out.write_all(render(&repo, readme.as_deref(), rt.term()).as_bytes())?;
+    out.flush()?;
+    Ok(())
 }
 
 /// The repository and, when a human is going to read it, its README — concurrently.

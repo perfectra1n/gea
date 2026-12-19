@@ -52,41 +52,35 @@ pub struct DeleteArgs {
     pub yes: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args, archived: bool) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, archived: bool) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
 
-        let (verb, question) = if archived {
-            ("Archived", format!("Archive {slug}? It becomes read-only."))
-        } else {
-            ("Un-archived", format!("Un-archive {slug}?"))
-        };
-        support::confirm_question(support::can_prompt(&rt), args.yes, &question)?;
+    let (verb, question) = if archived {
+        ("Archived", format!("Archive {slug}? It becomes read-only."))
+    } else {
+        ("Un-archived", format!("Un-archive {slug}?"))
+    };
+    support::confirm_question(support::can_prompt(rt), args.yes, &question)?;
 
-        // `archived` and nothing else: every other field of `EditRepoOption` stays `None` and is
-        // skipped on serialisation, so the two dozen settings nobody mentioned are not rewritten.
-        let body = gitea_model::EditRepoOption {
-            archived: Some(archived),
-            ..gitea_model::EditRepoOption::default()
-        };
-        patch_repo(&rt, &api, &slug, &body).await?;
-        support::note(rt.term(), &format!("{verb} {slug}"));
-        Ok(())
-    })
+    // `archived` and nothing else: every other field of `EditRepoOption` stays `None` and is
+    // skipped on serialisation, so the two dozen settings nobody mentioned are not rewritten.
+    let body = gitea_model::EditRepoOption {
+        archived: Some(archived),
+        ..gitea_model::EditRepoOption::default()
+    };
+    patch_repo(rt, &api, &slug, &body).await?;
+    support::note(rt.term(), &format!("{verb} {slug}"));
+    Ok(())
 }
 
-pub fn run_delete(globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = super::target(&rt, globals, &api, args.repo.as_ref()).await?;
-        confirm_delete(&rt, &slug, args.yes)?;
-        api.repo().delete(&slug.owner, &slug.name).await?;
-        support::note(rt.term(), &format!("Deleted {slug}"));
-        Ok(())
-    })
+pub async fn run_delete(rt: &Runtime, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
+    let api = support::api(rt);
+    let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
+    confirm_delete(rt, &slug, args.yes)?;
+    api.repo().delete(&slug.owner, &slug.name).await?;
+    support::note(rt.term(), &format!("Deleted {slug}"));
+    Ok(())
 }
 
 /// The delete confirmation, which asks for the repository's **name** rather than a yes.
