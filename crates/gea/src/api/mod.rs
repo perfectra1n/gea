@@ -489,17 +489,8 @@ fn strip_api_prefix(endpoint: &str) -> String {
 /// a repository whose name contains a `/` (rejected by Gitea, but reachable through `-R`)
 /// would otherwise silently address a different route.
 fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> {
-    if !endpoint.contains('{') {
-        return Ok(endpoint.to_owned());
-    }
-    let mut out = String::with_capacity(endpoint.len() + 16);
-    let mut rest = endpoint;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let Some(close) = rest[open..].find('}').map(|i| i + open) else {
-            return Err(usage(format!("{endpoint:?} has an unclosed '{{'")));
-        };
-        let name = &rest[open + 1..close];
+    let unclosed = || usage(format!("{endpoint:?} has an unclosed '{{'"));
+    encode::fill_placeholders(endpoint, unclosed, |name| {
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
@@ -514,11 +505,8 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
                 )));
             }
         };
-        out.push_str(&encode::seg(&value)?);
-        rest = &rest[close + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
+        Ok(encode::seg(&value)?.into_owned())
+    })
 }
 
 fn read_input(source: &str, stdin: &mut dyn std::io::Read) -> Result<Vec<u8>> {
