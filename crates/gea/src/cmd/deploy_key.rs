@@ -151,7 +151,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
             Ready::Delete(a) => {
                 // An id is acted on as typed: the delete is what finds a missing one.
-                let plan = Plan::resolve(&[a.id], async |id: &KeyId| Ok(*id)).await?;
+                let plan = Plan::resolve(&[a.id], async |id: &KeyId| Ok(*id), |id| *id).await?;
                 plan.confirm(a.yes, |id| format!("delete deploy key {id} from {slug}"))?;
                 plan.run(async |id| {
                     api.repo().delete_key(&slug.owner, &slug.name, id.get()).await?;
