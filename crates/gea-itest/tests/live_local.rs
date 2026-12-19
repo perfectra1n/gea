@@ -899,9 +899,42 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
         "a file path outside a checkout has to be anchored to the server's default branch"
     );
 
+    // The pages added later, and a bare commit id. Each address must answer an anonymous GET on
+    // a public repository, so a route Gitea does not have fails here rather than in a browser.
+    let (code, body) = repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    assert_eq!(code, 200, "making {slug} public: {body}");
+    let (code, branch) = repo.api("GET", "branches/main", None);
+    assert_eq!(code, 200, "reading main: {branch}");
+    let branch: serde_json::Value = serde_json::from_str(&branch).expect("a branch document");
+    let head = branch["commit"]["id"].as_str().expect("main has a head commit").to_owned();
+    let short = &head[..10];
+    for (args, want) in [
+        (&["--labels"][..], format!("{root}/labels")),
+        (&["--milestones"], format!("{root}/milestones")),
+        (&["--branches"], format!("{root}/branches")),
+        (&["--activity"], format!("{root}/activity")),
+        (&["--projects"], format!("{root}/projects")),
+        (&["--commits", "-b", "main"], format!("{root}/commits/branch/main")),
+        (&["--commits"], format!("{root}/commits/branch/main")),
+        (&[short], format!("{root}/commit/{short}")),
+    ] {
+        let got = url(args);
+        assert_eq!(got, want, "gea browse {args:?}");
+        assert_eq!(anonymous_status(&got), 200, "{got} is not a page Gitea serves");
+    }
+
     // Two destinations at once is a usage error rather than a silent preference for one.
     let clash = inst.gea_in(outside.path(), ["browse", "-n", "-R", &repo.slug(), "42", "--issues"]);
     clash.assert_code(2, "gea browse with a target and a target flag");
+}
+
+/// The HTTP status an anonymous `GET` of `url` answers with, through curl rather than gea.
+fn anonymous_status(url: &str) -> u16 {
+    let out = Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", url])
+        .output()
+        .expect("curl runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
 }
 
 // -------------------------------------------------------------------------------- completion

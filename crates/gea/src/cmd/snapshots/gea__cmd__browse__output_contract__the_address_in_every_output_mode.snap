@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/browse.rs
+assertion_line: 533
 expression: "t::output_report(&runs, &Arc::new(t::transport()), t::checkout)"
 ---
 $ gea browse -n
@@ -12,6 +13,18 @@ https://forge.test/o/r/issues/42
 
 $ gea browse -n --releases
 https://forge.test/o/r/releases
+-> ok
+
+$ gea browse -n --labels
+https://forge.test/o/r/labels
+-> ok
+
+$ gea browse -n abc1234
+https://forge.test/o/r/commit/abc1234
+-> ok
+
+$ gea browse -n --commits -b main
+https://forge.test/o/r/commits/branch/main
 -> ok
 
 $ gea browse -n --json
