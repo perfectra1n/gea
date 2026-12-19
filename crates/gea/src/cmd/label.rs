@@ -30,6 +30,7 @@ use crate::cmd::issue::shared::{self, Cx, LabelPatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::resolve::{self, LabelScope};
+use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -344,21 +345,26 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
-    let existing = resolve::label(&cx.api, scope, &a.name).await?;
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
+    let plan = Plan::resolve(&[a.name.as_str()], async |name: &&str| {
+        resolve::label(&cx.api, scope, name).await
+    })
+    .await?;
+    plan.confirm(a.yes, |existing| {
+        format!(
             "Delete label {:?} from {scope} (it is removed from every issue using it)",
             existing.name
-        )),
-    )?;
-    match scope {
-        LabelScope::Repo(slug) => {
-            cx.api.issue().delete_label(&slug.owner, &slug.name, existing.id.get()).await?
+        )
+    })?;
+    plan.run(async |existing| {
+        match scope {
+            LabelScope::Repo(slug) => {
+                cx.api.issue().delete_label(&slug.owner, &slug.name, existing.id.get()).await?
+            }
+            LabelScope::Org(org) => cx.api.org().delete_label(org, existing.id.get()).await?,
         }
-        LabelScope::Org(org) => cx.api.org().delete_label(org, existing.id.get()).await?,
-    }
-    cx.emit.one_text(&existing, |_| format!("Deleted label {:?} from {scope}\n", existing.name))
+        cx.emit.one_text(&existing, |_| format!("Deleted label {:?} from {scope}\n", existing.name))
+    })
+    .await
 }
 
 // --------------------------------------------------------------------------------- clone
