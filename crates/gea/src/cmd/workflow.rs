@@ -44,7 +44,7 @@ use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -159,39 +159,44 @@ pub struct ToggleArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Run(a) => dispatch(&rt, globals, &api, a).await,
-            Cmd::Enable(a) => toggle(&rt, globals, &api, a, true).await,
-            Cmd::Disable(a) => toggle(&rt, globals, &api, a, false).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
+            Cmd::Run(a) => dispatch(rt, emit, globals, &api, a).await,
+            Cmd::Enable(a) => toggle(rt, globals, &api, a, true).await,
+            Cmd::Disable(a) => toggle(rt, globals, &api, a, false).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Custom(WORKFLOW_FIELDS),
+        Cmd::List(_) => FieldTable::Local(WORKFLOW_FIELDS),
         Cmd::View(a) if a.yaml => {
-            Fields::None("`--yaml` prints the workflow file, not a JSON document")
+            FieldTable::None("`--yaml` prints the workflow file, not a JSON document")
         }
-        Cmd::View(_) => Fields::Custom(WORKFLOW_FIELDS),
-        Cmd::Run(_) => Fields::Op("ActionsDispatchWorkflow"),
-        Cmd::Enable(_) | Cmd::Disable(_) => {
-            Fields::Prose("this command reports what it changed on stderr and prints no document")
-        }
+        Cmd::View(_) => FieldTable::Local(WORKFLOW_FIELDS),
+        Cmd::Run(_) => FieldTable::Op("ActionsDispatchWorkflow"),
+        Cmd::Enable(_) | Cmd::Disable(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let files = discover(api, &slug, args.git_ref.as_deref()).await?;
     let limit = support::limit(None, globals);
@@ -217,14 +222,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let state_of = |e: &ContentsResponse| states.get(&e.name).cloned().unwrap_or_default();
     let value = Value::Array(rows.iter().map(|(e, p)| as_json(e, p, &state_of(e))).collect());
-    let listing = Listing {
-        fields: Fields::Custom(WORKFLOW_FIELDS),
-        value,
-        count: rows.len(),
-        total: None,
-        noun: "workflows",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(value, rows.len(), Shown::truncated("workflows"), |t| {
         t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
         for (entry, parsed) in &rows {
             t.row([
@@ -249,13 +247,19 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
 // ------------------------------------------------------------------------------------- view
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ViewArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let entry = resolve_file(api, &slug, &args.file, args.git_ref.as_deref()).await?;
     let source = read_source(api, &slug, &entry.path, args.git_ref.as_deref()).await?;
 
     if args.yaml {
-        return emit::text(rt, globals, &source);
+        return emit.text(&source);
     }
 
     let parsed = yaml::parse(&source);
@@ -296,18 +300,18 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     }
     rows.push(("url".to_owned(), entry.html_url.clone()));
 
-    emit::detail(
-        rt,
-        globals,
-        Fields::Custom(WORKFLOW_FIELDS),
-        as_json(&entry, &parsed, &state),
-        rows,
-    )
+    emit.detail(as_json(&entry, &parsed, &state), rows)
 }
 
 // --------------------------------------------------------------------------------- dispatch
 
-async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs) -> Result<()> {
+async fn dispatch(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RunArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let inputs = collect_inputs(args)?;
 
@@ -338,10 +342,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
     };
     let started = send_dispatch(api, &slug, &filename, &body).await?;
 
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("ActionsDispatchWorkflow"),
+    emit.detail(
         support::to_value(&started)?,
         vec![
             ("workflow".to_owned(), filename.clone()),
@@ -1122,28 +1123,33 @@ on: push
                 },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Custom(WORKFLOW_FIELDS),
-                value: Value::Array(vec![as_json(&entry, &parsed, "active")]),
-                count: 1,
-                total: None,
-                noun: "workflows",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
-                t.row([
-                    parsed.display_name(&entry.path),
-                    entry.name.clone(),
-                    "active".to_owned(),
-                    "yes".to_owned(),
-                    join(&parsed.runs_on),
-                    join(&parsed.events),
-                    join(&parsed.jobs),
-                ]);
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Local(WORKFLOW_FIELDS),
+                &term,
+                |e| {
+                    e.list_value(
+                        Value::Array(vec![as_json(&entry, &parsed, "active")]),
+                        1,
+                        Shown::truncated("workflows"),
+                        |t| {
+                            t.headers([
+                                "NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS",
+                            ]);
+                            t.row([
+                                parsed.display_name(&entry.path),
+                                entry.name.clone(),
+                                "active".to_owned(),
+                                "yes".to_owned(),
+                                join(&parsed.runs_on),
+                                join(&parsed.events),
+                                join(&parsed.jobs),
+                            ]);
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
     }

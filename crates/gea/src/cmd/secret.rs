@@ -34,8 +34,8 @@ use gitea_model::CreateOrUpdateSecretOption;
 
 use crate::args::YesArg;
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::usage;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::runtime::Runtime;
@@ -149,32 +149,31 @@ pub struct GetArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
+    };
     // Refused before the runtime: it needs no host and no network to be wrong.
     if let Cmd::Get(a) = &args.command {
         return Err(cannot_read(&a.name));
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::Set(a) => set(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, globals, &api, a).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::Set(a) => set(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete(rt, globals, &api, a).await,
             Cmd::Get(a) => Err(cannot_read(&a.name)),
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Op("repoListActionsSecrets"),
-        Cmd::Set(_) | Cmd::Delete(_) => {
-            Fields::Prose("this command reports what it changed on stderr and prints no document")
-        }
-        Cmd::Get(_) => Fields::Prose("a secret cannot be read back"),
+        Cmd::List(_) => FieldTable::Op("repoListActionsSecrets"),
+        Cmd::Set(_) | Cmd::Delete(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
+        Cmd::Get(_) => FieldTable::Prose("a secret cannot be read back"),
     }
 }
 
@@ -192,7 +191,13 @@ fn user_list_unsupported() -> Error {
             .to_owned())
 }
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let limit = support::limit(None, globals);
     let secrets: Vec<gitea_model::Secret> = match &scope {
@@ -213,14 +218,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         Scope::User => return Err(user_list_unsupported()),
     };
 
-    let listing = Listing {
-        fields: Fields::Op("repoListActionsSecrets"),
-        value: support::to_value(&secrets)?,
-        count: secrets.len(),
-        total: None,
-        noun: "secrets",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&secrets)?, secrets.len(), Shown::truncated("secrets"), |t| {
         t.headers(["NAME", "UPDATED"]);
         for s in &secrets {
             t.row([s.name.clone(), support::ago(s.created_at.as_ref())]);

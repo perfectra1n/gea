@@ -24,8 +24,8 @@ use gitea_model::{Issue, Repository, TopicResponse, User};
 use crate::args::{RepoSort, UserArg, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::usage;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
@@ -134,32 +134,31 @@ pub struct CodeArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::Repos(a) => repos(&rt, globals, &api, a).await,
-            Cmd::Issues(a) => issues(&rt, globals, &api, a, false).await,
-            Cmd::Prs(a) => issues(&rt, globals, &api, a, true).await,
-            Cmd::Users(a) => users(&rt, globals, &api, a).await,
-            Cmd::Topics(a) => topics(&rt, globals, &api, a).await,
-            Cmd::Code(a) => code(&rt, a),
+            Cmd::Repos(a) => repos(emit, globals, &api, a).await,
+            Cmd::Issues(a) => issues(rt, emit, globals, &api, a, false).await,
+            Cmd::Prs(a) => issues(rt, emit, globals, &api, a, true).await,
+            Cmd::Users(a) => users(emit, globals, &api, a).await,
+            Cmd::Topics(a) => topics(emit, globals, &api, a).await,
+            Cmd::Code(a) => code(rt, a),
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         // `repoSearch`'s own table is the `{ok, data}` envelope, and this command unwraps it — so
         // the field table is `Repository`'s, which is what the rows actually are.
-        Cmd::Repos(_) => Fields::Op("repoGet"),
-        Cmd::Issues(_) | Cmd::Prs(_) => Fields::Op("issueSearchIssues"),
-        Cmd::Users(_) => Fields::Op("userGet"),
-        Cmd::Topics(_) => Fields::Custom(TOPIC_FIELDS),
-        Cmd::Code(_) => Fields::Prose("Gitea's code search is a web page, not a document"),
+        Cmd::Repos(_) => FieldTable::Op("repoGet"),
+        Cmd::Issues(_) | Cmd::Prs(_) => FieldTable::Op("issueSearchIssues"),
+        Cmd::Users(_) => FieldTable::Op("userGet"),
+        Cmd::Topics(_) => FieldTable::Local(TOPIC_FIELDS),
+        Cmd::Code(_) => FieldTable::Prose("Gitea's code search is a web page, not a document"),
     }
 }
 
@@ -173,7 +172,12 @@ fn terms(words: &[String]) -> Option<String> {
     (!joined.trim().is_empty()).then_some(joined)
 }
 
-async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) -> Result<()> {
+async fn repos(
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ReposArgs,
+) -> Result<()> {
     let limit = support::limit(None, globals);
     let mut q = query::RepoSearchQuery {
         q: terms(&args.query),
@@ -193,29 +197,28 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
     let found = api.repo().search(&q).await?;
     let repos: Vec<Repository> = found.data;
 
-    let listing = Listing {
-        fields: Fields::Op("repoGet"),
-        value: support::to_value(&repos)?,
-        count: repos.len(),
-        total: None,
-        noun: "repositories",
-    };
-    emit::list(rt, globals, listing, |t| {
-        t.headers(["REPOSITORY", "VISIBILITY", "STARS", "DESCRIPTION", "UPDATED"]);
-        for r in &repos {
-            t.row([
-                r.full_name.clone(),
-                visibility(r),
-                r.stars_count.to_string(),
-                r.description.clone(),
-                support::ago(r.updated_at.as_ref()),
-            ]);
-        }
-    })
+    emit.list_value(
+        support::to_value(&repos)?,
+        repos.len(),
+        Shown::truncated("repositories"),
+        |t| {
+            t.headers(["REPOSITORY", "VISIBILITY", "STARS", "DESCRIPTION", "UPDATED"]);
+            for r in &repos {
+                t.row([
+                    r.full_name.clone(),
+                    visibility(r),
+                    r.stars_count.to_string(),
+                    r.description.clone(),
+                    support::ago(r.updated_at.as_ref()),
+                ]);
+            }
+        },
+    )
 }
 
 async fn issues(
     rt: &Runtime,
+    emit: &mut Emit<'_>,
     globals: &GlobalOpts,
     api: &Api,
     args: &IssuesArgs,
@@ -242,14 +245,7 @@ async fn issues(
     let found: Vec<Issue> = api.issue().search_issues(&q).take(limit).try_collect().await?;
 
     let noun = if pulls { "pull requests" } else { "issues" };
-    let listing = Listing {
-        fields: Fields::Op("issueSearchIssues"),
-        value: support::to_value(&found)?,
-        count: found.len(),
-        total: None,
-        noun,
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated(noun), |t| {
         t.headers(["REPOSITORY", "#", "STATE", "TITLE", "LABELS", "UPDATED"]);
         for i in &found {
             t.row([
@@ -264,7 +260,12 @@ async fn issues(
     })
 }
 
-async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
+async fn users(
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &QueryArgs,
+) -> Result<()> {
     let limit = support::limit(None, globals);
     let q = query::UserSearchQuery {
         q: terms(&args.query),
@@ -273,14 +274,7 @@ async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) 
     };
     let found: Vec<User> = api.user().search(&q).await?.data;
 
-    let listing = Listing {
-        fields: Fields::Op("userGet"),
-        value: support::to_value(&found)?,
-        count: found.len(),
-        total: None,
-        noun: "users",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated("users"), |t| {
         t.headers(["LOGIN", "NAME", "LOCATION", "FOLLOWERS"]);
         for u in &found {
             t.row([
@@ -293,7 +287,12 @@ async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) 
     })
 }
 
-async fn topics(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
+async fn topics(
+    emit: &mut Emit<'_>,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &QueryArgs,
+) -> Result<()> {
     let limit = support::limit(None, globals);
     let q = query::TopicSearchQuery {
         q: terms(&args.query),
@@ -302,14 +301,7 @@ async fn topics(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs)
     };
     let found: Vec<TopicResponse> = api.topic().search(&q).await?.topics;
 
-    let listing = Listing {
-        fields: Fields::Custom(TOPIC_FIELDS),
-        value: support::to_value(&found)?,
-        count: found.len(),
-        total: None,
-        noun: "topics",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated("topics"), |t| {
         t.headers(["TOPIC", "REPOSITORIES", "UPDATED"]);
         for topic in &found {
             t.row([
@@ -471,28 +463,37 @@ mod tests {
                 GlobalOpts { json: Some("full_name,private".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Op("repoGet"),
-                value: serde_json::to_value(&repos).unwrap(),
-                count: repos.len(),
-                total: None,
-                noun: "repositories",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["REPOSITORY", "VISIBILITY", "STARS", "DESCRIPTION", "UPDATED"]);
-                for r in &repos {
-                    t.row([
-                        r.full_name.clone(),
-                        visibility(r),
-                        r.stars_count.to_string(),
-                        r.description.clone(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Op("repoGet"),
+                &term,
+                |e| {
+                    e.list_value(
+                        serde_json::to_value(&repos).unwrap(),
+                        repos.len(),
+                        Shown::truncated("repositories"),
+                        |t| {
+                            t.headers([
+                                "REPOSITORY",
+                                "VISIBILITY",
+                                "STARS",
+                                "DESCRIPTION",
+                                "UPDATED",
+                            ]);
+                            for r in &repos {
+                                t.row([
+                                    r.full_name.clone(),
+                                    visibility(r),
+                                    r.stars_count.to_string(),
+                                    r.description.clone(),
+                                    String::new(),
+                                ]);
+                            }
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
     }
