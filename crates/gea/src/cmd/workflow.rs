@@ -1126,8 +1126,6 @@ on: push
         assert!(states(&api_for(fake), &RepoSlug::new("o", "r")).await.is_empty());
     }
 
-    /// `--input -` is this build's spelling of `gh workflow run --json`, and it must agree with
-    /// `gea api`'s field convention: `-f`/`-F` override the JSON object key by key.
     /// Bug this prevents: a display name with a slash (`Build / Deploy`) taken for a path, so
     /// `run list -W` read the runs of a file called ` Deploy` and listed nothing.
     #[test]
@@ -1140,6 +1138,8 @@ on: push
         }
     }
 
+    /// `--input -` is this build's spelling of `gh workflow run --json`, and it must agree with
+    /// `gea api`'s field convention: `-f`/`-F` override the JSON object key by key.
     #[test]
     fn inputs_come_from_json_and_are_overridden_by_fields() {
         let dir = tempfile::tempdir().unwrap();
