@@ -1,0 +1,82 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Renovate
+
+# Renovate runs here, on a schedule, rather than as the hosted Mend app: the app
+# was never installed for this repository, so the config in .renovaterc.json5
+# sat unused. Running it in Actions keeps the whole setup in the repository,
+# where it can be read and changed in review.
+#
+# It needs a token in the RENOVATE_TOKEN secret, not the workflow's own
+# GITHUB_TOKEN, for two reasons:
+#   * pull requests opened with GITHUB_TOKEN do not trigger other workflows, so
+#     CI would never run on Renovate's PRs;
+#   * the preset pins GitHub Actions by digest, and changing files under
+#     .github/workflows needs the `workflows` permission GITHUB_TOKEN lacks.
+# A fine-grained personal access token for this repository with Contents,
+# Pull requests, Issues and Workflows set to read and write is enough.
+
+on:
+  schedule:
+    # Every six hours, off the hour, so the run does not queue behind every
+    # other scheduled job on GitHub's busiest minute.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Look up updates without opening or changing anything"
+        type: boolean
+        default: false
+      log-level:
+        description: "Renovate log level"
+        type: choice
+        default: info
+        options: [info, debug]
+  push:
+    branches:
+      - main
+    paths:
+      - .renovaterc.json5
+      - .github/workflows/renovate.yaml
+
+# One run at a time: two overlapping runs would race on the same branches.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# The job acts only through RENOVATE_TOKEN; the workflow token needs nothing.
+permissions: {}
+
+jobs:
+  renovate:
+    name: Renovate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check for the token
+        env:
+          RENOVATE_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+        run: |
+          if [ -z "$RENOVATE_TOKEN" ]; then
+            echo "::error title=RENOVATE_TOKEN is not set::Add a token as the RENOVATE_TOKEN repository secret (see the comment at the top of .github/workflows/renovate.yaml)."
+            exit 1
+          fi
+
+      - name: Run Renovate
+        uses: renovatebot/github-action@6ade2f452bcca36cb9f578a9ca21cb1f16894fa5 # v48.0.1
+        env:
+          # Only this repository; the config itself is read from .renovaterc.json5.
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          # The config file already exists, so there is nothing to onboard.
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_REQUIRE_CONFIG: required
+          # Commit through the API so commits show as verified.
+          RENOVATE_PLATFORM_COMMIT: enabled
+          RENOVATE_DRY_RUN: ${{ inputs.dry-run && 'lookup' || '' }}
+          LOG_LEVEL: ${{ inputs.log-level || 'info' }}
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+          # A concrete CLI version: the action's own default is a floating major,
+          # which would change what runs without any change in this repository.
+          # Renovate's github-actions manager keeps this up to date.
+          renovate-version: 45.15.3

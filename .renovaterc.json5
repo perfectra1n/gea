@@ -6,8 +6,8 @@
   // `local>` because this repo lives outside the home-operations org — `local>` means
   // "the platform this repo is on", so it would resolve here too, but naming the
   // platform states the cross-org dependency instead of leaving it to be inferred.
-  // Renovate runs as the cloud-hosted Mend app, so there is no workflow in this repo.
-  // The app finds this file on its own and skips onboarding because it already exists.
+  // Renovate runs from .github/workflows/renovate.yaml on a schedule, with a token in
+  // the RENOVATE_TOKEN secret; see that file for why it is not the hosted Mend app.
   extends: ["github>home-operations/renovate-config"],
 
   customManagers: [
