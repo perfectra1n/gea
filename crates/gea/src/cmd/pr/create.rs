@@ -58,7 +58,6 @@ use std::path::PathBuf;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
@@ -69,7 +68,7 @@ use super::common;
 use crate::args::{StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::resolve::IdFallback;
-use crate::cmd::support::{self, BodyOpts, Emit, FieldTable, Prepared, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -161,93 +160,88 @@ pub struct Args {
     pub remote: Option<String>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
-    else {
-        return Ok(());
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let slug = rt.repo(globals)?.slug.clone();
+    // The base branch falls back to the repository's own default, which is one request and
+    // the difference between `gea pr create --fill` working and needing `-B main` every
+    // time. Asked for only when it is actually the answer: this used to be unconditional,
+    // and `--base` did not save the request, so `gea pr create --agit --dry-run --base main`
+    // — a command that changes nothing and was told the one thing the request would have
+    // told it — still needed the network and a working token, and exited 6 without one.
+    //
+    // It is `?`, and it is the FIRST thing the command does, which is why it is worth being
+    // careful about. For `--agit` the push is the whole protocol; a hard failure here means
+    // no push happened at all, so the visible result is a pull request that never appeared
+    // with nothing on stdout to say why. That is exactly how a scheme-guessing bug in the
+    // integration harness read as "AGit is broken" for a full CI round trip.
+    let base = match args.base.clone() {
+        Some(base) => base,
+        None => support::resolve::default_branch(&api, &slug).await?,
     };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let slug = rt.repo(globals)?.slug.clone();
-        // The base branch falls back to the repository's own default, which is one request and
-        // the difference between `gea pr create --fill` working and needing `-B main` every
-        // time. Asked for only when it is actually the answer: this used to be unconditional,
-        // and `--base` did not save the request, so `gea pr create --agit --dry-run --base main`
-        // — a command that changes nothing and was told the one thing the request would have
-        // told it — still needed the network and a working token, and exited 6 without one.
-        //
-        // It is `?`, and it is the FIRST thing the command does, which is why it is worth being
-        // careful about. For `--agit` the push is the whole protocol; a hard failure here means
-        // no push happened at all, so the visible result is a pull request that never appeared
-        // with nothing on stdout to say why. That is exactly how a scheme-guessing bug in the
-        // integration harness read as "AGit is broken" for a full CI round trip.
-        let base = match args.base.clone() {
-            Some(base) => base,
-            None => support::resolve::default_branch(&api, &slug).await?,
-        };
-        // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
-        // needs it to know where to push.
-        let remote = args.remote.clone().or(crate::cmd::repo::remote_for(&rt, &slug)?);
-        // `--fill` measures "my commits" against the base *as the server has it*. A local
-        // remote-tracking ref can be any amount behind, and every commit it is missing used to
-        // end up in the title and body (gea#2). Asked for only when filling, for the same reason
-        // the default branch is only asked for when `--base` is missing.
-        let server_base = if args.fill || args.fill_first {
-            api.repo()
-                .get_branch(&slug.owner, &slug.name, &base)
-                .await?
-                .commit
-                .map(|commit| commit.id)
-                .filter(|id| !id.is_empty())
-        } else {
-            None
-        };
+    // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
+    // needs it to know where to push.
+    let remote = args.remote.clone().or(crate::cmd::repo::remote_for(rt, &slug)?);
+    // `--fill` measures "my commits" against the base *as the server has it*. A local
+    // remote-tracking ref can be any amount behind, and every commit it is missing used to
+    // end up in the title and body (gea#2). Asked for only when filling, for the same reason
+    // the default branch is only asked for when `--base` is missing.
+    let server_base = if args.fill || args.fill_first {
+        api.repo()
+            .get_branch(&slug.owner, &slug.name, &base)
+            .await?
+            .commit
+            .map(|commit| commit.id)
+            .filter(|id| !id.is_empty())
+    } else {
+        None
+    };
 
-        let draft =
-            Draft::assemble(&rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
+    let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
-        if args.web {
-            return open_compare(&rt, &slug, &base, &head_for(&rt, args)?);
-        }
+    if args.web {
+        return open_compare(rt, &slug, &base, &head_for(rt, args)?);
+    }
 
-        // Written before anything is sent, so a 422 five lines below cannot destroy an editor
-        // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
-        let recovery = match crate::session::dry_run() {
-            Some(_) => None,
-            None => draft.save(&rt, &slug),
-        };
+    // Written before anything is sent, so a 422 five lines below cannot destroy an editor
+    // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
+    let recovery = match crate::session::dry_run() {
+        Some(_) => None,
+        None => draft.save(rt, &slug),
+    };
 
-        let created = if args.agit {
-            agit(&rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
-        } else {
-            classic(&rt, &api, args, &slug, &base, &draft).await
-        };
+    let created = if args.agit {
+        agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
+    } else {
+        classic(rt, &api, args, &slug, &base, &draft).await
+    };
 
-        let pr = match created {
-            Ok(pr) => pr,
-            Err(e) => {
-                if let Some(path) = &recovery {
-                    eprintln!(
-                        "your title and body were saved; re-run with --recover to reuse them \
-                         ({})",
-                        path.display()
-                    );
-                }
-                return Err(e);
+    let pr = match created {
+        Ok(pr) => pr,
+        Err(e) => {
+            if let Some(path) = &recovery {
+                eprintln!(
+                    "your title and body were saved; re-run with --recover to reuse them \
+                     ({})",
+                    path.display()
+                );
             }
-        };
-        if let Some(path) = recovery {
-            let _ = std::fs::remove_file(path);
+            return Err(e);
         }
+    };
+    if let Some(path) = recovery {
+        let _ = std::fs::remove_file(path);
+    }
 
-        request_reviews(&api, args, &slug, &pr).await?;
-        common::emit_or(&mut emit, &pr, || {
-            writeln!(crate::output::stdout(), "{}", pr.html_url)?;
-            Ok(())
-        })
+    request_reviews(&api, args, &slug, &pr).await?;
+    common::emit_or(emit, &pr, || {
+        writeln!(crate::output::stdout(), "{}", pr.html_url)?;
+        Ok(())
     })
 }
 

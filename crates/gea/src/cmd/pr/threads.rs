@@ -34,7 +34,6 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_client::fields;
 use gitea_core::error::Resource;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
@@ -44,7 +43,7 @@ use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, Review
 use super::common;
 use super::diff::sanitize;
 use crate::args::{PrRef, PrSelector};
-use crate::cmd::support::{self, BodyOpts, Emit, FieldTable, Prepared};
+use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
@@ -76,38 +75,34 @@ pub struct ThreadsArgs {
     pub resolved: bool,
 }
 
-pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT))?
-    else {
-        return Ok(());
-    };
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
-        let threads: Vec<Thread> = load(&api, &found.slug, found.index())
-            .await?
-            .into_iter()
-            .filter(|t| keep(t, args))
-            .collect();
+pub async fn run_threads(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &ThreadsArgs,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let threads: Vec<Thread> = load(&api, &found.slug, found.index())
+        .await?
+        .into_iter()
+        .filter(|t| keep(t, args))
+        .collect();
 
-        // The API's own comment objects, thread by thread: a script groups them by
-        // `pull_request_review_id`, `path` and `position` the same way this file does, and
-        // invented thread fields would be the one shape `--json` promises never to produce.
-        if emit.machine() {
-            let flat: Vec<&PullReviewComment> = threads.iter().flat_map(|t| &t.comments).collect();
-            return emit.json(&flat);
-        }
-        if threads.is_empty() {
-            support::empty_note(rt.term(), "review threads");
-        }
-        let mut out = crate::output::stdout();
-        out.write_all(render(&threads, rt.term()).as_bytes())?;
-        out.flush()?;
-        Ok(())
-    })
+    // The API's own comment objects, thread by thread: a script groups them by
+    // `pull_request_review_id`, `path` and `position` the same way this file does, and
+    // invented thread fields would be the one shape `--json` promises never to produce.
+    if emit.machine() {
+        let flat: Vec<&PullReviewComment> = threads.iter().flat_map(|t| &t.comments).collect();
+        return emit.json(&flat);
+    }
+    if threads.is_empty() {
+        support::empty_note(rt.term(), "review threads");
+    }
+    let mut out = crate::output::stdout();
+    out.write_all(render(&threads, rt.term()).as_bytes())?;
+    out.flush()?;
+    Ok(())
 }
 
 fn keep(thread: &Thread, args: &ThreadsArgs) -> bool {
@@ -145,59 +140,63 @@ pub struct ReplyArgs {
     pub resolve: bool,
 }
 
-pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
-    let Prepared::Ready(emit) =
-        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT))?
-    else {
-        return Ok(());
+/// The one comment `pr reply` answers, and the pull request named with it, read from the flags
+/// before the runtime exists.
+pub(crate) fn reply_target(args: &ReplyArgs) -> Result<(Option<PrSelector>, CommentRef)> {
+    let (selector, targets) = targets(args.pr.as_ref(), args.to.as_slice(), "--to")?;
+    match <[CommentRef; 1]>::try_from(targets) {
+        Ok([target]) => Ok((selector, target)),
+        Err(_) => Err(support::usage("a reply answers one comment; pass --to once")),
+    }
+}
+
+/// Reply to `target`, which [`reply_target`] read from the flags before the runtime existed.
+pub(crate) async fn run_reply(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &ReplyArgs,
+    (selector, target): (Option<PrSelector>, CommentRef),
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, selector.as_ref()).await?;
+
+    let supplied = args.body.resolve(rt, "")?;
+    let body = match supplied.into_text() {
+        Some(b) if !b.trim().is_empty() => b,
+        _ if support::can_prompt(rt) => {
+            support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
+        }
+        _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
     };
-    crate::runtime::block_on(async move {
-        let (selector, targets) = targets(args.pr.as_ref(), args.to.as_slice(), "--to")?;
-        let [target] = targets.as_slice() else {
-            return Err(support::usage("a reply answers one comment; pass --to once"));
-        };
-        let rt = Runtime::new(globals)?;
-        let mut emit = emit.bind(rt.term());
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_ref()).await?;
+    if body.trim().is_empty() {
+        return Err(Error::new(ErrorKind::Cancelled));
+    }
 
-        let supplied = args.body.resolve(&rt, "")?;
-        let body = match supplied.into_text() {
-            Some(b) if !b.trim().is_empty() => b,
-            _ if support::can_prompt(&rt) => {
-                support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
-            }
-            _ => return Err(support::missing("-b/--body or -F/--body-file", "a reply body")),
-        };
-        if body.trim().is_empty() {
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
+    let option = CreatePullReviewCommentReplyOptions { body: Some(body) };
+    let reply = api
+        .repo()
+        .create_pull_review_comment_reply(
+            &found.slug.owner,
+            &found.slug.name,
+            found.index(),
+            target.id.get(),
+            &option,
+        )
+        .await?;
 
-        let option = CreatePullReviewCommentReplyOptions { body: Some(body) };
-        let reply = api
-            .repo()
-            .create_pull_review_comment_reply(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                target.id.get(),
-                &option,
-            )
-            .await?;
+    if args.resolve {
+        let threads = load(&api, &found.slug, found.index()).await?;
+        let thread =
+            thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
+        set_resolved(rt, &api, &found.slug, thread, true).await?;
+    }
 
-        if args.resolve {
-            let threads = load(&api, &found.slug, found.index()).await?;
-            let thread =
-                thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
-            set_resolved(&rt, &api, &found.slug, thread, true).await?;
-        }
-
-        if emit.machine() {
-            return emit.json(&reply);
-        }
-        writeln!(crate::output::stdout(), "{}", reply.html_url)?;
-        Ok(())
-    })
+    if emit.machine() {
+        return emit.json(&reply);
+    }
+    writeln!(crate::output::stdout(), "{}", reply.html_url)?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------ resolve/unresolve
@@ -233,37 +232,32 @@ pub struct UnresolveArgs {
     pub inner: ResolveArgs,
 }
 
-pub fn run_resolve(globals: &GlobalOpts, args: &ResolveArgs) -> Result<()> {
-    resolve_all(globals, args, true)
-}
+/// Resolve (or, with `resolve` false, reopen) the threads [`targets`] named, which it read from
+/// the flags before the runtime existed.
+pub(crate) async fn run_resolve(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    (selector, targets): (Option<PrSelector>, Vec<CommentRef>),
+    resolve: bool,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, selector.as_ref()).await?;
+    let threads = load(&api, &found.slug, found.index()).await?;
 
-pub fn run_unresolve(globals: &GlobalOpts, args: &UnresolveArgs) -> Result<()> {
-    resolve_all(globals, &args.inner, false)
-}
-
-fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let (selector, targets) = targets(args.pr.as_ref(), &args.comments, "--comment")?;
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_ref()).await?;
-        let threads = load(&api, &found.slug, found.index()).await?;
-
-        // Every id is checked before anything is written, so a typo in the third id does not leave
-        // the first two resolved and the user unsure which were.
-        let mut chosen: Vec<&Thread> = Vec::new();
-        for target in &targets {
-            let thread =
-                thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
-            if !chosen.iter().any(|t| t.root().id == thread.root().id) {
-                chosen.push(thread);
-            }
+    // Every id is checked before anything is written, so a typo in the third id does not leave
+    // the first two resolved and the user unsure which were.
+    let mut chosen: Vec<&Thread> = Vec::new();
+    for target in &targets {
+        let thread =
+            thread_of(&threads, target.id).ok_or_else(|| not_a_thread(target.id, &found))?;
+        if !chosen.iter().any(|t| t.root().id == thread.root().id) {
+            chosen.push(thread);
         }
-        for thread in chosen {
-            set_resolved(&rt, &api, &found.slug, thread, resolve).await?;
-        }
-        Ok(())
-    })
+    }
+    for thread in chosen {
+        set_resolved(rt, &api, &found.slug, thread, resolve).await?;
+    }
+    Ok(())
 }
 
 /// Resolve or reopen `thread` through its first comment, the only one the server's state reads.
