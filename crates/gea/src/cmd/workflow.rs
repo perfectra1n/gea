@@ -677,7 +677,9 @@ pub(crate) async fn resolve_file(
 fn best_effort(found: Result<ContentsResponse>) -> Result<Option<ContentsResponse>> {
     match found {
         Ok(entry) => Ok(Some(entry)),
-        Err(e) if matches!(e.kind(), ErrorKind::Usage(_)) => Err(e),
+        // A refusal of what was typed (exit 2: an ambiguous name) stands; a file that could not
+        // be read leaves the name to be sent as typed.
+        Err(e) if e.exit_code() == 2 => Err(e),
         Err(_) => Ok(None),
     }
 }
