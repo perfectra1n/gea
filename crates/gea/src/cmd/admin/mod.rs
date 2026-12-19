@@ -42,7 +42,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
 
-use crate::cmd::support::{Emit, Json};
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -84,17 +84,16 @@ pub enum Cmd {
 }
 
 impl Cmd {
-    /// The operation whose response shape this command emits, for `--json` field discovery.
-    /// Empty means "there is nothing to select".
-    fn op(&self) -> &'static str {
+    /// What this command's `--json` selects from.
+    fn fields(&self) -> FieldTable {
         match self {
-            Self::User(c) => user::op(c),
-            Self::Org(c) => org::op(c),
-            Self::Repo(c) => repo::op(c),
-            Self::Cron(c) => cron::op(c),
-            Self::Adopt(c) => adopt::op(c),
-            Self::Runner(c) => runner::op(c),
-            Self::Email(c) => email::op(c),
+            Self::User(c) => user::fields(c),
+            Self::Org(c) => org::fields(c),
+            Self::Repo(c) => repo::fields(c),
+            Self::Cron(c) => cron::fields(c),
+            Self::Adopt(c) => adopt::fields(c),
+            Self::Runner(c) => runner::fields(c),
+            Self::Email(c) => email::fields(c),
         }
     }
 
@@ -116,14 +115,8 @@ impl Cmd {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = args.command.op();
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
+        return Ok(());
     };
 
     crate::runtime::block_on(async move {
@@ -133,8 +126,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = Api::new(rt.client().clone());
         let host = rt.client().host().to_owned();
         let settings = rt.client().settings_url();
-        let mut stdout = crate::output::stdout();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         let outcome = match &args.command {
             Cmd::User(c) => user::run(&api, globals, &mut emit, c).await,
@@ -155,7 +147,7 @@ mod tests {
 
     /// Bug this prevents: a new subgroup shipping without a `--json` field table or with the
     /// wrong scope, both of which are invisible until someone hits them in anger. Walking the
-    /// declared operations keeps `op()` honest as the group grows.
+    /// declared operations keeps `fields()` honest as the group grows.
     #[test]
     fn every_declared_operation_has_a_field_table() {
         for op in [
@@ -273,6 +265,19 @@ mod output_contract {
             &["admin", "adopt", "adopt", "ada/restored", "--yes"],
             &["admin", "adopt", "delete", "ada/restored", "--yes"],
         ];
-        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["admin", "user", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
+        let (printed, saved) = t::printed_and_saved(&["admin", "cron", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
+        let (printed, saved) =
+            t::printed_and_saved(&["admin", "adopt", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }
