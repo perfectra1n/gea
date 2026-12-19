@@ -27,7 +27,6 @@
 //! from.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::{Auth, Credentials, RetryPolicy};
@@ -304,13 +303,16 @@ async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
 }
 
 async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
-    let q = query::UserSearchQuery {
-        q: args.query.clone(),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-        ..Default::default()
-    };
-    let users: Vec<User> = api.user().search(&q).await?.data;
+    let (users, _): (Vec<User>, _) = support::pages(globals, async |page, size| {
+        let q = query::UserSearchQuery {
+            q: args.query.clone(),
+            page,
+            limit: Some(size),
+            ..Default::default()
+        };
+        Ok((api.user().search(&q).await?.data, None))
+    })
+    .await?;
 
     emit.list_value(support::to_value(&users)?, users.len(), Shown::truncated("users"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN", "CREATED"]);
@@ -334,17 +336,17 @@ async fn ssh_list(
     api: &Api,
     args: &KeyListArgs,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let keys: Vec<PublicKey> = match args.user.as_ref().and_then(UserArg::login) {
         // Another user's keys are public information and need no token; your own come from
         // `/user/keys`, which also reports keys you have not made public.
         Some(u) => {
             let q = query::UserListKeysQuery::default();
-            api.user().list_keys(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_keys(u, &q)).await?
         }
         None => {
             let q = query::UserCurrentListKeysQuery::default();
-            api.user().current_list_keys(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_keys(&q)).await?
         }
     };
 
@@ -442,15 +444,15 @@ async fn gpg_list(
     api: &Api,
     args: &KeyListArgs,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let keys: Vec<GpgKey> = match args.user.as_ref().and_then(UserArg::login) {
         Some(u) => {
             let q = query::UserListGpgKeysQuery::default();
-            api.user().list_gpg_keys(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_gpg_keys(u, &q)).await?
         }
         None => {
             let q = query::UserCurrentListGpgKeysQuery::default();
-            api.user().current_list_gpg_keys(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_gpg_keys(&q)).await?
         }
     };
 
@@ -517,12 +519,12 @@ async fn token_list(
     args: &TokenListArgs,
 ) -> Result<()> {
     let username = UserArg::resolve_or_me(args.username.as_ref(), api).await?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let q = query::UserGetTokensQuery::default();
 
     // The token first: if this instance allows it, nobody is asked for a password.
     let attempt: Result<Vec<AccessToken>> =
-        api.user().get_tokens(&username, &q).take(limit).try_collect().await;
+        window.drain(api.user().get_tokens(&username, &q)).await;
     let tokens = match attempt {
         Ok(t) => t,
         Err(e) if needs_basic_auth(&e) => {
@@ -532,7 +534,7 @@ async fn token_list(
                  there, by design)",
             );
             let basic = basic_api(rt, globals, &username, Then::Read)?;
-            basic.user().get_tokens(&username, &q).take(limit).try_collect().await?
+            window.drain(basic.user().get_tokens(&username, &q)).await?
         }
         Err(e) => return Err(e),
     };
@@ -727,15 +729,15 @@ async fn star(
 }
 
 async fn stars(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &StarsArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let repos: Vec<Repository> = match args.user.as_ref().and_then(UserArg::login) {
         Some(u) => {
             let q = query::UserListStarredQuery::default();
-            api.user().list_starred(u, &q).take(limit).try_collect().await?
+            window.drain(api.user().list_starred(u, &q)).await?
         }
         None => {
             let q = query::UserCurrentListStarredQuery::default();
-            api.user().current_list_starred(&q).take(limit).try_collect().await?
+            window.drain(api.user().current_list_starred(&q)).await?
         }
     };
 

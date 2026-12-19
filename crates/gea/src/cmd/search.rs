@@ -16,7 +16,6 @@
 //! best thing beats "unrecognized subcommand", which reads as a spelling mistake.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, Result};
 use gitea_model::{Issue, Repository, TopicResponse, User};
@@ -173,7 +172,6 @@ fn terms(words: &[String]) -> Option<String> {
 }
 
 async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
     let mut q = query::RepoSearchQuery {
         q: terms(&args.query),
         topic: args.topic.then_some(true),
@@ -181,7 +179,6 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
         is_private: args.private.then_some(true),
         sort: args.sort.as_ref().map(|s| s.as_str().to_owned()),
         order: args.order.map(|o| o.as_query().to_owned()),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
         ..Default::default()
     };
     // `/repos/search` takes an owner *id*, not a name — so a name has to be resolved first. This
@@ -189,8 +186,11 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
     if let Some(owner) = UserArg::resolve_opt(args.owner.as_ref(), api).await? {
         q.uid = Some(api.user().get(&owner).await?.id.get());
     }
-    let found = api.repo().search(&q).await?;
-    let repos: Vec<Repository> = found.data;
+    let (repos, _): (Vec<Repository>, _) = support::pages(globals, async |page, size| {
+        let q = query::RepoSearchQuery { page, limit: Some(size), ..q.clone() };
+        Ok((api.repo().search(&q).await?.data, None))
+    })
+    .await?;
 
     emit.list_value(
         support::to_value(&repos)?,
@@ -219,7 +219,7 @@ async fn issues(
     args: &IssuesArgs,
     pulls: bool,
 ) -> Result<()> {
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let owner = UserArg::resolve_opt(args.owner.as_ref(), api).await?;
     let q = query::IssueSearchIssuesQuery {
         q: terms(&args.query),
@@ -234,10 +234,10 @@ async fn issues(
         // `prs` and `issues` are one endpoint with a `type` filter, which is why they share these
         // arguments rather than being two half-identical commands.
         r#type: Some(if pulls { "pulls".to_owned() } else { "issues".to_owned() }),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
+        limit: Some(i32::try_from(window.cap()).unwrap_or(i32::MAX)),
         ..Default::default()
     };
-    let found: Vec<Issue> = api.issue().search_issues(&q).take(limit).try_collect().await?;
+    let found: Vec<Issue> = window.drain(api.issue().search_issues(&q)).await?;
 
     let noun = if pulls { "pull requests" } else { "issues" };
     emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated(noun), |t| {
@@ -256,13 +256,16 @@ async fn issues(
 }
 
 async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
-    let q = query::UserSearchQuery {
-        q: terms(&args.query),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-        ..Default::default()
-    };
-    let found: Vec<User> = api.user().search(&q).await?.data;
+    let (found, _): (Vec<User>, _) = support::pages(globals, async |page, size| {
+        let q = query::UserSearchQuery {
+            q: terms(&args.query),
+            page,
+            limit: Some(size),
+            ..Default::default()
+        };
+        Ok((api.user().search(&q).await?.data, None))
+    })
+    .await?;
 
     emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated("users"), |t| {
         t.headers(["LOGIN", "NAME", "LOCATION", "FOLLOWERS"]);
@@ -278,13 +281,11 @@ async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArg
 }
 
 async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
-    let q = query::TopicSearchQuery {
-        q: terms(&args.query),
-        limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-        ..Default::default()
-    };
-    let found: Vec<TopicResponse> = api.topic().search(&q).await?.topics;
+    let (found, _): (Vec<TopicResponse>, _) = support::pages(globals, async |page, size| {
+        let q = query::TopicSearchQuery { q: terms(&args.query), page, limit: Some(size) };
+        Ok((api.topic().search(&q).await?.topics, None))
+    })
+    .await?;
 
     emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated("topics"), |t| {
         t.headers(["TOPIC", "REPOSITORIES", "UPDATED"]);
@@ -329,6 +330,7 @@ fn visibility(r: &Repository) -> String {
 mod tests {
     use super::*;
     use crate::output::Term;
+    use futures::TryStreamExt;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
     use std::sync::Arc;
@@ -410,6 +412,43 @@ mod tests {
             queries[0].contains("labels=bug,ci") || queries[0].contains("labels=bug%2Cci"),
             "{queries:?}"
         );
+    }
+
+    /// Bug this prevents: `search users --paginate` printing the first page and stopping, because
+    /// the search routes answer an envelope the `Link`-following paginator never sees.
+    #[tokio::test]
+    async fn paginate_walks_a_search_route_page_by_page() {
+        let fake = Arc::new(FakeTransport::new().on_fn(
+            "GET".parse().unwrap(),
+            "/api/v1/users/search",
+            |call| {
+                let page: u32 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let data =
+                    if page <= 2 { format!(r#"[{{"login":"u{page}"}}]"#) } else { "[]".into() };
+                Canned::json(200, format!(r#"{{"ok":true,"data":{data}}}"#))
+            },
+        ));
+        let globals = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let out = crate::cmd::support::testing::emitted(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            |e| {
+                futures::executor::block_on(users(
+                    e,
+                    &globals,
+                    &api_for(fake.clone()),
+                    &QueryArgs { query: vec!["u".into()] },
+                ))
+            },
+        );
+        assert_eq!(
+            out.lines().map(|l| l.split('\t').next().unwrap()).collect::<Vec<_>>(),
+            ["u1", "u2"]
+        );
+        let pages: Vec<String> =
+            fake.calls().iter().filter_map(|c| c.query_param("page").map(str::to_owned)).collect();
+        assert_eq!(pages, ["1", "2", "3"]);
     }
 
     /// Code search has no endpoint, and the refusal has to name the two things that do work.

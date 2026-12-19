@@ -26,7 +26,6 @@
 //! because "unrecognized subcommand" would leave a user wondering whether they typed it wrong.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
@@ -199,19 +198,15 @@ async fn list(
     args: &ListArgs,
 ) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    let limit = support::limit(None, globals);
+    let window = support::Window::new(None, globals);
     let secrets: Vec<gitea_model::Secret> = match &scope {
         Scope::Repo(slug) => {
             let q = query::RepoListActionsSecretsQuery::default();
-            api.repo()
-                .list_actions_secrets(&slug.owner, &slug.name, &q)
-                .take(limit)
-                .try_collect()
-                .await?
+            window.drain(api.repo().list_actions_secrets(&slug.owner, &slug.name, &q)).await?
         }
         Scope::Org(org) => {
             let q = query::OrgListActionsSecretsQuery::default();
-            api.org().list_actions_secrets(org, &q).take(limit).try_collect().await?
+            window.drain(api.org().list_actions_secrets(org, &q)).await?
         }
         // Not an empty list: an empty list would read as "you have no user secrets", which is a
         // claim this API cannot support either way.
