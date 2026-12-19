@@ -235,11 +235,21 @@ async fn basic_json<T: serde::de::DeserializeOwned>(
             support::usage(format!("the server's reply to {what} did not decode: {e}"))
         });
     }
-    if let Some(reason) = refusal(resp.status, &String::from_utf8_lossy(&resp.body)) {
-        return Err(Error::new(ErrorKind::BasicAuthRefused {
-            host: client.host().to_owned(),
-            reason,
-        }));
+    // Gitea answers a password sent with no code, for an account with two factors, "invalid
+    // provided OTP": with none sent, that is the code being asked for, not a code refused.
+    match refusal(resp.status, &String::from_utf8_lossy(&resp.body)) {
+        Some(BasicRefusal::InvalidOtp) if !client.sends_otp() => {
+            return Err(Error::new(ErrorKind::TwoFactorRequired {
+                host: client.host().to_owned(),
+            }));
+        }
+        Some(reason) => {
+            return Err(Error::new(ErrorKind::BasicAuthRefused {
+                host: client.host().to_owned(),
+                reason,
+            }));
+        }
+        None => {}
     }
     Err(client
         .classify_raw(&req, &resp)
@@ -395,7 +405,8 @@ mod tests {
                     .on(gitea_core::http::Method::POST, PATH, Canned::json(status, body.clone()))
                     .on(gitea_core::http::Method::GET, "/api/v1/user", Canned::json(status, body)),
             );
-            let c = client(t, None);
+            // A code sent, as a refused one was.
+            let c = client(t, Some("123456"));
             let minted = mint(&c, "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
             // The account lookup before minting meets the same refusal, and tells it the same.
             let looked_up = login_of(&c).await.unwrap_err();
@@ -407,6 +418,20 @@ mod tests {
                 assert_eq!(e.exit_code(), 4);
             }
         }
+    }
+
+    /// Bug this prevents: an account with two factors, asked with no code, told its code was
+    /// wrong (Gitea's "invalid provided OTP" to a request without one) rather than asked for it.
+    #[tokio::test]
+    async fn invalid_otp_without_a_code_sent_is_the_code_being_asked_for() {
+        let body = r#"{"message":"invalid provided OTP"}"#;
+        let t = Arc::new(FakeTransport::new().on(
+            gitea_core::http::Method::GET,
+            "/api/v1/user",
+            Canned::json(401, body),
+        ));
+        let e = login_of(&client(t, None)).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::TwoFactorRequired { .. }), "{:?}", e.kind());
     }
 
     #[tokio::test]

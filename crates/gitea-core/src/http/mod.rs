@@ -909,6 +909,11 @@ impl Client {
         Err(self.error_from(req, status.as_u16(), &headers, &bytes).await)
     }
 
+    /// Whether requests carry a two-factor code (`X-Gitea-OTP`).
+    pub fn sends_otp(&self) -> bool {
+        self.inner.creds.otp.is_some()
+    }
+
     /// Send with retry, returning whatever status came back.
     async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
         let mut attempt = 1u32;
