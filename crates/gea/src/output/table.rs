@@ -282,13 +282,40 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
 /// caret notation. A newline in a cell would forge a row of its own, and a tab a column, in
 /// exactly the TSV a script splits. [`Table::text_row`] uses this; a plain [`Table::row`] (and so
 /// `Emit::detail`) does not, so its caller defangs any server text it passes.
-///
-/// Control characters become caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
+pub fn defang_line(text: &str) -> String {
+    escape(text, Keep::Nothing)
+}
+
+/// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message):
+/// control characters become caret notation, but `\t`, `\n` and `\r` survive, because a diff of
+/// a file containing tabs has to remain one, and none of the three can reprogram a terminal.
+pub fn defang_block(text: &str) -> String {
+    escape(text, Keep::Layout)
+}
+
+/// Text a user chose (a diff, a commit message, a name): [`defang_block`].
+pub fn defang(text: &str) -> String {
+    defang_block(text)
+}
+
+/// Which harmless control characters survive [`escape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// None: the text is one cell.
+    Nothing,
+    /// `\t`, `\n`, `\r`: the text is a block with its own layout.
+    Layout,
+}
+
+/// Control characters as caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
 /// visible, harmless, and reversible by eye. The invisible format characters that reorder or
 /// hide text (bidi embeddings, overrides and isolates, zero-width spaces and joiners, the BOM)
 /// become `\u{..}` too: a reversed version name in a confirmation reads as another version.
-pub fn defang_line(text: &str) -> String {
-    let dangerous = |c: char| c.is_control() || is_invisible_format(c);
+fn escape(text: &str, keep: Keep) -> String {
+    let dangerous = |c: char| match (c, keep) {
+        ('\t' | '\n' | '\r', Keep::Layout) => false,
+        (c, Keep::Layout | Keep::Nothing) => c.is_control() || is_invisible_format(c),
+    };
     if !text.chars().any(dangerous) {
         return text.to_owned();
     }

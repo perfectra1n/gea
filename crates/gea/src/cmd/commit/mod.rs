@@ -98,9 +98,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 }
 
-/// The first line of a commit message, defanged: what a SUBJECT column shows.
-pub(crate) fn subject(message: &str) -> String {
-    crate::cmd::diff_view::sanitize(message.lines().next().unwrap_or_default(), false)
+/// The first line of a commit message: what a SUBJECT column shows.
+pub(crate) fn subject(message: &str) -> &str {
+    message.lines().next().unwrap_or_default()
 }
 
 /// Who wrote a commit, as a column shows it: the Gitea login when the author has an account,
@@ -115,15 +115,16 @@ pub(crate) fn author(commit: &gitea_model::Commit) -> String {
         .unwrap_or_default()
 }
 
-/// The `commit list` table, shared with `commit compare`: `SHA SUBJECT AUTHOR DATE`.
+/// The `commit list` table, shared with `commit compare`: `SHA SUBJECT AUTHOR DATE`, every cell
+/// defanged (the subject and the author are whatever the committer typed).
 pub(crate) fn table(table: &mut crate::output::Table, commits: &[gitea_model::Commit]) {
     use crate::cmd::support::render::{Blank, ago};
     table.headers(["SHA", "SUBJECT", "AUTHOR", "DATE"]);
     for c in commits {
-        table.row([
+        table.text_row([
             gitea_core::types::sha::abbreviate(&c.sha, gitea_core::types::CommitSha::SHORT)
                 .to_owned(),
-            subject(c.commit.as_ref().map_or("", |rc| rc.message.as_str())),
+            subject(c.commit.as_ref().map_or("", |rc| rc.message.as_str())).to_owned(),
             author(c),
             ago(c.created.as_ref(), Blank::Empty),
         ]);
