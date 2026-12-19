@@ -176,9 +176,8 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
     meta::after_create(&mut steps, at, &issue, meta::Extras { boards: &boards, links: &links })
         .await?;
-    let finish = format!("gea issue attachment upload {}", issue.number);
     let host = attachment::Host::Issue(issue.number);
-    a.attach.upload(rt, &cx.api, cx.repo()?, host, &finish).await?;
+    a.attach.upload(&mut steps, rt, &cx.api, cx.repo()?, host, "issue").await?;
     emit_issue(cx, &issue, "Created")?;
     steps.finish()
 }
