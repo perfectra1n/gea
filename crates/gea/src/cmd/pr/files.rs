@@ -9,13 +9,14 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use futures::StreamExt;
+use gitea_client::fields;
 use gitea_core::Result;
 use gitea_model::ChangedFile;
 
 use super::common;
 use super::diff::sanitize;
 use crate::args::PrSelector;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::autocolor;
@@ -47,12 +48,14 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_CHANGED_FILE)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_CHANGED_FILE))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         // A file list is not a 30-row resource: a large pull request touching 400 files should show
@@ -72,19 +75,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             files.push(item?);
         }
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&files)?)
-            }
-            _ => {
-                if files.is_empty() {
-                    support::empty_note(rt.term(), "changed files");
-                }
-                crate::output::stdout()
-                    .write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
-                Ok(())
-            }
+        if emit.machine() {
+            return emit.json(&files);
         }
+        if files.is_empty() {
+            support::empty_note(rt.term(), "changed files");
+        }
+        crate::output::stdout()
+            .write_all(table(&files, rt.term(), args.allow_escape_sequences).as_bytes())?;
+        Ok(())
     })
 }
 

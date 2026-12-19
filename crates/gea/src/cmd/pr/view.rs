@@ -3,11 +3,12 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
+use gitea_client::fields;
 use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
@@ -38,12 +39,14 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
@@ -51,9 +54,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             return support::open_web(&rt, &found.pr.html_url);
         }
 
-        let comments = comments_for(&api, &found, args.comments && !is_machine(&wanted)).await?;
+        let comments = comments_for(&api, &found, args.comments && !emit.machine()).await?;
 
-        common::emit_or(&rt, globals, &wanted, &found.pr, || {
+        common::emit_or(&mut emit, &found.pr, || {
             let mut out = crate::output::stdout();
             out.write_all(common::detail(&found.pr, rt.term(), true).as_bytes())?;
             if args.comments {
@@ -63,14 +66,6 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Ok(())
         })
     })
-}
-
-/// Whether the machine path is what will be printed.
-///
-/// `Wanted::Listed` never reaches here — `run` returns on it — so the only question left is
-/// whether `emit_or` will render the pull request as JSON instead of calling the human closure.
-fn is_machine(wanted: &support::machine::Wanted) -> bool {
-    matches!(wanted, support::machine::Wanted::Machine(_))
 }
 
 /// The comments, but only when something is going to print them.
@@ -206,17 +201,6 @@ mod tests {
         comments_for(&api, &found(), true).await.unwrap();
         assert_eq!(fake.call_count(), 1);
         assert_eq!(fake.calls()[0].path, "/api/v1/repos/them/proj/issues/42/comments");
-    }
-
-    /// The gate `run` feeds `comments_for`, checked for polarity: reading it backwards would
-    /// swap the two paths and make the human `-c` the one that prints nothing.
-    #[test]
-    fn only_machine_output_suppresses_the_comments() {
-        assert!(!is_machine(&support::machine::Wanted::Human), "the human view prints comments");
-        let machine = support::machine::Wanted::Machine(
-            support::machine::Triad::compile(&GlobalOpts::default(), None).unwrap(),
-        );
-        assert!(is_machine(&machine), "--json/--jq/--template discard them");
     }
 
     #[test]
