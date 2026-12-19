@@ -44,12 +44,13 @@ pub struct Args {
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) -> Result<()> {
-    let (slug, from) = target::list_from(rt, globals, a.rev.as_ref())?;
+    let api = support::api(rt);
+    let (slug, from) = target::list_from(rt, globals, &api, a.rev.as_ref()).await?;
     if a.web {
         // The history page needs a ref: `/commits` alone is a 404.
         let from = match &from {
             Some(from) => from.clone(),
-            None => resolve::default_branch(&support::api(rt), &slug).await?,
+            None => resolve::default_branch(&api, &slug).await?,
         };
         let url = support::WebUrl::root(rt).repo(&slug).segment("commits").segment(&from);
         return support::Interact::of(rt).open(&url);
@@ -65,7 +66,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         verification: Some(emit.selects("commit")),
         ..Default::default()
     };
-    let api = support::api(rt);
     let ops = api.repo();
     let commits = support::fetch(
         globals,
