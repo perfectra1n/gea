@@ -22,12 +22,13 @@
 
 use clap::Args as ClapArgs;
 use futures::StreamExt;
+use gitea_client::fields;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
 
 use super::common;
 use crate::args::{PrSelector, Refusal};
-use crate::cmd::support::{self, BodyOpts, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -108,12 +109,14 @@ fn parse_line_comment(raw: &str) -> std::result::Result<LineComment, Refusal> {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REVIEW)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REVIEW))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let event = event_of(args)?;
         let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
@@ -152,18 +155,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
             .await?;
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&review)?)
-            }
-            _ => {
-                support::note(
-                    rt.term(),
-                    &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
-                );
-                Ok(())
-            }
+        if emit.machine() {
+            return emit.json(&review);
         }
+        support::note(
+            rt.term(),
+            &format!("{} review submitted on #{}", event.as_str(), found.pr.number),
+        );
+        Ok(())
     })
 }
 
