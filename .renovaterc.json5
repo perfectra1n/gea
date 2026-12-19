@@ -51,7 +51,7 @@
     {
       // The compiler and the C toolchain the dist build drives do change the shipped
       // binary, even though they arrive through mise and the rust-toolchain.toml
-      // custom manager. Listed after the dev rule so they win.
+      // manager. Listed after the dev rule so they win.
       description: "The Rust toolchain and the dist cmake change the shipped binary",
       matchDepNames: ["rust", "aqua:Kitware/CMake"],
       semanticCommitType: "fix",
@@ -79,8 +79,8 @@
       matchUpdateTypes: ["minor", "patch"],
       groupName: "Cargo dependencies",
       groupSlug: "cargo-deps",
-      // The whole day, not the preset's usual early-morning window: the workflow runs
-      // every six hours, so a whole day gives four chances instead of one.
+      // The whole day: the workflow runs every six hours, so that is four chances a
+      // week to open the batch instead of one.
       schedule: ["on monday"],
     },
     {
@@ -160,12 +160,17 @@
       automerge: false,
     },
     {
-      // CI cannot tell a compromised action from a good one, and a moved tag is how
-      // the known GitHub Actions supply-chain attacks spread. A fortnight's wait lets
-      // the ecosystem notice before Renovate even proposes the update.
-      description: "GitHub Actions: only releases at least 14 days old",
+      // Every workflow's actions run with some credential (release.yaml's release
+      // and GHCR rights, spec-drift.yaml's SPEC_BOT_TOKEN), CI cannot tell a
+      // compromised action from a good one, and Renovate puts an action used in
+      // several workflows on one branch, so no per-workflow rule can hold. Every
+      // action update is therefore reviewed by hand. The 14-day wait is a secondary
+      // filter only: a moved tag's timestamp can be backdated, so it is no defence
+      // on its own. Listed after the general automerge rule so it wins.
+      description: "GitHub Actions: reviewed by hand, and only releases at least 14 days old",
       matchManagers: ["github-actions"],
       minimumReleaseAge: "14 days",
+      automerge: false,
     },
     {
       // The Renovate CLI pin in renovate.yaml is read as the ghcr.io image, and GHCR
@@ -174,17 +179,6 @@
       description: "The Renovate CLI image has no release dates to wait on",
       matchPackageNames: ["ghcr.io/renovatebot/renovate"],
       minimumReleaseAgeBehaviour: "timestamp-optional",
-    },
-    {
-      // These workflows hold the release credentials (contents: write, GHCR push) and
-      // build what users download, so their actions are reviewed by hand and count as
-      // a change to what ships.
-      description: "Actions in the release workflows: reviewed by hand, and releasable",
-      matchManagers: ["github-actions"],
-      matchFileNames: [".github/workflows/release.yaml", ".github/workflows/release-please.yaml"],
-      semanticCommitType: "fix",
-      semanticCommitScope: "release",
-      automerge: false,
     },
     {
       // The shared preset decides automerge and commit types for everything else, so
