@@ -24,7 +24,10 @@ const ASSETS: &str = r#"[{"id":3,"name":"a.txt","size":1,"browser_download_url":
 /// [`checkout`], on `feature`, the head branch of [`PR`], whose `refs/pull/5/head` the remote
 /// advertises at a commit the clone has.
 fn on_the_head_branch() -> gitea_core::context::git::FakeGit {
-    checkout().with_advertised("refs/pull/5/head", "abc").with_rev("abc^{commit}")
+    checkout()
+        .with_advertised("refs/pull/5/head", "abc")
+        .with_rev("abc^{commit}")
+        .with_ancestor("feature", "abc^{commit}")
 }
 
 pub const CASES: &[Case] = &[
