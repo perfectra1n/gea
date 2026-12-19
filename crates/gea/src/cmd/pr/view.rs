@@ -35,12 +35,7 @@ pub struct Args {
     pub comments: bool,
 }
 
-pub async fn run(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &Args,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 

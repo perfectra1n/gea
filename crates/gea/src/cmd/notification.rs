@@ -109,7 +109,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 
 async fn list(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ListArgs,

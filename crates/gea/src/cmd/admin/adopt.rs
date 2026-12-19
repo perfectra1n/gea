@@ -80,7 +80,7 @@ pub fn writes(cmd: &Cmd) -> bool {
     !matches!(cmd, Cmd::List(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
             let mut q = gitea_client::query::AdminUnadoptedListQuery::default();

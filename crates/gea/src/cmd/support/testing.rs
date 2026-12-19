@@ -130,28 +130,13 @@ pub fn term() -> Term {
     Term::tty(100)
 }
 
-/// Run `body` with an [`Emit`] over a buffer, and return what it wrote to stdout.
-pub fn captured(
-    globals: &GlobalOpts,
-    fields: Option<Vec<String>>,
-    term: &Term,
-    body: impl FnOnce(&mut Emit<'_>) -> gitea_core::Result<()>,
-) -> String {
-    let mut buf: Vec<u8> = Vec::new();
-    {
-        let mut emit = Emit::new(globals, fields, term, &mut buf).expect("output flags");
-        body(&mut emit).expect("command body");
-    }
-    String::from_utf8(buf).expect("output is UTF-8")
-}
-
 /// Run `body` with a prepared and bound [`Emit`] for `table` over a buffer, and return what it
 /// wrote: what a command's output step prints, without the command around it.
 pub fn emitted(
     globals: &GlobalOpts,
     table: FieldTable,
     term: &Term,
-    body: impl FnOnce(&mut Emit<'static>) -> gitea_core::Result<()>,
+    body: impl FnOnce(&mut Emit) -> gitea_core::Result<()>,
 ) -> String {
     let (mut emit, buf) = buffered(globals, table, term);
     body(&mut emit).expect("output step");
@@ -165,7 +150,7 @@ pub fn emit_into(
     table: FieldTable,
     term: &Term,
     buf: &crate::output::capture::Buffer,
-) -> Emit<'static> {
+) -> Emit {
     let Prepared::Ready(emit) = Emit::prepare(globals, table).expect("output flags") else {
         panic!("a bare --json is answered before any output step")
     };
@@ -178,7 +163,7 @@ pub fn buffered(
     globals: &GlobalOpts,
     table: FieldTable,
     term: &Term,
-) -> (Emit<'static>, crate::output::capture::Buffer) {
+) -> (Emit, crate::output::capture::Buffer) {
     let buf = crate::output::capture::Buffer::default();
     (emit_into(globals, table, term, &buf), buf)
 }

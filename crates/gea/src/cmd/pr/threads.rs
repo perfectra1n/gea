@@ -77,7 +77,7 @@ pub async fn run_threads(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &ThreadsArgs,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
@@ -151,7 +151,7 @@ pub(crate) async fn run_reply(
     globals: &GlobalOpts,
     args: &ReplyArgs,
     (selector, target): (Option<PrSelector>, CommentRef),
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, selector.as_ref()).await?;

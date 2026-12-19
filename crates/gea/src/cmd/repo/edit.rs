@@ -184,7 +184,7 @@ pub async fn run(
     globals: &GlobalOpts,
     args: &Args,
     body: &EditRepoOption,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
@@ -219,7 +219,7 @@ pub async fn run_rename(
     rt: &Runtime,
     globals: &GlobalOpts,
     (repo, name): (Option<RepoArg>, String),
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, repo.as_ref()).await?;

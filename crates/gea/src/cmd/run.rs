@@ -295,7 +295,7 @@ pub(crate) fn int(id: i64) -> Result<i32> {
 
 async fn list(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ListArgs,
@@ -401,7 +401,7 @@ async fn fetch_runs(
 
 async fn view(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ViewArgs,
@@ -633,7 +633,7 @@ fn delete_prompt(run: &ActionWorkflowRun, slug: &RepoSlug) -> String {
 
 async fn logs(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &LogsArgs,
@@ -650,7 +650,7 @@ async fn logs(
 /// to get a run's logs — and it produces something you can pipe into `grep -n`, which is the whole
 /// reason a porcelain command exists here rather than `gea raw job logs` once per job.
 pub(crate) async fn print_logs(
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     api: &Api,
     slug: &RepoSlug,
     run: RunId,
@@ -869,7 +869,7 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 
 async fn jobs(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &OneArgs,
@@ -901,7 +901,7 @@ async fn jobs(
 
 async fn artifacts(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ArtifactsArgs,
@@ -940,7 +940,7 @@ async fn artifacts(
 
 async fn runners(
     rt: &Runtime,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &RunnersArgs,
