@@ -631,6 +631,8 @@ pub struct Interact {
 }
 
 impl Interact {
+    /// For a command with a runtime: its host's editor and browser settings, its terminal, and
+    /// the checkout `--cwd` names (or the current directory's). Building one runs nothing.
     pub fn of(rt: &Runtime) -> Self {
         Self {
             editor: EditorCmd::of(rt),
