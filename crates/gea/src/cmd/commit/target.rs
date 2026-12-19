@@ -171,8 +171,21 @@ pub async fn revision(
         Some(_) | None => None,
     };
     if let Some(prefix) = short_sha(typed) {
-        let as_ref = ref_tip(git, api, slug, typed).await?;
         let as_commit = commit_prefix(git, api, slug, rev, &prefix).await?;
+        // The ref lookup only guards against an ambiguity: when it fails (a token that may not
+        // read branches, a proxy error) and the value is a commit, the commit stands, said aloud.
+        let as_ref = match (ref_tip(git, api, slug, typed).await, &as_commit) {
+            (Ok(found), _) => found,
+            (Err(e), Some(commit)) if !resolve::is_missing(&e) => {
+                support::warn(&format!(
+                    "warning: could not check whether {typed} is also a branch or tag ({e}); \
+                     using it as the commit {}",
+                    commit.short()
+                ));
+                None
+            }
+            (Err(e), _) => return Err(e),
+        };
         return match (as_ref, as_commit) {
             (Some((kind, tip)), Some(commit)) if tip != commit => Err(usage(format!(
                 "{typed} is both a {kind} (at {}) and a commit prefix ({}); pass refs/{}/{typed} \
@@ -394,6 +407,26 @@ mod tests {
         // The same commit both ways is no ambiguity.
         let got = resolved(server("1234567", Some(OTHER), Some(OTHER)), "1234567").await.unwrap();
         assert_eq!(got.as_str(), OTHER);
+    }
+
+    /// Bug this prevents: a token that may not read branches (or a proxy error on the branch
+    /// lookup) refusing a short id the commit lookup resolves. The ref check only guards an
+    /// ambiguity; without a commit answer its error still stands.
+    #[tokio::test]
+    async fn a_failed_ref_lookup_does_not_override_a_resolved_commit() {
+        let refused = || Canned::json(403, r#"{"message":"forbidden"}"#);
+        let fake = |commit: Canned| {
+            let f =
+                on(testing::transport(), "GET", "/api/v1/repos/o/r/branches/f36d1a7", refused());
+            let f = on(f, "GET", "/api/v1/repos/o/r/tags/f36d1a7", refused());
+            Arc::new(on(f, "GET", "/api/v1/repos/o/r/git/commits/f36d1a7", commit))
+        };
+        let got = resolved(fake(Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#))), "f36d1a7");
+        assert_eq!(got.await.unwrap().as_str(), SHA);
+        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let err = resolved(fake(missing), "f36d1a7").await.unwrap_err();
+        assert_ne!(err.exit_code(), 0, "{err}");
+        assert_ne!(err.exit_code(), 5, "the refusal, not a not-found: {err}");
     }
 
     /// Neither a ref nor a commit prefix: not found. A commit answer that does not start with
