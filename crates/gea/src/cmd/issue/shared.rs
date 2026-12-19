@@ -150,24 +150,11 @@ impl Cx {
         Ok(self.repo()?.name.as_str())
     }
 
-    /// Whether an interactive prompt is allowed: **both** streams are terminals, and prompting
-    /// has not been switched off. Stdout matters as much as stdin — a prompt written into a
-    /// pipe is invisible, and the command then looks hung.
-    pub fn can_prompt(&self) -> bool {
-        self.interact.can_prompt()
-    }
-
     pub fn trace(&self, message: &str) {
         if self.debug {
             // Discarded rather than `eprintln!`, which panics when stderr is a closed pipe.
             let _ = writeln!(std::io::stderr(), "debug: {message}");
         }
-    }
-
-    /// Ask for one line of text, which `flag` supplies otherwise. Callers must check
-    /// [`Cx::can_prompt`] first.
-    pub fn ask(&self, flag: &str, message: &str) -> Result<String> {
-        support::interact::ask(support::interact::Needed::Flag(flag), message, None)
     }
 }
 
