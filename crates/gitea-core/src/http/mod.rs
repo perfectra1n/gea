@@ -46,7 +46,7 @@ use serde::de::DeserializeOwned;
 
 use crate::capabilities::{self, Capabilities};
 use crate::error::classify::{self, ClassifyCtx, RepoProbe};
-use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource};
+use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource, usage};
 
 /// The HTTP method type, re-exported.
 ///
@@ -298,7 +298,7 @@ impl Request {
         let bytes = serde_json::to_vec(body).map_err(|e| {
             // A model that cannot serialise is our bug, not the user's, so say so plainly
             // instead of dressing it up as a server or usage problem.
-            Error::new(ErrorKind::Usage(format!("could not serialise the request body: {e}")))
+            usage(format!("could not serialise the request body: {e}"))
         })?;
         self.body = Body::Json(bytes);
         Ok(self)
@@ -702,9 +702,9 @@ impl Client {
             rest.is_empty() || rest.starts_with(['/', '?', '#'])
         });
         let Some(rest) = rest else {
-            return Err(Error::new(ErrorKind::Usage(format!(
+            return Err(usage(format!(
                 "{url} is outside {base}. gea will not send your token to this external URL. Download it separately with curl or a browser."
-            ))));
+            )));
         };
         let mut req = Request::new(method, if rest.is_empty() { "/" } else { rest });
         req.accept = Accept::Any;
@@ -890,9 +890,8 @@ impl Client {
         let extra_query = self.inner.creds.apply(&mut headers)?;
 
         for (name, value) in &req.extra_headers {
-            let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                Error::new(ErrorKind::Usage(format!("{name:?} is not a valid header name")))
-            })?;
+            let name = http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| usage(format!("{name:?} is not a valid header name")))?;
             headers.insert(name, http::HeaderValue::from_str(value)?);
         }
 
@@ -1233,7 +1232,7 @@ impl ClientBuilder {
 fn normalize_base(base: &str) -> Result<(String, String)> {
     let trimmed = base.trim();
     if trimmed.is_empty() {
-        return Err(Error::new(ErrorKind::Usage("the host URL is empty".to_owned())));
+        return Err(usage("the host URL is empty"));
     }
     // No scheme: assume https. Plain http on a non-loopback host is a downgrade nobody asked
     // for, so it is never inferred — an http instance must be spelled out.
@@ -1244,7 +1243,7 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     let with_scheme =
         if trimmed.contains("://") { trimmed.to_owned() } else { format!("https://{trimmed}") };
     if authority_of(&with_scheme).is_empty() {
-        return Err(Error::new(ErrorKind::Usage(format!("{base:?} has no host"))));
+        return Err(usage(format!("{base:?} has no host")));
     }
     let web = with_scheme
         .trim_end_matches('/')
@@ -1314,7 +1313,7 @@ async fn collect(mut body: ByteStream) -> Result<Bytes> {
 /// must still not panic in a library.
 impl From<http::header::InvalidHeaderValue> for Error {
     fn from(e: http::header::InvalidHeaderValue) -> Self {
-        Error::new(ErrorKind::Usage(format!("invalid header value: {e}")))
+        usage(format!("invalid header value: {e}"))
     }
 }
 
