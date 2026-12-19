@@ -134,7 +134,8 @@ pub struct SetArgs {
     #[arg(short = 'f', long = "env-file", value_name = "FILE",
           conflicts_with_all = ["name", "body", "body_file"])]
     pub env_file: Option<support::FileArg>,
-    /// A description shown next to the name. Kept as it is when left out
+    /// A description shown next to the name. Left out, a repository or organization secret keeps
+    /// the one it has; a user secret's is cleared, as Gitea cannot list user secrets to read it
     #[arg(short = 'd', long, value_name = "TEXT")]
     pub description: Option<String>,
 }
@@ -235,7 +236,10 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
     let scope = args.scope.resolve(rt, globals)?;
     if let Some(file) = &args.env_file {
         let pairs = read_env_file(file)?;
-        let known = descriptions(api, &scope).await;
+        let known = match &args.description {
+            Some(_) => Vec::new(),
+            None => descriptions(api, &scope).await,
+        };
         let described = |name: &str| args.description.clone().or_else(|| kept(&known, name));
         return set_each(&pairs, async |name, value| {
             put(api, &scope, name, value.to_owned(), described(name)).await?;
@@ -280,8 +284,9 @@ async fn put(
 /// Each secret's description at `scope`, by name, so a `set` without `-d` keeps it: Gitea
 /// replaces a secret's description with whatever the request carries, nothing included.
 ///
-/// Gitea cannot list user-level secrets, so there none is known and none is kept; and a listing
-/// that fails (a token that may write but not list) keeps none rather than refusing the write.
+/// Gitea cannot list user-level secrets, so there none is known and none is kept (as `-d`'s
+/// help says); and a listing that fails (a token that may write but not list) keeps none rather
+/// than refusing the write, warning that the descriptions will be cleared.
 async fn descriptions(api: &Api, scope: &Scope) -> Vec<(String, String)> {
     let listed: Result<Vec<gitea_model::Secret>> = match scope {
         Scope::Repo(slug) => {
@@ -294,7 +299,16 @@ async fn descriptions(api: &Api, scope: &Scope) -> Vec<(String, String)> {
         }
         Scope::User => Ok(Vec::new()),
     };
-    listed.unwrap_or_default().into_iter().map(|s| (s.name, s.description)).collect()
+    match listed {
+        Ok(secrets) => secrets.into_iter().map(|s| (s.name, s.description)).collect(),
+        Err(e) => {
+            support::warn(&format!(
+                "warning: could not read the secrets' descriptions in {scope} ({e}), so a secret \
+                 set without -d loses its description"
+            ));
+            Vec::new()
+        }
+    }
 }
 
 /// The description `name` has in `known`, when it has one. Gitea stores secret names upper-cased.
