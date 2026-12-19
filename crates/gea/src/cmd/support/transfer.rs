@@ -1,0 +1,594 @@
+//! Streaming uploads and downloads of attachments: release assets, and issue, pull request and
+//! comment attachments. Nothing here reads a file into memory.
+//!
+//! # Uploads stream; they are never buffered
+//!
+//! `gitea_core::http::multipart` builds the body from a [`Part::file`], which is read as a
+//! stream, so a 2 GB asset never lands in RAM. [`upload`] hands the client a `Part` and a
+//! [`Progress`] rather than bytes, and that is the single most important property of this module.
+//!
+//! # Upload errors are returned untouched
+//!
+//! Gitea counts LFS objects, packages and attachments against one quota and answers 413 when it
+//! is exceeded. `ErrorKind::QuotaExceeded` already renders that with a remedy, so wrapping an
+//! upload error in a local "upload failed" would throw away both the reason and the remedy.
+//!
+//! # Attachments are downloaded from the web root, not from the API
+//!
+//! No API route returns an attachment's bytes: `GET …/assets/{id}` and `GET …/attachments/{id}`
+//! answer with JSON metadata. Downloads therefore go to `Attachment.browser_download_url`, which
+//! is under the instance's *web* root. See [`web_get`] for how that is reached.
+//!
+//! # What stays with the caller
+//!
+//! Which route to upload to, what to do about a same-named attachment on the server (Gitea
+//! accepts duplicates), and where the attachments live: those are domain rules. This module owns
+//! the bytes, the files on disk, and the flags every download shares ([`SaveArgs`]).
+
+use std::future::Future;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use clap::Args as ClapArgs;
+use futures::StreamExt;
+use gitea_client::Api;
+use gitea_core::error::Result;
+use gitea_core::http::{Accept, ByteStream, Part, Progress, Request};
+use gitea_model::Attachment;
+
+use crate::cmd::support::{self, Emit, size};
+use crate::output::{self, Dest, Term};
+
+// ---------------------------------------------------------------------------------- upload
+
+/// Refuse a path that is missing or a directory, before anything is created.
+///
+/// Callers check every file before their first write: creating a release (or an issue) and
+/// *then* failing on a mistyped path leaves a half-made thing behind for somebody to clean up.
+pub fn check_readable(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| support::usage(format!("cannot attach {}: {e}", path.display())))?;
+    if meta.is_dir() {
+        return Err(support::usage(format!(
+            "{} is a directory; name the files instead (a shell glob such as ./dist/* expands to \
+             them)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The attachment name for `path`: `rename`, else the file's basename.
+pub fn upload_name(path: &Path, rename: Option<&str>) -> Result<String> {
+    match rename {
+        Some(name) => Ok(name.to_owned()),
+        None => path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| {
+            support::usage(format!(
+                "{} has no file name to use as the attachment name",
+                path.display()
+            ))
+        }),
+    }
+}
+
+/// Upload one file as `name`, streaming it from disk, with a progress bar on a terminal.
+///
+/// `send` makes the request: it gets the multipart [`Part`] (form field `attachment`, the field
+/// every Gitea attachment route reads) and the [`Progress`] that drives the bar, and picks the
+/// route — `create_release_attachment`, `create_issue_attachment`, and so on. Its error is
+/// returned untouched (see the module docs).
+pub async fn upload<T, F, Fut>(term: &Term, path: &Path, name: &str, send: F) -> Result<T>
+where
+    F: FnOnce(Part, Progress) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let bar = ProgressBar::for_transfer(term, name, std::fs::metadata(path).ok().map(|m| m.len()));
+    let part = Part::file("attachment", path.to_path_buf()).with_filename(name.to_owned());
+    let result = send(part, bar.hook()).await;
+    bar.finish();
+    result
+}
+
+// -------------------------------------------------------------------------------- progress
+
+/// An `indicatif` bar on a terminal, and nothing at all otherwise.
+///
+/// A progress bar drawn into a pipe becomes thousands of carriage-return-separated lines in a CI
+/// log, so this is a no-op unless stdout is a terminal. It also draws to **stderr**, so
+/// `gea release upload … --json` stays parseable while the bar is running.
+pub struct ProgressBar(Option<indicatif::ProgressBar>);
+
+impl ProgressBar {
+    /// A bar for transferring `name`; a spinner when the length is unknown.
+    pub fn for_transfer(term: &Term, name: &str, total: Option<u64>) -> Self {
+        if !term.tty {
+            return Self(None);
+        }
+        let bar = match total {
+            Some(n) => indicatif::ProgressBar::new(n),
+            // An unknown length (a stream) gets a spinner rather than a bar that never fills.
+            None => indicatif::ProgressBar::new_spinner(),
+        };
+        bar.set_style(
+            indicatif::ProgressStyle::with_template(
+                "{msg} {bar:30} {bytes}/{total_bytes} {bytes_per_sec}",
+            )
+            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
+        );
+        bar.set_message(name.to_owned());
+        Self(Some(bar))
+    }
+
+    /// A [`Progress`] that drives the bar. Safe to hand to the client either way: with no bar
+    /// the callback is absent and the client's counter is the only cost.
+    pub fn hook(&self) -> Progress {
+        match &self.0 {
+            None => Progress::new(),
+            Some(bar) => {
+                let bar = bar.clone();
+                Progress::new().with_callback(move |sent, total| {
+                    if let Some(t) = total {
+                        bar.set_length(t);
+                    }
+                    bar.set_position(sent);
+                })
+            }
+        }
+    }
+
+    /// Move the bar to `sent` bytes, and set its length when it is known.
+    pub fn set(&self, sent: u64, total: Option<u64>) {
+        if let Some(bar) = &self.0 {
+            if let Some(t) = total {
+                bar.set_length(t);
+            }
+            bar.set_position(sent);
+        }
+    }
+
+    /// Clear the bar from the terminal.
+    pub fn finish(&self) {
+        if let Some(bar) = &self.0 {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------- download
+
+/// What to do about a file that is already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    /// Stop with a usage error naming both ways out. The default.
+    Refuse,
+    /// Overwrite it (`--clobber`).
+    Clobber,
+    /// Leave it alone and go on to the next file (`--skip-existing`).
+    Skip,
+}
+
+/// The download flags every attachment download shares.
+#[derive(Debug, Default, ClapArgs)]
+pub struct SaveArgs {
+    /// Directory to write into. Created if missing
+    #[arg(short = 'D', long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// Write to this file; '-' is stdout. Only with a single file
+    #[arg(short = 'O', value_name = "FILE")]
+    pub output: Option<String>,
+
+    /// Overwrite files that already exist
+    #[arg(long, conflicts_with = "skip_existing")]
+    pub clobber: bool,
+
+    /// Leave files that already exist alone
+    #[arg(long)]
+    pub skip_existing: bool,
+}
+
+impl SaveArgs {
+    /// `--clobber` and `--skip-existing` as one value (clap refuses both at once).
+    pub fn existing(&self) -> Existing {
+        match (self.clobber, self.skip_existing) {
+            (true, _) => Existing::Clobber,
+            (false, true) => Existing::Skip,
+            (false, false) => Existing::Refuse,
+        }
+    }
+
+    /// Where one file goes: `-O` wins, then `-D`, then the working directory.
+    ///
+    /// The server chose `name`, so it must not be able to choose the *directory*: an attachment
+    /// called `../../.ssh/authorized_keys` keeps only its last segment.
+    pub fn destination(&self, name: &str) -> Result<Dest> {
+        if let Some(out) = &self.output {
+            return Ok(if out == "-" { Dest::Stdout } else { Dest::File(PathBuf::from(out)) });
+        }
+        let dir = self.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        // Created up front so that a whole multi-file download does not fail on the second file.
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| support::usage(format!("-D/--dir {}: {e}", dir.display())))?;
+        let base = Path::new(name).file_name().ok_or_else(|| {
+            support::usage(format!("the attachment name {name:?} is not a usable file name"))
+        })?;
+        Ok(Dest::File(dir.join(base)))
+    }
+
+    /// `-O` names one file, so it cannot take `count` of them.
+    pub fn check_count(&self, holder: &Holder<'_>, count: usize) -> Result<()> {
+        if self.output.is_some() && count > 1 {
+            return Err(support::usage(format!(
+                "-O writes one file, and {count} {}s matched; use -D/--dir, or narrow -p/--pattern",
+                holder.noun
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether to write `dest`, applying [`SaveArgs::existing`]: `false` means it was skipped
+    /// (and a note says so).
+    pub fn proceed(&self, term: &Term, dest: &Dest) -> Result<bool> {
+        let Dest::File(path) = dest else { return Ok(true) };
+        if !path.exists() {
+            return Ok(true);
+        }
+        match self.existing() {
+            Existing::Clobber => Ok(true),
+            Existing::Skip => {
+                support::note(term, &format!("{} exists; skipping", path.display()));
+                Ok(false)
+            }
+            Existing::Refuse => Err(support::usage(format!(
+                "{} already exists; pass --clobber to overwrite it or --skip-existing to leave \
+                 it alone",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// What a set of attachments belongs to, for messages: `asset` of `v1.0.0`, `attachment` of
+/// `#12`.
+#[derive(Debug, Clone, Copy)]
+pub struct Holder<'a> {
+    /// What one attachment is called here: `asset`, `attachment`.
+    pub noun: &'static str,
+    /// What they are attached to, as the user named it.
+    pub name: &'a str,
+}
+
+impl Holder<'_> {
+    /// "`v1.0.0` has no asset called `x`; it has: a, b", a usage error.
+    pub fn unknown(&self, items: &[Attachment], name: &str) -> gitea_core::Error {
+        support::usage(format!(
+            "{} has no {} called {name:?}; it has: {}",
+            self.name,
+            self.noun,
+            listing(items)
+        ))
+    }
+}
+
+/// The attachments `names` and `patterns` pick: every one when both are empty (possibly none),
+/// else each exact name plus everything a glob matches, in the server's order.
+///
+/// An exact name that is not there, or patterns that match nothing, are usage errors listing
+/// what exists, because the exit code is what a script checks.
+pub fn select<'a>(
+    holder: &Holder<'_>,
+    items: &'a [Attachment],
+    names: &[String],
+    patterns: &[String],
+) -> Result<Vec<&'a Attachment>> {
+    if names.is_empty() && patterns.is_empty() {
+        return Ok(items.iter().collect());
+    }
+    if let Some(missing) = names.iter().find(|n| !items.iter().any(|a| &a.name == *n)) {
+        return Err(holder.unknown(items, missing));
+    }
+    let globbed = |a: &&Attachment| patterns.iter().any(|p| glob_match(p, &a.name));
+    if !patterns.is_empty() && !items.iter().any(|a| globbed(&a)) {
+        return Err(support::usage(format!(
+            "no {} of {} matches {}; it has: {}",
+            holder.noun,
+            holder.name,
+            patterns.join(", "),
+            listing(items)
+        )));
+    }
+    Ok(items.iter().filter(|a| names.contains(&a.name) || globbed(a)).collect())
+}
+
+/// The names of `items`, sorted, or `none`.
+fn listing(items: &[Attachment]) -> String {
+    let mut names: Vec<&str> = items.iter().map(|a| a.name.as_str()).collect();
+    names.sort_unstable();
+    if names.is_empty() { "none".to_owned() } else { names.join(", ") }
+}
+
+/// `*` and `?` globbing on a single attachment name.
+///
+/// Hand-written because `-p '*.tar.gz'` is the whole use case and a glob crate would be a new
+/// dependency for eleven lines. There is no `/` to be special about: a name is one segment, so
+/// `*` may match anything including dots.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    // Classic two-pointer wildcard match: `star`/`mark` remember where to resume after a `*`,
+    // which keeps it linear instead of exponential on patterns like `*a*a*a*`.
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// GET an absolute URL under the instance's **web** root rather than its API root, with the API
+/// client's credentials; any other URL is refused.
+///
+/// `Client` builds every URL as `api_base + path`, and `api_base` is exactly
+/// `web_base + "/api/v1"`, so the path is prefixed with `/../..` to climb back out: URL parsing
+/// removes dot segments (RFC 3986 §5.2.4), and
+/// `https://host/api/v1/../../owner/repo/releases/download/v1/x.tgz` is sent as
+/// `https://host/owner/repo/releases/download/v1/x.tgz` — with the same credentials, retry policy
+/// and error classification as every other request, which is the reason not to reach for a bare
+/// HTTP client here.
+///
+/// **This is a workaround.** `gitea-core` should grow a `Client::web_bytes(&str)`.
+///
+/// A URL that is not under the web root is refused rather than followed. Gitea supports
+/// *external* attachments whose URL points anywhere, and following one would make the server able
+/// to aim an authenticated client at a host of its choosing.
+pub async fn web_get(api: &Api, url: &str) -> Result<(String, ByteStream)> {
+    let base = api.client().web_base();
+    let rest = url.strip_prefix(base).ok_or_else(|| {
+        support::usage(format!(
+            "{url} is outside {base}. Download this external attachment separately; gea will not send your token to another host."
+        ))
+    })?;
+    let rest = if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
+    let req = Request::get(format!("/../..{rest}")).accept(Accept::Any);
+    let (mime, body) = api.client().bytes(req).await?;
+    Ok((mime.as_str().to_owned(), body))
+}
+
+/// Copy a byte stream to its destination, refusing to put binary on a terminal, and return the
+/// number of bytes written.
+///
+/// The guard runs **before the first byte is written**: a few kilobytes of a tarball interpreted
+/// as terminal input can leave a session needing `reset`. `force` (the global `--force`)
+/// overrides it, and a pipe or a file never triggers it.
+pub async fn write_stream(
+    mime: &str,
+    body: &mut ByteStream,
+    dest: &Dest,
+    term: &Term,
+    force: bool,
+    bar: &ProgressBar,
+) -> Result<u64> {
+    output::guard_binary(mime, term, dest, force)?;
+    let mut sink = output::open_dest(dest)?;
+    let mut total = 0u64;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        total += chunk.len() as u64;
+        sink.write_all(&chunk)?;
+        bar.set(total, None);
+    }
+    sink.flush()?;
+    Ok(total)
+}
+
+/// Where a download is written, and how the run reports it.
+pub struct Sink<'a> {
+    /// The command's output: "Downloaded …" lines go here.
+    pub emit: &'a mut Emit,
+    /// The terminal, for the progress bar, the binary guard and notes.
+    pub term: &'a Term,
+    /// The global `--force`: write binary to a terminal anyway.
+    pub force: bool,
+}
+
+impl Sink<'_> {
+    /// Fetch `url` (under the web root, see [`web_get`]) and save it to `dest`, reporting it.
+    /// `size` sizes the progress bar.
+    pub async fn fetch(
+        &mut self,
+        api: &Api,
+        url: &str,
+        dest: &Dest,
+        name: &str,
+        size: Option<u64>,
+    ) -> Result<u64> {
+        let (mime, mut body) = web_get(api, url).await?;
+        self.save(&mime, &mut body, dest, name, size).await
+    }
+
+    /// Save a body already fetched — an archive from an API route — to `dest`, reporting it.
+    pub async fn save(
+        &mut self,
+        mime: &str,
+        body: &mut ByteStream,
+        dest: &Dest,
+        name: &str,
+        size: Option<u64>,
+    ) -> Result<u64> {
+        let bar = ProgressBar::for_transfer(self.term, name, size);
+        let written = write_stream(mime, body, dest, self.term, self.force, &bar).await;
+        bar.finish();
+        let written = written?;
+        self.report(dest, name, written)?;
+        Ok(written)
+    }
+
+    fn report(&mut self, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
+        let size = size::human(i64::try_from(bytes).unwrap_or(i64::MAX));
+        match dest {
+            // Nothing on stdout: the bytes *are* the output, and a "wrote N bytes" line would be
+            // appended to the file the user is piping into.
+            Dest::Stdout => {
+                support::note(self.term, &format!("wrote {size} of {name} to stdout"));
+                Ok(())
+            }
+            // Under machine output there is no document to give, so nothing at all.
+            Dest::File(_) if self.emit.machine() => Ok(()),
+            Dest::File(path) => {
+                self.emit.text(&format!("Downloaded {} ({size})\n", path.display()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitea_core::http::{Auth, Client, FakeTransport};
+    use std::sync::Arc;
+
+    fn attachment(name: &str) -> Attachment {
+        serde_json::from_value(serde_json::json!({"id": 1, "name": name})).unwrap()
+    }
+
+    const RELEASE: Holder<'static> = Holder { noun: "asset", name: "v1.0.0" };
+
+    #[test]
+    fn globs_match_the_way_a_shell_would() {
+        assert!(glob_match("*.tar.gz", "gea-x86_64.tar.gz"));
+        assert!(glob_match("gea-*", "gea-x86_64.tar.gz"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("checksums.???", "checksums.txt"));
+        assert!(!glob_match("*.deb", "gea.tar.gz"));
+        // The pathological pattern that makes a naive recursive matcher hang.
+        assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
+    }
+
+    /// Bug this prevents: a server-chosen name escaping `-D/--dir`. `browser_download_url` and
+    /// the name beside it are both server data.
+    #[test]
+    fn an_asset_name_cannot_escape_the_download_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = SaveArgs { dir: Some(dir.path().to_path_buf()), ..SaveArgs::default() };
+        let dest = save.destination("../../etc/passwd").unwrap();
+        assert_eq!(dest, Dest::File(dir.path().join("passwd")));
+    }
+
+    #[test]
+    fn dash_means_stdout() {
+        let save = SaveArgs { output: Some("-".to_owned()), ..SaveArgs::default() };
+        assert_eq!(save.destination("x.tgz").unwrap(), Dest::Stdout);
+    }
+
+    #[test]
+    fn clobber_and_skip_existing_are_one_choice() {
+        let mut save = SaveArgs::default();
+        assert_eq!(save.existing(), Existing::Refuse);
+        save.skip_existing = true;
+        assert_eq!(save.existing(), Existing::Skip);
+        save = SaveArgs { clobber: true, ..SaveArgs::default() };
+        assert_eq!(save.existing(), Existing::Clobber);
+    }
+
+    #[test]
+    fn an_existing_file_is_refused_skipped_or_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        std::fs::write(&path, "old").unwrap();
+        let dest = Dest::File(path);
+        let term = Term::piped();
+
+        let e = SaveArgs::default().proceed(&term, &dest).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--clobber"), "{e}");
+        let skip = SaveArgs { skip_existing: true, ..SaveArgs::default() };
+        assert!(!skip.proceed(&term, &dest).unwrap());
+        let clobber = SaveArgs { clobber: true, ..SaveArgs::default() };
+        assert!(clobber.proceed(&term, &dest).unwrap());
+        assert!(SaveArgs::default().proceed(&term, &Dest::Stdout).unwrap());
+    }
+
+    #[test]
+    fn dash_o_takes_one_file() {
+        let save = SaveArgs { output: Some("x".to_owned()), ..SaveArgs::default() };
+        assert!(save.check_count(&RELEASE, 1).is_ok());
+        let e = save.check_count(&RELEASE, 2).unwrap_err();
+        assert!(e.to_string().starts_with("-O writes one file, and 2 assets matched"), "{e}");
+        assert!(SaveArgs::default().check_count(&RELEASE, 2).is_ok());
+    }
+
+    #[test]
+    fn select_takes_names_and_globs_and_lists_what_exists_on_a_miss() {
+        let items = [attachment("a.tar.gz"), attachment("b.zip"), attachment("checksums.txt")];
+        let names = |v: Vec<&Attachment>| v.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+
+        assert_eq!(select(&RELEASE, &items, &[], &[]).unwrap().len(), 3);
+        let picked = select(&RELEASE, &items, &["b.zip".to_owned()], &["*.txt".to_owned()]);
+        assert_eq!(names(picked.unwrap()), ["b.zip", "checksums.txt"]);
+
+        let e = select(&RELEASE, &items, &[], &["*.deb".to_owned()]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "no asset of v1.0.0 matches *.deb; it has: a.tar.gz, b.zip, checksums.txt"
+        );
+        let e = select(&RELEASE, &items, &["c.zip".to_owned()], &[]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "v1.0.0 has no asset called \"c.zip\"; it has: a.tar.gz, b.zip, checksums.txt"
+        );
+        let e = select(&RELEASE, &[], &["c.zip".to_owned()], &[]).unwrap_err();
+        assert!(e.to_string().ends_with("it has: none"), "{e}");
+    }
+
+    #[test]
+    fn an_upload_is_named_after_the_file_unless_renamed() {
+        let path = Path::new("/tmp/dist/gea.tar.gz");
+        assert_eq!(upload_name(path, None).unwrap(), "gea.tar.gz");
+        assert_eq!(upload_name(path, Some("x.tgz")).unwrap(), "x.tgz");
+        assert_eq!(upload_name(Path::new("/"), None).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn a_directory_or_a_missing_file_cannot_be_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = check_readable(dir.path()).unwrap_err();
+        assert!(e.to_string().contains("is a directory"), "{e}");
+        let e = check_readable(&dir.path().join("missing")).unwrap_err();
+        assert!(e.to_string().starts_with("cannot attach "), "{e}");
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(check_readable(&file).is_ok());
+    }
+
+    /// Bug this prevents: following an *external* attachment URL with the user's token attached.
+    /// Gitea lets an attachment point at any host, so the URL is server-controlled data.
+    #[tokio::test]
+    async fn an_external_attachment_url_is_refused() {
+        let fake = Arc::new(FakeTransport::new());
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(fake.clone())
+            .build()
+            .unwrap();
+        let api = Api::new(client);
+        // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
+        let e = match web_get(&api, "https://evil.example.net/x.tar.gz").await {
+            Err(e) => e,
+            Ok(_) => panic!("an off-instance URL must be refused"),
+        };
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("external attachment"), "{e}");
+        assert_eq!(fake.call_count(), 0, "not one byte is sent anywhere");
+    }
+}
