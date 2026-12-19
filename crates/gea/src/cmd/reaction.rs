@@ -138,7 +138,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                         table.row([
                             r.content.clone(),
                             r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                            r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                            support::render::rfc3339(r.created_at.as_ref()),
                         ]);
                     }
                 })
@@ -352,7 +352,7 @@ mod tests {
                             table.row([
                                 r.content.clone(),
                                 r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                                r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                                support::render::rfc3339(r.created_at.as_ref()),
                             ]);
                         }
                     },

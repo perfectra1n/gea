@@ -37,6 +37,7 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
 use crate::args::{YesArg, duration};
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
@@ -198,7 +199,7 @@ pub(crate) fn fill_list(t: &mut Table, mirrors: &[PushMirror]) {
             support::render::dash(&m.remote_name),
             support::render::dash(&m.remote_address),
             support::render::dash(&m.interval),
-            if m.sync_on_commit { "yes".to_owned() } else { "no".to_owned() },
+            support::render::yes_no(m.sync_on_commit, YesNo::YesNo).to_owned(),
             support::render::when(m.last_update),
             support::render::dash(&first_line(&m.last_error)),
         ]);
@@ -417,7 +418,11 @@ pub(crate) fn render_status(
         let _ = writeln!(o, "  {}", support::render::dash(&m.remote_name));
         let _ = writeln!(o, "    to        {}", support::render::dash(&m.remote_address));
         let _ = writeln!(o, "    interval  {}", support::render::dash(&m.interval));
-        let _ = writeln!(o, "    on commit {}", if m.sync_on_commit { "yes" } else { "no" });
+        let _ = writeln!(
+            o,
+            "    on commit {}",
+            support::render::yes_no(m.sync_on_commit, YesNo::YesNo)
+        );
         let _ = writeln!(o, "    last sync {}", support::render::when(m.last_update));
         if !m.last_error.trim().is_empty() {
             let _ = writeln!(o, "    error     {}", first_line(&m.last_error));

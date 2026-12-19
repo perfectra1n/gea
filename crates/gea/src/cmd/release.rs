@@ -38,6 +38,7 @@ use crate::cmd::issue::shared::{self, Cx, ReleasePatch};
 use crate::cmd::support;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::{self, Dest, Table, Term};
 use crate::runtime::Runtime;
@@ -347,7 +348,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
                 r.name.clone(),
                 kind(r).to_owned(),
                 r.assets.len().to_string(),
-                shared::timeago(r.published_at),
+                support::render::ago(r.published_at.as_ref(), Blank::EmDash),
             ]);
         }
         table.banner(support::banner(releases.len(), total, &noun));
@@ -511,14 +512,14 @@ fn view_text(term: &Term, release: &Release) -> String {
         facts.push(format!("published by {}", author.login));
     }
     if release.published_at.is_some_and(|t| !t.is_unset()) {
-        facts.push(shared::timeago(release.published_at));
+        facts.push(support::render::ago(release.published_at.as_ref(), Blank::EmDash));
     }
     text.push_str(&format!("{}\n", facts.join(" • ")));
     text.push('\n');
     if release.body.trim().is_empty() {
         text.push_str("No release notes.\n");
     } else {
-        text.push_str(&shared::markdown(term, &release.body));
+        text.push_str(&support::render::markdown(term, &release.body));
     }
 
     if !release.assets.is_empty() {

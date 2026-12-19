@@ -16,9 +16,10 @@ use gitea_core::error::Result;
 use gitea_model::{Issue, Milestone};
 
 use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
-use crate::cmd::issue::shared::{self, Cx, MilestonePatch, label_chip, timeago};
+use crate::cmd::issue::shared::{self, Cx, MilestonePatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -198,8 +199,8 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
                 m.state.to_string(),
                 m.open_issues.to_string(),
                 m.closed_issues.to_string(),
-                shared::date(m.due_on),
-                timeago(m.updated_at),
+                support::render::date(m.due_on.as_ref(), Blank::EmDash),
+                support::render::ago(m.updated_at.as_ref(), Blank::EmDash),
             ]);
         }
         table.banner(support::banner(milestones.len(), total, &noun));
@@ -312,8 +313,13 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
                 format!("#{}", issue.number),
                 issue.state.to_string(),
                 issue.title.clone(),
-                issue.labels.iter().map(|l| label_chip(&term, l)).collect::<Vec<_>>().join(", "),
-                timeago(issue.updated_at),
+                issue
+                    .labels
+                    .iter()
+                    .map(|l| support::render::label_chip(&term, l))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
             ]);
         }
         // The milestone's own counters, which is the number people are after: "2 of 5 done".
@@ -322,7 +328,7 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
             milestone.title,
             milestone.open_issues,
             milestone.closed_issues,
-            shared::date(milestone.due_on)
+            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
         ));
     })
 }
@@ -335,7 +341,7 @@ fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
             "{verb} milestone {:?} ({}, due {})\n",
             milestone.title,
             milestone.state,
-            shared::date(milestone.due_on)
+            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
         )
     })
 }

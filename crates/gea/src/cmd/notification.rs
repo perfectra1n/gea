@@ -27,6 +27,7 @@ use gitea_model::NotificationThread;
 
 use crate::args::ThreadState;
 use crate::cmd::support;
+use crate::cmd::support::render::Blank;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -152,7 +153,7 @@ async fn list(
                     n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
                     n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default(),
                     n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-                    support::ago(n.updated_at.as_ref()),
+                    support::render::ago(n.updated_at.as_ref(), Blank::Empty),
                 ]);
             }
         },
