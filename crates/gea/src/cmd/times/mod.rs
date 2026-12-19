@@ -24,7 +24,7 @@
 //!   never returns.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::Timestamp;
@@ -372,11 +372,8 @@ pub(crate) async fn collect(
             before,
             ..Default::default()
         };
-        let mut stream = api.user().current_tracked_times(&query).take(take);
-        let mut out = Vec::new();
-        while let Some(item) = stream.next().await {
-            out.push(item?);
-        }
+        let mut out: Vec<TrackedTime> =
+            api.user().current_tracked_times(&query).take(take).try_collect().await?;
         // `/user/times` has no `user` parameter — it is inherently yours — so `--user` there can
         // only be a filter applied after the fact.
         retain_user(&mut out, user);
@@ -386,8 +383,8 @@ pub(crate) async fn collect(
     let slug = scope.slug.clone().ok_or_else(|| {
         support::usage("tracked time in one repository needs a repository; pass -R owner/name")
     })?;
-    let mut out = Vec::new();
-    match scope.issue {
+    let explain = |e| explain_not_found(e, &slug.to_string());
+    let out = match scope.issue {
         Some(index) => {
             let query = gitea_client::query::IssueTrackedTimesQuery {
                 since,
@@ -395,11 +392,12 @@ pub(crate) async fn collect(
                 user: user.map(str::to_owned),
                 ..Default::default()
             };
-            let mut stream =
-                api.issue().tracked_times(&slug.owner, &slug.name, index.get(), &query).take(take);
-            while let Some(item) = stream.next().await {
-                out.push(item.map_err(|e| explain_not_found(e, &slug.to_string()))?);
-            }
+            api.issue()
+                .tracked_times(&slug.owner, &slug.name, index.get(), &query)
+                .take(take)
+                .try_collect()
+                .await
+                .map_err(explain)?
         }
         None => {
             let query = gitea_client::query::RepoTrackedTimesQuery {
@@ -408,12 +406,14 @@ pub(crate) async fn collect(
                 user: user.map(str::to_owned),
                 ..Default::default()
             };
-            let mut stream = api.repo().tracked_times(&slug.owner, &slug.name, &query).take(take);
-            while let Some(item) = stream.next().await {
-                out.push(item.map_err(|e| explain_not_found(e, &slug.to_string()))?);
-            }
+            api.repo()
+                .tracked_times(&slug.owner, &slug.name, &query)
+                .take(take)
+                .try_collect()
+                .await
+                .map_err(explain)?
         }
-    }
+    };
     Ok(out)
 }
 

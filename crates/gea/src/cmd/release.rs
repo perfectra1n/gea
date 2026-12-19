@@ -316,27 +316,19 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if let Some(v) = a.prerelease {
         query = query.with_pre_release(v);
     }
-    let window = support::Window::new(a.limit, globals);
-    let mut stream =
-        std::pin::pin!(window.apply(cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query)));
-
-    let mut releases: Vec<Release> = Vec::new();
-    while let Some(item) = stream.next().await {
-        releases.push(item?);
-    }
+    // Scoped so the borrow of `cx.api` ends before the table is written.
+    let support::Fetched { items: releases, total, window } = {
+        let (owner, name) = (cx.owner()?, cx.name()?);
+        let ops = cx.api.repo();
+        support::fetch(globals, a.limit, ops.list_releases(owner, name, &query), |p| {
+            ops.list_releases_page(owner, name, &query, p)
+        })
+        .await?
+    };
 
     if cx.emit.machine() {
         return cx.emit.json(&releases);
     }
-    // What the capped stream could not say — see `support::total_if_truncated`.
-    let total = {
-        let (owner, name) = (cx.owner()?, cx.name()?);
-        let ops = cx.api.repo();
-        support::total_if_truncated(releases.len(), window, |p| {
-            ops.list_releases_page(owner, name, &query, p)
-        })
-        .await
-    };
     let repo = cx.repo()?.clone();
     if releases.is_empty() {
         let otherwise = format!("no releases in {repo}");
