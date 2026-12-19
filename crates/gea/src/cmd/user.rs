@@ -355,17 +355,22 @@ async fn ssh_list(
     };
 
     emit.list_value(support::to_value(&keys)?, keys.len(), Shown::truncated("SSH keys"), |t| {
-        t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
-        for k in &keys {
-            t.row([
-                k.id.to_string(),
-                k.title.clone(),
-                key_type(&k.key),
-                k.fingerprint.clone(),
-                support::render::ago(k.created_at.as_ref(), Blank::Empty),
-            ]);
-        }
+        ssh_key_table(t, &keys);
     })
+}
+
+/// The SSH key listing, shared with `admin user key list`.
+pub(crate) fn ssh_key_table(t: &mut crate::output::Table, keys: &[PublicKey]) {
+    t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
+    for k in keys {
+        t.row([
+            k.id.to_string(),
+            k.title.clone(),
+            key_type(&k.key),
+            k.fingerprint.clone(),
+            support::render::ago(k.created_at.as_ref(), Blank::Empty),
+        ]);
+    }
 }
 
 async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) -> Result<()> {
@@ -388,7 +393,7 @@ async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) ->
 /// An OpenSSH public key is `<type> <base64> [comment]`, and the comment is almost always
 /// `user@host` — a better label than anything a tool could invent, and the one the web UI shows
 /// when you paste the same key. Only when there is no comment does this fall back.
-fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> {
+pub(crate) fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> {
     let key = material.trim();
     if key.is_empty() {
         return Err(support::usage(
