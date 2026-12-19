@@ -316,3 +316,30 @@ fn backport_cherry_picks_onto_release_branches() {
     let message = commit["commit"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("(cherry picked from commit"), "{message:?}");
 }
+
+/// `pr pin` and `pr unpin` go through the issue routes on the pull request's number; `pr delete`
+/// checks every target first, so a typo among them deletes nothing.
+#[test]
+fn pin_unpin_and_delete_a_pull_request() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr pin", "pr unpin", "pr delete"],
+        hits: ["pinIssue", "unpinIssue", "issueDelete"]
+    );
+    let repo = TestRepo::create_initialized(inst, "prpin");
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let index = open_pull_request(&repo, &dir.path().join("clone"), "feature", "f.txt");
+    let n = index.to_string();
+
+    inst.gea(["pr", "pin", &n, "-R", &repo.slug()]).assert_ok("gea pr pin");
+    assert!(pull(&repo, index)["pin_order"].as_i64().unwrap_or(0) > 0, "pinned");
+    inst.gea(["pr", "pin", &n, "-R", &repo.slug()]).assert_ok("pinning twice is a no-op");
+    inst.gea(["pr", "unpin", &n, "-R", &repo.slug()]).assert_ok("gea pr unpin");
+    assert_eq!(pull(&repo, index)["pin_order"].as_i64(), Some(0), "unpinned");
+
+    inst.gea(["pr", "delete", &n, "99999", "-R", &repo.slug(), "--yes"])
+        .assert_code(1, "one missing target among two");
+    assert_eq!(repo.api("GET", &format!("pulls/{index}"), None).0, 200, "nothing deleted");
+    inst.gea(["pr", "delete", &n, "-R", &repo.slug(), "--yes"]).assert_ok("gea pr delete");
+    assert_eq!(repo.api("GET", &format!("pulls/{index}"), None).0, 404, "deleted");
+}
