@@ -1,37 +1,163 @@
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
-  // The shared home-operations preset supplies the whole policy: config:recommended,
-  // GitHub Action digest pinning, semantic commits and type/* labels, the dependency
-  // dashboard, and lockfile maintenance. It is referenced as `github>` rather than
-  // `local>` because this repo lives outside the home-operations org — `local>` means
-  // "the platform this repo is on", so it would resolve here too, but naming the
-  // platform states the cross-org dependency instead of leaving it to be inferred.
-  // Renovate runs as the cloud-hosted Mend app, so there is no workflow in this repo.
-  // The app finds this file on its own and skips onboarding because it already exists.
-  extends: ["github>home-operations/renovate-config"],
+  // The shared home-operations preset supplies the base: config:recommended, GitHub
+  // Action digest pinning, branch automerge, and the dependency dashboard. Commit
+  // types, lock file maintenance and every automerge rule are set below.
+  //
+  // It is referenced as `github>` rather than `local>` because this repo lives
+  // outside the home-operations org. `local>` means "the platform this repo is on",
+  // so it would resolve here too, but naming the platform states the cross-org
+  // dependency instead of leaving it to be inferred. (This line used to name
+  // `home-operations/renovate-config`, which does not exist; the preset repo is
+  // `renovate-presets`.)
+  //
+  // Pinned to a release tag, so new preset releases reach this repo as a reviewed
+  // Renovate PR. A tag can still be moved upstream, and a moved tag applies on the
+  // next run unreviewed; this trusts the preset's maintainers not to do that (a
+  // commit SHA would close the gap, but Renovate cannot propose updates to one).
+  // The rules that keep automerge behind CI are restated last for that reason.
+  //
+  // Renovate runs from .github/workflows/renovate.yaml on a schedule, with a token in
+  // the RENOVATE_TOKEN secret; see that file for why it is not the hosted Mend app.
+  extends: ["github>home-operations/renovate-presets#12.0.0"],
 
-  customManagers: [
-    {
-      // rust-toolchain.toml has no native Renovate manager, and `.mise/config.toml`
-      // does. Without this, Renovate would bump the mise pin alone and leave
-      // rust-toolchain.toml behind — which is exactly the mismatch .mise/config.toml
-      // warns about ("Bump both together — a mismatch is silent, because rustup
-      // honours the toolchain file and mise honours this one"). Adding Renovate
-      // without this rule would manufacture that bug rather than find it.
-      customType: "regex",
-      managerFilePatterns: ["/^rust-toolchain\\.toml$/"],
-      matchStrings: ["channel = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
-      depNameTemplate: "rust",
-      packageNameTemplate: "rust-lang/rust",
-      datasourceTemplate: "github-releases",
-      extractVersionTemplate: "^(?<version>\\d+\\.\\d+\\.\\d+)$",
-    },
-  ],
+  // The release-please rules below rely on every Renovate commit carrying a type.
+  // Set explicitly rather than left to Renovate's auto-detection, which reads the
+  // last commits on main and could turn conventional commits off.
+  semanticCommits: "enabled",
+
+  // The preset sets `:automergeBranch`, which pushes updates to renovate/* branches
+  // without a PR. ci.yaml runs only on pull requests and pushes to main, so those
+  // branches would never be checked. A PR gets the full CI run, and automerge then
+  // waits for it.
+  automergeType: "pr",
+
+  // Automerge waits for CI, checked by Renovate itself. This repo has no branch
+  // protection, so GitHub's native auto-merge (platformAutomerge) would merge a PR
+  // with no required checks the moment it opened, if the repo setting were ever
+  // turned on. Both are restated in a final rule so a preset change cannot undo them.
+  platformAutomerge: false,
+  ignoreTests: false,
+
+  // Lock file maintenance gets its own branch and schedule in Renovate, so it cannot
+  // join the weekly Cargo groups. It refreshes every transitive crate, shipped ones
+  // included, so it is a releasable fix; monthly rather than weekly, so it does not
+  // cut a patch release every week for transitive churn.
+  lockFileMaintenance: {
+    enabled: true,
+    // Lock file maintenance has no release date, so a release-age wait cannot gate
+    // it: a monthly `cargo update` could pick up a crate published minutes earlier.
+    // It is therefore reviewed by hand (it is left out of the automerge rule below),
+    // and the Cargo release-age rule skips it (see there).
+    schedule: ["on the first day of the month"],
+    automerge: false,
+    semanticCommitType: "fix",
+    semanticCommitScope: "deps",
+  },
+
+  // rust-toolchain.toml has a built-in Renovate manager, which reports the toolchain
+  // as `rust`, the same name mise's pin uses, so the "Rust toolchain" group below
+  // moves both files together. (A custom regex manager used to do this before the
+  // built-in one existed; keeping both would edit the same line twice.)
 
   packageRules: [
+    // How Renovate's commits meet release-please. release-please opens a release for
+    // any visible changelog type, and treats a `!` as a breaking change. The rules
+    // below make only updates that change the shipped binary or image releasable, and
+    // never mark a dependency bump as breaking for gea's own users. Updates that ship
+    // nothing use the `dev` type, which release-please-config.json hides and which no
+    // hand-written commit uses, so a person's `chore` still reaches the changelog.
+    {
+      description: "Updates outside the shipped binary are dev: CI actions, tools, the Renovate runner, this config's preset",
+      matchManagers: ["github-actions", "mise", "custom.regex", "renovate-config"],
+      semanticCommitType: "dev",
+    },
+    {
+      // The compiler and the C toolchain the dist build drives do change the shipped
+      // binary, even though they arrive through mise and the rust-toolchain.toml
+      // manager. Listed after the dev rule so they win.
+      description: "The Rust toolchain and the dist cmake change the shipped binary",
+      matchDepNames: ["rust", "aqua:Kitware/CMake"],
+      semanticCommitType: "fix",
+      semanticCommitScope: "toolchain",
+    },
+    {
+      // The published container image is shipped too (release.yaml pushes it to
+      // GHCR), so a base-image update is a fix to what users run, not a feature.
+      description: "Base-image updates change the shipped container image",
+      matchManagers: ["dockerfile"],
+      semanticCommitType: "fix",
+      semanticCommitScope: "container",
+    },
+    {
+      // Every Cargo update is a fix to the shipped binary, majors included: a
+      // dependency's new major is not a new gea feature.
+      description: "Cargo dependencies change the shipped binary",
+      matchManagers: ["cargo"],
+      semanticCommitType: "fix",
+      semanticCommitScope: "deps",
+      // Crates run build scripts and proc-macros in CI and ship in the binary, and CI
+      // cannot tell a compromised release from a good one. Three days lets yanks and
+      // advisories land before an update can automerge.
+      minimumReleaseAge: "3 days",
+    },
+    {
+      // The rule above also matches Cargo lock file maintenance, which has no release
+      // timestamp. Under the default `timestamp-required` behaviour that would hold a
+      // `renovate/stability-days` check pending forever on the monthly PR.
+      description: "Lock file maintenance has no release age to wait for",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["lockFileMaintenance"],
+      minimumReleaseAge: null,
+    },
+    {
+      description: "Cargo minors and patches: one weekly batch",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "Cargo dependencies",
+      groupSlug: "cargo-deps",
+      // The whole day: the workflow runs every six hours, so that is four chances a
+      // week to open the batch instead of one.
+      schedule: ["on monday"],
+    },
+    {
+      // The preset routes 0.x minors onto a `major-` branch because they can break.
+      // Name that group apart, so its PR is not mistaken for the routine batch.
+      description: "Cargo 0.x minors: a separate weekly batch, reviewed by hand",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor"],
+      matchCurrentVersion: "/^v?0\\./",
+      groupName: "Cargo 0.x minors",
+      groupSlug: "cargo-zerover-minors",
+    },
+    {
+      // Renovate releases several times a day; batching them weekly keeps one review
+      // PR a week instead of several a day.
+      description: "Renovate itself: once a week",
+      matchPackageNames: ["renovatebot/github-action", "ghcr.io/renovatebot/renovate", "renovate"],
+      groupName: "Renovate",
+      groupSlug: "renovate",
+      schedule: ["on monday"],
+    },
+    {
+      // The preset prefixes majors, and 0.x minors, with `!`, which release-please
+      // reads as a breaking change in gea. A dependency's major version says nothing
+      // about gea's own interface. Overridden only where the preset adds the `!`:
+      // setting the prefix also turns off Renovate's lower-casing of the subject.
+      description: "A dependency's breaking change is not gea's (majors)",
+      matchUpdateTypes: ["major"],
+      commitMessagePrefix: "{{semanticCommitType}}({{semanticCommitScope}}):",
+    },
+    {
+      description: "A dependency's breaking change is not gea's (0.x minors)",
+      matchUpdateTypes: ["minor"],
+      matchCurrentVersion: "/^v?0\\./",
+      commitMessagePrefix: "{{semanticCommitType}}({{semanticCommitScope}}):",
+    },
     {
       description: "Auto-merge non-major updates, but only after every CI check passes",
-      matchUpdateTypes: ["minor", "patch", "digest", "lockFileMaintenance"],
+      // Not lockFileMaintenance: see the lockFileMaintenance block at the top.
+      matchUpdateTypes: ["minor", "patch", "digest"],
       automerge: true,
     },
     {
@@ -70,6 +196,84 @@
       groupName: "CI gate tooling",
       groupSlug: "ci-gate-tooling",
       automerge: false,
+    },
+    {
+      // Every workflow's actions run with some credential (release.yaml's release
+      // and GHCR rights, spec-drift.yaml's SPEC_BOT_TOKEN), CI cannot tell a
+      // compromised action from a good one, and Renovate puts an action used in
+      // several workflows on one branch, so no per-workflow rule can hold. Every
+      // action update is therefore reviewed by hand. The 14-day wait is a secondary
+      // filter only: a moved tag's timestamp can be backdated, so it is no defence
+      // on its own. Listed after the general automerge rule so it wins.
+      description: "GitHub Actions: reviewed by hand, and only releases at least 14 days old",
+      matchManagers: ["github-actions"],
+      minimumReleaseAge: "14 days",
+      automerge: false,
+    },
+    {
+      // These crates are used only by tests (gea-itest, dev-dependencies) and codegen
+      // (xtask), so their own updates do not change the shipped binary. Crates shared
+      // with the binary (syn, quote, heck, tempfile, ...) are not listed. A grouped
+      // branch still takes `fix` from any shipped crate in it.
+      description: "Test- and codegen-only crates are development tooling",
+      matchManagers: ["cargo"],
+      matchPackageNames: ["testcontainers", "insta", "assert_cmd", "predicates", "prettyplease"],
+      semanticCommitType: "dev",
+    },
+    {
+      // Actions only the release workflow uses decide how the published image and
+      // release assets are built, so their bumps get a visible changelog entry.
+      // Actions shared with CI stay `dev`: Renovate gives an action one branch across
+      // every workflow, and that branch takes the highest-ranked type of its parts.
+      description: "Release-only actions are a visible build change",
+      matchManagers: ["github-actions"],
+      matchPackageNames: ["docker/build-push-action", "docker/login-action", "docker/metadata-action", "softprops/action-gh-release"],
+      semanticCommitType: "build",
+      semanticCommitScope: "release",
+    },
+    {
+      // The Renovate CLI pin in renovate.yaml is read as the ghcr.io image, and GHCR
+      // gives no release dates, so a release-age wait would never end and the CLI
+      // would never update. Its updates are reviewed by hand (below) instead.
+      // That makes the reviewer the only release-age gate, so the PR says so.
+      description: "The Renovate CLI image has no release dates to wait on",
+      matchPackageNames: ["ghcr.io/renovatebot/renovate"],
+      minimumReleaseAgeBehaviour: "timestamp-optional",
+      prBodyNotes: [
+        "GHCR gives no release dates, so Renovate could not hold this update back. Before merging, check on https://github.com/renovatebot/renovate/releases that this version is at least 14 days old, the wait every action update gets.",
+      ],
+    },
+    {
+      // The shared preset decides automerge and commit types for everything else, so
+      // a change to it is a policy change: reviewed, never merged on green alone.
+      // Listed last so it overrides the general automerge rule above.
+      description: "Bumps of the shared preset are reviewed by hand",
+      matchManagers: ["renovate-config"],
+      automerge: false,
+    },
+    {
+      // Renovate runs with the write-scoped RENOVATE_TOKEN and CI never exercises it,
+      // so a person reviews every new version before it runs. Last for the same reason.
+      description: "Renovate itself is reviewed by hand",
+      matchPackageNames: ["renovatebot/github-action", "ghcr.io/renovatebot/renovate", "renovate"],
+      automerge: false,
+    },
+    {
+      // Restates the top-level gates last, over anything a preset rule sets, so a
+      // moved preset tag cannot make automerge skip CI.
+      description: "Automerge always waits for CI",
+      matchPackageNames: ["*"],
+      ignoreTests: false,
+      platformAutomerge: false,
+    },
+    {
+      // Lock file maintenance has no package name, so the rule above never matches it.
+      // It also has no release-age gate, so it is never automerged at all.
+      description: "Lock file maintenance is never automerged",
+      matchUpdateTypes: ["lockFileMaintenance"],
+      automerge: false,
+      ignoreTests: false,
+      platformAutomerge: false,
     },
   ],
 }

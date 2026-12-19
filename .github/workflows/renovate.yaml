@@ -1,0 +1,105 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Renovate
+
+# Renovate runs here, on a schedule, rather than as the hosted Mend app: the app
+# was never installed for this repository, so the config in .renovaterc.json5
+# sat unused. Running it in Actions keeps the whole setup in the repository,
+# where it can be read and changed in review.
+#
+# It needs a token in the RENOVATE_TOKEN secret, not the workflow's own
+# GITHUB_TOKEN, for two reasons:
+#   * pull requests opened with GITHUB_TOKEN do not trigger other workflows, so
+#     CI would never run on Renovate's PRs;
+#   * the preset pins GitHub Actions by digest, and changing files under
+#     .github/workflows needs the `workflows` permission GITHUB_TOKEN lacks.
+# A fine-grained personal access token scoped to this repository needs:
+#   read and write: Contents, Pull requests, Issues, Workflows, Commit statuses
+#   read:           Metadata (always required), Checks (to see whether CI passed
+#                   before automerging), Dependabot alerts (vulnerability updates)
+# Without Commit statuses, setting the renovate/* status checks fails with 403
+# and Renovate aborts the whole run. Without Checks, a private repo's CI results
+# are invisible to Renovate and nothing ever automerges.
+#
+# Renovate acts only when this workflow runs. Ticking a box on the Dependency
+# Dashboard or a Renovate PR (rebase, retry, approve) takes effect on the next
+# scheduled run; dispatch the workflow by hand to act on it at once. (Triggering
+# on those edits would loop: Renovate's own dashboard update is an edit too.)
+
+on:
+  schedule:
+    # Every six hours, off the hour, so the run does not queue behind every
+    # other scheduled job on GitHub's busiest minute.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Look up updates without opening or changing anything"
+        type: boolean
+        default: false
+      log-level:
+        description: "Renovate log level"
+        type: choice
+        default: info
+        options: [info, debug]
+  push:
+    branches:
+      - main
+    # Only the config: a run triggered by this file changing would follow every
+    # Renovate self-update straight back into another run.
+    paths:
+      - .renovaterc.json5
+
+# One run at a time: two overlapping runs would race on the same branches. GitHub
+# keeps only one pending run per group, so a manual run queued behind a running one
+# can be replaced by a later trigger; dispatch it again if that happens.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+# The job acts only through RENOVATE_TOKEN; the workflow token needs nothing.
+permissions: {}
+
+jobs:
+  renovate:
+    name: Renovate
+    runs-on: ubuntu-24.04
+    # Runs start cold (no cache between them), and the first one opens every
+    # pending branch at once, each Cargo.lock update fetching the index.
+    timeout-minutes: 60
+    steps:
+      - name: Check for the token
+        env:
+          RENOVATE_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
+        run: |
+          if [ -z "$RENOVATE_TOKEN" ]; then
+            echo "::error title=RENOVATE_TOKEN is not set::Add a token as the RENOVATE_TOKEN repository secret (see the comment at the top of .github/workflows/renovate.yaml)."
+            exit 1
+          fi
+
+      - name: Run Renovate
+        uses: renovatebot/github-action@6ade2f452bcca36cb9f578a9ca21cb1f16894fa5 # v48.0.1
+        env:
+          # Only this repository; the config itself is read from .renovaterc.json5.
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          # The config file already exists, so there is nothing to onboard.
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_REQUIRE_CONFIG: required
+          # Commits are made with git (no platformCommit) under a dedicated author.
+          # With a personal token Renovate would otherwise author them as the token's
+          # owner, and could not tell a person's commit on a renovate/* branch from
+          # its own: it would force-push over a hand-made fix (like the codegen commit
+          # a Rust toolchain bump needs) or automerge a person's edit unseen.
+          # The address is under the reserved .invalid TLD, so GitHub cannot credit the
+          # commits to any account: not the token's owner, and not Mend's hosted
+          # renovate[bot], which did not make them.
+          RENOVATE_GIT_AUTHOR: "Renovate (gea, self-hosted) <renovate@gea.invalid>"
+          RENOVATE_DRY_RUN: ${{ inputs.dry-run && 'lookup' || '' }}
+          LOG_LEVEL: ${{ inputs.log-level || 'info' }}
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+          # The CLI image by tag and digest: the action's own default is a floating
+          # major, and a tag alone could be re-pushed. This image runs with the
+          # write-scoped token, so it changes only through a reviewed Renovate PR
+          # (see the "Renovate itself" rules in .renovaterc.json5).
+          renovate-image: ghcr.io/renovatebot/renovate:45.15.3@sha256:f4c70585410bf5dde200c00985dd518991257dad21d55e455e071269a0fbe726

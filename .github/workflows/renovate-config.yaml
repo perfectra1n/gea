@@ -1,0 +1,33 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Renovate config
+
+# Checks .renovaterc.json5 before it merges. Renovate reads the config only on
+# main, so without this a typo or an unknown option would first show up as a
+# failed run, and Renovate would stop updating the repository until it was fixed.
+on:
+  pull_request:
+    paths:
+      - .renovaterc.json5
+      - .github/workflows/renovate-config.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Renovate config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The same image renovate.yaml runs, so the validator knows exactly the options
+    # the scheduled run does. Renovate groups both pins into one update.
+    container:
+      image: ghcr.io/renovatebot/renovate:45.15.3@sha256:f4c70585410bf5dde200c00985dd518991257dad21d55e455e071269a0fbe726
+      # The image's default user cannot write the runner-owned workspace checkout.
+      options: --user root
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # --strict also fails on options Renovate would silently migrate.
+      - run: renovate-config-validator --strict .renovaterc.json5

@@ -16,7 +16,9 @@ name: Dist check
 # dry run that skips a target is a dry run that cannot catch the next version of
 # this bug. The paths filter is what keeps it affordable -- it runs when the
 # files that decide whether a release works change, and stays out of the way of
-# ordinary code and dependency pull requests, which ci.yaml already covers.
+# ordinary code pull requests, which ci.yaml already covers. Dependency changes
+# (Cargo manifests and Cargo.lock) are included on purpose: ci.yaml never builds
+# the musl / aws-lc-sys dist targets a dependency bump can break.
 
 on:
   pull_request:
@@ -30,6 +32,11 @@ on:
       - "install.ps1"
       - "scripts/test-installers.sh"
       - "rust-toolchain.toml"
+      # A dependency change can break the musl / aws-lc-sys dist build that ci.yaml
+      # never compiles, so it gets the dist check before it merges.
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**/Cargo.toml"
   workflow_dispatch:
 
 concurrency:
