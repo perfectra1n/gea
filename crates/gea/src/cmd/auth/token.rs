@@ -50,6 +50,13 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // value is a document containing *both* tokens, and the refresh token is the one that must
     // never leave this machine — it is the session, where the access token is an hour of it.
     let credential = common::Credential::new(token);
+    let Some(secret) = credential.secret() else {
+        return Err(support::usage(format!(
+            "the login on {key} signs requests with an SSH key; it has no token to print. Log \
+             in with a token too (gea auth login --host {key} --with-token) for a tool that \
+             needs one"
+        )));
+    };
 
     let term = Term::detect();
     support::note(
@@ -69,5 +76,5 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // A newline for a human, none for a pipe. `$(gea auth token)` strips a trailing newline
     // anyway, but `read -r -N` and a `curl --config -` do not, and a stray byte in an
     // `Authorization` header is a 401 nobody can explain.
-    if term.tty { out.line(credential.expose()) } else { out.text(credential.expose()) }
+    if term.tty { out.line(secret) } else { out.text(secret) }
 }
