@@ -1,0 +1,84 @@
+---
+source: crates/gea/src/cmd/times/mod.rs
+expression: "t::output_report(&runs, &Arc::new(fake),\ngitea_core::context::git::FakeGit::not_a_repo)"
+---
+$ gea times list 42 -R them/proj
+7	#42	1h25m	alice	-
+8	#42	15m	bob	-
+-> ok
+
+$ gea times list 42 --json id,time,user_name -R them/proj
+[{"id":7,"time":5100,"user_name":"alice"},{"id":8,"time":900,"user_name":"bob"}]
+-> ok
+
+$ gea times list 42 --jq .[].user_name -R them/proj
+alice
+bob
+-> ok
+
+$ gea times list 42 --json -R them/proj
+created
+id
+issue
+issue_id
+time
+user_id
+user_name
+-> ok
+
+$ gea times list 43 -R them/proj
+-> ok
+
+$ gea times list 43 --json id -R them/proj
+[]
+-> ok
+
+$ gea times list -R them/proj
+7	#42	1h25m	alice	-
+8	#42	15m	bob	-
+-> ok
+
+$ gea times list --total -R them/proj
+1h 40m
+-> ok
+
+$ gea times list --total --json duration,seconds -R them/proj
+{"duration":"1h 40m","seconds":6000}
+-> ok
+
+$ gea times list --total --jq .entries -R them/proj
+2
+-> ok
+
+$ gea times list --total --json -R them/proj
+duration
+entries
+seconds
+-> ok
+
+$ gea times add 42 1h25m -R them/proj
+-> ok
+
+$ gea times add 42 1h25m --json id,time -R them/proj
+{"id":9,"time":5100}
+-> ok
+
+$ gea times add 42 1h25m --jq .user_name -R them/proj
+alice
+-> ok
+
+$ gea times add 42 1h25m --json -R them/proj
+created
+id
+issue
+issue_id
+time
+user_id
+user_name
+-> ok
+
+$ gea times delete 42 9 --yes -R them/proj
+-> ok
+
+$ gea times delete 42 9 --yes --json id -R them/proj
+-> ok

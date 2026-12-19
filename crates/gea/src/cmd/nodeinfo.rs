@@ -629,3 +629,47 @@ mod tests {
         assert!(LONG_ABOUT.contains("max_response_items"), "{LONG_ABOUT}");
     }
 }
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+    use gitea_core::http::transport::Canned;
+
+    /// Human (piped), `--json <fields>`, `--jq` and bare `--json`, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/version",
+            Canned::json(200, r#"{"version":"1.27.3"}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(
+                200,
+                r#"{"max_response_items":50,"default_paging_num":30,
+                    "default_git_trees_per_page":1000,"default_max_blob_size":10485760}"#,
+            ),
+        );
+        insta::assert_snapshot!(t::output_report(
+            &[
+                &["nodeinfo"],
+                &["nodeinfo", "--json", "version"],
+                &["nodeinfo", "--jq", ".version"],
+                &["nodeinfo", "--json"],
+                &["nodeinfo", "limits"],
+                &["nodeinfo", "limits", "--json", "max_response_items"],
+                &["nodeinfo", "limits", "--jq", ".default_paging_num"],
+                &["nodeinfo", "limits", "--json"],
+            ],
+            &Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo
+        ));
+    }
+}

@@ -1,0 +1,89 @@
+---
+source: crates/gea/src/cmd/package.rs
+expression: "t::output_report(&runs, &Arc::new(fake),\ngitea_core::context::git::FakeGit::not_a_repo)"
+---
+$ gea package list acme
+mycrate	1.2.3	cargo	acme/thing	-
+web	sha-abc	container	-	-
+-> ok
+
+$ gea package list acme --json name,version
+[{"name":"mycrate","version":"1.2.3"},{"name":"web","version":"sha-abc"}]
+-> ok
+
+$ gea package list acme --jq .[].name
+mycrate
+web
+-> ok
+
+$ gea package list acme --json
+created_at
+creator
+html_url
+id
+name
+owner
+repository
+type
+version
+-> ok
+
+$ gea package list nobody
+-> ok
+
+$ gea package list nobody --json name
+[]
+-> ok
+
+$ gea package view mycrate 1.2.3 --owner acme --type cargo
+mycrate	1.2.3	cargo	acme/thing	https://git.example.org/acme/-/packages/cargo/mycrate/1.2.3
+-> ok
+
+$ gea package view mycrate 1.2.3 --owner acme --type cargo --json name,type
+{"name":"mycrate","type":"cargo"}
+-> ok
+
+$ gea package view mycrate 1.2.3 --owner acme --type cargo --jq .html_url
+https://git.example.org/acme/-/packages/cargo/mycrate/1.2.3
+-> ok
+
+$ gea package view mycrate 1.2.3 --owner acme --type cargo --json
+created_at
+creator
+html_url
+id
+name
+owner
+repository
+type
+version
+-> ok
+
+$ gea package files mycrate 1.2.3 --owner acme --type cargo
+mycrate-1.2.3.crate	20 KiB	0123456789ab
+-> ok
+
+$ gea package files mycrate 1.2.3 --owner acme --type cargo --json name,size
+[{"name":"mycrate-1.2.3.crate","size":20480}]
+-> ok
+
+$ gea package files mycrate 1.2.3 --owner acme --type cargo --jq .[].sha256
+0123456789abcdef0123456789abcdef
+-> ok
+
+$ gea package files mycrate 1.2.3 --owner acme --type cargo --json
+id
+md5
+name
+sha1
+sha256
+sha512
+size
+-> ok
+
+$ gea package files empty 0.1.0 --owner acme --type cargo
+-> ok
+
+$ gea package files empty 0.1.0 --owner acme --type cargo --json name
+[]
+-> ok

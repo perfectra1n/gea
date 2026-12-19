@@ -1,0 +1,70 @@
+---
+source: crates/gea/src/cmd/mirror.rs
+expression: "t::output_report(&runs, &Arc::new(fake),\ngitea_core::context::git::FakeGit::not_a_repo)"
+---
+$ gea mirror list -R them/proj
+remote_mirror_abc123	https://github.com/me/proj.git	8h0m0s	yes	-	-
+remote_mirror_def456	https://codeberg.org/me/proj.git	10m0s	no	-	authentication required
+-> ok
+
+$ gea mirror list --json remote_name,interval -R them/proj
+[{"remote_name":"remote_mirror_abc123","interval":"8h0m0s"},{"remote_name":"remote_mirror_def456","interval":"10m0s"}]
+-> ok
+
+$ gea mirror list --jq .[].remote_address -R them/proj
+https://github.com/me/proj.git
+https://codeberg.org/me/proj.git
+-> ok
+
+$ gea mirror list --json -R them/proj
+created
+interval
+last_error
+last_update
+remote_address
+remote_name
+repo_name
+sync_on_commit
+-> ok
+
+$ gea mirror list -R them/empty
+-> ok
+
+$ gea mirror list -R them/empty --json remote_name
+[]
+-> ok
+
+$ gea mirror status -R them/proj
+push	remote_mirror_abc123	https://github.com/me/proj.git	8h0m0s	
+push	remote_mirror_def456	https://codeberg.org/me/proj.git	10m0s	authentication required
+-> ok
+
+$ gea mirror status --json remote_name -R them/proj
+[{"remote_name":"remote_mirror_abc123"},{"remote_name":"remote_mirror_def456"}]
+-> ok
+
+$ gea mirror status --jq length -R them/proj
+2
+-> ok
+
+$ gea mirror status --json -R them/proj
+created
+interval
+last_error
+last_update
+remote_address
+remote_name
+repo_name
+sync_on_commit
+-> ok
+
+$ gea mirror add https://elsewhere.test/r.git -R them/proj
+-> ok
+
+$ gea mirror add https://elsewhere.test/r.git --json remote_name -R them/proj
+{"remote_name":"remote_mirror_new"}
+-> ok
+
+$ gea mirror add https://elsewhere.test/r.git --jq .interval -R them/proj
+8h0m0s
+-> ok
