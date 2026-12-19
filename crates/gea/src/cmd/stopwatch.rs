@@ -37,7 +37,7 @@ use gitea_model::StopWatch;
 
 use crate::args::{YesArg, duration};
 use crate::cmd::support::usage;
-use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -249,7 +249,7 @@ async fn cancel(
         Some(w) => format!("Discard {} of untimed work on {}?", elapsed(w), label(w)),
         None => format!("Discard the running timer on {}?", target.describe()),
     };
-    porcelain::confirm(rt, &question, args.yes.given())?;
+    support::confirm(args.yes, support::Action::Question(&question))?;
 
     api.issue()
         .delete_stop_watch(&target.slug.owner, &target.slug.name, target.issue.get())

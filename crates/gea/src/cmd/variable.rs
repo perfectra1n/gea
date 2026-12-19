@@ -200,10 +200,9 @@ async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> R
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    support::confirm_runtime(
-        rt,
-        args.yes.given(),
-        &format!("delete the variable {} from {scope}", args.name),
+    support::confirm(
+        args.yes,
+        support::Action::Fragment(&format!("delete the variable {} from {scope}", args.name)),
     )?;
     match &scope {
         Scope::Repo(slug) => {

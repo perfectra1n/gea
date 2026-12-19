@@ -479,9 +479,14 @@ async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let issue = shared::get_issue(cx, a.target.number).await?;
-    cx.confirm(
-        &format!("Delete issue #{} ({}) from {}", issue.number, issue.title, cx.repo()?),
-        a.yes.given(),
+    support::confirm(
+        a.yes,
+        support::Action::Fragment(&format!(
+            "Delete issue #{} ({}) from {}",
+            issue.number,
+            issue.title,
+            cx.repo()?
+        )),
     )?;
     cx.api.issue().delete(cx.owner()?, cx.name()?, a.target.number.get()).await?;
     cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))

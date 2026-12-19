@@ -40,7 +40,7 @@ use gitea_model::Package;
 
 use crate::args::{PackageType, UserArg, YesArg, open_enum};
 use crate::cmd::support::usage;
-use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::cmd::times::porcelain;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
@@ -394,14 +394,13 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
         args.r#type.as_ref().map(PackageType::as_str),
     )
     .await?;
-    porcelain::confirm(
-        rt,
-        &format!(
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!(
             "Delete {} {} ({}) from {owner}? Most registries will refuse to accept that version \
              number again.",
             found.name, found.version, found.r#type
-        ),
-        args.yes.given(),
+        )),
     )?;
     api.package()
         .delete_package_version(&owner, &found.r#type, &found.name, &found.version)

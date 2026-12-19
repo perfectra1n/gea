@@ -11,7 +11,6 @@
 //! stdin is not a terminal: a command that blocks forever inside a CI job is worse than one that
 //! fails.
 
-use gitea_core::config::Config;
 use gitea_core::error::Result;
 
 use crate::runtime::Runtime;
@@ -61,22 +60,9 @@ pub fn when_in(t: Option<gitea_core::types::Timestamp>, tz: &jiff::tz::TimeZone)
 
 // -------------------------------------------------------------------------------- interaction
 
-/// True when prompting is allowed: **both** streams are terminals and nothing disabled it.
-///
-/// stdin as well as stdout, deliberately. `gea wiki delete x < /dev/null` on a terminal has
-/// nobody to answer the question, and a prompt there hangs until the user works out why.
-pub fn may_prompt(config: &Config, host: Option<&str>) -> bool {
-    crate::cmd::support::interact::may_prompt_for(config, host)
-}
-
-/// Gate a destructive action: confirm on a terminal, require `--yes` otherwise.
-pub fn confirm(rt: &Runtime, question: &str, yes: bool) -> Result<()> {
-    crate::cmd::support::confirm_question(crate::cmd::support::can_prompt(rt), yes, question)
-}
-
 /// Ask for a secret, echoing nothing.
 pub fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
-    if !may_prompt(rt.config(), Some(rt.host().as_str())) {
+    if !crate::cmd::support::can_prompt(rt) {
         return Err(usage(format!("{question}; pass {flag}")));
     }
     use crate::cmd::support::interact::{Needed, secret};

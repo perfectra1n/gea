@@ -592,7 +592,7 @@ pub(crate) async fn request_rerun(
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let slug = slug(rt, globals)?;
     let run = delete_run(api, slug, &args.run, |prompt| {
-        support::confirm_runtime(rt, args.yes.given(), prompt)
+        support::confirm(args.yes, support::Action::Fragment(prompt))
     })
     .await?;
     support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
