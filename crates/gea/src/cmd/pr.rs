@@ -140,6 +140,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The checks below read only the command line, and run before the runtime exists.
     match &args.command {
         Cmd::Create(a) => {
+            create::validate(a)?;
             in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {

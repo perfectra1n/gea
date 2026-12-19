@@ -2644,6 +2644,20 @@ fn dependencies_can_be_set_from_create_and_edit() {
     .assert_ok("gea issue edit --remove-blocked-by --add-blocks");
     assert_eq!(dependencies(inst, &slug, n), [("blocks".to_owned(), b)]);
 
+    // Recording it again: gea reads what is there and leaves it alone.
+    inst.gea(["issue", "edit", &n.to_string(), "--add-blocks", &b.to_string(), "-R", &slug])
+        .assert_ok("gea issue edit --add-blocks with the dependency already recorded");
+    assert_eq!(dependencies(inst, &slug, n), [("blocks".to_owned(), b)]);
+    // What Gitea itself answers to a repeat (measured: a 500, "issue dependency does already
+    // exist"), which is why gea reads first and does not send one.
+    let (code, body) = repo.api(
+        "POST",
+        &format!("issues/{n}/blocks"),
+        Some(&format!(r#"{{"index":{b},"owner":"{}","repo":"{}"}}"#, repo.owner, repo.name)),
+    );
+    assert_eq!(code, 500, "{body}");
+    assert!(body.contains("already exist"), "{body}");
+
     let pr = seed_pull(&repo, "depends-pr");
     inst.gea(["pr", "edit", &pr.to_string(), "--add-blocked-by", &a.to_string(), "-R", &slug])
         .assert_ok("gea pr edit --add-blocked-by");

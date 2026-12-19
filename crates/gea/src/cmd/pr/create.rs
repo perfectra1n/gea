@@ -54,6 +54,7 @@
 use std::path::PathBuf;
 
 use crate::cmd::issue::{meta, shared};
+use crate::cmd::support::follow_ups::FollowUps;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
@@ -167,6 +168,28 @@ pub struct Args {
     pub remote: Option<String>,
 }
 
+/// `create -w` opens the compare page for `-B` and `-H`, where the title and body are typed; the
+/// settings below would be lost there, so they are refused.
+pub fn validate(args: &Args) -> Result<()> {
+    if !args.web {
+        return Ok(());
+    }
+    support::refuse_uncarried(
+        "the compare page, where only the branches carry over",
+        &[
+            ("-d/--draft", args.draft),
+            ("-a/--assignee", !args.assignee.is_empty()),
+            ("-l/--label", !args.label.is_empty()),
+            ("-m/--milestone", args.milestone.is_some()),
+            ("-r/--reviewer", !args.reviewer.is_empty()),
+            ("--deadline", args.deadline.deadline.is_some()),
+            ("-p/--project", !args.projects.projects.is_empty()),
+            ("--recover", args.recover),
+            ("--agit", args.agit),
+        ],
+    )
+}
+
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let slug = rt.repo(globals)?.slug.clone();
@@ -247,8 +270,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     request_reviews(&api, args, &slug, &pr).await?;
-    let pr = finish(rt, &api, args, &slug, pr, &boards).await?;
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+    let mut steps = FollowUps::new(format!("pull request #{} was opened", pr.number));
+    let pr = finish(rt, &api, args, &slug, pr, &boards, &mut steps).await?;
+    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
+    steps.finish()
 }
 
 // -------------------------------------------------------------------------------- title and body
@@ -531,7 +556,8 @@ async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullReque
 
 /// What the create request could not carry, written once the pull request exists: its project
 /// boards (the card routes need the pull request's issue id), and, for an AGit push, which has
-/// no field for one, its due date.
+/// no field for one, its due date. Each step is recorded in `steps`; a failure does not stop the
+/// rest.
 async fn finish(
     rt: &Runtime,
     api: &Api,
@@ -539,6 +565,7 @@ async fn finish(
     slug: &RepoSlug,
     pr: PullRequest,
     boards: &[meta::Board],
+    steps: &mut FollowUps,
 ) -> Result<PullRequest> {
     // A dry run's AGit preview has no pull request to finish.
     if pr.number.get() == 0 {
@@ -546,32 +573,37 @@ async fn finish(
     }
     let n = pr.number;
     if !boards.is_empty() {
-        let placed = async {
-            let issue = shared::get_issue(api, slug, n).await?;
-            meta::apply_projects(api, rt.term(), &issue, boards, &[]).await
-        };
-        if let Err(e) = placed.await {
-            let titles: Vec<String> = args
-                .projects
-                .projects
-                .iter()
-                .map(|t| format!("--add-project {}", support::shell_quote(t)))
-                .collect();
-            support::warn(&format!(
-                "pull request #{n} was opened, but not put on every board; finish with `gea pr \
-                 edit {n} {}`",
-                titles.join(" ")
-            ));
-            return Err(e);
+        match shared::get_issue(api, slug, n).await {
+            Ok(issue) => {
+                let extras = meta::Extras { boards, links: &[] };
+                meta::after_create(steps, api, slug, rt.term(), "pr", &issue, extras).await?;
+            }
+            Err(e) => {
+                // Without its issue id no board can be written; every board is left to retry.
+                let first = format!("gea pr view {n}");
+                steps.record(format!("read pull request #{n} as an issue"), first, Err(e))?;
+                for board in boards {
+                    let title = support::shell_quote(board.title());
+                    steps.skip(format!("gea pr edit {n} --add-project {title}"));
+                }
+            }
         }
     }
-    match args.deadline.due().filter(|_| args.agit) {
-        Some(due) => {
-            let option =
-                EditPullRequestOption { due_date: Some(due), ..EditPullRequestOption::default() };
-            api.repo().edit_pull_request(&slug.owner, &slug.name, n.get(), &option).await
+    let Some(due) = args.deadline.due().filter(|_| args.agit) else {
+        return Ok(pr);
+    };
+    let option = EditPullRequestOption { due_date: Some(due), ..EditPullRequestOption::default() };
+    let edited = api.repo().edit_pull_request(&slug.owner, &slug.name, n.get(), &option).await;
+    let retry = format!("gea pr edit {n} --deadline {due}");
+    match edited {
+        Ok(edited) => {
+            steps.record("set the due date".to_owned(), retry, Ok(()))?;
+            Ok(edited)
         }
-        None => Ok(pr),
+        Err(e) => {
+            steps.record("set the due date".to_owned(), retry, Err(e))?;
+            Ok(pr)
+        }
     }
 }
 

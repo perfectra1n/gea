@@ -21,6 +21,7 @@ use super::shared::{self, Change, Direction};
 use crate::args::{Deadline, Refusal};
 use crate::cmd::project::model::ProjectRef;
 use crate::cmd::project::ops::{self as project, Scope};
+use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::{self, Compare, SetEdit};
 use crate::output::Term;
 
@@ -229,25 +230,43 @@ pub async fn apply_projects(
     add: &[Board],
     remove: &[Board],
 ) -> Result<()> {
-    let n = issue.number;
-    for Board { scope, board } in add {
-        let view = project::view(api, scope, board).await?;
-        if project::column_holding(&view, issue.id).is_some() {
-            support::note(term, &format!("#{n} is already on {:?}", board.title));
-            continue;
-        }
-        let column = project::default_column(&view)?;
-        project::add_card(api, scope, board.id, column, issue.id).await?;
+    for board in add {
+        place(api, term, issue, board).await?;
     }
-    for Board { scope, board } in remove {
-        let view = project::view(api, scope, board).await?;
-        let Some(column) = project::column_holding(&view, issue.id) else {
-            support::note(term, &format!("#{n} is not on {:?}", board.title));
-            continue;
-        };
-        project::remove_card(api, scope, board.id, column, issue.id).await?;
+    for board in remove {
+        unplace(api, term, issue, board).await?;
     }
     Ok(())
+}
+
+/// Put `issue` on `board`, in its default column; a note and no write when it is there already.
+pub async fn place(api: &Api, term: &Term, issue: &Issue, board: &Board) -> Result<()> {
+    let Board { scope, board } = board;
+    let view = project::view(api, scope, board).await?;
+    if project::column_holding(&view, issue.id).is_some() {
+        support::note(term, &format!("#{} is already on {:?}", issue.number, board.title));
+        return Ok(());
+    }
+    let column = project::default_column(&view)?;
+    project::add_card(api, scope, board.id, column, issue.id).await
+}
+
+/// Take `issue` off `board`; a note and no write when it is not there.
+pub async fn unplace(api: &Api, term: &Term, issue: &Issue, board: &Board) -> Result<()> {
+    let Board { scope, board } = board;
+    let view = project::view(api, scope, board).await?;
+    let Some(column) = project::column_holding(&view, issue.id) else {
+        support::note(term, &format!("#{} is not on {:?}", issue.number, board.title));
+        return Ok(());
+    };
+    project::remove_card(api, scope, board.id, column, issue.id).await
+}
+
+impl Board {
+    /// The board's title, as Gitea has it.
+    pub fn title(&self) -> &str {
+        &self.board.title
+    }
 }
 
 // --------------------------------------------------------------------------- dependencies
@@ -273,14 +292,74 @@ pub struct DependsArg {
 }
 
 impl DependsArg {
-    /// Every dependency the flags record.
+    /// Refuse a number on both `--blocked-by` and `--blocks` before any request: two issues
+    /// waiting on each other can never be finished.
+    pub fn validate(&self) -> Result<()> {
+        refuse_both_ways(&self.blocked_by, &self.blocks, "--blocked-by", "--blocks")
+    }
+
+    /// Every dependency the flags record, each once.
     pub fn links(&self) -> Vec<Link> {
-        [(&self.blocked_by, Direction::BlockedBy), (&self.blocks, Direction::Blocks)]
-            .into_iter()
-            .flat_map(|(numbers, direction)| {
-                numbers.iter().map(move |&other| Link { other, direction, change: Change::Add })
-            })
-            .collect()
+        once_each(
+            [(&self.blocked_by, Direction::BlockedBy), (&self.blocks, Direction::Blocks)]
+                .into_iter()
+                .flat_map(|(numbers, direction)| {
+                    numbers.iter().map(move |&other| Link { other, direction, change: Change::Add })
+                }),
+        )
+    }
+}
+
+/// Refuse a number in both `blocked_by` and `blocks`.
+fn refuse_both_ways(
+    blocked_by: &[IssueIndex],
+    blocks: &[IssueIndex],
+    by_flag: &str,
+    blocks_flag: &str,
+) -> Result<()> {
+    match blocked_by.iter().find(|n| blocks.contains(n)) {
+        Some(n) => Err(support::usage(format!(
+            "#{n} is on both {by_flag} and {blocks_flag}: two issues that wait on each other can \
+             never be finished; drop one"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `links` in order, a repeat of one already seen dropped.
+fn once_each(links: impl IntoIterator<Item = Link>) -> Vec<Link> {
+    let mut out: Vec<Link> = Vec::new();
+    for link in links {
+        if !out.contains(&link) {
+            out.push(link);
+        }
+    }
+    out
+}
+
+impl Link {
+    /// The `edit` flag that makes this change: `--add-blocked-by 7`.
+    pub fn flag(&self) -> String {
+        let change = match self.change {
+            Change::Add => "add",
+            Change::Remove => "remove",
+        };
+        let direction = match self.direction {
+            Direction::BlockedBy => "blocked-by",
+            Direction::Blocks => "blocks",
+        };
+        format!("--{change}-{direction} {}", self.other)
+    }
+
+    /// What the step does, for a report: `record that it is blocked by #7`.
+    pub fn describe(&self) -> String {
+        let (verb, direction) = match (self.change, self.direction) {
+            (Change::Add, Direction::BlockedBy) => ("record", "is blocked by"),
+            (Change::Add, Direction::Blocks) => ("record", "blocks"),
+            (Change::Remove, Direction::BlockedBy) => ("remove", "is blocked by"),
+            (Change::Remove, Direction::Blocks) => ("remove", "blocks"),
+        };
+        format!("{verb} that it {direction} #{}", self.other)
     }
 }
 
@@ -316,25 +395,32 @@ impl DependsEdit {
             let (add, remove) = (text(add), text(remove));
             SetEdit::new(&add, &remove).validate(flag, Compare::Exact)?;
         }
+        refuse_both_ways(
+            &self.add_blocked_by,
+            &self.add_blocks,
+            "--add-blocked-by",
+            "--add-blocks",
+        )?;
         if self.links().iter().any(|l| l.other == this) {
             return Err(support::usage(format!("#{this} cannot depend on itself")));
         }
         Ok(())
     }
 
-    /// Every change the flags ask for, removals first.
+    /// Every change the flags ask for, removals first, each once.
     pub fn links(&self) -> Vec<Link> {
-        [
-            (&self.remove_blocked_by, Direction::BlockedBy, Change::Remove),
-            (&self.remove_blocks, Direction::Blocks, Change::Remove),
-            (&self.add_blocked_by, Direction::BlockedBy, Change::Add),
-            (&self.add_blocks, Direction::Blocks, Change::Add),
-        ]
-        .into_iter()
-        .flat_map(|(numbers, direction, change)| {
-            numbers.iter().map(move |&other| Link { other, direction, change })
-        })
-        .collect()
+        once_each(
+            [
+                (&self.remove_blocked_by, Direction::BlockedBy, Change::Remove),
+                (&self.remove_blocks, Direction::Blocks, Change::Remove),
+                (&self.add_blocked_by, Direction::BlockedBy, Change::Add),
+                (&self.add_blocks, Direction::Blocks, Change::Add),
+            ]
+            .into_iter()
+            .flat_map(|(numbers, direction, change)| {
+                numbers.iter().map(move |&other| Link { other, direction, change })
+            }),
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -363,9 +449,114 @@ pub async fn write_links(
     this: IssueIndex,
     links: &[Link],
 ) -> Result<()> {
-    for &Link { other, direction, change } in links {
-        shared::link(api, slug, this, other, direction, change).await?;
-        support::note(term, &shared::link_sentence(this, other, direction, change));
+    if links.is_empty() {
+        return Ok(());
+    }
+    let current = current_links(api, slug, this).await?;
+    for link in links {
+        write_link(api, slug, term, this, *link, &current).await?;
+    }
+    Ok(())
+}
+
+/// The dependencies `this` has now: `(blocked by, blocks)`, as numbers in `slug`.
+pub async fn current_links(
+    api: &Api,
+    slug: &RepoSlug,
+    this: IssueIndex,
+) -> Result<(Vec<IssueIndex>, Vec<IssueIndex>)> {
+    use futures::TryStreamExt;
+    let index = this.get().to_string();
+    let (o, r) = (&slug.owner, &slug.name);
+    let here = |issues: Vec<Issue>| -> Vec<IssueIndex> {
+        issues
+            .into_iter()
+            .filter(|i| {
+                i.repository.as_ref().is_none_or(|repo| {
+                    repo.full_name.is_empty()
+                        || repo.full_name.eq_ignore_ascii_case(&slug.to_string())
+                })
+            })
+            .map(|i| i.number)
+            .collect()
+    };
+    let blocked_by: Vec<Issue> = api
+        .issue()
+        .list_issue_dependencies(o, r, &index, &Default::default())
+        .try_collect()
+        .await?;
+    let blocks: Vec<Issue> =
+        api.issue().list_blocks(o, r, &index, &Default::default()).try_collect().await?;
+    Ok((here(blocked_by), here(blocks)))
+}
+
+/// One dependency change for `this`, given what it has now (`current`): one already recorded,
+/// or a removal of one that is not, is a note and no write.
+pub async fn write_link(
+    api: &Api,
+    slug: &RepoSlug,
+    term: &Term,
+    this: IssueIndex,
+    link: Link,
+    current: &(Vec<IssueIndex>, Vec<IssueIndex>),
+) -> Result<()> {
+    let Link { other, direction, change } = link;
+    let present = match direction {
+        Direction::BlockedBy => current.0.contains(&other),
+        Direction::Blocks => current.1.contains(&other),
+    };
+    match (change, present) {
+        (Change::Add, true) | (Change::Remove, false) => {
+            let state = if present { "already" } else { "not" };
+            support::note(term, &format!("#{this} {state}: {}; nothing to do", link.describe()));
+            Ok(())
+        }
+        (Change::Add, false) | (Change::Remove, true) => {
+            shared::link(api, slug, this, other, direction, change).await?;
+            support::note(term, &shared::link_sentence(this, other, direction, change));
+            Ok(())
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- after a create
+
+/// What a create puts in place once the issue exists, found before it was created.
+#[derive(Debug, Clone, Copy)]
+pub struct Extras<'a> {
+    pub boards: &'a [Board],
+    pub links: &'a [Link],
+}
+
+/// The steps a create takes once `issue` exists: each board, then each dependency, every one
+/// recorded in `steps` with the `gea {group} edit` command that retries it. They are independent,
+/// so a failure does not stop the rest.
+pub async fn after_create(
+    steps: &mut FollowUps,
+    api: &Api,
+    slug: &RepoSlug,
+    term: &Term,
+    group: &str,
+    issue: &Issue,
+    Extras { boards, links }: Extras<'_>,
+) -> Result<()> {
+    let n = issue.number;
+    for board in boards {
+        let title = board.title();
+        steps.record(
+            format!("put it on {title:?}"),
+            format!("gea {group} edit {n} --add-project {}", support::shell_quote(title)),
+            place(api, term, issue, board).await,
+        )?;
+    }
+    // A new issue has no dependencies yet, so there is nothing to read first.
+    let none = (Vec::new(), Vec::new());
+    for link in links {
+        steps.record(
+            link.describe(),
+            format!("gea {group} edit {n} {}", link.flag()),
+            write_link(api, slug, term, n, *link, &none).await,
+        )?;
     }
     Ok(())
 }
@@ -594,6 +785,54 @@ mod tests {
             );
             let e = known("Nope").unwrap_err().to_string();
             assert!(e.contains("could not be read"), "{e}");
+        }
+
+        /// Bug this prevents: an issue created, then a board of another user's that nobody but
+        /// that user can write to. Such a board is never picked, and the refusal says why.
+        #[test]
+        fn another_users_boards_are_never_picked() {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/orgs/o",
+                Canned::json(404, r#"{"message":"not found"}"#),
+            );
+            let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+            let fake = Arc::new(t::on(
+                fake,
+                "GET",
+                REPO,
+                t::one_page(r#"[{"id":3,"title":"Roadmap","state":"open"}]"#),
+            ));
+            let (result, _) = t::run_captured(
+                &["issue", "create", "--title", "x", "-b", "", "-p", "Theirs", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("only o can put an issue on them"), "{e}");
+            assert!(writes(&fake).is_empty());
+            assert!(
+                t::requests(&fake).iter().all(|r| !r.contains("/users/o/projects")),
+                "{:?}",
+                t::requests(&fake)
+            );
+        }
+
+        /// `create -w` refuses what the page it opens cannot carry, before any request.
+        #[test]
+        fn create_web_refuses_what_the_page_cannot_carry() {
+            for argv in [
+                &["issue", "create", "-w", "--title", "x", "-p", "Roadmap", "-R", "o/r"][..],
+                &["pr", "create", "-w", "--deadline", "2026-12-31", "-R", "o/r"][..],
+            ] {
+                let fake = forge();
+                let (result, _) = t::run_captured(argv, fake.clone(), t::checkout);
+                let e = result.unwrap_err();
+                assert_eq!(e.exit_code(), 2, "{argv:?}");
+                assert!(e.to_string().contains("cannot carry"), "{e}");
+                assert!(fake.calls().is_empty(), "{argv:?}");
+            }
         }
 
         /// A title on both the repository's boards and the owner's is refused, naming both.

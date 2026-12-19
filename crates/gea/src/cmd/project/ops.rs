@@ -368,11 +368,15 @@ enum Side {
     /// A 404 or 403 reading this side: the projects unit is off, or the boards are not yours to
     /// see. Not an error while the title is found on the other side.
     Unreadable(Error),
+    /// Another user's boards: only that user can put an issue on them, so they are not searched
+    /// and a title there is never picked, before anything is created.
+    Unwritable(String),
 }
 
 impl Side {
     fn of(listing: Result<(Scope, Vec<ProjectRef>)>) -> Result<Self> {
         match listing {
+            Ok((Scope::User(name), _)) => Ok(Self::Unwritable(name)),
             Ok((scope, boards)) => Ok(Self::Read(scope, boards)),
             Err(e) if is_not_found(&e) || matches!(e.kind(), ErrorKind::Forbidden { .. }) => {
                 Ok(Self::Unreadable(e))
@@ -400,6 +404,9 @@ impl Side {
         match self {
             Self::Read(..) => None,
             Self::Unreadable(e) => Some(format!("{whose} boards could not be read: {e}")),
+            Self::Unwritable(user) => Some(format!(
+                "{whose} boards are {user}'s, and only {user} can put an issue on them"
+            )),
         }
     }
 }
@@ -412,6 +419,10 @@ impl IssueBoards {
         let read_repo = async { Ok((repo.clone(), list(api, &repo, StateFilter::All).await?)) };
         let read_owner = async {
             let owner = Scope::of_owner(api, &slug.owner).await?;
+            // Another user's boards are never written to, so they are not read either.
+            if let Scope::User(_) = owner {
+                return Ok((owner, Vec::new()));
+            }
             let boards = list(api, &owner, StateFilter::All).await?;
             Ok((owner, boards))
         };

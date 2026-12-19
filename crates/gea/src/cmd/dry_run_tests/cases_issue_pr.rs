@@ -84,7 +84,12 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["issue", "edit", "4", "-R", "o/r", "--add-blocked-by", "5"],
-        reads: &[("/api/v1/repos/o/r/issues/4", ISSUE), ("/api/v1/repos/o/r/issues/5", ISSUE_5)],
+        reads: &[
+            ("/api/v1/repos/o/r/issues/4", ISSUE),
+            ("/api/v1/repos/o/r/issues/5", ISSUE_5),
+            ("/api/v1/repos/o/r/issues/4/dependencies", "[]"),
+            ("/api/v1/repos/o/r/issues/4/blocks", "[]"),
+        ],
         git: checkout,
     },
     Case {
