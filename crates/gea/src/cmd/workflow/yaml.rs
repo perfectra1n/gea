@@ -39,6 +39,11 @@ impl Input {
     pub(crate) fn kind_or_default(&self) -> &str {
         if self.kind.is_empty() { "string" } else { &self.kind }
     }
+
+    /// A boolean input's declared default: `true` only when the file says so.
+    pub(crate) fn default_bool(&self) -> bool {
+        self.default.trim().eq_ignore_ascii_case("true")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

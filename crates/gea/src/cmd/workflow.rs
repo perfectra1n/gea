@@ -559,7 +559,9 @@ impl Asker for Terminal {
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
-        let chosen = support::interact::select(INPUT_FLAG, &input.name, &input.options)?;
+        let start = input.options.iter().position(|o| *o == input.default).unwrap_or(0);
+        let chosen =
+            support::interact::select_from(INPUT_FLAG, &input.name, &input.options, start)?;
         input
             .options
             .get(chosen)
@@ -568,7 +570,7 @@ impl Asker for Terminal {
     }
 
     fn yes_no(&self, input: &yaml::Input) -> Result<bool> {
-        support::interact::ask_yes_no(INPUT_FLAG, &input.name)
+        support::interact::ask_yes_no_or(INPUT_FLAG, &input.name, input.default_bool())
     }
 }
 
@@ -1227,6 +1229,17 @@ mod tests {
         fn yes_no(&self, _: &yaml::Input) -> Result<bool> {
             Ok(true)
         }
+    }
+
+    /// Bug this prevents: Enter at a boolean input's prompt sending `false` over a declared
+    /// `default: true`.
+    #[test]
+    fn a_boolean_inputs_default_is_read_from_the_file() {
+        let input = |default: &str| yaml::Input { default: default.into(), ..Default::default() };
+        assert!(input("true").default_bool());
+        assert!(input("True").default_bool());
+        assert!(!input("false").default_bool());
+        assert!(!input("").default_bool());
     }
 
     #[test]

@@ -735,9 +735,20 @@ pub fn confirm_typed(yes: YesArg, expected: &str, refusal: String) -> Result<()>
 /// labels are for reading — matching the answer back by string comparison would break the moment
 /// two of them rendered the same way.
 pub fn select(needed: Needed<'_>, prompt: &str, options: &[String]) -> Result<usize> {
+    select_from(needed, prompt, options, 0)
+}
+
+/// [`select`] with the cursor on `options[start]`, so Enter takes that option: a default the
+/// caller knows (a workflow input's declared default), rather than whatever is listed first.
+pub fn select_from(
+    needed: Needed<'_>,
+    prompt: &str,
+    options: &[String],
+    start: usize,
+) -> Result<usize> {
     ensure_allowed(needed)?;
-    prompted(needed, inquire::Select::new(prompt, options.to_vec()).raw_prompt())
-        .map(|chosen| chosen.index)
+    let picker = inquire::Select::new(prompt, options.to_vec()).with_starting_cursor(start);
+    prompted(needed, picker.raw_prompt()).map(|chosen| chosen.index)
 }
 
 /// One-of-many, as a picker on a terminal and a usage error naming `flag` otherwise.
@@ -769,8 +780,13 @@ pub fn choose(
 /// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
 /// cancellation: the caller decides what it means.
 pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
+    ask_yes_no_or(needed, question, false)
+}
+
+/// [`ask_yes_no`] answering `default` on Enter, for a question whose default the caller knows.
+pub fn ask_yes_no_or(needed: Needed<'_>, question: &str, default: bool) -> Result<bool> {
     ensure_allowed(needed)?;
-    prompted(needed, inquire::Confirm::new(question).with_default(false).prompt())
+    prompted(needed, inquire::Confirm::new(question).with_default(default).prompt())
 }
 
 /// Read a secret that will be stored and can never be read back, entered twice and compared, so
