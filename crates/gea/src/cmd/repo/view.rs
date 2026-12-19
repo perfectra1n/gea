@@ -56,7 +56,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         // No repository fetch: the web URL is derivable, and `--web` should not fail because
         // the API is slow when all the user wanted was a browser tab.
         let url = format!("{}/{slug}", rt.client().web_base().trim_end_matches('/'));
-        return support::open_web(rt, &url);
+        return support::Interact::of(rt).open(&url);
     }
 
     // Decided *before* either request goes out, so `--json`/`--jq`/`--template` still costs

@@ -107,7 +107,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             url.push('?');
             url.push_str(&query);
         }
-        return cx.browse(&url);
+        return cx.interact.open(&url);
     }
 
     let mut draft = Draft {
@@ -230,12 +230,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
-                eprintln!(
+                support::warn(&format!(
                     "the issue was not created; your draft is at {} — retry with `gea issue \
                      create --recover {}`",
                     path.display(),
                     path.display()
-                );
+                ));
             }
             return Err(e);
         }
@@ -288,7 +288,7 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
 async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if a.web {
         let query = encode::query_string([("state", a.state.as_query())]);
-        return cx.browse(&format!("{}/{}/issues?{query}", cx.web, cx.repo()?));
+        return cx.interact.open(&format!("{}/{}/issues?{query}", cx.web, cx.repo()?));
     }
 
     // `type=issues`: this endpoint answers with pull requests too, and a pull request that
@@ -395,7 +395,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
         (shared::get_issue(cx, a.target.number).await?, Vec::new())
     };
     if a.web {
-        return cx.browse(&issue.html_url);
+        return cx.interact.open(&issue.html_url);
     }
     cx.emit.one_text(&issue, |term| view_text(term, &issue, a.comments.then_some(&comments[..])))
 }
@@ -503,7 +503,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
         let issue = shared::get_issue(cx, a.target.number).await?;
-        return cx.browse(&issue.html_url);
+        return cx.interact.open(&issue.html_url);
     }
 
     let flags = BodySource {
