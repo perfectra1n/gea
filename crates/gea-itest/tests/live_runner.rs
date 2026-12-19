@@ -115,3 +115,56 @@ fn a_run_with_a_passing_and_a_failing_job_reports_each_outcome_and_only_the_fail
     );
     watched.assert_says("failure");
 }
+
+/// Bug this prevents: `gea runner` reaching another scope's routes, minting a token that is not
+/// printed alone (so `$(gea runner token)` breaks), or a runner name resolving to the wrong
+/// runner. At repository, organization and user scope: mint a token through `gea`, register a
+/// runner with it, then view, disable, enable and delete it by name.
+#[test]
+fn a_runner_is_viewed_disabled_enabled_and_deleted_by_name_at_each_scope() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "runner list", "runner view", "runner enable", "runner disable", "runner delete",
+            "runner token",
+        ],
+        hits: [
+            "repoCreateRunnerRegistrationToken", "orgCreateRunnerRegistrationToken",
+            "userCreateRunnerRegistrationToken", "getRepoRunners", "getOrgRunners",
+            "getUserRunners", "updateRepoRunner", "deleteRepoRunner",
+        ],
+    );
+    let repo = TestRepo::create_initialized(inst, "runner-scope");
+    let org = inst.unique_repo_name("runner-org");
+    let (code, body) = inst.api("POST", "orgs", Some(&format!(r#"{{"username":"{org}"}}"#)));
+    assert!((200..300).contains(&code), "creating {org}: {body}");
+    let slug = repo.slug();
+    for scope in [vec!["-R", slug.as_str()], vec!["--org", org.as_str()], vec!["--user"]] {
+        let with = |verb: &[&str]| -> Vec<String> {
+            verb.iter().chain(scope.iter()).map(|s| (*s).to_owned()).collect()
+        };
+        let minted = inst.gea(with(&["runner", "token"]));
+        minted.assert_ok(&format!("runner token {scope:?}"));
+        let token = minted.stdout.strip_suffix('\n').expect("one trailing newline");
+        assert!(!token.is_empty() && !token.contains('\n'), "{scope:?}: {:?}", minted.stdout);
+        let name = inst.unique_repo_name("scoped-runner");
+        inst.redeem_runner_token(token, &name, &["ubuntu-latest"]);
+
+        let listed = inst.gea(with(&["runner", "list", "--json", "name"]));
+        listed.assert_ok("runner list").assert_says(&name);
+        let disabled = |want: bool, what: &str| {
+            let view = inst.gea(with(&["runner", "view", &name, "--json", "disabled"]));
+            assert_eq!(view.assert_ok(what).json()["disabled"], want, "{scope:?} {what}");
+        };
+        disabled(false, "a new runner");
+        inst.gea(with(&["runner", "disable", &name])).assert_ok("runner disable");
+        disabled(true, "after disable");
+        inst.gea(with(&["runner", "enable", &name])).assert_ok("runner enable");
+        disabled(false, "after enable");
+        inst.gea(with(&["runner", "delete", &name, "--yes"])).assert_ok("runner delete");
+        let after = inst.gea(with(&["runner", "list", "--json", "name"]));
+        assert!(!after.assert_ok("runner list").stdout.contains(&name), "{scope:?} still lists it");
+    }
+    let all = inst.gea(["runner", "list", "--admin", "--json", "id"]);
+    all.assert_ok("runner list --admin");
+}

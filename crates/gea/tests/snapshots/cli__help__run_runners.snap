@@ -2,7 +2,8 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-List the runners registered for this repository, an organization, you, or the instance
+List the runners registered for this repository, an organization, you, or the instance (also `gea
+runner list`)
 
 Usage: gea run runners [OPTIONS]
 

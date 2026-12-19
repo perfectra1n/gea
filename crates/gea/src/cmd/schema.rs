@@ -147,6 +147,8 @@ pub const SCHEMA: &[(&str, FieldTable)] = &[
     ("run list", FieldTable::Model(f::FIELDS_ACTION_WORKFLOW_RUN)),
     ("run runners", FieldTable::Model(f::FIELDS_ACTION_RUNNER)),
     ("run view", FieldTable::Model(f::FIELDS_ACTION_WORKFLOW_RUN)),
+    ("runner list", FieldTable::Model(f::FIELDS_ACTION_RUNNER)),
+    ("runner view", FieldTable::Model(f::FIELDS_ACTION_RUNNER)),
     ("search issues", FieldTable::Model(f::FIELDS_ISSUE)),
     ("search prs", FieldTable::Model(f::FIELDS_ISSUE)),
     ("search repos", FieldTable::Model(f::FIELDS_REPOSITORY)),

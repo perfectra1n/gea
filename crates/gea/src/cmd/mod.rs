@@ -52,6 +52,7 @@ pub mod reaction;
 pub mod release;
 pub mod repo;
 pub mod run;
+pub mod runner;
 pub(crate) use run::run_ref;
 pub mod schema;
 pub mod search;
@@ -122,6 +123,9 @@ pub enum Porcelain {
     /// Gitea Actions runs
     #[command(name = "run")]
     Run(run::Args),
+    /// Gitea Actions runners: list, enable, disable, unregister, and register new ones
+    #[command(name = "runner")]
+    Runner(runner::Args),
     /// Branches and their protection rules
     #[command(name = "branch")]
     Branch(branch::Args),
@@ -231,6 +235,7 @@ impl Porcelain {
             Self::Project(a) => project::run(globals, a),
             Self::Release(a) => release::run(globals, a),
             Self::Run(a) => run::run(globals, a),
+            Self::Runner(a) => runner::run(globals, a),
             Self::Branch(a) => branch::run(globals, a),
             Self::Commit(a) => commit::run(globals, a),
             Self::Ci(a) => ci::run(globals, a),

@@ -8,13 +8,14 @@ use gitea_model::{ActionRunner, ActionRunnersResponse, ActionWorkflowJob};
 
 use super::*;
 use crate::args::{ActionsOutcome, OwnerScope, RunnerStatus};
+use crate::cmd::runner;
 use crate::cmd::support;
-use crate::cmd::support::render::YesNo;
-use crate::cmd::support::{Emit, Scan, Scanned, Shown, Window};
+use crate::cmd::support::{Emit, Scan, Scanned, Window};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
+/// `gea run runners`: `gea runner list` under its first name.
 pub(super) async fn runners(
     rt: &Runtime,
     emit: &mut Emit,
@@ -22,35 +23,10 @@ pub(super) async fn runners(
     api: &Api,
     args: &RunnersArgs,
 ) -> Result<()> {
-    let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
-        slug(rt, globals).cloned()
-    })?;
-    let window = Window::new(None, globals);
-    let items = list_runners(api, &scope, false, window, |_| Scan::Keep).await?.items;
-
-    emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("runners"), |t| {
-        t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
-        for r in &items {
-            t.row([
-                r.id.to_string(),
-                defang_line(&r.name),
-                support::render::state_cell(rt.term(), defang_line(&r.status)),
-                defang_line(&labels(&runner_labels(r))),
-                support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
-                support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
-            ]);
-        }
-    })?;
-    if items.is_empty() && matches!(scope, OwnerScope::Repo(_)) {
-        support::note(
-            rt.term(),
-            "no runner is registered against this repository. Gitea lists organization and \
-             instance runners separately — try `gea run runners --org <owner>` or `--admin` — and \
-             if none of those carry the labels your workflows' `runs-on:` values name, jobs will \
-             wait forever. Register one with `act_runner register`.",
-        );
-    }
-    Ok(())
+    let runners = runner::Runners { api, scope: args.scope.resolve(rt, globals)? };
+    let all =
+        runner::ListArgs { scope: args.scope.clone(), limit: None, disabled: false, status: None };
+    runner::list(&runners, rt.term(), emit, globals, &all).await
 }
 
 /// A runner's label names. Gitea sends them as objects (`{id, name, type}`), but only the name is

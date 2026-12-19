@@ -213,6 +213,12 @@ mod output_contract {
         let fake = t::on(fake, "POST", "/api/v1/admin/cron/update_mirrors", t::empty());
         let fake = t::on(fake, "GET", "/api/v1/admin/actions/runners", Canned::json(200, RUNNERS));
         let fake = t::on(fake, "DELETE", "/api/v1/admin/actions/runners/2", t::empty());
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/admin/actions/runners/2",
+            Canned::json(200, r#"{"id":2,"name":"r1","status":"online"}"#),
+        );
         let fake = t::on(fake, "GET", "/api/v1/admin/emails", t::one_page(EMAILS));
         let fake = t::on(fake, "GET", "/api/v1/admin/emails/search", t::one_page(EMAILS));
         let unadopted = r#"["ada/restored","acme/leftover"]"#;

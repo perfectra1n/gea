@@ -8,6 +8,9 @@ const RUN: &str = r#"{"id":6442,"run_number":12,"status":"completed","conclusion
 /// Run 6443, still going, for `run cancel`.
 const RUN_IN_PROGRESS: &str = r#"{"id":6443,"run_number":13,"status":"in_progress","path":"ci.yml@refs/heads/main","event":"push"}"#;
 
+/// Two runners: `r1` enabled, `r2` disabled.
+const RUNNERS: &str = r#"{"total_count":2,"runners":[{"id":1,"name":"r1","status":"online"},{"id":2,"name":"r2","status":"offline","disabled":true}]}"#;
+
 /// The jobs of run 6442, for `--job`.
 const JOBS: &str = r#"{"total_count":1,"jobs":[{"id":901,"run_id":6442,"name":"build","status":"completed","conclusion":"failure"}]}"#;
 
@@ -56,6 +59,23 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/actions/runs/6442", RUN)],
         git: checkout,
     },
+    // ------------------------------------------------------------------------------- runner
+    Case {
+        argv: &["runner", "disable", "r1", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runners", RUNNERS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["runner", "enable", "r2", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runners", RUNNERS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["runner", "delete", "r1", "--yes", "--org", "acme"],
+        reads: &[("/api/v1/orgs/acme/actions/runners", RUNNERS)],
+        git: no_checkout,
+    },
+    Case { argv: &["runner", "token", "--user"], reads: &[], git: no_checkout },
     // ----------------------------------------------------------------------------------- ci
     Case {
         argv: &["ci", "rerun", SHA, "-R", "o/r"],

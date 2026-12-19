@@ -11,7 +11,7 @@ Usage: gea admin runner delete [OPTIONS] <RUNNER-ID>
 
 Arguments:
   <RUNNER-ID>
-          The runner's numeric id, as shown by `gea admin runner list`
+          The runner's numeric id, as shown by `gea admin runner list`, or its name
 
 Options:
       --yes

@@ -7,17 +7,17 @@
 //! question, and this is the command that answers it.
 //!
 //! Gitea does not say which scope a runner belongs to — its runner object carries no owner or
-//! repository — so this view cannot either. `gea run runners --org`/`--user` and the per-repository
-//! listing answer "whose is it" one scope at a time.
+//! repository — so this view cannot either. `gea runner list --org`/`--user` and the
+//! per-repository listing answer "whose is it" one scope at a time. Both verbs print through
+//! `gea runner` (`list --admin`, `delete --admin`).
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_client::gitea_model::ActionRunner;
 use gitea_core::error::Result;
 
-use crate::args::{RunnerStatus, YesArg, open_enum};
-use crate::cmd::support::render::YesNo;
-use crate::cmd::support::{self, Emit, FieldTable, Shown};
+use crate::args::{OwnerScope, RunnerStatus, YesArg, open_enum};
+use crate::cmd::runner::{self, RunnerRef};
+use crate::cmd::support::{Emit, FieldTable};
 use crate::global::GlobalOpts;
 
 /// The item, not `getAdminRunners`'s `{total_count, runners}` envelope: the items are what print.
@@ -48,9 +48,9 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The runner's numeric id, as shown by `gea admin runner list`
+    /// The runner's numeric id, as shown by `gea admin runner list`, or its name
     #[arg(value_name = "RUNNER-ID")]
-    pub id: String,
+    pub id: RunnerRef,
 
     #[command(flatten)]
     pub yes: YesArg,
@@ -67,59 +67,22 @@ pub fn writes(cmd: &Cmd) -> bool {
     matches!(cmd, Cmd::Delete(_))
 }
 
+/// `admin runner list` and `delete`: `gea runner list --admin` and `gea runner delete --admin`
+/// under their first names.
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
+    let runners = runner::Runners { api, scope: OwnerScope::Global };
+    let term = *emit.term();
     match cmd {
         Cmd::List(a) => {
-            let mut q = gitea_client::query::GetAdminRunnersQuery::default();
-            if a.disabled {
-                q = q.with_disabled(true);
-            }
-            let response = api.admin().get_admin_runners(&q).await?;
-            let total = u64::try_from(response.total_count).ok();
-            let mut runners = response.runners;
-            if let Some(cap) = support::Window::new(None, globals).bound() {
-                runners.truncate(cap);
-            }
-            // Filtered here because the endpoint has no status parameter.
-            let runners: Vec<ActionRunner> = match &a.status {
-                Some(want) => runners
-                    .into_iter()
-                    .filter(|r| r.status.eq_ignore_ascii_case(want.as_str()))
-                    .collect(),
-                None => runners,
+            let all = runner::ListArgs {
+                scope: runner::ScopeArgs { admin: true, ..runner::ScopeArgs::default() },
+                limit: None,
+                disabled: a.disabled,
+                status: a.status.clone(),
             };
-            let total = if a.status.is_some() { None } else { total };
-            emit.list(&runners, Shown::counted("runners").total(total), |table| {
-                table.headers(["ID", "NAME", "STATUS", "BUSY", "DISABLED", "LABELS"]);
-                for r in &runners {
-                    table.row([
-                        r.id.to_string(),
-                        r.name.clone(),
-                        r.status.clone(),
-                        support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
-                        support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
-                        r.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(","),
-                    ]);
-                }
-            })
+            runner::list(&runners, &term, emit, globals, &all).await
         }
-
-        Cmd::Delete(a) => {
-            support::confirm(
-                a.yes,
-                support::Action::Fragment(&format!(
-                    "unregister runner {} from this instance",
-                    a.id
-                )),
-            )?;
-            api.admin().delete_admin_runner(&a.id).await?;
-            emit.done(&format!(
-                "unregistered runner {}; the runner process is still running but will get no new \
-                 jobs",
-                a.id
-            ));
-            Ok(())
-        }
+        Cmd::Delete(a) => runner::delete(&runners, &term, std::slice::from_ref(&a.id), a.yes).await,
     }
 }
 

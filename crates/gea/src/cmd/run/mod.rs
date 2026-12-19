@@ -133,7 +133,7 @@ pub(crate) const LOG_CONCURRENCY: usize = 6;
 pub(crate) const RUN_FIELDS: FieldTable = FieldTable::Op("GetWorkflowRun");
 pub(crate) const JOB_FIELDS: FieldTable = FieldTable::Op("getWorkflowJob");
 const ARTIFACT_FIELDS: FieldTable = FieldTable::Op("getArtifact");
-const RUNNER_FIELDS: FieldTable = FieldTable::Op("getRepoRunner");
+const RUNNER_FIELDS: FieldTable = crate::cmd::runner::RUNNER_FIELDS;
 /// Why a log pump has no `--json` fields.
 pub(crate) const LOGS_ARE_TEXT: &str = "job logs are text, not a JSON document";
 
@@ -166,6 +166,7 @@ pub enum Cmd {
     /// Download a run's artifacts, or its log archive
     Download(DownloadArgs),
     /// List the runners registered for this repository, an organization, you, or the instance
+    /// (also `gea runner list`)
     Runners(RunnersArgs),
 }
 
@@ -333,15 +334,8 @@ pub struct DownloadArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct RunnersArgs {
-    /// Runners of an organization instead of this repository
-    #[arg(long, value_name = "ORG", conflicts_with_all = ["user", "admin"])]
-    pub org: Option<String>,
-    /// Your own runners instead of this repository's
-    #[arg(long, conflicts_with = "admin")]
-    pub user: bool,
-    /// Every runner on the instance (admin only)
-    #[arg(long)]
-    pub admin: bool,
+    #[command(flatten)]
+    pub scope: crate::cmd::runner::ScopeArgs,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
