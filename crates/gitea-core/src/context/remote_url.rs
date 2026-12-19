@@ -200,10 +200,19 @@ pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
 
     // Gitea's SSH paths are `owner/name` even on a subpath install, so an alias match takes
     // the whole path, with no subpath to strip.
-    match known.iter().find(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a))) {
-        Some(t) => repo_path(t.key, &segments),
-        None => Resolution::UnknownHost { url },
+    if let Some(t) = known.iter().find(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a))) {
+        return repo_path(t.key, &segments);
     }
+    // And so does an SSH remote on the instance's own host: `git@example.org:o/r` is o/r on
+    // the install at example.org/gitea. Only when one install on that host is saved: with two,
+    // nothing in the remote says which, and naming one with `ssh_host` does.
+    if url.is_ssh_like() {
+        let mut on_host = known.iter().map(|t| t.key).filter(|k| url.matches(k));
+        if let (Some(only), None) = (on_host.next(), on_host.next()) {
+            return repo_path(only, &segments);
+        }
+    }
+    Resolution::UnknownHost { url }
 }
 
 /// `segments` as exactly `owner/name` on `host`, or why not.
@@ -591,6 +600,32 @@ mod tests {
         assert!(matches!(
             resolve("git@work-forge:gitea/owner/repo.git", &known),
             Resolution::NotARepoPath { .. }
+        ));
+    }
+
+    /// Bug this prevents: an SSH remote of a subpath install (`git@example.org:o/r`, which is
+    /// how Gitea writes it, with no subpath) resolving only once `ssh_host` named the host.
+    #[test]
+    fn an_ssh_remote_of_a_subpath_install_resolves_without_ssh_host() {
+        let keys = [key("https://example.org/gitea")];
+        let known = plain(&keys);
+        for input in ["git@example.org:owner/repo.git", "ssh://git@example.org:2222/owner/repo"] {
+            assert_eq!(
+                matched(resolve(input, &known)),
+                ("example.org/gitea".to_owned(), "owner/repo".to_owned()),
+                "{input}"
+            );
+        }
+        // An HTTPS remote still has to carry the subpath.
+        assert!(!matches!(
+            resolve("https://example.org/owner/repo", &known),
+            Resolution::Matched { .. }
+        ));
+        // Two installs on the one host: the remote cannot say which.
+        let two = [key("https://example.org/a"), key("https://example.org/b")];
+        assert!(matches!(
+            resolve("git@example.org:owner/repo.git", &plain(&two)),
+            Resolution::UnknownHost { .. }
         ));
     }
 
