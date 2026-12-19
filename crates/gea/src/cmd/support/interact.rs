@@ -76,6 +76,10 @@ impl std::fmt::Display for Why {
 
 /// Decide, from the session, the environment, the terminal and (when there is one) the
 /// configuration for `host`.
+///
+/// Once a [`Runtime`] exists the session already carries its host's `prompt` setting (see
+/// [`crate::session::adopt_host_prompt`]), so `config` matters only to a command that has a
+/// configuration and no runtime yet (`auth`'s).
 pub fn prompting(config: Option<(&Config, Option<&str>)>) -> Prompting {
     let disabled = config.is_some_and(|(c, host)| c.prompt(host) == Prompt::Disabled);
     refusal(Asking::Question, disabled).map_or(Prompting::Allowed, Prompting::Disabled)
@@ -93,8 +97,8 @@ pub enum Asking {
 /// The one decision behind every prompt and every editor: why the person may not be asked, if
 /// they may not. A dry run of a write, `--no-input`, `GEA_PROMPT_DISABLED` and a host's
 /// `prompt = "disabled"` stop both alike, as the docs promise; only a question also needs the
-/// streams to be terminals. `config_disabled` is that host setting, read by the caller that has
-/// the configuration.
+/// streams to be terminals. `config_disabled` is that host setting, read by a caller that has
+/// the configuration; once a runtime has adopted its host's setting the session carries it too.
 pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
     if crate::session::previews_writes() {
         Some(Why::DryRun)
@@ -102,7 +106,7 @@ pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
         Some(Why::NoInput)
     } else if prompting_disabled() {
         Some(Why::Env)
-    } else if config_disabled {
+    } else if config_disabled || crate::session::host_prompt_disabled() {
         Some(Why::Config)
     } else if asking == Asking::Question && !streams_are_terminals() {
         Some(Why::NotATerminal)
@@ -263,8 +267,9 @@ pub fn confirm_runtime(rt: &Runtime, yes: bool, action: &str) -> Result<()> {
 /// here, so a caller that forgot to check the gate fails with a usage error instead of reading
 /// a terminal that `--no-input` or a dry run promised would not be read.
 ///
-/// Only the process-wide reasons are checked (`--no-input`, a dry run, the environment, the
-/// terminal); a caller holding a configuration still checks [`may_prompt_for`] first.
+/// The session's reasons are checked (`--no-input`, a dry run, the environment, the host's
+/// `prompt` setting once a runtime has adopted it, the terminal); a command with a
+/// configuration and no runtime yet checks [`may_prompt_for`] first.
 fn ensure_allowed(needed: Needed<'_>) -> Result<()> {
     match prompting(None) {
         Prompting::Allowed => Ok(()),
@@ -651,6 +656,26 @@ mod tests {
         // `--yes` never prompts, whatever the gate says.
         assert!(confirm_action(false, true, "delete webhook 4").is_ok());
         assert!(confirm_action(true, true, "delete webhook 4").is_ok());
+    }
+
+    /// Bug this prevents: `prompt = "disabled"` for a host being honoured by the commands that
+    /// held a configuration and ignored by the ones that confirmed with only a terminal to hand
+    /// (`webhook delete`, `deploy-key delete`, `admin user delete`, …), so on a terminal they
+    /// asked anyway. Once the runtime has adopted the host's setting, every gate reports it.
+    #[test]
+    fn the_hosts_prompt_setting_reaches_every_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::empty_at(dir.path());
+        config.set(None, "prompt", "disabled").unwrap();
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        crate::session::adopt_host_prompt(config.prompt(Some("git.example.org")));
+        let gate = prompting(None);
+        let term = crate::output::Term { tty: true, ..crate::output::Term::piped() };
+        let e = confirm_term(&term, false, "delete webhook 4").unwrap_err();
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        assert_eq!(gate, Prompting::Disabled(Why::Config));
+        assert!(e.to_string().contains("--yes"), "{e}");
+        assert_ne!(prompting(None), Prompting::Disabled(Why::Config), "a new command starts over");
     }
 
     /// Ctrl-C is a cancellation (exit 130), not a failure of the command.
