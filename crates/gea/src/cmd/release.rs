@@ -860,15 +860,21 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         return Err(support::usage(format!("the asset is already called {:?}", a.name)));
     }
     // Gitea would accept the duplicate, and a release with two files of one name serves one of
-    // them at random.
-    if shared::asset_by_name(&release, a.new_name.as_str()).is_some() {
+    // them at random. Compared as `release download` compares them, ignoring case: two names
+    // that are one file on a case-insensitive disk could not both be downloaded. The asset
+    // itself does not count, so `a.tgz` can become `A.tgz`.
+    let clash = release
+        .assets
+        .iter()
+        .find(|other| other.id != asset.id && same_asset_name(&other.name, a.new_name.as_str()));
+    if let Some(clash) = clash {
         return Err(support::usage(format!(
             "{} already has an asset called {:?}; delete it first with `gea release \
              delete-asset {} {}`",
             release.tag_name,
-            a.new_name.as_str(),
+            clash.name,
             shell_word(&release.tag_name),
-            shell_word(a.new_name.as_str())
+            shell_word(&clash.name)
         )));
     }
     let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.to_string()) };
@@ -907,11 +913,9 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
     // Every name is checked against the release before the first upload, so a refusal (exit 2)
     // still means nothing was sent.
     if !a.clobber {
-        let taken = a
-            .assets
-            .iter()
-            .zip(&names)
-            .find(|(_, name)| release.assets.iter().any(|asset| asset.name == name.as_str()));
+        let taken = a.assets.iter().zip(&names).find(|(_, name)| {
+            release.assets.iter().any(|asset| same_asset_name(&asset.name, name))
+        });
         if let Some((path, name)) = taken {
             return Err(asset_taken(name, path));
         }
@@ -942,7 +946,7 @@ fn upload_names(paths: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> 
     let names =
         paths.iter().map(|path| transfer::upload_name(path, rename)).collect::<Result<Vec<_>>>()?;
     for (i, name) in names.iter().enumerate() {
-        if let Some(j) = names[..i].iter().position(|earlier| earlier == name) {
+        if let Some(j) = names[..i].iter().position(|earlier| same_asset_name(earlier, name)) {
             return Err(support::usage(format!(
                 "{} and {} would both be uploaded as {name:?}; upload one of them on its own \
                  with `gea release upload --name` to call it something else",
@@ -952,6 +956,12 @@ fn upload_names(paths: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> 
         }
     }
     Ok(names)
+}
+
+/// Whether two asset names are one asset name: ignoring case, the rule `release download`
+/// applies, because a case-insensitive disk saves both to one file.
+fn same_asset_name(a: &str, b: &str) -> bool {
+    support::resolve::same_name_ci(a, b)
 }
 
 /// Uploading `path` as `name`, which the release already has, without `--clobber`.
@@ -1003,13 +1013,15 @@ async fn upload_one(
     clobber: bool,
     existing: &[Attachment],
 ) -> Result<Attachment> {
-    if let Some(old) = existing.iter().find(|a| a.name == name) {
-        if !clobber {
-            return Err(asset_taken(name, path));
-        }
-        // Deleted first: Gitea happily accepts two assets with the same name, and a release
-        // with two `gea-x86_64.tar.gz` files is worse than a failed upload. A dry run withheld
-        // it, and goes on to preview the upload that follows it.
+    let olds: Vec<&Attachment> =
+        existing.iter().filter(|a| same_asset_name(&a.name, name)).collect();
+    if !olds.is_empty() && !clobber {
+        return Err(asset_taken(name, path));
+    }
+    // Deleted first, every one of that name (Gitea accepts twins): a release with two
+    // `gea-x86_64.tar.gz` files is worse than a failed upload. A dry run withheld each, and
+    // goes on to preview the upload that follows.
+    for old in olds {
         let deleted = cx
             .api
             .repo()
@@ -1665,6 +1677,28 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("\"checksums.txt\" is already attached"), "{e}");
         assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing was uploaded");
+    }
+
+    /// Names that differ only in case are one asset name, as `release download` sees them:
+    /// `upload v1 CHECKSUMS.TXT` beside `checksums.txt` is refused like an exact clash.
+    #[tokio::test]
+    async fn upload_refuses_a_name_that_differs_only_in_case() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHECKSUMS.TXT");
+        std::fs::write(&path, "x").unwrap();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: vec![path],
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing was sent");
     }
 
     /// Bug this prevents: `upload v1 linux/app.tgz mac/app.tgz` making two assets of one name,
