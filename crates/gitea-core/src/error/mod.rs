@@ -726,6 +726,8 @@ pub enum Resource {
     Runner,
     Secret,
     Tag,
+    /// A tag protection rule, which the routes address by a numeric id.
+    TagProtection,
     Team,
     /// An access token.
     Token,
@@ -771,6 +773,7 @@ impl Resource {
             Self::Runner => "runner",
             Self::Secret => "secret",
             Self::Tag => "tag",
+            Self::TagProtection => "tag protection rule",
             Self::Team => "team",
             Self::Token => "token",
             Self::Topic => "topic",

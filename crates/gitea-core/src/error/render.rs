@@ -1198,6 +1198,11 @@ fn list_command(
         Resource::Label => "label list",
         Resource::Milestone => "milestone list",
         Resource::WorkflowRun => "run list",
+        Resource::Branch => "branch list",
+        Resource::BranchProtection => "branch protection list",
+        Resource::Commit => "commit list",
+        Resource::Tag => "tag list",
+        Resource::TagProtection => "tag protection list",
         // `team list` lists one organization's teams, so without one it is the organizations.
         Resource::Team => {
             return match org {
@@ -1212,11 +1217,8 @@ fn list_command(
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
         | Resource::Attachment
-        | Resource::Branch
-        | Resource::BranchProtection
         | Resource::Collaborator
         | Resource::Comment
-        | Resource::Commit
         | Resource::File
         | Resource::GpgKey
         | Resource::Job
@@ -1229,7 +1231,6 @@ fn list_command(
         | Resource::ReviewComment
         | Resource::Runner
         | Resource::Secret
-        | Resource::Tag
         | Resource::Token
         | Resource::Topic
         | Resource::TrackedTime
