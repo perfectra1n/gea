@@ -22,7 +22,7 @@ use gitea_client::query::{
 };
 use gitea_core::error::{Error, Result};
 use gitea_core::http::encode;
-use gitea_core::types::ids::{CommentId, IssueIndex};
+use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
 use gitea_model::{Comment, Issue};
 
 use crate::args::{OpenClosed, UserArg, resolve_users};
@@ -185,7 +185,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
-    let resolve_labels = shared::label_ids(&cx.api, cx.repo()?, &draft.labels);
+    let resolve_labels = support::resolve::label_ids(&cx.api, cx.repo()?, &draft.labels);
     let resolve_milestone = async {
         match &draft.milestone {
             Some(title) => shared::milestone_by_title(cx, title).await.map(Some),
@@ -202,7 +202,7 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         title: draft.title.clone(),
         body: Some(draft.body.clone()),
         assignees: Some(assignees.clone()),
-        labels: Some(label_ids),
+        labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         ..gitea_model::CreateIssueOption::default()
     };
     if let Some(m) = &milestone {
@@ -612,8 +612,11 @@ async fn edit(cx: &Cx, a: &EditArgs) -> Result<()> {
     }
     // Gitea's `DELETE …/labels/{id}` takes an id only, so the names are resolved first — and
     // all of them before the first delete, so a typo in the second name removes nothing.
-    for id in shared::label_ids(&cx.api, cx.repo()?, &a.remove_label).await? {
-        cx.api.issue().remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id).await?;
+    for id in support::resolve::label_ids(&cx.api, cx.repo()?, &a.remove_label).await? {
+        cx.api
+            .issue()
+            .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
+            .await?;
     }
 
     let issue = if patch.is_empty() {

@@ -4,6 +4,20 @@
 //! because those are what a human has; the API wants an id. Every such lookup goes through
 //! [`pick`], which applies the caller's [`Matching`] rule and refuses to guess: when there is
 //! not exactly one hit it returns a [`Miss`], and the caller turns that into its error.
+//!
+//! The lookups themselves live here too, one per kind of thing, so that `gea issue`, `gea pr`
+//! and `gea label` cannot drift apart on what `-l bug` means.
+
+use std::fmt;
+
+use futures::StreamExt;
+use gitea_client::Api;
+use gitea_core::error::{Error, Result};
+use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::LabelId;
+use gitea_model::Label;
+
+use super::usage;
 
 /// How a typed name is matched against what exists. Each caller states its rule; nothing is
 /// guessed.
@@ -76,6 +90,166 @@ fn ignoring_case<'a, T>(items: &'a [T], name: &str, key: &impl Fn(&T) -> &str) -
         }
     }
     hits
+}
+
+/// What a lookup was for, in the words its refusals use.
+#[derive(Debug, Clone, Copy)]
+pub struct Noun {
+    /// One of them: `label`.
+    pub one: &'static str,
+    /// Several: `labels`.
+    pub many: &'static str,
+    /// How one is called: `named`, `titled`.
+    pub called: &'static str,
+    /// What it is called by, plural: `names`, `titles`.
+    pub keys: &'static str,
+}
+
+/// A repository's or organization's label, called by its name.
+pub const LABEL: Noun = Noun { one: "label", many: "labels", called: "named", keys: "names" };
+
+impl<T> Miss<'_, T> {
+    /// The convention's refusal (`docs/porcelain-conventions.md`): a `Usage` error naming
+    /// `place` and, when nothing matched, every name there is, sorted.
+    ///
+    /// `Usage` rather than `ResourceNotFound` because nothing was sent: this is a name the user
+    /// typed that does not exist, discovered locally, and the list of what does exist is the
+    /// useful part. `id_of` names each of several hits, so the user can tell them apart.
+    pub fn into_error(
+        self,
+        noun: Noun,
+        name: &str,
+        place: &dyn fmt::Display,
+        id_of: impl Fn(&T) -> String,
+    ) -> Error {
+        match self {
+            Miss::None { mut known } => {
+                known.sort_unstable();
+                usage(format!(
+                    "{place} has no {} {} {name:?}; it has: {}",
+                    noun.one,
+                    noun.called,
+                    if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+                ))
+            }
+            Miss::Ambiguous { hits } => usage(format!(
+                "{place} has {} {} {} {name:?} (ids {}); Gitea does not require {} to be \
+                 unique, so rename or delete one — gea will not guess which you meant",
+                hits.len(),
+                noun.many,
+                noun.called,
+                hits.iter().map(|hit| id_of(hit)).collect::<Vec<_>>().join(", "),
+                noun.keys,
+            )),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------- labels
+
+/// Whether a label lives on a repository or on an organization.
+///
+/// Gitea has both, and they are different objects with different ids on different routes —
+/// a fact `gh` has no equivalent for, and the reason `--org` exists on every `label`
+/// subcommand.
+#[derive(Debug, Clone)]
+pub enum LabelScope {
+    /// A repository's own labels.
+    Repo(RepoSlug),
+    /// An organization's labels, which its repositories share.
+    Org(String),
+}
+
+impl fmt::Display for LabelScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Repo(slug) => write!(f, "{slug}"),
+            Self::Org(org) => write!(f, "organization {org}"),
+        }
+    }
+}
+
+/// Every label in a scope, following pagination to the end.
+pub async fn labels(api: &Api, scope: &LabelScope) -> Result<Vec<Label>> {
+    let mut out = Vec::new();
+    match scope {
+        LabelScope::Repo(slug) => {
+            let q = gitea_client::query::IssueListLabelsQuery::default();
+            let mut stream = api.issue().list_labels(&slug.owner, &slug.name, &q);
+            while let Some(item) = stream.next().await {
+                out.push(item?);
+            }
+        }
+        LabelScope::Org(org) => {
+            let q = gitea_client::query::OrgListLabelsQuery::default();
+            let mut stream = api.org().list_labels(org, &q);
+            while let Some(item) = stream.next().await {
+                out.push(item?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The label of `scope` called `name`, ignoring case: label names are display strings, and
+/// `Bug` vs `bug` is not a distinction worth a refusal.
+pub async fn label(api: &Api, scope: &LabelScope, name: &str) -> Result<Label> {
+    let all = labels(api, scope).await?;
+    pick(&all, name, label_name, Matching::IgnoreCase)
+        .cloned()
+        .map_err(|miss| miss.into_error(LABEL, name, scope, |l| l.id.to_string()))
+}
+
+/// Resolve label **names** to the ids `CreateIssueOption.labels` and
+/// `CreatePullRequestOption.labels` want.
+///
+/// The create endpoint takes ids only, so a porcelain `-l bug` has to look them up; without
+/// this, `gea issue create -l bug` would be `gea issue create -l 4`, which nobody can type
+/// from memory. The repository's labels are searched first, then the owning organization's,
+/// because that is the order Gitea's own UI offers them in; a repository label shadows an
+/// organization label of the same name.
+///
+/// `gea pr` uses this too: Gitea models a pull request *as* an issue — same index space, same
+/// labels, same `/issues/{index}` route. A copy that searched only the repository's own labels
+/// once made `gea pr create -l <an org label>` fail for a label the server would have accepted.
+pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<Vec<LabelId>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let repo = labels(api, &LabelScope::Repo(slug.clone())).await?;
+    let in_repo = |name: &str| pick(&repo, name, label_name, Matching::IgnoreCase);
+    // Only pay for the organization's labels if a name is still unaccounted for: on a
+    // user-owned repository the `/orgs/{owner}` call is a guaranteed 404, so a failure here
+    // means "no organization labels", not an error.
+    let org = if names.iter().any(|n| matches!(in_repo(n), Err(Miss::None { .. }))) {
+        labels(api, &LabelScope::Org(slug.owner.clone())).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    names
+        .iter()
+        .map(|name| {
+            let hit = match in_repo(name) {
+                Err(Miss::None { .. }) => {
+                    pick(&org, name, label_name, Matching::IgnoreCase).map_err(|miss| match miss {
+                        // Name both scopes' labels: either would have done.
+                        Miss::None { .. } => {
+                            Miss::None { known: repo.iter().chain(&org).map(label_name).collect() }
+                        }
+                        ambiguous @ Miss::Ambiguous { .. } => ambiguous,
+                    })
+                }
+                found => found,
+            };
+            hit.map(|l| l.id)
+                .map_err(|miss| miss.into_error(LABEL, name, slug, |l| l.id.to_string()))
+        })
+        .collect()
+}
+
+fn label_name(label: &Label) -> &str {
+    &label.name
 }
 
 #[cfg(test)]
@@ -175,5 +349,59 @@ mod tests {
         {
             assert_eq!(picked(&items, "x", rule), Err("none of []".to_owned()));
         }
+    }
+
+    // ------------------------------------------------------------------------------- labels
+
+    fn label_routes() -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(
+                c,
+                r#"[{"id":1,"name":"bug"},{"id":2,"name":"dup"},{"id":3,"name":"dup"}]"#,
+            )
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/orgs/o/labels", |c| {
+            testing::paged(c, r#"[{"id":10,"name":"Bug"},{"id":11,"name":"org-only"}]"#)
+        });
+        std::sync::Arc::new(fake)
+    }
+
+    /// A repository label shadows an organization label of the same name, and the organization's
+    /// labels are fetched only for a name the repository lacks.
+    #[tokio::test]
+    async fn label_ids_search_the_repository_then_its_organization() {
+        use crate::cmd::support::testing;
+        let fake = label_routes();
+        let api = testing::api(fake.clone());
+        let slug = RepoSlug::new("o", "r");
+
+        let ids = label_ids(&api, &slug, &["BUG".to_owned()]).await.unwrap();
+        assert_eq!(ids, [LabelId::new(1)]);
+        assert!(testing::calls(&fake, "GET", "/api/v1/orgs/o/labels").is_empty());
+
+        let ids = label_ids(&api, &slug, &["bug".to_owned(), "org-only".to_owned()]).await.unwrap();
+        assert_eq!(ids, [LabelId::new(1), LabelId::new(11)]);
+    }
+
+    /// Bug this prevents: `-l dup` attaching whichever of two labels called `dup` the server
+    /// listed first.
+    #[tokio::test]
+    async fn label_ids_refuse_a_name_two_labels_share_and_list_every_name_on_a_miss() {
+        use crate::cmd::support::testing;
+        let api = testing::api(label_routes());
+        let slug = RepoSlug::new("o", "r");
+
+        let err = label_ids(&api, &slug, &["dup".to_owned()]).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains(r#"o/r has 2 labels named "dup" (ids 2, 3)"#), "{err}");
+
+        let err = label_ids(&api, &slug, &["nope".to_owned()]).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string()
+                .contains(r#"o/r has no label named "nope"; it has: Bug, bug, dup, dup, org-only"#),
+            "{err}"
+        );
     }
 }

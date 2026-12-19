@@ -58,6 +58,7 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
@@ -474,7 +475,7 @@ async fn classic(
     // network delivered first. Unwrapped in the order the requests used to be made in, the
     // command reports exactly what it always reported.
     let resolve_assignees = resolve_users(api, &args.assignee);
-    let resolve_labels = common::label_ids(api, slug, &args.label);
+    let resolve_labels = support::resolve::label_ids(api, slug, &args.label);
     let resolve_milestone = async {
         match &args.milestone {
             Some(title) => common::milestone_id(api, slug, title).await.map(Some),
@@ -483,7 +484,7 @@ async fn classic(
     };
     let resolved = futures::join!(resolve_assignees, resolve_labels, resolve_milestone);
     body.assignees = Some(resolved.0?);
-    body.labels = Some(resolved.1?);
+    body.labels = Some(resolved.1?.into_iter().map(LabelId::get).collect());
     if let Some(id) = resolved.2? {
         body.milestone = Some(id);
     }

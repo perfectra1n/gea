@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_client::meta_types::FieldSpec as GenSpec;
-use gitea_core::error::{Error, Resource, Result};
+use gitea_core::error::{Resource, Result};
 use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
@@ -68,6 +68,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::args::OpenClosed;
+use crate::cmd::support::resolve::LabelScope;
 use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
 use crate::output::template::funcs::timeago_between;
@@ -613,103 +614,6 @@ pub async fn patch_label(
         ),
     };
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
-}
-
-/// Whether a label lives on a repository or on an organization.
-///
-/// Gitea has both, and they are different objects with different ids on different routes —
-/// a fact `gh` has no equivalent for, and the reason `--org` exists on every `label`
-/// subcommand.
-#[derive(Debug, Clone)]
-pub enum LabelScope {
-    Repo(RepoSlug),
-    Org(String),
-}
-
-impl std::fmt::Display for LabelScope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Repo(slug) => write!(f, "{slug}"),
-            Self::Org(org) => write!(f, "organization {org}"),
-        }
-    }
-}
-
-/// Every label in a scope, following pagination to the end.
-pub async fn all_labels(api: &Api, scope: &LabelScope) -> Result<Vec<Label>> {
-    let mut out = Vec::new();
-    match scope {
-        LabelScope::Repo(slug) => {
-            let q = gitea_client::query::IssueListLabelsQuery::default();
-            let mut stream = api.issue().list_labels(&slug.owner, &slug.name, &q);
-            while let Some(item) = stream.next().await {
-                out.push(item?);
-            }
-        }
-        LabelScope::Org(org) => {
-            let q = gitea_client::query::OrgListLabelsQuery::default();
-            let mut stream = api.org().list_labels(org, &q);
-            while let Some(item) = stream.next().await {
-                out.push(item?);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Resolve label **names** to the ids `CreateIssueOption.labels` and
-/// `CreatePullRequestOption.labels` want.
-///
-/// The create endpoint takes ids only, so a porcelain `-l bug` has to look them up; without
-/// this, `gea issue create -l bug` would be `gea issue create -l 4`, which nobody can type
-/// from memory. Repository labels are searched first, then the owning organization's, because
-/// that is the order Gitea's own UI offers them in. The match is case-insensitive: label
-/// names are display strings, and `Bug` vs `bug` is not a distinction worth a 404.
-///
-/// `gea pr` reaches for this too, which is why it takes an `Api` and a slug rather than a
-/// [`Cx`]. Gitea models a pull request *as* an issue — same index space, same labels, same
-/// `/issues/{index}` route — so `pr` depending on the issue group's label resolver is the real
-/// shape of the data, not a leftover. The copy `pr` used to carry searched only the repository's
-/// own labels, so `gea pr create -l <an org label>` failed with "has no label called" for a
-/// label the server would have accepted.
-pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<Vec<i64>> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut known = all_labels(api, &LabelScope::Repo(slug.clone())).await?;
-    // Only pay for the organization's labels if a name is still unaccounted for: on a
-    // user-owned repository the `/orgs/{owner}` call is a guaranteed 404.
-    if names.iter().any(|n| !known.iter().any(|l| l.name.eq_ignore_ascii_case(n)))
-        && let Ok(org) = all_labels(api, &LabelScope::Org(slug.owner.clone())).await
-    {
-        known.extend(org);
-    }
-
-    let mut ids = Vec::with_capacity(names.len());
-    for name in names {
-        let hit = known
-            .iter()
-            .find(|l| l.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| label_missing(name, &known, slug))?;
-        ids.push(hit.id.get());
-    }
-    Ok(ids)
-}
-
-/// "there is no label called that, and here are the ones there are".
-///
-/// A `Usage` error rather than `ErrorKind::Validation`: nothing was sent, so a headline of "the
-/// server rejected the values in this request (HTTP 422)" would be a lie about where the problem
-/// is. The taxonomy has no variant for "a name you typed does not exist locally, and here is the
-/// list" — reported alongside this change; `ResourceNotFound` is the right shape but carries no
-/// room for the list, which is the part that makes the message useful.
-fn label_missing(name: &str, known: &[Label], slug: &RepoSlug) -> Error {
-    let mut available: Vec<&str> = known.iter().map(|l| l.name.as_str()).collect();
-    available.sort_unstable();
-    support::usage(format!(
-        "{slug} has no label named {name:?}; it has: {}",
-        if available.is_empty() { "none".to_owned() } else { available.join(", ") }
-    ))
 }
 
 /// Resolve a milestone **title** to its id.

@@ -313,14 +313,6 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     out
 }
 
-/// Turn `-l/--label` names into the ids `CreatePullRequestOption.labels` wants.
-///
-/// One resolver, in the issue group, because Gitea models a pull request **as** an issue: the
-/// labels are the same objects on the same routes. The copy that used to live here searched only
-/// the repository's own labels, so `-l <an org label>` was refused for a label the server would
-/// have taken — the divergence that having two of these produces.
-pub use crate::cmd::issue::shared::label_ids;
-
 /// Turn a `-m/--milestone` title into the id the API wants, refusing a title two milestones share.
 pub async fn milestone_id(api: &Api, slug: &RepoSlug, title: &str) -> Result<i64> {
     // A number is accepted as itself: somebody who already has the id should not be forced to look

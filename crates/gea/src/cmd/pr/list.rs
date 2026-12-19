@@ -17,6 +17,7 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::LabelId;
 use gitea_model::PullRequest;
 
 use super::common;
@@ -143,7 +144,7 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
         if args.label.is_empty() {
             return Ok(None);
         }
-        common::label_ids(api, slug, &args.label).await.map(Some)
+        support::resolve::label_ids(api, slug, &args.label).await.map(Some)
     };
     let resolve_assignee = async {
         match &args.assignee {
@@ -161,7 +162,7 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
         query = query.with_poster(poster);
     }
     if let Some(ids) = labels {
-        query = query.with_labels(ids);
+        query = query.with_labels(ids.into_iter().map(LabelId::get).collect());
     }
     let client_side = assignee.is_some()
         || args.head.is_some()

@@ -22,6 +22,7 @@
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result, http::Request, http::encode};
 use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
@@ -350,7 +351,7 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
                 found.pr.labels.iter().map(|l| l.name.clone()).collect(),
                 Compare::IgnoreCase,
             );
-            common::label_ids(&api, &found.slug, &names).await.map(Some)
+            support::resolve::label_ids(&api, &found.slug, &names).await.map(Some)
         };
         let resolve_assignees = async {
             if assignees.is_empty() {
@@ -378,6 +379,7 @@ pub fn run_edit(globals: &GlobalOpts, args: &EditArgs) -> Result<()> {
             body.insert("milestone".to_owned(), Value::from(id));
         }
         if let Some(ids) = resolved.1? {
+            let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
             body.insert("labels".to_owned(), Value::from(ids));
         }
         if let Some(names) = resolved.2? {

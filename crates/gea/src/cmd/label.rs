@@ -26,8 +26,9 @@ use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
 
 use crate::args::{DefaultOwner, RepoArg, YesArg};
-use crate::cmd::issue::shared::{self, Cx, LabelPatch, LabelScope, Out, label_chip};
+use crate::cmd::issue::shared::{self, Cx, LabelPatch, Out, label_chip};
 use crate::cmd::support;
+use crate::cmd::support::resolve::{self, LabelScope};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 use crate::runtime::Runtime;
@@ -226,10 +227,8 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
         // command into a hard error.
         let owner = cx.repo()?.owner.clone();
         let org_scope = LabelScope::Org(owner.clone());
-        let (repo, org) = futures::join!(
-            shared::all_labels(&cx.api, scope),
-            shared::all_labels(&cx.api, &org_scope)
-        );
+        let (repo, org) =
+            futures::join!(resolve::labels(&cx.api, scope), resolve::labels(&cx.api, &org_scope));
         // Reassembled repository-first, organization-second, which is the order the serial
         // version produced and the order the SCOPE column is read in.
         let mut rows: Vec<(String, Label)> =
@@ -240,14 +239,10 @@ async fn list(cx: &Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArgs) -
         }
         rows
     } else {
-        shared::all_labels(&cx.api, scope)
-            .await?
-            .into_iter()
-            .map(|l| (scope_word(scope), l))
-            .collect()
+        resolve::labels(&cx.api, scope).await?.into_iter().map(|l| (scope_word(scope), l)).collect()
     };
 
-    // Counted before the cap is applied: `all_labels` walks the whole collection, so the total
+    // Counted before the cap is applied: `resolve::labels` walks the whole collection, so the total
     // the banner needs is already here and costs no second request.
     let total = rows.len() as u64;
     let window = support::Window::new(a.limit, globals);
@@ -340,7 +335,7 @@ async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
     // The edit endpoint is by id, and the user typed a name, so the id is looked up. This is
     // also the check that the label exists: a PATCH against a guessed id would hit a *different*
     // label.
-    let existing = by_name(cx, scope, &a.name).await?;
+    let existing = resolve::label(&cx.api, scope, &a.name).await?;
     let label = shared::patch_label(cx, scope, existing.id, &patch).await?;
     emit(cx, &label, "Updated", scope)
 }
@@ -348,7 +343,7 @@ async fn edit(cx: &Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
-    let existing = by_name(cx, scope, &a.name).await?;
+    let existing = resolve::label(&cx.api, scope, &a.name).await?;
     cx.confirm(
         &format!(
             "Delete label {:?} from {scope} (it is removed from every issue using it)",
@@ -371,12 +366,12 @@ async fn delete(cx: &Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
 // --------------------------------------------------------------------------------- clone
 
 async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArgs) -> Result<()> {
-    let from = shared::all_labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
+    let from = resolve::labels(&cx.api, &LabelScope::Repo(source.clone())).await?;
     if from.is_empty() {
         support::note(&cx.term, &format!("{source} has no labels to copy"));
         return cx.out.table(&Table::new(&cx.term));
     }
-    let existing = shared::all_labels(&cx.api, scope).await?;
+    let existing = resolve::labels(&cx.api, scope).await?;
 
     let mut created: Vec<Label> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -440,19 +435,6 @@ async fn clone_from(cx: &Cx, scope: &LabelScope, source: &RepoSlug, a: &CloneArg
 // ------------------------------------------------------------------------------- helpers
 
 /// A label by name, with a message that lists what does exist.
-async fn by_name(cx: &Cx, scope: &LabelScope, name: &str) -> Result<Label> {
-    let labels = shared::all_labels(&cx.api, scope).await?;
-    if let Some(hit) = labels.iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
-        return Ok(hit.clone());
-    }
-    let mut names: Vec<&str> = labels.iter().map(|l| l.name.as_str()).collect();
-    names.sort_unstable();
-    Err(support::usage(format!(
-        "{scope} has no label named {name:?}; it has: {}",
-        if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-    )))
-}
-
 /// A colour the server sent, as `gea` prints and re-sends it: `e11d21` becomes `#e11d21`.
 ///
 /// Gitea accepts both on the way in and answers with the bare form, so normalising on the way
@@ -539,7 +521,7 @@ mod tests {
 
     /// Bug this prevents — the reported one. Against a real Gitea with 61 labels the banner
     /// said `Showing 30 labels`, which is the one thing a truncation banner must not do: claim a
-    /// count without admitting the 31 it withheld. `all_labels` walks the whole collection, so
+    /// count without admitting the 31 it withheld. `resolve::labels` walks the whole collection, so
     /// the total is already in hand before `-L` is applied and costs no second request.
     #[tokio::test]
     async fn a_truncated_list_says_how_many_it_withheld() {
@@ -773,7 +755,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake, &buf, &globals, Term::piped());
-        let e = by_name(&cx, &LabelScope::Repo(slug()), "nope").await.unwrap_err();
+        let e = resolve::label(&cx.api, &LabelScope::Repo(slug()), "nope").await.unwrap_err();
         assert!(e.to_string().contains("bug, ci"), "{e}");
     }
 }
