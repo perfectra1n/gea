@@ -1,7 +1,7 @@
 ---
 source: crates/gea/src/cmd/pr/checks.rs
-assertion_line: 787
-expression: "human(&s, false)"
+assertion_line: 771
+expression: human(&s)
 ---
 CHECK        STATE    AGE  DETAILS
 ci / build   success       /them/proj/actions/runs/6441/jobs/64411
@@ -9,4 +9,4 @@ ci / test    pending       /them/proj/actions/runs/6442/jobs/64421
 ci / queued  pending       /them/proj/actions/runs/6443/jobs/64431
 
 1 passed, 0 failed, 2 pending, 0 skipped
-next: gea ci watch 42 --host gitea.example.org
+next: gea ci watch 42 --host gitea.example.org -R them/proj

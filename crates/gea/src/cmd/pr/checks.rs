@@ -39,7 +39,6 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
-use gitea_core::context::{RepoContext, RepoSource};
 use gitea_core::error::FailedCheck;
 use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
@@ -125,19 +124,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 &status,
                 rt.term(),
                 &found,
-                Hint { host: rt.host(), scoped: false },
+                Hint { host: rt.host() },
                 &mut support::writer(globals)?,
                 &mut std::io::sink(),
             )?;
         } else {
-            let scoped =
-                needs_repo_flag(rt.repo(globals).ok(), &found.slug, globals.host.is_some());
             write_report(
                 None,
                 &status,
                 rt.term(),
                 &found,
-                Hint { host: rt.host(), scoped },
+                Hint { host: rt.host() },
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
             )?;
@@ -394,26 +391,12 @@ fn tally(check: &CommitStatus) -> Tally {
     }
 }
 
-/// Whether a `next:` hint has to carry `--host <saved name> -R owner/name` to reach the same
-/// repository.
-///
-/// It does unless the repository the hint would resolve on its own — from the checkout, `git
-/// config` or `$GEA_REPO` — is the one the pull request lives in, on the host it would reach on
-/// its own. `-R` and `--host` (`host_named`) do not survive into the next command, and a pull
-/// request named by URL can live anywhere.
-fn needs_repo_flag(context: Option<&RepoContext>, slug: &RepoSlug, host_named: bool) -> bool {
-    host_named
-        || context
-            .is_none_or(|ctx| matches!(ctx.source, RepoSource::Flag) || !ctx.slug.same_repo(slug))
-}
-
 /// What the `next:` hint needs besides the pull request.
 #[derive(Debug, Clone, Copy)]
 struct Hint<'a> {
-    /// The instance the command talks to: a run on any other is not one `gea ci` can follow.
+    /// The instance the command talks to: a run on any other is not one `gea ci` can follow,
+    /// and the hint names it with `--host`.
     host: &'a HostKey,
-    /// Whether the hint carries `--host <saved name> -R owner/name`: see [`needs_repo_flag`].
-    scoped: bool,
 }
 
 /// Whether a check is a Gitea Actions run of `slug` on `host` — the only kind `gea ci` can
@@ -441,7 +424,7 @@ fn is_own_actions_run(check: &CommitStatus, host: &HostKey, slug: &RepoSlug) -> 
 /// The hint is only for checks posted by this repository's Actions. A failure from external CI
 /// has nothing `gea ci logs` could print, and pointing at it would send someone to an empty page.
 fn footer(status: &CombinedStatus, hint: Hint<'_>, slug: &RepoSlug, pr: i64) -> String {
-    let Hint { host, scoped } = hint;
+    let Hint { host } = hint;
     if status.statuses.is_empty() {
         return String::new();
     }
@@ -468,13 +451,14 @@ fn footer(status: &CombinedStatus, hint: Hint<'_>, slug: &RepoSlug, pr: i64) -> 
     } else {
         return out;
     };
-    // `--host`, as saved, always, and `-R` when the hint needs it: a bare `-R owner/name`
-    // reaches whichever host the place it is pasted in does.
+    // `--host`, as saved, and `-R`, always, as the `ChecksFailed`/`ChecksPending` advice under
+    // it names them: one rule for both, and a command that reaches this pull request from
+    // wherever it is pasted.
     let next = gitea_core::error::render::ci_command(
         verb,
         Some(&pr.to_string()),
         Some(&host.to_string()),
-        scoped.then_some(slug),
+        Some(slug),
     );
     out.push_str(&format!("next: {next}\n"));
     out
@@ -718,16 +702,16 @@ mod tests {
 
     /// The human view exactly as `pr checks` writes it to a terminal (no colour): stdout, and
     /// stderr, which must stay empty there.
-    fn human(s: &CombinedStatus, scoped: bool) -> String {
-        let (out, err) = streams(s, &Term::tty(120), scoped);
+    fn human(s: &CombinedStatus) -> String {
+        let (out, err) = streams(s, &Term::tty(120));
         assert_eq!(err, "", "on a terminal the summary and hint belong on stdout");
         out
     }
 
     /// `(stdout, stderr)` of the human path under `term`.
-    fn streams(s: &CombinedStatus, term: &Term, scoped: bool) -> (String, String) {
+    fn streams(s: &CombinedStatus, term: &Term) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let hint = Hint { host: &host(), scoped };
+        let hint = Hint { host: &host() };
         write_report(None, s, term, &found(), hint, &mut out, &mut err).unwrap();
         (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
@@ -742,7 +726,7 @@ mod tests {
             actions("ci / test", "failure", 6442),
             check("lint", "pending"),
         ]);
-        let (out, err) = streams(&s, &Term::piped(), false);
+        let (out, err) = streams(&s, &Term::piped());
         assert_eq!(
             out,
             render(&s, &Term::piped()),
@@ -759,7 +743,7 @@ mod tests {
     #[test]
     fn piped_all_green_puts_only_the_summary_on_stderr() {
         let s = status(vec![check("lint", "success")]);
-        let (out, err) = streams(&s, &Term::piped(), false);
+        let (out, err) = streams(&s, &Term::piped());
         assert_eq!(out, render(&s, &Term::piped()));
         assert_eq!(err, "1 passed, 0 failed, 0 pending, 0 skipped\n");
     }
@@ -774,7 +758,7 @@ mod tests {
             check("external", "pending"),
             check("docs", "skipped"),
         ]);
-        insta::assert_snapshot!(human(&s, false));
+        insta::assert_snapshot!(human(&s));
     }
 
     #[test]
@@ -784,7 +768,7 @@ mod tests {
             actions("ci / test", "pending", 6442),
             actions("ci / queued", "", 6443),
         ]);
-        insta::assert_snapshot!(human(&s, false));
+        insta::assert_snapshot!(human(&s));
     }
 
     /// Bug this prevents: `next: gea ci logs 42` for a failure posted by external CI, which has
@@ -795,7 +779,7 @@ mod tests {
         let mut elsewhere = actions("fork / test", "failure", 7);
         elsewhere.target_url = "https://gitea.example.org/someone/fork/actions/runs/7".to_owned();
         let s = status(vec![check("jenkins", "failure"), elsewhere, check("lint", "success")]);
-        let out = human(&s, false);
+        let out = human(&s);
         assert!(!out.contains("next:"), "external CI has nothing for gea ci to show: {out}");
         insta::assert_snapshot!(out);
     }
@@ -819,7 +803,7 @@ mod tests {
                 own,
                 "{url}"
             );
-            let out = human(&status(vec![c]), false);
+            let out = human(&status(vec![c]));
             assert_eq!(out.contains("next: gea ci logs 42"), own, "{url}: {out}");
         }
     }
@@ -831,48 +815,39 @@ mod tests {
             check("lint", "success"),
             check("style", "warning"),
         ]);
-        let out = human(&s, false);
+        let out = human(&s);
         assert!(!out.contains("next:"));
         insta::assert_snapshot!(out);
     }
 
     /// A failure outranks a pending sibling, as it does in [`verdict`]: watching a run whose
-    /// sibling already failed is a wait that ends red. A hint that carries `-R` names the host
-    /// too, as saved, or it reaches whichever host the place it is pasted in does.
+    /// sibling already failed is a wait that ends red. The hint carries `-R` with the host, as
+    /// saved, or it reaches whichever host the place it is pasted in does.
     #[test]
-    fn logs_outranks_watch_and_the_hint_carries_the_repo_when_it_must() {
+    fn logs_outranks_watch_and_the_hint_carries_the_repo() {
         let s = status(vec![actions("a", "pending", 1), actions("b", "error", 2)]);
-        let out = human(&s, true);
+        let out = human(&s);
         assert!(
             out.ends_with("next: gea ci logs 42 --host gitea.example.org -R them/proj\n"),
             "{out}"
         );
     }
 
-    /// `-R` survives into the hint exactly when the hint would otherwise land somewhere else: the
-    /// repository came from `-R`, there was none to infer, the pull request was named by a URL
-    /// for a different repository than the checkout's, or `--host` named the instance.
+    /// Bug this prevents: inside the checkout, `next: gea ci logs 42` above a failure whose
+    /// advice says `gea ci logs 42 --host gitea.example.org -R them/proj` — two rules for one
+    /// command, and the bare one reaches whichever repository the place it is pasted in names.
+    /// The `next:` line always carries `--host` and `-R`, as the advice under it does.
     #[test]
-    fn the_hint_names_the_repo_only_when_it_was_not_inferred() {
-        let here = RepoSlug::new("them", "proj");
-        let ctx = |source| RepoContext {
-            host: gitea_core::config::HostKey::parse("gitea.example.org").unwrap(),
-            login: None,
-            slug: here.clone(),
-            source,
-        };
-        let remote = ctx(RepoSource::Remote { remote: "origin".to_owned(), score: 3 });
-        assert!(!needs_repo_flag(Some(&remote), &here, false));
-        assert!(!needs_repo_flag(Some(&remote), &RepoSlug::new("Them", "Proj"), false));
-        assert!(!needs_repo_flag(
-            Some(&ctx(RepoSource::Env { var: "GEA_REPO".to_owned() })),
-            &here,
-            false
-        ));
-        assert!(needs_repo_flag(Some(&ctx(RepoSource::Flag)), &here, false));
-        assert!(needs_repo_flag(Some(&remote), &RepoSlug::new("someone", "else"), false));
-        assert!(needs_repo_flag(None, &here, false));
-        assert!(needs_repo_flag(Some(&remote), &here, true), "--host inside the checkout");
+    fn the_hint_and_the_failure_under_it_name_the_same_command() {
+        let s = status(vec![actions("ci / test", "failure", 6442)]);
+        let out = human(&s);
+        let next = out.lines().find_map(|l| l.strip_prefix("next: ")).expect("a next: line");
+        assert_eq!(next, "gea ci logs 42 --host gitea.example.org -R them/proj");
+        let repo = RepoRef { host: Some(host().to_string()), slug: found().slug };
+        let err = finish(verdict(&s), &repo, "42", &s).unwrap_err();
+        let advice =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(advice.lines().any(|l| l.trim() == next), "{advice}");
     }
 
     /// `--json` is a contract with scripts: the summary line and the hint are human output, and
@@ -894,7 +869,7 @@ mod tests {
             &s,
             &Term::piped(),
             &found(),
-            Hint { host: &host(), scoped: true },
+            Hint { host: &host() },
             &mut via_report,
             &mut err,
         )
@@ -911,10 +886,7 @@ mod tests {
     /// No checks keeps printing nothing on stdout: the "no checks" note is stderr's job.
     #[test]
     fn no_checks_prints_no_summary() {
-        assert_eq!(human(&status(Vec::new()), true), "");
-        assert_eq!(
-            streams(&status(Vec::new()), &Term::piped(), true),
-            (String::new(), String::new())
-        );
+        assert_eq!(human(&status(Vec::new())), "");
+        assert_eq!(streams(&status(Vec::new()), &Term::piped()), (String::new(), String::new()));
     }
 }
