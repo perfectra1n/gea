@@ -14,7 +14,7 @@ use gitea_model::{ActionWorkflowJob, ActionWorkflowRun};
 
 use super::target::{self, Resolved};
 use super::view::{self, RunView};
-use super::{LogsArgs, advice_slug, no_runs, select};
+use super::{LogsArgs, advice_slug, no_runs, repo_flag, select};
 use crate::args::actions::unreadable_reason;
 use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
@@ -42,7 +42,8 @@ pub(super) async fn run(
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
     if picked.is_empty() {
-        support::warn(&nothing_to_print(&resolved, &selected, args.all));
+        let repo = repo_flag(&resolved, globals);
+        support::warn(&nothing_to_print(&resolved, &selected, args.all, repo));
         return view::verdict(&resolved, &bare(&selected), advice_slug(&resolved, globals));
     }
     let wanted: Vec<&ActionWorkflowJob> = picked.iter().map(|(_, j)| j).collect();
@@ -118,10 +119,14 @@ fn describe(p: &Picked<'_>) -> String {
 
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed
 /// without a failed job (cancelled before any job ran) still exits 1, and a pending one 8.
+///
+/// The `gea run view` it names carries `-R repo` when [`repo_flag`] gives one, as every `gea ci`
+/// hint does, so it runs as printed from wherever the user is.
 pub(super) fn nothing_to_print(
     resolved: &Resolved,
     selected: &[&ActionWorkflowRun],
     all: bool,
+    repo: Option<&RepoSlug>,
 ) -> String {
     let sha = resolved.sha.short();
     let count = |s: Verdict| selected.iter().filter(|r| r.verdict() == s).count();
@@ -129,14 +134,14 @@ pub(super) fn nothing_to_print(
         format!("the runs for {sha} have no jobs yet")
     } else if let Some(r) = selected.iter().find(|r| r.verdict().fails()) {
         let (workflow, id) = (workflow_file(&r.path), r.id);
+        let view = format!("gea run view {id}{}", gitea_core::error::render::ci_args(None, repo));
         match r.verdict() {
             Verdict::Unreadable => format!(
-                "{workflow} (run {id}) {}, and no job in it failed; `gea run view {id}` shows why",
+                "{workflow} (run {id}) {}, and no job in it failed; `{view}` shows why",
                 unreadable_reason(&r.conclusion)
             ),
             Verdict::Failed | Verdict::Pending | Verdict::Passed => format!(
-                "{workflow} (run {id}) concluded {} but no job in it failed; `gea run view {id}` \
-                 shows why",
+                "{workflow} (run {id}) concluded {} but no job in it failed; `{view}` shows why",
                 r.conclusion
             ),
         }

@@ -901,8 +901,7 @@ async fn rerun_hits_the_failed_jobs_route_for_failed_runs_only() {
     let mut said = Vec::new();
     let reruns =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
-            .await
-            .expect("only refusals of single runs");
+            .await;
     assert_eq!(reruns.into_result(&resolved(None), None).unwrap(), 1);
     assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     assert_eq!(said, ["reran failed jobs of ci.yml (run 6442)"]);
@@ -932,8 +931,7 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
     let mut said = Vec::new();
     let reruns =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
-            .await
-            .expect("only refusals of single runs");
+            .await;
     assert_eq!(reruns.reran, 1);
     let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
     assert_eq!(
@@ -962,8 +960,7 @@ async fn a_run_rerun_cannot_read_is_said_and_fails_when_nothing_was_rerun() {
     let mut said = Vec::new();
     let reruns =
         rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
-            .await
-            .expect("nothing was sent");
+            .await;
     assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
     assert_eq!(said.len(), 2, "{said:?}");
     for (line, (file, id, conclusion)) in
@@ -992,7 +989,7 @@ async fn a_run_rerun_cannot_read_is_said_and_fails_when_nothing_was_rerun() {
         run(6446, "odd.yml", "completed", "stale"),
     ];
     let selected = select(&runs, false, None);
-    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await.expect("sent");
+    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await;
     assert_eq!(reruns.into_result(&resolved(Some("main")), None).unwrap(), 1);
 }
 
@@ -1034,16 +1031,54 @@ async fn an_auth_failure_stops_the_reruns_at_once() {
         ];
         let selected = select(&runs, false, None);
         let mut said = Vec::new();
-        let err = rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| {
+        let reruns = rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| {
             said.push(l.to_owned())
         })
-        .await
-        .expect_err("stops at the first");
+        .await;
         let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
         assert_eq!(paths, [format!("{RUNS}/6442/rerun-failed-jobs")], "{status}");
         assert!(said.is_empty(), "{status}: {said:?}");
+        assert_eq!(reruns.reran, 0, "{status}");
+        let err = reruns.into_result(&resolved(None), None).expect_err("stops at the first");
         assert_ne!(err.exit_code(), 0, "{status}");
     }
+}
+
+/// Bug this prevents: `gea ci rerun` forgetting the reruns that went through when the token or
+/// the connection failed on a later run, so it printed no `next: gea ci watch …` for runs that
+/// were running again. The loop still stops at that failure, which is the command's answer, but
+/// the reruns before it are counted, and the hint is printed before the error.
+#[tokio::test]
+async fn an_auth_failure_after_a_rerun_keeps_the_rerun() {
+    let fake = on(
+        testing::transport(),
+        "POST",
+        &format!("{RUNS}/6442/rerun-failed-jobs"),
+        testing::empty(),
+    );
+    let fake = on(
+        fake,
+        "POST",
+        &format!("{RUNS}/6446/rerun-failed-jobs"),
+        Canned::json(401, r#"{"message":"token is required"}"#),
+    );
+    let fake =
+        Arc::new(on(fake, "POST", &format!("{RUNS}/6445/rerun-failed-jobs"), testing::empty()));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "failure"),
+        run(6446, "docs.yml", "completed", "failure"),
+    ];
+    let selected = select(&runs, false, None);
+    let reruns = rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |_| {}).await;
+    let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
+    assert_eq!(
+        paths,
+        [format!("{RUNS}/6442/rerun-failed-jobs"), format!("{RUNS}/6446/rerun-failed-jobs")]
+    );
+    assert_eq!(reruns.reran, 1);
+    let err = reruns.into_result(&resolved(None), None).expect_err("the token failed");
+    assert_eq!(err.exit_code(), 4, "{err}");
 }
 
 #[test]
@@ -1079,7 +1114,7 @@ fn logs_words_an_unreadable_run_as_the_status_note_does() {
     for conclusion in ["", "stale"] {
         let runs = [run(7, "odd.yml", "completed", conclusion)];
         let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
-        let said = logs::nothing_to_print(&resolved(None), &selected, false);
+        let said = logs::nothing_to_print(&resolved(None), &selected, false, None);
         let note = crate::args::actions::unreadable_note(7, conclusion);
         let reason = note.strip_prefix("note: run 7 ").expect("the note names the run");
         assert!(said.contains(reason), "{conclusion:?}: {said}");
@@ -1087,9 +1122,29 @@ fn logs_words_an_unreadable_run_as_the_status_note_does() {
     }
     let runs = [run(8, "ci.yml", "completed", "cancelled")];
     let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
-    let said = logs::nothing_to_print(&resolved(None), &selected, false);
+    let said = logs::nothing_to_print(&resolved(None), &selected, false, None);
     assert!(
         said.starts_with("ci.yml (run 8) concluded cancelled but no job in it failed"),
         "{said}"
     );
+}
+
+/// Bug this prevents: `gea ci logs -R o/r` naming `gea run view 8`, which run from anywhere but
+/// the checkout reads another repository's run 8 or none. The command carries `-R` by the rule
+/// every `gea ci` hint follows.
+#[test]
+fn logs_names_run_view_with_the_repository_ci_hints_carry() {
+    let runs = [run(8, "ci.yml", "completed", "cancelled")];
+    let selected: Vec<&ActionWorkflowRun> = runs.iter().collect();
+    let flagged = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+    for (target, globals, want) in [
+        (None, &flagged, "`gea run view 8 -R o/r`"),
+        (None, &GlobalOpts::default(), "`gea run view 8`"),
+        (Some("https://h/o/r/pulls/1"), &flagged, "`gea run view 8`"),
+    ] {
+        let resolved = resolved(target);
+        let said =
+            logs::nothing_to_print(&resolved, &selected, false, repo_flag(&resolved, globals));
+        assert!(said.contains(want), "{target:?}: {said}");
+    }
 }
