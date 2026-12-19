@@ -48,10 +48,36 @@ const RESOLVE_CAP: usize = 1000;
 /// anyone else gets the public listing at `/users/{u}/projects` and nothing more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    Repo { owner: String, repo: String },
+    Repo {
+        owner: String,
+        repo: String,
+    },
     Org(String),
-    Me,
+    /// The signed-in user, as `--owner` spelled them.
+    Me(String),
     User(String),
+}
+
+impl Scope {
+    /// The words a suggested command needs to act on this scope's boards again: ` --owner X`
+    /// for an organisation or user, nothing for the repository.
+    pub fn owner_flag(&self) -> String {
+        match self {
+            Self::Repo { .. } => String::new(),
+            Self::Org(owner) | Self::Me(owner) | Self::User(owner) => {
+                format!(" --owner {}", shell_word(owner))
+            }
+        }
+    }
+}
+
+/// How a command lets the user name a board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// A title only: the command has no `--id`.
+    Title,
+    /// A title, or the board `--id` names when one is given.
+    TitleOrId(Option<ProjectId>),
 }
 
 impl Scope {
@@ -73,7 +99,11 @@ impl Scope {
             Err(e) => return Err(e),
         }
         let me = api.user().get_current().await?;
-        if same_name_ci(&me.login, owner) { Ok(Self::Me) } else { Ok(Self::User(owner.to_owned())) }
+        if same_name_ci(&me.login, owner) {
+            Ok(Self::Me(owner.to_owned()))
+        } else {
+            Ok(Self::User(owner.to_owned()))
+        }
     }
 }
 
@@ -87,7 +117,7 @@ macro_rules! at {
         match $scope {
             Scope::Repo { owner, repo } => $api.repo().$repo_fn(owner, repo, $($arg),*).await,
             Scope::Org(org) => $api.org().$repo_fn(org, $($arg),*).await,
-            Scope::Me => $api.user().$user_fn($($arg),*).await,
+            Scope::Me(_) => $api.user().$user_fn($($arg),*).await,
             Scope::User(name) => Err(read_only(name)),
         }
     };
@@ -105,7 +135,7 @@ macro_rules! all {
                 $api.org().$repo_fn(org, $($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
-            Scope::Me => {
+            Scope::Me(_) => {
                 $api.user().$user_fn($($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
@@ -126,7 +156,7 @@ pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<Pr
             let q = gitea_client::query::OrgListProjectsQuery { state, ..Default::default() };
             api.org().list_projects(org, &q).take(RESOLVE_CAP).try_collect().await?
         }
-        Scope::Me => {
+        Scope::Me(_) => {
             let q =
                 gitea_client::query::UserCurrentListProjectsQuery { state, ..Default::default() };
             api.user().current_list_projects(&q).take(RESOLVE_CAP).try_collect().await?
@@ -140,27 +170,23 @@ pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<Pr
 }
 
 /// The board a user named, by title or by `--id`.
-pub async fn find(
-    api: &Api,
-    scope: &Scope,
-    name: &str,
-    id: Option<ProjectId>,
-) -> Result<ProjectRef> {
+pub async fn find(api: &Api, scope: &Scope, name: &str, by: By) -> Result<ProjectRef> {
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `gea milestone list -s all` already follows.
     let all = list(api, scope, StateFilter::All).await?;
-    find_in(&all, name, id).cloned()
+    find_in(&all, scope, name, by).cloned()
 }
 
 /// [`find`] in a listing already read. Titles match as every lookup by name does: ignoring
-/// case, an exact match winning, ambiguous only when nothing matches exactly and several match
-/// ignoring case.
+/// case, an exact match winning, ambiguous when no single board matches exactly and several
+/// match ignoring case.
 pub fn find_in<'a>(
     all: &'a [ProjectRef],
+    scope: &Scope,
     name: &str,
-    id: Option<ProjectId>,
+    by: By,
 ) -> Result<&'a ProjectRef> {
-    if let Some(id) = id {
+    if let By::TitleOrId(Some(id)) = by {
         return all
             .iter()
             .find(|p| p.id == id)
@@ -168,35 +194,45 @@ pub fn find_in<'a>(
     }
     pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
         Miss::None { .. } => not_found(&format!("no board called {name:?}")),
-        Miss::Ambiguous { hits } => ambiguous(name, &hits),
+        Miss::Ambiguous { hits } => ambiguous(scope, name, &hits, by),
     })
 }
 
-/// Several boards a title names, none of them exactly, when looking one up.
-pub fn ambiguous(name: &str, hits: &[&ProjectRef]) -> Error {
-    usage(format!(
-        "{} boards are called {name:?} ignoring case (ids {}). Name one with --id <ID>.",
-        hits.len(),
-        ids(hits)
-    ))
+/// Several boards a title names and no single one exactly, when looking one up: `--id` picks
+/// one where the command takes it, and elsewhere the way out is renaming one of them.
+pub fn ambiguous(scope: &Scope, name: &str, hits: &[&ProjectRef], by: By) -> Error {
+    let what = matching(name, hits);
+    match by {
+        By::TitleOrId(_) => usage(format!("{what}. Name one with --id <ID>.")),
+        By::Title => usage(format!("{what}; {}", rename_one(scope, name, hits))),
+    }
 }
 
-/// Several boards a new title would clash with, none of them exactly, before creating or
+/// Several boards a new title would clash with and no single one exactly, before creating or
 /// renaming one: `--id` would not help (it names the board being changed, if any), so the way
 /// out is another title or renaming one of them.
-pub fn clash(name: &str, hits: &[&ProjectRef]) -> Error {
+pub fn clash(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> Error {
     usage(format!(
-        "{} boards are already called {name:?} ignoring case (ids {}); pick another title, or \
-         rename one of them with `gea project edit {} --id <ID> --title <NEW>`",
-        hits.len(),
-        ids(hits),
-        shell_word(hits.first().map_or(name, |p| p.title.as_str()))
+        "{}; pick another title, or {}",
+        matching(name, hits),
+        rename_one(scope, name, hits)
     ))
 }
 
-/// The ids of `hits`, comma-separated.
-fn ids(hits: &[&ProjectRef]) -> String {
-    hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+/// `N boards match "x" ignoring case (ids 1, 2)`: true of boards that differ only in case and
+/// of boards with the very same title alike.
+fn matching(name: &str, hits: &[&ProjectRef]) -> String {
+    let ids = hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ");
+    format!("{} boards match {name:?} ignoring case (ids {ids})", hits.len())
+}
+
+/// The advice to rename one of `hits`, as a command that acts on the same boards.
+fn rename_one(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> String {
+    format!(
+        "rename one of them with `gea project edit {} --id <ID> --title <NEW>{}`",
+        shell_word(hits.first().map_or(name, |p| p.title.as_str())),
+        scope.owner_flag()
+    )
 }
 
 /// A board's full contents: its columns in order, and each column's cards.

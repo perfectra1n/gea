@@ -679,8 +679,8 @@ fn left_alone(report: &SyncReport) -> String {
     }
     if !report.ambiguous.is_empty() {
         text.push_str(&format!(
-            "Left {} alone because several labels have that name ignoring case, and none \
-             exactly\n",
+            "Left {} alone because several labels match that name ignoring case, and no single \
+             one exactly\n",
             report.ambiguous.join(", ")
         ));
     }

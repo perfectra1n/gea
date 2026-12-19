@@ -30,7 +30,8 @@ use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
-use ops::Scope;
+use gitea_core::dry_run::shell_word;
+use ops::{By, Scope};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -42,9 +43,10 @@ pub struct Args {
 const LONG_ABOUT: &str = "\
 Manage project boards (kanban).
 
-Boards are named by title, not by id. Titles match ignoring case, an
-exact match winning; several that differ only in case, none exactly, are
-refused rather than guessed. Closed boards are searched too, so closing
+Boards are named by title, not by id. Titles match ignoring case, a
+single exact match winning; several matches and no single exact one
+(titles that differ only in case, or two of the same title) are refused
+rather than guessed. Closed boards are searched too, so closing
 one does not make it unreachable.
 
 These use Gitea's projects API, which needs Gitea 28 or later, and an
@@ -485,7 +487,7 @@ async fn cmd_view(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
-    let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
+    let found = ops::find(api, &scope, &a.name.title, By::TitleOrId(a.name.id)).await?;
 
     if a.web {
         // The server's own link to the board, so there is no second way to build the URL.
@@ -558,7 +560,7 @@ async fn boards(api: &Api, scope: &Scope, a: &TargetsArgs) -> Result<Plan<Projec
     }
     Plan::resolve(
         &a.titles,
-        async |title: &String| ops::find(api, scope, title, a.id).await,
+        async |title: &String| ops::find(api, scope, title, By::TitleOrId(a.id)).await,
         |board| board.id,
     )
     .await
@@ -580,22 +582,27 @@ async fn cmd_create(
     let taken = match pick(&all, &a.title, |b| b.title.as_str(), Matching::IgnoreCase) {
         Ok(board) => Some(board),
         Err(Miss::None { .. }) => None,
-        Err(Miss::Ambiguous { hits }) => return Err(ops::clash(&a.title, &hits)),
+        Err(Miss::Ambiguous { hits }) => return Err(ops::clash(&scope, &a.title, &hits)),
     };
     if let Some(taken) = taken {
         if !a.update_existing {
             return Err(usage(format!(
                 "there is already a board called {:?} (id {}); pass --update-existing to update \
-                 it, or `gea project edit {:?}` to change it",
-                taken.title, taken.id, taken.title
+                 it, or `gea project edit {}{}` to change it",
+                taken.title,
+                taken.id,
+                shell_word(&taken.title),
+                scope.owner_flag()
             )));
         }
         // Columns come only with a new board; an existing one keeps the columns it has.
         if a.template != Template::None {
             return Err(usage(format!(
                 "board {:?} already exists, and --from-template only sets up a new board's \
-                 columns; add columns with `gea project column add {:?} <TITLE>`",
-                taken.title, taken.title
+                 columns; add columns with `gea project column add {} <TITLE>{}`",
+                taken.title,
+                shell_word(&taken.title),
+                scope.owner_flag()
             )));
         }
         let patch = ops::ProjectPatch {
@@ -637,7 +644,7 @@ async fn cmd_edit(
     }
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
     let all = ops::list(api, &scope, StateFilter::All).await?;
-    let found = ops::find_in(&all, &a.name.title, a.name.id)?;
+    let found = ops::find_in(&all, &scope, &a.name.title, By::TitleOrId(a.name.id))?;
     // Boards are addressed by title, so a rename onto a title another board answers to (by the
     // lookup rule) would leave one of them reachable only by id.
     if let Some(new) = &a.new_title {
@@ -650,7 +657,7 @@ async fn cmd_edit(
                     other.id, other.title
                 )));
             }
-            Err(Miss::Ambiguous { hits }) => return Err(ops::clash(new, &hits)),
+            Err(Miss::Ambiguous { hits }) => return Err(ops::clash(&scope, new, &hits)),
         }
     }
     let edited = ops::edit(api, &scope, found.id, &patch).await?;
@@ -666,7 +673,7 @@ async fn board_of(
     project: &str,
 ) -> Result<(Scope, Board)> {
     let scope = Scope::resolve(rt, globals, api, owner).await?;
-    let found = ops::find(api, &scope, project, None).await?;
+    let found = ops::find(api, &scope, project, By::Title).await?;
     let board = ops::view(api, &scope, &found).await?;
     Ok((scope, board))
 }
@@ -686,7 +693,7 @@ async fn cmd_column(
     match c {
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
-            let found = ops::find(api, &scope, &a.project, None).await?;
+            let found = ops::find(api, &scope, &a.project, By::Title).await?;
             ops::add_column(api, &scope, found.id, &a.title, new_column_colour(a)).await?;
             emit.line(&format!("✓ added column {:?} to {:?}", a.title, found.title))
         }
@@ -777,8 +784,11 @@ async fn cmd_card(
             let issue = issue_id(rt, globals, api, a.issue).await?;
             let column = ops::column_holding(&board, issue).ok_or_else(|| {
                 usage(format!(
-                    "#{} is not on {:?}; `gea project view {:?}` shows what is",
-                    a.issue, board.title, board.title
+                    "#{} is not on {:?}; `gea project view {}{}` shows what is",
+                    a.issue,
+                    board.title,
+                    shell_word(&board.title),
+                    scope.owner_flag()
                 ))
             })?;
             ops::remove_card(api, &scope, board.id, column, issue).await?;
@@ -790,7 +800,7 @@ async fn cmd_card(
 /// The board an issue is already on, or the one the user named.
 async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -> Result<Board> {
     if let Some(title) = named {
-        let found = ops::find(api, scope, title, None).await?;
+        let found = ops::find(api, scope, title, By::Title).await?;
         return ops::view(api, scope, &found).await;
     }
     // Gitea lets an issue sit on several boards, so every open board is read and more than
@@ -1206,7 +1216,7 @@ mod tests {
         let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
         let e = result.unwrap_err();
         let msg = e.to_string();
-        assert!(msg.contains("2 boards are already called \"plan\""), "{msg}");
+        assert!(msg.contains("2 boards match \"plan\" ignoring case (ids 7, 8)"), "{msg}");
         // `project create` has no --id, so the way out is a rename, not --id.
         assert!(!msg.contains("Name one with --id"), "{msg}");
         assert!(msg.contains("gea project edit Plan --id <ID> --title <NEW>"), "{msg}");
@@ -1229,15 +1239,46 @@ mod tests {
             card_type: None,
             html_url: String::new(),
         };
+        let repo = Scope::Repo { owner: "o".into(), repo: "r".into() };
+        let find = |all: &[ProjectRef], name: &str, by| {
+            ops::find_in(all, &repo, name, by).map(|b| b.id).map_err(|e| e.to_string())
+        };
         let all = [board(1, "Roadmap"), board(2, "B"), board(3, "b")];
-        assert_eq!(ops::find_in(&all, "roadmap", None).unwrap().id, ProjectId::new(1));
-        assert_eq!(ops::find_in(&all, "b", None).unwrap().id, ProjectId::new(3));
-        assert_eq!(ops::find_in(&all, "B", None).unwrap().id, ProjectId::new(2));
-        let e = ops::find_in(&all, "nope", None).unwrap_err();
-        assert!(e.to_string().contains("no board"), "{e}");
+        assert_eq!(find(&all, "roadmap", By::Title), Ok(ProjectId::new(1)));
+        assert_eq!(find(&all, "b", By::Title), Ok(ProjectId::new(3)));
+        assert_eq!(find(&all, "B", By::Title), Ok(ProjectId::new(2)));
+        let e = find(&all, "nope", By::Title).unwrap_err();
+        assert!(e.contains("no board"), "{e}");
         let only_case = [board(4, "Ops"), board(5, "OPS")];
-        let e = ops::find_in(&only_case, "ops", None).unwrap_err();
-        assert!(e.to_string().contains("2 boards are called \"ops\""), "{e}");
+        let e = find(&only_case, "ops", By::TitleOrId(None)).unwrap_err();
+        assert_eq!(e, "2 boards match \"ops\" ignoring case (ids 4, 5). Name one with --id <ID>.");
+        assert_eq!(
+            find(&only_case, "ops", By::TitleOrId(Some(ProjectId::new(5)))),
+            Ok(ProjectId::new(5))
+        );
+    }
+
+    /// Bug this prevents: `card remove --project plan` with two boards called that advising
+    /// `--id`, which the card and column commands do not take, so the user was stuck; and a
+    /// suggested command without `--owner` acting on the repository's boards instead.
+    #[test]
+    fn an_ambiguous_title_without_id_advises_a_rename_on_the_same_boards() {
+        let board = |id, title: &str| ProjectRef {
+            id: ProjectId::new(id),
+            title: title.into(),
+            closed: false,
+            card_type: None,
+            html_url: String::new(),
+        };
+        // Two boards of the very same title are as ambiguous as two that differ in case.
+        let twins = [board(7, "Q3 plan"), board(8, "Q3 plan")];
+        let org = Scope::Org("acme".into());
+        let e = ops::find_in(&twins, &org, "Q3 plan", By::Title).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "2 boards match \"Q3 plan\" ignoring case (ids 7, 8); rename one of them with \
+             `gea project edit 'Q3 plan' --id <ID> --title <NEW> --owner acme`"
+        );
     }
 
     /// `--from-template` builds a new board's columns; on an existing board it would do nothing,
