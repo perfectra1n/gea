@@ -31,23 +31,10 @@
     semanticCommitScope: "deps",
   },
 
-  customManagers: [
-    {
-      // rust-toolchain.toml has no native Renovate manager, and `.mise/config.toml`
-      // does. Without this, Renovate would bump the mise pin alone and leave
-      // rust-toolchain.toml behind — which is exactly the mismatch .mise/config.toml
-      // warns about ("Bump both together — a mismatch is silent, because rustup
-      // honours the toolchain file and mise honours this one"). Adding Renovate
-      // without this rule would manufacture that bug rather than find it.
-      customType: "regex",
-      managerFilePatterns: ["/^rust-toolchain\\.toml$/"],
-      matchStrings: ["channel = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
-      depNameTemplate: "rust",
-      packageNameTemplate: "rust-lang/rust",
-      datasourceTemplate: "github-releases",
-      extractVersionTemplate: "^(?<version>\\d+\\.\\d+\\.\\d+)$",
-    },
-  ],
+  // rust-toolchain.toml has a built-in Renovate manager, which reports the toolchain
+  // as `rust`, the same name mise's pin uses, so the "Rust toolchain" group below
+  // moves both files together. (A custom regex manager used to do this before the
+  // built-in one existed; keeping both would edit the same line twice.)
 
   packageRules: [
     // How Renovate's commits meet release-please. release-please opens a release for
@@ -64,7 +51,7 @@
     {
       // The compiler and the C toolchain the dist build drives do change the shipped
       // binary, even though they arrive through mise and the rust-toolchain.toml
-      // custom manager. Listed after the chore rule so they win.
+      // custom manager. Listed after the dev rule so they win.
       description: "The Rust toolchain and the dist cmake change the shipped binary",
       matchDepNames: ["rust", "aqua:Kitware/CMake"],
       semanticCommitType: "fix",
@@ -107,28 +94,8 @@
       groupSlug: "cargo-zerover-minors",
     },
     {
-      // Crates only tests and build tooling use (gea-itest, xtask, dev-dependencies).
-      // Every dependency here is declared once in the root [workspace.dependencies],
-      // so Renovate sees no dev-dependency type or crate path to tell them apart: they
-      // are listed by name. Their own group keeps them out of the shipped batch: a
-      // mixed group would take one commit type for all of its updates.
-      description: "Test and tooling crates ship nothing: their own weekly batch",
-      matchManagers: ["cargo"],
-      // Only crates absent from gea's own build graph count: a crate that also has a
-      // shipped user (tempfile via inquire, heck via clap_derive, quote, proc-macro2
-      // and syn via the derive macros) shares its single Cargo.lock entry with the
-      // binary, so its update ships. Checked with
-      // `cargo tree -p gea -e normal,build -i <crate>` printing nothing.
-      matchPackageNames: ["assert_cmd", "insta", "predicates", "prettyplease", "testcontainers"],
-      groupName: "Cargo test and tooling dependencies",
-      groupSlug: "cargo-dev-deps",
-      semanticCommitType: "dev",
-      semanticCommitScope: "deps",
-      schedule: ["on monday"],
-    },
-    {
-      // Renovate releases several times a day; pinning its version exactly would
-      // otherwise land a commit on main every run.
+      // Renovate releases several times a day; batching them weekly keeps one review
+      // PR a week instead of several a day.
       description: "Renovate itself: once a week",
       matchPackageNames: ["renovatebot/github-action", "ghcr.io/renovatebot/renovate", "renovate"],
       groupName: "Renovate",
@@ -199,6 +166,14 @@
       description: "GitHub Actions: only releases at least 14 days old",
       matchManagers: ["github-actions"],
       minimumReleaseAge: "14 days",
+    },
+    {
+      // The Renovate CLI pin in renovate.yaml is read as the ghcr.io image, and GHCR
+      // gives no release dates, so a release-age wait would never end and the CLI
+      // would never update. Its updates are reviewed by hand (below) instead.
+      description: "The Renovate CLI image has no release dates to wait on",
+      matchPackageNames: ["ghcr.io/renovatebot/renovate"],
+      minimumReleaseAgeBehaviour: "timestamp-optional",
     },
     {
       // These workflows hold the release credentials (contents: write, GHCR push) and

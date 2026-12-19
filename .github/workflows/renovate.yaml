@@ -87,5 +87,6 @@ jobs:
           token: ${{ secrets.RENOVATE_TOKEN }}
           # A concrete CLI version: the action's own default is a floating major,
           # which would change what runs without any change in this repository.
-          # Renovate's github-actions manager keeps this up to date.
+          # Renovate's github-actions manager proposes updates weekly, for review by
+          # hand (see the "Renovate itself" rules in .renovaterc.json5).
           renovate-version: 45.15.3
