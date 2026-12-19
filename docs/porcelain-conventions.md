@@ -62,7 +62,7 @@ Copy these exactly. A flag that means something different here than in `gh` is w
 
 `--add-label`/`--remove-label` rather than `--label` on `edit` is `gh`'s convention and it matters: replace-semantics on an edit silently discards labels someone else added.
 
-The same value in both lists (`--add-label bug --remove-label bug`) is a usage error, exit 2, refused before any request: it has no answer a script could rely on. Every pair goes through `support::SetEdit`, which validates it and computes the edited set; the caller picks the comparison (`Compare::IgnoreCase` for labels and logins, `Compare::Exact` for webhook event names).
+The same value in both lists (`--add-label bug --remove-label bug`) is a usage error, exit 2, refused before any request: it has no answer a script could rely on. Every pair goes through `support::SetEdit`, which validates it and computes the edited set; the caller picks the comparison (`Compare::IgnoreCase` for labels and logins, `Compare::Exact` for webhook event names). Labels are named by name but attached by id, so a label edit goes through `support::resolve::label_change`: it keeps the attached labels by id, resolves only the added names, and removes by name among the attached labels.
 
 ## Global behaviours every command inherits
 
@@ -120,6 +120,8 @@ Commands that genuinely work without a repository (`gea auth`, `gea search`, `ge
 ## Newtyped ids
 
 Use `IssueIndex` for what users type as `#42`, and `IssueId`/`CommentId` for database ids. The API is inconsistent about which a path wants, and mixing them silently operates on a *different, real* issue. The newtypes make that a compile error; do not `.get()` your way around them.
+
+A flag or positional typed as a `gitea_core` type (an id, `HexColor`, `AbbrevSha`, `RepoRef`) takes `value_parser = crate::args::refusing::<T>`, and a type of `gea`'s own refuses with `args::Refusal`, so a bad value is reported as `gea`'s usage error (and as JSON under `GEA_ERROR_FORMAT=json`) rather than in clap's layout. A test walks every argument to hold this.
 
 ## Tests
 
