@@ -23,7 +23,7 @@ use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
 
 pub use model::{Board, Card, Column, ProjectRef};
 
-use crate::args::{ColorEdit, StateFilter};
+use crate::args::{ColorEdit, StateFilter, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -158,9 +158,8 @@ pub struct CreateArgs {
 pub struct DeleteArgs {
     #[command(flatten)]
     pub name: NameArgs,
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, Subcommand)]
@@ -247,9 +246,8 @@ pub struct ColumnRefArgs {
     /// Column title
     #[arg(value_name = "COLUMN")]
     pub column: String,
-    /// Do not ask for confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -477,7 +475,7 @@ async fn cmd_delete(
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
     crate::cmd::support::confirm_runtime(
         rt,
-        a.yes,
+        a.yes.given(),
         &format!("delete board {:?} and its columns", found.title),
     )?;
     ops::delete(api, &scope, found.id).await?;
@@ -553,7 +551,7 @@ async fn cmd_column(
                 .ok_or_else(|| usage("that column vanished from the board"))?;
             crate::cmd::support::confirm_runtime(
                 rt,
-                a.yes,
+                a.yes.given(),
                 &format!("delete column {:?} from {:?}", a.column, board.title),
             )?;
             ops::delete_column(api, &scope, board.id, column).await?;
