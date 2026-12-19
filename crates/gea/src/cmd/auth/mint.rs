@@ -68,6 +68,47 @@ fn machine_name() -> String {
     if name.is_empty() { "host".to_owned() } else { name.to_ascii_lowercase() }
 }
 
+// --------------------------------------------------------------------------------- scopes
+
+/// What `auth login --create-token` mints when no scope is named: write on every area but
+/// `admin`. Gitea refuses a token with no scope at all.
+pub const DEFAULT_MINT_SCOPES: &[&str] = &[
+    "write:activitypub",
+    "write:issue",
+    "write:misc",
+    "write:notification",
+    "write:organization",
+    "write:package",
+    "write:repository",
+    "write:user",
+];
+
+/// The scopes `auth login --create-token` mints: those named, else [`DEFAULT_MINT_SCOPES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintScopes {
+    scopes: Vec<Scope>,
+    defaulted: bool,
+}
+
+impl MintScopes {
+    pub fn or_default(given: &[Scope]) -> Self {
+        if given.is_empty() {
+            let scopes = DEFAULT_MINT_SCOPES.iter().copied().map(Scope::from).collect();
+            return Self { scopes, defaulted: true };
+        }
+        Self { scopes: given.to_vec(), defaulted: false }
+    }
+
+    pub fn as_slice(&self) -> &[Scope] {
+        &self.scopes
+    }
+
+    /// Whether none were named, so the default applies (and is worth saying).
+    pub fn defaulted(&self) -> bool {
+        self.defaulted
+    }
+}
+
 // ---------------------------------------------------------------------------------- basic
 
 /// What a password-authenticated client is about to do, which decides whether a dry run needs
@@ -199,6 +240,12 @@ pub fn needs_basic_auth(e: &Error) -> bool {
     )
 }
 
+/// Whether a mint failed because the account already has a token by that name.
+pub fn name_in_use(e: &Error) -> bool {
+    matches!(e.kind(), ErrorKind::Validation { server_message, .. }
+        if server_message.as_deref().is_some_and(|m| m.contains("has been used already")))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -219,6 +266,23 @@ mod tests {
         assert!(!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
         assert!("  ".parse::<TokenName>().is_err());
         assert_eq!(" ci ".parse::<TokenName>().unwrap().as_str(), "ci");
+    }
+
+    #[test]
+    fn default_mint_scopes_exclude_admin_and_are_known_areas() {
+        let areas: Vec<&str> = gitea_core::types::scope::KNOWN_AREAS
+            .iter()
+            .copied()
+            .filter(|a| *a != "admin")
+            .collect();
+        let defaults: Vec<&str> =
+            DEFAULT_MINT_SCOPES.iter().map(|s| s.trim_start_matches("write:")).collect();
+        assert_eq!(defaults, areas);
+        assert!(DEFAULT_MINT_SCOPES.iter().all(|s| s.starts_with("write:")));
+        assert!(MintScopes::or_default(&[]).defaulted());
+        let named = MintScopes::or_default(&[Scope::from("read:user")]);
+        assert!(!named.defaulted());
+        assert_eq!(named.as_slice(), [Scope::from("read:user")]);
     }
 
     fn client(t: Arc<FakeTransport>, otp: Option<&str>) -> Client {
@@ -287,5 +351,16 @@ mod tests {
             }
             assert_eq!(e.exit_code(), 4);
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_in_use_is_recognised() {
+        let t = Arc::new(FakeTransport::new().on(
+            gitea_core::http::Method::POST,
+            PATH,
+            Canned::json(400, r#"{"message":"access token name has been used already"}"#),
+        ));
+        let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+        assert!(name_in_use(&e), "{e:?}");
     }
 }

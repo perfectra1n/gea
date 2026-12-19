@@ -11,6 +11,10 @@ use gitea_core::types::Scope;
 
 use super::common::{self, Setup};
 use super::{web_login, web_password};
+use gitea_model::AccessToken;
+use secrecy::SecretString;
+
+use super::mint::{self, MintScopes, PasswordAsk, Then, TokenName};
 use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
@@ -42,9 +46,16 @@ pub struct Args {
     #[arg(long)]
     pub insecure_storage: bool,
 
-    /// Scopes the token was created with, recorded so a 403 can say what it has
-    #[arg(long, value_name = "SCOPES", value_delimiter = ',')]
-    pub scopes: Vec<String>,
+    /// Token scopes: recorded for a pasted token, so a 403 can say what it has; minted with
+    /// --create-token (default: write on everything but admin). Repeatable, or comma-separated
+    #[arg(
+        long,
+        visible_alias = "scope",
+        value_name = "SCOPES",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    pub scopes: Vec<Scope>,
 
     // Long-only on purpose, and not a doc comment because this is a note to the next person
     // editing this file rather than to a user reading --help. Every other `-w` in gea means
@@ -60,6 +71,15 @@ pub struct Args {
     /// this is the only way to reach the features it never gave an API.
     #[arg(long, conflicts_with_all = ["with_token", "token", "web"])]
     pub with_password: bool,
+
+    /// With --with-password: create an API token from the password and store it, instead of a
+    /// web session
+    #[arg(long, requires = "with_password")]
+    pub create_token: bool,
+
+    /// Name for the token --create-token makes (default: gea-<hostname>-<timestamp>)
+    #[arg(long, value_name = "NAME", requires = "create_token")]
+    pub token_name: Option<TokenName>,
 
     /// Print the authorization URL instead of opening a browser, and paste the reply back
     #[arg(long, requires = "web")]
@@ -113,6 +133,14 @@ not expire, which is what CI should use.
   gea auth login --host git.example.org --web --no-browser
   gea auth login --host git.example.org --with-token < token.txt
   echo $TOKEN | gea auth login --host git.example.org --with-token
+
+--with-password --create-token signs in with your password (and --otp code) and
+mints an API token instead of storing a web session. It is verified and stored
+like a pasted one; --scope picks its scopes (default: write on every area but
+admin) and --token-name its name.
+
+  printf '%s' \"$PASS\" | gea auth login --host git.example.org --with-password \\
+      --create-token --login bot --scope write:repository --scope read:user
 
 An instance behind a private CA, one that asks for a client certificate, or one
 behind an access proxy that wants headers: the settings are kept for the host
@@ -181,6 +209,9 @@ fn login_with(
     term: Term,
     target: Target,
 ) -> Result<()> {
+    if args.create_token {
+        return mint_and_store(globals, args, setup, &target);
+    }
     let Target { key, url, settings_url, interactive, connection } = target;
 
     if args.with_password {
@@ -231,7 +262,99 @@ fn login_with(
     }
 
     let token = read_token(args, &settings_url, interactive, &term)?;
-    store_token(globals, args, setup, &key, &url, &token, &connection)
+    let target = Target { key, url, settings_url, interactive, connection };
+    let verified = Verified { token: &token, scopes: args.scopes.clone(), created: None };
+    store_token(globals, args, setup, &target, verified)
+}
+
+/// `--with-password --create-token`: mint a token with the password, then store it as a pasted
+/// one would be — verified with `GET /user`, filed under the server's login, scopes recorded.
+fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Target) -> Result<()> {
+    let key = &target.key;
+    let user = web_password::ask_user(globals.login.as_deref(), target.interactive, "")?;
+    let scopes = MintScopes::or_default(&args.scopes);
+    if scopes.defaulted() {
+        // Said even without a terminal: a script that never named scopes should see what its
+        // token can do.
+        support::warn(&format!(
+            "note: no --scope given; the token gets {}",
+            gitea_core::types::scope::join(scopes.as_slice())
+        ));
+    }
+    let name =
+        args.token_name.clone().unwrap_or_else(|| TokenName::generated(jiff::Timestamp::now()));
+    let missing = format!(
+        "no password to create a token with: pipe one in (printf '%s' \"$PASS\" | gea auth \
+         login --host {key} --with-password --create-token --login {user}), or run this on a \
+         terminal"
+    );
+    let ask = PasswordAsk { user: &user, may_prompt: target.interactive, missing: &missing };
+    let password = mint::password(&ask, Then::Write)?;
+    let token = mint_once_or_with_a_code(globals, target, &user, &password, &name, &scopes)?;
+
+    let verified =
+        Verified { token: &token.sha1, scopes: scopes.as_slice().to_vec(), created: Some(&name) };
+    store_token(globals, args, setup, target, verified).map_err(|e| {
+        // The token exists on the server whatever happened here; say how to remove it.
+        e.with_hint(format!(
+            "a token named {name} now exists on {user}'s account; remove it with: gea user \
+             token delete {name} --username {user} --host {key}"
+        ))
+    })
+}
+
+/// [`mint::mint`], asking once for a two-factor code when the account needs one and `--otp`
+/// gave none.
+fn mint_once_or_with_a_code(
+    globals: &GlobalOpts,
+    target: &Target,
+    user: &str,
+    password: &SecretString,
+    name: &TokenName,
+    scopes: &MintScopes,
+) -> Result<AccessToken> {
+    let attempt = |otp: Option<&str>| {
+        crate::runtime::block_on_value(async {
+            let client = mint::basic_client(&target.url, &target.connection, user, password, otp)?;
+            mint::mint(&client, user, name, scopes.as_slice()).await
+        })
+    };
+    let minted = match attempt(globals.otp.as_deref()) {
+        Err(e)
+            if globals.otp.is_none() && matches!(e.kind(), ErrorKind::TwoFactorRequired { .. }) =>
+        {
+            if !target.interactive {
+                return Err(support::usage(
+                    "this account needs a two-factor code: pass it with --otp <CODE>",
+                ));
+            }
+            let code = support::interact::ask(
+                support::interact::Needed::Flag("--otp"),
+                "Two-factor code:",
+                None,
+            )?;
+            attempt(Some(code.trim()))
+        }
+        other => other,
+    };
+    minted.map_err(|e| {
+        if mint::name_in_use(&e) {
+            support::usage(format!(
+                "{user} already has a token named {name}; choose another with --token-name"
+            ))
+        } else {
+            e
+        }
+    })
+}
+
+/// A token about to be checked and stored.
+struct Verified<'a> {
+    token: &'a str,
+    /// Recorded with the login, so a 403 can say what the token has.
+    scopes: Vec<Scope>,
+    /// The token's name, when `--create-token` made it.
+    created: Option<&'a TokenName>,
 }
 
 /// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
@@ -277,20 +400,19 @@ fn host_input(globals: &GlobalOpts, interactive: bool) -> Result<String> {
     }
 }
 
-/// Verify `token` against the server, then file it under the account it authenticates as.
+/// Verify the token against the server, then file it under the account it authenticates as.
 fn store_token(
     globals: &GlobalOpts,
     args: &Args,
     mut setup: Setup,
-    key: &HostKey,
-    url: &str,
-    token: &str,
-    connection: &Connection,
+    target: &Target,
+    verified: Verified<'_>,
 ) -> Result<()> {
-    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
+    let Verified { token, scopes, created } = verified;
+    let key = &target.key;
     crate::runtime::block_on(async move {
-        let entry = HostEntry::from_input(url)?;
-        let client = common::client_for(&entry, token, TokenSource::Flag, connection)?;
+        let entry = HostEntry::from_input(&target.url)?;
+        let client = common::client_for(&entry, token, TokenSource::Flag, &target.connection)?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 
@@ -303,6 +425,7 @@ fn store_token(
         }
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
+        let shown = gitea_core::types::scope::join(&scopes);
         let source =
             creds.store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))?;
 
@@ -318,6 +441,9 @@ fn store_token(
 
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", me.login))?;
+        if let Some(name) = created {
+            out.line(&format!("Created token {name} (scopes {shown})"))?;
+        }
         out.line(&format!("Token stored in {}", common::stored_in(&source)))
     })
 }
@@ -439,6 +565,8 @@ mod tests {
             scopes: Vec::new(),
             web: false,
             with_password: false,
+            create_token: false,
+            token_name: None,
             no_browser: false,
             client_id: None,
             timeout: 120,
