@@ -172,10 +172,40 @@ impl<'a> Pipeline<'a> {
 
     /// Transform and render one JSON document.
     pub fn render(&self, value: Value, term: &Term, out: &mut impl Write) -> Result<(), Error> {
+        self.write(value, term, Shape::Document, out)
+    }
+
+    /// Transform and render one record of an open-ended stream: like [`Pipeline::render`], but
+    /// JSON is always one compact line (NDJSON, so `while read -r line` works on a terminal too),
+    /// and CSV writes its header only when `header` says so.
+    pub fn render_record(
+        &self,
+        value: Value,
+        term: &Term,
+        header: csv::Header,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        self.write(value, term, Shape::Record(header), out)
+    }
+
+    fn write(
+        &self,
+        value: Value,
+        term: &Term,
+        shape: Shape,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
         let results = self.transform(value)?;
         if let Some(template) = self.template {
             for value in &results {
-                out.write_all(template.render(value, term)?.as_bytes())?;
+                let text = template.render(value, term)?;
+                out.write_all(text.as_bytes())?;
+                // A record is a line: a template that did not end its own gets one, or the next
+                // record would run on from it. One that printed nothing for this record (an
+                // `if` that did not hold) prints no empty line either.
+                if matches!(shape, Shape::Record(_)) && !text.is_empty() && !text.ends_with('\n') {
+                    out.write_all(b"\n")?;
+                }
             }
             return Ok(());
         }
@@ -185,16 +215,33 @@ impl<'a> Pipeline<'a> {
             return Ok(());
         }
         if let (Encoding::Csv, Some(fields)) = (self.encoding, self.fields) {
+            let header = match shape {
+                Shape::Document => csv::Header::Write,
+                Shape::Record(header) => header,
+            };
             for value in &results {
-                csv::write(value, fields, out)?;
+                csv::write_rows(value, fields, header, out)?;
             }
             return Ok(());
         }
         for value in &results {
-            write_json(value, term, out)?;
+            match shape {
+                Shape::Document => write_json(value, term, out)?,
+                Shape::Record(_) => {
+                    serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
+                    out.write_all(b"\n")?;
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// What [`Pipeline`] is writing: a whole document, or one record of a stream.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    Document,
+    Record(csv::Header),
 }
 
 /// Serialize a JSON document: **pretty on a TTY, compact when piped.**
