@@ -221,14 +221,23 @@ fn a_password_file_and_the_follow_up_settings_reach_the_account() {
 
     inst.gea(["admin", "user", "edit", &name, "--no-allow-create-organization", "--allow-login"])
         .assert_ok("gea admin user edit --no-allow-create-organization");
-    let (_, body) = inst.api("GET", &format!("admin/users?q={name}"), None);
-    let found: serde_json::Value = serde_json::from_str(&body).expect("an array of users");
-    let read = found
-        .as_array()
-        .and_then(|users| users.iter().find(|u| u["login"] == name.as_str()))
-        .unwrap_or_else(|| panic!("{name} is not in {found}"));
-    assert_eq!(read["allow_create_organization"], false, "the toggle was not applied: {read}");
+    let (_, body) = inst.api("GET", &format!("users/{name}"), None);
+    let read: serde_json::Value = serde_json::from_str(&body).expect("a user");
     assert_eq!(read["prohibit_login"], false, "--allow-login was not applied: {read}");
+
+    // Gitea's `User` does not report the setting, so it is read from what it does: the account
+    // may no longer create an organization.
+    let org = format!("{name}-org");
+    let code = as_user(
+        inst,
+        &name,
+        "gea-itest-pw-file-1",
+        "POST",
+        "orgs",
+        &format!(r#"{{"username":"{org}"}}"#),
+    );
+    let _ = inst.api("DELETE", &format!("orgs/{org}"), None);
+    assert_eq!(code, 403, "--no-allow-create-organization did not stop the account making {org}");
 
     // The first line, alone, is the password: Basic auth with it works.
     let signed_in = signs_in(inst, &name, "gea-itest-pw-file-1");
@@ -244,13 +253,27 @@ fn a_password_file_and_the_follow_up_settings_reach_the_account() {
 
 /// Whether `user`/`password` authenticates over HTTP Basic, without any token.
 fn signs_in(inst: &Instance, user: &str, password: &str) -> bool {
-    let out = std::process::Command::new("curl")
-        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-u"])
+    as_user(inst, user, password, "GET", "user", "") == 200
+}
+
+/// The HTTP status of one API call made as `user` over HTTP Basic, without any token.
+fn as_user(
+    inst: &Instance,
+    user: &str,
+    password: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> i32 {
+    let mut c = std::process::Command::new("curl");
+    c.args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, "-u"])
         .arg(format!("{user}:{password}"))
-        .arg(format!("{}/user", inst.api_base()))
-        .output()
-        .expect("curl runs");
-    String::from_utf8_lossy(&out.stdout).trim() == "200"
+        .args(["-H", "Content-Type: application/json"]);
+    if !body.is_empty() {
+        c.args(["-d", body]);
+    }
+    let out = c.arg(format!("{}/{path}", inst.api_base())).output().expect("curl runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
 }
 
 /// An account this test made through `gea`, purged on drop like [`TempUser`].
@@ -267,8 +290,8 @@ impl Drop for Cleanup<'_> {
 
 /// `--query`, `view` and `rename`, each against the server's own idea of the account.
 ///
-/// The rename is the one with a consequence a mock cannot show: afterwards the old login is gone
-/// (exit 5 from `view`) and the new one answers. The account is renamed back so its fixture can
+/// The rename is the one with a consequence a mock cannot show: afterwards the new login answers,
+/// and the old one redirects to it. The account is renamed back so its fixture can
 /// clean it up by its original name.
 #[test]
 fn an_account_is_found_by_query_viewed_and_renamed() {
@@ -298,8 +321,13 @@ fn an_account_is_found_by_query_viewed_and_renamed() {
     let new_name = format!("{}-2", user.name);
     inst.gea(["admin", "user", "rename", &user.name, &new_name, "--yes"])
         .assert_ok("gea admin user rename");
-    inst.gea(["admin", "user", "view", &user.name]).assert_code(5, "the old login after rename");
     inst.gea(["admin", "user", "view", &new_name]).assert_ok("the new login after rename");
+    // Gitea keeps a redirect from the old login until another account takes it, which is why
+    // the rename's help says links keep working only until then: the old name answers with the
+    // renamed account.
+    let old = inst.gea(["admin", "user", "view", &user.name, "--json", "login"]);
+    old.assert_ok("the old login after rename");
+    assert_eq!(old.json()["login"], new_name.as_str(), "the old login did not follow the rename");
 
     inst.gea(["admin", "user", "rename", &new_name, &user.name, "--yes"])
         .assert_ok("gea admin user rename back");
