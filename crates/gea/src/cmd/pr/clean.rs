@@ -1,0 +1,309 @@
+//! `gea pr clean` — delete a merged or closed pull request's branches: the local one, the head
+//! branch on the server, and a fork's remote nothing tracks any more.
+//!
+//! Everything goes through [`super::cleanup`], the same path `pr merge -d` and `pr close -d` take.
+//! The difference is that here tidying is the whole job, so a branch that cannot be deleted safely
+//! is an error (exit 1), and in that case nothing on the server is deleted either: the local
+//! branch is decided first.
+//!
+//! The local branch is found by the pull request's head commit, so one checked out under another
+//! name (`gea pr checkout 42 -b review`) is found too; `--ignore-sha` looks for it by name only.
+
+use clap::Args as ClapArgs;
+use gitea_client::Api;
+use gitea_core::config::HostKey;
+use gitea_core::context::git::GitCtx;
+use gitea_core::types::RepoSlug;
+use gitea_core::{Error, ErrorKind, Result};
+
+use super::cleanup::{self, KeptBecause, Match, Pruned};
+use super::common;
+use crate::args::{PrSelector, PrState};
+use crate::cmd::support::{self, usage};
+use crate::global::GlobalOpts;
+use crate::output::Term;
+use crate::output::table::defang_line;
+use crate::runtime::Runtime;
+
+#[derive(Debug, ClapArgs)]
+#[command(long_about = "\
+Delete a merged or closed pull request's branches.
+
+Deletes the local branch (found by the pull request's head commit, so a renamed one
+too), switching to the base branch and fast-forwarding it first if you are on it;
+then the head branch on the server, unless it is in a fork; then a fork's remote no
+other branch tracks. A local branch with commits the pull request does not have is
+kept, nothing is deleted, and the command exits 1.
+
+  gea pr clean
+  gea pr clean 42
+  gea pr clean 42 --ignore-sha")]
+pub struct Args {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    /// Find the local branch by name instead of by the pull request's head commit
+    #[arg(long)]
+    pub ignore_sha: bool,
+}
+
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+    gitea_core::context::require_git_repo(rt.git())?;
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten();
+    let by = if args.ignore_sha { Match::Name } else { Match::HeadSha };
+    let here = Here { git: rt.git(), api: &api, term: rt.term(), host: rt.host() };
+    tidy(&here, &found, remote.as_deref(), by).await
+}
+
+/// Where `pr clean` works: the checkout, the server, the terminal and the instance.
+struct Here<'a> {
+    git: &'a dyn GitCtx,
+    api: &'a Api,
+    term: &'a Term,
+    host: &'a HostKey,
+}
+
+/// The local branch, then the head branch on the server, then a fork's remote.
+async fn tidy(
+    here: &Here<'_>,
+    found: &common::Found,
+    remote: Option<&str>,
+    by: Match,
+) -> Result<()> {
+    let Here { git, api, term, host } = *here;
+    let n = found.pr.number;
+    if PrState::from(&found.pr) == PrState::Open {
+        return Err(usage(format!("#{n} is still open; merge or close it first")));
+    }
+    match cleanup::prune(git, found, remote, by) {
+        Pruned::Kept { branch, why } => return Err(kept(&branch, why, n.get())),
+        Pruned::NothingLocal => support::note(term, &format!("no local branch belongs to #{n}")),
+        Pruned::Deleted { branch, switched_to } => {
+            if let Some(base) = switched_to {
+                let level = remote.is_some_and(|r| cleanup::fast_forward(git, &base, r));
+                let said = if level {
+                    format!("switched to {base} and fast-forwarded it")
+                } else {
+                    format!("switched to {base}; it could not be fast-forwarded, so `git pull` it")
+                };
+                support::note(term, &defang_line(&said));
+            }
+            support::note(term, &defang_line(&format!("deleted local branch {branch}")));
+        }
+    }
+
+    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
+    cleanup::note_remote_head(term, &done);
+
+    if let Some(fork) = fork_slug(found)
+        && let Ok(Some(fork_remote)) = crate::cmd::repo::remote_in(git, host, &fork)
+        && let Some(gone) = cleanup::drop_unused_fork_remote(git, &fork_remote, remote)
+    {
+        support::note(
+            term,
+            &defang_line(&format!("removed the remote {gone}, which no branch uses")),
+        );
+    }
+    Ok(())
+}
+
+/// The fork the head lives in, when it is not the base repository.
+fn fork_slug(found: &common::Found) -> Option<RepoSlug> {
+    if common::is_agit(&found.pr) || common::head_in_repo(&found.slug, &found.pr) {
+        return None;
+    }
+    found.pr.head.as_ref()?.repo.as_ref()?.full_name.parse().ok()
+}
+
+/// Why the local branch was kept, as the error `pr clean` exits with.
+fn kept(branch: &str, why: KeptBecause, n: i64) -> Error {
+    let branch = defang_line(branch);
+    let (state, message) = match why {
+        KeptBecause::Unpushed => (
+            "has commits the pull request does not",
+            format!(
+                "local branch {branch} has commits that are not in #{n}, so nothing was deleted; \
+                 push them somewhere first, or delete it anyway with `git branch -D {branch}`"
+            ),
+        ),
+        KeptBecause::HeadUnavailable => (
+            "cannot be compared",
+            format!(
+                "could not fetch #{n}'s head commit to compare {branch} with, so nothing was \
+                 deleted; fetch it with `git fetch <remote> refs/pull/{n}/head` and run again"
+            ),
+        ),
+        KeptBecause::OnIt => (
+            "checked out",
+            format!(
+                "{branch} is checked out and the base branch could not be checked out instead \
+                 (uncommitted changes?), so nothing was deleted; switch away and run again"
+            ),
+        ),
+        KeptBecause::Refused => (
+            "not deletable",
+            format!("git refused to delete {branch}, so nothing was deleted on the server"),
+        ),
+    };
+    Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("branch {branch}")),
+        state: Some(state.to_owned()),
+        server_message: message,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::context::git::FakeGit;
+    use gitea_core::http::FakeTransport;
+    use gitea_core::types::ids::IssueIndex;
+    use gitea_model::{PrBranchInfo, PullRequest, Repository};
+
+    use super::*;
+    use crate::cmd::support::testing;
+
+    const HEAD: &str = "abc0000000000000000000000000000000000000";
+    const BRANCH: &str = "/api/v1/repos/o/r/branches/topic";
+
+    fn found(head_repo: &str, state: &str) -> common::Found {
+        let repo = |full: &str| Repository {
+            full_name: full.to_owned(),
+            clone_url: format!("https://git.example.com/{full}.git"),
+            ..Repository::default()
+        };
+        common::Found {
+            slug: RepoSlug::new("o", "r"),
+            pr: PullRequest {
+                number: IssueIndex::new(7),
+                state: state.into(),
+                merged: state == "closed",
+                head: Some(PrBranchInfo {
+                    r#ref: "topic".to_owned(),
+                    sha: HEAD.to_owned(),
+                    repo: Some(repo(head_repo)),
+                    ..PrBranchInfo::default()
+                }),
+                base: Some(PrBranchInfo { r#ref: "main".to_owned(), ..PrBranchInfo::default() }),
+                ..PullRequest::default()
+            },
+        }
+    }
+
+    fn server() -> Arc<FakeTransport> {
+        Arc::new(testing::on(testing::transport(), "DELETE", BRANCH, testing::empty()))
+    }
+
+    async fn clean(
+        git: &FakeGit,
+        fake: &Arc<FakeTransport>,
+        found: &common::Found,
+        by: Match,
+    ) -> Result<()> {
+        let api = testing::api_at("https://git.example.com", fake.clone());
+        let host = HostKey::parse("git.example.com").unwrap();
+        let term = testing::term();
+        let here = Here { git, api: &api, term: &term, host: &host };
+        tidy(&here, found, Some("origin"), by).await
+    }
+
+    fn deleted(git: &FakeGit, branch: &str) -> bool {
+        git.action_starting_with(&["branch", "-D", branch]).is_some()
+    }
+
+    fn merged_checkout() -> FakeGit {
+        FakeGit::repo()
+            .with_remote("origin", "https://git.example.com/o/r.git")
+            .with_rev(&format!("{HEAD}^{{commit}}"))
+    }
+
+    #[tokio::test]
+    async fn clean_finds_the_branch_by_head_sha_even_when_renamed() {
+        let git = merged_checkout()
+            .with_local_branch("review-7", HEAD, None)
+            .with_ancestor("refs/heads/review-7", HEAD);
+        let fake = server();
+        clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(deleted(&git, "review-7"));
+        assert_eq!(testing::calls(&fake, "DELETE", BRANCH).len(), 1, "and the head on the server");
+    }
+
+    #[tokio::test]
+    async fn ignore_sha_finds_it_by_name() {
+        let git = merged_checkout()
+            .with_local_branch("review-7", HEAD, None)
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        clean(&git, &server(), &found("o/r", "closed"), Match::Name).await.unwrap();
+        assert!(deleted(&git, "topic"));
+        assert!(!deleted(&git, "review-7"), "a branch of another name is not looked at");
+    }
+
+    #[tokio::test]
+    async fn unpushed_commits_keep_everything_and_exit_one() {
+        // `topic` is at a commit the head does not contain.
+        let git = merged_checkout().with_rev("refs/heads/topic");
+        let fake = server();
+        let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("git branch -D topic"), "{said}");
+        assert!(!deleted(&git, "topic"));
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing remote either");
+    }
+
+    #[tokio::test]
+    async fn on_the_branch_switches_to_base_and_fast_forwards() {
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        clean(&git, &server(), &found("o/r", "closed"), Match::Name).await.unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("checkout main"), "{lines}");
+        assert!(lines.contains("merge --ff-only origin/main"), "{lines}");
+        assert!(deleted(&git, "topic"));
+    }
+
+    #[tokio::test]
+    async fn a_forks_branch_is_left_on_the_server() {
+        let git = merged_checkout()
+            .with_local_branch("pr/7", HEAD, None)
+            .with_ancestor("refs/heads/pr/7", HEAD);
+        let fake = server();
+        clean(&git, &fake, &found("alice/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(deleted(&git, "pr/7"), "the local copy is ours");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "the fork's branch is not");
+    }
+
+    #[tokio::test]
+    async fn an_unused_fork_remote_is_removed() {
+        let git = merged_checkout()
+            .with_remote("alice", "https://git.example.com/alice/r.git")
+            .with_local_branch("main", "111", Some("origin"));
+        clean(&git, &server(), &found("alice/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(git.action_starting_with(&["remote", "remove", "alice"]).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_open_pr_is_refused() {
+        let git = merged_checkout();
+        let fake = server();
+        let err = clean(&git, &fake, &found("o/r", "open"), Match::HeadSha).await.unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("still open"), "{err}");
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    /// A branch name is the author's text: an escape sequence in it reaches the error defanged.
+    #[test]
+    fn hostile_branch_names_are_defanged() {
+        let err = kept("x\u{1b}]0;pwn\u{7}", KeptBecause::Unpushed, 7);
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+    }
+}

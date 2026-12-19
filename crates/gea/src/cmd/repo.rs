@@ -177,7 +177,7 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
 /// one `git remote -v` lists. That order is alphabetical, and an `aaa` remote fetched once and
 /// forgotten would otherwise be chosen over the `origin` the user pulls through — and its stale
 /// remote-tracking refs are what `pr create --fill` once measured "my commits" against.
-fn remote_in(
+pub(crate) fn remote_in(
     git: &dyn GitCtx,
     host: &gitea_core::config::HostKey,
     slug: &RepoSlug,

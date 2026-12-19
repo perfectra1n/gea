@@ -29,6 +29,7 @@
 
 pub mod checkout;
 pub mod checks;
+pub mod clean;
 pub mod cleanup;
 pub mod common;
 pub mod create;
@@ -102,6 +103,8 @@ pub enum Cmd {
     Unresolve(threads::UnresolveArgs),
     /// Bring a pull request's head up to date with its base
     UpdateBranch(update::Args),
+    /// Delete a merged or closed pull request's branches
+    Clean(clean::Args),
 }
 
 impl Cmd {
@@ -129,7 +132,8 @@ impl Cmd {
             | Self::Ready(_)
             | Self::Resolve(_)
             | Self::Unresolve(_)
-            | Self::UpdateBranch(_) => FieldTable::Ignored,
+            | Self::UpdateBranch(_)
+            | Self::Clean(_) => FieldTable::Ignored,
         }
     }
 }
@@ -212,6 +216,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::UpdateBranch(a) => {
             in_runtime(globals, emit, async |rt, _| update::run(rt, globals, a).await)
         }
+        Cmd::Clean(a) => in_runtime(globals, emit, async |rt, _| clean::run(rt, globals, a).await),
     }
 }
 
