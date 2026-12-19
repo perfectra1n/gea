@@ -184,3 +184,95 @@ mod tests {
         assert_eq!(run.scope(), "write:admin");
     }
 }
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const USER: &str = r#"{"id":5,"login":"ada","full_name":"Ada L","email":"ada@forge.test","is_admin":false,"active":true}"#;
+    const ORG: &str =
+        r#"{"id":6,"name":"acme","username":"acme","full_name":"Acme","visibility":"public"}"#;
+    const REPO: &str = r#"{"id":7,"name":"widget","full_name":"acme/widget","private":false,"owner":{"id":6,"login":"acme"}}"#;
+    const CRON: &str = r#"[{"name":"update_mirrors","schedule":"@every 10m","next":"2026-01-01T00:10:00Z","prev":"2026-01-01T00:00:00Z","exec_times":3}]"#;
+    const RUNNERS: &str = r#"{"runners":[{"id":2,"name":"r1","status":"online","busy":false,"labels":[{"name":"ubuntu"}]}],"total_count":1}"#;
+    const EMAILS: &str = r#"[{"email":"ada@forge.test","user_id":5,"username":"ada","primary":true,"verified":true}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq` and bare `--json`, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let users = format!("[{USER}]");
+        let fake = t::on(t::transport(), "GET", "/api/v1/admin/users", t::one_page(&users));
+        let fake = t::on(fake, "POST", "/api/v1/admin/users", Canned::json(201, USER));
+        let fake = t::on(fake, "PATCH", "/api/v1/admin/users/ada", Canned::json(200, USER));
+        let fake = t::on(fake, "DELETE", "/api/v1/admin/users/ada", t::empty());
+        let orgs = format!("[{ORG}]");
+        let fake = t::on(fake, "GET", "/api/v1/admin/orgs", t::one_page(&orgs));
+        let fake = t::on(fake, "POST", "/api/v1/admin/users/ada/orgs", Canned::json(201, ORG));
+        let found = format!(r#"{{"ok":true,"data":[{REPO}]}}"#);
+        let fake = t::on(fake, "GET", "/api/v1/repos/search", t::one_page(&found));
+        let fake = t::on(fake, "POST", "/api/v1/admin/users/acme/repos", Canned::json(201, REPO));
+        let fake = t::on(fake, "GET", "/api/v1/admin/cron", t::one_page(CRON));
+        let fake = t::on(fake, "POST", "/api/v1/admin/cron/update_mirrors", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/admin/actions/runners", Canned::json(200, RUNNERS));
+        let fake = t::on(fake, "DELETE", "/api/v1/admin/actions/runners/2", t::empty());
+        let fake = t::on(fake, "GET", "/api/v1/admin/emails", t::one_page(EMAILS));
+        let fake = t::on(fake, "GET", "/api/v1/admin/emails/search", t::one_page(EMAILS));
+        let unadopted = r#"["ada/restored","acme/leftover"]"#;
+        let fake = t::on(fake, "GET", "/api/v1/admin/unadopted", t::one_page(unadopted));
+        let fake = t::on(fake, "POST", "/api/v1/admin/unadopted/ada/restored", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/admin/unadopted/ada/restored", t::empty());
+
+        let runs: [&[&str]; 34] = [
+            &["admin", "user", "list"],
+            &["admin", "user", "list", "--json", "login"],
+            &["admin", "user", "list", "--jq", ".[].email"],
+            &["admin", "user", "list", "--json"],
+            &["admin", "user", "create", "ada", "--email", "ada@forge.test", "--password", "pw"],
+            &[
+                "admin",
+                "user",
+                "create",
+                "ada",
+                "--email",
+                "a@f.test",
+                "--password",
+                "pw",
+                "--json",
+                "id",
+            ],
+            &["admin", "user", "edit", "ada", "--email", "ada@forge.test"],
+            &["admin", "user", "edit", "ada", "--email", "ada@forge.test", "--jq", ".login"],
+            &["admin", "user", "delete", "ada", "--yes"],
+            &["admin", "user", "delete", "ada", "--yes", "--json", "id"],
+            &["admin", "org", "list"],
+            &["admin", "org", "list", "--json", "username"],
+            &["admin", "org", "create", "acme", "--owner", "ada"],
+            &["admin", "org", "create", "acme", "--owner", "ada", "--jq", ".id"],
+            &["admin", "repo", "list"],
+            &["admin", "repo", "list", "--json", "full_name"],
+            &["admin", "repo", "create", "widget", "--owner", "acme"],
+            &["admin", "repo", "create", "widget", "--owner", "acme", "--json", "id"],
+            &["admin", "cron", "list"],
+            &["admin", "cron", "list", "--jq", ".[].name"],
+            &["admin", "cron", "run", "update_mirrors", "--yes"],
+            &["admin", "cron", "run", "update_mirrors", "--yes", "--json", "x"],
+            &["admin", "runner", "list"],
+            &["admin", "runner", "list", "--json", "id,name"],
+            &["admin", "runner", "delete", "2", "--yes"],
+            &["admin", "email", "search"],
+            &["admin", "email", "search", "--json", "email"],
+            &["admin", "email", "search", "ada"],
+            &["admin", "adopt", "list"],
+            &["admin", "adopt", "list", "--jq", ".[0]"],
+            &["admin", "adopt", "list", "--json", "x"],
+            &["admin", "adopt", "list", "--json"],
+            &["admin", "adopt", "adopt", "ada/restored", "--yes"],
+            &["admin", "adopt", "delete", "ada/restored", "--yes"],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+}
