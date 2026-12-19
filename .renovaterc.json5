@@ -21,11 +21,12 @@
   automergeType: "pr",
 
   // Lock file maintenance gets its own branch and schedule in Renovate, so it cannot
-  // join the weekly Cargo group; it runs on the same day instead. It rewrites
-  // Cargo.lock, which changes the shipped binary.
+  // join the weekly Cargo groups. It refreshes every transitive crate, shipped ones
+  // included, so it is a releasable fix; monthly rather than weekly, so it does not
+  // cut a patch release every week for transitive churn.
   lockFileMaintenance: {
     enabled: true,
-    schedule: ["on monday"],
+    schedule: ["on the first day of the month"],
     semanticCommitType: "fix",
     semanticCommitScope: "deps",
   },
@@ -51,13 +52,14 @@
   packageRules: [
     // How Renovate's commits meet release-please. release-please opens a release for
     // any visible changelog type, and treats a `!` as a breaking change. The rules
-    // below make only updates that change the shipped binary releasable, and never
-    // mark a dependency bump as breaking for gea's own users. (`chore` is hidden in
-    // release-please-config.json, so a `chore` commit never cuts a release.)
+    // below make only updates that change the shipped binary or image releasable, and
+    // never mark a dependency bump as breaking for gea's own users. Updates that ship
+    // nothing use the `dev` type, which release-please-config.json hides and which no
+    // hand-written commit uses, so a person's `chore` still reaches the changelog.
     {
       description: "Updates outside the shipped binary are chores: CI actions, tools, the Renovate runner, this config's preset",
       matchManagers: ["github-actions", "mise", "custom.regex", "renovate-config"],
-      semanticCommitType: "chore",
+      semanticCommitType: "dev",
     },
     {
       // The compiler and the C toolchain the dist build drives do change the shipped
@@ -105,19 +107,20 @@
       groupSlug: "cargo-zerover-minors",
     },
     {
-      // Test-only code never reaches the binary: dev-dependencies, and the xtask and
-      // integration-test crates. (A crate declared once in [workspace.dependencies]
-      // and used only by tests is still counted as shipped: Renovate cannot tell.)
-      description: "Test and build-tool crates are chores",
+      // Crates only tests and build tooling use (gea-itest, xtask, dev-dependencies).
+      // Every dependency here is declared once in the root [workspace.dependencies],
+      // so Renovate sees no dev-dependency type or crate path to tell them apart: they
+      // are listed by name. Their own group keeps them out of the shipped batch, whose
+      // commit type comes from whichever update sorts first.
+      // Re-derive with: cargo metadata --no-deps (crates used only outside gea,
+      // gitea-core, gitea-client, gitea-model and gea-raw's normal dependencies).
+      description: "Test and tooling crates ship nothing: their own weekly batch",
       matchManagers: ["cargo"],
-      matchDepTypes: ["dev-dependencies"],
-      semanticCommitType: "chore",
-    },
-    {
-      description: "The xtask and integration-test crates are chores",
-      matchManagers: ["cargo"],
-      matchFileNames: ["crates/xtask/**", "crates/gea-itest/**"],
-      semanticCommitType: "chore",
+      matchPackageNames: ["assert_cmd", "heck", "insta", "predicates", "prettyplease", "proc-macro2", "quote", "syn", "tempfile", "testcontainers"],
+      groupName: "Cargo test and tooling dependencies",
+      groupSlug: "cargo-dev-deps",
+      semanticCommitType: "dev",
+      semanticCommitScope: "deps",
     },
     {
       // Renovate releases several times a day; pinning its version exactly would

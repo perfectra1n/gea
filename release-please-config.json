@@ -29,7 +29,8 @@
     { "type": "test", "section": "Tests" },
     { "type": "build", "section": "Build System" },
     { "type": "ci", "section": "Continuous Integration" },
-    { "type": "chore", "section": "Miscellaneous Chores", "hidden": true },
-    { "type": "deps", "section": "Dependencies" }
+    { "type": "chore", "section": "Miscellaneous Chores" },
+    { "type": "deps", "section": "Dependencies" },
+    { "type": "dev", "section": "Development tooling", "hidden": true }
   ]
 }
