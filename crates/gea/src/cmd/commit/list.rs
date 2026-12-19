@@ -1,7 +1,7 @@
 //! `gea commit list`.
 
 use clap::Args as ClapArgs;
-use gitea_core::error::Result;
+use gitea_core::error::{ErrorKind, Result};
 use gitea_core::http::encode;
 
 use super::target;
@@ -52,6 +52,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         ));
     }
     let (slug, from) = target::list_from(rt, globals, &api, a.rev.as_ref()).await?;
+    // A path is the repository's, from its root: `/src` and `src/` are `src` (git refuses a
+    // leading `/` as outside the repository), and an empty one is no filter at all.
+    let path = a.path.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty());
     if a.web {
         // The history page needs a ref: `/commits` alone is a 404.
         let from = match &from {
@@ -62,8 +65,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
             .repo(&slug)?
             .segment("commits")?
             .path(&encode::path_like(&from)?);
-        if let Some(path) = a.path.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty())
-        {
+        if let Some(path) = path {
             url = url.path(&encode::path_like(path)?);
         }
         return support::Interact::of(rt).open(&url);
@@ -78,7 +80,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     // asked for only when the output will show them. The signature lives in `commit`.
     let query = gitea_client::query::RepoGetAllCommitsQuery {
         sha: from,
-        path: a.path.clone(),
+        path: path.map(str::to_owned),
         not: a.not.as_ref().map(ToString::to_string),
         stat: Some(emit.selects("stats")),
         files: Some(emit.selects("files")),
@@ -95,13 +97,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     .await;
     let commits = match fetched {
         Ok(commits) => commits,
-        // With `--path`, the server answers "no commit touched it" with a 404; the refs were
-        // checked above, so that is an empty list, not a missing ref.
-        Err(e) if a.path.is_some() && resolve::is_missing(&e) => support::Fetched {
-            items: Vec::new(),
-            total: Some(0),
-            window: support::Window::new(a.limit, globals),
-        },
+        // With `--path`, the server answers "no commit touched it" with a resource 404; the refs
+        // were checked above, so that is an empty list. A repository 404 stays an error.
+        Err(e) if path.is_some() && matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => {
+            support::Fetched {
+                items: Vec::new(),
+                total: Some(0),
+                window: support::Window::new(a.limit, globals),
+            }
+        }
         Err(e) => return Err(e),
     };
     let shown = commits.counted("commits");
