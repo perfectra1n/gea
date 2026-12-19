@@ -34,6 +34,7 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::types::ids::{CommentId, IssueIndex};
@@ -44,7 +45,7 @@ use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, Review
 use super::common;
 use super::diff::sanitize;
 use crate::args::{PrRef, PrSelector};
-use crate::cmd::support::{self, BodyOpts};
+use crate::cmd::support::{self, BodyOpts, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
@@ -77,12 +78,14 @@ pub struct ThreadsArgs {
 }
 
 pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let threads: Vec<Thread> = load(&api, &found.slug, found.index())
@@ -91,25 +94,20 @@ pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
             .filter(|t| keep(t, args))
             .collect();
 
-        match &wanted {
-            // The API's own comment objects, thread by thread: a script groups them by
-            // `pull_request_review_id`, `path` and `position` the same way this file does, and
-            // invented thread fields would be the one shape `--json` promises never to produce.
-            support::machine::Wanted::Machine(m) => {
-                let flat: Vec<&PullReviewComment> =
-                    threads.iter().flat_map(|t| &t.comments).collect();
-                support::machine::emit(&rt, globals, m, support::to_value(&flat)?)
-            }
-            _ => {
-                if threads.is_empty() {
-                    support::empty_note(rt.term(), "review threads");
-                }
-                let mut out = crate::output::stdout();
-                out.write_all(render(&threads, rt.term()).as_bytes())?;
-                out.flush()?;
-                Ok(())
-            }
+        // The API's own comment objects, thread by thread: a script groups them by
+        // `pull_request_review_id`, `path` and `position` the same way this file does, and
+        // invented thread fields would be the one shape `--json` promises never to produce.
+        if emit.machine() {
+            let flat: Vec<&PullReviewComment> = threads.iter().flat_map(|t| &t.comments).collect();
+            return emit.json(&flat);
         }
+        if threads.is_empty() {
+            support::empty_note(rt.term(), "review threads");
+        }
+        let mut out = crate::output::stdout();
+        out.write_all(render(&threads, rt.term()).as_bytes())?;
+        out.flush()?;
+        Ok(())
     })
 }
 
@@ -149,10 +147,11 @@ pub struct ReplyArgs {
 }
 
 pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REVIEW_COMMENT)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REVIEW_COMMENT))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let named = targets(args.pr.as_ref(), args.to.as_slice(), "--to")?;
         let rt = Runtime::new(globals)?;
@@ -160,6 +159,7 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         let [target] = targets.as_slice() else {
             return Err(support::usage("a reply answers one comment; pass --to once"));
         };
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, selector.as_ref()).await?;
 
@@ -194,15 +194,11 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
             set_resolved(&rt, &api, &found.slug, thread, true).await?;
         }
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&reply)?)
-            }
-            _ => {
-                writeln!(crate::output::stdout(), "{}", reply.html_url)?;
-                Ok(())
-            }
+        if emit.machine() {
+            return emit.json(&reply);
         }
+        writeln!(crate::output::stdout(), "{}", reply.html_url)?;
+        Ok(())
     })
 }
 

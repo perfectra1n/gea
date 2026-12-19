@@ -17,6 +17,7 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::Result;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
@@ -24,8 +25,8 @@ use gitea_model::PullRequest;
 
 use super::common;
 use crate::args::{PrState, PrStateFilter, UserArg};
-use crate::cmd::support;
 use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
@@ -89,12 +90,14 @@ pub struct Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
 
@@ -111,18 +114,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let limit = support::limit(args.limit, globals);
         let prs = fetch(&api, &slug, args, limit).await?;
 
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&prs)?)
-            }
-            _ => {
-                if prs.is_empty() {
-                    support::empty_note(rt.term(), &format!("{} pull requests", args.state));
-                }
-                crate::output::stdout().write_all(table(&prs, rt.term()).as_bytes())?;
-                Ok(())
-            }
+        if emit.machine() {
+            return emit.json(&prs);
         }
+        if prs.is_empty() {
+            support::empty_note(rt.term(), &format!("{} pull requests", args.state));
+        }
+        crate::output::stdout().write_all(table(&prs, rt.term()).as_bytes())?;
+        Ok(())
     })
 }
 

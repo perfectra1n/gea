@@ -38,6 +38,7 @@ use std::io::Write;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_client::fields;
 use gitea_core::config::HostKey;
 use gitea_core::context::{RepoContext, RepoSource};
 use gitea_core::error::FailedCheck;
@@ -48,7 +49,7 @@ use gitea_model::{CombinedStatus, CommitStatus, CommitStatusState};
 use super::common;
 use crate::args::PrSelector;
 use crate::cmd::run_ref::parse_run_url;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::autocolor;
@@ -97,12 +98,14 @@ pub struct StatusArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_COMBINED_STATUS)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_COMBINED_STATUS))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
@@ -119,20 +122,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         };
         let status = combined(&api, &found.slug, &sha).await?;
 
-        if let support::machine::Wanted::Machine(m) = &wanted {
-            write_report(
-                Some(m),
-                &status,
-                rt.term(),
-                &found,
-                Hint { host: rt.host(), scoped: false },
-                &mut support::writer(globals)?,
-                &mut std::io::sink(),
-            )?;
+        if emit.machine() {
+            emit.json(&status)?;
         } else {
             let scoped = needs_repo_flag(rt.repo(globals).ok(), &found.slug);
             write_report(
-                None,
                 &status,
                 rt.term(),
                 &found,
@@ -149,19 +143,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 pub fn run_status(globals: &GlobalOpts, args: &StatusArgs) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Model(fields::FIELDS_PULL_REQUEST))?
+    else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        let mut emit = emit.bind(rt.term());
         let api = support::api(&rt);
         let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
-        let checks =
-            status_for(&api, &found, !matches!(wanted, support::machine::Wanted::Machine(_))).await;
+        let checks = status_for(&api, &found, !emit.machine()).await;
 
-        common::emit_or(&rt, globals, &wanted, &found.pr, || {
+        common::emit_or(&mut emit, &found.pr, || {
             let mut out = crate::output::stdout();
             out.write_all(common::detail(&found.pr, rt.term(), false).as_bytes())?;
             let mut table = Table::new(rt.term());
@@ -215,19 +210,16 @@ async fn status_for(api: &Api, found: &common::Found, wanted: bool) -> Option<Co
     combined(api, &found.slug, &sha).await.ok()
 }
 
-/// Write what `pr checks` prints: the document through `machine` when there is one, otherwise the
-/// table, the summary line and the `next:` hint.
+/// Write what `pr checks` prints for a human: the table, the summary line and the `next:` hint.
 ///
-/// One function for both paths so a test can hold the machine bytes against the human ones: the
-/// summary and the hint are human output only, and a script parsing `--json` must see exactly
-/// the document it always did.
+/// The summary and the hint are human output only: under `--json` the command emits the combined
+/// status alone, so a script parsing it sees exactly the document it always did.
 ///
 /// Where the summary and hint go depends on the layout, the same switch that makes the table TSV:
 /// on a terminal they follow the table on `out`; piped, `out` stays pure TSV (`gea pr checks |
 /// cut -f2` keeps working, as it does with `gh`) and they go to `err` instead, which an agent
 /// capturing both streams still reads.
 fn write_report(
-    machine: Option<&support::machine::Triad>,
     status: &CombinedStatus,
     term: &Term,
     found: &common::Found,
@@ -235,9 +227,6 @@ fn write_report(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<()> {
-    if let Some(m) = machine {
-        return m.render(support::to_value(status)?, term, out);
-    }
     out.write_all(render(status, term).as_bytes())?;
     let footer = footer(status, hint, &found.slug, found.index());
     if term.tty {
@@ -709,8 +698,8 @@ mod tests {
     /// `(stdout, stderr)` of the human path under `term`.
     fn streams(s: &CombinedStatus, term: &Term, scoped: bool) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let hint = Hint { host: &host(), scoped };
-        write_report(None, s, term, &found(), hint, &mut out, &mut err).unwrap();
+        write_report(s, term, &found(), Hint { host: &host(), scoped }, &mut out, &mut err)
+            .unwrap();
         (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
@@ -852,35 +841,14 @@ mod tests {
     }
 
     /// `--json` is a contract with scripts: the summary line and the hint are human output, and
-    /// the machine bytes must be exactly the document `support::machine::emit` always wrote.
+    /// the machine bytes are exactly the selected document.
     #[test]
     fn json_output_carries_no_summary_and_no_hint() {
         let s = status(vec![actions("ci / test", "failure", 6442), check("lint", "pending")]);
-        let globals = GlobalOpts::default();
-        let triad = support::machine::Triad::compile(
-            &globals,
-            Some(vec!["state".to_owned(), "statuses".to_owned()]),
-        )
-        .unwrap();
-
-        let mut via_report = Vec::new();
-        let mut err = Vec::new();
-        write_report(
-            Some(&triad),
-            &s,
-            &Term::piped(),
-            &found(),
-            Hint { host: &host(), scoped: true },
-            &mut via_report,
-            &mut err,
-        )
-        .unwrap();
-        assert!(err.is_empty(), "--json writes no summary or hint to stderr either");
-        let mut before = Vec::new();
-        triad.render(support::to_value(&s).unwrap(), &Term::piped(), &mut before).unwrap();
-        assert_eq!(via_report, before, "--json must be byte-identical to the old path");
-
-        let text = String::from_utf8(via_report).unwrap();
+        let table = support::FieldTable::Model(gitea_client::fields::FIELDS_COMBINED_STATUS);
+        let text = support::testing::as_json(table, "state,statuses", &s);
+        let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(document["state"], serde_json::json!(s.state));
         assert!(!text.contains("passed,") && !text.contains("next:"), "{text}");
     }
 
