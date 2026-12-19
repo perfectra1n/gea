@@ -19,7 +19,7 @@ pub const DEFAULT_LIMIT: usize = 30;
 /// and mean the same thing, which is what the conventions ask for.
 ///
 /// Clamped to at least 1: `-L 0` is not a request anyone means.
-pub fn limit(local: Option<usize>, globals: &GlobalOpts) -> usize {
+fn limit(local: Option<usize>, globals: &GlobalOpts) -> usize {
     local.or(globals.limit).unwrap_or(DEFAULT_LIMIT).max(1)
 }
 
@@ -222,6 +222,45 @@ pub async fn envelope<T>(
         }
         page = page.saturating_add(1);
     }
+}
+
+/// A list from a route [`ItemStream`] cannot walk — a search route (`{data: [...]}`) or an
+/// Actions route (`{total_count, <items>}`) — under `-L`/`--limit` and `--paginate`.
+///
+/// `fetch(page, size)` makes one request for `size` items, with `?page=` when `page` is given, and
+/// answers the page's items and the collection's size when the route reports one. Without
+/// `--paginate` that is one request for the first `size` items, which is what these lists always
+/// did. With it, the pages are walked through [`envelope`] until one comes back empty, the
+/// reported size is reached, or the limit is met. Returns the items (at most the limit) and the
+/// last size the route reported.
+pub async fn pages<T>(
+    globals: &GlobalOpts,
+    mut fetch: impl AsyncFnMut(Option<i32>, i32) -> Result<(Vec<T>, Option<i64>)>,
+) -> Result<(Vec<T>, Option<i64>)> {
+    let cap = Window::new(None, globals).cap();
+    let size = i32::try_from(cap).unwrap_or(i32::MAX);
+    if !globals.paginate {
+        let (mut items, total) = fetch(None, size).await?;
+        items.truncate(cap);
+        return Ok((items, total));
+    }
+    let mut total = None;
+    let mut items = Vec::new();
+    envelope(
+        None,
+        async |page| {
+            let (got, reported) = fetch(Some(page), size).await?;
+            total = reported.or(total);
+            Ok((got, reported.unwrap_or(i64::MAX)))
+        },
+        |got| {
+            items.extend(got);
+            if items.len() >= cap { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        },
+    )
+    .await?;
+    items.truncate(cap);
+    Ok((items, total))
 }
 
 /// `Showing 2 of 40 webhooks`, or `Showing 2 webhooks` when the server did not send
@@ -545,6 +584,39 @@ mod tests {
             (Walked::Ended, vec![1, 2, 3]),
             "the last allowed page ending the collection is not a cap"
         );
+    }
+
+    /// A search route of `n` items that honours `limit` up to 50 a page, as `pages` sees it.
+    /// Returns what `pages` kept and the `(page, size)` of every request.
+    async fn searched(n: usize, g: GlobalOpts) -> (Vec<usize>, Vec<(Option<i32>, i32)>) {
+        let mut asked = Vec::new();
+        let (items, _) = pages(&g, async |page: Option<i32>, size: i32| {
+            asked.push((page, size));
+            let per = usize::try_from(size.min(50)).unwrap_or(50);
+            let first = usize::try_from(page.unwrap_or(1) - 1).unwrap_or(0) * per;
+            Ok(((first + 1..=first + per).filter(|i| *i <= n).collect(), None))
+        })
+        .await
+        .unwrap();
+        (items, asked)
+    }
+
+    /// Bug this prevents: `--paginate` stopping at the first page of a search route.
+    #[tokio::test]
+    async fn a_search_is_one_request_unless_paginate_walks_it() {
+        let (items, asked) = searched(120, GlobalOpts::default()).await;
+        assert_eq!((items.len(), asked), (30, vec![(None, 30)]), "one request, as before");
+
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let (items, asked) = searched(120, all).await;
+        assert_eq!(items, (1..=120).collect::<Vec<_>>());
+        let pages: Vec<Option<i32>> = asked.iter().map(|(p, _)| *p).collect();
+        assert_eq!(pages, [Some(1), Some(2), Some(3), Some(4)], "until an empty page");
+
+        let capped = GlobalOpts { paginate: true, limit: Some(60), ..GlobalOpts::default() };
+        let (items, asked) = searched(120, capped).await;
+        assert_eq!(items, (1..=60).collect::<Vec<_>>());
+        assert_eq!(asked.len(), 2, "stops once the limit is met");
     }
 
     #[test]

@@ -28,7 +28,6 @@
 //! unit gets the `--permission` level, which is exactly what the server itself does with `units`.
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
@@ -241,22 +240,24 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 // ------------------------------------------------------------------------------------- list
 
 async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
     // `teamSearch` is the only way to filter server-side, and it wraps its results in an envelope;
     // the plain listing is used otherwise so that no query means no envelope to unwrap.
     let teams: Vec<Team> = match &args.query {
         Some(q) => {
-            let query = query::TeamSearchQuery {
-                q: Some(q.clone()),
-                include_desc: Some(true),
-                limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
-                ..Default::default()
+            let search = async |page, size| {
+                let query = query::TeamSearchQuery {
+                    q: Some(q.clone()),
+                    include_desc: Some(true),
+                    page,
+                    limit: Some(size),
+                };
+                Ok((api.team().search(&args.org, &query).await?.data, None))
             };
-            api.team().search(&args.org, &query).await?.data
+            support::pages(globals, search).await?.0
         }
         None => {
             let q = query::OrgListTeamsQuery::default();
-            api.org().list_teams(&args.org, &q).take(limit).try_collect().await?
+            support::Window::new(None, globals).drain(api.org().list_teams(&args.org, &q)).await?
         }
     };
 
@@ -440,11 +441,8 @@ async fn member_list(
 ) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamMembersQuery::default();
-    let members: Vec<User> = api
-        .org()
-        .list_team_members(team.id.get(), &q)
-        .take(support::limit(None, globals))
-        .try_collect()
+    let members: Vec<User> = support::Window::new(None, globals)
+        .drain(api.org().list_team_members(team.id.get(), &q))
         .await?;
 
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
@@ -477,11 +475,8 @@ async fn repo_list(
 ) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     let q = query::OrgListTeamReposQuery::default();
-    let repos: Vec<gitea_model::Repository> = api
-        .org()
-        .list_team_repos(team.id.get(), &q)
-        .take(support::limit(None, globals))
-        .try_collect()
+    let repos: Vec<gitea_model::Repository> = support::Window::new(None, globals)
+        .drain(api.org().list_team_repos(team.id.get(), &q))
         .await?;
 
     emit.list_value(
