@@ -102,7 +102,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> Fields {
     match cmd {
         Cmd::List(_) => Fields::Op("notifyGetList"),
-        _ => Fields::None,
+        Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => {
+            Fields::Prose("this command reports what it changed on stderr and prints no document")
+        }
     }
 }
 

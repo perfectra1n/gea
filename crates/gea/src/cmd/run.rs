@@ -93,6 +93,8 @@ pub(crate) const RUN_FIELDS: Fields = Fields::Op("GetWorkflowRun");
 pub(crate) const JOB_FIELDS: Fields = Fields::Op("getWorkflowJob");
 const ARTIFACT_FIELDS: Fields = Fields::Op("getArtifact");
 const RUNNER_FIELDS: Fields = Fields::Op("getRepoRunner");
+/// Why a log pump has no `--json` fields.
+pub(crate) const LOGS_ARE_TEXT: &str = "job logs are text, not a JSON document";
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -267,12 +269,15 @@ fn fields_for(cmd: &Cmd) -> Fields {
     match cmd {
         Cmd::List(_) => RUN_FIELDS,
         // `--log` turns the command into a text pump, and `--json` cannot apply to it.
-        Cmd::View(a) if a.log || a.log_failed => Fields::None,
+        Cmd::View(a) if a.log || a.log_failed => Fields::None(LOGS_ARE_TEXT),
         Cmd::View(_) => RUN_FIELDS,
         Cmd::Jobs(_) => JOB_FIELDS,
         Cmd::Artifacts(_) => ARTIFACT_FIELDS,
         Cmd::Runners(_) => RUNNER_FIELDS,
-        Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Logs(_) | Cmd::Watch(_) => Fields::None,
+        Cmd::Logs(_) => Fields::None(LOGS_ARE_TEXT),
+        Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
+            Fields::Prose("this command reports on stderr and prints no document")
+        }
     }
 }
 
