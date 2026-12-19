@@ -215,6 +215,9 @@ pub enum Action<'a> {
     Fragment(&'a str),
     /// A whole question, `"Log ada out of git.example.org?"`, asked as written.
     Question(&'a str),
+    /// Several fragments confirmed by one answer, one per target of a multi-target command
+    /// (see [`super::targets::Plan::confirm`]).
+    Several(&'a [String]),
 }
 
 impl Action<'_> {
@@ -222,6 +225,14 @@ impl Action<'_> {
         match self {
             Self::Fragment(action) => format!("{action}?"),
             Self::Question(question) => question.to_owned(),
+            Self::Several(actions) => {
+                let mut q = format!("{} changes:\n", actions.len());
+                for action in actions {
+                    q.push_str(&format!("  {action}\n"));
+                }
+                q.push_str(&format!("Go ahead with all {}?", actions.len()));
+                q
+            }
         }
     }
 
@@ -231,6 +242,11 @@ impl Action<'_> {
         match self {
             Self::Fragment(action) => format!("{action} is destructive; pass --yes to confirm"),
             Self::Question(question) => format!("{question} Pass --yes to confirm."),
+            Self::Several(actions) => format!(
+                "these {} changes are destructive ({}); pass --yes to confirm",
+                actions.len(),
+                actions.join("; ")
+            ),
         }
     }
 }
@@ -876,6 +892,24 @@ mod tests {
 
         // `--yes` never prompts, whatever the gate says.
         assert!(confirm(YesArg { yes: true }, Action::Fragment("delete webhook 4")).is_ok());
+    }
+
+    /// Several targets are confirmed by one answer that lists each of them, and the refusal
+    /// names every one, so a script's log says what `--yes` would have done.
+    #[test]
+    fn several_actions_are_listed_in_one_question_and_one_refusal() {
+        let each = ["delete webhook 4".to_owned(), "delete webhook 5".to_owned()];
+        assert_eq!(
+            Action::Several(&each).question(),
+            "2 changes:\n  delete webhook 4\n  delete webhook 5\nGo ahead with all 2?"
+        );
+        let e = confirm(YesArg::default(), Action::Several(&each)).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            "these 2 changes are destructive (delete webhook 4; delete webhook 5); pass --yes to \
+             confirm"
+        );
     }
 
     /// Bug this prevents: `prompt = "disabled"` for a host being honoured by the commands that
