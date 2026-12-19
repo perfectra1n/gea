@@ -624,24 +624,34 @@ fn a_userinfo_no_parser_reads_as_meant_never_comes_back() {
 }
 
 /// Bug this prevents: a token in a URL's query printed back, in any case of its name, followed by
-/// a fragment or not. Every URL-taking argument is handed one with the query in place.
+/// a fragment or not, or printed in part from its `?` on. Every URL-taking argument is handed one
+/// with the query in place.
 #[test]
 fn a_token_in_a_query_never_comes_back() {
-    let queries =
-        ["?token=Qz8Vt4", "?page=1&access_token=Qz8Vt4", "?private_token=Qz8Vt4", "?ToKeN=Qz8Vt4"];
+    let queries: [(&str, &[&str]); 7] = [
+        ("?token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?page=1&access_token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?private_token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?ToKeN=Qz8Vt4", &["Qz8Vt4"]),
+        ("?a=1?token=Qz8Vt4", &["Qz8Vt4"]),
+        ("?token=Ab12?Qz8Vt4", &["Ab12", "Qz8Vt4"]),
+        ("?token=Ab12?Qz8Vt4&page=2", &["Ab12", "Qz8Vt4"]),
+    ];
     std::thread::scope(|scope| {
-        for query in queries {
+        for (query, fragments) in queries {
             scope.spawn(move || {
                 let cases: Vec<Vec<String>> = url_argument_cases("")
                     .into_iter()
                     .map(|argv| argv.into_iter().map(|a| with_query(&a, query)).collect())
                     .collect();
-                no_fragment_comes_back(&cases, &["Qz8Vt4"]);
+                no_fragment_comes_back(&cases, fragments);
             });
         }
     });
     // A dry run prints the request it would send, query and all, with or without a scheme.
-    for endpoint in ["repos/o/r?token=Qz8Vt4", "/repos/o/r?ToKeN=Qz8Vt4#x"] {
+    for endpoint in
+        ["repos/o/r?token=Qz8Vt4", "/repos/o/r?ToKeN=Qz8Vt4#x", "repos/o/r?token=Qz8V?Qz8Vt4"]
+    {
         for format in [&["--dry-run"][..], &["--dry-run", "--json"]] {
             let out = cmd(tmp().path())
                 .env("GEA_HOST", NOWHERE)

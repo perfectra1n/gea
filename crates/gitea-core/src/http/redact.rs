@@ -498,6 +498,10 @@ fn userinfo_span(value: &str) -> Option<Range<usize>> {
 }
 
 /// Rule 1: the value of each sensitive parameter, from the first `?` or `#` on.
+///
+/// A pair starts after any `?`, `&` or `#`, so `?a=1?token=x` still masks `x`. A sensitive value
+/// ends only at `&`, `#` or the end: a server reads a `?` inside a value as part of it, so
+/// `token=Ab12?Cd34` masks `Ab12?Cd34` whole.
 fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
     let Some(q) = value.find(['?', '#']) else { return Vec::new() };
     let mut spans = Vec::new();
@@ -512,7 +516,9 @@ fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
             && !v.is_empty()
             && is_sensitive_query(&percent_decoded(name))
         {
-            spans.push(piece + name.len() + 1..end);
+            let start = piece + name.len() + 1;
+            let value_end = value[start..].find(['&', '#']).map_or(value.len(), |i| start + i);
+            spans.push(start..value_end);
         }
         piece = end + 1;
     }
@@ -598,6 +604,8 @@ mod tests {
         ("Ab3q/Cd4w/Ef5z@h", &["Ab3q", "Cd4w", "Ef5z"]),
         ("u:Pw7Rk3@o/r", &["Pw7Rk3"]),
         ("https://h/x?token=a@Qz8Vt4", &["Qz8Vt4"]),
+        ("https://h/x?token=Ab12?Cd34", &["Ab12", "Cd34"]),
+        ("o/r?token=Ab12?Cd34", &["Ab12", "Cd34"]),
     ];
 
     /// Bug this prevents: a password printed in part because the masking first worked out where
@@ -644,6 +652,10 @@ mod tests {
             ),
             ("https://h/x?%74oken=Qz8Vt4", "https://h/x?%74oken=<redacted>"),
             ("https://h/x?a=1?token=Qz8Vt4", "https://h/x?a=1?token=<redacted>"),
+            ("?a=1?token=Qz8Vt4", "?a=1?token=<redacted>"),
+            ("https://h/x?token=Qz8Vt4?Cd34", "https://h/x?token=<redacted>"),
+            ("https://h/x?token=Qz8Vt4?Cd34&page=2", "https://h/x?token=<redacted>&page=2"),
+            ("https://h/x?token=Ab12?Qz8Vt4#f", "https://h/x?token=<redacted>#f"),
             ("https://h/x?token=", "https://h/x?token="),
             ("https://h/x?page=2", "https://h/x?page=2"),
         ] {
