@@ -198,6 +198,15 @@ pub struct RepoContext {
     pub source: RepoSource,
 }
 
+impl RepoContext {
+    /// This repository as a follow-up command names it: `--host <saved name> -R owner/name`
+    /// through [`repo_args`](crate::error::render::repo_args), so the advice reaches this
+    /// instance from wherever it is pasted.
+    pub fn repo_ref(&self) -> RepoRef {
+        RepoRef { host: Some(self.host.to_string()), slug: self.slug.clone() }
+    }
+}
+
 /// Command-line inputs to resolution. All optional; everything else comes from the
 /// environment, git, and `hosts.toml`.
 #[derive(Debug, Default, Clone, Copy)]

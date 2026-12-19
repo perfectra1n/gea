@@ -890,7 +890,9 @@ pub enum ErrorKind {
     /// wait rather than to fix anything. See [`ErrorKind::exit_code`] for why this is the one
     /// variant that shares an exit code with another.
     ChecksPending {
-        slug: Option<RepoSlug>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
         /// The checks still running, when they are known. Names only.
@@ -909,7 +911,9 @@ pub enum ErrorKind {
     /// exit code comes from [`ErrorKind::exit_code`] like every other status in the tool, rather
     /// than from a `std::process::exit` that no unit test can observe.
     ChecksFailed {
-        slug: Option<RepoSlug>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// The pull request index as the user typed it, without the `#`.
         pr: String,
         /// The checks that failed. Names, and their own URLs where they published one.
@@ -917,7 +921,9 @@ pub enum ErrorKind {
     },
     /// An Actions run finished, unsuccessfully.
     RunFailed {
-        slug: Option<RepoSlug>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`repo_args`](crate::error::render::repo_args)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// The run id as the user would pass it back to `gea run view`.
         run: String,
         /// The run's own word for how it ended: `failure`, `cancelled`, `timed_out`.
@@ -1432,7 +1438,7 @@ mod tests {
     /// both mean "wait, then try again".
     #[test]
     fn pending_checks_exit_8_like_gh() {
-        let pending = ErrorKind::ChecksPending { slug: None, pr: "42".into(), pending: vec![] };
+        let pending = ErrorKind::ChecksPending { repo: None, pr: "42".into(), pending: vec![] };
         assert_eq!(pending.exit_code(), 8);
         assert_eq!(ErrorKind::RateLimited { host: "h".into(), retry_after: None }.exit_code(), 8);
     }
@@ -1446,7 +1452,7 @@ mod tests {
                 server_message: "the pull request is closed".into(),
             },
             ErrorKind::RunFailed {
-                slug: None,
+                repo: None,
                 run: "12".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec![],
@@ -1473,7 +1479,7 @@ mod tests {
                 .into(),
         };
         let checks = ErrorKind::ChecksFailed {
-            slug: Some(RepoSlug::new("perf3ct", "gea")),
+            repo: Some(RepoSlug::new("perf3ct", "gea").into()),
             pr: "4212".into(),
             failed: vec![FailedCheck::new("build", None)],
         };
@@ -1483,7 +1489,7 @@ mod tests {
         assert_ne!(agit.exit_code(), ErrorKind::Usage(String::new()).exit_code());
         assert_ne!(
             checks.exit_code(),
-            ErrorKind::ChecksPending { slug: None, pr: "4212".into(), pending: vec![] }.exit_code(),
+            ErrorKind::ChecksPending { repo: None, pr: "4212".into(), pending: vec![] }.exit_code(),
             "failed and pending must not be the same code: one waits, the other does not"
         );
         assert!(!agit.is_transient() && !checks.is_transient());
@@ -1572,7 +1578,7 @@ mod tests {
     #[test]
     fn the_new_variants_are_not_transient() {
         assert!(
-            !ErrorKind::ChecksPending { slug: None, pr: "1".into(), pending: vec![] }
+            !ErrorKind::ChecksPending { repo: None, pr: "1".into(), pending: vec![] }
                 .is_transient()
         );
         assert!(

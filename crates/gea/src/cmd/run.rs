@@ -416,7 +416,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     if args.log || args.log_failed {
         let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
         print_logs(rt, globals, api, slug, run.id, &jobs, only, args.log_failed).await?;
-        return exit_status(args.exit_status, slug, &run, &jobs);
+        return exit_status(args.exit_status, here, &run, &jobs);
     }
 
     let mut rows = vec![
@@ -457,7 +457,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             support::note(rt.term(), &line);
         }
     }
-    exit_status(args.exit_status, slug, &run, &jobs)
+    exit_status(args.exit_status, here, &run, &jobs)
 }
 
 /// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run whose
@@ -466,7 +466,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 /// alone. An unreadable conclusion fails after [`unreadable_note`](crate::args::actions::unreadable_note).
 fn exit_status(
     wanted: bool,
-    slug: &RepoSlug,
+    here: &RepoContext,
     run: &ActionWorkflowRun,
     jobs: &[ActionWorkflowJob],
 ) -> Result<()> {
@@ -489,7 +489,7 @@ fn exit_status(
         Verdict::Failed => {}
     }
     Err(Error::new(ErrorKind::RunFailed {
-        slug: Some(slug.clone()),
+        repo: Some(here.repo_ref()),
         run: run.id.to_string(),
         conclusion: run.conclusion.clone(),
         failed_jobs: jobs
@@ -848,7 +848,7 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
                 ),
             );
             // The jobs are not fetched here: a finished watch should cost one request.
-            return exit_status(args.exit_status, slug, &run, &[]);
+            return exit_status(args.exit_status, here, &run, &[]);
         }
 
         // Diagnose once, not every poll: a run waiting on a label nobody offers will still be
@@ -1407,7 +1407,7 @@ mod tests {
     /// exits, and the advice names the jobs that failed — cancelled and timed out ones included.
     #[test]
     fn exit_status_reflects_the_conclusion() {
-        let slug = RepoSlug::new("o", "r");
+        let slug = here();
         let failed = ActionWorkflowRun {
             status: "completed".into(),
             conclusion: "failure".into(),
@@ -1422,9 +1422,9 @@ mod tests {
         assert_eq!(err.exit_code(), 1, "{err}");
         assert!(err.to_string().contains("failure"), "{err}");
         match &*err.kind {
-            ErrorKind::RunFailed { failed_jobs, slug, .. } => {
+            ErrorKind::RunFailed { failed_jobs, repo, .. } => {
                 assert_eq!(failed_jobs, &["build", "deploy"]);
-                assert_eq!(slug.as_ref().map(ToString::to_string).as_deref(), Some("o/r"));
+                assert_eq!(repo.as_ref(), Some(&slug.repo_ref()));
             }
             other => panic!("expected RunFailed, got {other:?}"),
         }
@@ -1474,6 +1474,24 @@ mod tests {
         assert!(err.to_string().contains("has not finished"), "{err}");
     }
 
+    /// Bug this prevents: `gea --host other.example run view 6442 -R o/r --exit-status` advising
+    /// `gea run view 6442 -R o/r --log-failed`, which reaches the default host. The advice names
+    /// the host the run is on, as saved.
+    #[test]
+    fn a_failed_run_advises_its_own_host() {
+        let failed = ActionWorkflowRun {
+            id: RunId::new(6442),
+            status: "completed".into(),
+            conclusion: "failure".into(),
+            ..Default::default()
+        };
+        let err = exit_status(true, &here(), &failed, &[]).unwrap_err();
+        let out = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        let scope = format!(" --host {} -R o/r", here().host);
+        assert!(out.contains(&format!("gea run view 6442{scope} --log-failed")), "{out}");
+        assert!(out.contains(&format!("gea run logs 6442{scope}")), "{out}");
+    }
+
     /// Bug this prevents: `run watch --exit-status` returning zero for a failed run, which turns
     /// a red pipeline into a green CI step.
     #[tokio::test]
@@ -1489,7 +1507,7 @@ mod tests {
         let api = api_for(fake.clone());
         let run = api.run().view("o", "r", 7).await.unwrap();
         assert!(run.run_status().is_finished());
-        let err = exit_status(true, &RepoSlug::new("o", "r"), &run, &[]).unwrap_err();
+        let err = exit_status(true, &here(), &run, &[]).unwrap_err();
         assert_eq!(err.exit_code(), 1, "{err}");
         assert_eq!(fake.call_count(), 1);
     }

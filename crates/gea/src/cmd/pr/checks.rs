@@ -145,7 +145,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 support::empty_note(rt.term(), "checks");
             }
         }
-        finish(verdict(&status), &found.slug, &found.pr.number.to_string(), &status)
+        let repo = RepoRef { host: Some(rt.host().to_string()), slug: found.slug.clone() };
+        finish(verdict(&status), &repo, &found.pr.number.to_string(), &status)
     })
 }
 
@@ -319,17 +320,17 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// check; the error's job is that the exit code comes from the one table in
 /// [`gitea_core::ErrorKind::exit_code`], where a unit test can read it without spawning a
 /// process. This function used to end in `std::process::exit`, the last such call in the tree.
-fn finish(verdict: Verdict, slug: &RepoSlug, pr: &str, status: &CombinedStatus) -> Result<()> {
+fn finish(verdict: Verdict, repo: &RepoRef, pr: &str, status: &CombinedStatus) -> Result<()> {
     match verdict {
         // Nothing to wait for and nothing broken.
         Verdict::None | Verdict::Passed => Ok(()),
         Verdict::Pending => Err(Error::new(ErrorKind::ChecksPending {
-            slug: Some(slug.clone()),
+            repo: Some(repo.clone()),
             pr: pr.to_owned(),
             pending: pending_names(status),
         })),
         Verdict::Failed => Err(Error::new(ErrorKind::ChecksFailed {
-            slug: Some(slug.clone()),
+            repo: Some(repo.clone()),
             pr: pr.to_owned(),
             failed: failed_checks(status),
         })),
@@ -574,15 +575,15 @@ mod tests {
         let pending = status(vec![check("build", "pending"), check("test", "success")]);
         assert_eq!(verdict(&pending), Verdict::Pending);
 
-        let err = finish(Verdict::Pending, &RepoSlug::new("them", "proj"), "42", &pending)
+        let err = finish(Verdict::Pending, &repo(), "42", &pending)
             .expect_err("pending checks are not a success");
         assert_eq!(err.exit_code(), 8, "gh's code for `still running`");
         assert_eq!(EXIT_PENDING, 8, "and the constant this module documents agrees");
 
-        let ErrorKind::ChecksPending { slug, pr, pending } = err.kind() else {
+        let ErrorKind::ChecksPending { repo: named, pr, pending } = err.kind() else {
             panic!("pending checks must not be reported as a rate limit: {:?}", err.kind())
         };
-        assert_eq!(slug.as_ref().map(ToString::to_string).as_deref(), Some("them/proj"));
+        assert_eq!(named.as_ref(), Some(&repo()));
         assert_eq!(pr, "42");
         // Only the ones actually still running: naming a check that already passed would send
         // someone looking at the wrong job.
@@ -604,12 +605,12 @@ mod tests {
         let red = status(vec![check("build", "success"), check("test", "error")]);
         assert_eq!(verdict(&red), Verdict::Failed);
 
-        let err = finish(Verdict::Failed, &RepoSlug::new("them", "proj"), "42", &red).unwrap_err();
+        let err = finish(Verdict::Failed, &repo(), "42", &red).unwrap_err();
         assert_eq!(err.exit_code(), EXIT_FAILED, "gh exits 1 for a failed check");
-        let ErrorKind::ChecksFailed { slug, pr, failed } = &*err.kind else {
+        let ErrorKind::ChecksFailed { repo: named, pr, failed } = &*err.kind else {
             panic!("a failed check must be ChecksFailed, not {:?}", err.kind())
         };
-        assert_eq!(slug.as_ref().map(ToString::to_string).as_deref(), Some("them/proj"));
+        assert_eq!(named.as_ref(), Some(&repo()));
         assert_eq!(pr, "42");
         // Only the ones that actually failed: naming a check that passed sends someone to the
         // wrong job, exactly as it would for `ChecksPending`.
@@ -623,7 +624,7 @@ mod tests {
     fn a_pull_request_with_no_ci_is_not_a_failure_and_not_pending() {
         let none = status(Vec::new());
         assert_eq!(verdict(&none), Verdict::None);
-        let slug = RepoSlug::new("them", "proj");
+        let slug = repo();
         assert!(finish(Verdict::None, &slug, "42", &none).is_ok(), "no checks must exit 0");
         assert!(
             finish(Verdict::Passed, &slug, "42", &status(vec![check("build", "success")])).is_ok(),
@@ -696,6 +697,11 @@ mod tests {
     }
 
     /// The instance the pull request is on.
+    /// `them/proj` on [`host`], as `finish` is handed it.
+    fn repo() -> RepoRef {
+        RepoRef { host: Some(host().to_string()), slug: RepoSlug::new("them", "proj") }
+    }
+
     fn host() -> HostKey {
         HostKey::parse("gitea.example.org").expect("a host")
     }

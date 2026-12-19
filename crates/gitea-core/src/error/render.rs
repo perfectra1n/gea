@@ -1461,11 +1461,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "changing token scopes does not resolve a state conflict.",
             )),
 
-        ChecksPending { slug, pr, pending } => {
-            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
+        ChecksPending { repo, pr, pending } => {
+            let scope = repo_args(repo.as_ref());
             let a = a
                 .fact("pull request", pr)
-                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
@@ -1487,9 +1487,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // No invented remedy. The checks table printed directly above already names the check
         // that failed, and gea does not know why it failed — a status check is a name, a state
         // and a URL. So the advice is the URL, and the reason there is no `gea run view` here.
-        ChecksFailed { slug, pr, failed } => {
-            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
-            let mut a = a.fact("pull request", pr).fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default());
+        ChecksFailed { repo, pr, failed } => {
+            let scope = repo_args(repo.as_ref());
+            let mut a = a.fact("pull request", pr).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, FailedCheck { name, url }) in failed.iter().enumerate() {
                 let text = match url.as_deref() {
                     Some(u) => format!("{name} — {u}"),
@@ -1526,12 +1526,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )))
         }
 
-        RunFailed { slug, run, conclusion, failed_jobs, url } => {
-            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
+        RunFailed { repo, run, conclusion, failed_jobs, url } => {
+            let scope = repo_args(repo.as_ref());
             let a = a
                 .fact("run", run)
                 .fact("ended in", conclusion)
-                .fact("repository", slug.as_ref().map(ToString::to_string).unwrap_or_default())
+                .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "failed jobs",
                     if failed_jobs.is_empty() { String::new() } else { failed_jobs.join(", ") },
@@ -2599,13 +2599,13 @@ mod tests {
                 server_message: String::new(),
             },
             ChecksPending {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 pr: "4212".into(),
                 pending: vec!["build / test (pull_request)".into()],
             },
-            ChecksPending { slug: None, pr: "4212".into(), pending: vec![] },
+            ChecksPending { repo: None, pr: "4212".into(), pending: vec![] },
             ChecksFailed {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 pr: "4212".into(),
                 failed: vec![FailedCheck::new(
                     "build / test (pull_request)",
@@ -2614,20 +2614,20 @@ mod tests {
             },
             // A check that published no URL: the advice must not tell the reader to open one.
             ChecksFailed {
-                slug: None,
+                repo: None,
                 pr: "4212".into(),
                 failed: vec![FailedCheck::new("lint", None)],
             },
-            ChecksFailed { slug: None, pr: "4212".into(), failed: vec![] },
+            ChecksFailed { repo: None, pr: "4212".into(), failed: vec![] },
             RunFailed {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 run: "918".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec!["test (ubuntu-latest)".into()],
                 url: Some("https://git.example.org/perf3ct/gea/actions/runs/918".into()),
             },
             RunFailed {
-                slug: None,
+                repo: None,
                 run: "918".into(),
                 conclusion: String::new(),
                 failed_jobs: vec![],
@@ -3424,7 +3424,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksPending {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 pr: "4212".into(),
                 pending: vec!["build / test (pull_request)".into(), "lint".into()],
             },
@@ -3442,7 +3442,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 pr: "4212".into(),
                 failed: vec![
                     FailedCheck::new(
@@ -3462,7 +3462,7 @@ mod tests {
     fn snapshot_checks_failed_with_no_urls_does_not_offer_one() {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
-                slug: None,
+                repo: None,
                 pr: "4212".into(),
                 failed: vec![FailedCheck::new("lint", None)],
             },
@@ -3508,7 +3508,7 @@ mod tests {
         c.status = Some(200);
         insta::assert_snapshot!(snap(
             ErrorKind::RunFailed {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 run: "918".into(),
                 conclusion: "failure".into(),
                 failed_jobs: vec!["test (ubuntu-latest)".into()],
@@ -3972,6 +3972,38 @@ mod tests {
             },
             RequestCtx::default()
         ));
+    }
+
+    /// Bug this prevents: `gea --host other.example run view 6442 -R o/r --exit-status` advising
+    /// `gea run view 6442 -R o/r --log-failed`, which reaches the default host, and `pr checks`
+    /// advising a bare `-R o/r` under a footer that names `--host`. Every remedy that names the
+    /// repository carries the host as saved, quoted for a shell, through [`repo_args`].
+    #[test]
+    fn check_and_run_remedies_name_the_host() {
+        let repo = Some(RepoRef {
+            host: Some("bücher.example:3000".into()),
+            slug: RepoSlug::new("o", "r"),
+        });
+        let scope = " --host 'bücher.example:3000' -R o/r";
+        let out = |kind| render(&Error::new(kind), Color::Never);
+        let run = out(ErrorKind::RunFailed {
+            repo: repo.clone(),
+            run: "6442".into(),
+            conclusion: "failure".into(),
+            failed_jobs: vec![],
+            url: None,
+        });
+        assert!(run.contains(&format!("gea run view 6442{scope} --log-failed")), "{run}");
+        assert!(run.contains(&format!("gea run logs 6442{scope}")), "{run}");
+        let pending =
+            out(ErrorKind::ChecksPending { repo: repo.clone(), pr: "42".into(), pending: vec![] });
+        assert!(pending.contains(&format!("gea pr checks 42{scope}")), "{pending}");
+        assert!(pending.contains(&format!("gea pr merge 42{scope} --auto")), "{pending}");
+        let failed = out(ErrorKind::ChecksFailed { repo, pr: "42".into(), failed: vec![] });
+        assert!(failed.contains(&format!("gea pr checks 42{scope} --web")), "{failed}");
+        // The note wraps; the command in it is whole once the lines are joined.
+        let joined = failed.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains(&format!("gea ci logs 42{scope}")), "{failed}");
     }
 
     /// Bug this prevents: a `gea ci` advice naming another host's repository as
