@@ -188,6 +188,7 @@ impl std::error::Error for Error {
             | UpdateAvailable { .. }
             | Upgrade(_)
             | TargetsFailed { .. }
+            | PartlyDone { .. }
             | Cancelled
             | DryRunWithheld { .. } => None,
         }
@@ -1055,6 +1056,17 @@ pub enum ErrorKind {
         failed: Vec<(String, String)>,
         total: usize,
     },
+    /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
+    /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
+    /// with its one-line reason, and `retry` the commands, in order, that finish the job (the
+    /// failed steps and those that needed them). Exit 1: a partial success, never a usage error,
+    /// because what the command line asked for is partly in place.
+    PartlyDone {
+        what: String,
+        done: Vec<String>,
+        failed: Vec<(String, String)>,
+        retry: Vec<String>,
+    },
     Cancelled,
     /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
     /// `POST https://…` or `git push …`.
@@ -1202,6 +1214,8 @@ impl ErrorKind {
             | AgitRefused { .. } => 1,
             // Some of several targets failed; each one's own code is in the per-target report.
             TargetsFailed { .. } => 1,
+            // The main write is done; what is left is listed with its retry.
+            PartlyDone { .. } => 1,
             // A credential store or web session that needs attention, which is not the
             // token-was-refused condition 4 reports.
             WebSessionMissing { .. }
