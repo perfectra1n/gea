@@ -42,9 +42,15 @@ impl FollowUps {
     /// name> -R owner/name` when the command was pointed there, so the retry does not act on
     /// whatever repository the place it is pasted in has.
     pub fn gea(&self, words: impl Display) -> Command {
+        self.gea_with(words, &[])
+    }
+
+    /// [`FollowUps::gea`] with operands: data the user named (a file, a name), quoted, and put
+    /// behind `--` should one start with `-`.
+    pub fn gea_with(&self, words: impl Display, operands: &[&str]) -> Command {
         let repo = self.repo.as_ref();
         let host = repo.and_then(|r| r.host.as_deref());
-        command_with(&words.to_string(), &[], host, repo.map(|r| &r.slug))
+        command_with(&words.to_string(), operands, host, repo.map(|r| &r.slug))
     }
 
     /// The repository a retry names, when it names one.
