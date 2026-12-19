@@ -252,6 +252,14 @@ fn compare_accepts_three_dots_and_two_positionals() {
     let two = CompareSpec::parse(&["main".to_owned(), "feat/x".to_owned()]).unwrap();
     assert_eq!(three, two);
     assert_eq!(three.basehead(), "main...feat/x");
+    // A fork's ref, as Gitea's compare takes it; only HEAD may name one.
+    for fork in ["alice:fix", "alice/proj:fix"] {
+        let spec = CompareSpec::parse(&[format!("main...{fork}")]).unwrap();
+        assert_eq!(spec.basehead(), format!("main...{fork}"));
+    }
+    for bad in ["alice:fix...main", "main...:fix", "main...a/b/c:fix", "main...alice:"] {
+        assert!(CompareSpec::parse(&[bad.to_owned()]).is_err(), "{bad}");
+    }
 }
 
 #[test]
