@@ -456,7 +456,10 @@ async fn member_visibility(
         api.org().conceal_member(&args.org, &user).await
     };
     let verb = if public { "publicize" } else { "conceal" };
-    sent.map_err(|e| who_can_change(e, &args.org, &user, verb))?;
+    // Your own membership is always yours to change, so a 403 on it has another cause (not a
+    // member, say) and the server's words stand alone.
+    let about_self = args.user.as_ref().is_none_or(|u| u.login().is_none());
+    sent.map_err(|e| if about_self { e } else { who_can_change(e, &args.org, &user, verb) })?;
     let done = if public { "publicized" } else { "concealed" };
     support::note(
         rt.term(),
@@ -465,7 +468,7 @@ async fn member_visibility(
     Ok(())
 }
 
-/// A 403 on someone else's membership, explained. Anything else, and a withheld dry-run write,
+/// A 403 on someone else's membership, explained (never called for your own). Anything else, and a withheld dry-run write,
 /// passes through unchanged.
 fn who_can_change(e: gitea_core::Error, org: &str, user: &str, verb: &str) -> gitea_core::Error {
     if gitea_core::dry_run::withheld(&e) {
@@ -644,6 +647,29 @@ mod tests {
                 && hint.contains("`gea org member publicize acme bob`"),
             "{hint}"
         );
+    }
+
+    /// A 403 on your own membership is not about who may change it: the server's words stand.
+    #[test]
+    fn a_refusal_of_your_own_membership_keeps_the_servers_words_alone() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/user",
+            Canned::json(200, r#"{"id":1,"login":"ada"}"#),
+        );
+        let fake = Arc::new(t::on(
+            fake,
+            "PUT",
+            "/api/v1/orgs/acme/public_members/ada",
+            Canned::json(403, r#"{"message":"Must be an organization member"}"#),
+        ));
+        let (result, _) =
+            t::run_captured(&["org", "member", "publicize", "acme"], fake, t::checkout);
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
+        assert!(e.ctx.hint.as_deref().is_none_or(|h| !h.contains("ask one of them")), "{e:?}");
     }
 
     #[test]
