@@ -68,6 +68,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
 use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -312,13 +313,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Delete(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
-                support::confirm(
-                    a.yes,
-                    support::Action::Fragment(&format!("delete webhook {} on {}", a.id, target)),
-                )?;
-                delete(&api, &target, a.id).await?;
-                emit.done(&format!("deleted webhook {}", a.id));
-                Ok(())
+                // An id is acted on as typed: the delete is what finds a missing one.
+                let plan = Plan::resolve(&[a.id], async |id: &HookId| Ok(*id)).await?;
+                plan.confirm(a.yes, |id| format!("delete webhook {id} on {target}"))?;
+                plan.run(async |id| {
+                    delete(&api, &target, id).await?;
+                    emit.done(&format!("deleted webhook {id}"));
+                    Ok(())
+                })
+                .await
             }
             Cmd::Test(a) => {
                 let slug = &rt.repo(globals)?.slug;
