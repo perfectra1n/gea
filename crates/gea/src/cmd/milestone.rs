@@ -301,7 +301,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             support::shell_quote(&existing.title)
         )));
     }
-    let description = create_description(cx, a)?;
+    let description = create_description(cx, a, existing.as_ref())?;
     let due = a.deadline.map(|Deadline(due)| due);
     if let Some(existing) = existing {
         let patch = MilestonePatch {
@@ -328,17 +328,25 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     emit(cx, &milestone, "Created")
 }
 
-/// The description `create` sends: `--description` or `-F`, then the editor seeded with it.
-fn create_description(cx: &Cx, a: &CreateArgs) -> Result<Option<String>> {
-    let mut description = match &a.description_file {
+/// The description `create` sends: `--description` or `-F`, then the editor seeded with it, or
+/// with the description of the milestone `--update-existing` changes, so saving the buffer keeps
+/// it. An editor that changed nothing of that description sends none.
+fn create_description(
+    cx: &Cx,
+    a: &CreateArgs,
+    existing: Option<&Milestone>,
+) -> Result<Option<String>> {
+    let given = match &a.description_file {
         Some(file) => Some(value_file::read_value("-F/--description-file", file, Shape::Verbatim)?),
         None => a.description.clone(),
     };
-    if a.editor {
-        let seed = description.as_deref().unwrap_or_default();
-        description = Some(cx.interact.edit(seed, support::Ext::Markdown)?.trim_end().to_owned());
+    if !a.editor {
+        return Ok(given);
     }
-    Ok(description)
+    let current = existing.map(|m| m.description.as_str());
+    let seed = given.as_deref().or(current).unwrap_or_default();
+    let edited = cx.interact.edit(seed, support::Ext::Markdown)?.trim_end().to_owned();
+    Ok((given.is_some() || current.is_none_or(|c| c.trim_end() != edited)).then_some(edited))
 }
 
 // ---------------------------------------------------------------------- edit, close, reopen
@@ -655,6 +663,32 @@ mod tests {
             .expect("the lookup");
         assert!(lookup.query.contains("state=all"), "{}", lookup.query);
         assert_eq!(text(&buf), "Closed milestone \"1.0\" (closed, due —)\n");
+    }
+
+    /// Bug this prevents: `create 1.0 --update-existing -e` opening a blank buffer, so saving it
+    /// erased the milestone's description. The editor starts from it, and an untouched buffer
+    /// changes nothing.
+    #[tokio::test]
+    async fn update_existing_edits_the_current_description() {
+        let fake = Arc::new(with_milestones());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx =
+            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let a = CreateArgs {
+            title: "1.0".to_owned(),
+            deadline: None,
+            description: None,
+            description_file: None,
+            editor: true,
+            state: None,
+            update_existing: true,
+        };
+        create(&mut cx, &a).await.unwrap();
+        assert!(
+            fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7").is_empty()
+        );
+        assert!(text(&buf).contains("unchanged"), "{}", text(&buf));
     }
 
     /// Bug this prevents: resolving an ambiguous title to whichever milestone the server
