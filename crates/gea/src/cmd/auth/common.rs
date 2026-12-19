@@ -47,7 +47,9 @@ impl Setup {
         }
         let config = Config::load(env())?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
-        for kind in hosts.take_warnings() {
+        let mut warnings = hosts.take_warnings();
+        crate::runtime::settle_rekeys(&mut hosts, env(), &mut warnings);
+        for kind in warnings {
             warn(&kind);
         }
         Ok(Self { config, hosts })

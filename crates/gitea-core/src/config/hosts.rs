@@ -29,7 +29,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, write_atomic};
-use crate::error::{Error, ErrorKind, Result, local_failure};
+use crate::error::{Error, ErrorKind, Result, local_failure, usage};
 use crate::types::Scope;
 use crate::types::TypedUrl;
 
@@ -95,6 +95,12 @@ impl HostKey {
         Ok(Self(out))
     }
 
+    /// A name kept exactly as `hosts.toml` holds it, unparsed: the old spelling of a host the
+    /// parser now reads differently, or one it no longer reads at all. Never built from input.
+    fn verbatim(name: String) -> Self {
+        Self(name)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -151,6 +157,20 @@ impl<'de> Deserialize<'de> for HostKey {
         let s = String::deserialize(d)?;
         Self::parse(&s).map_err(D::Error::custom)
     }
+}
+
+/// Reads a name out of `hosts.toml` as it is written there. [`Hosts::load_at`] then reads each one
+/// through [`HostKey::parse`] itself, so that a name the parser now spells differently is renamed
+/// with its credentials rather than silently orphaning them, and one it cannot read is kept and
+/// reported rather than failing the whole file.
+fn verbatim_key<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<HostKey, D::Error> {
+    String::deserialize(d).map(HostKey::verbatim)
+}
+
+fn verbatim_active<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<HostKey>, D::Error> {
+    Option::<String>::deserialize(d).map(|o| o.map(HostKey::verbatim))
 }
 
 /// Splits `host[:port]`, handling bracketed IPv6 literals.
@@ -283,6 +303,7 @@ mod opt_secret {
 /// A configured Gitea instance.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostEntry {
+    #[serde(deserialize_with = "verbatim_key")]
     pub name: HostKey,
     /// The instance base URL including scheme, e.g. `https://example.org/gitea`. Stored
     /// rather than derived because the scheme is not recoverable from [`HostKey`], and
@@ -351,10 +372,63 @@ fn scheme_for(input: &str, key: &HostKey) -> &'static str {
 
 #[derive(Default, Serialize, Deserialize)]
 struct HostsFile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "verbatim_active"
+    )]
     active: Option<HostKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<HostEntry>,
+}
+
+/// A saved host whose name the parser now spells differently from `hosts.toml`.
+///
+/// A name is saved as [`HostKey::parse`] spelled it when it was saved, and an earlier spelling
+/// differs from today's for an internationalised name (`bücher.example` is now
+/// `xn--bcher-kva.example`) and an IP address written in another form (`0x7f.1` is now
+/// `127.0.0.1`). Read by its saved spelling, the host would answer to neither, and its keyring
+/// entry, filed under that spelling, would be lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rekey {
+    /// The name `hosts.toml` holds, which the keyring entries are filed under.
+    pub old: HostKey,
+    /// The name the host is known by from now on.
+    pub new: HostKey,
+}
+
+impl Rekey {
+    /// The one note for the renames a run made (`renamed`), and for those it left for a later
+    /// run (`waiting`): by a dry run, which writes nothing, or because the keyring that holds
+    /// their credentials could not be reached. `None` when there is nothing to say.
+    pub fn note(renamed: &[Rekey], waiting: &[Rekey], dry_run: bool) -> Option<String> {
+        let list = |rs: &[Rekey]| {
+            rs.iter()
+                .map(|r| format!("{} -> {}", crate::http::redact::typed(r.old.as_str()), r.new))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut lines = Vec::new();
+        if !renamed.is_empty() {
+            lines.push(format!(
+                "note: renamed saved hosts to the spelling gea now reads them by, with their \
+                 stored logins: {}",
+                list(renamed)
+            ));
+        }
+        if !waiting.is_empty() {
+            let when = if dry_run {
+                "a run without --dry-run renames them"
+            } else {
+                "they are renamed once the keyring holding their logins can be reached"
+            };
+            lines.push(format!(
+                "note: hosts.toml saves hosts in a spelling gea now reads differently; {when}: {}",
+                list(waiting)
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
 }
 
 /// The parsed `hosts.toml`, plus the warnings gathered while loading it.
@@ -363,6 +437,10 @@ pub struct Hosts {
     data: HostsFile,
     warnings: Vec<ErrorKind>,
     dirty: bool,
+    /// Hosts renamed in memory on load whose new names are not saved yet. Until they are,
+    /// [`Hosts::save`] writes their old names, and a keyring read falls back to the old name
+    /// ([`Hosts::old_name`]): their credentials are still filed under it.
+    rekeys: Vec<Rekey>,
 }
 
 impl Hosts {
@@ -393,7 +471,9 @@ impl Hosts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
+        let mut data = data;
+        let rekeys = normalise_names(&mut data, &mut warnings);
+        Ok(Self { path: path.to_owned(), data, warnings, dirty: false, rekeys })
     }
 
     /// An empty in-memory set of hosts, for tests and for the first `auth login`.
@@ -403,6 +483,7 @@ impl Hosts {
             data: HostsFile::default(),
             warnings: Vec::new(),
             dirty: false,
+            rekeys: Vec::new(),
         }
     }
 
@@ -446,12 +527,66 @@ impl Hosts {
     /// also *repairs* a file that had been left group- or world-readable — so the warning
     /// from [`Hosts::warnings`] has a one-command remedy (`gea auth switch`, or any command
     /// that touches the file).
+    ///
+    /// A host renamed on load whose rename is not settled ([`Hosts::pending_rekeys`]) is saved
+    /// under its old name, which is where its keyring entries still are.
     pub fn save(&mut self) -> Result<()> {
-        let text = toml::to_string_pretty(&self.data)
-            .map_err(|e| local_failure("cannot serialize hosts", e))?;
+        let restore = self.spell_pending_as_saved();
+        let text = toml::to_string_pretty(&self.data);
+        for (i, name) in restore.hosts {
+            self.data.hosts[i].name = name;
+        }
+        if let Some(name) = restore.active {
+            self.data.active = Some(name);
+        }
+        let text = text.map_err(|e| local_failure("cannot serialize hosts", e))?;
         write_atomic(&self.path, &text, Some(0o600))?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Puts the old name back on each host whose rename is pending, returning the new names to
+    /// restore. By position, which nothing changes between this and the restore, rather than by
+    /// name: a host left under its old name by a collision may share it.
+    fn spell_pending_as_saved(&mut self) -> Respell {
+        let old = |name: &HostKey| self.rekeys.iter().find(|r| &r.new == name).map(|r| &r.old);
+        let mut hosts = Vec::new();
+        for (i, h) in self.data.hosts.iter().enumerate() {
+            if let Some(o) = old(&h.name) {
+                hosts.push((i, o.clone()));
+            }
+        }
+        let active = self.data.active.as_ref().and_then(old).cloned();
+        let mut restore = Respell { hosts: Vec::new(), active: None };
+        for (i, o) in hosts {
+            restore.hosts.push((i, std::mem::replace(&mut self.data.hosts[i].name, o)));
+        }
+        if let Some(o) = active {
+            restore.active = self.data.active.replace(o);
+        }
+        restore
+    }
+
+    // --------------------------------------------------------------------------- rekeys
+
+    /// Hosts renamed on load whose new names are not saved yet, because their credentials have
+    /// not been moved to the new name. `Credentials::adopt_rekeys` moves them and settles each.
+    pub fn pending_rekeys(&self) -> &[Rekey] {
+        &self.rekeys
+    }
+
+    /// The name `key`'s credentials are still filed under, when `key` is a pending rename.
+    pub fn old_name(&self, key: &HostKey) -> Option<&HostKey> {
+        self.rekeys.iter().find(|r| &r.new == key).map(|r| &r.old)
+    }
+
+    /// Records that `key`'s credentials have moved to it, so its new name is the one saved.
+    pub(crate) fn settle_rekey(&mut self, key: &HostKey) {
+        let before = self.rekeys.len();
+        self.rekeys.retain(|r| &r.new != key);
+        if self.rekeys.len() != before {
+            self.dirty = true;
+        }
     }
 
     // ---------------------------------------------------------------------------- hosts
@@ -693,6 +828,9 @@ impl Hosts {
             .or_else(|| env.get("GITEA_HOST"));
 
         if let Some(given) = given {
+            if let Some(kept) = self.kept_as_saved(&given) {
+                return Ok(kept);
+            }
             let key = HostKey::parse(&given)?;
             return if self.contains(&key) { Ok(key) } else { Err(self.unknown_host(&given)) };
         }
@@ -738,6 +876,9 @@ impl Hosts {
             return Ok(None);
         };
 
+        if self.kept_as_saved(&given).is_some() {
+            return Ok(None);
+        }
         let key = HostKey::parse(&given)?;
         if self.contains(&key) {
             return Ok(None);
@@ -781,9 +922,97 @@ impl Hosts {
         Some((self.get(key)?, segments[skip..].join("/")))
     }
 
+    /// A saved host named exactly `given` that load left under a name [`HostKey::parse`] does
+    /// not produce: one it cannot read, or one whose new name another host already had. Matched
+    /// before parsing so that `--host` can still name it, which is how it is logged out.
+    fn kept_as_saved(&self, given: &str) -> Option<HostKey> {
+        let h = self.data.hosts.iter().find(|h| h.name.as_str() == given.trim())?;
+        match HostKey::parse(given) {
+            Ok(parsed) if parsed == h.name => None,
+            _ => Some(h.name.clone()),
+        }
+    }
+
     fn unknown_host(&self, given: &str) -> Error {
         Error::new(ErrorKind::UnknownHost { given: given.to_owned(), known: self.known() })
     }
+}
+
+/// What [`Hosts::spell_pending_as_saved`] replaced: positions in `hosts` with their new names.
+struct Respell {
+    hosts: Vec<(usize, HostKey)>,
+    active: Option<HostKey>,
+}
+
+/// Reads every saved name through [`HostKey::parse`], renaming the hosts it spells differently
+/// and returning those renames.
+///
+/// Nothing is dropped and nothing is merged. A name the parser cannot read stays as it is, with
+/// a warning. When two names now read as one host, the one already spelled that way keeps it
+/// (it needs nothing moved), or failing that the first in the file; the other stays under its
+/// old name, with a warning naming both. Each such host can still be named with `--host` by its
+/// saved name ([`Hosts::kept_as_saved`]), so `gea auth logout` removes it.
+fn normalise_names(data: &mut HostsFile, warnings: &mut Vec<ErrorKind>) -> Vec<Rekey> {
+    let parsed: Vec<Option<HostKey>> = data
+        .hosts
+        .iter()
+        .map(|h| match HostKey::parse(h.name.as_str()) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                let shown = crate::http::redact::typed(h.name.as_str());
+                warnings.push(*usage(format!(
+                    "{e}; hosts.toml saves a host by that name, which is left as it is. Run `gea \
+                     auth logout --host '{shown}'` to remove it, then `gea auth login` to add it \
+                     back"
+                )).kind);
+                None
+            }
+        })
+        .collect();
+
+    // Who holds each new name: the hosts already spelled that way first.
+    let mut holders: Vec<(HostKey, HostKey)> = data
+        .hosts
+        .iter()
+        .zip(&parsed)
+        .filter(|(h, p)| p.as_ref() == Some(&h.name))
+        .map(|(h, _)| (h.name.clone(), h.name.clone()))
+        .collect();
+
+    let mut rekeys = Vec::new();
+    for (h, p) in data.hosts.iter_mut().zip(parsed) {
+        let Some(new) = p.filter(|n| n != &h.name) else { continue };
+        if let Some((_, holder)) = holders.iter().find(|(n, _)| n == &new) {
+            let (kept, other) = (
+                crate::http::redact::typed(holder.as_str()),
+                crate::http::redact::typed(h.name.as_str()),
+            );
+            warnings.push(
+                *usage(format!(
+                    "hosts.toml saves both {kept:?} and {other:?}, which now name the same host, \
+                 {new}; {kept:?} is used for it and {other:?} is left as it is. Run `gea auth \
+                 logout --host '{other}'` to remove the one left over, or remove one of the two \
+                 from hosts.toml"
+                ))
+                .kind,
+            );
+            continue;
+        }
+        holders.push((new.clone(), h.name.clone()));
+        let old = std::mem::replace(&mut h.name, new.clone());
+        rekeys.push(Rekey { old, new });
+    }
+
+    if let Some(active) = data.active.take() {
+        let renamed = rekeys.iter().find(|r| r.old == active).map(|r| r.new.clone());
+        let saved = data.hosts.iter().any(|h| h.name == active);
+        data.active = Some(match (renamed, saved) {
+            (Some(new), _) => new,
+            (None, true) => active,
+            (None, false) => HostKey::parse(active.as_str()).unwrap_or(active),
+        });
+    }
+    rekeys
 }
 
 /// Splits a URL path into non-empty segments.
@@ -1153,6 +1382,177 @@ mod tests {
         // Never leave `active` pointing at a host that is gone.
         assert_ne!(h.active(), Some(&a));
         assert!(h.active().is_some());
+    }
+
+    /// A `hosts.toml` holding `names`, each with one login, `active` on the first.
+    fn saved(names: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut text = format!("active = {:?}\n", names[0]);
+        for n in names {
+            write!(
+                text,
+                "\n[[hosts]]\nname = {n:?}\nurl = \"https://{n}\"\n\
+                 credential_store = \"keyring\"\n\n[[hosts.logins]]\nuser = \"me\"\n"
+            )
+            .unwrap();
+        }
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn usage_warnings(h: &mut Hosts) -> Vec<String> {
+        h.take_warnings()
+            .into_iter()
+            .filter_map(|k| match k {
+                ErrorKind::Usage(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Bug this prevents: a host saved by an earlier gea under a spelling the URL parser now
+    /// reads differently (an internationalised name, an IP address in another form) answering
+    /// to neither spelling, so `--host` and the checkout's remote no longer found it.
+    #[test]
+    fn a_host_saved_by_an_older_spelling_is_renamed_on_load() {
+        for (old, new) in [
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("0x7f.1", "127.0.0.1"),
+            ("0x7f.1:3000", "127.0.0.1:3000"),
+        ] {
+            let (_d, path) = saved(&[old]);
+            let mut h = Hosts::load_at(&path).unwrap();
+            let key = HostKey::parse(old).unwrap();
+            assert_eq!(key.as_str(), new);
+            assert!(h.contains(&key), "{old}");
+            assert_eq!(h.active(), Some(&key));
+            assert_eq!(h.resolve_host(Some(old), &super::super::MapEnv::new()).unwrap(), key);
+            assert_eq!(
+                h.pending_rekeys(),
+                [Rekey { old: HostKey::verbatim(old.into()), new: key.clone() }]
+            );
+            assert_eq!(h.old_name(&key).map(HostKey::as_str), Some(old));
+            assert!(usage_warnings(&mut h).is_empty());
+            assert!(!h.is_dirty(), "a load alone writes nothing");
+        }
+    }
+
+    /// Bug this prevents: an unrelated save (a cached probe result) writing a pending rename's
+    /// new name before its keyring entries had moved, orphaning them under the old one.
+    #[test]
+    fn a_pending_rename_is_saved_under_its_old_name_until_settled() {
+        let (_d, path) = saved(&["bücher.example", "git.example.org"]);
+        let mut h = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("bücher.example").unwrap();
+        h.set_cached_store(&key, CredentialStore::File);
+        h.save_if_dirty().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("name = \"bücher.example\""), "{text}");
+        assert!(text.contains("active = \"bücher.example\""), "{text}");
+        assert!(!text.contains("xn--"), "{text}");
+        // In memory, still the new name.
+        assert_eq!(h.get(&key).unwrap().name, key);
+        assert_eq!(h.active(), Some(&key));
+
+        h.settle_rekey(&key);
+        assert!(h.is_dirty());
+        h.save_if_dirty().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("name = \"xn--bcher-kva.example\""), "{text}");
+        // The URL is left as saved: it is what a request is made to, not a name.
+        assert!(!text.contains("name = \"bücher"), "{text}");
+        let reread = Hosts::load_at(&path).unwrap();
+        assert!(reread.pending_rekeys().is_empty());
+        assert_eq!(reread.cached_store(&key), Some(CredentialStore::File));
+    }
+
+    /// Two saved names that now read as one host are not merged, and neither is dropped: the
+    /// one already spelled that way keeps the name (or else the first), and the other stays
+    /// under its saved name, which `--host` still reaches so that `auth logout` can remove it.
+    #[test]
+    fn two_saved_names_for_one_host_are_kept_apart_with_a_warning() {
+        let (_d, path) = saved(&["bücher.example", "xn--bcher-kva.example", "0x7f.1", "127.1"]);
+        let mut h = Hosts::load_at(&path).unwrap();
+        let env = super::super::MapEnv::new();
+        let names: Vec<&str> = h.hosts().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["bücher.example", "xn--bcher-kva.example", "127.0.0.1", "127.1"]);
+        assert_eq!(
+            h.pending_rekeys(),
+            [Rekey {
+                old: HostKey::verbatim("0x7f.1".into()),
+                new: HostKey::parse("127.1").unwrap()
+            }]
+        );
+
+        let w = usage_warnings(&mut h);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].contains("\"xn--bcher-kva.example\" is used")
+                && w[0].contains("\"bücher.example\" is left"),
+            "{w:?}"
+        );
+        assert!(w[0].contains("gea auth logout --host 'bücher.example'"), "{w:?}");
+        assert!(w[1].contains("\"0x7f.1\" is used") && w[1].contains("\"127.1\" is left"), "{w:?}");
+
+        // The parsed spelling reaches the host that kept the name; the saved one the other.
+        let parsed = h.resolve_host(Some("bücher.example"), &env);
+        assert_eq!(parsed.unwrap().as_str(), "bücher.example");
+        assert_eq!(
+            h.resolve_host(Some("xn--bcher-kva.example"), &env).unwrap().as_str(),
+            "xn--bcher-kva.example"
+        );
+        assert_eq!(h.resolve_host(Some("127.1"), &env).unwrap().as_str(), "127.1");
+        assert_eq!(h.resolve_host(Some("127.0.0.1"), &env).unwrap().as_str(), "127.0.0.1");
+        // The active host was the one left over, and stays it.
+        assert_eq!(h.active().map(HostKey::as_str), Some("bücher.example"));
+    }
+
+    /// Bug this prevents: one saved name the parser no longer reads failing the whole file, so
+    /// no command ran at all, not even the `auth logout` that would remove it.
+    #[test]
+    fn a_saved_name_that_no_longer_parses_is_kept_with_a_warning() {
+        let (_d, path) = saved(&["git.example.org", "bad|host.example"]);
+        let mut h = Hosts::load_at(&path).unwrap();
+        assert_eq!(h.hosts().len(), 2);
+        let w = usage_warnings(&mut h);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("bad|host.example"), "{w:?}");
+        assert!(w[0].contains("gea auth logout --host 'bad|host.example'"), "{w:?}");
+        assert!(h.pending_rekeys().is_empty());
+
+        let env = super::super::MapEnv::new();
+        let kept = h.resolve_host(Some("bad|host.example"), &env).unwrap();
+        assert_eq!(kept.as_str(), "bad|host.example");
+        assert!(h.adopt_env_host(Some("bad|host.example"), &env).unwrap().is_none());
+        assert!(h.remove_host(&kept));
+        h.save().unwrap();
+        let reread = Hosts::load_at(&path).unwrap();
+        assert!(reread.warnings().is_empty(), "{:?}", reread.warnings());
+        assert_eq!(reread.known(), ["git.example.org"]);
+    }
+
+    #[test]
+    fn the_rename_note_lists_each_host_once_and_masks_a_saved_password() {
+        let r = |old: &str, new: &str| Rekey {
+            old: HostKey::verbatim(old.into()),
+            new: HostKey::parse(new).unwrap(),
+        };
+        assert_eq!(Rekey::note(&[], &[], false), None);
+        let renamed = [r("bücher.example", "bücher.example"), r("0x7f.1", "0x7f.1")];
+        let note = Rekey::note(&renamed, &[], false).unwrap();
+        assert_eq!(note.lines().count(), 1, "{note}");
+        assert!(
+            note.ends_with("bücher.example -> xn--bcher-kva.example, 0x7f.1 -> 127.0.0.1"),
+            "{note}"
+        );
+        let note = Rekey::note(&[], &renamed[..1], true).unwrap();
+        assert!(note.contains("--dry-run"), "{note}");
+        let note =
+            Rekey::note(&[r("https://u:Hunter2x@Bücher.example", "bücher.example")], &[], false)
+                .unwrap();
+        assert!(!note.contains("Hunter2x"), "{note}");
     }
 
     #[test]

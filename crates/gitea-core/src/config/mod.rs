@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Result, local_failure};
 
-pub use hosts::{HostEntry, HostKey, Hosts, Login};
+pub use hosts::{HostEntry, HostKey, Hosts, Login, Rekey};
 pub use secrets::{CredStore, CredentialStore, Credentials, Slot, Token};
 
 /// The preferences file, relative to the config directory.
@@ -444,13 +444,21 @@ impl Config {
     fn lookup(&self, host: Option<&str>, key: &str) -> Option<&toml::Value> {
         // Per-host override first. A parse failure on `host` is not worth an error here:
         // an unnormalizable host simply has no overrides.
+        //
+        // A section is found by its name as written, then by any name that reads as the same
+        // host: one saved before the parser spelled internationalised names and IP addresses as
+        // it does now (`bücher.example`, `0x7f.1`) still applies.
         if let Some(h) = host
             && let Ok(k) = HostKey::parse(h)
-            && let Some(v) = self
-                .table
-                .get("hosts")
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get(&k.to_string()))
+            && let Some(sections) = self.table.get("hosts").and_then(toml::Value::as_table)
+            && let Some(v) = sections
+                .get(k.as_str())
+                .or_else(|| {
+                    sections
+                        .iter()
+                        .find(|(n, _)| HostKey::parse(n).is_ok_and(|n| n == k))
+                        .map(|(_, v)| v)
+                })
                 .and_then(toml::Value::as_table)
                 .and_then(|t| t.get(key))
         {
@@ -669,6 +677,24 @@ mod tests {
         assert_eq!(c.editor(None).as_deref(), Some("vim"));
         assert_eq!(c.editor(Some("git.example.org")).as_deref(), Some("hx"));
         assert_eq!(c.editor(Some("codeberg.org")).as_deref(), Some("vim"));
+    }
+
+    /// Bug this prevents: a per-host section saved under a host's earlier spelling no longer
+    /// applying once the parser spells internationalised names and IP addresses as it now does.
+    #[test]
+    fn a_per_host_section_under_an_earlier_spelling_still_applies() {
+        let dir = tmp();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "editor = \"vim\"\n[hosts.\"bücher.example\"]\neditor = \"hx\"\n\
+             [hosts.\"0x7f.1\"]\neditor = \"nano\"\n[hosts.\"127.0.0.1\"]\neditor = \"ed\"\n",
+        )
+        .unwrap();
+        let c = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(c.editor(Some("bücher.example")).as_deref(), Some("hx"));
+        assert_eq!(c.editor(Some("xn--bcher-kva.example")).as_deref(), Some("hx"));
+        // A section under the name as it is spelled now wins over an earlier spelling.
+        assert_eq!(c.editor(Some("0x7f.1")).as_deref(), Some("ed"));
     }
 
     #[test]
