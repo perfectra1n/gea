@@ -252,7 +252,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
 // -------------------------------------------------------------------------------- title and body
 
-/// What the pull request will say.
 /// Which of the `--fill` flags was given: what the commits on the branch become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fill {
@@ -279,6 +278,7 @@ impl Args {
     }
 }
 
+/// What the pull request will say.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
     pub title: String,
