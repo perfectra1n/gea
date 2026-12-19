@@ -10,7 +10,7 @@ use std::process::Command;
 use clap::Args as ClapArgs;
 use gitea_core::config::{HostEntry, HostKey, Insecure};
 use gitea_core::context::git::{GitTls, InstanceRoot};
-use gitea_core::dry_run::{Withheld, WithheldCommand};
+use gitea_core::dry_run::{Withheld, WithheldCommand, shell_word};
 use gitea_core::error::{Error, ErrorKind, Result};
 
 use super::common::{self, Setup};
@@ -117,10 +117,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let keys: Vec<HostKey> = if args.all {
         let mut keys = Vec::new();
         for h in setup.hosts.hosts().iter().filter(|h| !h.logins.is_empty()) {
-            if only_signs(h) {
+            if active_login_signs(h) {
                 support::warn(&format!(
-                    "note: skipping {}: its logins sign requests with an SSH key, and git over \
-                     HTTPS needs a token",
+                    "note: skipping {}: its active login signs requests with an SSH key, and git \
+                     over HTTPS needs a token",
                     h.name
                 ));
             } else {
@@ -134,11 +134,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     } else {
         let key =
             crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
-        if setup.hosts.get(&key).is_some_and(only_signs) {
+        if setup.hosts.get(&key).is_some_and(active_login_signs) {
+            let host = shell_word(key.as_str());
             return Err(support::usage(format!(
-                "the logins on {key} sign requests with an SSH key, and git over HTTPS needs a \
-                 token: use SSH remotes (gea config set git_protocol ssh --host {key}), or log in \
-                 with a token too (gea auth login --host {key} --with-token)"
+                "the active login on {key} signs requests with an SSH key, and git over HTTPS \
+                 needs a token: use SSH remotes (gea config set git_protocol ssh --host {host}), \
+                 or log in with a token too (gea auth login --host {host} --with-token)"
             )));
         }
         vec![key]
@@ -192,11 +193,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     out.line(&format!("Helper: {helper}"))
 }
 
-/// Whether every login on the host signs its requests (by its advisory `kind`), so git has no
-/// token to ask the helper for.
-fn only_signs(entry: &HostEntry) -> bool {
-    !entry.logins.is_empty()
-        && entry.logins.iter().all(|l| l.kind.as_deref() == Some(common::SIGNED_KIND))
+/// Whether the login the helper answers with, the host's active one, signs its requests (by its
+/// advisory `kind`), so git has no token to ask the helper for.
+fn active_login_signs(entry: &HostEntry) -> bool {
+    let active = match (&entry.active_login, entry.logins.as_slice()) {
+        (Some(user), _) => entry.login(user),
+        (None, [only]) => Some(only),
+        (None, _) => None,
+    };
+    active.is_some_and(|l| l.kind.as_deref() == Some(common::SIGNED_KIND))
 }
 
 /// The checkout `--local` writes to: `--cwd`, or the current directory, which must be in a git
@@ -355,6 +360,29 @@ fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `setup-git` writing the helper for a host whose active login signs
+    /// (the helper answers with that one, and has no token for git), because another, inactive
+    /// login has a token; or skipping a host whose active login has one.
+    #[test]
+    fn the_active_login_decides_whether_a_host_only_signs() {
+        let mut hosts = gitea_core::config::Hosts::empty_at(std::path::Path::new("/x/hosts.toml"));
+        let entry = hosts.add_host("git.example.org").unwrap();
+        let login = |user: &str, kind: &str| {
+            let mut l = gitea_core::config::Login::new(user);
+            l.kind = Some(kind.to_owned());
+            l
+        };
+        entry.logins = vec![login("bot", "pat"), login("alice", common::SIGNED_KIND)];
+        entry.active_login = Some("alice".to_owned());
+        assert!(active_login_signs(entry), "alice is active, and signs");
+        entry.active_login = Some("bot".to_owned());
+        assert!(!active_login_signs(entry), "bot is active, with a token");
+        entry.logins.truncate(1);
+        entry.logins[0] = login("alice", common::SIGNED_KIND);
+        entry.active_login = None;
+        assert!(active_login_signs(entry), "the only login answers");
+    }
 
     /// Bug this prevents: a helper entry that names the bare word `gea`, so a developer testing
     /// `./target/debug/gea auth setup-git` silently configures git to use whatever other `gea`
