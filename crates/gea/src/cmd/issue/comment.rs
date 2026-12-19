@@ -21,6 +21,7 @@ use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 use gitea_model::{Comment, CreateIssueCommentOption, EditIssueCommentOption};
 
+use super::attachment::{AttachArg, Host};
 use crate::args::YesArg;
 use crate::cmd::support::interact::{Action, Needed};
 use crate::cmd::support::{self, BodyOpts, Emit, Ext};
@@ -83,13 +84,16 @@ impl CommentMode {
         }
     }
 
-    /// Refuse text given to a deletion, before anything is read: it would be silently ignored.
-    pub fn validate(&self, body: &BodyOpts) -> Result<()> {
+    /// Refuse text or files given to a deletion, before anything is read: they would be
+    /// silently ignored.
+    pub fn validate(&self, body: &BodyOpts, attach: &AttachArg) -> Result<()> {
         match self.action() {
-            CommentAction::Delete(_) | CommentAction::DeleteLast if body.given() => {
+            CommentAction::Delete(_) | CommentAction::DeleteLast
+                if body.given() || !attach.files.is_empty() =>
+            {
                 Err(support::usage(
-                    "--delete and --delete-last take no text; drop -b/--body, -F/--body-file and \
-                     -e/--editor",
+                    "--delete and --delete-last take no text or files; drop -b/--body, \
+                     -F/--body-file, -e/--editor and --attachment",
                 ))
             }
             CommentAction::Add
@@ -110,7 +114,7 @@ pub enum Thread {
 
 impl Thread {
     /// The `gea` group that comments on this kind: `issue` or `pr`.
-    fn group(self) -> &'static str {
+    pub fn group(self) -> &'static str {
         match self {
             Self::Issue => "issue",
             Self::PullRequest => "pr",
@@ -133,30 +137,37 @@ pub async fn run(
     on: On<'_>,
     mode: &CommentMode,
     body: &BodyOpts,
+    attach: &AttachArg,
     emit: &mut Emit,
 ) -> Result<()> {
-    mode.validate(body)?;
-    match mode.action() {
+    mode.validate(body, attach)?;
+    attach.check()?;
+    let written = match mode.action() {
         CommentAction::Add => {
             let text = new_text(rt, body)?;
             let option = CreateIssueCommentOption { body: text };
-            let comment = api
-                .issue()
+            api.issue()
                 .create_comment(&on.slug.owner, &on.slug.name, on.index.get(), &option)
-                .await?;
-            emit.one_text(&comment, |_| format!("{}\n", comment.html_url))
+                .await?
         }
-        CommentAction::Edit(id) => {
-            edit(rt, api, on, on_thread(api, on, id).await?, body, emit).await
-        }
-        CommentAction::EditLast => edit(rt, api, on, last_own(api, on).await?, body, emit).await,
+        CommentAction::Edit(id) => edit(rt, api, on, on_thread(api, on, id).await?, body).await?,
+        CommentAction::EditLast => edit(rt, api, on, last_own(api, on).await?, body).await?,
         CommentAction::Delete(id) => {
-            delete(api, on, on_thread(api, on, id).await?, mode.yes, emit).await
+            return delete(api, on, on_thread(api, on, id).await?, mode.yes, emit).await;
         }
         CommentAction::DeleteLast => {
-            delete(api, on, last_own(api, on).await?, mode.yes, emit).await
+            return delete(api, on, last_own(api, on).await?, mode.yes, emit).await;
         }
-    }
+    };
+    let host = Host::Comment { issue: on.index, comment: written.id };
+    let finish = format!(
+        "gea {} attachment upload {} --comment {}",
+        on.thread.group(),
+        on.index,
+        written.id
+    );
+    attach.upload(rt, api, on.slug, host, &finish).await?;
+    emit.one_text(&written, |_| format!("{}\n", written.html_url))
 }
 
 /// The text of a new comment: the flags, then a prompt where one may be asked. Every comment
@@ -189,8 +200,7 @@ async fn edit(
     on: On<'_>,
     comment: Comment,
     body: &BodyOpts,
-    emit: &mut Emit,
-) -> Result<()> {
+) -> Result<Comment> {
     let text = match body.read(rt, &comment.body, Ext::Markdown)? {
         Some(text) => text,
         None if support::can_prompt(rt) => {
@@ -202,9 +212,7 @@ async fn edit(
         return Err(Error::new(ErrorKind::Cancelled));
     }
     let option = EditIssueCommentOption { body: text };
-    let edited =
-        api.issue().edit_comment(&on.slug.owner, &on.slug.name, comment.id.get(), &option).await?;
-    emit.one_text(&edited, |_| format!("{}\n", edited.html_url))
+    api.issue().edit_comment(&on.slug.owner, &on.slug.name, comment.id.get(), &option).await
 }
 
 /// Delete `comment`, once confirmed.
@@ -245,7 +253,7 @@ async fn last_own(api: &Api, on: On<'_>) -> Result<Comment> {
 
 /// Comment `id`, refused unless it is on the thread: a comment id from another issue would
 /// otherwise be edited or deleted there.
-async fn on_thread(api: &Api, on: On<'_>, id: CommentId) -> Result<Comment> {
+pub(crate) async fn on_thread(api: &Api, on: On<'_>, id: CommentId) -> Result<Comment> {
     let comment = api
         .issue()
         .get_comment(&on.slug.owner, &on.slug.name, id.get())

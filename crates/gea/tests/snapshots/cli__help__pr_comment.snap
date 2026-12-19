@@ -36,6 +36,9 @@ Options:
       --yes
           Skip the confirmation
 
+      --attachment <FILE>
+          Attach this file. Repeatable
+
   -h, --help
           Print help (see a summary with '-h')
 

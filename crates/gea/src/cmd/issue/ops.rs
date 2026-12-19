@@ -37,7 +37,7 @@ use super::{
     Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
     ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
 };
-use super::{comment, lock, timeline};
+use super::{attachment, comment, lock, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::follow_ups::FollowUps;
@@ -53,6 +53,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
         Cmd::Comment(_) => fields::FIELDS_COMMENT,
         Cmd::Timeline(_) => fields::FIELDS_TIMELINE_COMMENT,
+        Cmd::Attachment(_) => fields::FIELDS_ATTACHMENT,
         Cmd::Create(_)
         | Cmd::List(_)
         | Cmd::View(_)
@@ -80,7 +81,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
         match &args.command {
-            Cmd::Create(a) => create(cx, a).await,
+            Cmd::Create(a) => create(&rt, cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
             Cmd::Close(a) => close(cx, a).await,
@@ -94,6 +95,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 lock(cx, &a.targets, lock::Change::Lock(a.reason.reason.as_ref())).await
             }
             Cmd::Unlock(a) => lock(cx, a, lock::Change::Unlock).await,
+            Cmd::Attachment(a) => {
+                let slug = cx.repo()?.clone();
+                let on = comment::On {
+                    slug: &slug,
+                    index: a.target().number,
+                    thread: comment::Thread::Issue,
+                };
+                attachment::run(&rt, &cx.api, on, a.action(), &mut cx.emit, globals).await
+            }
             Cmd::Timeline(a) => {
                 let slug = cx.repo()?.clone();
                 timeline::run(&cx.api, &slug, a.target.number, &a.opts, globals, &mut cx.emit).await
@@ -136,6 +146,10 @@ struct Draft {
     blocked_by: Vec<IssueIndex>,
     #[serde(default)]
     blocks: Vec<IssueIndex>,
+    /// The files to attach once it exists, by absolute path, so `--recover` finds them from
+    /// wherever it is run.
+    #[serde(default)]
+    attachments: Vec<std::path::PathBuf>,
 }
 
 impl Draft {
@@ -150,7 +164,7 @@ impl Draft {
     }
 }
 
-async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
+async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
         return open_new_issue_page(cx, a);
     }
@@ -180,10 +194,20 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             links
         }
     };
+    // The files, likewise: one of the draft's that is gone is skipped with a warning.
+    let attach = match &saved {
+        Some(saved) if a.attach.files.is_empty() => {
+            attachment::AttachArg { files: still_there(&saved.attachments) }
+        }
+        Some(_) | None => attachment::AttachArg { files: a.attach.files.clone() },
+    };
+    attach.check()?;
     let mut draft = compose(cx, a, saved).await?;
     // Kept in the draft, so a create that fails saves them for `--recover` too.
     draft.boards = boards.iter().map(meta::Board::id).collect();
     (draft.blocked_by, draft.blocks) = meta::link_numbers(&links);
+    draft.attachments =
+        attach.files.iter().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())).collect();
     let body = create_option(cx, &draft).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
@@ -209,8 +233,30 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
     meta::after_create(&mut steps, at, &issue, meta::Extras { boards: &boards, links: &links })
         .await?;
+    let finish = format!("gea issue attachment upload {}", issue.number);
+    let host = attachment::Host::Issue(issue.number);
+    attach.upload(rt, &cx.api, cx.repo()?, host, &finish).await?;
     emit_issue(cx, &issue, "Created")?;
     steps.finish()
+}
+
+/// The files of a recovered draft that are still there; one that is not is skipped with a
+/// warning naming it, rather than refusing the recover.
+fn still_there(files: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    files
+        .iter()
+        .filter(|f| {
+            let there = f.exists();
+            if !there {
+                support::warn(&format!(
+                    "the draft's attachment {} is gone; skipping it",
+                    f.display()
+                ));
+            }
+            there
+        })
+        .cloned()
+        .collect()
 }
 
 /// `--web`: the new-issue page, prefilled with whatever title and body were given.
@@ -800,7 +846,7 @@ async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     }
     let slug = cx.repo()?.clone();
     let on = comment::On { slug: &slug, index: a.target.number, thread: comment::Thread::Issue };
-    comment::run(rt, &cx.api, on, &a.mode, &a.body, &mut cx.emit).await
+    comment::run(rt, &cx.api, on, &a.mode, &a.body, &a.attach, &mut cx.emit).await
 }
 
 // ----------------------------------------------------------------------------------- edit
@@ -2113,6 +2159,50 @@ mod tests {
         assert_eq!(
             writes(&fake),
             [format!("POST {ISSUES}"), format!("POST {org}/9/columns/90/issues/0")]
+        );
+    }
+
+    /// Bug this prevents: `issue create --recover` refused because a file the draft was to
+    /// attach has gone since. It is skipped with a warning; the issue is still created.
+    #[test]
+    fn a_recovered_draft_skips_an_attachment_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone.txt");
+        let saved = Draft { title: "t".into(), attachments: vec![gone], ..Draft::default() };
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let fake = dependable();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(writes(&fake), [format!("POST {ISSUES}")]);
+    }
+
+    /// Bug this prevents: `issue create --recover` dropping the files the first attempt was to
+    /// attach. The draft keeps them, by absolute path, and the recovered create uploads them.
+    #[test]
+    fn a_recovered_draft_keeps_its_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log.txt");
+        std::fs::write(&file, "log").unwrap();
+        let saved = Draft { title: "t".into(), attachments: vec![file], ..Draft::default() };
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let fake = Arc::into_inner(dependable()).expect("one owner");
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/assets",
+            Canned::json(201, r#"{"id":3,"name":"log.txt","size":3}"#),
+        ));
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/assets".to_owned()]
         );
     }
 

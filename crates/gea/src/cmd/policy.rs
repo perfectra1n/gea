@@ -61,6 +61,8 @@ pub const DRY_RUN_REFUSED: &[Refused] = &[
     Refused { leaf: "browse", unless: &["no_browser"], why: "it opens a browser" },
     Refused::always("config set", "it edits config.toml"),
     Refused::always("config unset", "it edits config.toml"),
+    Refused::always("issue attachment download", "it writes the attachments to disk"),
+    Refused::always("pr attachment download", "it writes the attachments to disk"),
     Refused::always("release download", "it writes the assets to disk"),
     // `--check` only asks GitHub for the newest release.
     Refused { leaf: "upgrade", unless: &["check"], why: "it replaces the gea executable" },
@@ -179,6 +181,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("git-hook view"),
     // `gea help <topic>`: prints a page.
     Reads::only("help"),
+    Reads::only("issue attachment list"),
     Reads::only("issue depends list"),
     Reads::only("issue list"),
     Reads::only("issue timeline"),
@@ -205,6 +208,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("package list"),
     Reads::only("package versions"),
     Reads::only("package view"),
+    Reads::only("pr attachment list"),
     Reads::only("pr checks"),
     Reads::only("pr diff"),
     Reads::only("pr files"),

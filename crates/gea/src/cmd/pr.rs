@@ -43,6 +43,7 @@ pub mod view;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::Result;
 
+use crate::cmd::issue::attachment;
 use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 
@@ -100,6 +101,18 @@ pub enum Cmd {
     Unlock(state::UnlockArgs),
     /// Show what happened on a pull request, in order: comments, reviews, pushes, references
     Timeline(state::TimelineArgs),
+    /// Files attached to a pull request or to one of its comments
+    #[command(subcommand)]
+    Attachment(attachment::AttachmentCmd<AttachmentTarget>),
+}
+
+/// The pull request an attachment leaf acts on. Required, not inferred from the branch: the
+/// leaves take names and files after it, and an optional positional cannot come first.
+#[derive(Debug, ClapArgs)]
+pub struct AttachmentTarget {
+    /// Pull request number, URL, or branch
+    #[arg(value_name = "PR")]
+    pub pr: crate::args::PrSelector,
 }
 
 impl Cmd {
@@ -113,6 +126,7 @@ impl Cmd {
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
             Self::Lock(_) | Self::Unlock(_) => FieldTable::Model(fields::FIELDS_ISSUE),
             Self::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
+            Self::Attachment(_) => FieldTable::Model(fields::FIELDS_ATTACHMENT),
             Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
@@ -184,6 +198,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }),
         Cmd::Comment(a) => {
             in_runtime(globals, emit, async |rt, out| state::run_comment(rt, globals, a, out).await)
+        }
+        Cmd::Attachment(a) => {
+            a.action().validate()?;
+            in_runtime(globals, emit, async |rt, out| {
+                state::run_attachment(rt, globals, a, out).await
+            })
         }
         Cmd::Edit(a) => {
             let sets = state::EditSets::check(a)?;

@@ -28,6 +28,7 @@
 //! `/issues/42/dependencies` is *what blocks 42*, `/issues/42/blocks` is *what 42 blocks*.
 //! `--blocked-by` and `--blocks` name the direction the way a human says it out loud.
 
+pub mod attachment;
 pub mod comment;
 pub mod lock;
 pub mod meta;
@@ -66,6 +67,7 @@ branches from issues.
   gea issue close 42 43 44 -c 'duplicate of #41'
   gea issue lock 42 -r resolved
   gea issue timeline 42 --since 7d
+  gea issue attachment upload 42 crash.log
   gea issue depends add 42 --blocked-by 7";
 
 #[derive(Debug, Subcommand)]
@@ -99,6 +101,9 @@ pub enum Cmd {
     Unlock(TargetsArgs),
     /// Show what happened on an issue, in order: comments, labels, state changes, references
     Timeline(TimelineArgs),
+    /// Files attached to an issue or to one of its comments
+    #[command(subcommand)]
+    Attachment(attachment::AttachmentCmd<TargetArgs>),
     /// Issue dependencies
     #[command(subcommand)]
     Depends(DependsCmd),
@@ -176,6 +181,9 @@ pub struct CreateArgs {
 
     #[command(flatten)]
     pub depends: meta::DependsArg,
+
+    #[command(flatten)]
+    pub attach: attachment::AttachArg,
 
     /// Restore a draft written by an earlier failed run
     #[arg(long, value_name = "FILE")]
@@ -273,6 +281,9 @@ pub struct CommentArgs {
 
     #[command(flatten)]
     pub mode: comment::CommentMode,
+
+    #[command(flatten)]
+    pub attach: attachment::AttachArg,
 
     /// Open the issue in a browser to comment there
     #[arg(short = 'w', long)]

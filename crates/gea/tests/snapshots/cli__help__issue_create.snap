@@ -50,6 +50,9 @@ Options:
       --blocks <NUMBER>
           This one must wait for the issue: its number. Repeatable
 
+      --attachment <FILE>
+          Attach this file. Repeatable
+
       --recover <FILE>
           Restore a draft written by an earlier failed run
 

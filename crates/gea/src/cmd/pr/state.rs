@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 use super::common;
 use crate::args::{OpenClosed, PrSelector, UserArg, resolve_users};
 use crate::cmd::issue::meta::{self, DeadlineEdit, DependsEdit, ProjectsEdit};
-use crate::cmd::issue::{comment, lock, shared, timeline};
+use crate::cmd::issue::{attachment, comment, lock, shared, timeline};
 use crate::cmd::support::follow_ups::{self, FollowUps};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
@@ -508,6 +508,9 @@ pub struct CommentArgs {
 
     #[command(flatten)]
     pub mode: comment::CommentMode,
+
+    #[command(flatten)]
+    pub attach: attachment::AttachArg,
 }
 
 pub async fn run_comment(
@@ -518,7 +521,7 @@ pub async fn run_comment(
 ) -> Result<()> {
     // Refused before the pull request is looked up: a deletion given text is a typo, not a
     // question for the server.
-    args.mode.validate(&args.body)?;
+    args.mode.validate(&args.body, &args.attach)?;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let on = comment::On {
@@ -526,7 +529,24 @@ pub async fn run_comment(
         index: found.pr.number,
         thread: comment::Thread::PullRequest,
     };
-    comment::run(rt, &api, on, &args.mode, &args.body, emit).await
+    comment::run(rt, &api, on, &args.mode, &args.body, &args.attach, emit).await
+}
+
+/// `pr attachment`: the issue attachment body, on the pull request the positional names.
+pub async fn run_attachment(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &attachment::AttachmentCmd<super::AttachmentTarget>,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, Some(&args.target().pr)).await?;
+    let on = comment::On {
+        slug: &found.slug,
+        index: found.pr.number,
+        thread: comment::Thread::PullRequest,
+    };
+    attachment::run(rt, &api, on, args.action(), emit, globals).await
 }
 
 // ------------------------------------------------------------------------------------------- edit
