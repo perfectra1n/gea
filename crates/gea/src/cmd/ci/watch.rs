@@ -24,6 +24,7 @@ use super::view::names;
 use super::{Shown, WatchArgs, no_runs_error, no_runs_message, report, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::run::{outcome, warn_if_actions_disabled};
+use crate::cmd::support::poll::{Observation, changes};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -38,7 +39,7 @@ pub(super) async fn run(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
-        interval: Duration::from_secs(args.interval),
+        interval: args.interval.get(),
         appear_timeout: Duration::from_secs(args.appear_timeout),
     };
     let runs =
@@ -141,18 +142,10 @@ where
     }
 }
 
-/// One selected run as of one poll.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct State {
-    /// Which workflow this is: `(path, event)`, the key
-    /// [`super::target::latest_per_workflow`] selects on. Stable across polls, unlike the
-    /// display name, which gains a qualifier the moment a same-named sibling appears.
-    pub key: (String, String),
-    /// What the line calls it: [`names`]'s name for it in this poll.
-    pub name: String,
-    /// The outcome word, `queued`, `in_progress`, `failure`, ….
-    pub outcome: String,
-}
+/// One selected run as of one poll, keyed by `(path, event)`: the key
+/// [`super::target::latest_per_workflow`] selects on. Stable across polls, unlike the display
+/// name ([`names`]'s), which gains a qualifier the moment a same-named sibling appears.
+pub(crate) type State = Observation<(String, String)>;
 
 /// Each selected run's identity, name and outcome word.
 pub(crate) fn states(selected: &[&ActionWorkflowRun]) -> Vec<State> {
@@ -163,22 +156,6 @@ pub(crate) fn states(selected: &[&ActionWorkflowRun]) -> Vec<State> {
             key: (r.path.clone(), r.event.clone()),
             name,
             outcome: outcome(&r.status, &r.conclusion).to_owned(),
-        })
-        .collect()
-}
-
-/// One line per run whose state moved since the last poll: `ci.yml: in_progress → failure`, or
-/// `ci.yml: queued` for a run that was not there before.
-///
-/// Runs are matched across polls by [`State::key`], never by name: two workflows can share a
-/// file name, and a name changes when its twin appears, either of which would put one run's
-/// transition under another's name.
-pub(crate) fn changes(before: &[State], now: &[State]) -> Vec<String> {
-    now.iter()
-        .filter_map(|s| match before.iter().find(|b| b.key == s.key) {
-            Some(b) if b.outcome == s.outcome => None,
-            Some(b) => Some(format!("{}: {} → {}", s.name, b.outcome, s.outcome)),
-            None => Some(format!("{}: {}", s.name, s.outcome)),
         })
         .collect()
 }
