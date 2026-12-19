@@ -183,6 +183,7 @@ mod tests {
             ("gea g:login", "picks a saved account before there is a token to ask who @me is"),
             ("gea g:sudo", "names someone else to act as; acting as yourself is no --sudo"),
             ("gea mirror add username", "a credential on the mirrored host, not on this one"),
+            ("gea repo migrate auth_user", "a credential on the source forge, not on this one"),
             ("gea admin user create username", "names an account that does not exist yet"),
         ];
         let user_arg = std::any::TypeId::of::<super::UserArg>();

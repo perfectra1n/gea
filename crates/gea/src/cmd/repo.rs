@@ -30,6 +30,7 @@ pub mod create;
 pub mod edit;
 pub mod fork;
 pub mod list;
+pub mod migrate;
 pub mod protocol;
 pub mod set_default;
 pub mod sync;
@@ -61,6 +62,8 @@ pub enum Cmd {
     Clone(clone::Args),
     /// Fork a repository, and optionally clone it
     Fork(fork::Args),
+    /// Import a repository from another forge or a git address
+    Migrate(migrate::Args),
     /// Show a repository, with its README on a terminal
     View(view::Args),
     /// List repositories for a user or organization
@@ -104,9 +107,12 @@ impl Cmd {
     /// What the verb's `--json` selects from, answered before anything is built.
     fn fields(&self) -> FieldTable {
         match self {
-            Self::Create(_) | Self::Fork(_) | Self::View(_) | Self::List(_) | Self::Edit(_) => {
-                FieldTable::Model(gitea_client::fields::FIELDS_REPOSITORY)
-            }
+            Self::Create(_)
+            | Self::Fork(_)
+            | Self::Migrate(_)
+            | Self::View(_)
+            | Self::List(_)
+            | Self::Edit(_) => FieldTable::Model(gitea_client::fields::FIELDS_REPOSITORY),
             // Notes on stderr, a URL or a slug: these have never read the output flags.
             Self::Clone(_)
             | Self::Delete(_)
@@ -135,6 +141,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Clone(a) => in_runtime(globals, emit, async |rt, _| clone::run(rt, a).await),
         Cmd::Fork(a) => {
             in_runtime(globals, emit, async |rt, out| fork::run(rt, globals, a, out).await)
+        }
+        Cmd::Migrate(a) => {
+            let target = migrate::validate(a)?;
+            in_runtime(globals, emit, async |rt, out| migrate::run(rt, a, &target, out).await)
         }
         Cmd::View(a) => {
             in_runtime(globals, emit, async |rt, out| view::run(rt, globals, a, out).await)

@@ -37,6 +37,7 @@ fn placeholder(names: Option<&[clap::builder::Str]>) -> &'static str {
         Some("DURATION") => "1h",
         Some("KEY-ID") => "0123456789ABCDEF",
         Some("SHA") => "abcdef1",
+        Some("CLONE-URL") => "https://example.com/o/r.git",
         _ => "1",
     }
 }

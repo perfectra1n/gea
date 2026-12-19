@@ -214,6 +214,33 @@ fn git_protocol_ssh_makes_a_dry_run_clone_report_the_ssh_url() {
     assert!(https.contains("https://forge.test/o/r.git"), "{https}");
 }
 
+/// `repo migrate`'s source token under a dry run: the file is never read (here it does not
+/// exist), and the withheld body shows the mask where the token would travel.
+#[test]
+fn a_migrate_dry_run_reads_no_secret_and_masks_it() {
+    let o = run(&Case {
+        argv: &[
+            "repo",
+            "migrate",
+            "https://example.com/a/b.git",
+            "o/b",
+            "--private",
+            "--service",
+            "gitea",
+            "--auth-token-file",
+            "/nonexistent/token",
+        ],
+        reads: &[],
+        git: no_checkout,
+    });
+    assert!(o.sent.is_empty(), "{:?}", o.sent);
+    let e = o.result.expect_err("stopped at the withheld import");
+    assert!(gitea_core::dry_run::withheld(&e), "{e:?}");
+    let report = serde_json::to_string(&crate::dry_run::to_json(&o.withheld)).unwrap();
+    assert!(report.contains(gitea_core::http::redact::MASK), "{report}");
+    assert!(report.contains("auth_token"), "{report}");
+}
+
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.
 #[test]
 fn every_porcelain_leaf_is_classified() {
