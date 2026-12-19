@@ -64,6 +64,29 @@ Options:
       --default-branch <BRANCH>
           Name of the initial branch
 
+      --label-set <NAME>
+          Seed the issue labels from this label set (`gea repo label-set list`)
+
+      --team <TEAM>
+          Give this team of the owning organization access (the owner must be an organization)
+
+      --as-template
+          Make the new repository a template. Spelled `--as-template` because `--template` is the
+          global Go-template flag
+
+      --copy <ITEM>
+          Also copy this from the template (content, labels and topics are copied by default);
+          repeatable
+          
+          [possible values: content, labels, topics, git-hooks, avatar, webhooks,
+          protected-branches]
+
+      --no-copy <ITEM>
+          Do not copy this from the template; repeatable
+          
+          [possible values: content, labels, topics, git-hooks, avatar, webhooks,
+          protected-branches]
+
   -h, --help
           Print help (see a summary with '-h')
 
