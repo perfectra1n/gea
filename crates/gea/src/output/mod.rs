@@ -567,4 +567,73 @@ mod tests {
             Selection::Fields(vec!["number".into(), "title".into()])
         );
     }
+
+    /// Bug this prevents: a command printing with `println!` or a handle of its own from
+    /// `io::stdout()`. Such a write ignores `--output`, lands in the middle of a dry run's JSON
+    /// report (which owns stdout), and is invisible to a test that captures what a command
+    /// printed. Everything a command prints goes through [`stdout`], directly or through the
+    /// output facade (`cmd::support::emit`) built on it; only this module names the process's
+    /// stdout.
+    #[test]
+    fn nothing_outside_the_output_module_writes_to_stdout_itself() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                // Whole files that are test modules (`mod tests;` behind `#[cfg(test)]`).
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    // A test module may print what it likes, and it comes last; shipping code
+                    // is held to the rule. (A `#[cfg(test)]` on an item is not a test module.)
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.contains("io::stdout") || prints(code) {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "print through crate::output::stdout or the output facade:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write
+    /// to stderr).
+    fn prints(code: &str) -> bool {
+        ["print!", "println!"].iter().any(|mac| {
+            code.match_indices(mac)
+                .any(|(at, _)| !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    }
+
+    #[test]
+    fn the_print_scan_tells_stdout_from_stderr() {
+        assert!(prints("println!(\"{x}\");"));
+        assert!(prints("    print!(\"{}\", body);"));
+        assert!(prints("std::println!();"));
+        assert!(!prints("eprintln!(\"debug\");"));
+        assert!(!prints("eprint!(\"x\");"));
+        assert!(!prints("my_println!(x)"));
+    }
 }
