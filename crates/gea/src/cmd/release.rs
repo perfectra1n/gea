@@ -36,7 +36,7 @@ use gitea_model::{Attachment, Release};
 use crate::args::YesArg;
 use crate::cmd::issue::shared::{self, Cx, ReleasePatch};
 use crate::cmd::support;
-use crate::cmd::support::editor::BodySource;
+use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::{self, Dest, Table, Term};
@@ -405,13 +405,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             .map_err(|e| unverified_tag(e, cx.repo().ok(), &a.tag))?;
     }
 
-    let mut notes = BodySource {
-        text: a.notes.as_deref(),
-        file: a.notes_file.as_deref(),
-        names: crate::cmd::support::editor::BODY,
-    }
-    .read(&mut std::io::stdin())?
-    .unwrap_or_default();
+    let mut notes =
+        BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
+            .read(&mut std::io::stdin())?
+            .unwrap_or_default();
 
     if a.generate_notes {
         let generated = generate_notes(cx, &a.tag).await?;
@@ -455,6 +452,9 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     }
     cx.emit.text(&text)
 }
+
+/// `-n/--notes` and `-F/--notes-file`, as a refusal names them.
+const NOTES: BodyNames = BodyNames { text: "-n/--notes", file: "-F/--notes-file", what: "notes" };
 
 /// Notes from the commits between the previous release's tag and this one.
 ///
@@ -549,12 +549,9 @@ fn view_text(term: &Term, release: &Release) -> String {
 // ---------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let notes = BodySource {
-        text: a.notes.as_deref(),
-        file: a.notes_file.as_deref(),
-        names: crate::cmd::support::editor::BODY,
-    }
-    .read(&mut std::io::stdin())?;
+    let notes =
+        BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
+            .read(&mut std::io::stdin())?;
 
     let patch = ReleasePatch {
         tag_name: a.new_tag.clone(),
@@ -1633,5 +1630,26 @@ mod output_contract {
             written.replace(&assets, "[dir]"),
             "Downloaded [dir]/gea-x86_64.tar.gz (3 B)\nDownloaded [dir]/checksums.txt (3 B)\n"
         );
+    }
+
+    /// Bug this prevents: `release create -n x -F notes.md` (and a missing `--notes-file`)
+    /// blaming `-b/--body` and `-F/--body-file`, flags `release` does not have.
+    #[test]
+    fn a_notes_refusal_names_the_notes_flags() {
+        for verb in ["create", "edit"] {
+            let argv = ["release", verb, "v1.0.0", "-n", "x", "-F", "notes.md"];
+            let (result, _) = t::run_captured(&argv, Arc::new(t::transport()), t::checkout);
+            let e = result.expect_err("two sources for the notes");
+            assert_eq!(e.exit_code(), 2);
+            assert_eq!(
+                e.to_string(),
+                "-n/--notes and -F/--notes-file both set the notes; use one of them",
+                "{verb}"
+            );
+            let argv = ["release", verb, "v1.0.0", "-F", "/nonexistent/notes.md"];
+            let (result, _) = t::run_captured(&argv, Arc::new(t::transport()), t::checkout);
+            let e = result.expect_err("an unreadable notes file").to_string();
+            assert!(e.starts_with("-F/--notes-file /nonexistent/notes.md: "), "{verb}: {e}");
+        }
     }
 }
