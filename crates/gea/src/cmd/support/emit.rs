@@ -524,6 +524,20 @@ impl<'a> Shown<'a> {
         self
     }
 
+    /// An empty `--page N` past the end says `page N is empty`, not that nothing matches; any
+    /// other empty list keeps what it says. For a list drained through `window` itself rather
+    /// than [`super::page::fetch`], which does this already.
+    #[must_use]
+    pub fn paged(self, window: super::Window) -> Self {
+        match window.skips() {
+            true => {
+                let note = window.empty_note(self.total, String::new());
+                self.when_empty(note)
+            }
+            false => self,
+        }
+    }
+
     /// What an empty list says instead: nothing on stdout, and `message` on stderr. A message
     /// that names the next step (`gea mirror add <address>`) beats `no mirrors`.
     #[must_use]

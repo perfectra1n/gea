@@ -55,31 +55,7 @@ pub struct TimeBound(pub Timestamp);
 impl TimeBound {
     /// Parse `input` as seen at `now` from the time zone `tz`.
     pub fn parse_at(input: &str, now: jiff::Timestamp, tz: &TimeZone) -> Result<Self, Refusal> {
-        let text = input.trim();
-        if let Ok(t) = text.parse::<jiff::Timestamp>() {
-            return Ok(Self(Timestamp::from_jiff(t)));
-        }
-        if let Ok(date) = text.parse::<jiff::civil::Date>() {
-            let zoned = date
-                .to_zoned(tz.clone())
-                .map_err(|e| Refusal::new(format!("{text:?} is not a usable date: {e}")))?;
-            return Ok(Self(Timestamp::from_jiff(zoned.timestamp())));
-        }
-        if let Ok(seconds) = duration::parse_seconds(text) {
-            // Checked: `now - 999999999w` is before the earliest instant there is, and plain
-            // subtraction panics there rather than refusing the value.
-            let ago = now.checked_sub(jiff::SignedDuration::from_secs(seconds)).map_err(|_| {
-                Refusal::new(format!(
-                    "{input:?} is further back than a point in time can be; write a date \
-                     (2026-09-01) instead"
-                ))
-            })?;
-            return Ok(Self(Timestamp::from_jiff(ago)));
-        }
-        Err(Refusal::new(format!(
-            "{input:?} is not a point in time; write a date (2026-09-01), an RFC 3339 instant \
-             (2026-09-01T09:00:00Z), or a duration meaning \"ago\" (7d, 12h)"
-        )))
+        parse_bound(input, now, tz, Edge::Start).map(Self)
     }
 }
 
@@ -90,6 +66,95 @@ impl FromStr for TimeBound {
     fn from_str(input: &str) -> Result<Self, Refusal> {
         Self::parse_at(input, jiff::Timestamp::now(), &TimeZone::system())
     }
+}
+
+/// The closing end of a time window (`--until`): as [`TimeBound`], except that a bare date means
+/// the **last second** of that local day, so the day named is inside the window.
+///
+/// Read as midnight at its start, `--until 2026-01-31` would leave out the 31st, and
+/// `--since D --until D` would match only what changed in the first second of `D`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndBound(pub Timestamp);
+
+impl EndBound {
+    /// Parse `input` as seen at `now` from the time zone `tz`.
+    pub fn parse_at(input: &str, now: jiff::Timestamp, tz: &TimeZone) -> Result<Self, Refusal> {
+        parse_bound(input, now, tz, Edge::End).map(Self)
+    }
+}
+
+impl FromStr for EndBound {
+    type Err = Refusal;
+
+    /// Parse against the system's time zone and the current time.
+    fn from_str(input: &str) -> Result<Self, Refusal> {
+        Self::parse_at(input, jiff::Timestamp::now(), &TimeZone::system())
+    }
+}
+
+/// Which end of its day a bare date stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    /// Local midnight at the start of the day.
+    Start,
+    /// The last whole second of the day (Gitea compares in whole seconds, inclusively).
+    End,
+}
+
+fn parse_bound(
+    input: &str,
+    now: jiff::Timestamp,
+    tz: &TimeZone,
+    edge: Edge,
+) -> Result<Timestamp, Refusal> {
+    let text = input.trim();
+    if let Ok(t) = text.parse::<jiff::Timestamp>() {
+        return Ok(Timestamp::from_jiff(t));
+    }
+    if let Ok(date) = text.parse::<jiff::civil::Date>() {
+        let unusable = |e: jiff::Error| Refusal::new(format!("{text:?} is not a usable date: {e}"));
+        let at = match edge {
+            Edge::Start => date.to_zoned(tz.clone()).map_err(unusable)?.timestamp(),
+            Edge::End => date
+                .tomorrow()
+                .and_then(|next| next.to_zoned(tz.clone()))
+                .and_then(|next| next.timestamp().checked_sub(jiff::SignedDuration::from_secs(1)))
+                .map_err(unusable)?,
+        };
+        return Ok(Timestamp::from_jiff(at));
+    }
+    if let Ok(seconds) = duration::parse_seconds(text) {
+        // Checked: `now - 999999999w` is before the earliest instant there is, and plain
+        // subtraction panics there rather than refusing the value.
+        let ago = now.checked_sub(jiff::SignedDuration::from_secs(seconds)).map_err(|_| {
+            Refusal::new(format!(
+                "{input:?} is further back than a point in time can be; write a date \
+                 (2026-09-01) instead"
+            ))
+        })?;
+        return Ok(Timestamp::from_jiff(ago));
+    }
+    Err(Refusal::new(format!(
+        "{input:?} is not a point in time; write a date (2026-09-01), an RFC 3339 instant \
+         (2026-09-01T09:00:00Z), or a duration meaning \"ago\" (7d, 12h)"
+    )))
+}
+
+/// Refuse a `--since` later than `--until` before any request: nothing could match, and an
+/// empty answer would read as "nothing happened" rather than "the window is backwards".
+///
+/// Gitea compares both ends inclusively and in whole seconds (`updated_unix >= since` and
+/// `<= before`, for issues and notifications alike), so equal bounds, or bounds within the same
+/// second, still match what was updated in that second and are not refused.
+pub fn check_window(since: Option<&TimeBound>, until: Option<&EndBound>) -> gitea_core::Result<()> {
+    if let (Some(TimeBound(since)), Some(EndBound(until))) = (since, until)
+        && since.as_jiff().as_second() > until.as_jiff().as_second()
+    {
+        return Err(gitea_core::error::usage(format!(
+            "--since {since} is after --until {until}, so nothing could match; swap them"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -143,5 +208,41 @@ mod tests {
         let e = gitea_core::Error::from(bound("7").unwrap_err());
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("RFC 3339"), "{e}");
+    }
+
+    #[test]
+    fn a_backwards_window_is_refused() {
+        let ts = |s: &str| Timestamp::from_jiff(s.parse().expect("an instant"));
+        let (early, late) = (ts("2026-01-01T00:00:00Z"), ts("2026-02-01T00:00:00Z"));
+        assert!(check_window(Some(&TimeBound(early)), Some(&EndBound(late))).is_ok());
+        assert!(check_window(Some(&TimeBound(early)), None).is_ok());
+        // Inclusive, in whole seconds: an instant window, or one inside a second, can match.
+        assert!(check_window(Some(&TimeBound(early)), Some(&EndBound(early))).is_ok());
+        let later_in_the_second = TimeBound(ts("2026-01-01T00:00:00.5Z"));
+        assert!(check_window(Some(&later_in_the_second), Some(&EndBound(early))).is_ok());
+        let e = check_window(Some(&TimeBound(late)), Some(&EndBound(early))).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--since"), "{e}");
+    }
+
+    /// Bug this prevents: `--until 2026-01-31` read as midnight at the start of the 31st, leaving
+    /// out the day the user named, and `--since D --until D` matching one second.
+    #[test]
+    fn a_bare_until_date_is_the_last_second_of_that_local_day() {
+        let now: jiff::Timestamp = "2026-09-10T12:00:00Z".parse().expect("an instant");
+        let tz = TimeZone::fixed(jiff::tz::offset(13));
+        let end =
+            |s: &str| EndBound::parse_at(s, now, &tz).map(|EndBound(t)| t.as_jiff().to_string());
+        // The end of 1 September in UTC+13 is 10:59:59 on 1 September, in UTC.
+        assert_eq!(end("2026-09-01").unwrap(), "2026-09-01T10:59:59Z");
+        // Every other form reads as it does for --since.
+        assert_eq!(end("2026-09-01T09:00:00Z").unwrap(), "2026-09-01T09:00:00Z");
+        assert_eq!(end("7d").unwrap(), "2026-09-03T12:00:00Z");
+        assert!(end("soon").is_err());
+        // A one-day window passes the check and spans the whole day.
+        let since = TimeBound::parse_at("2026-09-01", now, &tz).unwrap();
+        let until = EndBound::parse_at("2026-09-01", now, &tz).unwrap();
+        assert!(check_window(Some(&since), Some(&until)).is_ok());
+        assert_eq!(until.0.as_jiff().as_second() - since.0.as_jiff().as_second(), 86_399);
     }
 }

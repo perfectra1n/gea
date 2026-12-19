@@ -1044,8 +1044,8 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
     let inst = instance_or_skip!();
     let repo = TestRepo::create_initialized(inst, "searchable");
     cover!(
-        porcelain: ["search repos", "search issues"],
-        hits: ["repoSearch", "issueSearchIssues", "userGet"]
+        porcelain: ["search repos", "search issues", "search prs"],
+        hits: ["repoSearch", "issueSearchIssues", "userGet", "issueListIssues"]
     );
 
     let needle = format!("needle{}", std::process::id());
@@ -1073,6 +1073,47 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
         wait_until(60, found_issue),
         "the issue never became searchable, so `search issues` could not be tested"
     );
+
+    // A typed -R searches that one repository through its own issue route, which is not
+    // indexed asynchronously. A second account opens the second issue, so -A can tell them apart.
+    let other = inst.scoped_user("searchauthor", &["all"]).expect("a second account");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let theirs = format!("{needle}-theirs");
+    let (code, body) = inst.api_as(
+        &other.token,
+        "POST",
+        &format!("repos/{}/issues", repo.slug()),
+        Some(&format!(r#"{{"title":"{theirs}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "seeding the second issue failed: HTTP {code}: {body}");
+    let slug = repo.slug();
+    let titles = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["search", "issues", "-R", &slug, "--json", "title"];
+        args.extend(extra);
+        let run = inst.gea(&args);
+        run.assert_ok(&format!("gea {}", args.join(" ")));
+        let mut got: Vec<String> = run
+            .json()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["title"].as_str().map(str::to_owned))
+            .collect();
+        got.sort();
+        got
+    };
+    assert_eq!(
+        titles(&["-A", &other.name]),
+        std::slice::from_ref(&theirs),
+        "-A kept someone else's issue"
+    );
+    assert_eq!(titles(&["--since", "1h"]), [needle.clone(), theirs.clone()], "--since 1h");
+    assert!(titles(&["--until", "2000-01-01"]).is_empty(), "--until 2000-01-01 matched");
+
+    // The review filters exist only instance-wide, and -R refuses them before any request.
+    let refused = inst.gea(["search", "prs", "-R", &slug, "--reviewed"]);
+    refused.assert_code(2, "gea search prs -R --reviewed");
+    refused.assert_says("instance-wide");
 }
 
 // --------------------------------------------------------------------------- actions surface
