@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use clap::Args as ClapArgs;
-use gitea_core::config::HostEntry;
+use gitea_core::config::{Grant, HostEntry};
 use gitea_core::error::{Result, TokenSource};
 use gitea_core::types::Scope;
 
@@ -192,8 +192,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             &key,
             &me.login,
             &token.as_str().into(),
-            scopes,
-            Some("pat"),
+            Grant::pat(scopes),
         )?;
 
         setup.hosts.set_active(&key)?;
