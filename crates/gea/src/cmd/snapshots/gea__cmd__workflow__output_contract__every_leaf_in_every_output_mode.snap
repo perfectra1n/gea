@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/workflow.rs
+assertion_line: 1238
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea workflow list
@@ -65,7 +66,7 @@ jobs:
 -> ok
 
 $ gea workflow view ci.yml --yaml --json
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: `--yaml` prints the workflow file, not a JSON document, so there are no --json fields to select; drop --json to see it
 
 $ gea workflow view ci.yml --yaml --jq .
 -> exit 2: this command returns plain text, so --jq has nothing to work on; drop it
@@ -78,7 +79,7 @@ $ gea workflow disable ci.yml
 -> ok
 
 $ gea workflow disable ci.yml --json
--> exit 2: this command has no selectable --json fields. Remove --json.
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
 
 $ gea workflow disable ci.yml --jq .
--> ok
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
