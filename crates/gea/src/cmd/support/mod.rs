@@ -54,6 +54,7 @@ use crate::output::Term;
 pub mod editor;
 pub mod emit;
 pub mod fields;
+pub mod follow_ups;
 pub mod fs;
 pub mod interact;
 pub mod machine;
@@ -198,6 +199,18 @@ pub fn to_value<T: serde::Serialize + ?Sized>(
             body_excerpt: String::new(),
         })
     })
+}
+
+/// Refuse a flag that `-w/--web` cannot carry to the page it opens. `page` names the page and
+/// `carried` what it does take (`the new-issue form with --title and -b only`). Refused rather
+/// than dropped: a page that silently ignored `-l bug` would read as the answer.
+pub fn refuse_uncarried(page: &str, given: &[(&str, bool)]) -> gitea_core::error::Result<()> {
+    match given.iter().find(|(_, given)| *given) {
+        Some((flag, _)) => Err(usage(format!(
+            "-w/--web opens {page}; it cannot carry {flag}, so drop one of them"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// `s` as one POSIX shell word, for a command a hint asks the user to run: as it is when it is

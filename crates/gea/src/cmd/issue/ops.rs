@@ -18,6 +18,8 @@ use gitea_client::query::{
     IssueListIssuesQuery,
 };
 use gitea_client::{Api, fields};
+#[cfg(test)]
+use gitea_core::error::ErrorKind;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
@@ -38,6 +40,7 @@ use super::{
 use super::{lock, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::interact::Needed;
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::targets::Plan;
@@ -68,6 +71,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     if let Cmd::List(a) = &args.command {
         validate_list(a)?;
+    }
+    if let Cmd::Create(a) = &args.command {
+        validate_create(a)?;
     }
 
     crate::runtime::block_on(async move {
@@ -116,23 +122,67 @@ struct Draft {
     assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
-    /// The due date to send, already the end of its day.
+    /// The due date to send, already the instant a create sends for its day.
     #[serde(default)]
     deadline: Option<gitea_core::types::Timestamp>,
     #[serde(default)]
     issue_ref: Option<IssueRef>,
+    /// The project boards to put it on, by title.
+    #[serde(default)]
+    projects: Vec<String>,
+    /// The dependencies to record once it exists.
+    #[serde(default)]
+    blocked_by: Vec<IssueIndex>,
+    #[serde(default)]
+    blocks: Vec<IssueIndex>,
+}
+
+impl Draft {
+    /// The draft `--recover` names, read before anything else so its boards and dependencies
+    /// are checked as the flags' are.
+    fn read(path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
+        serde_json::from_str(&text).map_err(|e| {
+            support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
+        })
+    }
 }
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
         return open_new_issue_page(cx, a);
     }
+    let saved = a.recover.as_deref().map(Draft::read).transpose()?;
     // Found before anything is composed: a typo is refused before the editor opens, and before
-    // the issue exists.
-    let boards = meta::find_boards(&cx.api, cx.repo()?, &a.projects.projects).await?;
-    let links = a.depends.links();
-    meta::check_links(&cx.api, cx.repo()?, &links).await?;
-    let draft = compose(cx, a).await?;
+    // the issue exists. The boards and dependencies are the flags', or else the recovered
+    // draft's, of which one that has gone since is skipped with a warning instead.
+    let boards = match &saved {
+        Some(saved) if a.projects.projects.is_empty() => {
+            meta::find_saved_boards(&cx.api, cx.repo()?, &saved.projects).await?
+        }
+        Some(_) | None => meta::find_boards(&cx.api, cx.repo()?, &a.projects.projects).await?,
+    };
+    let links = match &saved {
+        Some(saved) if a.depends.blocked_by.is_empty() && a.depends.blocks.is_empty() => {
+            let depends = meta::DependsArg {
+                blocked_by: saved.blocked_by.clone(),
+                blocks: saved.blocks.clone(),
+            };
+            depends.validate()?;
+            meta::keep_existing_links(&cx.api, cx.repo()?, depends.links()).await?
+        }
+        Some(_) | None => {
+            a.depends.validate()?;
+            let links = a.depends.links();
+            meta::check_links(&cx.api, cx.repo()?, &links).await?;
+            links
+        }
+    };
+    let mut draft = compose(cx, a, saved).await?;
+    // Kept in the draft, so a create that fails saves them for `--recover` too.
+    draft.projects = boards.iter().map(|b| b.title().to_owned()).collect();
+    (draft.blocked_by, draft.blocks) = meta::link_numbers(&links);
     let body = create_option(cx, &draft).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
@@ -151,50 +201,21 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             return Err(e);
         }
     };
-    finish_create(cx, a, &issue, &boards, &links).await?;
-    emit_issue(cx, &issue, "Created")
-}
-
-/// What `create` writes once the issue exists: its boards and its dependencies. A failure names
-/// the issue and the command that finishes the job, then returns the error.
-async fn finish_create(
-    cx: &Cx,
-    a: &CreateArgs,
-    issue: &Issue,
-    boards: &[meta::Board],
-    links: &[meta::Link],
-) -> Result<()> {
-    let n = issue.number;
-    if let Err(e) = meta::apply_projects(&cx.api, &cx.term, issue, boards, &[]).await {
-        let titles: Vec<String> = a
-            .projects
-            .projects
-            .iter()
-            .map(|t| format!("--add-project {}", support::shell_quote(t)))
-            .collect();
-        support::warn(&format!(
-            "issue #{n} was created, but not put on every board; finish with `gea issue edit {n} \
-             {}`",
-            titles.join(" ")
-        ));
-        return Err(e);
-    }
-    if let Err(e) = meta::write_links(&cx.api, cx.repo()?, &cx.term, n, links).await {
-        let flags: Vec<String> = links
-            .iter()
-            .map(|l| match l.direction {
-                Direction::BlockedBy => format!("--add-blocked-by {}", l.other),
-                Direction::Blocks => format!("--add-blocks {}", l.other),
-            })
-            .collect();
-        support::warn(&format!(
-            "issue #{n} was created, but not every dependency was recorded; finish with `gea \
-             issue edit {n} {}`",
-            flags.join(" ")
-        ));
-        return Err(e);
-    }
-    Ok(())
+    // The issue exists: the steps after it each run, and any that failed are reported together,
+    // with the commands that finish the job, after the issue itself is shown.
+    let mut steps = FollowUps::new(format!("issue #{} was created", issue.number));
+    meta::after_create(
+        &mut steps,
+        &cx.api,
+        cx.repo()?,
+        &cx.term,
+        "issue",
+        &issue,
+        meta::Extras { boards: &boards, links: &links },
+    )
+    .await?;
+    emit_issue(cx, &issue, "Created")?;
+    steps.finish()
 }
 
 /// `--web`: the new-issue page, prefilled with whatever title and body were given.
@@ -209,11 +230,11 @@ fn open_new_issue_page(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
 
 /// The draft the flags describe, layered in order: a recovered draft, then a template, then the
 /// body and title flags, then the editor, then a prompt for a title still missing.
-async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Draft> {
+async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Draft> {
     // `--recover` first, so a template and explicit flags can still override the recovered
     // draft rather than being overridden by it.
-    let mut draft = match &a.recover {
-        Some(path) => recovered(a, path)?,
+    let mut draft = match saved {
+        Some(saved) => recovered(a, saved),
         None => Draft {
             labels: a.label.clone(),
             assignees: a.assignee.clone(),
@@ -256,23 +277,18 @@ async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Draft> {
     Ok(draft)
 }
 
-/// The draft saved at `path` by a failed create, with any label, assignee or milestone flag
+/// The draft a failed create saved, with any label, assignee, milestone, due date or ref flag
 /// given now taking precedence over the saved one.
-fn recovered(a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
-    let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-        support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
-    })?;
-    Ok(Draft {
+fn recovered(a: &CreateArgs, saved: Draft) -> Draft {
+    Draft {
         labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
         deadline: a.deadline.due().or(saved.deadline),
         issue_ref: a.issue_ref.clone().or(saved.issue_ref),
-        title: saved.title,
-        body: saved.body,
-    })
+        // The boards and dependencies are settled before composing; see `create`.
+        ..saved
+    }
 }
 
 /// Fill what the draft lacks from `template`, and add its labels to the draft's.
@@ -411,14 +427,33 @@ fn validate_list(a: &ListArgs) -> Result<()> {
             ("--until", a.until.is_some()),
             ("--kind all", a.kind == IssueKind::All),
         ];
-        if let Some((flag, _)) = carried_nowhere.iter().find(|(_, given)| *given) {
-            return Err(support::usage(format!(
-                "-w/--web opens the issues page with -s, --kind and -S only; it cannot carry \
-                 {flag}, so drop one of them"
-            )));
-        }
+        support::refuse_uncarried("the issues page with -s, --kind and -S only", &carried_nowhere)?;
     }
     Ok(())
+}
+
+/// `create -w` opens the new-issue form with the title and body; anything else would be lost.
+fn validate_create(a: &CreateArgs) -> Result<()> {
+    if !a.web {
+        return Ok(());
+    }
+    support::refuse_uncarried(
+        "the new-issue form with --title and -b/--body only",
+        &[
+            ("-F/--body-file", a.body_file.is_some()),
+            ("-e/--editor", a.editor),
+            ("-a/--assignee", !a.assignee.is_empty()),
+            ("-l/--label", !a.label.is_empty()),
+            ("-m/--milestone", a.milestone.is_some()),
+            ("-T", a.template.is_some()),
+            ("--deadline", a.deadline.deadline.is_some()),
+            ("--ref", a.issue_ref.is_some()),
+            ("-p/--project", !a.projects.projects.is_empty()),
+            ("--blocked-by", !a.depends.blocked_by.is_empty()),
+            ("--blocks", !a.depends.blocks.is_empty()),
+            ("--recover", a.recover.is_some()),
+        ],
+    )
 }
 
 async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
@@ -1955,6 +1990,107 @@ mod tests {
         assert_eq!((draft.deadline, draft.issue_ref), (None, None));
     }
 
+    /// Bug this prevents: `issue create --recover` after a failed create dropping the boards and
+    /// dependencies the first attempt was given, so the recovered issue silently lacks them. The
+    /// draft keeps them; the recovered create looks the boards up and records the dependencies.
+    #[test]
+    fn a_recovered_draft_keeps_its_boards_and_dependencies() {
+        let saved = Draft {
+            title: "t".into(),
+            projects: vec!["Roadmap".into()],
+            blocked_by: vec![IssueIndex::new(7)],
+            ..Draft::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+
+        // The board is looked up before the issue exists; this server has no boards to find.
+        let fake = dependable();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.is_err());
+        let requests = testing::requests(&fake);
+        assert!(requests.iter().any(|r| r.contains("/projects")), "{requests:?}");
+        assert!(writes(&fake).is_empty(), "{requests:?}");
+
+        // Without the board, the dependency is recorded once the issue exists.
+        let saved = Draft { projects: Vec::new(), ..saved };
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let fake = dependable();
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/dependencies".to_owned()]
+        );
+
+        // A flag given now still wins over the draft's.
+        let fake = dependable();
+        let argv = ["issue", "create", "--recover", &path, "--blocks", "7", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert!(!writes(&fake).iter().any(|w| w.ends_with("/dependencies")), "{:?}", writes(&fake));
+    }
+
+    /// Bug this prevents: `issue create --recover` refused outright because a board or an issue
+    /// the draft named has gone since, so the text saved in it cannot be used at all. What is
+    /// gone is skipped with a warning naming it; the rest is created as saved. A board or a
+    /// dependency given as a flag now is still refused when it does not exist.
+    #[test]
+    fn a_recovered_draft_skips_what_no_longer_exists() {
+        let saved = Draft {
+            title: "t".into(),
+            projects: vec!["Gone".into()],
+            blocked_by: vec![IssueIndex::new(8), IssueIndex::new(7)],
+            ..Draft::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let boardless = || {
+            let fake = Arc::into_inner(dependable()).expect("one owner");
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/orgs/o",
+                Canned::json(200, r#"{"username":"o"}"#),
+            );
+            let fake = testing::on(fake, "GET", "/api/v1/orgs/o/projects", testing::one_page("[]"));
+            Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/projects",
+                testing::one_page("[]"),
+            ))
+        };
+
+        let fake = boardless();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        // #8 is gone, so only #7 is recorded; the board is skipped.
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/dependencies".to_owned()]
+        );
+        assert_eq!(
+            testing::body(&fake, "POST", "/api/v1/repos/o/r/issues/1/dependencies")["index"],
+            7
+        );
+
+        for extra in [&["-p", "Gone"][..], &["--blocked-by", "8"][..]] {
+            let fake = boardless();
+            let mut argv = argv.to_vec();
+            argv.extend_from_slice(extra);
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            assert!(result.is_err(), "{extra:?}");
+            assert!(writes(&fake).is_empty(), "{extra:?}");
+        }
+    }
+
     /// Issues 1 and 7 with the dependency routes of 1 answering; 8 is missing.
     fn dependable() -> Arc<FakeTransport> {
         let issue = |n: i64| {
@@ -1978,6 +2114,19 @@ mod tests {
             "POST",
             ISSUES,
             Canned::json(201, r#"{"number":1,"title":"t1","state":"open"}"#),
+        );
+        // #1 blocks #7 already, and waits on nothing.
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/1/dependencies",
+            testing::one_page("[]"),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            testing::one_page(r#"[{"number":7,"title":"t7","state":"open"}]"#),
         );
         let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/dependencies", issue(7));
         let fake = testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/1/dependencies", issue(7));
@@ -2013,6 +2162,127 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/issues/1/blocks"]);
+    }
+
+    /// A dependency already recorded is a note and no write, as is removing one that is not.
+    #[test]
+    fn an_existing_dependency_is_not_written_again() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--add-blocks", "7", "--remove-blocked-by", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
+    /// A number in both directions is refused, and a repeat is written once.
+    #[test]
+    fn both_directions_are_refused_and_repeats_written_once() {
+        for argv in [
+            &["issue", "edit", "1", "--add-blocked-by", "8", "--add-blocks", "8", "-R", "o/r"][..],
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocked-by",
+                "8",
+                "--blocks",
+                "8",
+                "-R",
+                "o/r",
+            ][..],
+        ] {
+            let fake = dependable();
+            let (result, _) = testing::run_captured(argv, fake.clone(), testing::checkout);
+            assert_eq!(result.unwrap_err().exit_code(), 2, "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?}: {:?}", testing::requests(&fake));
+        }
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocked-by",
+                "7",
+                "--blocked-by",
+                "#7",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            ["POST /api/v1/repos/o/r/issues", "POST /api/v1/repos/o/r/issues/1/dependencies"]
+        );
+    }
+
+    /// Bug this prevents: a create whose second step failed stopping there and hinting at steps
+    /// that worked. Every step runs; the failure is exit 1 naming only the step left to do.
+    #[test]
+    fn a_failed_step_after_create_is_partly_done_with_only_its_retry() {
+        let issue = |n: i64| {
+            Canned::json(200, format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#))
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/7", issue(7));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(
+            fake,
+            "POST",
+            ISSUES,
+            Canned::json(201, r#"{"number":1,"title":"x","state":"open"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/dependencies",
+            issue(7),
+        ));
+        let (result, out) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocks",
+                "9",
+                "--blocked-by",
+                "7",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        // The exit code is the failed step's: the server error's 7.
+        assert_eq!(e.exit_code(), 7, "{e:?}");
+        let ErrorKind::PartlyDone { done, retry, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(done, &["record that it is blocked by #7"]);
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["gea issue edit 1 --add-blocks 9"]
+        );
+        assert!(out.starts_with("Created issue #1"), "the issue is still shown: {out}");
     }
 
     /// One number on both sides of a pair, or the issue itself, is refused before any request.

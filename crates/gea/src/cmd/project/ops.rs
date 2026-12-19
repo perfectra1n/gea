@@ -501,11 +501,15 @@ enum Side {
     /// A 404 or 403 reading this side: the projects unit is off, or the boards are not yours to
     /// see. Not an error while the title is found on the other side.
     Unreadable(Error),
+    /// Another user's boards: only that user can put an issue on them, so they are not searched
+    /// and a title there is never picked, before anything is created.
+    Unwritable(String),
 }
 
 impl Side {
     fn of(listing: Result<(Scope, Vec<ProjectRef>)>) -> Result<Self> {
         match listing {
+            Ok((Scope::User { name, .. }, _)) => Ok(Self::Unwritable(name)),
             Ok((scope, boards)) => Ok(Self::Read(scope, boards)),
             Err(e) if is_not_found(&e) || matches!(e.kind(), ErrorKind::Forbidden { .. }) => {
                 Ok(Self::Unreadable(e))
@@ -541,6 +545,9 @@ impl Side {
         match self {
             Self::Read(..) => None,
             Self::Unreadable(e) => Some(format!("{whose} boards could not be read: {e}")),
+            Self::Unwritable(user) => Some(format!(
+                "{whose} boards are {user}'s, and only {user} can put an issue on them"
+            )),
         }
     }
 }
@@ -555,6 +562,10 @@ impl IssueBoards {
         let read_repo = async { Ok((repo.clone(), list(api, &repo, StateFilter::All).await?)) };
         let read_owner = async {
             let owner = Scope::of_owner(api, &slug.owner, &host).await?;
+            // Another user's boards are never written to, so they are not read either.
+            if let Scope::User { .. } = owner {
+                return Ok((owner, Vec::new()));
+            }
             let boards = list(api, &owner, StateFilter::All).await?;
             Ok((owner, boards))
         };
@@ -568,23 +579,9 @@ impl IssueBoards {
     /// which is the way out of two boards with one title.
     pub fn find(&self, title: &str) -> Result<(Scope, ProjectRef)> {
         let slug = &self.slug;
-        match (self.repo.titled(title)?, self.owner.titled(title)?) {
-            (Some((scope, hit, _)), None) | (None, Some((scope, hit, _))) => Ok((scope, hit)),
-            (Some((scope, hit, true)), Some((_, _, false)))
-            | (Some((_, _, false)), Some((scope, hit, true))) => Ok((scope, hit)),
-            (Some((_, here, _)), Some((_, there, _))) => Err(usage(format!(
-                "{title:?} is a board of {slug} (id {}) and of {} (id {}); pass its id instead",
-                here.id, slug.owner, there.id
-            ))),
-            (None, None) => {
-                if let Some(hit) = title
-                    .trim()
-                    .parse::<ProjectId>()
-                    .ok()
-                    .and_then(|id| self.repo.with_id(id).or_else(|| self.owner.with_id(id)))
-                {
-                    return Ok(hit);
-                }
+        match self.lookup(title)? {
+            Some(hit) => Ok(hit),
+            None => {
                 let unread: Vec<String> = [
                     self.repo.unread(&format!("{slug}'s")),
                     self.owner.unread(&format!("{}'s", slug.owner)),
@@ -602,6 +599,26 @@ impl IssueBoards {
                 }
                 Err(not_found(&message))
             }
+        }
+    }
+
+    /// [`IssueBoards::find`], with a title no board has (by title or id) as `None` rather than
+    /// an error; a title on both sides that case does not settle is still refused.
+    pub fn lookup(&self, title: &str) -> Result<Option<(Scope, ProjectRef)>> {
+        let slug = &self.slug;
+        match (self.repo.titled(title)?, self.owner.titled(title)?) {
+            (Some((scope, hit, _)), None) | (None, Some((scope, hit, _))) => Ok(Some((scope, hit))),
+            (Some((scope, hit, true)), Some((_, _, false)))
+            | (Some((_, _, false)), Some((scope, hit, true))) => Ok(Some((scope, hit))),
+            (Some((_, here, _)), Some((_, there, _))) => Err(usage(format!(
+                "{title:?} is a board of {slug} (id {}) and of {} (id {}); pass its id instead",
+                here.id, slug.owner, there.id
+            ))),
+            (None, None) => Ok(title
+                .trim()
+                .parse::<ProjectId>()
+                .ok()
+                .and_then(|id| self.repo.with_id(id).or_else(|| self.owner.with_id(id)))),
         }
     }
 }
