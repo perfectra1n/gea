@@ -39,6 +39,7 @@
 //! accepted, and an **ambiguous** name is refused with the candidates listed — never guessed,
 //! because a matrix build's `build (linux)` and `build (macos)` are both "build".
 
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use gitea_client::{Api, query};
@@ -282,23 +283,31 @@ async fn run_by_number(
     slug: &RepoSlug,
     n: RunNumber,
 ) -> Result<Option<ActionWorkflowRun>> {
-    let mut seen: i64 = 0;
-    for page in 1..=NUMBER_SCAN_PAGES {
-        let q = query::GetWorkflowRunsQuery {
-            page: Some(page),
-            limit: Some(NUMBER_SCAN_PAGE_SIZE),
-            ..Default::default()
-        };
-        let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
-        let got = resp.workflow_runs.len() as i64;
-        let oldest = resp.workflow_runs.iter().map(|r| r.run_number).min();
-        if let Some(run) = resp.workflow_runs.into_iter().find(|r| r.run_number == n.get()) {
-            return Ok(Some(run));
-        }
-        seen += got;
-        if got == 0 || oldest.is_some_and(|o| o < n.get()) || seen >= resp.total_count {
-            return Ok(None);
-        }
+    let mut found = None;
+    let walked = support::envelope(
+        Some(NUMBER_SCAN_PAGES),
+        async |page| {
+            let q = query::GetWorkflowRunsQuery {
+                page: Some(page),
+                limit: Some(NUMBER_SCAN_PAGE_SIZE),
+                ..Default::default()
+            };
+            let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
+            Ok((resp.workflow_runs, resp.total_count))
+        },
+        |runs| {
+            let oldest = runs.iter().map(|r| r.run_number).min();
+            found = runs.into_iter().find(|r| r.run_number == n.get());
+            if found.is_some() || oldest.is_some_and(|o| o < n.get()) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await?;
+    if walked != support::Walked::Capped {
+        return Ok(found);
     }
     Err(support::usage(format!(
         "run #{n} is not among the newest {} runs of {slug}, and finding a run number means \
