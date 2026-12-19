@@ -260,14 +260,14 @@ impl SaveArgs {
         // A `-D` that exists as something else, or that runs through a file, can never be
         // written into: refused while the destination is worked out, before any file is
         // downloaded, rather than when the first one arrives. Missing is fine: it is made then.
+        let not_a_dir = || support::usage(format!("-D/--dir {} is not a directory", dir.display()));
         match std::fs::metadata(&dir) {
             Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(not_a_dir()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) | Err(_) => {
-                return Err(support::usage(format!(
-                    "-D/--dir {} is not a directory",
-                    dir.display()
-                )));
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Err(not_a_dir()),
+            Err(e) => {
+                return Err(support::usage(format!("cannot use -D/--dir {}: {e}", dir.display())));
             }
         }
         let base = Path::new(name).file_name().ok_or_else(|| {
@@ -664,10 +664,14 @@ mod tests {
         let save = SaveArgs { dir: Some(file), ..SaveArgs::default() };
         let e = save.destination("x.tgz").unwrap_err();
         assert!(e.to_string().contains("not a directory"), "{e}");
-        // A path through a file is refused too, not left for the first write to fail on.
-        let through =
-            SaveArgs { dir: Some(dir.path().join("out").join("sub")), ..SaveArgs::default() };
-        assert!(through.destination("x.tgz").is_err());
+        // A path through a file is refused too, not left for the first write to fail on. Unix
+        // only: Windows reports such a path as not found.
+        if cfg!(unix) {
+            let through =
+                SaveArgs { dir: Some(dir.path().join("out").join("sub")), ..SaveArgs::default() };
+            let e = through.destination("x.tgz").unwrap_err();
+            assert!(e.to_string().contains("not a directory"), "{e}");
+        }
     }
 
     #[test]
