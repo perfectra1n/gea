@@ -15,7 +15,7 @@
 //! # The runner routes page, though the specification says they do not
 //!
 //! Gitea reads `page` and `limit` on every runner listing, and its specification declares
-//! neither, so the listing request is built here (see [`Runners::list`]) and walked to the end.
+//! neither, so the listing request is built by hand (`run::list_runners`) and walked to the end.
 
 use std::fmt;
 use std::str::FromStr;
@@ -203,7 +203,8 @@ pub(crate) struct Runners<'a> {
 }
 
 impl Runners<'_> {
-    /// The runners at the scope that `judge` keeps, through `window`, every page walked.
+    /// The runners at the scope that `judge` keeps, through `window`: every page, as
+    /// [`crate::cmd::run::list_runners`] walks them.
     pub(crate) async fn list(
         &self,
         disabled: bool,
