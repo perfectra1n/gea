@@ -441,7 +441,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     for path in &a.assets {
         transfer::check_readable(path)?;
     }
-    let names = upload_names(&a.assets, None, &a.tag, &cx.repo_args()?)?;
+    let names = upload_names(&a.assets, None, &a.tag, &cx.repo_args()?, true)?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
@@ -494,11 +494,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
                 support::preview_write(
                     &cx.api,
                     Method::POST,
-                    &format!(
-                        "/repos/{}/{}/releases/<new release>/assets?name={name}",
-                        cx.owner()?,
-                        cx.name()?
-                    ),
+                    &format!("/repos/{}/{}/releases/<new release>/assets", cx.owner()?, cx.name()?),
                     WithheldBody::Described(format!("{name} ({size}) from {}", path.display())),
                 );
             }
@@ -941,7 +937,7 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         transfer::check_readable(path)?;
     }
     let rename = a.name.as_ref().map(AttachmentName::as_str);
-    let names = upload_names(&a.assets, rename, &a.target.tag, &cx.repo_args()?)?;
+    let names = upload_names(&a.assets, rename, &a.target.tag, &cx.repo_args()?, false)?;
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     // Every name is checked against the release before the first upload, so a refusal (exit 2)
     // still means nothing was sent.
@@ -969,22 +965,24 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
 /// The asset name each file uploads as (`rename`, else its basename), refusing two files that
 /// would upload as one name: two assets of one name are served at random. Checked before
 /// anything is sent; the refusal's command uploads to release `tag` (`repo_args` its
-/// repository).
+/// repository), which `creating` it does not exist yet.
 fn upload_names(
     paths: &[PathBuf],
     rename: Option<&str>,
     tag: &str,
     repo_args: &str,
+    creating: bool,
 ) -> Result<Vec<String>> {
     let names =
         paths.iter().map(|path| transfer::upload_name(path, rename)).collect::<Result<Vec<_>>>()?;
     for (i, name) in names.iter().enumerate() {
         if let Some(j) = names[..i].iter().position(|earlier| same_asset_name(earlier, name)) {
             return Err(support::usage(format!(
-                "{} and {} would both be uploaded as {name:?}; upload one of them on its own \
+                "{} and {} would both be uploaded as {name:?}; {}upload one of them on its own \
                  under another name with `gea release upload {} {} --name <NEW>{repo_args}`",
                 paths[j].display(),
                 paths[i].display(),
+                if creating { "create the release without one of them, then " } else { "" },
                 shell_word(tag),
                 shell_word(&paths[i].display().to_string())
             )));
@@ -1026,7 +1024,7 @@ async fn upload_all(
     let mut uploaded = Vec::new();
     let mut withheld = None;
     for (path, name) in paths.iter().zip(names) {
-        match upload_one(cx, release, path, name, clobber, existing).await {
+        match upload_one(cx, release, path, name, clobber, existing, names).await {
             Ok(asset) => uploaded.push(asset),
             Err(e) if gitea_core::dry_run::withheld(&e) => {
                 withheld.get_or_insert(e);
@@ -1047,6 +1045,7 @@ async fn upload_one(
     name: &str,
     clobber: bool,
     existing: &[Attachment],
+    run: &[String],
 ) -> Result<Attachment> {
     let olds: Vec<&Attachment> =
         existing.iter().filter(|a| same_asset_name(&a.name, name)).collect();
@@ -1056,7 +1055,7 @@ async fn upload_one(
     if !clobber {
         return Err(asset_taken(name, path));
     }
-    replace(cx, release, path, name, &olds, existing).await
+    replace(cx, release, path, name, &olds, existing, run).await
 }
 
 /// `--clobber`: `path` takes the place of `olds` (every asset of that name; Gitea accepts twins)
@@ -1074,19 +1073,35 @@ async fn replace(
     name: &str,
     olds: &[&Attachment],
     existing: &[Attachment],
+    run: &[String],
 ) -> Result<Attachment> {
-    let temp = temporary_name(name, existing);
+    let temp = temporary_name(name, existing, run);
+    let tag = shell_word(&release.tag_name);
+    let repo_args = cx.repo_args()?;
+    let (owner, repo) = (cx.owner()?, cx.name()?);
     // `Err` only for a dry run's withheld upload, which goes on to preview the rest.
     let new = match send(cx, release.id, path, &temp).await {
         Ok(new) => Ok(new),
         Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
+        Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded { .. }) => {
+            // Both files must fit at once for the order that never loses the old one; say so,
+            // and how to replace it at the price of that guarantee.
+            let hint = format!(
+                "--clobber uploads the new file before deleting the old one, so the old one is \
+                 never lost, and both must fit the quota at once. To replace it anyway, delete \
+                 the old one first with `gea release delete-asset {tag} {} --yes{repo_args}`, \
+                 then upload with `gea release upload {tag} {}{repo_args}`",
+                olds.iter().map(|o| shell_word(&o.name)).collect::<Vec<_>>().join(" "),
+                shell_word(&path.display().to_string())
+            );
+            return Err(e.with_hint(hint));
+        }
         Err(e) => return Err(e),
     };
-    let tag = release.tag_name.as_str();
-    let rename_command =
-        hint_command(cx, "release edit-asset", &[tag, &temp])?.flag_value("--name", name);
+    let rename_command = hint_command(cx, "release edit-asset", &[&release.tag_name, &temp])?
+        .flag_value("--name", name);
     let mut done = vec![format!("upload {} as {temp}", path.display())];
-    for old in olds {
+    for (i, old) in olds.iter().enumerate() {
         let deleted = cx
             .api
             .repo()
@@ -1103,10 +1118,18 @@ async fn replace(
                         format!("delete the old {} (asset {})", old.name, old.id),
                         StepFailure::from(&e),
                     )],
-                    retry: vec![
-                        hint_command(cx, "release delete-asset", &[tag, &old.name])?.into(),
-                        rename_command.into(),
-                    ],
+                    // Every old asset not yet deleted, by id: twins share a name, and a name
+                    // would find only one of them.
+                    retry: olds[i..]
+                        .iter()
+                        .map(|left| {
+                            let (release, asset) = (release.id.to_string(), left.id.to_string());
+                            let operands = [owner, repo, release.as_str(), asset.as_str()];
+                            let words = "raw repo delete-release-attachment";
+                            command_with(words, &operands, Some(cx.host()), None).into()
+                        })
+                        .chain([rename_command.into()])
+                        .collect(),
                 }));
             }
         }
@@ -1155,15 +1178,21 @@ fn hint_command(cx: &Cx, words: &str, operands: &[&str]) -> Result<Command> {
     Ok(command_with(words, operands, Some(cx.host()), Some(cx.repo()?)))
 }
 
-/// A name for the new asset while the old one of `name` still exists: `name.gea-replacing`,
-/// numbered when even that is taken.
-fn temporary_name(name: &str, existing: &[Attachment]) -> String {
-    let taken = |candidate: &str| existing.iter().any(|a| same_asset_name(&a.name, candidate));
-    let base = format!("{name}.gea-replacing");
+/// A name for the new asset while the old one of `name` still exists: `gea-replacing-<name>`,
+/// numbered when even that is taken on the release or by a file of this run (`run`).
+///
+/// A prefix, never a suffix: Gitea checks an upload's extension against the instance's allowed
+/// attachment types, and `name.gea-replacing` would be refused where `name` is allowed.
+fn temporary_name(name: &str, existing: &[Attachment], run: &[String]) -> String {
+    let taken = |candidate: &str| {
+        existing.iter().any(|a| same_asset_name(&a.name, candidate))
+            || run.iter().any(|other| same_asset_name(other, candidate))
+    };
+    let first = format!("gea-replacing-{name}");
     (1..)
-        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+        .map(|n| if n == 1 { first.clone() } else { format!("gea-replacing-{n}-{name}") })
         .find(|candidate| !taken(candidate))
-        .unwrap_or(base)
+        .unwrap_or(first)
 }
 
 /// Upload `path` as `name` to `release`, streaming it from disk, with a progress bar on a
@@ -1498,7 +1527,7 @@ mod tests {
                     ASSETS,
                     Canned::json(
                         201,
-                        r#"{"id": 20, "name": "checksums.txt.gea-replacing", "size": 8}"#,
+                        r#"{"id": 20, "name": "gea-replacing-checksums.txt", "size": 8}"#,
                     ),
                 )
                 .on(
@@ -1524,9 +1553,84 @@ mod tests {
             [format!("POST {ASSETS}"), format!("DELETE {ASSETS}/12"), format!("PATCH {ASSETS}/20"),]
         );
         let post = &fake.calls_to(&method!("POST"), ASSETS)[0];
-        assert_eq!(post.query_param("name"), Some("checksums.txt.gea-replacing"));
+        assert_eq!(post.query_param("name"), Some("gea-replacing-checksums.txt"));
         let patch = fake.calls_to(&method!("PATCH"), &format!("{ASSETS}/20"));
         assert_eq!(patch[0].body_str(), r#"{"name":"checksums.txt"}"#);
+    }
+
+    /// Bug this prevents: the temporary name changing the file's extension, which an instance
+    /// limiting release attachment types refuses, so `--clobber` could never succeed there; and
+    /// a temporary name another file of the same run is about to take.
+    #[test]
+    fn a_temporary_name_keeps_the_extension_and_is_free() {
+        assert_eq!(temporary_name("gea.tar.gz", &[], &[]), "gea-replacing-gea.tar.gz");
+        let taken = [attachment_named("gea-replacing-a.tgz")];
+        assert_eq!(temporary_name("a.tgz", &taken, &[]), "gea-replacing-2-a.tgz");
+        let run = ["gea-replacing-a.tgz".to_owned()];
+        assert_eq!(temporary_name("a.tgz", &[], &run), "gea-replacing-2-a.tgz");
+    }
+
+    fn attachment_named(name: &str) -> Attachment {
+        serde_json::from_value(serde_json::json!({"id": 1, "name": name})).unwrap()
+    }
+
+    /// A quota too small for both files at once: the old asset is kept, and the error says why
+    /// and how to replace it anyway.
+    #[tokio::test]
+    async fn a_clobber_over_quota_keeps_the_old_asset_and_says_how_to_replace_it() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::json(413, r#"{"message":"quota exceeded"}"#),
+        ));
+        let e = clobber_checksums(fake).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("both must fit"), "{hint}");
+        assert!(
+            hint.contains("gea release delete-asset v1.0.0 checksums.txt --yes --host git.example.org -R perf3ct/gea"),
+            "{hint}"
+        );
+    }
+
+    /// Bug this prevents: a failed delete of one old asset retrying only that one, so a twin
+    /// still clashed with the rename; every old asset left is deleted by id.
+    #[tokio::test]
+    async fn a_failed_delete_while_clobbering_retries_every_old_asset_by_id() {
+        let release = RELEASE.replace(
+            r#"{"id": 12, "name": "checksums.txt""#,
+            r#"{"id": 13, "name": "CHECKSUMS.TXT", "size": 1}, {"id": 12, "name": "checksums.txt""#,
+        );
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    Canned::json(200, release),
+                )
+                .on(
+                    method!("POST"),
+                    ASSETS,
+                    Canned::json(201, r#"{"id": 20, "name": "gea-replacing-checksums.txt"}"#),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/13",
+                    Canned::json(500, r#"{"message":"boom"}"#),
+                ),
+        );
+        let e = clobber_checksums(fake).await.unwrap_err();
+        let ErrorKind::PartlyDone { retry, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            retry,
+            [
+                "gea raw repo delete-release-attachment perf3ct gea 3 13 --host git.example.org",
+                "gea raw repo delete-release-attachment perf3ct gea 3 12 --host git.example.org",
+                "gea release edit-asset v1.0.0 gea-replacing-checksums.txt --host git.example.org \
+                 -R perf3ct/gea --name checksums.txt",
+            ]
+        );
     }
 
     /// A failed upload under `--clobber` leaves the old asset in place: nothing was deleted.
@@ -1553,7 +1657,7 @@ mod tests {
                     ASSETS,
                     Canned::json(
                         201,
-                        r#"{"id": 20, "name": "checksums.txt.gea-replacing", "size": 8}"#,
+                        r#"{"id": 20, "name": "gea-replacing-checksums.txt", "size": 8}"#,
                     ),
                 )
                 .on(
@@ -1571,12 +1675,12 @@ mod tests {
         let ErrorKind::PartlyDone { what, failed, retry, .. } = e.kind() else {
             panic!("expected PartlyDone, got {:?}", e.kind());
         };
-        assert!(what.contains("checksums.txt.gea-replacing"), "{what}");
-        assert_eq!(failed[0].0, "rename checksums.txt.gea-replacing to checksums.txt");
+        assert!(what.contains("gea-replacing-checksums.txt"), "{what}");
+        assert_eq!(failed[0].0, "rename gea-replacing-checksums.txt to checksums.txt");
         let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
         assert_eq!(
             retry,
-            ["gea release edit-asset v1.0.0 checksums.txt.gea-replacing --host git.example.org \
+            ["gea release edit-asset v1.0.0 gea-replacing-checksums.txt --host git.example.org \
               -R perf3ct/gea --name checksums.txt"]
         );
     }
@@ -1614,9 +1718,9 @@ mod tests {
         assert_eq!(entries.len(), 2, "the release and its one upload: {entries:?}");
         let Withheld::Request(upload) = &entries[1] else { panic!("{entries:?}") };
         assert_eq!(upload.method.as_str(), "POST");
-        assert!(upload.url.contains("/releases/<new release>/assets?name=a.tgz"), "{}", upload.url);
+        assert!(upload.url.ends_with("/releases/<new release>/assets"), "{}", upload.url);
         let WithheldBody::Described(text) = &upload.body else { panic!("{:?}", upload.body) };
-        assert!(text.contains("2.0 KiB"), "{text}");
+        assert!(text.starts_with("a.tgz (2.0 KiB)"), "{text}");
     }
 
     /// The commands a release error suggests reach this repository wherever they are pasted.
@@ -2031,6 +2135,31 @@ mod tests {
         let e = upload(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing was sent");
+    }
+
+    /// `create` with two files of one name advises creating without one and uploading it
+    /// after, not an upload to a release that does not exist yet.
+    #[tokio::test]
+    async fn create_with_two_files_of_one_name_advises_uploading_one_after() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["linux", "mac"]
+            .iter()
+            .map(|sub| {
+                std::fs::create_dir(dir.path().join(sub)).unwrap();
+                let path = dir.path().join(sub).join("app.tgz");
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let mut args = create_args("v9.0.0");
+        args.assets = paths;
+        let e = create(&mut cx, &args).await.unwrap_err().to_string();
+        assert!(e.contains("create the release without one of them"), "{e}");
+        assert!(fake.calls().is_empty(), "nothing was sent");
     }
 
     /// Bug this prevents: `upload v1 linux/app.tgz mac/app.tgz` making two assets of one name,
