@@ -98,9 +98,10 @@ pub const CREDENTIALS_NEED_A_URL: &str = "an `@` is in no owner, name or host; o
 /// inside a clone (host comes from context) and outside one (host comes from config).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
-    /// `host[:port]` as typed, without the scheme or any credentials, and unread (not
+    /// `host[:port][/subpath]` as typed, without the scheme or any credentials, and unread (not
     /// case-folded, not IDNA-mapped): a host is looked up as typed, so exactly a saved name
-    /// selects that entry, as `--host` does.
+    /// selects that entry, as `--host` does. A subpath install's prefix, everything between the
+    /// authority and `owner/name`, is part of it: it is which instance the value names.
     pub host: Option<String>,
     pub slug: RepoSlug,
 }
@@ -149,10 +150,15 @@ impl FromStr for RepoRef {
         let path: Vec<&str> = site.path().trim_end_matches('/').split('/').skip(1).collect();
         match path.as_slice() {
             // The last two segments are owner/name. Anything between the host and them is a
-            // subpath install (Gitea's ROOT_URL may carry a path prefix) and is not part of the
-            // slug.
-            [.., owner, name] if !owner.is_empty() => Ok(Self {
-                host: Some(site.typed_authority().to_owned()),
+            // subpath install (Gitea's ROOT_URL may carry a path prefix): part of the host, not
+            // of the slug.
+            [prefix @ .., owner, name] if !owner.is_empty() => Ok(Self {
+                host: Some(
+                    std::iter::once(site.typed_authority())
+                        .chain(prefix.iter().copied().filter(|s| !s.is_empty()))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                ),
                 slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
             }),
             _ => Err(err("expected owner/name or host/owner/name")),
@@ -187,9 +193,13 @@ mod tests {
 
     #[test]
     fn subpath_install() {
-        // Gitea may be mounted under a path prefix; the prefix is not part of the slug.
-        let r: RepoRef = "https://example.org/gitea/perf3ct/gea".parse().unwrap();
-        assert_eq!(r.host.as_deref(), Some("example.org"));
+        // Gitea may be mounted under a path prefix; the prefix is part of the host, which names
+        // the instance, and not of the slug.
+        let r: RepoRef = "https://Example.org:3000/Gitea/perf3ct/gea".parse().unwrap();
+        assert_eq!(r.host.as_deref(), Some("Example.org:3000/Gitea"));
+        assert_eq!(r.slug.to_string(), "perf3ct/gea");
+        let r: RepoRef = "example.org/a/b/perf3ct/gea.git/".parse().unwrap();
+        assert_eq!(r.host.as_deref(), Some("example.org/a/b"));
         assert_eq!(r.slug.to_string(), "perf3ct/gea");
     }
 
@@ -209,13 +219,13 @@ mod tests {
     /// included — masked, asking for percent-encoding.
     #[test]
     fn a_password_with_any_special_character_is_never_kept() {
-        for typed in [
-            "https://u:P@ssW0rdQ@git.example.org/o/r",
-            "//u:Kx3v:Lm8Ty@git.example.org/o/r",
-            "https://TOKEN@git.example.org/sub/o/r.git",
+        for (typed, host) in [
+            ("https://u:P@ssW0rdQ@git.example.org/o/r", "git.example.org"),
+            ("//u:Kx3v:Lm8Ty@git.example.org/o/r", "git.example.org"),
+            ("https://TOKEN@git.example.org/sub/o/r.git", "git.example.org/sub"),
         ] {
             let r: RepoRef = typed.parse().unwrap_or_else(|e| panic!("{typed}: {e}"));
-            assert_eq!(r.host.as_deref(), Some("git.example.org"), "{typed}");
+            assert_eq!(r.host.as_deref(), Some(host), "{typed}");
             assert_eq!(r.slug.to_string(), "o/r", "{typed}");
         }
         for (typed, fragments) in [

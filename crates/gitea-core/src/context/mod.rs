@@ -829,6 +829,31 @@ mod tests {
         assert_eq!(ctx.slug.to_string(), "me/proj");
     }
 
+    /// Bug this prevents: `-R` or `$GEA_REPO` naming a repository on a subpath install by its
+    /// URL (`https://example.org/gitea/o/r`) looked up on `example.org`, which is not saved, so
+    /// the saved `example.org/gitea` was never found. The prefix is part of the host.
+    #[test]
+    fn a_subpath_install_resolves_through_the_repo_flag_and_variable() {
+        let hosts = hosts_with(&["https://example.org/gitea", "example.org"]);
+        let outside = FakeGit::not_a_repo();
+        for typed in ["https://example.org/gitea/them/proj", "example.org/gitea/them/proj.git"] {
+            let r: RepoRef = typed.parse().unwrap();
+            let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+            let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).expect(typed);
+            assert_eq!(
+                (ctx.host.as_str(), ctx.slug.to_string().as_str()),
+                ("example.org/gitea", "them/proj")
+            );
+            let env = MapEnv::new().with("GEA_REPO", typed);
+            let ctx = resolve(&outside, &hosts, &env, ResolveOptions::default()).expect(typed);
+            assert_eq!(ctx.host.as_str(), "example.org/gitea", "{typed}");
+        }
+        let r: RepoRef = "https://example.org/them/proj".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&r), ..ResolveOptions::default() };
+        let ctx = resolve(&outside, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "example.org", "a root install is its own host");
+    }
+
     #[test]
     fn explicit_login_that_does_not_exist_is_a_usage_error() {
         let git = FakeGit::repo().with_remote("origin", "https://git.example.org/me/proj.git");
