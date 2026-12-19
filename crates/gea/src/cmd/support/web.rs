@@ -76,6 +76,7 @@ impl WebUrl {
         self
     }
 
+    /// The address, for printing or handing to a browser.
     pub fn as_str(&self) -> &str {
         &self.0
     }
