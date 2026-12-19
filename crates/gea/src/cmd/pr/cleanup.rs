@@ -1,0 +1,329 @@
+//! Tidying up after a pull request: its local branch, its head branch on the server, the base
+//! branch you end up on, and a fork's remote nothing uses any more.
+//!
+//! One implementation, three callers: `pr merge -d` and `pr close -d` (best effort: what they
+//! were asked for already happened, so a branch that cannot be tidied is a note), and `pr clean`
+//! (where tidying is the whole job, so a refusal is an error).
+//!
+//! The rule that matters is in [`prune`]: a local branch is deleted only when everything on it
+//! reached the server, that is when its tip is the pull request's head commit or an ancestor of
+//! it. A squash or rebase merge leaves the branch "unmerged" as far as git can tell, which is why
+//! the check is against the head commit and why the delete is forced once it passes.
+
+use gitea_client::Api;
+use gitea_core::Result;
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
+use gitea_core::types::RepoSlug;
+use gitea_model::PullRequest;
+
+use super::common;
+use crate::cmd::support;
+use crate::output::Term;
+
+/// How the local branch is identified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Match {
+    /// The branch whose tip is the pull request's head commit, whatever it is called; failing
+    /// that, the branch named after the head.
+    HeadSha,
+    /// The branch named after the head, and only for a head in the base repository (`merge -d`).
+    Name,
+}
+
+/// What [`prune`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pruned {
+    /// The branch is gone; `switched_to` is the base branch when it had to leave the branch first.
+    Deleted { branch: String, switched_to: Option<String> },
+    /// The branch is still there, and why.
+    Kept { branch: String, why: KeptBecause },
+    /// No local branch belongs to this pull request.
+    NothingLocal,
+}
+
+/// Why [`prune`] left a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptBecause {
+    /// It has commits the pull request does not.
+    Unpushed,
+    /// The pull request's head commit could not be had to compare it with.
+    HeadUnavailable,
+    /// It is checked out, and switching to the base branch failed.
+    OnIt,
+    /// git refused the delete.
+    Refused,
+}
+
+/// The local branch the pull request's head would have under `by`, if one exists.
+fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<String> {
+    let pr = &found.pr;
+    let head = pr.head.as_ref()?;
+    if by == Match::HeadSha && !head.sha.is_empty() {
+        let branches = git.local_branches().unwrap_or_default();
+        // The current branch first, so a renamed branch you are on wins over a stray copy.
+        let current = git.current_branch().ok().flatten();
+        let mut hits: Vec<_> = branches.iter().filter(|b| b.tip == head.sha).collect();
+        hits.sort_by_key(|b| Some(&b.name) != current.as_ref());
+        if let Some(hit) = hits.first() {
+            return Some(hit.name.clone());
+        }
+    }
+    // Only a head branch in this repository has a local namesake worth pruning by name. For a
+    // fork's pull request (or AGit's, which has no branch), a local branch of the same name —
+    // `main`, say — is somebody else's work that merely shares the name.
+    if !common::head_in_repo(&found.slug, pr) {
+        return None;
+    }
+    let branch = head.r#ref.as_str();
+    git.rev_exists(&format!("refs/heads/{branch}")).unwrap_or(false).then(|| branch.to_owned())
+}
+
+/// Delete the pull request's local branch if everything on it reached the server.
+///
+/// The head commit is fetched from `remote` (as `refs/pull/<n>/head`) when this clone does not
+/// have it. A branch that is checked out is left for the base branch first. Nothing is switched or
+/// deleted when the branch is kept.
+pub fn prune(git: &dyn GitCtx, found: &common::Found, remote: Option<&str>, by: Match) -> Pruned {
+    let pr = &found.pr;
+    let Some(branch) = find_local(git, found, by) else { return Pruned::NothingLocal };
+    let Some(head) = pr.head.as_ref() else { return Pruned::NothingLocal };
+    let kept = |why| Pruned::Kept { branch: branch.clone(), why };
+    // Not a clone of this repository at all (no remote points at it) and without the head
+    // commit: there is nothing to compare against, and the same-named branch here is most likely
+    // unrelated.
+    if remote.is_none() && !head_commit_available(git, pr, None) {
+        return Pruned::NothingLocal;
+    }
+    if !head_commit_available(git, pr, remote) {
+        return kept(KeptBecause::HeadUnavailable);
+    }
+    if !git.is_ancestor(&format!("refs/heads/{branch}"), &head.sha).unwrap_or(false) {
+        return kept(KeptBecause::Unpushed);
+    }
+    let mut switched_to = None;
+    if git.current_branch().ok().flatten().as_deref() == Some(branch.as_str()) {
+        // git refuses to delete the branch you are on, and the base branch is where the user
+        // wants to be once the pull request is done anyway.
+        let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
+        if base.is_empty() || !git.try_checkout(&Checkout::Rev(base.clone())).unwrap_or(false) {
+            return kept(KeptBecause::OnIt);
+        }
+        switched_to = Some(base);
+    }
+    if git.delete_branch(&branch, true).unwrap_or(false) {
+        Pruned::Deleted { branch, switched_to }
+    } else {
+        kept(KeptBecause::Refused)
+    }
+}
+
+/// [`prune`] by name, said the way `pr merge -d` says it: notes and warnings, never a failure,
+/// because the merge it follows succeeded.
+pub fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Option<&str>) {
+    match prune(git, found, remote, Match::Name) {
+        Pruned::Deleted { branch, switched_to } => {
+            if let Some(base) = switched_to {
+                support::note(term, &format!("switched to {base}"));
+            }
+            support::note(term, &format!("deleted local branch {branch}"));
+        }
+        Pruned::Kept { branch, why: KeptBecause::HeadUnavailable } => support::warn(&format!(
+            "warning: kept local branch {branch}: could not fetch the pull request's head commit \
+             to check it against; delete it with `git branch -D {branch}` if nothing on it is \
+             unpushed"
+        )),
+        Pruned::Kept { branch, why: KeptBecause::Unpushed } => support::warn(&format!(
+            "warning: kept local branch {branch}: it has commits that are not in the merged pull \
+             request; delete it with `git branch -D {branch}` once they are safe"
+        )),
+        Pruned::Kept { branch, why: KeptBecause::OnIt } => support::note(
+            term,
+            &format!("you are on {branch}, which was merged; switch away to delete it locally"),
+        ),
+        Pruned::Kept { why: KeptBecause::Refused, .. } | Pruned::NothingLocal => {}
+    }
+}
+
+/// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
+/// it is not. `<sha>^{commit}` rather than the bare id, because `rev-parse --verify` accepts any
+/// well-formed full id without looking for the object.
+pub fn head_commit_available(git: &dyn GitCtx, pr: &PullRequest, remote: Option<&str>) -> bool {
+    let Some(sha) = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let present = || git.rev_exists(&format!("{sha}^{{commit}}")).unwrap_or(false);
+    if present() {
+        return true;
+    }
+    let Some(remote) = remote else { return false };
+    let pull_ref = format!("refs/pull/{}/head", pr.number.get());
+    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref).quiet()).is_ok() && present()
+}
+
+/// What [`delete_remote_head`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteHead {
+    /// The head branch was deleted on the server.
+    Deleted(String),
+    /// The server had no such branch any more (Gitea's own `-d`, or somebody else).
+    AlreadyGone(String),
+    /// The head branch is in another repository: a fork's, not ours to delete.
+    NotOurs,
+    /// An AGit pull request has no head branch at all.
+    Agit,
+}
+
+/// Delete the pull request's head branch on the server, when it is in the base repository.
+pub async fn delete_remote_head(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> Result<RemoteHead> {
+    if common::is_agit(pr) {
+        return Ok(RemoteHead::Agit);
+    }
+    let Some(head) = pr.head.as_ref() else { return Ok(RemoteHead::NotOurs) };
+    if !common::head_in_repo(slug, pr) {
+        return Ok(RemoteHead::NotOurs);
+    }
+    let branch = head.r#ref.clone();
+    match api.repo().delete_branch(&slug.owner, &slug.name, &branch).await {
+        Ok(()) => Ok(RemoteHead::Deleted(branch)),
+        Err(e) if support::resolve::is_missing(&e) => Ok(RemoteHead::AlreadyGone(branch)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Say what [`delete_remote_head`] did, on stderr.
+pub fn note_remote_head(term: &Term, done: &RemoteHead) {
+    let said = match done {
+        RemoteHead::Deleted(branch) => format!("deleted branch {branch}"),
+        RemoteHead::AlreadyGone(branch) => format!("branch {branch} was already deleted"),
+        RemoteHead::NotOurs => {
+            "the head branch is in another repository, so it was left alone".to_owned()
+        }
+        RemoteHead::Agit => {
+            "no head branch to delete: this pull request arrived over AGit".to_owned()
+        }
+    };
+    support::note(term, &said);
+}
+
+/// After switching to `base`, bring it up to date with `remote` (`fetch`, then
+/// `merge --ff-only`). `false` when either step did not work; the caller says so.
+pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> bool {
+    let fetched =
+        git.fetch(&FetchSpec::new(remote).with_refspec(format!("refs/heads/{base}")).quiet());
+    fetched.is_ok() && git.merge_ff_only(&format!("{remote}/{base}")).unwrap_or(false)
+}
+
+/// Remove `fork_remote` (the remote naming the pull request's fork) when no local branch tracks
+/// it any more. Never `origin`, and never `base_remote`, the remote of the base repository.
+/// Answers the remote it removed.
+pub fn drop_unused_fork_remote(
+    git: &dyn GitCtx,
+    fork_remote: &str,
+    base_remote: Option<&str>,
+) -> Option<String> {
+    if fork_remote == "origin" || Some(fork_remote) == base_remote {
+        return None;
+    }
+    let branches = git.local_branches().ok()?;
+    if branches.iter().any(|b| b.remote.as_deref() == Some(fork_remote)) {
+        return None;
+    }
+    git.succeeds(&["remote", "remove", fork_remote])
+        .unwrap_or(false)
+        .then(|| fork_remote.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use gitea_core::context::git::FakeGit;
+    use gitea_core::types::ids::IssueIndex;
+    use gitea_model::{PrBranchInfo, Repository};
+
+    use super::*;
+
+    const HEAD: &str = "abc0000000000000000000000000000000000000";
+
+    fn found(head_repo: &str) -> common::Found {
+        let repo = |full: &str| Repository { full_name: full.to_owned(), ..Repository::default() };
+        common::Found {
+            slug: RepoSlug::new("them", "proj"),
+            pr: PullRequest {
+                number: IssueIndex::new(7),
+                merged: true,
+                head: Some(PrBranchInfo {
+                    r#ref: "topic".to_owned(),
+                    sha: HEAD.to_owned(),
+                    repo: Some(repo(head_repo)),
+                    ..PrBranchInfo::default()
+                }),
+                base: Some(PrBranchInfo { r#ref: "main".to_owned(), ..PrBranchInfo::default() }),
+                ..PullRequest::default()
+            },
+        }
+    }
+
+    fn with_head(git: FakeGit) -> FakeGit {
+        git.with_rev(&format!("{HEAD}^{{commit}}"))
+    }
+
+    #[test]
+    fn by_head_sha_a_renamed_branch_is_found_and_deleted() {
+        let git = with_head(FakeGit::repo())
+            .with_local_branch("my-review", HEAD, None)
+            .with_ancestor("refs/heads/my-review", HEAD);
+        let pruned = prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha);
+        assert_eq!(pruned, Pruned::Deleted { branch: "my-review".to_owned(), switched_to: None });
+        assert_eq!(
+            prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha),
+            Pruned::NothingLocal
+        );
+    }
+
+    #[test]
+    fn by_name_a_forks_namesake_is_not_ours() {
+        let git = with_head(FakeGit::repo()).with_rev("refs/heads/topic");
+        assert_eq!(
+            prune(&git, &found("alice/proj"), Some("origin"), Match::Name),
+            Pruned::NothingLocal
+        );
+    }
+
+    #[test]
+    fn unpushed_commits_keep_the_branch() {
+        let git = with_head(FakeGit::repo()).with_rev("refs/heads/topic");
+        assert_eq!(
+            prune(&git, &found("them/proj"), Some("origin"), Match::Name),
+            Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Unpushed }
+        );
+        assert!(git.action_starting_with(&["branch", "-D"]).is_none());
+    }
+
+    #[test]
+    fn on_the_branch_switches_to_base_first() {
+        let git = with_head(FakeGit::repo().with_branch("topic"))
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        assert_eq!(
+            prune(&git, &found("them/proj"), Some("origin"), Match::Name),
+            Pruned::Deleted { branch: "topic".to_owned(), switched_to: Some("main".to_owned()) }
+        );
+    }
+
+    #[test]
+    fn a_fork_remote_is_dropped_only_when_unused_and_never_origin() {
+        let git = FakeGit::repo().with_local_branch("other", "1", Some("alice"));
+        assert_eq!(drop_unused_fork_remote(&git, "alice", Some("origin")), None, "still tracked");
+        let git = FakeGit::repo().with_local_branch("main", "1", Some("origin"));
+        assert_eq!(
+            drop_unused_fork_remote(&git, "alice", Some("origin")).as_deref(),
+            Some("alice")
+        );
+        assert!(git.action_starting_with(&["remote", "remove", "alice"]).is_some());
+        assert_eq!(drop_unused_fork_remote(&git, "origin", None), None);
+        assert_eq!(drop_unused_fork_remote(&git, "upstream", Some("upstream")), None);
+    }
+}

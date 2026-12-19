@@ -86,6 +86,16 @@ pub struct Remote {
     pub push: Option<String>,
 }
 
+/// A local branch: `refs/heads/<name>`, the commit at its tip, and the remote it tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBranch {
+    pub name: String,
+    /// The full object id at the branch's tip.
+    pub tip: String,
+    /// `branch.<name>.remote`, when the branch tracks one.
+    pub remote: Option<String>,
+}
+
 impl Remote {
     /// The URLs to try, fetch first.
     ///
@@ -196,6 +206,26 @@ pub trait GitCtx {
     fn porcelain_status(&self) -> Result<String> {
         let out = self.run(&["status", "--porcelain", "--untracked-files=normal"])?;
         Ok(out.stdout.trim().to_owned())
+    }
+
+    /// Every local branch, by name, with its tip and the remote it tracks
+    /// (`git for-each-ref refs/heads`).
+    fn local_branches(&self) -> Result<Vec<LocalBranch>> {
+        let out = self.stdout_of(&[
+            "for-each-ref",
+            "--format=%(refname:short)%00%(objectname)%00%(upstream:remotename)",
+            "refs/heads",
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\0');
+                let name = parts.next().filter(|n| !n.is_empty())?.to_owned();
+                let tip = parts.next().unwrap_or_default().to_owned();
+                let remote = parts.next().filter(|r| !r.is_empty()).map(str::to_owned);
+                Some(LocalBranch { name, tip, remote })
+            })
+            .collect())
     }
 
     /// Whether the work tree has no uncommitted changes.

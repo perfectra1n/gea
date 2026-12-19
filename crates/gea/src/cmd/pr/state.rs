@@ -103,7 +103,7 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
         support::note(rt.term(), &format!("Closed #{}", found.pr.number));
 
         if args.delete_branch {
-            delete_head_branch(rt, &api, &found.slug, &found.pr).await;
+            delete_head_branch(rt, &api, &found.slug, &found.pr).await?;
         }
         Ok(())
     })
@@ -148,24 +148,24 @@ impl std::fmt::Display for Named<'_> {
     }
 }
 
-/// Delete the head branch on the server after closing. Best-effort and quiet.
-///
-/// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
-/// skipped with a note rather than producing a 403 that looks like a failure of the close.
-async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullRequest) {
-    if common::is_agit(pr) {
-        support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
-        return;
+/// Delete the head branch on the server after closing. Best-effort: the close happened, so a
+/// branch that cannot be deleted is a note, not a failure. A dry run's withheld delete is not
+/// "could not delete": it is reported as the dry run's.
+async fn delete_head_branch(
+    rt: &Runtime,
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> Result<()> {
+    match super::cleanup::delete_remote_head(api, slug, pr).await {
+        Ok(done) => super::cleanup::note_remote_head(rt.term(), &done),
+        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+        Err(e) => {
+            let branch = pr.head.as_ref().map(|h| h.r#ref.as_str()).unwrap_or_default();
+            support::note(rt.term(), &format!("could not delete branch {branch}: {e}"));
+        }
     }
-    let Some(head) = pr.head.as_ref() else { return };
-    if !super::common::head_in_repo(slug, pr) {
-        support::note(rt.term(), "the head branch is in another repository, so it was left alone");
-        return;
-    }
-    match api.repo().delete_branch(&slug.owner, &slug.name, &head.r#ref).await {
-        Ok(()) => support::note(rt.term(), &format!("deleted branch {}", head.r#ref)),
-        Err(e) => support::note(rt.term(), &format!("could not delete branch {}: {e}", head.r#ref)),
-    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ ready

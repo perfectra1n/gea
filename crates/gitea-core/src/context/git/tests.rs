@@ -436,3 +436,17 @@ fn tracked_clean_ignores_untracked_files() {
     assert!(FakeGit::repo().with_status("?? notes.txt\n").tracked_clean().unwrap());
     assert!(!FakeGit::repo().with_status(" M f.rs\n?? notes.txt\n").tracked_clean().unwrap());
 }
+
+/// `pr clean` and `pr list --local` read every local branch with its tip and upstream remote.
+#[test]
+fn local_branches_lists_name_tip_and_remote() {
+    let git = FakeGit::repo()
+        .with_local_branch("main", "aaa", Some("origin"))
+        .with_local_branch("topic", "bbb", None);
+    let branches = git.local_branches().unwrap();
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0].remote.as_deref(), Some("origin"));
+    assert_eq!((branches[1].name.as_str(), branches[1].tip.as_str()), ("topic", "bbb"));
+    assert_eq!(branches[1].remote, None);
+    assert!(git.actions()[0].line().starts_with("for-each-ref --format="));
+}
