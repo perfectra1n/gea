@@ -818,6 +818,26 @@ fn an_alias_that_shadows_a_real_command_is_refused_by_name() {
     cmd(dir.path()).args(["alias", "set", "raw", "api version"]).assert().code(2);
 }
 
+/// Bug this prevents: `alias set` silently replacing an alias someone tuned by hand.
+#[test]
+fn alias_set_over_a_different_expansion_needs_clobber() {
+    let dir = tmp();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash"])
+        .assert()
+        .code(2)
+        .stderr(contains("already expands to \"completion fish\""))
+        .stderr(contains("--clobber"));
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c gea"));
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash", "--clobber"])
+        .assert()
+        .success();
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c gea").not());
+}
+
 /// The worst failure this file guards against: an alias loop hanging the process before it prints
 /// anything. Detected at `set` time, and again at expansion time because `config.toml` can be
 /// hand-edited — which is exactly what this test does.
