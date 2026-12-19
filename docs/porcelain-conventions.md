@@ -75,7 +75,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | A state flag | `args::StateFilter` (`open`/`closed`/`all`), `OpenClosed`, `PrStateFilter` + `PrState`, `ThreadState` |
 | An Actions status | `args::ActionsOutcome` → `RunStatus` / `Conclusion`; `RunStatusFilter` for `--status` |
 | A flag whose values the spec enumerates | `value_parser = args::open_enum::<E>()` (passes unknown values through) or `known_enum::<E>()` (rejects them, as `value_parser = [..]` did) |
-| A pull request positional | `args::PrSelector` (`PrRef::{Number, Url, Branch}`) |
+| A pull request positional | `args::PrSelector` (`PrRef::{Number, Url, Branch}`); a `PrRef::Url` is read only through `url.on(rt.host())?` |
 | A user flag that takes `@me` | `args::UserArg`; `UserArg::resolve` / `resolve_or_me`, or `args::resolve_users` for a list (one `GET /user`) |
 | A repository argument | `args::RepoArg` + `RepoArg::complete(host, api, DefaultOwner::Me \| Org(..))` |
 | Repo, org, user or instance scope | `args::OwnerScope::from_flags(org, mine, global, \|\| repo)` |
@@ -85,7 +85,9 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | `--yes` | flatten `args::YesArg`; `support::confirm(a.yes, Action::Fragment("delete webhook 4"))`, or `confirm_typed` for the one action with no undo |
 | Close, reopen, delete | `support::targets::Plan::resolve` → `plan.confirm` → `plan.run` |
 | A commit id, a colour, an id | `gitea_core::types::{CommitSha, AbbrevSha, HexColor}` and `types::ids::{IssueIndex, IssueId, LabelId, …}` as clap value types |
-| Compare two repositories | `RepoSlug::same_repo` (Gitea ignores case); a slug inside a web URL: `RepoSlug::from_web_path` |
+| Compare two repositories | `RepoSlug::same_repo` (Gitea ignores case) |
+| Read a web URL (a pull request, a run, a comment, a status's `target_url`) | `types::InstanceUrl::parse(url, markers, read)`, then `.on(rt.host())?` for its repository and page: a URL on another instance is a usage error |
+| Compare two names ignoring case (labels, boards, logins, owners) | `support::resolve::same_name_ci(a, b)`, the one rule (Unicode-aware) `pick`'s `Matching::IgnoreCase` and `Compare::IgnoreCase` apply |
 | A label, milestone or team by name | `support::resolve::{label, label_ids, milestone, milestone_id(.., IdFallback::Refuse), team}`; any other name: `resolve::pick(items, name, key, Matching::…)` and `Miss::into_error` |
 | The branch to act on | `resolve::current_branch(git, "-H/--head")`, `current_or_default_branch`, `default_branch`; its pull request: `resolve::pr_for_branch` |
 | `--add-X` / `--remove-X` | `support::SetEdit::new(&add, &remove)`, `.validate(flag, Compare::…)` before the runtime, `.apply(current, ..)` for a replace-only route |
