@@ -123,7 +123,9 @@ const EMPTY: &str = "^$";
 /// executable named `gea` (or `gea.exe`), bare or single-quoted, running `auth git-credential`.
 /// So `--keep-helpers` also removes one a gea since moved or upgraded wrote, which git would
 /// otherwise run first and fail on; and still no other tool's.
-const ANY_GEA: &str = r"^!('[^']*[/\]gea(\.exe)?'|[^' ]*[/\]gea(\.exe)?) auth git-credential$";
+/// The quoted form allows the `'\''` a quote inside the path is written as.
+const ANY_GEA: &str =
+    r"^!('([^']|'\\'')*[/\]gea(\.exe)?'|[^' ]*[/\]gea(\.exe)?) auth git-credential$";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
@@ -187,18 +189,22 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let entry = hosts
                 .get(key)
                 .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
-            let steps = stale_only(plan(entry, &helper, mode), |key| read_all(key, &scope));
-            Ok((key.clone(), steps, insecure_note(entry)))
+            let (steps, left) = stale_only(plan(entry, &helper, mode), |k| read_all(k, &scope));
+            let notes: Vec<String> = insecure_note(entry)
+                .into_iter()
+                .chain(left.iter().map(|key| left_note(key, entry, &scope)))
+                .collect();
+            Ok((key.clone(), steps, notes))
         },
-        |(key, _, _): &(HostKey, Vec<Step>, Option<String>)| key.clone(),
+        |(key, _, _): &(HostKey, Vec<Step>, Vec<String>)| key.clone(),
     ))?;
 
     let mut out = Emit::plain(globals);
     let dry_run = crate::session::dry_run();
     crate::runtime::block_on_value(plan.run(
-        async |(key, steps, note): (HostKey, Vec<Step>, Option<String>)| {
-            if let Some(note) = note {
-                support::warn(&note);
+        async |(key, steps, notes): (HostKey, Vec<Step>, Vec<String>)| {
+            for note in &notes {
+                support::warn(note);
             }
             match &dry_run {
                 // `git config` is run directly rather than through a checkout's `GitCtx`, so the
@@ -350,21 +356,41 @@ fn argv(step: &Step, scope: &ConfigScope) -> Vec<String> {
 /// is an absolute path to a file that is gone: what an earlier run wrote for a CA or certificate
 /// since removed. A value that still names a file, or one gea would not have written (relative,
 /// `~/`), may be the user's own setting for git, and stays.
-fn stale_only(steps: Vec<Step>, values: impl Fn(&str) -> Vec<String>) -> Vec<Step> {
-    steps
+///
+/// Also returns the keys left set that way, so the user can be told: git trusts `sslCAInfo`
+/// alone for the instance, and an old one still in place keeps overriding the system's CAs.
+fn stale_only(steps: Vec<Step>, values: impl Fn(&str) -> Vec<String>) -> (Vec<Step>, Vec<String>) {
+    let mut left = Vec::new();
+    let kept = steps
         .into_iter()
         .filter(|step| match step {
             Step::UnsetAll { key } => {
                 let found = values(key);
-                !found.is_empty()
-                    && found.iter().map(Path::new).all(|p| p.is_absolute() && !p.exists())
+                let gone = found.iter().map(Path::new).all(|p| p.is_absolute() && !p.exists());
+                if !found.is_empty() && !gone {
+                    left.push(key.clone());
+                }
+                !found.is_empty() && gone
             }
             Step::ReplaceAll { .. }
             | Step::Add { .. }
             | Step::Set { .. }
             | Step::UnsetMatching { .. } => true,
         })
-        .collect()
+        .collect();
+    (kept, left)
+}
+
+/// What to say about `key`, which git still has for `entry`'s instance though gea no longer
+/// sets it: it is left, as it may be the user's own, with the command that removes it.
+fn left_note(key: &str, entry: &HostEntry, scope: &ConfigScope) -> String {
+    format!(
+        "note: git still has {key}, which gea no longer sets for {}; if gea wrote it, remove it: \
+         git config {} --unset-all {}",
+        entry.name,
+        scope.flag(),
+        shell_word(key)
+    )
 }
 
 /// Every value of `key` in `scope`'s git configuration; none when git cannot say.
@@ -574,13 +600,15 @@ mod tests {
             Step::UnsetAll { key: "c".into() },
             Step::UnsetAll { key: "d".into() },
         ];
-        let kept = stale_only(steps, |key| match key {
+        let (kept, left) = stale_only(steps, |key| match key {
             "a" => vec![gone.clone()],
             "b" => vec![there.display().to_string()],
             "c" => vec!["relative.pem".to_owned()],
             _ => Vec::new(),
         });
         assert_eq!(kept, [Step::UnsetAll { key: "a".into() }]);
+        // What stays is said, so an old CA left overriding the system's is not a mystery.
+        assert_eq!(left, ["b", "c"]);
     }
 
     /// Bug this prevents: `--keep-helpers` leaving the helper a gea at another path wrote (an
@@ -609,6 +637,7 @@ mod tests {
             "!'/a b/gea' auth git-credential",
             r"!'C:\Program Files\gea\gea.exe' auth git-credential",
             "!./target/debug/gea auth git-credential",
+            r"!'/home/o'\''neil/bin/gea' auth git-credential",
         ];
         for value in kept.iter().chain(&gone) {
             assert!(git(&["--add", key, value]).status.success());
