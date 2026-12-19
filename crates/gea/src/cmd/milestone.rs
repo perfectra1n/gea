@@ -286,24 +286,30 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- create
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
-    let description = create_description(cx, a)?;
-    let due = a.deadline.map(|Deadline(due)| due);
     // Gitea does not require titles to be unique, and a second `1.0` makes every later title
     // lookup refuse as ambiguous. So an existing title is refused, or with `--update-existing`
-    // updated, before anything is sent.
-    if let Some(existing) =
-        support::resolve::milestone_titled_exactly(&cx.api, cx.repo()?, &a.title).await?
+    // updated, and that is settled before the description is read or the editor opens. The
+    // title is trimmed first, as Gitea trims it, so ` 1.0 ` is the `1.0` it would become.
+    let title = a.title.trim();
+    if title.is_empty() {
+        return Err(support::usage("a milestone needs a title; give one that is not blank"));
+    }
+    let existing = support::resolve::milestone_titled_exactly(&cx.api, cx.repo()?, title).await?;
+    if let Some(existing) = &existing
+        && !a.update_existing
     {
-        if !a.update_existing {
-            return Err(support::usage(format!(
-                "{} already has a milestone titled {:?} (id {}); pass --update-existing to \
-                 change it, or use `gea milestone edit {:?}`",
-                cx.repo()?,
-                existing.title,
-                existing.id,
-                existing.title
-            )));
-        }
+        return Err(support::usage(format!(
+            "{} already has a milestone titled {:?} (id {}); pass --update-existing to change \
+             it, or use `gea milestone edit {}`",
+            cx.repo()?,
+            existing.title,
+            existing.id,
+            gitea_core::dry_run::shell_word(&existing.title)
+        )));
+    }
+    let description = create_description(cx, a)?;
+    let due = a.deadline.map(|Deadline(due)| due);
+    if let Some(existing) = existing {
         let patch = MilestonePatch {
             description,
             state: a.state,
@@ -318,7 +324,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         return emit(cx, &milestone, "Updated");
     }
     let body = gitea_model::CreateMilestoneOption {
-        title: Some(a.title.clone()),
+        title: Some(title.to_owned()),
         description,
         due_on: due,
         state: a.state.map(|s| gitea_model::StateType::from(s.as_str())),
@@ -924,6 +930,19 @@ mod output_contract {
                 .collect()
         }
 
+        /// Bug this prevents: a description typed into the editor and then thrown away by the
+        /// title clash. The clash is refused before the editor opens.
+        #[test]
+        fn a_title_clash_is_refused_before_the_editor_opens() {
+            let (result, _) = t::run_captured(
+                &["milestone", "create", "1.0", "-e", "-R", "o/r"],
+                forge(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--update-existing"), "{e}");
+        }
+
         /// Bug this prevents: `create beta --update-existing` changing the milestone `Beta`, or
         /// `create beta` refused over it. Whether the title exists is asked exactly; a title
         /// differing only in case is a new milestone.
@@ -950,6 +969,40 @@ mod output_contract {
                 assert_eq!(posts.len(), 1, "{argv:?}");
                 assert!(t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7").is_empty());
             }
+        }
+
+        /// Bug this prevents: `create ' Beta '` taken as a new title beside `Beta`, which Gitea
+        /// then stores trimmed, as a second `Beta`. The title is trimmed before it is looked up
+        /// and before it is sent, as Gitea trims it.
+        #[test]
+        fn the_title_is_trimmed_before_the_lookup_and_the_create() {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/milestones",
+                t::one_page(r#"[{"id":7,"title":"Beta","state":"open"}]"#),
+            );
+            let fake = Arc::new(t::on(
+                fake,
+                "POST",
+                "/api/v1/repos/o/r/milestones",
+                Canned::json(201, r#"{"id":9,"title":"Gamma","state":"open"}"#),
+            ));
+            let (result, _) = t::run_captured(
+                &["milestone", "create", " Beta ", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--update-existing"), "{e}");
+            let (result, _) = t::run_captured(
+                &["milestone", "create", " Gamma ", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            let sent = t::body(&fake, "POST", "/api/v1/repos/o/r/milestones");
+            assert_eq!(sent["title"], "Gamma", "{sent}");
         }
 
         /// A new title is created with its state and a description read from a file.

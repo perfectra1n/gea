@@ -49,7 +49,7 @@ $ gea milestone create 3.0 --jq .due_on
 -> ok
 
 $ gea milestone create 1.0
--> exit 2: o/r already has a milestone titled "1.0" (id 7); pass --update-existing to change it, or use `gea milestone edit "1.0"`
+-> exit 2: o/r already has a milestone titled "1.0" (id 7); pass --update-existing to change it, or use `gea milestone edit 1.0`
 
 $ gea milestone create 1.0 --update-existing -s closed
 Updated milestone "1.0" (closed, due 2026-12-31)
