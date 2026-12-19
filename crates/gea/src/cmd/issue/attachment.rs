@@ -18,8 +18,8 @@ use gitea_client::query::{
 };
 use gitea_core::error::Result;
 use gitea_core::http::{Part, Progress};
-use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{AttachmentId, CommentId, IssueIndex};
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{Attachment, EditAttachmentOptions};
 
 use super::comment::{self, On};
@@ -223,14 +223,14 @@ impl Host {
         }
     }
 
-    /// The command that uploads `file` here, for a hint: `gea pr attachment upload 5 a.txt
-    /// --comment 77`. `group` is `issue` or `pr`.
-    pub fn upload_command(self, group: &str, file: &str) -> String {
-        let file = support::shell_quote(file);
+    /// `{group} attachment {verb} {n} {rest}` acting here, with `--comment` for a comment's
+    /// files: the words after `gea` of a retry, which [`FollowUps::gea`] completes. `group` is
+    /// `issue` or `pr`.
+    pub fn command(self, group: &str, verb: &str, rest: &str) -> String {
         match self {
-            Self::Issue(n) => format!("gea {group} attachment upload {n} {file}"),
+            Self::Issue(n) => format!("{group} attachment {verb} {n} {rest}"),
             Self::Comment { issue, comment } => {
-                format!("gea {group} attachment upload {issue} {file} --comment {comment}")
+                format!("{group} attachment {verb} {issue} {rest} --comment {comment}")
             }
         }
     }
@@ -323,7 +323,8 @@ pub async fn run(
     };
     let label = host.label();
     let holder = Holder { noun: "attachment", name: &label };
-    let here = Here { api, slug: on.slug, host, holder, group: on.thread.group() };
+    let here =
+        Here { api, slug: on.slug, host, holder, group: on.thread.group(), carried: on.carried };
     match action {
         Action::List(_) => list(&here, emit).await,
         Action::Upload(a) => upload(rt, &here, a, emit).await,
@@ -341,6 +342,8 @@ struct Here<'a> {
     holder: Holder<'a>,
     /// `issue` or `pr`, for the commands messages name.
     group: &'static str,
+    /// The repository a retry names ([`carried`](crate::cmd::support::follow_ups::carried)).
+    carried: Option<&'a RepoRef>,
 }
 
 impl Here<'_> {
@@ -366,26 +369,53 @@ async fn list(here: &Here<'_>, emit: &mut Emit) -> Result<()> {
 }
 
 /// Upload every file, all checked readable first. A same-named attachment is refused, or with
-/// `--clobber` deleted first: Gitea accepts two with one name, and two `log.txt` on an issue is
-/// worse than a refused upload.
+/// `--clobber` deleted once the new one is there: Gitea accepts two with one name, and two
+/// `log.txt` on an issue is worse than a refused upload.
+///
+/// Each upload, and each replacement, is a step: a failed one does not stop the next file, and
+/// the command then reports what went up, what failed, and the commands that finish the rest
+/// ([`ErrorKind::PartlyDone`](gitea_core::error::ErrorKind::PartlyDone)), since a plain re-run
+/// would be refused over the names already taken.
 async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) -> Result<()> {
-    let Here { api, slug, host, .. } = *here;
+    let Here { api, slug, host, group, .. } = *here;
     // Everything is checked before the first write: every file readable, no two uploads with
     // one name, and no name already taken unless `--clobber` says to replace it.
     let names = upload_names(&a.files, a.name.as_deref())?;
-    let mut existing = here.items().await?;
+    let existing = here.items().await?;
     if !a.clobber {
         refuse_taken(host, &existing, &names, "pass --clobber to replace it, or rename the file")?;
     }
+    let what = format!("every file for {} was checked", here.holder.name);
+    let mut steps = FollowUps::new(what, here.carried.cloned());
     let mut uploaded = Vec::with_capacity(names.len());
     for (path, name) in a.files.iter().zip(&names) {
-        let new = upload_one(rt, api, slug, host, path, name).await?;
+        let shown = path.display().to_string();
+        let mut rest = support::shell_quote(&shown);
+        if a.name.is_some() {
+            rest.push_str(&format!(" --name {}", support::shell_quote(name)));
+        }
+        if a.clobber {
+            rest.push_str(" --clobber");
+        }
+        let retry = steps.gea(host.command(group, "upload", &rest));
+        let attach = format!("attach {shown} as {name:?}");
+        let new = match upload_one(rt, api, slug, host, path, name).await {
+            Ok(new) => {
+                steps.record(attach, retry, Ok(()))?;
+                new
+            }
+            Err(e) => {
+                steps.record(attach, retry, Err(e))?;
+                continue;
+            }
+        };
         // Replaced only once the new one is there: a failed upload must not lose the old file.
         for old in existing.iter().filter(|old| old.name == *name && old.id != new.id) {
-            host.delete(api, slug, old.id).await?;
+            let rest = format!("{} --id {} --yes", support::shell_quote(name), old.id);
+            let retry = steps.gea(host.command(group, "delete", &rest));
+            let deleted = host.delete(api, slug, old.id).await;
+            steps.record(format!("delete the old {name:?} (id {})", old.id), retry, deleted)?;
         }
-        existing.retain(|old| old.name != *name);
-        existing.push(new.clone());
         uploaded.push(new);
     }
     emit.one_text(&uploaded, |_| {
@@ -393,7 +423,8 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
             .iter()
             .map(|a| format!("Uploaded {} ({})\n", a.name, support::size::human(a.size)))
             .collect()
-    })
+    })?;
+    steps.finish()
 }
 
 /// The name each of `files` is uploaded as, every file checked readable first. Two files that
@@ -482,7 +513,7 @@ async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
 }
 
 async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> {
-    let Here { api, slug, host, ref holder, group } = *here;
+    let Here { api, slug, host, ref holder, group, .. } = *here;
     let items = here.items().await?;
     let plan = Plan::resolve(
         &a.names,
@@ -572,11 +603,8 @@ impl AttachArg {
                 Ok(name) => upload_one(rt, api, slug, host, path, &name).await.map(drop),
                 Err(e) => Err(e),
             };
-            steps.record(
-                format!("attach {shown}"),
-                host.upload_command(group, &shown),
-                uploaded,
-            )?;
+            let retry = steps.gea(host.command(group, "upload", &support::shell_quote(&shown)));
+            steps.record(format!("attach {shown}"), retry, uploaded)?;
         }
         Ok(())
     }
@@ -690,6 +718,76 @@ mod tests {
         let post = t::calls(&fake, "POST", ISSUE);
         assert_eq!(post.len(), 1);
         assert_eq!(post[0].query_param("name"), Some("new.txt"));
+    }
+
+    /// Bug this prevents: `attachment upload 4 a b c` with b's upload failing stopping there,
+    /// with nothing said about a, so a re-run was refused over a's name. Every file is tried, and
+    /// the report names what went up and retries only what did not.
+    #[test]
+    fn a_failed_upload_does_not_stop_the_rest_and_retries_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two, three) =
+            (file(&dir, "one.txt"), file(&dir, "two.txt"), file(&dir, "three.txt"));
+        let fake = t::on_fn(t::transport(), "POST", ISSUE, |call| match call.query_param("name") {
+            Some("two.txt") => Canned::json(413, r#"{"message":"quota"}"#),
+            Some(name) => Canned::json(201, format!(r#"{{"id":11,"name":"{name}","size":3}}"#)),
+            None => Canned::json(400, r#"{"message":"no name"}"#),
+        });
+        let fake = Arc::new(t::on(fake, "GET", ISSUE, Canned::json(200, "[]")));
+        let (result, out) = t::run_captured(
+            &["issue", "attachment", "upload", "4", &one, &two, &three, "-R", "o/r"],
+            fake.clone(),
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        let gitea_core::error::ErrorKind::PartlyDone { done, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(t::calls(&fake, "POST", ISSUE).len(), 3, "the third file is still tried");
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        assert!(
+            retry[0].starts_with("gea issue attachment upload 4 ")
+                && retry[0].contains("two.txt")
+                && retry[0].ends_with(" --host forge.test -R o/r"),
+            "{retry:?}"
+        );
+        assert!(out.contains("Uploaded one.txt") && out.contains("Uploaded three.txt"), "{out}");
+    }
+
+    /// `--clobber` replaces the old file only once the new one is there; a failed delete of the
+    /// old one is a step with its own retry, by id, since two now share the name.
+    #[test]
+    fn a_failed_replacement_is_reported_with_a_delete_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.txt");
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            ISSUE,
+            Canned::json(200, r#"[{"id":3,"name":"a.txt","size":3}]"#),
+        );
+        let fake =
+            t::on(fake, "POST", ISSUE, Canned::json(201, r#"{"id":10,"name":"a.txt","size":3}"#));
+        let fake = Arc::new(t::on(
+            fake,
+            "DELETE",
+            &format!("{ISSUE}/3"),
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let (result, _) = t::run_captured(
+            &["issue", "attachment", "upload", "4", &path, "--clobber", "-R", "o/r"],
+            fake,
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        let gitea_core::error::ErrorKind::PartlyDone { retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(
+            retry,
+            &["gea issue attachment delete 4 a.txt --id 3 --yes --host forge.test -R o/r"]
+        );
     }
 
     /// `--comment` moves every leaf onto the comment's routes, once the comment is checked to
@@ -833,8 +931,10 @@ mod tests {
             issue: gitea_core::types::ids::IssueIndex::new(5),
             comment: gitea_core::types::ids::CommentId::new(77),
         };
+        let steps = super::FollowUps::new("x", None);
+        let file = crate::cmd::support::shell_quote("my notes.txt");
         assert_eq!(
-            host.upload_command("pr", "my notes.txt"),
+            steps.gea(host.command("pr", "upload", &file)),
             "gea pr attachment upload 5 'my notes.txt' --comment 77"
         );
     }

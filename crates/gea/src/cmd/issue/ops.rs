@@ -101,6 +101,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     slug: &slug,
                     index: a.target().number,
                     thread: comment::Thread::Issue,
+                    carried: cx.carried.as_ref(),
                 };
                 attachment::run(&rt, &cx.api, on, a.action(), &mut cx.emit, globals).await
             }
@@ -421,6 +422,7 @@ fn validate_create(a: &CreateArgs) -> Result<()> {
             ("--blocked-by", !a.depends.blocked_by.is_empty()),
             ("--blocks", !a.depends.blocks.is_empty()),
             ("--recover", a.recover.is_some()),
+            ("--attachment", !a.attach.files.is_empty()),
         ],
     )
 }
@@ -772,11 +774,31 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
 
 async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
+        // The page is where the comment is typed: a body, an edit, a deletion or a file given
+        // here would be silently dropped.
+        support::refuse_uncarried(
+            "the issue's page",
+            &[
+                ("-b/--body", a.body.body.is_some()),
+                ("-F/--body-file", a.body.body_file.is_some()),
+                ("-e/--editor", a.body.editor),
+                ("--edit", a.mode.edit.is_some()),
+                ("--edit-last", a.mode.edit_last),
+                ("--delete", a.mode.delete.is_some()),
+                ("--delete-last", a.mode.delete_last),
+                ("--attachment", !a.attach.files.is_empty()),
+            ],
+        )?;
         let issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
     let slug = cx.repo()?.clone();
-    let on = comment::On { slug: &slug, index: a.target.number, thread: comment::Thread::Issue };
+    let on = comment::On {
+        slug: &slug,
+        index: a.target.number,
+        thread: comment::Thread::Issue,
+        carried: cx.carried.as_ref(),
+    };
     comment::run(rt, &cx.api, on, &a.mode, &a.body, &a.attach, &mut cx.emit).await
 }
 
@@ -1815,6 +1837,30 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out, "https://forge.test/o/r/pulls?state=closed&q=crash\n");
+    }
+
+    /// Bug this prevents: `-w` with a flag the page cannot carry opening the browser and
+    /// dropping the flag: a file never attached, a comment never deleted.
+    #[test]
+    fn web_refuses_an_attachment_and_a_comment_mode() {
+        for (argv, flag) in [
+            (
+                &["issue", "create", "-w", "--title", "t", "--attachment", "x.log"][..],
+                "--attachment",
+            ),
+            (&["issue", "comment", "4", "-w", "--delete-last", "--yes"][..], "--delete-last"),
+            (&["issue", "comment", "4", "-w", "--attachment", "x.log"][..], "--attachment"),
+            (&["issue", "comment", "4", "-w", "-b", "hi"][..], "-b/--body"),
+        ] {
+            let fake = Arc::new(testing::transport());
+            let mut argv = argv.to_vec();
+            argv.extend(["-R", "o/r"]);
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains(flag), "{argv:?}: {e}");
+            assert!(fake.calls().is_empty(), "{argv:?}");
+        }
     }
 
     /// `o/r` answering a create and a PATCH of issue 1 with issue 1.

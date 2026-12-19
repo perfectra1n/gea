@@ -17,8 +17,8 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_client::query::IssueGetCommentsQuery;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
-use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
+use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{Comment, CreateIssueCommentOption, EditIssueCommentOption};
 
 use super::attachment::{AttachArg, Host};
@@ -129,6 +129,9 @@ pub struct On<'a> {
     pub slug: &'a RepoSlug,
     pub index: IssueIndex,
     pub thread: Thread,
+    /// The repository a retry names, when `-R` or `--host` pointed there
+    /// ([`follow_ups::carried`](crate::cmd::support::follow_ups::carried)).
+    pub carried: Option<&'a RepoRef>,
 }
 
 /// The one comment flow for an issue or a pull request.
@@ -170,7 +173,7 @@ pub async fn run(
     };
     let host = Host::Comment { issue: on.index, comment: written.id };
     let what = format!("comment {} on #{} was written", written.id, on.index);
-    let mut steps = FollowUps::new(what, None);
+    let mut steps = FollowUps::new(what, on.carried.cloned());
     attach.upload(&mut steps, rt, api, on.slug, host, on.thread.group()).await?;
     emit.one_text(&written, |_| format!("{}\n", written.html_url))?;
     steps.finish()

@@ -335,10 +335,12 @@ pub async fn run_comment(
     args.mode.validate(&args.body, &args.attach)?;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    let carried = follow_ups::carried(rt, globals, &found.slug);
     let on = comment::On {
         slug: &found.slug,
         index: found.pr.number,
         thread: comment::Thread::PullRequest,
+        carried: carried.as_ref(),
     };
     comment::run(rt, &api, on, &args.mode, &args.body, &args.attach, emit).await
 }
@@ -352,10 +354,12 @@ pub async fn run_attachment(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, Some(&args.target().pr)).await?;
+    let carried = follow_ups::carried(rt, globals, &found.slug);
     let on = comment::On {
         slug: &found.slug,
         index: found.pr.number,
         thread: comment::Thread::PullRequest,
+        carried: carried.as_ref(),
     };
     attachment::run(rt, &api, on, args.action(), emit, globals).await
 }
