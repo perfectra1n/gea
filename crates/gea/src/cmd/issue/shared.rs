@@ -345,7 +345,8 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
 /// The latest published release: the newest that is neither a draft nor a prerelease.
 pub async fn latest_release(cx: &Cx) -> Result<Release> {
     cx.api.repo().get_latest_release(cx.owner()?, cx.name()?).await.map_err(|e| {
-        if !e.is_not_found() {
+        // A missing route is a server without the endpoint, not a repository without releases.
+        if !support::answered_not_found(&e) {
             return e;
         }
         let slug = cx.repo().ok();
