@@ -254,10 +254,9 @@ impl SaveArgs {
         if let Some(out) = &self.output {
             return Ok(if out == "-" { Dest::Stdout } else { Dest::File(PathBuf::from(out)) });
         }
+        // Not created here: a destination is worked out while the command is still checking, and
+        // a check that then refuses must leave nothing behind. [`write_stream`] makes it.
         let dir = self.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-        // Created up front so that a whole multi-file download does not fail on the second file.
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| support::usage(format!("-D/--dir {}: {e}", dir.display())))?;
         let base = Path::new(name).file_name().ok_or_else(|| {
             support::usage(format!("the attachment name {name:?} is not a usable file name"))
         })?;
@@ -452,6 +451,14 @@ pub async fn write_stream(
     bar: &ProgressBar,
 ) -> Result<u64> {
     output::guard_binary(mime, term, dest, force)?;
+    // The directory (`-D`, or `-O`'s parent) is made now that a file is about to be written,
+    // and not before: every check has passed and the bytes are arriving.
+    if let Dest::File(path) = dest
+        && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| support::usage(format!("cannot create {}: {e}", parent.display())))?;
+    }
     let mut sink = output::open_dest(dest)?;
     let mut total = 0u64;
     let written: Result<()> = async {
@@ -622,6 +629,16 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), &link).unwrap();
         let e = SaveArgs::default().proceed(&Term::piped(), &Dest::File(link)).unwrap_err();
         assert!(e.to_string().contains("already exists"), "{e}");
+    }
+
+    /// Working out where a file goes creates nothing: `-D` is made only when a file is written.
+    #[test]
+    fn a_destination_is_worked_out_without_creating_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a").join("b");
+        let save = SaveArgs { dir: Some(target.clone()), ..SaveArgs::default() };
+        assert_eq!(save.destination("x.tgz").unwrap(), Dest::File(target.join("x.tgz")));
+        assert!(!target.exists());
     }
 
     #[test]
