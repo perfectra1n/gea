@@ -284,9 +284,11 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
 /// `Emit::detail`) does not, so its caller defangs any server text it passes.
 ///
 /// Control characters become caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
-/// visible, harmless, and reversible by eye.
+/// visible, harmless, and reversible by eye. The invisible format characters that reorder or
+/// hide text (bidi embeddings, overrides and isolates, zero-width spaces and joiners, the BOM)
+/// become `\u{..}` too: a reversed version name in a confirmation reads as another version.
 pub fn defang_line(text: &str) -> String {
-    let dangerous = char::is_control;
+    let dangerous = |c: char| c.is_control() || is_invisible_format(c);
     if !text.chars().any(dangerous) {
         return text.to_owned();
     }
@@ -303,11 +305,18 @@ pub fn defang_line(text: &str) -> String {
                 out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
             }
             0x7f => out.push_str("^?"),
-            // C1 has no caret spelling; `\u{…}` is unambiguous and still obviously not text.
+            // C1 and the format characters have no caret spelling; `\u{…}` is unambiguous and
+            // still obviously not text.
             n => out.push_str(&format!("\\u{{{n:x}}}")),
         }
     }
     out
+}
+
+/// The Unicode format characters (category Cf) that change how surrounding text is laid out or
+/// hide it: U+200B–U+200F, U+202A–U+202E, U+2060–U+2069 and U+FEFF.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 #[cfg(test)]
@@ -324,6 +333,7 @@ mod tests {
         t.text_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
         let out = t.render_to_string();
         assert_eq!(out, "1\talice^Jforged^Irow^[]0;x^G\n");
+        assert_eq!(defang_line("1.0\u{202E}exe.\u{200B}"), "1.0\\u{202e}exe.\\u{200b}");
     }
 
     fn sample(term: &Term) -> Table {

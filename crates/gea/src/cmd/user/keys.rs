@@ -209,7 +209,18 @@ pub async fn gpg_view(emit: &mut Emit, api: &Api, args: &GpgViewArgs) -> Result<
     // looked up as one first, in the spelling Gitea reports.
     let gpg_id = args.key.0.parse::<GpgKeyId>().ok();
     let wanted = gpg_id.as_ref().map_or_else(|| args.key.clone(), |id| KeyRef(id.0.clone()));
-    let key = find(&keys, &wanted, &GPG_KEYS, gpg_id.is_some(), |k| k.id, |k| k.key_id.as_str())?;
+    // A subkey's id (what `gpg --default-key` often signs with, and `verify` accepts) finds the
+    // primary key holding it.
+    let by_subkey = gpg_id.as_ref().and_then(|id| {
+        keys.iter().find(|k| k.subkeys.iter().any(|sub| sub.key_id.eq_ignore_ascii_case(&id.0)))
+    });
+    let primary = |id: &GpgKeyId| keys.iter().any(|k| k.key_id.eq_ignore_ascii_case(&id.0));
+    let key = match by_subkey {
+        Some(key) if !gpg_id.as_ref().is_some_and(primary) => key,
+        Some(_) | None => {
+            find(&keys, &wanted, &GPG_KEYS, gpg_id.is_some(), |k| k.id, |k| k.key_id.as_str())?
+        }
+    };
     let emails: Vec<String> = key
         .emails
         .iter()
@@ -340,6 +351,22 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out.trim(), r#"{"id":7}"#, "the key id must win over the database id");
+    }
+
+    /// A subkey's id finds the primary key that holds it.
+    #[test]
+    fn a_subkey_id_finds_its_primary_key() {
+        let gpg = r#"[{"id":7,"key_id":"ABCDEF0123456789",
+                       "subkeys":[{"id":8,"key_id":"89ABCDEF01234567"}]}]"#;
+        let fake =
+            Arc::new(t::on(t::transport(), "GET", "/api/v1/user/gpg_keys", t::one_page(gpg)));
+        let (result, out) = t::run_captured(
+            &["user", "gpg-key", "view", "89abcdef01234567", "--json", "id"],
+            fake,
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"id":7}"#);
     }
 
     /// `0x`-prefixed and lower-case, as `verify` takes a key id, finds the key too.

@@ -118,16 +118,34 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
 async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs) -> Result<()> {
     let q = query::UserListKeysQuery::default();
     let keys: Vec<PublicKey> = api.user().list_keys(&args.username, &q).try_collect().await?;
-    let Some(key) = keys.iter().find(|k| k.id == args.id) else {
-        return Err(not_theirs(args));
-    };
-    support::confirm(
-        args.yes,
-        support::Action::Fragment(&format!("delete {}", describe(key, &args.username))),
-    )?;
-    api.admin().delete_user_public_key(&args.username, args.id.get()).await?;
-    emit.done(&format!("deleted {}", describe(key, &args.username)));
+    // The public listing leaves out principal (certificate) keys, which the admin route deletes
+    // all the same; an id it does not show is still sent, and Gitea refuses one that is not the
+    // account's.
+    let shown = keys.iter().find(|k| k.id == args.id).map_or_else(
+        || {
+            format!(
+                "SSH key id {} of {} (not in their listing: a principal key?)",
+                args.id, args.username
+            )
+        },
+        |key| describe(key, &args.username),
+    );
+    support::confirm(args.yes, support::Action::Fragment(&format!("delete {shown}")))?;
+    api.admin().delete_user_public_key(&args.username, args.id.get()).await.map_err(|e| {
+        if gitea_core::dry_run::withheld(&e) || !refused_as_not_theirs(&e) {
+            e
+        } else {
+            not_theirs(args, e)
+        }
+    })?;
+    emit.done(&format!("deleted {shown}"));
     Ok(())
+}
+
+/// Gitea's answer to an id that is not the account's key: a 404 (no such key) or a 403 (another
+/// account's).
+fn refused_as_not_theirs(e: &Error) -> bool {
+    e.is_not_found() || matches!(e.kind(), ErrorKind::Forbidden { .. })
 }
 
 /// "SSH key laptop (id 4) of ada", for the confirmation and the note. The title is the server's
@@ -137,8 +155,9 @@ fn describe(key: &PublicKey, username: &str) -> String {
     format!("SSH key {} (id {}) of {username}", defang_line(&key.title), key.id)
 }
 
-/// An id that is not among the account's keys: refused before anything is deleted.
-fn not_theirs(args: &DeleteArgs) -> Error {
+/// An id that is not among the account's keys, as Gitea's refusal of the delete says.
+/// The server's request stays on it.
+fn not_theirs(args: &DeleteArgs, e: Error) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::Key,
         id: args.id.to_string(),
@@ -146,6 +165,7 @@ fn not_theirs(args: &DeleteArgs) -> Error {
         org: None,
         server_message: None,
     })
+    .with_ctx(*e.ctx)
     .with_hint(format!(
         "{} has no SSH key with that id; list theirs with `gea admin user key list {}`",
         args.username,
@@ -163,13 +183,17 @@ mod tests {
 
     const KEYS: &str = r#"[{"id":4,"title":"laptop","key":"ssh-ed25519 AAAA ada@laptop","fingerprint":"SHA256:x"}]"#;
 
-    /// Bug this prevents: an id copied from another account's listing deleting nothing, or
-    /// worse, reading as "no such account". It is refused, naming the listing, and nothing is
-    /// deleted.
+    /// Bug this prevents: an id copied from another account's listing reading as "no such
+    /// account". Gitea refuses the delete; the refusal names the account's listing.
     #[test]
-    fn delete_refuses_another_users_key_id_without_deleting() {
+    fn another_users_key_id_is_refused_naming_the_listing() {
         let fake = t::on(t::transport(), "GET", "/api/v1/users/ada/keys", t::one_page(KEYS));
-        let fake = t::on(fake, "DELETE", "/api/v1/admin/users/ada/keys/9", t::empty());
+        let fake = t::on(
+            fake,
+            "DELETE",
+            "/api/v1/admin/users/ada/keys/9",
+            Canned::json(403, r#"{"message":"You do not have access to this key"}"#),
+        );
         let fake = Arc::new(t::on(fake, "DELETE", "/api/v1/admin/users/ada/keys/4", t::empty()));
         let (result, _) = t::run_captured(
             &["admin", "user", "key", "delete", "ada", "9", "--yes"],
@@ -180,7 +204,6 @@ mod tests {
         assert_eq!(e.exit_code(), 5, "{e}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(hint.contains("`gea admin user key list ada`"), "{hint}");
-        assert!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/keys/9").is_empty());
 
         let (result, _) = t::run_captured(
             &["admin", "user", "key", "delete", "ada", "4", "--yes"],
