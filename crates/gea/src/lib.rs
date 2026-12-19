@@ -19,10 +19,6 @@
 // broken for the only audience that sees it.
 #![allow(rustdoc::private_intra_doc_links)]
 #![forbid(unsafe_code)]
-// `gitea_core::Error` is 16 bytes but `ErrorKind` behind it is not, and clippy measures the
-// enum rather than the handle on some paths. The right fix is upstream in `error/mod.rs`; the
-// same allow already sits at the top of `gitea-core`'s `config` and `context` modules.
-#![allow(clippy::result_large_err)]
 
 pub mod api;
 pub mod args;
