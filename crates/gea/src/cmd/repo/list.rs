@@ -215,8 +215,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             None => crate::args::user::me(&api).await?,
         };
         // Only a user's profile has a stars tab; an organization's page would show its own
-        // repositories under that address, which look like the stars and are not.
-        if args.starred && owner.is_some() {
+        // repositories under that address, which look like the stars and are not. Only an owner
+        // named by login is asked about: you (`@me`, or no owner) are a user.
+        if args.starred && args.owner.as_ref().and_then(UserArg::login).is_some() {
             match support::resolve::owner_kind(&api, &who).await? {
                 OwnerKind::Org(org) => {
                     return Err(support::usage(format!(
@@ -568,6 +569,22 @@ mod tests {
         let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(said.contains("could not tell whether acme"), "{said}");
         assert_eq!(out, "");
+        // `@me` is a user: no probe, so a token that may not read organizations still opens
+        // your own stars.
+        let me = Arc::new(t::on(
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#)),
+            "GET",
+            "/api/v1/orgs/me",
+            Canned::json(403, r#"{"message":"forbidden"}"#),
+        ));
+        let (r, out) = t::run_captured(
+            &["repo", "list", "@me", "--starred", "-w"],
+            Arc::clone(&me),
+            t::checkout,
+        );
+        r.unwrap();
+        assert_eq!(out.trim(), "https://forge.test/me?tab=stars");
+        assert!(t::calls(&me, "GET", "/api/v1/orgs/me").is_empty(), "{:?}", t::requests(&me));
         let fake = Arc::new(t::transport());
         let (r, _) =
             t::run_captured(&["repo", "list", "--watched", "-w"], Arc::clone(&fake), t::checkout);
