@@ -86,7 +86,10 @@ pub async fn apply(
     match shared::get_issue(api, slug, n).await {
         Ok(now) => Ok(Outcome::changed(now)),
         Err(e) => {
-            support::warn(&format!("#{n} was changed, but reading it back failed: {e}"));
+            support::warn(&format!(
+                "#{n} was changed, but reading it back failed: {}",
+                gitea_core::error::render::error_line(&e)
+            ));
             Ok(Outcome::changed(Issue { is_locked: change.locks(), ..issue }))
         }
     }
