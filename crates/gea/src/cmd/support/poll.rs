@@ -113,6 +113,12 @@ impl Timeout {
     /// No deadline: wait until it finishes, or Ctrl-C.
     pub const NEVER: Self = Self { deadline: None, raised: false };
 
+    /// A deadline `d` from the start, for a default no flag spelled. `Duration::ZERO` is
+    /// [`Timeout::NEVER`], as `--timeout 0` is.
+    pub fn after(d: Duration) -> Self {
+        Self { deadline: (!d.is_zero()).then_some(d), raised: false }
+    }
+
     /// The deadline's distance, or `None` for [`Timeout::NEVER`].
     pub fn get(self) -> Option<Duration> {
         self.deadline
@@ -239,6 +245,12 @@ impl Ticker {
         }
     }
 
+    /// When the timeout runs out, if it does: for a loop that bounds the requests of a check
+    /// by it (see `gitea_core::http::bound_requests`).
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// How long since [`Ticker::start`]: what a "still pending after …" reports.
     pub fn waited(&self) -> Duration {
         self.started.elapsed()
@@ -257,6 +269,8 @@ pub const OUTAGE_GRACE: Duration = Duration::from_secs(300);
 #[derive(Debug, Default)]
 pub struct Outage {
     since: Option<Instant>,
+    /// The latest failure of the outage under way, for a loop that ends inside it.
+    last: Option<Error>,
 }
 
 impl Outage {
@@ -281,6 +295,7 @@ impl Outage {
         match result {
             Ok(value) => {
                 self.since = None;
+                self.last = None;
                 Ok(Some(value))
             }
             Err(e) if !e.kind().is_transient() => Err(e),
@@ -290,9 +305,19 @@ impl Outage {
                     warn(&e);
                     now
                 });
-                if now.duration_since(since) >= OUTAGE_GRACE { Err(e) } else { Ok(None) }
+                if now.duration_since(since) >= OUTAGE_GRACE {
+                    return Err(e);
+                }
+                self.last = Some(e);
+                Ok(None)
             }
         }
+    }
+
+    /// The latest failure, when the last poll failed and was ridden out: what a loop that stops
+    /// (on its timeout) inside an outage reports, rather than success it never saw.
+    pub fn take_failure(&mut self) -> Option<Error> {
+        self.last.take()
     }
 }
 
@@ -363,6 +388,8 @@ mod tests {
         assert_eq!(timeout("10m").get(), Some(Duration::from_secs(600)));
         assert!("-1".parse::<Timeout>().is_err());
         assert!("ten".parse::<Timeout>().is_err());
+        assert_eq!(Timeout::after(Duration::ZERO), Timeout::NEVER);
+        assert_eq!(Timeout::after(Duration::from_secs(60)), timeout("1m"));
     }
 
     /// Bug this prevents: a wait too long to count panicking in the arithmetic instead of

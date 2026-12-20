@@ -1,6 +1,8 @@
 # Exit codes
 
-    0    success, including an empty list, and a --dry-run that stopped at a write
+    0    success, including an empty list, a --dry-run that stopped at a write, and a
+         stream (notification watch) that reached its --timeout after a check that
+         answered (one whose latest checks were failing exits with that failure's code)
     1    the command failed, including a failed check (pr checks, commit status) or
          failed CI (ci)
     2    usage error: an unknown command or flag, a missing or invalid argument, or a
@@ -12,7 +14,8 @@
     7    server error (5xx)
     8    no result yet: rate limited, checks or CI still pending, no CI run appeared
          before `ci watch --appear-timeout`, or a command that waits with --timeout
-         reached it first; wait and retry
+         reached it first (for notification watch: no check answered; start it over);
+         wait and retry
     130  interrupted with Ctrl-C, also at a prompt
 
 0, 1, 2 and 4 match `gh`. An empty list is success, so `if gea pr list …` tests

@@ -971,29 +971,42 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         hits: ["notifyGetList", "notifyGetRepoList", "notifyReadThread", "notifyGetThread"]
     );
 
-    let (code, body) = inst.api_as(
-        &reporter.token,
-        "POST",
-        &format!("repos/{}/issues", repo.slug()),
-        Some(r#"{"title":"a thread to walk"}"#),
-    );
-    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    // Two issues, so two threads: `pin` and `unpin` take several ids.
+    for title in ["a thread to walk", "a second thread"] {
+        let (code, body) = inst.api_as(
+            &reporter.token,
+            "POST",
+            &format!("repos/{}/issues", repo.slug()),
+            Some(&format!(r#"{{"title":"{title}"}}"#)),
+        );
+        assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    }
 
-    let listed_ids = || -> Vec<i64> {
-        let run = inst.gea(["notification", "list", "-R", &repo.slug(), "--json", "id"]);
+    let slug = repo.slug();
+    let listed_with = |extra: &[&str]| -> Vec<i64> {
+        let mut args = vec!["notification", "list", "-R", &slug, "--json", "id"];
+        args.extend(extra);
+        let run = inst.gea(&args);
         run.json()
             .as_array()
             .map(|a| a.iter().filter_map(|n| n["id"].as_i64()).collect())
             .unwrap_or_default()
     };
+    let listed_ids = || listed_with(&[]);
     assert!(
-        wait_until(60, || !listed_ids().is_empty()),
+        wait_until(60, || listed_ids().len() >= 2),
         "the instance never delivered a notification, so this test would have proved nothing \
          about changing one's state.\n{}",
         inst.logs()
     );
-    let id = listed_ids()[0];
+    let ids = listed_ids();
+    let (id, second) = (ids[0], ids[1]);
     let id_s = id.to_string();
+    let second_s = second.to_string();
+
+    // `--type` is the subject's type, filtered by the server.
+    assert!(listed_with(&["--type", "issue"]).contains(&id), "--type issue lost an issue thread");
+    assert!(listed_with(&["--type", "commit"]).is_empty(), "--type commit kept issue threads");
 
     // Out of band, every time: each of these commands answers with the thread it just patched,
     // so reading the command's own output would only prove the server echoed itself.
@@ -1027,6 +1040,29 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         "pin reported success and changed nothing"
     );
 
+    // Several ids at once: both pinned, then both unpinned (unread again).
+    let pinned_of = |thread_id: i64| -> serde_json::Value {
+        expect_json(
+            &format!("GET /notifications/threads/{thread_id}"),
+            inst.api("GET", &format!("notifications/threads/{thread_id}"), None),
+        )["pinned"]
+            .clone()
+    };
+    let both = inst.gea(["notification", "pin", &id_s, &second_s, "--json", "id,pinned"]);
+    both.assert_ok("gea notification pin <a> <b> --json id,pinned");
+    // Several ids print one array, in the order given.
+    assert_eq!(
+        both.json(),
+        serde_json::json!([{"id": id, "pinned": true}, {"id": second, "pinned": true}]),
+        "pin <a> <b> --json"
+    );
+    assert_eq!(pinned_of(second), serde_json::json!(true), "the second id was not pinned");
+    assert_eq!(pinned_of(id), serde_json::json!(true), "the first id was not pinned");
+    inst.gea(["notification", "unpin", &second_s, &id_s])
+        .assert_ok("gea notification unpin <b> <a>");
+    assert_eq!(pinned_of(second), serde_json::json!(false), "the second id is still pinned");
+    inst.gea(["notification", "pin", &id_s]).assert_ok("gea notification pin <id>, again");
+
     // `notification list` with no `-R` is a different endpoint (`/notifications`, not
     // `/repos/{o}/{r}/notifications`), so the pinned thread has to be findable through it too.
     let pinned =
@@ -1054,6 +1090,109 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
     inst.gea(["raw", "notify", "get-thread", &id_s]).assert_ok("gea raw notify get-thread");
 }
 
+/// `view` reads a thread and the latest comment on it without marking it read, unless asked;
+/// `watch` streams the inbox, one JSON object a line, and stops at its timeout with success.
+#[test]
+fn viewing_and_watching_a_notification() {
+    let inst = instance_or_skip!();
+    let reporter = inst
+        .scoped_user("notifviewer", &["all"])
+        .unwrap_or_else(|e| panic!("a second account is needed to fill the inbox: {e}"));
+    let repo = TestRepo::create_initialized(inst, "notif-view");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(
+        porcelain: ["notification view", "notification watch"],
+        hits: ["notifyGetThread", "notifyGetList", "issueGetComment"]
+    );
+
+    let slug = repo.slug();
+    let (code, body) = inst.api_as(
+        &reporter.token,
+        "POST",
+        &format!("repos/{slug}/issues"),
+        Some(r#"{"title":"a thread to view"}"#),
+    );
+    assert!((200..300).contains(&code), "seeding the issue failed: HTTP {code}: {body}");
+    let issue: serde_json::Value = serde_json::from_str(&body).expect("an issue");
+    let number = issue["number"].as_i64().expect("an issue number");
+    let marker = format!("latest-comment-{}", std::process::id());
+    let (code, body) = inst.api_as(
+        &reporter.token,
+        "POST",
+        &format!("repos/{slug}/issues/{number}/comments"),
+        Some(&format!(r#"{{"body":"{marker}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "seeding the comment failed: HTTP {code}: {body}");
+
+    let thread_id = || -> Option<i64> {
+        let run = inst.gea(["notification", "list", "-R", &slug, "--json", "id"]);
+        run.json().as_array().and_then(|a| a.first()).and_then(|n| n["id"].as_i64())
+    };
+    assert!(wait_until(60, || thread_id().is_some()), "no notification arrived\n{}", inst.logs());
+    let id = thread_id().expect("a thread");
+    let id_s = id.to_string();
+    let unread = || -> serde_json::Value {
+        expect_json(
+            &format!("GET /notifications/threads/{id}"),
+            inst.api("GET", &format!("notifications/threads/{id}"), None),
+        )["unread"]
+            .clone()
+    };
+
+    // The latest comment can lag the thread by a moment; poll for it.
+    assert!(
+        wait_until(30, || inst.gea(["notification", "view", &id_s]).stdout.contains(&marker)),
+        "`notification view` never showed the latest comment"
+    );
+    assert_eq!(
+        unread(),
+        serde_json::json!(true),
+        "view marked the thread read without --mark-read"
+    );
+
+    inst.gea(["notification", "view", &id_s, "--mark-read"])
+        .assert_ok("gea notification view --mark-read");
+    assert_eq!(unread(), serde_json::json!(false), "--mark-read did not mark the thread read");
+
+    let started = std::time::Instant::now();
+    let watched = inst.gea([
+        "notification",
+        "watch",
+        "--timeout",
+        "3s",
+        "--interval",
+        "1s",
+        "--json",
+        "id,unread",
+        "--type",
+        "issue",
+        "-a",
+        "-R",
+        &slug,
+    ]);
+    watched.assert_ok("gea notification watch --timeout 3s");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the watch overran its timeout"
+    );
+    let records: Vec<serde_json::Value> = watched
+        .stdout
+        .lines()
+        .map(|l| {
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: not one JSON object: {l}"))
+        })
+        .collect();
+    assert!(records.iter().all(serde_json::Value::is_object), "{}", watched.stdout);
+    assert!(
+        records.iter().any(|r| r["id"].as_i64() == Some(id)),
+        "the watch never printed thread {id}:\n{}",
+        watched.stdout
+    );
+
+    let spin = inst.gea(["notification", "watch", "--interval", "0s"]);
+    spin.assert_code(2, "gea notification watch --interval 0s");
+}
+
 // --------------------------------------------------------------------------- search
 
 /// `search repos --owner` resolves the owner's *name* to a *uid*, because `/repos/search` takes
@@ -1066,8 +1205,8 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
     let inst = instance_or_skip!();
     let repo = TestRepo::create_initialized(inst, "searchable");
     cover!(
-        porcelain: ["search repos", "search issues"],
-        hits: ["repoSearch", "issueSearchIssues", "userGet"]
+        porcelain: ["search repos", "search issues", "search prs"],
+        hits: ["repoSearch", "issueSearchIssues", "userGet", "issueListIssues"]
     );
 
     let needle = format!("needle{}", std::process::id());
@@ -1095,6 +1234,47 @@ fn searching_finds_a_repository_by_owner_and_an_issue_by_title() {
         wait_until(60, found_issue),
         "the issue never became searchable, so `search issues` could not be tested"
     );
+
+    // A typed -R searches that one repository through its own issue route, which is not
+    // indexed asynchronously. A second account opens the second issue, so -A can tell them apart.
+    let other = inst.scoped_user("searchauthor", &["all"]).expect("a second account");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let theirs = format!("{needle}-theirs");
+    let (code, body) = inst.api_as(
+        &other.token,
+        "POST",
+        &format!("repos/{}/issues", repo.slug()),
+        Some(&format!(r#"{{"title":"{theirs}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "seeding the second issue failed: HTTP {code}: {body}");
+    let slug = repo.slug();
+    let titles = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["search", "issues", "-R", &slug, "--json", "title"];
+        args.extend(extra);
+        let run = inst.gea(&args);
+        run.assert_ok(&format!("gea {}", args.join(" ")));
+        let mut got: Vec<String> = run
+            .json()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["title"].as_str().map(str::to_owned))
+            .collect();
+        got.sort();
+        got
+    };
+    assert_eq!(
+        titles(&["-A", &other.name]),
+        std::slice::from_ref(&theirs),
+        "-A kept someone else's issue"
+    );
+    assert_eq!(titles(&["--since", "1h"]), [needle.clone(), theirs.clone()], "--since 1h");
+    assert!(titles(&["--until", "2000-01-01"]).is_empty(), "--until 2000-01-01 matched");
+
+    // The review filters exist only instance-wide, and -R refuses them before any request.
+    let refused = inst.gea(["search", "prs", "-R", &slug, "--reviewed"]);
+    refused.assert_code(2, "gea search prs -R --reviewed");
+    refused.assert_says("instance-wide");
 }
 
 // --------------------------------------------------------------------------- actions surface

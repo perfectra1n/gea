@@ -38,12 +38,14 @@ pub use repo::{DefaultOwner, RepoArg};
 pub use rev::RevArg;
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
-pub use state::{OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, ThreadState};
+pub use state::{
+    OpenClosed, PrState, PrStateFilter, SortOrder, StateFilter, SubjectKind, ThreadState,
+};
 pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
-pub use when::{Deadline, EndBound, TimeBound};
+pub use when::{Deadline, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
 #[cfg(test)]

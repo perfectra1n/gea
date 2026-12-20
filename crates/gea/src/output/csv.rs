@@ -23,11 +23,31 @@ use serde_json::Value;
 
 /// Write `value` — an object, or an array of objects — as CSV with the columns `fields`.
 pub fn write(value: &Value, fields: &[String], out: &mut impl Write) -> Result<(), Error> {
+    write_rows(value, fields, Header::Write, out)
+}
+
+/// Whether [`write_rows`] starts with the header row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Header {
+    Write,
+    /// A later record of a stream whose header is already out.
+    Skip,
+}
+
+/// [`write`], for one record of a stream: the header row only when `header` says so.
+pub fn write_rows(
+    value: &Value,
+    fields: &[String],
+    header: Header,
+    out: &mut impl Write,
+) -> Result<(), Error> {
     let rows: Vec<&serde_json::Map<String, Value>> = match value {
         Value::Array(items) => items.iter().map(as_object).collect::<Result<_, _>>()?,
         other => vec![as_object(other)?],
     };
-    write_row(out, fields.iter().map(String::as_str))?;
+    if header == Header::Write {
+        write_row(out, fields.iter().map(String::as_str))?;
+    }
     for row in rows {
         let cells: Vec<String> = fields.iter().map(|f| cell(row.get(f))).collect();
         write_row(out, cells.iter().map(String::as_str))?;

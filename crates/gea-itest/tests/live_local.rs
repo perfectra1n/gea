@@ -838,6 +838,38 @@ fn status_reports_what_was_assigned_and_exclusion_removes_exactly_it() {
     bad.assert_code(2, "gea status -e with no owner");
     bad.assert_says("owner/name");
 
+    // Mentions: somebody else opens an issue that mentions you. The search index is written from
+    // a queue, so it is polled for; then `-e` removes it like every other section.
+    // Gitea never notifies or indexes a mention of yourself by yourself, hence the second
+    // account; the repository is made public so it may open an issue there.
+    let other = inst.scoped_user("statusmention", &["all"]).expect("a second account");
+    repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    let mention_title = format!("{tag}-mention");
+    let (code, body) = inst.api_as(
+        &other.token,
+        "POST",
+        &format!("repos/{slug}/issues"),
+        Some(&format!(r#"{{"title":"{mention_title}","body":"ping @{}"}}"#, inst.user)),
+    );
+    assert!((200..300).contains(&code), "seeding the mention failed: HTTP {code}: {body}");
+    let mentions = |extra: &[&str]| -> BTreeSet<String> {
+        let mut args = vec!["status", "--json", "mentions", "--limit", "100"];
+        args.extend(extra);
+        let run = inst.gea(&args);
+        run.assert_ok(&format!("gea {}", args.join(" ")));
+        run.json()["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i["title"].as_str().map(str::to_owned))
+            .collect()
+    };
+    eventually("the mention reached the issue index", || mentions(&[]).contains(&mention_title));
+    assert!(
+        !mentions(&["-e", &slug]).contains(&mention_title),
+        "-e {slug} left its own repository's mention in the report"
+    );
+
     // The fourth section is notifications, and the whole board renders on the human path too.
     let human = inst.gea(["status", "--limit", "100"]);
     human.assert_ok("gea status (human)");

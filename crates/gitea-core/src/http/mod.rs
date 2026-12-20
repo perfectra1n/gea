@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod base64;
+mod bound;
 mod confine;
 pub mod encode;
 pub mod multipart;
@@ -67,6 +68,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use bound::{Bounded, bound_requests};
 pub use confine::{confine, confine_reference};
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
@@ -901,8 +903,11 @@ impl Client {
     /// Send with retry, returning whatever status came back.
     async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
         let mut attempt = 1u32;
+        // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
+        // time, retries included, from here.
+        let started = tokio::time::Instant::now();
         loop {
-            let http = self.prepare(req, url)?;
+            let http = self.prepare(req, url, started)?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
             let sent =
@@ -924,11 +929,14 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        // A bound that this wait would cross ends the request with this answer.
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(started, after) =>
+                        {
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => return Ok(resp),
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => return Ok(resp),
                     }
                 }
                 Err(e) => {
@@ -940,11 +948,13 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(started, after) =>
+                        {
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => {
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
                             return Err(e.with_ctx(self.ctx(req, None)));
                         }
                     }
@@ -1005,7 +1015,12 @@ impl Client {
     }
 
     /// Build the wire request. The **only** place headers and URLs are assembled.
-    fn prepare(&self, req: &Request, url_override: Option<&str>) -> Result<HttpRequest> {
+    fn prepare(
+        &self,
+        req: &Request,
+        url_override: Option<&str>,
+        started: tokio::time::Instant,
+    ) -> Result<HttpRequest> {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::ACCEPT, http::HeaderValue::from_str(req.accept.header())?);
 
@@ -1053,7 +1068,8 @@ impl Client {
             }
         };
 
-        Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout: req.timeout })
+        let timeout = bound::timeout_for(started, req.timeout);
+        Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout })
     }
 
     fn url_for(&self, req: &Request, extra_query: &[(&'static str, String)]) -> String {

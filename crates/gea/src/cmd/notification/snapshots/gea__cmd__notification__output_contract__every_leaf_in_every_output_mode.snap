@@ -1,6 +1,6 @@
 ---
-source: crates/gea/src/cmd/notification.rs
-assertion_line: 591
+source: crates/gea/src/cmd/notification/mod.rs
+assertion_line: 803
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea notification list
@@ -40,13 +40,22 @@ $ gea notification read 11
 -> ok
 
 $ gea notification read 11 --json
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+id
+pinned
+repository
+subject
+unread
+updated_at
+url
+-> ok
 
 $ gea notification read 11 --jq .
--> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+{"id":11,"pinned":false,"unread":false,"url":""}
+-> ok
 
 $ gea notification read
 -> ok
 
 $ gea notification pin 11 --json id
--> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+{"id":11}
+-> ok
