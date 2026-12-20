@@ -66,9 +66,9 @@ pub enum Cmd {
     Diff(diff::Args),
     /// Merge a pull request
     Merge(merge::Args),
-    /// Close a pull request without merging
+    /// Close one or more pull requests without merging
     Close(state::CloseArgs),
-    /// Reopen a closed pull request
+    /// Reopen one or more closed pull requests
     Reopen(state::ReopenArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),

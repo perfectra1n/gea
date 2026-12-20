@@ -335,6 +335,64 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
     assert_eq!(pull(&repo, index)["state"], "open", "the reopen did not land");
 }
 
+/// Bug this prevents: `pr close N -d` deleting a head branch that has moved on since the pull
+/// request was closed, or that another open pull request is stacked on. Gitea keeps the
+/// pull request's `refs/pull/N/head` where the pull request left it; the live tip is the branch.
+#[test]
+fn closing_with_delete_branch_keeps_a_branch_that_moved_or_is_stacked_on() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr close"], hits: ["repoEditPullRequest", "repoDeleteBranch"]);
+    let repo = TestRepo::create_initialized(inst, "closedel");
+    let slug = repo.slug();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let n = open_pull_request(&repo, dir.path(), "moving", "moving.txt", "moving");
+    let before = pull(&repo, n)["head"]["sha"].as_str().unwrap_or_default().to_owned();
+
+    inst.gea(["pr", "close", &n.to_string(), "-R", &slug]).assert_ok("gea pr close");
+    commit_and_push(dir.path(), "moving", "later.txt", "later\n", "a commit after the close");
+
+    let (code, body) = repo.api("GET", "branches/moving", None);
+    assert_eq!(code, 200, "{body}");
+    let branch: serde_json::Value = serde_json::from_str(&body).expect("a branch");
+    let tip = branch["commit"]["id"].as_str().unwrap_or_default().to_owned();
+    let head_sha = pull(&repo, n)["head"]["sha"].as_str().unwrap_or_default().to_owned();
+    let (_, refs) = repo.api("GET", &format!("git/refs/pull/{n}/head"), None);
+    assert_ne!(tip, before, "the push did not move the branch");
+
+    // `head.sha` follows the branch; `refs/pull/N/head` stays where the pull request was.
+    assert_eq!(head_sha, tip, "Gitea's head.sha no longer follows the branch tip");
+    assert!(refs.contains(&before), "refs/pull/{n}/head moved with the branch: {refs}");
+
+    // Closed, and the branch has moved since: `-d` keeps it (with a note, on a terminal).
+    inst.gea(["pr", "close", &n.to_string(), "-d", "-R", &slug])
+        .assert_ok("gea pr close -d on a closed pull request");
+    let (code, _) = repo.api("GET", "branches/moving", None);
+    assert_eq!(code, 200, "a branch that moved after the close was deleted");
+
+    // Open, with another open pull request stacked on its head: `-d` closes it but keeps the
+    // branch, which Gitea would otherwise take the stacked pull request down with.
+    let open = |head: &str, base: &str| {
+        let (code, body) = repo.api(
+            "POST",
+            "pulls",
+            Some(&format!(r#"{{"title":"{head}","head":"{head}","base":"{base}","body":"x"}}"#)),
+        );
+        assert_eq!(code, 201, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).expect("a pull request")["number"]
+            .as_i64()
+            .expect("a number")
+    };
+    commit_and_push(dir.path(), "lower", "lower.txt", "lower\n", "lower");
+    let base = open("lower", "main");
+    commit_and_push(dir.path(), "upper", "upper.txt", "upper\n", "upper");
+    let upper = open("upper", "lower");
+    inst.gea(["pr", "close", &base.to_string(), "-d", "-R", &slug])
+        .assert_ok("gea pr close -d on a pull request another is stacked on");
+    let (code, _) = repo.api("GET", "branches/lower", None);
+    assert_eq!(code, 200, "the base of an open pull request was deleted");
+    assert_eq!(pull(&repo, upper)["state"], "open", "the stacked pull request was closed");
+}
+
 /// `gea pr ready` is a title edit and nothing else, because Gitea has no draft field and no
 /// `ready` endpoint — a pull request is a draft when its title carries a work-in-progress prefix.
 ///

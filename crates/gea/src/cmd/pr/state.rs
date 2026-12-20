@@ -28,7 +28,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
-use crate::args::{PrSelector, UserArg, resolve_users};
+use crate::args::{OpenClosed, PrSelector, UserArg, resolve_users};
 use crate::cmd::issue::{lock, shared, timeline};
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::targets::Plan;
@@ -40,17 +40,18 @@ use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Close a pull request without merging.
+Close pull requests without merging.
 
-Use -c/--comment to add a comment before closing.
+Use -c/--comment to add a comment before closing. Every pull request named is
+found before any is closed; with none named, the branch you are on picks it.
 
   gea pr close
   gea pr close 42 -c 'superseded by #45'
-  gea pr close 42 -d")]
+  gea pr close 42 43 -d")]
 pub struct CloseArgs {
-    /// Pull request number, URL, or branch. Defaults to the branch you are on
-    #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
 
     /// Leave this comment before closing
     #[arg(short = 'c', long, value_name = "TEXT")]
@@ -63,21 +64,23 @@ pub struct CloseArgs {
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
-Reopen a closed pull request.
+Reopen closed pull requests.
 
-Merged pull requests cannot be reopened.
+Merged pull requests cannot be reopened. Every pull request named is found
+before any is reopened; with none named, the branch you are on picks it.
 
-  gea pr reopen 42")]
+  gea pr reopen 42
+  gea pr reopen 42 43")]
 pub struct ReopenArgs {
-    /// Pull request number, URL, or branch. Defaults to the branch you are on
-    #[arg(value_name = "PR")]
-    pub pr: Option<PrSelector>,
+    /// Pull request numbers, URLs, or branches. Defaults to the branch you are on
+    #[arg(value_name = "PR", num_args = 0..)]
+    pub prs: Vec<PrSelector>,
 }
 
 pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> Result<()> {
     let api = support::api(rt);
     let plan = Plan::resolve(
-        &[Named(args.pr.as_ref())],
+        &Named::each(&args.prs),
         async |named: &Named<'_>| {
             let found = common::find(rt, globals, &api, named.0).await?;
             if found.pr.merged {
@@ -92,19 +95,30 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
     )
     .await?;
     plan.run(async |found| {
-        // The comment goes first, so a failure to close does not leave an explanation for
-        // something that is still open — and so the explanation is never lost to a failed close.
-        if let Some(text) = &args.comment {
-            let body = CreateIssueCommentOption { body: text.clone() };
-            api.issue()
-                .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
-                .await?;
+        // Already closed: neither the comment, which would explain a close that is not happening
+        // now, nor the `PATCH` is sent. Said, as `issue close` says it, and counted as done.
+        // `-d` still deletes the head branch, but only one still as the pull request left it.
+        let was_closed = already(rt, &found.pr, OpenClosed::Closed);
+        if was_closed && args.comment.is_some() {
+            support::note(rt.term(), "the -c comment was not posted: there is no close to explain");
         }
-        patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "closed" })).await?;
-        support::note(rt.term(), &format!("Closed #{}", found.pr.number));
+        if !was_closed {
+            // The comment goes first, so a failure to close does not leave an explanation for
+            // something still open, and the explanation is never lost to a failed close.
+            if let Some(text) = &args.comment {
+                let body = CreateIssueCommentOption { body: text.clone() };
+                api.issue()
+                    .create_comment(&found.slug.owner, &found.slug.name, found.index(), &body)
+                    .await?;
+            }
+            let state = serde_json::json!({ "state": "closed" });
+            patch(rt, &found.slug, found.index(), state).await?;
+            support::note(rt.term(), &format!("Closed #{}", found.pr.number));
+        }
 
         if args.delete_branch {
-            delete_head_branch(rt, &api, &found.slug, &found.pr).await;
+            let since = if was_closed { Since::ClosedBefore } else { Since::JustClosed };
+            delete_head_branch(rt, &api, &found.slug, &found.pr, since).await?;
         }
         Ok(())
     })
@@ -114,7 +128,7 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
 pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -> Result<()> {
     let api = support::api(rt);
     let plan = Plan::resolve(
-        &[Named(args.pr.as_ref())],
+        &Named::each(&args.prs),
         async |named: &Named<'_>| {
             let found = common::find(rt, globals, &api, named.0).await?;
             if found.pr.merged {
@@ -129,11 +143,24 @@ pub async fn run_reopen(rt: &Runtime, globals: &GlobalOpts, args: &ReopenArgs) -
     )
     .await?;
     plan.run(async |found| {
+        if already(rt, &found.pr, OpenClosed::Open) {
+            return Ok(());
+        }
         patch(rt, &found.slug, found.index(), serde_json::json!({ "state": "open" })).await?;
         support::note(rt.term(), &format!("Reopened #{}", found.pr.number));
         Ok(())
     })
     .await
+}
+
+/// Whether `pr` is in `state` already, said beside the other notes when it is: `#9 is already
+/// closed`.
+fn already(rt: &Runtime, pr: &PullRequest, state: OpenClosed) -> bool {
+    let here = OpenClosed::try_from(&pr.state).ok() == Some(state);
+    if here {
+        support::note(rt.term(), &format!("#{} is already {state}", pr.number));
+    }
+    here
 }
 
 // ---------------------------------------------------------------------- lock, unlock, timeline
@@ -212,6 +239,17 @@ pub async fn run_timeline(
 /// current branch's when they typed none.
 struct Named<'a>(Option<&'a PrSelector>);
 
+impl<'a> Named<'a> {
+    /// Each pull request typed, or the current branch's alone when none was.
+    fn each(prs: &'a [PrSelector]) -> Vec<Self> {
+        if prs.is_empty() {
+            vec![Named(None)]
+        } else {
+            prs.iter().map(|p| Named(Some(p))).collect()
+        }
+    }
+}
+
 impl std::fmt::Display for Named<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
@@ -221,24 +259,173 @@ impl std::fmt::Display for Named<'_> {
     }
 }
 
-/// Delete the head branch on the server after closing. Best-effort and quiet.
+/// When the pull request whose head branch `-d` deletes was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Since {
+    /// By this command, so the branch is still where the pull request left it.
+    JustClosed,
+    /// Before this command: the branch may have moved on since.
+    ClosedBefore,
+}
+
+/// Delete the head branch on the server after closing. Best-effort and quiet: a branch kept is
+/// a note, as is a delete that failed. A delete a dry run withheld is returned, as every
+/// withheld write is the command's answer.
 ///
-/// An AGit pull request has no branch, and a fork's branch is not ours to delete — so both are
-/// skipped with a note rather than producing a 403 that looks like a failure of the close.
-async fn delete_head_branch(rt: &Runtime, api: &Api, slug: &RepoSlug, pr: &PullRequest) {
+/// An AGit pull request has no branch, and a fork's branch is not ours to delete, so both are
+/// skipped with a note rather than producing a 403 that looks like a failure of the close. A
+/// branch another open pull request uses, as head or as base, is kept: Gitea closes a pull
+/// request whose base branch is deleted. One closed earlier ([`Since::ClosedBefore`]) is kept too
+/// when it has moved past `refs/pull/N/head`, which Gitea leaves where the pull request was
+/// (its `head.sha` follows the branch while it exists).
+///
+/// The minimal form of the checks `gea pr clean` makes before deleting a head branch
+/// (`cmd::pr::cleanup::inspect_remote_head` on the pull-request workstream's branch).
+async fn delete_head_branch(
+    rt: &Runtime,
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    since: Since,
+) -> Result<()> {
     if common::is_agit(pr) {
         support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
-        return;
+        return Ok(());
     }
-    let Some(head) = pr.head.as_ref() else { return };
+    let Some(head) = pr.head.as_ref() else { return Ok(()) };
+    // Gitea points the head at the pull request's own ref once its branch is deleted.
+    if head.r#ref.starts_with("refs/pull/") {
+        support::note(rt.term(), "its head branch is already deleted");
+        return Ok(());
+    }
     if !super::common::head_in_repo(slug, pr) {
         support::note(rt.term(), "the head branch is in another repository, so it was left alone");
-        return;
+        return Ok(());
     }
-    match api.repo().delete_branch(&slug.owner, &slug.name, &head.r#ref).await {
-        Ok(()) => support::note(rt.term(), &format!("deleted branch {}", head.r#ref)),
-        Err(e) => support::note(rt.term(), &format!("could not delete branch {}: {e}", head.r#ref)),
+    let branch = &head.r#ref;
+    let said = match kept(api, slug, pr, branch, since).await {
+        Some(why) => why,
+        None => match api.repo().delete_branch(&slug.owner, &slug.name, branch).await {
+            Ok(()) => format!("deleted branch {branch}"),
+            Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+            Err(e) => format!("could not delete branch {branch}: {e}"),
+        },
+    };
+    support::note(rt.term(), &crate::output::table::defang_line(&said));
+    Ok(())
+}
+
+/// Why `branch`, the head of `pr`, is not to be deleted, said as a note; `None` to delete it.
+/// A read that fails keeps the branch: `-d` is a convenience, a lost branch is not.
+async fn kept(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    branch: &str,
+    since: Since,
+) -> Option<String> {
+    use futures::TryStreamExt;
+
+    let (o, r) = (&slug.owner, &slug.name);
+    let tip = match api.repo().get_branch(o, r, branch).await {
+        Ok(found) => match found.commit {
+            Some(commit) => commit.id,
+            None => return Some(format!("kept branch {branch}: its tip could not be read")),
+        },
+        Err(e) if is_missing(&e) => return Some(format!("branch {branch} is already deleted")),
+        Err(e) => return Some(format!("kept branch {branch}: it could not be read ({e})")),
+    };
+    if since == Since::ClosedBefore {
+        let name = format!("refs/pull/{}/head", pr.number);
+        let frozen = match api.repo().list_git_refs(o, r, &format!("pull/{}/head", pr.number)).await
+        {
+            Ok(refs) => refs.into_iter().find(|f| f.r#ref == name).and_then(|f| f.object),
+            Err(e) => return Some(format!("kept branch {branch}: {name} could not be read ({e})")),
+        };
+        let Some(frozen) = frozen else {
+            return Some(format!("kept branch {branch}: {name} is not there to compare with"));
+        };
+        if tip != frozen.sha {
+            let now: String = tip.chars().take(7).collect();
+            return Some(format!(
+                "kept branch {branch}: it has moved past the pull request (now at {now})"
+            ));
+        }
     }
+    let query = gitea_client::query::RepoListPullRequestsQuery::default()
+        .with_state(crate::args::StateFilter::Open.as_query());
+    let open: Vec<PullRequest> =
+        match api.repo().list_pull_requests(o, r, &query).try_collect().await {
+            Ok(open) => open,
+            Err(e) => {
+                return Some(format!(
+                    "kept branch {branch}: its open pull requests could not be read ({e})"
+                ));
+            }
+        };
+    let uses = |side: Option<&gitea_model::PrBranchInfo>| {
+        side.is_some_and(|b| {
+            b.r#ref == branch
+                && b.repo.as_ref().is_none_or(|repo| slug.is_full_name(&repo.full_name))
+        })
+    };
+    let users: Vec<String> = open
+        .iter()
+        .filter(|other| other.number != pr.number)
+        .filter(|other| uses(other.head.as_ref()) || uses(other.base.as_ref()))
+        .map(|other| format!("#{}", other.number))
+        .collect();
+    if !users.is_empty() {
+        return Some(format!(
+            "kept branch {branch}: open pull request {} still uses it",
+            users.join(", ")
+        ));
+    }
+    // In a fork, a pull request into the parent may come from this branch too.
+    let parent = match api.repo().get(o, r).await {
+        Ok(repo) => repo.parent.map(|p| p.full_name),
+        Err(e) => return Some(format!("kept branch {branch}: {slug} could not be read ({e})")),
+    };
+    let parent = parent?;
+    let Some((po, pn)) = parent.split_once('/') else {
+        return Some(format!("kept branch {branch}: its parent {parent:?} is not owner/name"));
+    };
+    let upstream: Vec<PullRequest> = match api
+        .repo()
+        .list_pull_requests(po, pn, &query)
+        .try_collect()
+        .await
+    {
+        Ok(open) => open,
+        Err(e) => {
+            return Some(format!(
+                "kept branch {branch}: the open pull requests of {parent}, which this repository \
+                     is a fork of, could not be read ({e})"
+            ));
+        }
+    };
+    let from_here: Vec<String> = upstream
+        .iter()
+        .filter(|other| {
+            other.head.as_ref().is_some_and(|h| {
+                h.r#ref == branch
+                    && h.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
+            })
+        })
+        .map(|other| format!("{parent}#{}", other.number))
+        .collect();
+    (!from_here.is_empty()).then(|| {
+        format!("kept branch {branch}: open pull request {} comes from it", from_here.join(", "))
+    })
+}
+
+/// A 404 for a branch: it is not there.
+fn is_missing(e: &gitea_core::Error) -> bool {
+    use gitea_core::ErrorKind as Kind;
+    matches!(
+        e.kind(),
+        Kind::ResourceNotFound { .. } | Kind::RouteNotFound { .. } | Kind::RepoNotFound { .. }
+    )
 }
 
 // ------------------------------------------------------------------------------------------ ready
@@ -561,6 +748,280 @@ async fn patch(rt: &Runtime, slug: &RepoSlug, index: i64, body: Value) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pull requests 5 and 6 (open), 8 (merged), and 9 and 10 (closed), whose state can be
+    /// changed and which take comments.
+    fn closable() -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        closable_with(Some("abc"), None)
+    }
+
+    /// [`closable`], with every head branch's tip at `tip` (`None`: the branches are gone), and
+    /// pull request 6 open from and into `other` when given (else from `b6` into `main`). As
+    /// Gitea does, a pull request's `head.sha` is its branch's tip while the branch exists;
+    /// `refs/pull/N/head`, which Gitea leaves where the pull request was, is `abc`.
+    fn closable_with(
+        tip: Option<&str>,
+        other: Option<(&str, &str)>,
+    ) -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        std::sync::Arc::new(closable_fake(tip, other, r#"{"full_name":"o/r","fork":false}"#))
+    }
+
+    /// [`closable_with`], unwrapped, with `GET /repos/o/r` answering `repo`.
+    fn closable_fake(
+        tip: Option<&str>,
+        other: Option<(&str, &str)>,
+        repo: &str,
+    ) -> gitea_core::http::FakeTransport {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let sha = tip.unwrap_or("abc");
+        let open = |n: i64, (head, base): (&str, &str)| {
+            format!(
+                r#"{{"id":{n}0,"number":{n},"title":"t{n}","state":"open","head":{{"ref":"{head}","label":"{head}","sha":"{sha}","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"{base}","sha":"def","repo":{{"full_name":"o/r"}}}}}}"#
+            )
+        };
+        let listing =
+            format!("[{},{}]", open(5, ("b5", "main")), open(6, other.unwrap_or(("b6", "main"))));
+        let mut fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            testing::one_page(&listing),
+        );
+        let prs = [(5, false, "open"), (6, false, "open"), (8, true, "closed")];
+        for (n, merged, state) in
+            prs.into_iter().chain([(9, false, "closed"), (10, false, "closed")])
+        {
+            let path = format!("/api/v1/repos/o/r/pulls/{n}");
+            let body = format!(
+                r#"{{"id":{n}0,"number":{n},"title":"t{n}","state":"{state}","merged":{merged},"head":{{"ref":"b{n}","label":"b{n}","sha":"{sha}","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"main","sha":"def"}}}}"#
+            );
+            fake = testing::on(fake, "GET", &path, Canned::json(200, body.clone()));
+            fake = testing::on(fake, "PATCH", &path, Canned::json(200, body));
+            let comments = format!("/api/v1/repos/o/r/issues/{n}/comments");
+            fake = testing::on(fake, "POST", &comments, Canned::json(201, r#"{"id":1}"#));
+            let branch = format!("/api/v1/repos/o/r/branches/b{n}");
+            fake = testing::on(fake, "DELETE", &branch, testing::empty());
+            let read = match tip {
+                // A branch whose tip the server did not say.
+                Some("") => Canned::json(200, format!(r#"{{"name":"b{n}"}}"#)),
+                Some(tip) => {
+                    Canned::json(200, format!(r#"{{"name":"b{n}","commit":{{"id":"{tip}"}}}}"#))
+                }
+                None => Canned::json(404, r#"{"message":"branch does not exist"}"#),
+            };
+            fake = testing::on(fake, "GET", &branch, read);
+            let frozen = format!(
+                r#"[{{"ref":"refs/pull/{n}/head","object":{{"type":"commit","sha":"abc"}}}}]"#
+            );
+            let pull_ref = format!("/api/v1/repos/o/r/git/refs/pull/{n}/head");
+            fake = testing::on(fake, "GET", &pull_ref, Canned::json(200, frozen));
+        }
+        testing::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, repo))
+    }
+
+    /// Decision #29: `pr close 5 6` closes both, one `PATCH` each, as `pr reopen 9 10` reopens.
+    #[test]
+    fn close_takes_several_pull_requests() {
+        use crate::cmd::support::testing;
+
+        for (verb, prs) in [("close", ["5", "6"]), ("reopen", ["9", "10"])] {
+            let fake = closable();
+            testing::run_argv(
+                &["pr", verb, prs[0], prs[1], "-R", "o/r"],
+                fake.clone(),
+                testing::checkout,
+            )
+            .unwrap();
+            for n in prs {
+                let path = format!("/api/v1/repos/o/r/pulls/{n}");
+                assert_eq!(testing::calls(&fake, "PATCH", &path).len(), 1, "{verb} #{n}");
+            }
+        }
+    }
+
+    /// Bug this prevents: `pr close 9 -c why` on a closed pull request leaving a comment that
+    /// explains a close that did not happen now, and sending a `PATCH` that changes nothing.
+    /// It is left alone, as `issue close` leaves a closed issue, and the command succeeds.
+    #[test]
+    fn a_pull_request_already_in_the_state_is_left_alone() {
+        use crate::cmd::support::testing;
+
+        for argv in [
+            &["pr", "close", "9", "-c", "why", "-R", "o/r"][..],
+            &["pr", "reopen", "5", "-R", "o/r"][..],
+        ] {
+            let fake = closable();
+            let (result, _) = testing::run_captured(argv, fake.clone(), testing::checkout);
+            result.unwrap();
+            let writes: Vec<_> =
+                testing::requests(&fake).into_iter().filter(|r| !r.starts_with("GET")).collect();
+            assert!(writes.is_empty(), "{argv:?}: {writes:?}");
+        }
+    }
+
+    /// Bug this prevents: `pr close 9 -d` on a closed pull request leaving its head branch,
+    /// which is what was asked for. Only the comment and the `PATCH` are skipped.
+    #[test]
+    fn delete_branch_still_runs_on_a_closed_pull_request() {
+        use crate::cmd::support::testing;
+
+        let fake = closable();
+        let argv = ["pr", "close", "9", "-d", "-c", "why", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        let writes: Vec<_> =
+            testing::requests(&fake).into_iter().filter(|r| !r.starts_with("GET")).collect();
+        assert_eq!(writes, ["DELETE /api/v1/repos/o/r/branches/b9"]);
+    }
+
+    /// Bug this prevents: `pr close 9 -d` on a pull request closed long ago deleting a head branch
+    /// that has moved on since, or that another open pull request now comes from. Either is
+    /// left alone with a note saying why.
+    #[test]
+    fn delete_branch_on_a_closed_pull_request_leaves_a_branch_still_in_use() {
+        use crate::cmd::support::testing;
+
+        for fake in [
+            closable_with(Some("f00d"), None),
+            closable_with(Some("abc"), Some(("b9", "main"))),
+            closable_with(Some("abc"), Some(("b6", "b9"))),
+            closable_with(None, None),
+        ] {
+            let argv = ["pr", "close", "9", "-d", "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            result.unwrap();
+            let writes: Vec<_> =
+                testing::requests(&fake).into_iter().filter(|r| !r.starts_with("GET")).collect();
+            assert!(writes.is_empty(), "{writes:?}");
+        }
+    }
+
+    /// Bug this prevents: `pr close 9 -d` in a fork deleting a branch that an open pull request
+    /// in the parent repository comes from. The parent's open pull requests are read; when they
+    /// cannot be, the branch is kept too.
+    #[test]
+    fn delete_branch_in_a_fork_keeps_a_branch_the_parent_uses() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let fork = r#"{"full_name":"o/r","fork":true,"parent":{"full_name":"up/r"}}"#;
+        let used = r#"[{"id":70,"number":7,"title":"up","state":"open","head":{"ref":"b9","label":"o:b9","sha":"abc","repo":{"full_name":"o/r"}},"base":{"ref":"main","sha":"def","repo":{"full_name":"up/r"}}}]"#;
+        let in_use = testing::on(
+            closable_fake(Some("abc"), None, fork),
+            "GET",
+            "/api/v1/repos/up/r/pulls",
+            testing::one_page(used),
+        );
+        let unreadable = testing::on(
+            closable_fake(Some("abc"), None, fork),
+            "GET",
+            "/api/v1/repos/up/r/pulls",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let unused = testing::on(
+            closable_fake(Some("abc"), None, fork),
+            "GET",
+            "/api/v1/repos/up/r/pulls",
+            testing::one_page("[]"),
+        );
+        for (fake, deleted) in [(in_use, false), (unreadable, false), (unused, true)] {
+            let fake = std::sync::Arc::new(fake);
+            let argv = ["pr", "close", "9", "-d", "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            result.unwrap();
+            let writes: Vec<_> =
+                testing::requests(&fake).into_iter().filter(|r| !r.starts_with("GET")).collect();
+            assert_eq!(writes.is_empty(), !deleted, "{writes:?}");
+        }
+    }
+
+    /// A head whose branch Gitea already deleted reads as `refs/pull/N/head`: nothing is asked
+    /// of the branch routes, and nothing is deleted. A branch with no tip is kept.
+    #[test]
+    fn a_head_already_deleted_or_without_a_tip_is_left_alone() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"id":40,"number":4,"title":"t4","state":"closed","head":{"ref":"refs/pull/4/head","label":"b4","sha":"abc","repo":{"full_name":"o/r"}},"base":{"ref":"main","sha":"def"}}"#;
+        let fake = std::sync::Arc::new(testing::on(
+            closable_fake(Some("abc"), None, r#"{"full_name":"o/r"}"#),
+            "GET",
+            "/api/v1/repos/o/r/pulls/4",
+            Canned::json(200, pr),
+        ));
+        let (result, _) = testing::run_captured(
+            &["pr", "close", "4", "-d", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(testing::requests(&fake).iter().all(|r| !r.contains("/branches/")));
+
+        let fake = closable_with(Some(""), None);
+        let (result, _) = testing::run_captured(
+            &["pr", "close", "9", "-d", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(testing::requests(&fake).iter().all(|r| !r.starts_with("DELETE")));
+    }
+
+    /// Bug this prevents: `pr close 9 -d --dry-run` printing "could not delete branch" for the
+    /// delete the dry run withheld. The withheld write is the command's answer, as every other
+    /// withheld write is.
+    #[test]
+    fn a_dry_run_delete_is_withheld_not_failed() {
+        use crate::cmd::support::testing;
+
+        let fake = closable();
+        let (result, _) = testing::run_captured(
+            &["pr", "close", "9", "-d", "-R", "o/r", "--dry-run"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e), "{e:?}");
+    }
+
+    /// Bug this prevents: `pr close 5 -d` on an open pull request that another open pull request
+    /// is stacked on deleting its head branch, which Gitea answers by closing the stacked one.
+    /// The pull request is closed; the branch is kept, with a note saying why.
+    #[test]
+    fn delete_branch_keeps_the_base_of_a_stacked_pull_request() {
+        use crate::cmd::support::testing;
+
+        let fake = closable_with(Some("abc"), Some(("b6", "b5")));
+        let argv = ["pr", "close", "5", "-d", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        let writes: Vec<_> =
+            testing::requests(&fake).into_iter().filter(|r| !r.starts_with("GET")).collect();
+        assert_eq!(writes, ["PATCH /api/v1/repos/o/r/pulls/5"]);
+    }
+
+    /// Bug this prevents: `pr close 5 8`, with #8 merged, closing #5 and then failing, leaving
+    /// the user to work out which changed. Every pull request is checked first; nothing is sent.
+    #[test]
+    fn a_merged_pull_request_among_several_changes_none() {
+        use crate::cmd::support::testing;
+
+        for verb in ["close", "reopen"] {
+            let fake = closable();
+            let argv = ["pr", verb, "5", "8", "-R", "o/r"];
+            let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+            assert!(
+                matches!(err.kind(), gitea_core::ErrorKind::TargetsFailed { .. }),
+                "{verb}: {err:?}"
+            );
+            assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/5").is_empty());
+        }
+    }
 
     /// `labels: []` on the wire means "remove every label", so a title-only edit that sent one
     /// would strip the labels. The generated model no longer sends it: a not-required

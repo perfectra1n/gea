@@ -263,11 +263,13 @@ Per-host connection settings have no `gh` counterpart either. `gea auth login --
 
 Visibility follows `gea repo create`: `--public` or `--private`, or the prompt, never a default.
 
-## 18. `issue close`, `reopen` and `delete` take several numbers
+## 18. `issue close`, `reopen` and `delete`, and `pr close` and `reopen`, take several targets
 
 `gh issue close` takes one issue. `gea issue close 4 5 6` (and `reopen`, and `delete`) takes several, the way the official Gitea CLI does, with one rule `gt` does not have: **every number is checked before any issue is changed.** A typo in the third number is reported, with exit 1, and the first two are left as they were, rather than closed with the user left to work out which. When every check passes, each issue is changed in turn; one that then fails is reported on stderr, the rest still run, and the command exits 1. `delete` asks once, naming every issue.
 
 With one number nothing differs from `gh`: the same output, and the same exit code (a missing issue is 5). With several, `--json` prints one array of the issues that changed rather than one document per issue. An issue already in the state asked for is left alone with a note on stderr and counts as done, and a number that is a pull request is refused before anything is written, naming `gea pr close N`: Gitea's issue routes accept pull requests, so without the check `gea issue close 7` would close pull request 7.
+
+`gea pr close 42 43` and `gea pr reopen 42 43` follow the same rule: every pull request named (by number, URL or branch) is found, and a merged one refused, before any is changed. With none named, the branch you are on picks the one pull request, as before; `-c` and `-d` apply to each. A pull request already closed (or, for `reopen`, open) is left alone with a note, its comment not posted, and counts as done; `-d` still deletes its head branch, unless the branch has moved past the pull request since (past `refs/pull/N/head`, which Gitea leaves where the pull request was). Whichever the state, `-d` keeps a head branch that another open pull request uses as head or base, since Gitea closes a pull request whose base branch is deleted, and, in a fork, one that an open pull request into the parent repository comes from (or every branch, when the parent's pull requests cannot be read); a kept branch is said in a note with the reason.
 
 ## 19. `issue list --kind` and `--no-assignee`, and `issue timeline`
 
