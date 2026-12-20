@@ -352,17 +352,21 @@ pub fn select<'a>(
     // one file.
     let file =
         |a: &Attachment| Path::new(&a.name).file_name().map(|f| f.to_string_lossy().into_owned());
+    // Two of the very same name first: no name tells them apart, so renaming "one" takes its
+    // id. Looked for before twins that differ in case, which a rename by name does fix, so the
+    // advice given is never one that leaves the harder pair in place.
+    for (i, a) in picked.iter().enumerate() {
+        if picked[..i].iter().any(|earlier| earlier.name == a.name) {
+            let hits = picked.iter().copied().filter(|other| other.name == a.name).collect();
+            return Err(by_id(holder, &a.name, hits));
+        }
+    }
     for (i, a) in picked.iter().enumerate() {
         let Some(this) = file(a) else { continue };
         let twin = picked[..i].iter().find(|earlier| {
             file(earlier).is_some_and(|other| support::resolve::same_name_ci(&other, &this))
         });
         let Some(twin) = twin else { continue };
-        // The very same name: no name tells them apart, so renaming "one" takes its id.
-        if twin.name == a.name {
-            let hits = picked.iter().copied().filter(|other| other.name == a.name).collect();
-            return Err(by_id(holder, &a.name, hits));
-        }
         return Err(support::usage(format!(
             "{} has {}s called {:?} and {:?}, which would be saved to one file; rename one of \
              them first",
@@ -422,10 +426,17 @@ fn pick<'a>(
     )))
 }
 
-/// `name` answered by several of `hits`, ignoring case. Narrowed to those called exactly
-/// `name`: two or more of the very same name only an id tells apart, so the ids and the by-id
-/// commands; none, and names that differ only in case, which typing one exactly picks.
+/// `name` answered by several of `hits`, ignoring case. Hits that all share one name, or two or
+/// more called exactly `name`, only an id tells apart: the ids and the by-id commands. Otherwise
+/// names that differ only in case, which typing one exactly picks.
 fn ambiguous(holder: &Holder<'_>, name: &str, hits: Vec<&Attachment>) -> gitea_core::Error {
+    // All of one name, whatever the case typed: no name tells them apart either.
+    if let Some(first) = hits.first()
+        && hits.iter().all(|a| a.name == first.name)
+    {
+        let called = first.name.clone();
+        return by_id(holder, &called, hits);
+    }
     let exact: Vec<&Attachment> = hits.iter().copied().filter(|a| a.name == name).collect();
     if exact.len() > 1 {
         return by_id(holder, name, exact);
@@ -791,6 +802,33 @@ mod tests {
         let twins = [attachment("A.tgz"), attachment("a.TGZ"), attachment("checksums.txt")];
         let e = select(&RELEASE, &twins, &pats(&["a.tgz", "*.txt"])).unwrap_err();
         assert!(e.to_string().contains("name one exactly"), "{e}");
+    }
+
+    /// Bug this prevents: `-p A.TGZ` facing two assets both called `a.tgz` told to "name one
+    /// exactly", which cannot pick one of two of the very same name. Hits that all share one
+    /// name get the by-id advice, whatever the case typed.
+    #[test]
+    fn hits_of_one_name_typed_in_another_case_get_the_by_id_advice() {
+        let named = |id: i64, name: &str| -> Attachment {
+            serde_json::from_value(serde_json::json!({"id": id, "name": name})).unwrap()
+        };
+        let items = [named(4, "a.tgz"), named(5, "a.tgz")];
+        let e = select(&RELEASE, &items, &["A.TGZ".to_owned()]).unwrap_err();
+        assert!(e.to_string().contains("(ids 4, 5)"), "{e}");
+        assert!(!e.to_string().contains("name one exactly"), "{e}");
+    }
+
+    /// Bug this prevents: a bare download of `A.tgz`, `a.tgz`, `a.tgz` told to rename one of
+    /// `A.tgz` and `a.tgz`, which leaves the two of the very same name. An exact twin is looked
+    /// for first, and gets the by-id advice.
+    #[test]
+    fn an_exact_twin_is_found_before_one_differing_in_case() {
+        let named = |id: i64, name: &str| -> Attachment {
+            serde_json::from_value(serde_json::json!({"id": id, "name": name})).unwrap()
+        };
+        let items = [named(4, "A.tgz"), named(5, "a.tgz"), named(6, "a.tgz")];
+        let e = select(&RELEASE, &items, &[]).unwrap_err();
+        assert!(e.to_string().contains("(ids 5, 6)"), "{e}");
     }
 
     /// Bug this prevents: an ambiguous name whose hits include two of the very name typed and

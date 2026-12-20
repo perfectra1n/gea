@@ -723,7 +723,21 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                                 let _ = api.repo().delete_tag(&repo.owner, &repo.name, tag).await;
                             }
                             Ok(false) => {}
-                            Err(check) => return Err(check),
+                            // Said as what it is: the tag check failed, while the release
+                            // DELETE was only previewed.
+                            Err(check) => {
+                                let context = format!(
+                                    "dry run: the DELETE of release {} was previewed, but \
+                                     checking whether its git tag exists failed, so whether the \
+                                     real run deletes the tag is not known",
+                                    release.tag_name
+                                );
+                                let hint = match &check.ctx.hint {
+                                    Some(hint) => format!("{context}\n{hint}"),
+                                    None => context,
+                                };
+                                return Err(check.with_hint(hint));
+                            }
                         }
                     }
                     return Err(e);
@@ -2612,6 +2626,10 @@ mod tests {
         let (result, _, _) = delete_a_draft(failing, true).await;
         let e = result.unwrap_err();
         assert!(!gitea_core::dry_run::withheld(&e), "the failed check was hidden: {e}");
+        // Said as the tag check failing, not the release delete: that was only previewed.
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("DELETE of release v1.0.0 was previewed"), "{hint}");
+        assert!(hint.contains("git tag"), "{hint}");
     }
 
     /// Bug this prevents: a 404 for a *published* release's tag (whose tag must exist: a route
