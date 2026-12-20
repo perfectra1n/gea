@@ -19,19 +19,27 @@ const CLONE_SCHEMES: &[&str] = &["http", "https", "git"];
 const SERVER_PATHS: &str =
     "a path on the server is an administrator's import, which gea raw repo migrate still sends";
 
-/// The part before the first `/` after the scheme: `[userinfo@]host[:port]`.
+/// The part before the first `/`, `?` or `#` after the scheme: `[userinfo@]host[:port]`, as
+/// git, curl and Go's `net/url` (which Gitea clones with) all read it.
 fn authority(address: &str) -> &str {
     let after_scheme = address.split_once("://").map_or(address, |(_, rest)| rest);
     after_scheme.split(['/', '?', '#']).next().unwrap_or("")
 }
 
+/// The authority's userinfo, `@` excluded: up to its last `@`, since a password may hold one.
+fn userinfo(address: &str) -> Option<&str> {
+    authority(address).rsplit_once('@').map(|(userinfo, _)| userinfo)
+}
+
 /// Whether a remote address carries a password (`https://u:p@host/..`).
 ///
 /// `git@host:o/r` is SSH's own syntax and carries no secret, nor does `https://u@host/..`; a
-/// colon before the `@` is what makes it a password. Read as the masking reads it
-/// ([`redact::userinfo`]), so a warning is never missing where the masking would hide something.
+/// colon before the `@` is what makes it a password. Only the authority's `@` counts: one in the
+/// path (`https://h/team/lib@v2.git`) is no parser's userinfo. (The masking of printed values,
+/// [`redact`], masks such a path from the scheme to its `@` anyway: it reads nothing, so it
+/// masks more than any parser would, never less.)
 pub fn embeds_password(address: &str) -> bool {
-    redact::userinfo(address.trim()).is_some_and(|userinfo| userinfo.contains(':'))
+    userinfo(address.trim()).is_some_and(|userinfo| userinfo.contains(':'))
 }
 
 /// An address for a server-side import: `http`, `https` or `git`, a host, and no credentials or
@@ -91,14 +99,21 @@ impl CloneUrl {
             )));
         }
         let authority = authority(s);
-        // Userinfo as the masking reads it (up to the last `@`), so nothing it would hide is let
-        // through, and the authority's own `@` besides.
-        if authority.contains('@') || redact::userinfo(s).is_some() || carries_credential_query(s) {
+        // The authority's userinfo, as the clone reads it; an `@` in the path is the path's.
+        if userinfo(s).is_some() || carries_credential_query(s) {
             return Err(Refusal::new(credentials()));
         }
-        let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
+        let (host, port) = host_port(authority);
         if host.is_empty() {
             return Err(Refusal::new(format!("{s:?} names no host")));
+        }
+        // A port that is not a number is no address a clone can reach; it is also how a password
+        // with a `/` in it would read (`https://u:p/x@h/..` is host `u`, port `p`).
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Refusal::new(format!(
+                "{s:?} has a port that is not a number ({port:?}); if that is a password, drop it \
+                 and pass it the way this command takes credentials"
+            )));
         }
         if s.contains('#') {
             return Err(Refusal::new(format!(
@@ -106,6 +121,18 @@ impl CloneUrl {
             )));
         }
         Ok(Self(s.to_owned()))
+    }
+}
+
+/// An authority's host and port (empty when it names none); an IPv6 host keeps its brackets.
+fn host_port(authority: &str) -> (&str, &str) {
+    let split = match authority.strip_prefix('[') {
+        Some(rest) => rest.find(']').map(|end| end + 2),
+        None => Some(0),
+    };
+    match split.and_then(|from| authority[from..].find(':').map(|at| from + at)) {
+        Some(colon) => (&authority[..colon], &authority[colon + 1..]),
+        None => (authority, ""),
     }
 }
 
@@ -153,6 +180,7 @@ mod tests {
             "https://h/o/r.git?refresh_token=x",
             "https://h/o/r?a=1?code_verifier=x",
             "https://u:p/x@h/o/r",
+            "https://h:port/o/r",
             "h/x",
             "https:///x",
         ] {
@@ -165,6 +193,9 @@ mod tests {
             "HTTPS://h/o/r",
             "https://h/o/r?ref=main",
             "https://h/o/r?author=me&keyword=x",
+            // An `@` after the authority is the path's: a tag-like name, not a userinfo.
+            "https://h/team/lib@v2.git",
+            "https://[::1]:3000/o/r",
         ] {
             assert_eq!(good.parse::<CloneUrl>().unwrap().as_str(), good);
         }
@@ -186,7 +217,8 @@ mod tests {
         assert!(!embeds_password("git@codeberg.org:me/proj.git"));
         assert!(!embeds_password("https://me@github.com/me/proj.git"));
         assert!(!embeds_password("https://github.com/me/proj.git"));
-        // A colon in the path is not a password.
+        // A colon in the path is not a password, nor is an `@` there.
         assert!(!embeds_password("https://github.com/me/proj:x.git"));
+        assert!(!embeds_password("https://h/team/lib:x@v2.git"));
     }
 }
