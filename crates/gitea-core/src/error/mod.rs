@@ -1244,14 +1244,16 @@ pub enum ErrorKind {
     /// [`TargetsPhase::Check`] nothing was changed and the whole command is run again, while a
     /// failure while acting ([`TargetsPhase::Act`]) leaves the other targets done and only the
     /// failed ones are run again. `failed` holds each target that failed, as the user named it,
-    /// with the one-line reason; `total` is how many distinct targets there were. `retry` is the
+    /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is the
     /// command that runs it again (the whole command after a failed check, the failed targets
     /// after a failed act), when the caller can build one; without it the advice says which in
     /// words. With a single target the command returns that target's own error instead, so its
-    /// exit code (5 for a not-found, 2 for a refusal) is what a script already branches on.
+    /// exit code (5 for a not-found, 2 for a refusal) is what a script already branches on; with
+    /// several, the exit code is the one their failures share (every target missing is still 5),
+    /// or 1 when they differ.
     TargetsFailed {
         phase: TargetsPhase,
-        failed: Vec<(String, String)>,
+        failed: Vec<(String, StepFailure)>,
         total: usize,
         retry: Option<String>,
     },
@@ -1414,8 +1416,19 @@ impl ErrorKind {
             | CiFailed { .. }
             | GitFailed { .. }
             | AgitRefused { .. } => 1,
-            // Some of several targets failed; each one's own code is in the per-target report.
-            TargetsFailed { .. } => 1,
+            // Some of several targets failed: the exit class they share, so a script that
+            // branches on one target's code reads the same code for several, or 1 when they
+            // differ. A usage refusal is 2 only while nothing was changed: once the rest are
+            // done, what the command line asked for is partly in place.
+            TargetsFailed { phase, failed, .. } => {
+                let mut exits = failed.iter().map(|(_, f)| f.exit);
+                let first = exits.next();
+                match first.filter(|&c| exits.all(|other| other == c)) {
+                    Some(2) if *phase == TargetsPhase::Act => 1,
+                    Some(code) if code != 0 => code,
+                    Some(_) | None => 1,
+                }
+            }
             // The main write is done; what is left is listed with its retry, under the exit
             // class of what stopped it (a usage refusal cannot describe a half-done write).
             PartlyDone { failed, .. } => match failed.first().map(|(_, f)| f.exit) {
@@ -1788,6 +1801,32 @@ mod tests {
         let scope = Error::new(ErrorKind::Usage("u".into())).with_hint("h");
         let why = StepFailure::from(&scope);
         assert_eq!((why.hint.as_deref(), why.exit), (Some("h"), 2));
+    }
+
+    /// Bug this prevents: `issue delete 4 5 6` with all three missing exiting 1, when one of them
+    /// alone exits 5 and a script branches on that. Failures all of one exit class keep it;
+    /// mixed classes are 1. A usage refusal is 2 only while nothing was changed.
+    #[test]
+    fn targets_failed_keeps_the_exit_class_its_failures_share() {
+        let failed = |phase: TargetsPhase, exits: &[i32]| {
+            let failed = exits
+                .iter()
+                .map(|&exit| {
+                    let why = StepFailure { reason: "r".into(), request: None, hint: None, exit };
+                    ("t".to_owned(), why)
+                })
+                .collect();
+            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: None })
+                .exit_code()
+        };
+        for phase in [TargetsPhase::Check, TargetsPhase::Act] {
+            assert_eq!(failed(phase, &[5, 5, 5]), 5, "{phase:?}");
+            assert_eq!(failed(phase, &[4, 4]), 4, "{phase:?}");
+            assert_eq!(failed(phase, &[5, 1]), 1, "{phase:?}");
+            assert_eq!(failed(phase, &[5, 6]), 1, "{phase:?}");
+        }
+        assert_eq!(failed(TargetsPhase::Check, &[2, 2]), 2, "nothing changed: a usage refusal");
+        assert_eq!(failed(TargetsPhase::Act, &[2, 2]), 1, "the rest are done: never usage");
     }
 
     #[test]

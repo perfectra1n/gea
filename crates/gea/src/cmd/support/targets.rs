@@ -13,8 +13,9 @@
 //!    printed is printed once the last is done, as **one array**, in order, through the same
 //!    pipeline (`--jq '.[].number'` sees the array). A script reads one JSON document, as it does
 //!    from a list, rather than one per target. The human view is printed as each target goes.
-//! 5. **Fail if any failed**: [`ErrorKind::TargetsFailed`], exit 1, listing each failure, after
-//!    the array of what succeeded.
+//! 5. **Fail if any failed**: [`ErrorKind::TargetsFailed`], listing each failure, after the
+//!    array of what succeeded. Its exit code is the one the failures share (three missing issues
+//!    exit 5, as one does), or 1 when they differ.
 //!
 //! With exactly one target every step is what the command did before it took several: the
 //! confirmation is the same fragment, the output is the same (its document, not an array of
@@ -23,7 +24,7 @@
 
 use std::fmt::Display;
 
-use gitea_core::error::{Error, ErrorKind, Result, TargetsPhase};
+use gitea_core::error::{Error, ErrorKind, Result, StepFailure, TargetsPhase};
 
 use super::emit::held;
 use super::interact::{self, Action};
@@ -47,7 +48,8 @@ impl<T> Plan<T> {
     ///
     /// All of them are checked even after one fails, so the error lists every bad target at
     /// once. With one target its own error is returned unchanged; with several, the failures
-    /// become [`ErrorKind::TargetsFailed`], each named by the raw target's `Display`.
+    /// become [`ErrorKind::TargetsFailed`] ([`TargetsPhase::Check`]: nothing was changed), each
+    /// named by the raw target's `Display`.
     ///
     /// Two raw targets that resolve to one thing (`key` gives what a resolved target *is*: an
     /// id, not the text typed) are acted on once, in first-seen order, with a note on stderr.
@@ -84,7 +86,7 @@ impl<T> Plan<T> {
                     }
                 }
                 Err(e) if total == 1 => return Err(e),
-                Err(e) => failed.push((r.to_string(), e.to_string())),
+                Err(e) => failed.push((r.to_string(), StepFailure::from(&e))),
             }
         }
         if failed.is_empty() {
@@ -143,7 +145,7 @@ impl<T> Plan<T> {
                 Err(e) if gitea_core::dry_run::withheld(&e) => {}
                 Err(e) => {
                     report(&format!("failed: {label}: {e}"));
-                    failed.push((label, e.to_string()));
+                    failed.push((label, StepFailure::from(&e)));
                 }
             }
         }
@@ -251,7 +253,7 @@ mod tests {
         assert_eq!(*phase, TargetsPhase::Check, "nothing was changed");
         assert_eq!(*total, 3);
         assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["2"]);
-        assert_eq!(e.exit_code(), 1);
+        assert_eq!(e.exit_code(), 5, "every failure was a not-found");
     }
 
     /// Bug this prevents: stopping at the first failed write, so the third target, checked and

@@ -35,7 +35,7 @@ mod watch;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
+use gitea_core::error::{Error, ErrorKind, FailedRun, Result, StepFailure, TargetsPhase};
 use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::ActionWorkflowRun;
 
@@ -268,12 +268,16 @@ pub(crate) fn select<'a>(
 /// Built by the same [`ci_command`](gitea_core::error::render::ci_command) as that advice, so it
 /// is as pasteable: no credentials, and shell-quoted.
 pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
-    let repo = repo_flag(resolved, globals, FollowUp::Ci);
+    command(verb, resolved, repo_flag(resolved, globals, FollowUp::Ci).as_ref())
+}
+
+/// [`hint`], with the `-R` decision ([`repo_flag`]) already made.
+fn command(verb: &str, resolved: &Resolved, repo: Option<&RepoRef>) -> String {
     gitea_core::error::render::ci_command(
         verb,
         resolved.selector.as_deref(),
         Some(&resolved.host.to_string()),
-        repo.as_ref().map(|r| &r.slug),
+        repo.map(|r| &r.slug),
     )
     .to_string()
 }
@@ -488,8 +492,9 @@ pub(crate) struct Reruns {
 
 impl Reruns {
     /// How many runs were rerun; or what stopped the loop; or, once every run was tried, the one
-    /// refusal as its own error, or several as [`ErrorKind::TargetsFailed`] (exit 1, naming each
-    /// run), as the target executor reports them; or the dry run's withheld write.
+    /// refusal as its own error, or several as [`ErrorKind::TargetsFailed`] (naming each run,
+    /// under the exit code they share or 1, retried by `gea ci rerun` for the same target), as
+    /// the target executor reports them; or the dry run's withheld write.
     ///
     /// Nothing rerun while a run of `resolved` that cannot be read counts as failed is the
     /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `repo` as [`repo_flag`]): a
@@ -514,13 +519,16 @@ impl Reruns {
                 Some((_, only)) => Err(only),
                 None => Ok(self.reran),
             },
+            // The runs' labels are not arguments `gea ci rerun` takes; the command for the same
+            // target is the retry, as it reruns whatever is still failed and leaves the rest.
             (_, _) => {
-                let failed = refused.into_iter().map(|(run, e)| (run, e.to_string())).collect();
+                let failed =
+                    refused.into_iter().map(|(run, e)| (run, StepFailure::from(&e))).collect();
                 Err(Error::new(ErrorKind::TargetsFailed {
-                    phase: gitea_core::error::TargetsPhase::Act,
+                    phase: TargetsPhase::Act,
                     failed,
                     total: self.tried,
-                    retry: None,
+                    retry: Some(command("rerun", resolved, repo.as_ref())),
                 }))
             }
         }

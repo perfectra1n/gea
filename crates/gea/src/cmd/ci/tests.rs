@@ -1373,3 +1373,28 @@ async fn several_refused_reruns_are_targets_failed() {
     let named: Vec<&str> = failed.iter().map(|(label, _)| label.as_str()).collect();
     assert_eq!(named, ["ci.yml (run 6442)", "lint.yml (run 6445)"]);
 }
+
+/// Bug this prevents: the retry for several refused reruns naming the runs' labels
+/// (`ci.yml (run 6442)`) as if `gea ci rerun` took them, unquoted. The retry is `gea ci rerun`
+/// for the same target, which reruns whatever is still failed; refusals that share an exit
+/// class keep it (`TargetsFailed`'s own tests pin the rule).
+#[tokio::test]
+async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
+    let refuse = || Canned::json(409, r#"{"message":"this run cannot be rerun"}"#);
+    let fake =
+        on(testing::transport(), "POST", &format!("{RUNS}/6442/rerun-failed-jobs"), refuse());
+    let fake = Arc::new(on(fake, "POST", &format!("{RUNS}/6445/rerun-failed-jobs"), refuse()));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "failure"),
+    ];
+    let selected = select(&runs, false, None);
+    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await;
+    let err = reruns.into_result(&resolved(Some("main")), None).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { retry, .. } = err.kind() else { panic!("{err:?}") };
+    assert_eq!(retry.as_deref(), Some("gea ci rerun main --host git.example.org"));
+    let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(text.contains("1. gea ci rerun main --host git.example.org"), "{text}");
+    assert!(!text.contains("1. ci.yml"), "{text}");
+}

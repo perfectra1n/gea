@@ -2465,8 +2465,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // failed.
         TargetsFailed { phase, failed, retry, .. } => {
             let mut a = a;
-            for (i, (target, reason)) in failed.iter().enumerate() {
-                let line = format!("{target}: {reason}");
+            for (i, (target, why)) in failed.iter().enumerate() {
+                let line = format!("{target}: {}", why.reason);
                 a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
             }
             let names = || {
@@ -3414,15 +3414,15 @@ mod tests {
             TargetsFailed {
                 phase: TargetsPhase::Act,
                 failed: vec![
-                    ("4".into(), "issue #4 was not found in perf3ct/gea".into()),
-                    ("7".into(), "the server answered 403: permission denied".into()),
+                    ("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea")),
+                    ("7".into(), crate::error::StepFailure::from("the server answered 403: permission denied")),
                 ],
                 total: 3,
                 retry: None,
             },
             TargetsFailed {
                 phase: TargetsPhase::Check,
-                failed: vec![("4".into(), "issue #4 was not found in perf3ct/gea".into())],
+                failed: vec![("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea"))],
                 total: 3,
                 retry: Some("gea issue delete 1 4 7".into()),
             },
@@ -4373,8 +4373,16 @@ mod tests {
             ErrorKind::TargetsFailed {
                 phase: TargetsPhase::Act,
                 failed: vec![
-                    ("4".into(), "issue #4 was not found in perf3ct/gea".into()),
-                    ("#7".into(), "the server answered 403: permission denied".into()),
+                    (
+                        "4".into(),
+                        crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea")
+                    ),
+                    (
+                        "#7".into(),
+                        crate::error::StepFailure::from(
+                            "the server answered 403: permission denied"
+                        )
+                    ),
                 ],
                 total: 3,
                 retry: None,
@@ -4386,7 +4394,12 @@ mod tests {
             snap(
                 ErrorKind::TargetsFailed {
                     phase: TargetsPhase::Act,
-                    failed: vec![("4".into(), "the server answered 403: permission denied".into())],
+                    failed: vec![(
+                        "4".into(),
+                        crate::error::StepFailure::from(
+                            "the server answered 403: permission denied"
+                        )
+                    )],
                     total: 3,
                     retry: Some("gea issue delete 4".into()),
                 },
@@ -4403,7 +4416,10 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::TargetsFailed {
                 phase: TargetsPhase::Check,
-                failed: vec![("2".into(), "issue #2 was not found in perf3ct/gea".into())],
+                failed: vec![(
+                    "2".into(),
+                    crate::error::StepFailure::from("issue #2 was not found in perf3ct/gea")
+                )],
                 total: 3,
                 retry: Some("gea issue delete 1 2 3".into()),
             },
@@ -4414,7 +4430,10 @@ mod tests {
             snap(
                 ErrorKind::TargetsFailed {
                     phase: TargetsPhase::Check,
-                    failed: vec![("2".into(), "issue #2 was not found in perf3ct/gea".into())],
+                    failed: vec![(
+                        "2".into(),
+                        crate::error::StepFailure::from("issue #2 was not found in perf3ct/gea")
+                    )],
                     total: 3,
                     retry: None,
                 },
