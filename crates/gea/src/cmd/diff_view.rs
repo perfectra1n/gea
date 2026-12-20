@@ -158,6 +158,13 @@ pub fn sanitize(text: &str, allow: bool) -> String {
     if allow { text.to_owned() } else { crate::output::table::defang_block(text) }
 }
 
+/// [`sanitize`] for a value printed as one line (a file name, a path): `\t`, `\n` and `\r` become
+/// caret notation too ([`crate::output::table::defang_line`]), so a name cannot forge a line or a
+/// column of its own.
+pub fn sanitize_line(text: &str, allow: bool) -> String {
+    if allow { text.to_owned() } else { crate::output::table::defang_line(text) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

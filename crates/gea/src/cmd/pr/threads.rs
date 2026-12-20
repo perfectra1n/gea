@@ -42,7 +42,7 @@ use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, Review
 
 use super::common;
 use crate::args::{PrRef, PrSelector};
-use crate::cmd::diff_view::sanitize;
+use crate::cmd::diff_view::{sanitize, sanitize_line};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
@@ -376,7 +376,7 @@ pub(crate) fn thread_of(threads: &[Thread], id: CommentId) -> Option<&Thread> {
 
 /// `src/lib.rs:12`, or `src/lib.rs:7 (old)` for a comment on a removed line.
 pub(crate) fn location(comment: &PullReviewComment) -> String {
-    let path = sanitize(&comment.path, false);
+    let path = sanitize_line(&comment.path, false);
     match (comment.position, comment.original_position) {
         (0, 0) => path,
         (0, old) => format!("{path}:{old} (old)"),
@@ -619,6 +619,18 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::transport::Canned;
+
+    /// **Security.** Bug this prevents: a path holding a newline or a carriage return forging a
+    /// line of its own in a thread's header.
+    #[test]
+    fn a_location_is_one_line() {
+        let c = PullReviewComment {
+            path: "a.rs\r\nfake.rs".to_owned(),
+            position: 3,
+            ..PullReviewComment::default()
+        };
+        assert_eq!(location(&c), "a.rs^M^Jfake.rs:3");
+    }
 
     /// Bug this prevents: the headline quoting prose as if it were a name, `there is no review
     /// comment "7 on #12"`. The id is the comment's; the pull request is the hint.

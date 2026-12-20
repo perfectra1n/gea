@@ -14,7 +14,7 @@ use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::diff_view::{Dest, DiffKind, for_output, sanitize};
+use crate::cmd::diff_view::{Dest, DiffKind, for_output, sanitize_line};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -75,7 +75,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             let file = item?;
             // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
             // and this is the path that would otherwise print it raw.
-            emit.line(&sanitize(&file.filename, args.allow_escape_sequences))?;
+            emit.line(&sanitize_line(&file.filename, args.allow_escape_sequences))?;
         }
         return Ok(());
     }
@@ -96,6 +96,30 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: a file name holding a newline printing as two names, one
+    /// of them a file the pull request does not touch.
+    #[test]
+    fn a_name_only_line_is_one_file() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let fake = testing::on(
+            testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls/5",
+                Canned::json(200, r#"{"number":5}"#),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5/files",
+            testing::one_page(r#"[{"filename":"a.txt\nevil.rs"}]"#),
+        );
+        let argv = ["pr", "diff", "5", "--name-only", "-R", "o/r"];
+        let (result, out) =
+            testing::run_captured(&argv, std::sync::Arc::new(fake), testing::checkout);
+        result.unwrap();
+        assert_eq!(out, "a.txt^Jevil.rs\n");
+    }
 
     /// `--name-only` and `--patch` are two different outputs; accepting both would silently pick one.
     #[test]
