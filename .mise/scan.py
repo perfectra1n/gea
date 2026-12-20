@@ -803,16 +803,33 @@ def _is_pattern(s: str, m) -> bool:
         if re.search(r"\blet\s+$", s[:start]):
             return True
         after = s[close + 1 :]
-        if re.match(r"\s*(?:=>|\||if\b)", after):
+        # `||` is a boolean or, not an or-pattern's lone `|`.
+        if re.match(r"\s*(?:=>|\|(?!\|)|if\b)", after):
             return True
         # An element of a tuple: the tuple is the pattern, or the construction.
         if not re.match(r"\s*[,)]", after):
             return False
         start = _enclosing_open(s, start)
-        if start < 0:
+        # A call's parens (`refuse(..)`, `matches!(..)`) hold an argument being built, never a
+        # pattern's element: only a tuple's are climbed.
+        if start < 0 or _is_call_paren(s, start):
             return False
         close = _matching(s, start)
     return False
+
+
+_NOT_A_CALLEE = re.compile(r"\b(?:match|let|if|while|for|in|return|else|move)$")
+
+
+def _is_call_paren(s: str, i: int) -> bool:
+    """Is the `(` at `i` a call's or a macro's (`f(`, `Some(`, `matches!(`)
+    rather than a tuple's (`(a, b)`, `match (a, b)`)?"""
+    before = s[:i].rstrip()
+    if not before:
+        return False
+    if before[-1] == "!":
+        return True
+    return (before[-1].isalnum() or before[-1] == "_") and not _NOT_A_CALLEE.search(before)
 
 
 def _relpath(path: str) -> str:
@@ -1187,6 +1204,15 @@ _PLUMBING_WANT = sorted([
 ])
 
 
+# Each builds a usage error, though what follows a closing paren looks like a
+# pattern's `|`: a call's argument, and a tuple beside `||`.
+_PLUMBING_BUILT = [
+    "    if refuse(ErrorKind::Usage(m)) | x {}",
+    "    if refuse(ErrorKind::Usage(m)) || x {}",
+    "    let t = (ErrorKind::Usage(m), y) || z;",
+]
+
+
 def _selftest_plumbing():
     """`(failures, summary)` for the shared-plumbing scan."""
     bad = []
@@ -1207,6 +1233,14 @@ def _selftest_plumbing():
     untested = [label for label, _, _ in _PLUMBING_SIMPLE if label not in _PLUMBING_WANT]
     if untested:
         bad.append("patterns with no fixture: %r" % untested)
+
+    # A usage error built inside a call, or beside `||`, is a construction: the
+    # walk climbs only through a tuple's parens, and only a lone `|` is an
+    # or-pattern.
+    for snippet in _PLUMBING_BUILT:
+        got = scan("fn f() {\n%s\n}\n" % snippet, "crates/gea/src/cmd/demo.rs")
+        if got != ["ErrorKind::Usage"]:
+            bad.append("built %r: got %r, want one ErrorKind::Usage" % (snippet, got))
 
     # Each owner is exempt from what it owns, and from nothing else.
     def but(*owned):
