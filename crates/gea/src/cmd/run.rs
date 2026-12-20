@@ -369,10 +369,7 @@ fn empty_branch_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
             format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
         }
         Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
-            let prs = here.command(&format!(
-                "pr list --head {} --state all",
-                gitea_core::dry_run::shell_word(b)
-            ));
+            let prs = here.command_with("pr list", &[]).flag_value("--head", b).flag("--state all");
             format!(
                 "pull_request runs carry no branch on Gitea; gea ci finds them by commit, given \
                  the branch's pull request number, which `{prs}` shows"
@@ -1925,10 +1922,24 @@ mod tests {
             assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
             assert!(!note.contains("ci '"), "{branch}: {note}");
             let pr_list = format!(
-                "`gea pr list --head {} --state all --host git.example.org -R o/r`",
+                "`gea pr list --host git.example.org -R o/r --head {} --state all`",
                 gitea_core::dry_run::shell_word(branch)
             );
             assert!(note.contains(&pr_list), "{branch}: {note}");
+        }
+    }
+
+    /// Bug this prevents: a hint whose flag value starts with `-` (`--head -x`) or holds a blank
+    /// pasting as something else. Built with `flag_value`, each pastes back to the value given.
+    #[test]
+    fn a_hints_flag_values_parse_back_as_given() {
+        use crate::cmd::support::testing::{leaf_values, parse_back};
+        for head in ["feature", "-x", "-x y", "a b", "it's", "--state"] {
+            let line =
+                here().command_with("pr list", &[]).flag_value("--head", head).flag("--state all");
+            let m = parse_back(&line.to_string()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(leaf_values(&m, &["pr", "list"], "head"), [head], "{line}");
+            assert_eq!(leaf_values(&m, &["pr", "list"], "state"), ["all"], "{line}");
         }
     }
 

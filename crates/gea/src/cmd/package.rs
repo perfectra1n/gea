@@ -44,7 +44,6 @@ use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
-use gitea_core::dry_run::shell_word;
 
 const PACKAGE_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_PACKAGE);
 const FILE_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_PACKAGE_FILE);
@@ -329,21 +328,21 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     o
 }
 
-/// `gea package <verb> [--owner O] --type T NAME VERSION` for `p`, through the shared builder:
-/// on the instance this command ran against, and with `--` before a name that starts with `-`.
+/// `gea package <verb> NAME VERSION [--owner O] --type T` for `p`, through the shared builder:
+/// on the instance this command ran against, with each value quoted, and with `--` before a name
+/// that starts with `-`.
 fn package_command(verb: &str, owner: Option<&str>, p: &Package) -> String {
-    let mut words = format!("package {verb}");
-    if let Some(owner) = owner.filter(|o| !o.is_empty()) {
-        words.push_str(&format!(" --owner {}", shell_word(owner)));
-    }
-    words.push_str(&format!(" --type {}", shell_word(&p.r#type)));
-    gitea_core::error::render::command_with(
-        &words,
+    let cmd = gitea_core::error::render::command_with(
+        &format!("package {verb}"),
         &[&p.name, &p.version],
         crate::session::instance().as_deref(),
         None,
-    )
-    .to_string()
+    );
+    let cmd = match owner.filter(|o| !o.is_empty()) {
+        Some(owner) => cmd.flag_value("--owner", owner),
+        None => cmd,
+    };
+    cmd.flag_value("--type", &p.r#type).to_string()
 }
 
 async fn files(
@@ -875,10 +874,10 @@ mod tests {
         let hint = |version: &str| package_command("view", None, &pkg("mycrate", version, "cargo"));
         assert_eq!(
             hint("v1.0.0-rc.1+build"),
-            "gea package view --type cargo mycrate v1.0.0-rc.1+build"
+            "gea package view mycrate v1.0.0-rc.1+build --type cargo"
         );
-        assert_eq!(hint("1.0 beta"), "gea package view --type cargo mycrate '1.0 beta'");
-        assert_eq!(hint(""), "gea package view --type cargo mycrate ''");
+        assert_eq!(hint("1.0 beta"), "gea package view mycrate '1.0 beta' --type cargo");
+        assert_eq!(hint(""), "gea package view mycrate '' --type cargo");
     }
 }
 
@@ -991,7 +990,7 @@ mod output_contract {
         result.unwrap();
         assert!(
             out.contains(
-                "`gea package files --owner acme --type cargo mycrate 1.2.3 --host forge.test`"
+                "`gea package files mycrate 1.2.3 --host forge.test --owner acme --type cargo`"
             ),
             "{out}"
         );
@@ -1005,7 +1004,7 @@ mod output_contract {
         .to_string();
         assert!(
             ambiguous.contains(
-                "gea package view --owner acme --type cargo --host forge.test -- -rc 1.0"
+                "gea package view --host forge.test --owner acme --type cargo -- -rc 1.0"
             ),
             "{ambiguous}"
         );

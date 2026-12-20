@@ -827,11 +827,28 @@ impl Command {
     }
 
     /// One more flag, pasted as given (`--all`, `--appear-timeout 300`), after `--host` and `-R`
-    /// and before any `--` that ends the flags.
+    /// and before any `--` that ends the flags. A flag carrying a value someone else named goes
+    /// through [`Command::flag_value`], which quotes it.
     #[must_use]
     pub fn flag(mut self, words: &str) -> Self {
         self.flags.push(words.to_owned());
         self
+    }
+
+    /// A flag and its value: `name value`, the value quoted where a shell would split it, or
+    /// `name=value` when the value starts with `-`, which pasted as a word of its own would be
+    /// read as another flag (`--head -x`). For a value the user or the server named; a value
+    /// written into the hint itself can go through [`Command::flag`]. Like it, the flag lands
+    /// after `--host` and `-R` and before any `--` that ends the flags.
+    #[must_use]
+    pub fn flag_value(self, name: &str, value: &str) -> Self {
+        let quoted = crate::dry_run::shell_word(value);
+        let words = if value.starts_with('-') {
+            format!("{name}={quoted}")
+        } else {
+            format!("{name} {quoted}")
+        };
+        self.flag(&words)
     }
 
     /// [`Command::flag`] for each of `words`, in order.
@@ -1891,7 +1908,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     match named.parse::<RepoSlug>() {
                         Ok(s) => here(ctx, host, "issue list", Some(&s)),
                         Err(_) => here_command(ctx, host, "issue list", None)
-                            .flag(&format!("-R {}", crate::dry_run::shell_word(named)))
+                            .flag_value("-R", named)
                             .to_string(),
                     },
                 )),
@@ -4290,6 +4307,24 @@ mod tests {
         let flags = Command::new("run view 6442").flags(["--log-failed", "--verbose"]);
         assert_eq!(flags.to_string(), "gea run view 6442 --log-failed --verbose");
         assert!(!flags.has_host());
+    }
+
+    /// Bug this prevents: a hint carrying a value the user named as `--head -x`, which a pasted
+    /// command reads as `--head` with no value and a flag `-x`. A value that starts with `-` is
+    /// joined to its flag with `=`; any value is quoted where a shell would split it.
+    #[test]
+    fn a_flag_value_that_starts_with_a_dash_is_joined_to_its_flag() {
+        let at = |value: &str| {
+            command_with("pr list", &[], Some("h"), None).flag_value("--head", value).to_string()
+        };
+        assert_eq!(at("feature"), "gea pr list --host h --head feature");
+        assert_eq!(at("a b"), "gea pr list --host h --head 'a b'");
+        assert_eq!(at("-x"), "gea pr list --host h --head=-x");
+        assert_eq!(at("-x y"), "gea pr list --host h --head='-x y'");
+        assert_eq!(at(""), "gea pr list --host h --head ''");
+        // Before the `--` that ends the flags, like any flag.
+        let dashed = command_with("ci", &["-wip"], None, None).flag_value("-R", "-o/r");
+        assert_eq!(dashed.to_string(), "gea ci -R=-o/r -- -wip");
     }
 
     /// Every line of git's stderr survives, one physical line each.
