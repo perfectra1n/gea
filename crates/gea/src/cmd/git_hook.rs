@@ -46,7 +46,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{EditGitHookOption, GitHook};
-use gitea_core::error::Result;
+use gitea_core::error::{Error, Result};
 
 use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
@@ -163,6 +163,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        // Settled again now that the host's `prompt` setting is in the session, and still before
+        // any request.
+        let given = match (given, &args.command) {
+            (Some(source), Cmd::Edit(a)) => Some(source.settle(support::can_prompt(&rt), &a.hook)?),
+            (given, _) => given,
+        };
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
@@ -201,7 +207,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     Source::Text(t) => t.clone(),
                     // Both the explicit `-e` and the interactive fallback need what is there
                     // now, which is the second call that makes this more than a renamed PATCH.
-                    Source::Editor => {
+                    // (`settle` has turned the fallback into one or the other.)
+                    Source::Editor | Source::Asked => {
                         let current =
                             api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                         // `.sh`, so the editor highlights what is, in fact, a shell script.
@@ -239,13 +246,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-/// Where `edit`'s new script comes from, settled from the flags alone.
-#[derive(Debug, PartialEq)]
+/// Where `edit`'s new script comes from, settled from the flags alone, then again once the
+/// host's configuration is known ([`Source::settle`]).
+#[derive(Debug, Clone, PartialEq)]
 enum Source {
     /// `-b` or `-F`: the script is already in hand.
     Text(String),
-    /// `-e`, or the interactive fallback: fetch the current script and open an editor on it.
+    /// `-e`, or the interactive fallback once allowed: fetch the current script and open an
+    /// editor on it.
     Editor,
+    /// No script was given and a prompt may appear as far as the flags, the environment and the
+    /// terminal say. Whether the host's `prompt = "disabled"` forbids it is known only once the
+    /// runtime has loaded the configuration.
+    Asked,
 }
 
 impl Source {
@@ -265,20 +278,40 @@ impl Source {
         }
         if args.editor {
             // The one rule for opening an editor: refused only for a dry run of a write or
-            // `--no-input`, each saying why.
-            // The host's `prompt = "disabled"` is checked when the editor opens, once the
-            // configuration is loaded; everything else is known now.
+            // `--no-input`, each saying why. The host's `prompt = "disabled"` is checked by
+            // `settle`, once the configuration is loaded; everything else is known now.
             support::interact::editor_allowed()?;
             return Ok(Self::Editor);
         }
         if support::may_prompt() {
-            return Ok(Self::Editor);
+            return Ok(Self::Asked);
         }
-        Err(support::usage(format!(
-            "{} needs a script; pass -b/--body, -F/--body-file (- reads stdin), or -e/--editor",
-            args.hook
-        )))
+        Err(no_script(&args.hook))
     }
+
+    /// Settle what the flags left open, once the runtime has put the host's `prompt` setting in
+    /// the session and before any request: `-e` is refused as every editor is (`--no-input`, the
+    /// host's `prompt = "disabled"`), and the interactive fallback becomes the editor only when
+    /// `may_prompt` (the host's own gate) allows it.
+    fn settle(self, may_prompt: bool, hook: &str) -> Result<Self> {
+        match self {
+            Self::Text(_) => Ok(self),
+            Self::Editor => {
+                support::interact::editor_allowed()?;
+                Ok(self)
+            }
+            Self::Asked if may_prompt => Ok(Self::Editor),
+            Self::Asked => Err(no_script(hook)),
+        }
+    }
+}
+
+/// The refusal for `edit` with no script and no way to ask for one, naming the three ways to give
+/// it.
+fn no_script(hook: &str) -> Error {
+    support::usage(format!(
+        "{hook} needs a script; pass -b/--body, -F/--body-file (- reads stdin), or -e/--editor"
+    ))
 }
 
 /// What the editor opens on: the script that is running now, or a shebang for an empty hook.
@@ -528,6 +561,20 @@ mod tests {
         assert!(e.to_string().contains("--no-input"), "{e}");
     }
 
+    /// The interactive fallback is settled again once the host's configuration is known: its
+    /// `prompt = "disabled"` turns it into the same refusal, naming the flags.
+    #[test]
+    fn the_editor_fallback_is_refused_when_the_host_disables_prompts() {
+        let e = Source::Asked.settle(false, "update").unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        for flag in ["-b/--body", "-F/--body-file", "-e/--editor"] {
+            assert!(e.to_string().contains(flag), "{e}");
+        }
+        assert_eq!(Source::Asked.settle(true, "update").unwrap(), Source::Editor);
+        let text = Source::Text("exit 0".into());
+        assert_eq!(text.clone().settle(false, "update").unwrap(), text);
+    }
+
     /// Bug this prevents: an editor seeded with an empty buffer for an inactive hook, so the
     /// script the user writes has no shebang and the server never runs it.
     #[test]
@@ -646,5 +693,19 @@ mod output_contract {
         let (printed, saved) = t::printed_and_saved(&["git-hook", "list"], &fake, t::checkout);
         assert_eq!(printed, saved);
         assert!(!saved.is_empty());
+    }
+
+    /// Bug this prevents: the host's `prompt = "disabled"` being read only once the editor was
+    /// about to open, after the `GET` of the current script, because whether an editor may open
+    /// was settled before the runtime (and so the host's setting) existed.
+    #[test]
+    fn the_hosts_prompt_setting_refuses_the_editor_before_any_request() {
+        let fake = Arc::new(t::transport());
+        crate::runtime::testing::configure("prompt", "disabled");
+        let e = t::run_argv(&["git-hook", "edit", "update", "-e"], Arc::clone(&fake), t::checkout)
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("prompt = \"disabled\""), "{e}");
+        assert!(fake.calls().is_empty(), "sent {:?}", fake.calls());
     }
 }
