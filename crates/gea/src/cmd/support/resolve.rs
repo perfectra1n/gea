@@ -22,7 +22,7 @@ use gitea_core::types::ids::{LabelId, MilestoneId};
 /// `Ärger` is `ärger`.
 pub use gitea_core::types::same_name_ci;
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
-use gitea_model::{Label, Milestone, Organization, PullRequest, StateType, Team};
+use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
 
 use super::set_edit::SetEdit;
 use super::{not_found, usage};
@@ -514,22 +514,32 @@ pub async fn teams(api: &Api, org: &str) -> Result<Vec<Team>> {
     api.org().list_teams(org, &q).take(TEAM_SCAN).try_collect().await
 }
 
-/// The organization `owner` names, or `None` when it names a user (or nothing): one
-/// `GET /orgs/{owner}`, whose 404 is the answer rather than an error. A token that may not read
-/// organizations (403, or a missing scope) is answered `None` too: the caller then takes the
-/// user's route, which such a token can read, and a real organization fails there with its own
-/// not-found.
-pub async fn org_named(api: &Api, owner: &str) -> Result<Option<Organization>> {
+/// What an account name is, as `GET /orgs/{owner}` tells it.
+#[derive(Debug)]
+pub enum OwnerKind {
+    /// An organization, by its name as the server spells it.
+    Org(String),
+    /// Not an organization: a user, or nothing at all (the 404 is the answer, not an error).
+    User,
+    /// The server would not say: a token that may not read organizations (403, or a missing
+    /// scope). The error is kept for a caller that cannot go on without knowing; one that can
+    /// treats the name as a user's, whose route such a token can read, and a real organization
+    /// then fails there with its own not-found.
+    Unknown(Error),
+}
+
+/// Whether `owner` names an organization: one `GET /orgs/{owner}`.
+pub async fn owner_kind(api: &Api, owner: &str) -> Result<OwnerKind> {
     match api.org().get(owner).await {
-        Ok(org) => Ok(Some(org)),
+        Ok(org) => Ok(OwnerKind::Org(org.name)),
+        Err(e) if e.is_not_found() => Ok(OwnerKind::User),
         Err(e)
-            if e.is_not_found()
-                || matches!(
-                    e.kind(),
-                    ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
-                ) =>
+            if matches!(
+                e.kind(),
+                ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+            ) =>
         {
-            Ok(None)
+            Ok(OwnerKind::Unknown(e))
         }
         Err(e) => Err(e),
     }

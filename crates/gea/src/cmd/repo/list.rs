@@ -19,6 +19,7 @@ use gitea_model::Repository;
 
 use crate::args::{RepoKindArgs, UserArg};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve::OwnerKind;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -215,15 +216,23 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         };
         // Only a user's profile has a stars tab; an organization's page would show its own
         // repositories under that address, which look like the stars and are not.
-        if args.starred
-            && owner.is_some()
-            && let Some(org) = support::resolve::org_named(&api, &who).await?
-        {
-            return Err(support::usage(format!(
-                "{} is an organization, and Gitea has a stars page only for users; drop --web to \
-                 list what it starred here",
-                org.name
-            )));
+        if args.starred && owner.is_some() {
+            match support::resolve::owner_kind(&api, &who).await? {
+                OwnerKind::Org(org) => {
+                    return Err(support::usage(format!(
+                        "{org} is an organization, and Gitea has a stars page only for users; \
+                         drop --web to list what it starred here"
+                    )));
+                }
+                OwnerKind::Unknown(e) => {
+                    return Err(e.with_hint(format!(
+                        "could not tell whether {who} is a user or an organization, which has \
+                         no stars page: use a token that may read organizations \
+                         (read:organization), or drop --web to list what it starred here"
+                    )));
+                }
+                OwnerKind::User => {}
+            }
         }
         let tab = if args.starred { "stars" } else { "repositories" };
         let url = support::WebUrl::root(rt).segment(&who)?.query(&[("tab", tab)]);
@@ -545,6 +554,19 @@ mod tests {
             t::run_captured(&["repo", "list", "acme", "--starred", "-w"], probe, t::checkout);
         let e = r.expect_err("no stars page for an organization");
         assert!(e.to_string().contains("is an organization"), "{e}");
+        assert_eq!(out, "");
+        // A token that may not read organizations cannot tell: refused, not guessed.
+        let hidden = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/orgs/acme",
+            Canned::json(403, r#"{"message":"forbidden"}"#),
+        ));
+        let (r, out) =
+            t::run_captured(&["repo", "list", "acme", "--starred", "-w"], hidden, t::checkout);
+        let e = r.expect_err("cannot tell whether it has a stars page");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("could not tell whether acme"), "{said}");
         assert_eq!(out, "");
         let fake = Arc::new(t::transport());
         let (r, _) =
