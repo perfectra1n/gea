@@ -128,7 +128,7 @@ impl fmt::Display for Error {
     /// The single-line summary. For the full three-part diagnostic, use
     /// [`render::render`], which is what the binary prints.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&render::headline(&self.kind))
+        f.write_str(&render::error_headline(self))
     }
 }
 

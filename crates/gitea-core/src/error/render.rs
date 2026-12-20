@@ -277,6 +277,59 @@ impl Advice {
     }
 }
 
+/// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
+/// A resource `gea` found missing itself, in a list it read, says no HTTP status.
+///
+/// What every caller that holds the whole error uses: [`render`], `Display for Error`, and the
+/// JSON error's `message`.
+pub fn error_headline(err: &Error) -> String {
+    match &*err.kind {
+        ErrorKind::ResourceNotFound { kind, id, slug, org, .. } => {
+            not_found_headline(*kind, id, slug.as_ref(), org.as_deref(), err.ctx.status.is_some())
+        }
+        other => headline(other),
+    }
+}
+
+/// `there is no team devs in acme (HTTP 404)`, the status only when `served`.
+///
+/// An empty id is the *collection* — `POST /repos/o/r/pulls`. Nothing in the path was named, so
+/// nothing in the path can be missing; what 404'd is something the request referred to, and only
+/// the server's message knows which. Saying "that pull request does not exist" here would be
+/// describing the object the user was trying to create.
+fn not_found_headline(
+    kind: Resource,
+    id: &str,
+    slug: Option<&RepoSlug>,
+    org: Option<&str>,
+    served: bool,
+) -> String {
+    let status = if served { " (HTTP 404)" } else { "" };
+    if id.is_empty() {
+        return match slug {
+            Some(s) => format!("referenced resource not found in {s}{status}"),
+            None => format!("referenced resource not found{status}"),
+        };
+    }
+    let id = prose_name(id);
+    match org {
+        Some(org) => format!("there is no {kind} {id} in {}{status}", prose_name(org)),
+        None => format!("there is no {kind} {id}{status}"),
+    }
+}
+
+/// A name as a sentence shows it: as it is when it is one plain word, and otherwise quoted as a
+/// Rust string literal (`"my team"`), which keeps a name with a space in it one name and shows a
+/// control character as an escape rather than sending it to the terminal. Prose, not a command:
+/// a command quotes with [`shell_word`](crate::dry_run::shell_word).
+fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        format!("{name:?}").into()
+    } else {
+        name.into()
+    }
+}
+
 /// The one-line summary: lowercase, no jargon, no punctuation at the end.
 ///
 /// Used as `Display for Error` and as the first line of [`render`]. Kept separate so that
@@ -347,24 +400,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         RepoNotFound { slug, host, .. } => {
             format!("repository or resource not found under {slug} on {host} (HTTP 404)")
         }
-        // An empty id is the *collection* — `POST /repos/o/r/pulls`. Nothing in the path was
-        // named, so nothing in the path can be missing; what 404'd is something the request
-        // referred to, and only the server's message knows which. Saying "that pull request does
-        // not exist" here would be describing the object the user was trying to create.
+        // With the status: a kind alone cannot tell, so `error_headline` says when it was not.
         ResourceNotFound { kind, id, slug, org, .. } => {
-            if id.is_empty() {
-                match slug {
-                    Some(s) => {
-                        format!("referenced resource not found in {s} (HTTP 404)")
-                    }
-                    None => "referenced resource not found (HTTP 404)".to_owned(),
-                }
-            } else {
-                match org {
-                    Some(org) => format!("there is no {kind} {id} in {org} (HTTP 404)"),
-                    None => format!("there is no {kind} {id} (HTTP 404)"),
-                }
-            }
+            not_found_headline(*kind, id, slug.as_ref(), org.as_deref(), true)
         }
         RouteNotFound { .. } => "API endpoint not found (HTTP 404)".to_owned(),
         Conflict { .. } => "request conflicts with the current state (HTTP 409)".to_owned(),
@@ -497,7 +535,7 @@ pub fn render(err: &Error, color: Color) -> String {
     }
 
     let mut out = String::new();
-    let _ = write!(out, "{} {}", color.paint("error:", bold_red()), headline(&err.kind));
+    let _ = write!(out, "{} {}", color.paint("error:", bold_red()), error_headline(err));
 
     if !facts.is_empty() {
         out.push_str("\n\n");
@@ -4646,5 +4684,38 @@ mod tests {
         let text = team(None);
         assert!(text.contains("1. gea org list --host h.example"), "{text}");
         assert!(!text.contains("team list"), "{text}");
+    }
+
+    /// Bug this prevents: a team gea found missing from the organization's list, with no request
+    /// answered 404, headlined `there is no team devs in acme (HTTP 404)`, and a name with a
+    /// space in it read as two words: `there is no team my team in my org`. The status is said
+    /// only when a server said it; a name that is not one plain word is quoted, Rust-string
+    /// style (`"my team"`), which also shows a control character as an escape.
+    #[test]
+    fn a_missing_resource_found_locally_claims_no_status() {
+        let missing = |id: &str, org: &str, status: Option<u16>| Error {
+            kind: Box::new(ErrorKind::ResourceNotFound {
+                kind: Resource::Team,
+                id: id.into(),
+                slug: None,
+                org: Some(org.into()),
+                server_message: None,
+            }),
+            ctx: Box::new(RequestCtx { status, ..RequestCtx::default() }),
+        };
+        let local = missing("devs", "acme", None);
+        assert_eq!(error_headline(&local), "there is no team devs in acme");
+        assert_eq!(local.to_string(), "there is no team devs in acme");
+        assert!(render(&local, Color::Never).starts_with("error: there is no team devs in acme\n"));
+        let served = missing("devs", "acme", Some(404));
+        assert_eq!(error_headline(&served), "there is no team devs in acme (HTTP 404)");
+        assert_eq!(
+            error_headline(&missing("my team", "my org", None)),
+            r#"there is no team "my team" in "my org""#
+        );
+        assert_eq!(
+            error_headline(&missing("a\u{1b}[31m", "acme", None)),
+            r#"there is no team "a\u{1b}[31m" in acme"#
+        );
     }
 }

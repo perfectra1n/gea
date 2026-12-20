@@ -254,7 +254,7 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     let mut body = serde_json::json!({
         "code": code,
         "kind": ErrorClass::from_exit_code(code).as_str(),
-        "message": render::headline(e.kind()),
+        "message": render::error_headline(e),
         "detail": render::render(e, render::Color::Never),
     });
     if let Some(status) = e.ctx.status {
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(v["error"]["kind"], "not_found");
         assert_eq!(v["error"]["status"], 404);
         assert_eq!(v["error"]["request"], "GET /api/v1/x");
-        assert_eq!(v["error"]["message"], render::headline(e.kind()));
+        assert_eq!(v["error"]["message"], render::error_headline(&e));
         assert!(v["error"]["detail"].as_str().is_some_and(|d| d.contains("what to do")));
 
         let usage = error_json(&gitea_core::error::usage("nope"));
