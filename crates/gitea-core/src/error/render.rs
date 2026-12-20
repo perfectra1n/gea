@@ -29,7 +29,7 @@ use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
+    Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -1041,6 +1041,23 @@ fn reaching(ctx: &RequestCtx, cmd: &str) -> String {
         }
         Some(_) | None => cmd.to_owned(),
     }
+}
+
+/// The `failed:` fact of [`ErrorKind::TargetsFailed`] and [`ErrorKind::PartlyDone`]: each target
+/// or step, `name: reason`, with the request and the hint of the error that stopped it beneath,
+/// as that error alone would have shown them.
+fn failures(mut a: Advice, failed: &[(String, StepFailure)]) -> Advice {
+    for (i, (name, why)) in failed.iter().enumerate() {
+        let line = format!("{name}: {}", why.reason);
+        a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
+        if let Some(request) = &why.request {
+            a = a.cont(format!("  request: {request}"));
+        }
+        if let Some(hint) = &why.hint {
+            a = a.cont(format!("  note: {hint}"));
+        }
+    }
+    a
 }
 
 /// The host and repository a variant that carries its own `-R` decision names: its repository's
@@ -2484,11 +2501,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // is not a no-op for every verb (a second delete is a 404), so the retry is only what
         // failed.
         TargetsFailed { phase, failed, retry, .. } => {
-            let mut a = a;
-            for (i, (target, why)) in failed.iter().enumerate() {
-                let line = format!("{target}: {}", why.reason);
-                a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
-            }
+            let a = failures(a, failed);
             let names = || {
                 let quoted: Vec<String> =
                     failed.iter().map(|(target, _)| crate::dry_run::shell_word(target)).collect();
@@ -2526,16 +2539,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             for (i, step) in done.iter().enumerate() {
                 a = if i == 0 { a.fact("done", step.clone()) } else { a.cont(step.clone()) };
             }
-            for (i, (step, why)) in failed.iter().enumerate() {
-                let line = format!("{step}: {}", why.reason);
-                a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
-                if let Some(request) = &why.request {
-                    a = a.cont(format!("  request: {request}"));
-                }
-                if let Some(hint) = &why.hint {
-                    a = a.cont(format!("  note: {hint}"));
-                }
-            }
+            a = failures(a, failed);
             a = a.todo(Line::text("finish the rest with:"));
             for (i, cmd) in retry.iter().enumerate() {
                 a = a.todo(Line::step(i + 1, reaching(ctx, cmd)));
@@ -4417,9 +4421,12 @@ mod tests {
                     ),
                     (
                         "#7".into(),
-                        crate::error::StepFailure::from(
-                            "the server answered 403: permission denied"
-                        )
+                        crate::error::StepFailure {
+                            reason: "the server answered 422: issue is locked".into(),
+                            request: Some("DELETE /api/v1/repos/perf3ct/gea/issues/7".into()),
+                            hint: Some("unlock it with `gea issue unlock 7`".into()),
+                            exit: 1,
+                        }
                     ),
                 ],
                 total: 3,
