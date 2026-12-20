@@ -1379,8 +1379,12 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
     }
     for (asset, dest) in todo {
         let url = &asset.browser_download_url;
-        cx.trace(&format!("GET {}", gitea_core::http::redact::url(url)));
-        let mut sink = transfer::Sink { emit: &mut cx.emit, term: &cx.term, force: globals.force };
+        let mut sink = transfer::Sink {
+            debug: cx.is_debug(),
+            emit: &mut cx.emit,
+            term: &cx.term,
+            force: globals.force,
+        };
         sink.fetch(&cx.api, url, &dest, &asset.name, Some(asset.size as u64)).await?;
     }
     Ok(())
@@ -1405,7 +1409,12 @@ async fn download_archive(
     }
     let (mime, mut body) =
         cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name, &Default::default()).await?;
-    let mut sink = transfer::Sink { emit: &mut cx.emit, term: &cx.term, force: globals.force };
+    let mut sink = transfer::Sink {
+        debug: cx.is_debug(),
+        emit: &mut cx.emit,
+        term: &cx.term,
+        force: globals.force,
+    };
     sink.save(mime.as_str(), &mut body, &dest, &name, None).await?;
     Ok(())
 }

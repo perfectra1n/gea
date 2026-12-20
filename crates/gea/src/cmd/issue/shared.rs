@@ -158,6 +158,11 @@ impl Cx {
         Ok(self.repo()?.name.as_str())
     }
 
+    /// Whether `--debug` was given.
+    pub fn is_debug(&self) -> bool {
+        self.debug
+    }
+
     pub fn trace(&self, message: &str) {
         if self.debug {
             // Discarded rather than `eprintln!`, which panics when stderr is a closed pipe.

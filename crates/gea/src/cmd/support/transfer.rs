@@ -517,6 +517,8 @@ pub struct Sink<'a> {
     pub term: &'a Term,
     /// The global `--force`: write binary to a terminal anyway.
     pub force: bool,
+    /// `--debug`: say which URL a fetch GETs, redacted, since it leaves the API root.
+    pub debug: bool,
 }
 
 impl Sink<'_> {
@@ -530,6 +532,9 @@ impl Sink<'_> {
         name: &str,
         size: Option<u64>,
     ) -> Result<u64> {
+        if self.debug {
+            support::warn(&format!("debug: GET {}", gitea_core::http::redact::url(url)));
+        }
         let (mime, mut body) = web_get(api, url).await?;
         self.save(&mime, &mut body, dest, name, size).await
     }
