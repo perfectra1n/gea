@@ -44,6 +44,7 @@ use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
+use gitea_core::dry_run::shell_word;
 
 const PACKAGE_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_PACKAGE);
 const FILE_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_PACKAGE_FILE);
@@ -318,14 +319,30 @@ pub(crate) fn render_view(term: &Term, p: &Package) -> String {
     let _ = writeln!(o, "created   {}", support::render::when(p.created_at));
     let _ = writeln!(o, "url       {}", support::render::dash(&p.html_url));
     let _ = writeln!(o);
+    let owner = p.owner.as_ref().map(|u| u.login.as_str());
     let _ = writeln!(
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
-         List its files with `gea package files {} {}`.",
-        shell_word(&p.name),
-        shell_word(&p.version)
+         List its files with `{}`.",
+        package_command("files", owner, p)
     );
     o
+}
+
+/// `gea package <verb> [--owner O] --type T NAME VERSION` for `p`, through the shared builder:
+/// on the instance this command ran against, and with `--` before a name that starts with `-`.
+fn package_command(verb: &str, owner: Option<&str>, p: &Package) -> String {
+    let mut words = format!("package {verb}");
+    if let Some(owner) = owner.filter(|o| !o.is_empty()) {
+        words.push_str(&format!(" --owner {}", shell_word(owner)));
+    }
+    words.push_str(&format!(" --type {}", shell_word(&p.r#type)));
+    gitea_core::error::render::command_with(
+        &words,
+        &[&p.name, &p.version],
+        crate::session::instance().as_deref(),
+        None,
+    )
 }
 
 async fn files(
@@ -520,7 +537,7 @@ async fn resolve(
             r#type,
         )),
         1 => Ok(candidates.into_iter().next().expect("length checked")),
-        _ => Err(ambiguous(name, &candidates)),
+        _ => Err(ambiguous(owner, name, &candidates)),
     }
 }
 
@@ -528,15 +545,10 @@ async fn resolve(
 ///
 /// Lists them, because the user's next command is one of these lines and retyping the whole
 /// invocation from `--help` is friction they do not need.
-fn ambiguous(name: &str, candidates: &[Package]) -> Error {
+fn ambiguous(owner: &str, name: &str, candidates: &[Package]) -> Error {
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
-        lines.push_str(&format!(
-            "\n  gea package view {} {} --type {}",
-            shell_word(&p.name),
-            shell_word(&p.version),
-            p.r#type
-        ));
+        lines.push_str(&format!("\n  {}", package_command("view", Some(owner), p)));
     }
     if candidates.len() > 20 {
         lines.push_str(&format!("\n  … and {} more", candidates.len() - 20));
@@ -563,8 +575,14 @@ fn explain_missing(
         (Some(v), None) => format!("{name} {v}"),
         _ => name.to_owned(),
     };
+    let list = gitea_core::error::render::command_with(
+        "package list",
+        &[owner],
+        crate::session::instance().as_deref(),
+        None,
+    );
     e.with_hint(format!(
-        "{owner} has no package {what}. Check the user or organization name, then run `gea package list {owner}`."
+        "{owner} has no package {what}. Check the user or organization name, then run `{list}`."
     ))
 }
 
@@ -595,16 +613,6 @@ fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
                 PackageType::KNOWN.join(", ")
             ),
         );
-    }
-}
-
-fn shell_word(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '@'))
-    {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
@@ -780,6 +788,7 @@ mod tests {
     #[test]
     fn an_ambiguous_name_refuses_and_lists_the_candidates() {
         let e = ambiguous(
+            "acme",
             "mycrate",
             &[pkg("mycrate", "1.2.3", "cargo"), pkg("mycrate", "1.3.0", "cargo")],
         );
@@ -862,10 +871,13 @@ mod tests {
 
     #[test]
     fn a_version_with_shell_metacharacters_is_quoted_in_the_hint() {
-        assert_eq!(shell_word("1.2.3"), "1.2.3");
-        assert_eq!(shell_word("v1.0.0-rc.1+build"), "v1.0.0-rc.1+build");
-        assert_eq!(shell_word("1.0 beta"), "'1.0 beta'");
-        assert_eq!(shell_word(""), "''");
+        let hint = |version: &str| package_command("view", None, &pkg("mycrate", version, "cargo"));
+        assert_eq!(
+            hint("v1.0.0-rc.1+build"),
+            "gea package view --type cargo mycrate v1.0.0-rc.1+build"
+        );
+        assert_eq!(hint("1.0 beta"), "gea package view --type cargo mycrate '1.0 beta'");
+        assert_eq!(hint(""), "gea package view --type cargo mycrate ''");
     }
 }
 
@@ -951,5 +963,56 @@ mod output_contract {
             &Arc::new(fake),
             gitea_core::context::git::FakeGit::not_a_repo
         ));
+    }
+
+    /// Bug this prevents: the next commands `package view`, an ambiguous name and a missing
+    /// package print being hand-built without `--host` (or the owner and type), so pasted
+    /// elsewhere they reach another instance, or another owner's package.
+    #[test]
+    fn the_hints_name_the_package_on_this_instance() {
+        use gitea_core::http::transport::Canned;
+        let two = r#"[{"id":1,"name":"-rc","version":"1.0","type":"cargo"},
+                      {"id":2,"name":"-rc","version":"2.0","type":"cargo"}]"#;
+        let fake = t::on(t::transport(), "GET", "/api/v1/packages/acme", t::one_page(two));
+        let fake =
+            t::on(fake, "GET", "/api/v1/packages/acme/cargo/mycrate/1.2.3", Canned::json(200, ONE));
+        let fake = Arc::new(t::on(
+            fake,
+            "GET",
+            "/api/v1/packages/acme/cargo/gone/1.0",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        ));
+        let git = gitea_core::context::git::FakeGit::not_a_repo;
+
+        crate::runtime::testing::draw_for(crate::output::Term::tty(100));
+        let argv = ["package", "view", "mycrate", "1.2.3", "--owner", "acme", "--type", "cargo"];
+        let (result, out) = t::run_captured(&argv, Arc::clone(&fake), git);
+        result.unwrap();
+        assert!(
+            out.contains(
+                "`gea package files --owner acme --type cargo mycrate 1.2.3 --host forge.test`"
+            ),
+            "{out}"
+        );
+
+        let ambiguous = t::run_argv(
+            &["package", "view", "--owner", "acme", "--", "-rc"],
+            Arc::clone(&fake),
+            git,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            ambiguous.contains(
+                "gea package view --owner acme --type cargo --host forge.test -- -rc 1.0"
+            ),
+            "{ambiguous}"
+        );
+
+        let argv = ["package", "view", "gone", "1.0", "--owner", "acme", "--type", "cargo"];
+        let missing = t::run_argv(&argv, Arc::clone(&fake), git).unwrap_err();
+        let missing =
+            gitea_core::error::render::render(&missing, gitea_core::error::render::Color::Never);
+        assert!(missing.contains("`gea package list acme --host forge.test`"), "{missing}");
     }
 }

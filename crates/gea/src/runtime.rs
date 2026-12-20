@@ -819,6 +819,7 @@ pub mod testing {
             Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
             None => Box::new((seam.git)()),
         };
+        crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         Ok(Runtime {
             config,
