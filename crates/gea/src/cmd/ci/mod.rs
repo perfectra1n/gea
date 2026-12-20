@@ -543,7 +543,7 @@ impl Reruns {
 /// counts as failed for the exit code, but there is no failed job in it to rerun, so it is
 /// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A failure that
 /// every run would meet alike ([`Error::stops_a_batch`]: a token refused or short of a scope,
-/// the connection gone, the rate limit) stops the loop and is [`Reruns::into_result`]'s answer,
+/// a 403, the connection gone, the server failing, the rate limit) stops the loop and is [`Reruns::into_result`]'s answer,
 /// with the reruns before it still counted; any other refusal is about that run, so it is said
 /// and the next run is tried, and one refusal does not leave the rest unrerun.
 pub(crate) async fn rerun_failed(

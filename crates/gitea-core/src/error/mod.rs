@@ -1483,13 +1483,13 @@ impl ErrorKind {
 
     /// Whether every later request of a batch would meet this error too, so a command acting on
     /// several things in turn (several targets, several runs to rerun) stops here instead of
-    /// sending the rest: the credential refused or short of a scope, the instance not reached,
-    /// the rate limit, a credential store or session that needs attention, Ctrl-C.
+    /// sending the rest: the credential refused or short of a scope, a 403 for the caller's
+    /// role, the instance not reached or failing (a 5xx from it or a gateway before it), the
+    /// rate limit, a credential store or session that needs attention, Ctrl-C.
     ///
     /// The rest is about the one thing the request named (it is not there, it is in a state
-    /// that refuses this, the server would not let the caller change *it*, the server failed
-    /// answering it), so the next thing may fare better. The one definition both the target
-    /// executor and `gea ci rerun` stop by.
+    /// that refuses this, the request about it was invalid), so the next thing may fare better.
+    /// The one definition both the target executor and `gea ci rerun` stop by.
     pub fn stops_a_batch(&self) -> bool {
         use ErrorKind::*;
         match self {
@@ -1523,8 +1523,14 @@ impl ErrorKind {
             | InsecureRedirectRefused { .. }
             | RedirectRefused { .. }
             | RateLimited { .. } => true,
+            // A 403 Gitea gives for the caller's role (not an admin, not a collaborator), and
+            // the server or a gateway before it failing: the next request most likely meets it
+            // too, and sending the rest only repeats it.
+            Forbidden { .. } | ServerError { .. } => true,
             // A status the classifier did not name, read the same way.
-            UnexpectedStatus { status, .. } => matches!(status, 401 | 407 | 429),
+            UnexpectedStatus { status, .. } => {
+                matches!(status, 401 | 403 | 407 | 429) || (500..=599).contains(status)
+            }
             Cancelled => true,
             // About the one thing the request named, or not a request's answer at all.
             RepoNotFound { .. }
@@ -1535,8 +1541,6 @@ impl ErrorKind {
             | QuotaExceeded { .. }
             | Archived { .. }
             | StateConflict { .. }
-            | Forbidden { .. }
-            | ServerError { .. }
             | PaginationDidNotTerminate { .. }
             | Decode { .. }
             | Io(_)
@@ -1924,8 +1928,8 @@ mod tests {
     }
 
     /// What stops a batch is what every later target would meet too: the credential refused or
-    /// short of a scope, the instance not reached, the rate limit. A refusal of one target (not
-    /// found, a conflict, a 403 about that object, a server error answering it) does not.
+    /// short of a scope, a 403, the instance not reached or failing, the rate limit. A refusal
+    /// of one target (not found, a conflict, an invalid request about it) does not.
     #[test]
     fn a_batch_stops_on_what_every_target_would_meet() {
         let host = || "git.example.org".to_owned();
@@ -1947,14 +1951,24 @@ mod tests {
             ErrorKind::RateLimited { host: host(), retry_after: None },
             ErrorKind::UnexpectedStatus { status: 401, body_excerpt: String::new() },
             ErrorKind::Cancelled,
+            // A 403 Gitea gives for the caller's role, and the server or the gateway before it
+            // failing: what the next request would most likely meet too.
+            ErrorKind::Forbidden { server_message: "you may not delete this issue".into() },
+            ErrorKind::UnexpectedStatus { status: 403, body_excerpt: String::new() },
+            ErrorKind::ServerError { status: 500, server_message: String::new() },
+            ErrorKind::ServerError { status: 502, server_message: String::new() },
+            ErrorKind::ServerError { status: 503, server_message: String::new() },
+            ErrorKind::ServerError { status: 504, server_message: String::new() },
+            ErrorKind::UnexpectedStatus { status: 500, body_excerpt: String::new() },
+            ErrorKind::UnexpectedStatus { status: 503, body_excerpt: String::new() },
         ];
         for kind in stops {
-            assert!(Error::new(kind).stops_a_batch(), "should stop");
+            let name = format!("{kind:?}");
+            assert!(Error::new(kind).stops_a_batch(), "{name} should stop");
         }
         let goes_on = [
             ErrorKind::Conflict { server_message: String::new() },
-            ErrorKind::Forbidden { server_message: "you may not delete this issue".into() },
-            ErrorKind::ServerError { status: 500, server_message: String::new() },
+            ErrorKind::Validation { fields: Vec::new(), server_message: None },
             ErrorKind::UnexpectedStatus { status: 410, body_excerpt: String::new() },
             ErrorKind::Usage("x".into()),
         ];

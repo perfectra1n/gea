@@ -110,7 +110,7 @@ With **one** target typed the output is that target's document, not an array of 
 - Every target is checked before any is changed. When a check fails nothing is changed, and the error lists each failed check and says to run the whole command again.
 - A target that fails while acting has no entry in the array: the array holds what succeeded, and the error then lists each failure, once, and says to run the command again for only those targets. When every target failed, nothing is printed on stdout.
 - The exit code is the one the failures share (several targets not found exit 5, as one does), or 1 when they differ.
-- A failure every later target would meet too (the token refused or short of a scope, the instance not reached, the rate limit) stops the rest: what was done is printed, the targets not tried are named on stderr, and the command exits with that failure's own code (4, 6, 8).
+- A failure every later target would meet too (the token refused or short of a scope, a 403, the instance not reached or failing with a 5xx, the rate limit) stops the rest: what was done is printed, the targets not tried are named on stderr, and the command exits with that failure's own code (4, 6, 7, 8).
 - Under `--dry-run`, when any target's write was withheld no array is printed: the dry-run report is the output.
 
 The human view is printed per target as each one is done.
