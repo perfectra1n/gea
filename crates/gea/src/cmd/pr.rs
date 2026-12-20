@@ -433,6 +433,18 @@ mod output_contract {
         assert_eq!(sent["body"], "Why it matters.");
     }
 
+    /// Bug this prevents: `pr edit -e` keeping the description the editor buffer no longer
+    /// holds. Deleting the body in the editor clears it, as `issue edit -e` does.
+    #[test]
+    fn pr_edit_clears_the_body_deleted_in_the_editor() {
+        let fake = fake();
+        crate::runtime::testing::configure("editor", "sed -i -e '2,$d'");
+        t::run_argv(&["pr", "edit", "5", "-e"], Arc::clone(&fake), t::checkout).unwrap();
+        let sent = t::body(&fake, "PATCH", "/api/v1/repos/o/r/pulls/5");
+        assert_eq!(sent["title"], "Add the thing");
+        assert_eq!(sent["body"], "");
+    }
+
     /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
     /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
     /// have printed.

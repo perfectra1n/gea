@@ -346,7 +346,11 @@ async fn edit(
     if let Some(title) = supplied.title.or_else(|| args.title.clone()) {
         body.insert("title".to_owned(), Value::String(title));
     }
-    if let Some(text) = supplied.body {
+    // After an editor session the buffer is the whole description, so a body deleted there is
+    // cleared rather than left as it was.
+    let text =
+        if args.body.editor { Some(supplied.body.unwrap_or_default()) } else { supplied.body };
+    if let Some(text) = text {
         body.insert("body".to_owned(), Value::String(text));
     }
     if let Some(base) = &args.base {
