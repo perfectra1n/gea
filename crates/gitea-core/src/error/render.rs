@@ -1677,7 +1677,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
         Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
             .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
-            .todo(Line::text("").and_cmd(format!("gea auth login --host {host}"))),
+            .todo(
+                Line::text("")
+                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+            ),
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
@@ -3788,6 +3791,12 @@ mod tests {
             WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
             "  to save a token as alice, log in with one alice created:\n  \
              gea auth login --host git.example.org",
+        );
+        // The host as one shell word, so the command pastes whatever the saved name is.
+        ends(
+            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org/my gitea".into() },
+            "  to save a token as alice, log in with one alice created:\n  \
+             gea auth login --host 'git.example.org/my gitea'",
         );
         ends(
             WarningFix::Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
