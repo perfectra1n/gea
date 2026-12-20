@@ -48,7 +48,8 @@ http_timeout, oauth_client_id, pager, prompt. Each may be set globally or, with
 
 Instance settings live on the host's entry in hosts.toml and always need --host:
   ca_file      PEM CA certificate(s) to trust for the instance
-  client_cert  PEM client certificate, for an instance that requires one
+  client_cert  PEM client certificate, for an instance that requires one; setting
+               it clears client_key, which belonged to the old certificate
   client_key   unencrypted PEM key for client_cert (default: inside client_cert)
   headers      \"Name: value\" sent with every request; \"Name:\" removes one, and a
                value of $NAME is read from the environment each time
@@ -272,9 +273,17 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
             let (hosts, host) = loaded.instance(k)?;
             // Files the user names resolve against the shell's directory, not `--cwd`.
             let cwd = std::env::current_dir()?;
-            hosts.instance_set(&host, k, &args.value, &cwd)?;
+            let cleared = hosts.instance_set(&host, k, &args.value, &cwd)?;
             hosts.save()?;
             support::note(&term, &format!("{k} set for {host}"));
+            // A new `client_cert` takes the old one's `client_key` with it: said on stderr
+            // always, since a script that set the pair must learn half of it is gone.
+            for gone in cleared {
+                support::warn(&format!(
+                    "note: {gone} cleared for {host}: it belonged to the old {k}; set the new \
+                     one's if it is not inside {k}"
+                ));
+            }
         }
     }
     Ok(())

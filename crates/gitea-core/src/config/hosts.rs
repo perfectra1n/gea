@@ -845,15 +845,19 @@ impl Hosts {
     /// directory) and stored absolute, after checking that it reads and parses, so a bad file
     /// is refused now rather than at the next request. `headers` takes `"Name: value"`, and
     /// `"Name:"` removes one.
+    ///
+    /// Returns the settings this cleared besides `k`, for the caller to say: a new
+    /// `client_cert` clears the saved `client_key`, which belonged to the old certificate.
     pub fn instance_set(
         &mut self,
         key: &HostKey,
         k: InstanceKey,
         value: &str,
         cwd: &Path,
-    ) -> Result<()> {
+    ) -> Result<Vec<InstanceKey>> {
         let entry = self.get(key).ok_or_else(|| self.unknown_host(key.as_str()))?;
         let mut settings = entry.settings.clone();
+        let mut cleared = Vec::new();
         let pem = || PemPath::resolve(Path::new(value.trim()), cwd);
         let refuse = |k: InstanceKey, path: &PemPath, reason: String| {
             usage(format!("{} for {k} cannot be used: {reason}", path.as_path().display()))
@@ -866,18 +870,22 @@ impl Hosts {
             }
             InstanceKey::ClientCert => {
                 let path = pem()?;
-                // A file holding the key too must hold a usable pair; one holding only the
-                // certificate waits for `client_key`, which checks the pair.
+                // Checked alone: a saved `client_key` belonged to the old certificate, so it is
+                // cleared rather than tried against the new one. A file holding the key too
+                // must hold a usable pair; one holding only the certificate waits for
+                // `client_key`, which checks the pair.
                 let with_key = std::fs::read(path.as_path())
                     .is_ok_and(|b| b.windows(11).any(|w| w == b"PRIVATE KEY"));
-                if with_key || settings.client_key.is_some() {
-                    let key_path = settings.client_key.as_ref().map(PemPath::as_path);
-                    load_identity(path.as_path(), key_path)
+                if with_key {
+                    load_identity(path.as_path(), None)
                         .map_err(|(_, why)| refuse(k, &path, why))?;
                 } else {
                     load_roots(path.as_path()).map_err(|why| refuse(k, &path, why))?;
                 }
                 settings.client_cert = Some(path);
+                if settings.client_key.take().is_some() {
+                    cleared.push(InstanceKey::ClientKey);
+                }
             }
             InstanceKey::ClientKey => {
                 let Some(cert) = settings.client_cert.clone() else {
@@ -903,7 +911,7 @@ impl Hosts {
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
         }
-        Ok(())
+        Ok(cleared)
     }
 
     /// Remove `k` from `key`, returning every key that was removed: unsetting `client_cert`
@@ -2296,6 +2304,35 @@ kind = "pat"
         let e =
             h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap_err();
         assert!(e.to_string().contains("client_cert"), "{e}");
+    }
+
+    /// Bug this prevents: `config set client_cert NEW` checked against the old certificate's
+    /// saved `client_key`, so switching to another pair was refused as a mismatch; and the old
+    /// key left beside a new certificate it does not belong to.
+    #[test]
+    fn setting_client_cert_clears_the_old_client_key_and_checks_the_new_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap();
+        // Another certificate alone: the old key goes, and the new key is set after it.
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "server.pem", tls_fixtures()).unwrap();
+        assert_eq!(cleared, [InstanceKey::ClientKey]);
+        assert_eq!(h.instance_get(&key, InstanceKey::ClientKey), None);
+        h.instance_set(&key, InstanceKey::ClientKey, "server.key", tls_fixtures()).unwrap();
+        // A certificate with its key in the same file: checked as that pair, the saved key
+        // (server.key, which does not fit it) cleared rather than tried against it.
+        let both = dir.path().join("both.pem");
+        let read = |f: &str| std::fs::read_to_string(tls_fixtures().join(f)).unwrap();
+        std::fs::write(&both, read("client.pem") + &read("client.key")).unwrap();
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "both.pem", dir.path()).unwrap();
+        assert_eq!(cleared, [InstanceKey::ClientKey]);
+        // Nothing to clear: nothing said.
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        assert!(cleared.is_empty());
     }
 
     #[test]

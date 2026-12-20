@@ -248,21 +248,13 @@ fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<()> {
         setup.hosts.instance_set(key, InstanceKey::CaFile, &text("--ca-file", ca)?, &cwd)?;
     }
     if let Some(cert) = &args.client_cert {
-        setup.hosts.instance_unset(key, InstanceKey::ClientKey)?;
+        // A new certificate clears a stored key, which belonged to the old one; the
+        // certificate alone may lack the key, and the pair is checked when the key is set.
         let cert = text("--client-cert", cert)?;
-        match &args.client_key {
-            // The certificate alone may lack the key; the pair is checked when the key is set.
-            Some(k) => {
-                setup.hosts.instance_unset(key, InstanceKey::ClientCert)?;
-                setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
-                setup.hosts.instance_set(
-                    key,
-                    InstanceKey::ClientKey,
-                    &text("--client-key", k)?,
-                    &cwd,
-                )?;
-            }
-            None => setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?,
+        setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
+        if let Some(k) = &args.client_key {
+            let k = text("--client-key", k)?;
+            setup.hosts.instance_set(key, InstanceKey::ClientKey, &k, &cwd)?;
         }
     }
     for header in &args.headers {

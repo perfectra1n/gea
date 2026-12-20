@@ -988,6 +988,27 @@ fn unsetting_client_cert_clears_client_key_and_headers_print_masked() {
     assert!(!text.contains("client_key"), "{text}");
 }
 
+/// Bug this prevents: `config set client_cert` refusing another certificate as a mismatch with
+/// the old one's saved key, or clearing that key without a word.
+#[test]
+fn a_new_client_cert_replaces_the_pair_and_says_the_old_key_was_cleared() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let set = |key: &str, file: &str| {
+        cmd(dir.path())
+            .args(["config", "set", key, tls_fixture(file).to_str().unwrap()])
+            .args(["--host", "localhost:1"])
+            .assert()
+            .success()
+    };
+    set("client_cert", "client.pem");
+    set("client_key", "client.key");
+    set("client_cert", "server.pem").stderr(contains("client_key cleared"));
+    set("client_key", "server.key");
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(text.contains("server.key") && !text.contains("client.key"), "{text}");
+}
+
 /// Bug this prevents: a login that failed leaving its connection flags behind in hosts.toml, or
 /// a bad file accepted and only failing the next command.
 #[test]
