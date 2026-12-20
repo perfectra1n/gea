@@ -37,6 +37,7 @@ use gitea_core::http::{ByteStream, Part, Progress};
 use gitea_model::Attachment;
 
 use crate::args::Refusal;
+use crate::cmd::support::resolve::{self, Matching, Miss};
 use crate::cmd::support::{self, Emit, size};
 use crate::output::{self, Dest, Term};
 
@@ -341,7 +342,8 @@ impl Holder<'_> {
 }
 
 /// The attachments `names` and `patterns` pick: every one when both are empty (possibly none),
-/// else each exact name plus everything a glob matches, in the server's order.
+/// else each name (ignoring case, an exact match winning) plus everything a glob matches, in the
+/// server's order.
 ///
 /// An exact name that is not there, or patterns that match nothing, are usage errors listing
 /// what exists, because the exit code is what a script checks. So are two picked attachments of
@@ -385,8 +387,24 @@ fn pick<'a>(
     if names.is_empty() && patterns.is_empty() {
         return Ok(items.iter().collect());
     }
-    if let Some(missing) = names.iter().find(|n| !items.iter().any(|a| &a.name == *n)) {
-        return Err(holder.unknown(items, missing));
+    // Each name by the rule every lookup by name follows: ignoring case, an exact match winning,
+    // several otherwise refused rather than guessed between.
+    let mut named: Vec<&Attachment> = Vec::with_capacity(names.len());
+    for name in names {
+        match resolve::pick(items, name, |a| a.name.as_str(), Matching::IgnoreCase) {
+            Ok(one) => named.push(one),
+            Err(Miss::None { .. }) => return Err(holder.unknown(items, name)),
+            Err(Miss::Ambiguous { hits }) => {
+                let called: Vec<String> = hits.iter().map(|a| format!("{:?}", a.name)).collect();
+                return Err(support::usage(format!(
+                    "{} has {}s called {}, which all match {name:?} ignoring case; name one \
+                     exactly as it is called",
+                    holder.name,
+                    holder.noun,
+                    called.join(" and ")
+                )));
+            }
+        }
     }
     let globbed = |a: &&Attachment| patterns.iter().any(|p| glob_match(p, &a.name));
     if !patterns.is_empty() && !items.iter().any(|a| globbed(&a)) {
@@ -398,7 +416,7 @@ fn pick<'a>(
             listing(items)
         )));
     }
-    Ok(items.iter().filter(|a| names.contains(&a.name) || globbed(a)).collect())
+    Ok(items.iter().filter(|a| named.iter().any(|n| std::ptr::eq(*n, *a)) || globbed(a)).collect())
 }
 
 /// The names of `items`, sorted, or `none`.
@@ -714,6 +732,24 @@ mod tests {
         );
         let e = select(&RELEASE, &[], &["c.zip".to_owned()], &[]).unwrap_err();
         assert!(e.to_string().ends_with("it has: none"), "{e}");
+    }
+
+    /// Bug this prevents: `download v1 CHECKSUMS.TXT` refused as no such asset while
+    /// `delete-asset v1 CHECKSUMS.TXT` finds `checksums.txt`. A name picks as every lookup does:
+    /// ignoring case, an exact match winning, and several otherwise refused.
+    #[test]
+    fn select_matches_names_ignoring_case_an_exact_one_winning() {
+        let items = [attachment("a.tar.gz"), attachment("checksums.txt")];
+        let names = |v: Vec<&Attachment>| v.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        let picked = select(&RELEASE, &items, &["CHECKSUMS.TXT".to_owned()], &[]).unwrap();
+        assert_eq!(names(picked), ["checksums.txt"]);
+
+        let twins = [attachment("A.tgz"), attachment("a.tgz")];
+        let picked = select(&RELEASE, &twins, &["a.tgz".to_owned()], &[]).unwrap();
+        assert_eq!(names(picked), ["a.tgz"], "the exact match wins");
+        let e = select(&RELEASE, &twins, &["A.TGZ".to_owned()], &[]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("\"A.tgz\" and \"a.tgz\""), "{e}");
     }
 
     /// Bug this prevents: two assets of one name (Gitea accepts them) downloaded to one file,
