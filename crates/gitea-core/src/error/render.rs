@@ -1675,7 +1675,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                          this account, or this machine's clock is more than a few seconds off.",
                     ))
                     .todo(Line::step(1, "gea user key add ~/.ssh/id_ed25519.pub").and_text("  (with a working login)"))
-                    .todo(Line::step(2, format!("gea auth status --host {host}"))),
+                    .todo(Line::step(2, command("auth status", Some(host), None))),
                 Some(CredentialKind::Pat) | None => a
                     .todo(Line::text(
                         "the token may be expired, revoked, or from another server.",
@@ -1825,13 +1825,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         SshSigning { host, key, failure } => {
             let a = if host.is_empty() { a } else { a.fact("host", host) };
             let a = a.fact("key", key);
-            let login = |extra: &str| {
-                if host.is_empty() {
-                    format!("gea auth login {extra}")
-                } else {
-                    format!("gea auth login --host {host} {extra}")
-                }
-            };
+            let login = |extra: &str| command(&format!("auth login {extra}"), Some(host), None);
             match failure {
                 SignFailure::AgentUnavailable => a
                     .todo(Line::text("start ssh-agent and add the key, then retry:"))
@@ -1852,7 +1846,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
                     ))
-                    .todo(Line::step(1, login("--ssh-agent-key SHA256:…  (an ed25519 key)"))),
+                    .todo(Line::step(1, login("--ssh-agent-key SHA256:…")).and_text("  (an ed25519 key)")),
                 SignFailure::KeyNotInAgent => a
                     .todo(Line::text("add the key to the agent, or name one it holds:"))
                     .todo(Line::step(1, "ssh-add -l").and_text("  (the keys it holds)"))
@@ -2010,7 +2004,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
         Warning { fix: WarningFix::SavedAs { host }, .. } => a.todo(
             Line::text("see how it is saved: ")
-                .and_cmd(format!("gea auth status --host {}", crate::dry_run::shell_word(host))),
+                .and_cmd(command("auth status", Some(host), None)),
         ),
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
@@ -4492,8 +4486,8 @@ mod tests {
                 with: Proof::SshKey,
             },
             "  to log in as alice, sign with one of alice's keys; list the agent's:\n  \
-             ssh-add -l\n  then: gea auth login --host git.example.org --ssh-agent-key SHA256:…\n  \
-             or, for a key file: gea auth login --host git.example.org --ssh-key FILE",
+             ssh-add -l\n  then: gea auth login --ssh-agent-key SHA256:… --host git.example.org\n  \
+             or, for a key file: gea auth login --ssh-key FILE --host git.example.org",
         );
         // The host as one shell word, so the command pastes whatever the saved name is.
         ends(

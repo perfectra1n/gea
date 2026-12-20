@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use gitea_core::config::{Grant, HostEntry, SignerKey, StoredSigner};
 use gitea_core::dry_run::shell_word;
+use gitea_core::error::render::command;
 use gitea_core::error::{Error, ErrorKind, Proof, Result, SignFailure};
 use gitea_core::http::sign::key::LoadError;
 use gitea_core::http::sign::{AgentSigner, FileSigner, KeyId, SshSigner};
@@ -79,10 +80,10 @@ pub(super) fn run(
                     LoadError::Key(f) => fail(&shown, f),
                     LoadError::Other(e) => e,
                 })?;
-            let add = format!(
-                "gea user key add {} --host {}",
-                shell_word(&format!("{shown}.pub")),
-                shell_word(host)
+            let add = command(
+                &format!("user key add {}", shell_word(&format!("{shown}.pub"))),
+                Some(host),
+                None,
             );
             (Arc::new(signer), SignerKey::File { path }, add)
         }
@@ -93,7 +94,7 @@ pub(super) fn run(
             };
             let signer = AgentSigner::connect(common::env(), want, host)
                 .map_err(|f| fail("ssh-agent", f))?;
-            let add = format!("ssh-add -L | gea user key add - --host {}", shell_word(host));
+            let add = format!("ssh-add -L | {}", command("user key add -", Some(host), None));
             (Arc::new(signer), SignerKey::Agent, add)
         }
     };

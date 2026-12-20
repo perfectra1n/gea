@@ -171,11 +171,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let key =
             crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
         if setup.hosts.get(&key).is_some_and(active_login_signs) {
-            let host = shell_word(key.as_str());
             return Err(support::usage(format!(
                 "the active login on {key} signs requests with an SSH key, and git over HTTPS \
-                 needs a token: use SSH remotes (gea config set git_protocol ssh --host {host}), \
-                 or {}",
+                 needs a token: use SSH remotes ({}), or {}",
+                gitea_core::error::render::command(
+                    "config set git_protocol ssh",
+                    Some(key.as_str()),
+                    None
+                ),
                 common::token_instead(Some(key.as_str()))
             )));
         }

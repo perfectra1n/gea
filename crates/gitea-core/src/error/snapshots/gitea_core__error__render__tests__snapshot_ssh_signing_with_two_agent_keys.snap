@@ -11,4 +11,4 @@ error: ssh-agent holds several keys; name one
 
 what to do:
   name the key to sign with:
-  1. gea auth login --host git.example.org --ssh-agent-key SHA256:…
+  1. gea auth login --ssh-agent-key SHA256:… --host git.example.org
