@@ -37,8 +37,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
                 if resolve::is_missing(&e) {
                     resolve::retarget_missing(e, Resource::PullRequest, &a.sha, &slug).with_hint(
                         format!(
-                            "no pull request merged this commit; `gea commit view {}` shows it",
-                            a.sha
+                            "no pull request merged this commit; `{}` shows it",
+                            ctx.command(&format!(
+                                "commit view {}",
+                                gitea_core::dry_run::shell_word(&a.sha.to_string())
+                            ))
                         ),
                     )
                 } else {
