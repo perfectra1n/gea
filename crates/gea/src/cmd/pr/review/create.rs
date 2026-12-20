@@ -34,6 +34,7 @@ use std::path::PathBuf;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_core::config::HostKey;
 use gitea_core::types::{AbbrevSha, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
@@ -240,7 +241,7 @@ async fn send(
         Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
         None => None,
     };
-    let comments = check_paths(api, found, &comments).await?;
+    let comments = check_paths(api, found, rt.host(), &comments).await?;
     let body = body(rt, args, &event, comments.is_empty())?;
 
     let options = CreatePullReviewOptions {
@@ -391,10 +392,12 @@ fn save_draft(rt: &Runtime, found: &common::Found, text: &str) -> Option<PathBuf
 
 /// The inline comments in the API's shape, once every path is known to be in the diff.
 ///
-/// Costs a file listing only when there are inline comments to check.
+/// Costs a file listing only when there are inline comments to check. A refusal names the command
+/// that lists the changed files, on `host`.
 pub(crate) async fn check_paths(
     api: &Api,
     found: &common::Found,
+    host: &HostKey,
     comments: &[LineComment],
 ) -> Result<Vec<CreatePullReviewComment>> {
     if comments.is_empty() {
@@ -421,8 +424,10 @@ pub(crate) async fn check_paths(
             if !changed.contains(&c.path) {
                 return Err(usage(format!(
                     "{} is not among the files #{} changes, and Gitea would file a comment on it \
-                     where nobody can see it; `gea pr files` lists the ones it does",
-                    c.path, found.pr.number
+                     where nobody can see it; `{}` lists the ones it does",
+                    c.path,
+                    found.pr.number,
+                    found.command(host, &format!("pr files {}", found.pr.number))
                 )));
             }
             // The other side is left out rather than sent as 0, which is what the API reads an
@@ -644,6 +649,11 @@ mod tests {
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
+    /// The instance the refusals name.
+    fn host() -> HostKey {
+        HostKey::parse("git.example.org").expect("a host")
+    }
+
     fn found() -> common::Found {
         let pr = gitea_model::PullRequest {
             number: gitea_core::types::ids::IssueIndex::new(42),
@@ -656,7 +666,7 @@ mod tests {
     async fn inline_comments_carry_the_side_in_the_position_the_api_reads() {
         let a = args(&["gea", "--line", "src/new.rs:3=new", "--old-line", "src/old.rs:9=old"]);
         let comments: Vec<LineComment> = a.lines.iter().chain(&a.old_lines).cloned().collect();
-        let sent = check_paths(&testing::api(fake()), &found(), &comments).await.unwrap();
+        let sent = check_paths(&testing::api(fake()), &found(), &host(), &comments).await.unwrap();
         assert_eq!(
             serde_json::to_value(&sent).unwrap(),
             serde_json::json!([
@@ -670,7 +680,7 @@ mod tests {
     async fn a_review_without_inline_comments_lists_no_files() {
         let fake = Arc::new(testing::transport());
         let api = testing::api(fake.clone());
-        assert!(check_paths(&api, &found(), &[]).await.unwrap().is_empty());
+        assert!(check_paths(&api, &found(), &host(), &[]).await.unwrap().is_empty());
         assert_eq!(fake.call_count(), 0);
     }
 
