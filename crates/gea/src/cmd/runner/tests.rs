@@ -125,9 +125,74 @@ fn run_runners_and_admin_runner_list_print_what_runner_list_prints() {
 
 #[test]
 fn a_runner_reference_is_an_id_or_a_name() {
-    assert_eq!("12".parse::<RunnerRef>().unwrap(), RunnerRef::Id(12));
+    assert_eq!("12".parse::<RunnerRef>().unwrap(), RunnerRef::Digits(12));
+    assert_eq!("id:12".parse::<RunnerRef>().unwrap(), RunnerRef::Id(12));
+    assert_eq!("name:12".parse::<RunnerRef>().unwrap(), RunnerRef::Name("12".into()));
     assert_eq!("ci-box".parse::<RunnerRef>().unwrap(), RunnerRef::Name("ci-box".into()));
-    assert!("".parse::<RunnerRef>().is_err());
+    for bad in ["", "id:", "id:x", "name:", "  "] {
+        assert!(bad.parse::<RunnerRef>().is_err(), "{bad:?}");
+    }
+}
+
+/// Runners whose names are digits: runner 7 is named `42`, runner 42 is named `other`, and
+/// runner 8 is named `9`, an id no runner has.
+fn numeric_names() -> Arc<FakeTransport> {
+    let base = "/api/v1/repos/o/r/actions/runners";
+    let fake = on(
+        t::transport(),
+        "GET",
+        base,
+        Canned::json(
+            200,
+            r#"{"total_count":3,"runners":[
+                {"id":7,"name":"42"},{"id":42,"name":"other"},{"id":8,"name":"9"}]}"#,
+        ),
+    );
+    let fake =
+        on(fake, "GET", &format!("{base}/42"), Canned::json(200, r#"{"id":42,"name":"other"}"#));
+    let fake = on(fake, "GET", &format!("{base}/7"), Canned::json(200, r#"{"id":7,"name":"42"}"#));
+    Arc::new(on(fake, "GET", &format!("{base}/9"), Canned::json(404, r#"{"message":"not found"}"#)))
+}
+
+/// Bug this prevents: a runner whose name is all digits could not be named, and its name
+/// silently addressed the runner with that id instead, which `runner delete --yes` removed.
+/// Digits that are both an id and a name are refused, naming both; `id:` and `name:` say
+/// which is meant.
+#[test]
+fn digits_that_are_an_id_and_a_name_are_refused_and_a_prefix_says_which() {
+    let view = |runner: &str| {
+        t::run_captured(
+            &["runner", "view", runner, "--json", "id", "-R", "o/r"],
+            numeric_names(),
+            t::checkout,
+        )
+    };
+    let (result, _) = view("42");
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("runner 42") && msg.contains("runner 7"), "{msg}");
+    assert!(msg.contains("id:42") && msg.contains("name:42"), "{msg}");
+
+    for (runner, id) in [("id:42", 42), ("name:42", 7), ("7", 7), ("9", 8)] {
+        let (result, out) = view(runner);
+        result.unwrap_or_else(|e| panic!("{runner}: {e}"));
+        assert_eq!(out.trim(), format!(r#"{{"id":{id}}}"#), "{runner}");
+    }
+}
+
+/// Gitea cannot rename a runner (its edit route takes only `disabled`), so two runners sharing
+/// a name are told apart by id, or by deleting one and registering it again: never a PATCH.
+#[test]
+fn same_named_runners_are_told_apart_by_id_never_by_a_rename() {
+    let (result, _) =
+        t::run_captured(&["runner", "view", "twin", "-R", "o/r"], every_scope(), t::checkout);
+    let msg = result.unwrap_err().to_string();
+    assert!(msg.contains("ids 3, 4"), "{msg}");
+    assert!(msg.contains("gea runner view id:3"), "{msg}");
+    assert!(msg.contains("gea runner delete id:3"), "{msg}");
+    assert!(msg.contains("-R o/r"), "{msg}");
+    assert!(!msg.contains("PATCH") && !msg.contains("api -X"), "{msg}");
 }
 
 /// Bug this prevents: a scope with more than one page of runners listing only the first, and a

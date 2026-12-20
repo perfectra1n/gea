@@ -5,7 +5,9 @@
 //!
 //! Every verb but `list` and `token` takes RUNNER: its numeric id, or its exact name within the
 //! scope. Gitea does not require runner names to be unique, so a name that two runners share is
-//! refused with both ids rather than guessed.
+//! refused with both ids rather than guessed, and told apart by id or by deleting one: Gitea
+//! cannot rename a runner. A name may be all digits, so bare digits are read both ways and
+//! refused when they are one runner's id and another's name; `id:12` and `name:12` say which.
 //!
 //! # The older spellings
 //!
@@ -22,12 +24,13 @@ use std::str::FromStr;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 use gitea_model::{ActionRunner, EditActionRunnerOption};
 
 use crate::args::{OwnerScope, Refusal, RunnerStatus, YesArg, open_enum};
 use crate::cmd::support::render::{YesNo, fact};
-use crate::cmd::support::resolve::{Matching, Noun, pick};
+use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Scan, Scanned, Shown, Window, usage};
 use crate::global::GlobalOpts;
@@ -104,7 +107,7 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct OneArgs {
-    /// The runner: its id, or its name
+    /// The runner: its id or its name (`id:12` or `name:12` when digits could be either)
     #[arg(value_name = "RUNNER")]
     pub runner: RunnerRef,
     #[command(flatten)]
@@ -113,7 +116,7 @@ pub struct OneArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The runners: each an id or a name
+    /// The runners: each an id or a name (`id:12` or `name:12` when digits could be either)
     #[arg(value_name = "RUNNER", num_args = 1.., required = true)]
     pub runners: Vec<RunnerRef>,
     #[command(flatten)]
@@ -128,11 +131,18 @@ pub struct TokenArgs {
     pub scope: ScopeArgs,
 }
 
-/// A runner as typed: its id, or its exact name within the scope.
+/// A runner as typed: its id, its exact name within the scope, or digits that may be either.
+///
+/// A runner's name is whatever it registered with, digits included, so bare digits are read
+/// both ways and refused when they name two runners; `id:12` and `name:12` say which is meant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerRef {
+    /// `id:12`: only the id.
     Id(i64),
+    /// `name:12`, or anything that is not all digits: only the name.
     Name(String),
+    /// `12`: the runner with that id or the one with that name, refused when they differ.
+    Digits(i64),
 }
 
 impl FromStr for RunnerRef {
@@ -142,14 +152,28 @@ impl FromStr for RunnerRef {
         if s.trim().is_empty() {
             return Err(Refusal::new("the runner is empty; pass its id or its name"));
         }
-        Ok(s.parse::<i64>().map_or_else(|_| Self::Name(s.to_owned()), Self::Id))
+        if let Some(id) = s.strip_prefix("id:") {
+            return id.parse::<i64>().map(Self::Id).map_err(|_| {
+                Refusal::new(format!(
+                    "{id:?} is not a runner id; id: takes the number `gea runner list` shows"
+                ))
+            });
+        }
+        if let Some(name) = s.strip_prefix("name:") {
+            if name.is_empty() {
+                return Err(Refusal::new("name: is empty; pass the runner's name after it"));
+            }
+            return Ok(Self::Name(name.to_owned()));
+        }
+        Ok(s.parse::<i64>().map_or_else(|_| Self::Name(s.to_owned()), Self::Digits))
     }
 }
 
 impl fmt::Display for RunnerRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Id(id) => write!(f, "{id}"),
+            Self::Id(id) => write!(f, "id:{id}"),
+            Self::Digits(n) => write!(f, "{n}"),
             Self::Name(name) => f.write_str(name),
         }
     }
@@ -194,6 +218,11 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         ),
         Cmd::Token(_) => FieldTable::Prose("this command prints the token alone"),
     }
+}
+
+/// Whether `e` says a runner read found nothing there.
+fn missing(e: &gitea_core::Error) -> bool {
+    e.is_not_found() || matches!(e.kind(), gitea_core::error::ErrorKind::RepoNotFound { .. })
 }
 
 /// The runner routes of one scope: the only place [`OwnerScope`] meets them.
@@ -285,19 +314,77 @@ impl Runners<'_> {
     }
 
     /// The runner `r` names: by id, read directly; by name, the one runner of the scope that
-    /// has it.
+    /// has it; by digits, whichever of the two exists, refused when both do and differ.
     pub(crate) async fn resolve(&self, r: &RunnerRef) -> Result<ActionRunner> {
         match r {
             RunnerRef::Id(id) => self.get(*id).await,
-            RunnerRef::Name(name) => {
-                let all = self.all().await?;
-                pick(&all, name, |r| r.name.as_str(), Matching::Exact).cloned().map_err(|miss| {
-                    miss.into_error(RUNNER, name, &self.scope, &self.collection(), |r| {
-                        r.id.to_string()
-                    })
-                })
+            RunnerRef::Name(name) => self.named(&self.all().await?, name),
+            RunnerRef::Digits(n) => {
+                let (by_id, all) = futures::join!(self.get(*n), self.all());
+                let all = all?;
+                let name = n.to_string();
+                let named: Vec<String> =
+                    all.iter().filter(|r| r.name == name).map(|r| r.id.to_string()).collect();
+                match by_id {
+                    Ok(runner) if named.iter().all(|id| *id == runner.id.to_string()) => Ok(runner),
+                    Ok(runner) => Err(usage(format!(
+                        "{n} is both the id of runner {} ({}) and the name of runner {} in {}; \
+                         pass `id:{n}` or `name:{n}` to say which",
+                        runner.id,
+                        defang_line(&runner.name),
+                        named.join(", "),
+                        self.scope
+                    ))),
+                    // The scope's listing answered, so a 404 here is the runner, even where the
+                    // classifier cannot tell it from a missing repository.
+                    Err(e) if missing(&e) && !named.is_empty() => self.named(&all, &name),
+                    Err(e) => Err(e),
+                }
             }
         }
+    }
+
+    /// The one runner in `all` called `name`. Several are refused with a way to tell them apart
+    /// that works: by id, or by deleting one. Not [`Miss::into_error`]'s rename, because Gitea
+    /// cannot rename a runner: its edit route takes only `disabled`, and a runner's name is the
+    /// one it registered with.
+    fn named(&self, all: &[ActionRunner], name: &str) -> Result<ActionRunner> {
+        match pick(all, name, |r| r.name.as_str(), Matching::Exact) {
+            Ok(runner) => Ok(runner.clone()),
+            Err(miss @ Miss::None { .. }) => {
+                Err(miss.into_error(RUNNER, name, &self.scope, &self.collection(), |r| {
+                    r.id.to_string()
+                }))
+            }
+            Err(Miss::Ambiguous { hits }) => {
+                let ids: Vec<String> = hits.iter().map(|r| r.id.to_string()).collect();
+                let first = ids.first().map_or("", String::as_str);
+                Err(usage(format!(
+                    "{} has {} runners named {:?} (ids {}); Gitea does not require runner names to \
+                     be unique, and gea will not guess which you meant. Name one by its id, as in \
+                     `{}`; to tell them apart for good, remove one with `{}` and register it \
+                     again under another name (Gitea cannot rename a runner)",
+                    self.scope,
+                    hits.len(),
+                    defang_line(name),
+                    ids.join(", "),
+                    self.command(&format!("runner view id:{first}")),
+                    self.command(&format!("runner delete id:{first}")),
+                )))
+            }
+        }
+    }
+
+    /// `gea <words>` with the flags that select this scope, on this instance.
+    fn command(&self, words: &str) -> String {
+        let host = crate::session::instance();
+        let (words, repo) = match &self.scope {
+            OwnerScope::Repo(slug) => (words.to_owned(), Some(slug)),
+            OwnerScope::Org(org) => (format!("{words} --org {}", shell_word(org)), None),
+            OwnerScope::Me => (format!("{words} --user"), None),
+            OwnerScope::Global => (format!("{words} --admin"), None),
+        };
+        gitea_core::error::render::command(&words, host.as_deref(), repo)
     }
 }
 

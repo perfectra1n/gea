@@ -48,7 +48,8 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The runner's numeric id, as shown by `gea admin runner list`, or its name
+    /// The runner's numeric id, as shown by `gea admin runner list`, or its name (`id:12` or
+    /// `name:12` when digits could be either)
     #[arg(value_name = "RUNNER-ID")]
     pub id: RunnerRef,
 
