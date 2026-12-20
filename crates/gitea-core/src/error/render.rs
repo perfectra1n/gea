@@ -629,26 +629,38 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
 /// [`read_back`](super::read_back)). Where nothing in the API reads it, the step says to check
 /// the resource and names no command. What "read the current state" and "check whether it went
 /// through" mean: repeating a `DELETE` to find out would send it again.
+///
+/// With no request (a conflict gea found itself) the step views the repository the command
+/// acted on, or, with none known, says to check what it acted on; with a request on the web
+/// root rather than the API (a release asset download) it is about the web interface, since
+/// `gea api` takes only API paths.
 fn api_command(ctx: &RequestCtx) -> Step {
     let Some(path) = ctx.path.as_deref() else {
-        return Step::Prose("check the resource the request acted on".to_owned());
+        return match ctx.repo.as_deref().and_then(|r| r.parse::<RepoSlug>().ok()) {
+            Some(slug) => Step::Cmd(here(ctx, None, "repo view", Some(&slug))),
+            None => Step::Prose("check what the command acted on".to_owned()),
+        };
     };
-    match read_back(ctx.method.as_deref(), api_rel(path)) {
+    let Some(rel) = api_rel(path) else {
+        return Step::Prose("check the resource in the web interface".to_owned());
+    };
+    match read_back(ctx.method.as_deref(), rel) {
         ReadBack::Path(rel) => Step::Cmd(api_words(ctx, &rel, None)),
         ReadBack::Unreadable => Step::Prose("check the resource the request acted on".to_owned()),
     }
 }
 
 /// `gea api <path>` for the failed request's path, on the instance it ran against; `None` when
-/// the error names no request, and then a remedy has no command step for it rather than one
-/// about something else.
+/// the error names no request, or a request `gea api` cannot send (one on the web root), and
+/// then a remedy has no command step for it rather than one about something else.
 fn api_request(ctx: &RequestCtx) -> Option<String> {
-    Some(api_words(ctx, api_rel(ctx.path.as_deref()?), None))
+    Some(api_words(ctx, api_rel(ctx.path.as_deref()?)?, None))
 }
 
-/// A request path relative to `/api/v1/`, as `gea api` takes it.
-fn api_rel(path: &str) -> &str {
-    path.split_once("/api/v1/").map_or(path, |(_, r)| r).trim_start_matches('/')
+/// A request path relative to `/api/v1/`, as `gea api` takes it; `None` for a path that is not
+/// under the API prefix, such as a web route, which `gea api` would send to a different place.
+fn api_rel(path: &str) -> Option<&str> {
+    path.split_once("/api/v1/").map(|(_, r)| r.trim_start_matches('/'))
 }
 
 /// `gea api [-X method] <rel>` on the instance the request ran against.
@@ -3078,26 +3090,42 @@ mod tests {
     /// Every `ErrorKind` must render a "what to do:" section containing at least one literal
     /// runnable command. Without this, the natural failure mode of adding a variant is a message
     /// that describes a problem and offers nothing.
+    ///
+    /// Run twice: once for an error about a request, and once with no request path at all, as
+    /// for a conflict gea found itself, where a step about "the request" would name nothing.
     #[test]
     fn every_variant_renders_a_what_to_do_section_with_a_runnable_command() {
-        for kind in all_variants() {
+        let unsent = RequestCtx { path: None, method: None, status: None, ..ctx() };
+        for (kind, ctx) in all_variants()
+            .into_iter()
+            .map(|k| (k, ctx()))
+            .chain(all_variants().into_iter().map(|k| (k, unsent.clone())))
+        {
             let name = variant_name(&kind);
-            let advice = advise(&kind, &ctx());
+            let advice = advise(&kind, &ctx);
             assert!(!advice.todo.is_empty(), "{name}: no 'what to do' section");
             // The one exception: a dry run's withheld request. Its remedy is the user's own
             // command without --dry-run, which gea does not have verbatim, and the request is
             // shown as data because a command rebuilt from it would be a different request.
-            if !matches!(kind, ErrorKind::DryRunWithheld { .. }) {
+            // So too a listing that never ended with no request to name: its remedy is the
+            // user's own command with --limit.
+            let own_command = matches!(kind, ErrorKind::DryRunWithheld { .. })
+                || (ctx.path.is_none()
+                    && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
+            if !own_command {
                 assert!(
                     advice.todo.iter().any(Line::has_command),
                     "{name}: 'what to do' has no literal runnable command"
                 );
             }
 
-            let err = Error { kind: Box::new(kind), ctx: Box::new(ctx()) };
+            let err = Error { kind: Box::new(kind), ctx: Box::new(ctx.clone()) };
             let text = render(&err, Color::Never);
             assert!(text.starts_with("error: "), "{name}: {text}");
             assert!(text.contains("what to do:"), "{name}: {text}");
+            if ctx.path.is_none() {
+                assert!(!text.contains("the request acted on"), "{name}: {text}");
+            }
         }
     }
 
@@ -3605,6 +3633,32 @@ mod tests {
             },
             c
         ));
+    }
+
+    /// Bug this prevents: a failed download from the web root (a release asset) offered
+    /// `gea api o/r/releases/download/…`, which `gea api` sends under `/api/v1/`, to a route
+    /// that does not exist there. A path outside the API prefix gets prose and no command; one
+    /// under it, on a subpath install too, keeps its read-back.
+    #[test]
+    fn a_web_route_gets_no_gea_api_read_back() {
+        let at = |path: &str| RequestCtx {
+            path: Some(path.into()),
+            method: Some("GET".into()),
+            ..RequestCtx::default()
+        };
+        let unexpected =
+            || ErrorKind::UnexpectedStatus { status: 418, body_excerpt: String::new() };
+        let pages = || ErrorKind::PaginationDidNotTerminate { pages: 3, items: 9 };
+        for kind in [unexpected(), pages()] {
+            let err = Error::new(kind).with_ctx(at("/o/r/releases/download/v1/x.tgz"));
+            let text = render(&err, Color::Never);
+            assert!(!text.contains("gea api"), "{text}");
+        }
+        let text = render(&Error::new(unexpected()).with_ctx(at("/o/r/raw/x")), Color::Never);
+        assert!(text.contains("check the resource in the web interface"), "{text}");
+        let text =
+            render(&Error::new(unexpected()).with_ctx(at("/gitea/api/v1/repos/o/r")), Color::Never);
+        assert!(text.contains("gea api repos/o/r -i"), "{text}");
     }
 
     /// The porcelain shape: the command already knew the state, so there is no server message and
