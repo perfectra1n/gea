@@ -254,22 +254,11 @@ async fn basic_json<T: serde::de::DeserializeOwned>(
         }
         None => {}
     }
-    let classified = client
+    // A plain 401 is classified as a wrong login or password: the client presents one.
+    Err(client
         .classify_raw(&req, &resp)
         .await
-        .unwrap_or_else(|| support::usage(format!("{what} failed with HTTP {}", resp.status)));
-    // A credential rejected, on this client, is the login and password: the password is its
-    // only credential, so it is never a token's rejection, whose advice (make a new token) is
-    // no way out. A 403 stays the classifier's: the account's answer about what it may do.
-    match classified.kind() {
-        ErrorKind::TokenRejected { .. } | ErrorKind::NotAuthenticated { .. } if own => {
-            Err(Error::new(ErrorKind::BasicAuthRefused {
-                host: client.host().to_owned(),
-                reason: BasicRefusal::WrongPassword,
-            }))
-        }
-        _ => Err(classified),
-    }
+        .unwrap_or_else(|| support::usage(format!("{what} failed with HTTP {}", resp.status))))
 }
 
 /// Which password refusal a reply is, from the message Gitea sends
@@ -435,6 +424,31 @@ mod tests {
                 }
                 assert_eq!(e.exit_code(), 4);
             }
+        }
+    }
+
+    /// Bug this prevents: `user token list` and `user token delete`, which send a password
+    /// through the generated routes rather than [`mint`], reporting a wrong one as a rejected
+    /// token, whose advice (make a new token) is no way out.
+    #[tokio::test]
+    async fn a_wrong_password_on_any_route_of_the_password_client_says_so() {
+        let body = r#"{"message":"user's password is invalid [name: ada]"}"#;
+        let t = Arc::new(FakeTransport::new().fallback(Canned::json(401, body)));
+        let api = gitea_client::Api::new(client(t, None));
+        let q = gitea_client::query::UserGetTokensQuery::default();
+        let listed = {
+            use futures::TryStreamExt;
+            api.user().get_tokens("ada", &q).try_collect::<Vec<_>>().await.unwrap_err()
+        };
+        let deleted = api.user().delete_access_token("ada", "ci").await.unwrap_err();
+        for e in [listed, deleted] {
+            match e.kind() {
+                ErrorKind::BasicAuthRefused { reason, .. } => {
+                    assert_eq!(reason, &BasicRefusal::WrongPassword);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(e.exit_code(), 4);
         }
     }
 

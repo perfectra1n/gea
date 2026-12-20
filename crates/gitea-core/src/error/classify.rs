@@ -101,6 +101,20 @@ pub enum RepoProbe {
     Missing,
 }
 
+/// What credential a request presented, as a `401` is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Presented {
+    /// None: a `401` asks to log in.
+    #[default]
+    Nothing,
+    /// A token, an OAuth session or an SSH signature: a `401` rejects it.
+    Token,
+    /// A login and password (HTTP Basic): a `401` that is Gitea's refusal (a JSON message, no
+    /// challenge) is the login and password not accepted, never a token's rejection, whose
+    /// advice (make a new token) is no way out. Another, a proxy's, is read as for a token.
+    Password,
+}
+
 /// Everything classification needs that is not in the response itself.
 #[derive(Debug, Clone, Default)]
 pub struct ClassifyCtx {
@@ -108,9 +122,9 @@ pub struct ClassifyCtx {
     pub method: String,
     /// The request path. `/api/v1` is stripped if present, so callers may pass either form.
     pub path: String,
-    /// Whether we actually presented a credential. Decides `401` → `TokenRejected` versus
-    /// `NotAuthenticated`, which have completely different remedies.
-    pub had_token: bool,
+    /// What credential the request presented. Decides a `401` between `NotAuthenticated`,
+    /// `TokenRejected` and a password refused, which have completely different remedies.
+    pub presented: Presented,
     pub login: Option<String>,
     /// The scope the operation is documented to need — `OpMeta::scope` from the generated
     /// client, which codegen derives from the spec's `tags[0]` plus the HTTP method. Set it with
@@ -360,14 +374,22 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             if mentions_two_factor(&msg) {
                 return ErrorKind::TwoFactorRequired { host: ctx.host.clone() };
             }
-            if ctx.had_token {
-                ErrorKind::TokenRejected {
+            // Gitea's own refusal of a credential is a JSON message with no challenge; a proxy
+            // in front of it answers with a page, or a `WWW-Authenticate` of its own.
+            let gitea_refused = sb.message.is_some()
+                && !sb.is_html
+                && !headers.contains_key(http::header::WWW_AUTHENTICATE);
+            match ctx.presented {
+                Presented::Password if gitea_refused => ErrorKind::BasicAuthRefused {
+                    host: ctx.host.clone(),
+                    reason: super::BasicRefusal::WrongPassword,
+                },
+                Presented::Token | Presented::Password => ErrorKind::TokenRejected {
                     host: ctx.host.clone(),
                     login: ctx.login.clone(),
                     settings_url: ctx.settings_url.clone(),
-                }
-            } else {
-                ErrorKind::NotAuthenticated { host: ctx.host.clone() }
+                },
+                Presented::Nothing => ErrorKind::NotAuthenticated { host: ctx.host.clone() },
             }
         }
 
@@ -924,7 +946,7 @@ mod tests {
             host: "git.example.org".into(),
             method: "GET".into(),
             path: "/api/v1/repos/perf3ct/gea/pulls/4212".into(),
-            had_token: true,
+            presented: Presented::Token,
             settings_url: "https://git.example.org/user/settings/applications".into(),
             ..ClassifyCtx::default()
         }
@@ -1021,15 +1043,38 @@ mod tests {
     #[test]
     fn a_401_distinguishes_no_credential_from_a_rejected_one() {
         let mut c = ctx();
-        c.had_token = true;
+        c.presented = Presented::Token;
         assert!(matches!(
             classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
             ErrorKind::TokenRejected { .. }
         ));
-        c.had_token = false;
+        c.presented = Presented::Nothing;
         assert!(matches!(
             classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
             ErrorKind::NotAuthenticated { .. }
+        ));
+        // A password refused is the login and password, never a token to remake.
+        c.presented = Presented::Password;
+        assert!(matches!(
+            classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
+            ErrorKind::BasicAuthRefused { reason: super::super::BasicRefusal::WrongPassword, .. }
+        ));
+        // A 401 that is not Gitea's refusal of the credential, a proxy's in front of it (a
+        // challenge of its own, or no JSON message), is not read as the password's.
+        let mut challenged = json();
+        challenged.insert("www-authenticate", "Basic realm=\"proxy\"".parse().unwrap());
+        assert!(matches!(
+            classify(401, &challenged, br#"{"message":"unauthorized"}"#, &c),
+            ErrorKind::TokenRejected { .. }
+        ));
+        assert!(matches!(
+            classify(401, &HeaderMap::new(), b"<html>401 Authorization Required</html>", &c),
+            ErrorKind::TokenRejected { .. }
+        ));
+        // A two-factor prompt is still that, on a password.
+        assert!(matches!(
+            classify(401, &json(), br#"{"message":"Two-factor authentication required"}"#, &c),
+            ErrorKind::TwoFactorRequired { .. }
         ));
     }
 
