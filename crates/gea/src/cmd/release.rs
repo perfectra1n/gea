@@ -884,8 +884,10 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
 async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     let asset = asset_named(&release, cx.repo()?, &a.name)?;
-    if a.new_name.as_str() == a.name {
-        return Err(support::usage(format!("the asset is already called {:?}", a.name)));
+    // Against the asset's own name, not the one typed: a lookup ignores case, so `A.TGZ` finds
+    // `a.tgz`, and renaming it to `A.TGZ` is a change.
+    if a.new_name.as_str() == asset.name {
+        return Err(support::usage(format!("the asset is already called {:?}", asset.name)));
     }
     // Gitea would accept the duplicate, and a release with two files of one name serves one of
     // them at random. Compared as `release download` compares them, ignoring case: two names
@@ -910,7 +912,7 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .edit_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get(), &body)
         .await?;
     cx.emit.one_text(&renamed, |_| {
-        format!("Renamed asset {:?} to {:?} on {}\n", a.name, renamed.name, release.tag_name)
+        format!("Renamed asset {:?} to {:?} on {}\n", asset.name, renamed.name, release.tag_name)
     })
 }
 
@@ -2868,6 +2870,42 @@ mod tests {
             fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12");
         assert_eq!(patch[0].body_str(), r#"{"name":"SHA256SUMS"}"#);
         assert_eq!(text(&buf), "Renamed asset \"checksums.txt\" to \"SHA256SUMS\" on v1.0.0\n");
+    }
+
+    /// Bug this prevents: `edit-asset v1 checksums.TXT --name checksums.TXT` refused as "already
+    /// called" because the name typed was compared, not the asset's own `checksums.txt`, so a
+    /// rename that only changes case could not be made; and the success line naming the asset
+    /// as typed rather than as it was called.
+    #[tokio::test]
+    async fn edit_asset_compares_with_the_assets_own_name() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+            Canned::json(200, r#"{"id": 12, "name": "checksums.TXT", "size": 64}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "checksums.TXT".to_owned(),
+            new_name: "checksums.TXT".parse().unwrap(),
+        };
+        edit_asset(&mut cx, &args).await.unwrap();
+        let patch =
+            fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12");
+        assert_eq!(patch[0].body_str(), r#"{"name":"checksums.TXT"}"#);
+        assert_eq!(text(&buf), "Renamed asset \"checksums.txt\" to \"checksums.TXT\" on v1.0.0\n");
+
+        // The asset's own name again is still nothing to change, however it was typed.
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "CHECKSUMS.TXT".to_owned(),
+            new_name: "checksums.txt".parse().unwrap(),
+        };
+        let e = edit_asset(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("already called \"checksums.txt\""), "{e}");
     }
 
     /// Bug this prevents: two assets of one name, which Gitea accepts and a download then
