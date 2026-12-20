@@ -65,6 +65,11 @@ pub const PAGE: &str = "g:page";
 pub const NO_INPUT: &str = "g:no-input";
 pub const CWD: &str = "g:cwd";
 
+/// `--name` for a global's id (`g:name`).
+fn long_flag(id: &str) -> String {
+    format!("--{}", id.strip_prefix("g:").unwrap_or(id))
+}
+
 /// The heading global flags are grouped under in `--help`.
 const HEADING: &str = "Global options";
 
@@ -176,6 +181,86 @@ impl FromStr for WorkDir {
 }
 
 impl GlobalOpts {
+    /// The globals a command line gea runs on the user's behalf (a `--select` follow-up) takes
+    /// over from this one: everything that decides who it is and how it talks to the server, and
+    /// nothing that shapes this run's own output.
+    ///
+    /// The destructuring is exhaustive on purpose: a new global does not compile until it is
+    /// placed on one side. `--host` is left to the caller, which knows the instance it actually
+    /// resolved (with its scheme), not only what was typed.
+    pub fn carried(&self) -> Vec<std::ffi::OsString> {
+        self.carried_flags()
+            .into_iter()
+            .flat_map(|(flag, value)| std::iter::once(flag.into()).chain(value))
+            .collect()
+    }
+
+    /// [`GlobalOpts::carried`] kept in parts: each flag (`--sudo`) with its value, if it takes
+    /// one, so a printed command can quote the value as a value.
+    pub fn carried_flags(&self) -> Vec<(String, Option<std::ffi::OsString>)> {
+        let Self {
+            // The caller passes the resolved instance instead.
+            host: _,
+            login,
+            // A follow-up names its own repository.
+            repo: _,
+            // Machine output belongs to this run; `--select` refuses it anyway. `encoding` is
+            // only `--csv`'s, folded in by `validate`, so it stays behind with it.
+            json: _,
+            jq: _,
+            template: _,
+            csv: _,
+            encoding: _,
+            output: _,
+            force: _,
+            // How much of this list to show.
+            paginate: _,
+            limit: _,
+            page: _,
+            // Refused with `--select`, and decided per command.
+            dry_run: _,
+            no_input: _,
+            report: _,
+            effect: _,
+            // A one-time code is spent by the request it authenticated; replaying it would
+            // fail, so a follow-up that needs one asks for it (or says it cannot) itself.
+            otp: _,
+            // How the follow-up's own view is coloured, like the list's.
+            color,
+            sudo,
+            debug,
+            no_retry,
+            max_retries,
+            insecure_skip_tls_verify,
+            cwd,
+        } = self;
+        let mut flags = Vec::new();
+        let mut value = |id: &str, v: std::ffi::OsString| flags.push((long_flag(id), Some(v)));
+        if let Some(v) = login {
+            value(LOGIN, v.into());
+        }
+        if let Some(v) = sudo {
+            value(SUDO, v.into());
+        }
+        if let Some(v) = color {
+            value(COLOR, v.as_str().into());
+        }
+        if let Some(v) = max_retries {
+            value(MAX_RETRIES, v.to_string().into());
+        }
+        if let Some(v) = cwd {
+            value(CWD, v.path().as_os_str().to_owned());
+        }
+        for (on, id) in
+            [(*debug, DEBUG), (*no_retry, NO_RETRY), (*insecure_skip_tls_verify, INSECURE_TLS)]
+        {
+            if on {
+                flags.push((long_flag(id), None));
+            }
+        }
+        flags
+    }
+
     /// Read the globals back out of matches.
     ///
     /// `try_get_*` throughout, never `get_*`: [`args`] may legitimately have dropped an
@@ -663,6 +748,40 @@ fn named(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every global a follow-up carries is spelled as the root really spells it, and its value
+    /// parses back to the same `GlobalOpts`.
+    #[test]
+    fn carried_globals_parse_back_to_themselves() {
+        let globals = GlobalOpts {
+            login: Some("ann".into()),
+            sudo: Some("bob".into()),
+            otp: Some("123456".into()),
+            color: Some(ColorPref::Always),
+            debug: true,
+            no_retry: true,
+            max_retries: Some(2),
+            insecure_skip_tls_verify: true,
+            cwd: "/tmp".parse().ok(),
+            json: Some("name".into()),
+            limit: Some(3),
+            ..GlobalOpts::default()
+        };
+        let carried = globals.carried();
+        let mut argv: Vec<std::ffi::OsString> = vec!["gea".into()];
+        argv.extend(carried.iter().cloned());
+        let m = root(&BTreeSet::new()).try_get_matches_from(&argv).expect("carried globals parse");
+        let back = GlobalOpts::from_chain(&[&m]);
+        assert_eq!(back.login.as_deref(), Some("ann"));
+        assert_eq!(back.sudo.as_deref(), Some("bob"));
+        assert_eq!(back.otp, None, "a one-time code is not replayed");
+        assert_eq!(back.color, Some(ColorPref::Always));
+        assert!(back.debug && back.no_retry && back.insecure_skip_tls_verify);
+        assert_eq!(back.max_retries, Some(2));
+        assert_eq!(back.cwd.as_ref().map(WorkDir::path), Some(Path::new("/tmp")));
+        assert!(back.json.is_none() && back.limit.is_none(), "output and window stay behind");
+        assert!(GlobalOpts::default().carried().is_empty());
+    }
 
     fn root(taken: &BTreeSet<String>) -> Command {
         augment(Command::new("gea").no_binary_name(false), taken)

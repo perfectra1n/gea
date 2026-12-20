@@ -36,7 +36,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
-use crate::args::{YesArg, duration};
+use crate::args::{MirrorInterval, YesArg, credential_risks};
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -104,7 +104,7 @@ pub struct AddArgs {
 
     /// How often to sync: 8h, 30m, 10m0s. `0` disables scheduled syncing
     #[arg(long, value_name = "DURATION")]
-    pub interval: Option<String>,
+    pub interval: Option<MirrorInterval>,
 
     /// Also push whenever a commit arrives, not only on the interval
     #[arg(long)]
@@ -215,14 +215,13 @@ async fn add(
     args: &AddArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    if let Some(warning) = credentials_in_address(&args.address) {
-        support::note(rt.term(), &warning);
+    // Gitea stores the remote address verbatim, so a password in the URL is persisted
+    // server-side *and* is now in the user's shell history. `--username`/`--password` keep it
+    // out of both.
+    for risk in credential_risks(&args.address) {
+        support::note(rt.term(), &format!("note: {}.", risk.advice()));
     }
 
-    let interval = match &args.interval {
-        Some(text) => Some(go_interval(text)?),
-        None => None,
-    };
     let password = match (&args.username, &args.password) {
         (Some(user), None) => Some(ask_secret(
             rt,
@@ -233,7 +232,7 @@ async fn add(
     };
 
     let body = gitea_model::CreatePushMirrorOption {
-        interval,
+        interval: args.interval.as_ref().map(|i| i.as_go()),
         remote_address: Some(args.address.clone()),
         remote_password: password,
         remote_username: args.username.clone(),
@@ -254,44 +253,6 @@ async fn add(
     );
     // The note above is the human's answer; the document is a machine's.
     if emit.machine() { emit.json(&mirror) } else { Ok(()) }
-}
-
-/// A warning when the address embeds credentials.
-///
-/// Gitea stores the remote address verbatim, so a password in the URL is persisted server-side
-/// *and* is now in the user's shell history. `--username`/`--password` keep it out of both.
-fn credentials_in_address(address: &str) -> Option<String> {
-    // `git@host:owner/name` is SSH's own syntax and carries no secret; a colon before the `@` is
-    // what makes it a password. Read as the masking reads it, so a note is never missing where
-    // the masking would hide something.
-    let userinfo = gitea_core::http::redact::userinfo(address.trim())?;
-    if !userinfo.contains(':') {
-        return None;
-    }
-    Some(
-        "note: this URL contains a password that may be saved in shell history and Gitea. Use --username and enter the password at the prompt instead."
-            .to_owned(),
-    )
-}
-
-/// Validate an interval and render it the way Go's `time.ParseDuration` reads back.
-///
-/// Gitea parses the field with `time.ParseDuration` and rejects anything below its configured
-/// `MIN_INTERVAL` (ten minutes by default). Reusing the [`duration`] grammar means `--interval 8h`
-/// and `--interval 30m` both work, and re-emitting the canonical `8h0m0s` form avoids depending on
-/// which spellings that parser accepts.
-fn go_interval(text: &str) -> Result<String> {
-    let nanos = duration::parse_nanos(text)?;
-    let seconds = (nanos / 1_000_000_000) as i64;
-    if seconds == 0 {
-        // Gitea reads an empty interval as "never on a schedule"; `0` is how a user asks for
-        // that, and `0s` is what Go's parser accepts for it.
-        return Ok("0s".to_owned());
-    }
-    if seconds < 0 {
-        return Err(support::usage("a mirror interval cannot be negative"));
-    }
-    Ok(format!("{}h{}m{}s", seconds / 3_600, seconds % 3_600 / 60, seconds % 60))
 }
 
 // ------------------------------------------------------------------------------------ delete
@@ -675,7 +636,7 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
         let body = gitea_model::CreatePushMirrorOption {
-            interval: Some(go_interval("30m").unwrap()),
+            interval: Some("30m".parse::<MirrorInterval>().unwrap().as_go()),
             remote_address: Some("https://github.com/me/proj.git".to_owned()),
             remote_password: Some("hunter2".to_owned()),
             remote_username: Some("me".to_owned()),
@@ -757,32 +718,6 @@ mod tests {
             render_status(&testing::term(), &RepoSlug::new("them", "proj"), &repo, &mirrors());
         assert!(out.contains("--mirror-from"), "{out}");
         insta::assert_snapshot!("mirror_status_human", out);
-    }
-
-    #[test]
-    fn an_interval_is_validated_and_re_emitted_in_gos_own_form() {
-        assert_eq!(go_interval("8h").unwrap(), "8h0m0s");
-        assert_eq!(go_interval("30m").unwrap(), "0h30m0s");
-        assert_eq!(go_interval("10m0s").unwrap(), "0h10m0s");
-        assert_eq!(go_interval("1h30m").unwrap(), "1h30m0s");
-        // `0` disables scheduled syncing, which is a real thing to ask for — so unlike a tracked
-        // time it must not be refused.
-        assert_eq!(go_interval("0").unwrap(), "0s");
-        assert!(go_interval("soon").is_err());
-        assert!(go_interval("8").is_err(), "a bare number is as ambiguous here as anywhere");
-    }
-
-    /// Bug this prevents: a password pasted into the address being stored server-side and left in
-    /// the user's shell history with nothing said about it. `git@host:owner/name` must not trip
-    /// the warning, because that is ordinary SSH syntax with no secret in it.
-    #[test]
-    fn a_password_in_the_address_is_warned_about_and_plain_ssh_is_not() {
-        assert!(credentials_in_address("https://me:hunter2@github.com/me/proj.git").is_some());
-        assert!(credentials_in_address("git@codeberg.org:me/proj.git").is_none());
-        assert!(credentials_in_address("https://me@github.com/me/proj.git").is_none());
-        assert!(credentials_in_address("https://github.com/me/proj.git").is_none());
-        // A colon in the *path* is not a password.
-        assert!(credentials_in_address("https://github.com/me/proj:x.git").is_none());
     }
 
     fn rendered(e: &Error) -> String {

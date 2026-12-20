@@ -1167,6 +1167,40 @@ impl Instance {
         }
     }
 
+    /// As [`Instance::gea`], with `stdin` piped into the child: for the commands that read a
+    /// secret or a body from a pipe (`--auth-token-file -`). Same environment as [`Instance::gea`].
+    pub fn gea_stdin<I, S>(&self, args: I, stdin: &str) -> Run
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        use std::io::Write;
+
+        let mut cmd = Command::new(gea_bin());
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("GITEA_HOST")
+            .env_remove("GITEA_TOKEN")
+            .env_remove("GEA_REPO")
+            .env_remove("GITEA_REPO");
+        for (k, v) in self.child_env() {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("the gea binary should be executable");
+        if let Some(mut pipe) = child.stdin.take() {
+            // A child that exits before reading closes the pipe; that is its answer, not ours.
+            let _ = pipe.write_all(stdin.as_bytes());
+        }
+        let out = child.wait_with_output().expect("the command should finish");
+        Run {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
     /// A direct API call, made with `curl` rather than our own HTTP stack.
     ///
     /// Out-of-band on purpose: an assertion about what `gea` did to the server is worthless if

@@ -21,7 +21,7 @@ use gitea_core::error::usage;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use gea::cli::{Cmd, Parsed};
+use gea::cli::Parsed;
 use gea::exit::{self, Fail};
 use gea::global::GlobalOpts;
 use gitea_client::meta::OPS;
@@ -70,20 +70,11 @@ fn dispatch(argv: &[OsString]) -> Result<(), Fail> {
     }
 
     let parsed = Parsed::from_argv(argv)?;
-    let mut globals = parsed.globals();
-    gea::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf())?;
-    let leaf = parsed.leaf();
-
-    match &parsed.cli.command {
-        Cmd::Api(args) => gea::api::run(&globals, args, leaf).map_err(Fail::from),
-        Cmd::Web(args) => gea::web::run(&globals, args, leaf).map_err(Fail::from),
-        Cmd::Porcelain(p) => p.run(&globals).map_err(Fail::from),
+    gea::cli::run_parsed(&parsed, || {
         // `peek` should have caught this; forward rather than assume it cannot happen.
-        Cmd::Raw { .. } => {
-            let peeked = gea_raw::peek(argv).unwrap_or(gea_raw::Peeked { group: None, leaf: None });
-            layer2(argv, peeked.group, peeked.leaf)
-        }
-    }
+        let peeked = gea_raw::peek(argv).unwrap_or(gea_raw::Peeked { group: None, leaf: None });
+        layer2(argv, peeked.group, peeked.leaf)
+    })
 }
 
 /// Build the layer-2 root and run whatever it parsed.

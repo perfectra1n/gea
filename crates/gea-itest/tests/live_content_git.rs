@@ -1490,6 +1490,19 @@ fn the_wiki_porcelain_creates_reads_edits_and_deletes_a_page() {
         "create and edit should be two commits in the wiki repository: {body}"
     );
 
+    // `--web` prints the page's address in a pipe, and it must be a page Gitea serves.
+    let (code, body) = repo.api("PATCH", "", Some(r#"{"private":false}"#));
+    assert_eq!(code, 200, "making the repository public: {body}");
+    let web = inst.gea(["wiki", "view", "Getting Started", "--web", "-R", &repo.slug()]);
+    web.assert_ok("gea wiki view --web");
+    let url = web.stdout.trim();
+    assert_eq!(url, format!("{}/{}/wiki/Getting-Started", inst.base_url, repo.slug()));
+    let status = Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "30", url])
+        .output()
+        .expect("curl runs");
+    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "200", "{url} is not a page");
+
     inst.gea(["wiki", "delete", "Getting-Started", "--yes", "-R", &repo.slug()])
         .assert_ok("gea wiki delete");
     let (code, _) = repo.api("GET", "wiki/page/Getting-Started", None);

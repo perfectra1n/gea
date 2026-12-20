@@ -229,6 +229,11 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         "--as-template did not stick: {marked}"
     );
 
+    // A label on the template, so `--no-copy labels` has something to leave behind.
+    let (code, body) =
+        template.api("POST", "labels", Some(r#"{"name":"template-label","color":"00aa00"}"#));
+    assert!((200..300).contains(&code), "could not seed a template label: {code} {body}");
+
     let name = inst.unique_repo_name("rc-gen");
     let slug = format!("{}/{name}", inst.user);
     inst.gea([
@@ -240,6 +245,9 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
         &template.slug(),
         "--description",
         "from a template",
+        "--no-copy",
+        "labels",
+        "--as-template",
     ])
     .assert_ok("gea repo create --from-template");
 
@@ -252,6 +260,14 @@ fn generating_from_a_template_copies_the_template_content_into_the_new_repositor
     );
     let (code, body) = inst.api("GET", &format!("repos/{slug}/contents/README.md"), None);
     assert_eq!(code, 200, "the template's README was not copied: {body}");
+    assert_eq!(
+        generated["template"],
+        serde_json::json!(true),
+        "--as-template did not mark the generated repository: {generated}"
+    );
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_eq!(labels.trim(), "[]", "--no-copy labels still copied them: {labels}");
 
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
 }
@@ -283,6 +299,12 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
         "--enable-wiki",
         "--default-merge-style",
         "squash",
+        "--disallow-merge-style",
+        "rebase-merge",
+        "--allow-merge-style",
+        "fast-forward-only",
+        "--enable-projects",
+        "--autodetect-manual-merge",
     ])
     .assert_ok("gea repo edit");
 
@@ -301,6 +323,10 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
     );
     assert_eq!(after["has_wiki"], serde_json::json!(true), "--enable-wiki did not apply: {after}");
     assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_rebase_explicit"], serde_json::json!(false), "{after}");
+    assert_eq!(after["allow_fast_forward_only_merge"], serde_json::json!(true), "{after}");
+    assert_eq!(after["has_projects"], serde_json::json!(true), "{after}");
+    assert_eq!(after["autodetect_manual_merge"], serde_json::json!(true), "{after}");
 
     // Untouched settings must be exactly what they were.
     for field in ["default_branch", "has_pull_requests", "has_releases", "allow_rebase"] {
@@ -309,6 +335,48 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
             "`repo edit` rewrote {field}, which nobody named: {after}"
         );
     }
+
+    // Checked against the repository as it is: squash is now its default, so forbidding it
+    // alone is refused before anything is sent.
+    inst.gea(["repo", "edit", &repo.slug(), "--disallow-merge-style", "squash"])
+        .assert_code(2, "disallowing the default merge style")
+        .assert_says("--default-merge-style");
+    assert_eq!(repo_json(inst, &repo.slug())["allow_squash_merge"], serde_json::json!(true));
+
+    // With pull requests off, this Gitea turns them back on to store a merge setting, so gea
+    // refuses unless that is asked for.
+    inst.gea(["repo", "edit", &repo.slug(), "--disable-pull-requests"]).assert_ok("disable PRs");
+    inst.gea(["repo", "edit", &repo.slug(), "--allow-merge-style", "rebase"])
+        .assert_code(2, "a merge setting with pull requests off")
+        .assert_says("--enable-pull-requests");
+    assert_eq!(repo_json(inst, &repo.slug())["has_pull_requests"], serde_json::json!(false));
+
+    // Turned back on, the unit starts from Gitea's fresh defaults (every style allowed, `merge`
+    // the default): disallowing `merge` with it would leave the default disallowed, and any
+    // allowed style can be made the default.
+    inst.gea([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--disallow-merge-style",
+        "merge",
+    ])
+    .assert_code(2, "disallowing the fresh default merge style")
+    .assert_says("--default-merge-style");
+    inst.gea([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--default-merge-style",
+        "squash",
+    ])
+    .assert_ok("turning pull requests on with a default merge style");
+    let after = repo_json(inst, &repo.slug());
+    assert_eq!(after["has_pull_requests"], serde_json::json!(true), "{after}");
+    assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_squash_merge"], serde_json::json!(true), "{after}");
 }
 
 /// Archiving is the one repository setting with an externally visible consequence, so this asserts
@@ -398,6 +466,54 @@ fn a_repository_is_reachable_by_its_numeric_id_and_by_a_search_for_its_name() {
         .map(|a| a.iter().filter_map(|r| r["full_name"].as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     assert!(names.contains(&repo.slug()), "search for {:?} did not find it: {names:?}", repo.name);
+}
+
+/// `repo list --starred/--watched` walk the account's other collections, and the kind and
+/// language filters narrow them on the client; `search repos` takes the same kind flags.
+#[test]
+fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
+    let inst = instance_or_skip!();
+    let repo = TestRepo::create(inst, "rc-starred");
+    cover!(
+        porcelain: ["repo list", "search repos"],
+        hits: ["userCurrentListStarred", "userCurrentListSubscriptions", "repoSearch"]
+    );
+    let slug = repo.slug();
+    let (code, body) = inst.api("PUT", &format!("user/starred/{slug}"), None);
+    assert!((200..300).contains(&code), "starring {slug}: {code} {body}");
+
+    inst.gea(["repo", "list", "--starred", "-L", "1000"])
+        .assert_ok("gea repo list --starred")
+        .assert_says(&slug);
+    // Whoever creates a repository watches it.
+    inst.gea(["repo", "list", "--watched", "-L", "1000"])
+        .assert_ok("gea repo list --watched")
+        .assert_says(&slug);
+    let mirrors = inst.gea(["repo", "list", "--mirror", "-L", "1000"]);
+    mirrors.assert_ok("gea repo list --mirror");
+    assert!(!mirrors.stdout.contains(&slug), "{slug} is not a mirror:\n{}", mirrors.stdout);
+    // `--select` needs a person at a terminal; piped, it is refused before anything is listed.
+    inst.gea(["repo", "list", "--select"])
+        .assert_code(2, "gea repo list --select in a pipe")
+        .assert_says("--select");
+    // A new, empty repository has no language, so no language filter keeps it.
+    let rusty = inst.gea(["repo", "list", "--starred", "--language", "rust"]);
+    rusty.assert_ok("gea repo list --starred --language rust");
+    assert!(!rusty.stdout.contains(&slug), "{slug} has no language:\n{}", rusty.stdout);
+
+    inst.gea(["search", "repos", &repo.name, "--source", "--owner", &repo.owner])
+        .assert_ok("gea search repos --source")
+        .assert_says(&slug);
+    // `--source` is gh's "not a fork"; with --no-mirrors it is the route's own mode=source.
+    inst.gea(["search", "repos", &repo.name, "--source", "--no-mirrors", "--owner", &repo.owner])
+        .assert_ok("gea search repos --source --no-mirrors")
+        .assert_says(&slug);
+    inst.gea(["repo", "list", "--starred", "--source", "--no-mirrors", "-L", "1000"])
+        .assert_ok("gea repo list --source --no-mirrors")
+        .assert_says(&slug);
+    let forks = inst.gea(["search", "repos", &repo.name, "--fork", "--owner", &repo.owner]);
+    forks.assert_ok("gea search repos --fork");
+    assert!(!forks.stdout.contains(&slug), "{slug} is not a fork:\n{}", forks.stdout);
 }
 
 // ------------------------------------------------------------------------ collaborators
@@ -784,6 +900,12 @@ fn cloning_a_fork_adds_a_remote_for_the_repository_it_was_forked_from() {
         remotes.contains("upstream") && remotes.contains(&format!("{}.git", source.slug())),
         "a fork's clone must get a remote for the repository it was forked from: {remotes}"
     );
+
+    // `--no-upstream` leaves the parent out: the fork's own remote, and nothing else.
+    inst.gea_in(scratch.path(), ["repo", "clone", &fork, "bare-fork", "--no-upstream"])
+        .assert_ok("gea repo clone --no-upstream");
+    let names = git(&scratch.path().join("bare-fork"), &["remote"]);
+    assert_eq!(names.trim(), "origin", "--no-upstream added a remote");
 }
 
 /// `repo set-default` writes `remote.<name>.gea-resolved` into git config, and the only thing that
@@ -1057,6 +1179,51 @@ fn granting_a_team_access_to_an_organization_repository_shows_up_in_its_team_lis
         gone.stdout,
         gone.stderr
     );
+}
+
+/// `repo create ORG/NAME --team T --label-set Default`: the team is granted access, and the
+/// issue labels are seeded from the set. Gitea seeds a label set without `auto_init`, so the
+/// repository stays empty.
+#[test]
+fn a_repository_created_for_an_org_gives_the_team_access_and_seeds_labels() {
+    let inst = instance_or_skip!();
+    let mut org = TestOrg::create(inst, "rcteamcreate");
+    cover!(porcelain: ["repo create"], hits: ["createOrgRepo", "repoAddTeam"]);
+
+    let team = "builders";
+    let (code, body) = inst.api(
+        "POST",
+        &format!("orgs/{}/teams", org.name),
+        Some(&format!(r#"{{"name":"{team}","permission":"write","units":["repo.code"]}}"#)),
+    );
+    assert!((200..300).contains(&code), "could not create a team: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-orgteam");
+    let slug = format!("{}/{name}", org.name);
+    let run =
+        inst.gea(["repo", "create", &slug, "--private", "--team", team, "--label-set", "Default"]);
+    org.owns(&name);
+    run.assert_ok("gea repo create --team --label-set");
+
+    let (code, teams) = inst.api("GET", &format!("repos/{slug}/teams"), None);
+    assert_eq!(code, 200, "{teams}");
+    assert!(teams.contains(&format!(r#""name":"{team}""#)), "the team has no access: {teams}");
+    let (code, labels) = inst.api("GET", &format!("repos/{slug}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert_ne!(labels.trim(), "[]", "--label-set Default seeded no labels");
+
+    // A team the organization does not have creates nothing.
+    let other = inst.unique_repo_name("rc-orgteam-no");
+    let run = inst.gea([
+        "repo",
+        "create",
+        &format!("{}/{other}", org.name),
+        "--private",
+        "--team",
+        "no-such-team",
+    ]);
+    assert!(!run.ok(), "an unknown team was accepted:\n{}", run.stdout);
+    assert!(!exists(inst, &format!("{}/{other}", org.name)), "an unknown team still created it");
 }
 
 /// Stargazers and subscribers, seeded by a *second* account so neither list is trivially the
@@ -1554,6 +1721,108 @@ fn migrating_produces_a_mirror_that_syncs() {
     );
 
     let _ = inst.api("DELETE", &format!("repos/{slug}"), None);
+}
+
+/// `gea repo migrate` from another Gitea, with its issues and labels, the source token piped in
+/// through `--auth-token-file -`.
+///
+/// The `gitea` service reads the source through its API, so the address is the repository's web
+/// address on the address the *server* can reach ([`Instance::internal_url`]), without `.git`:
+/// `http://localhost:3000/owner/name`.
+#[test]
+fn migrating_from_gitea_copies_issues_and_labels() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migsrc");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let (code, body) =
+        source.api("POST", "labels", Some(r#"{"name":"carried-label","color":"ff0000"}"#));
+    assert!((200..300).contains(&code), "could not seed a label: {code} {body}");
+    let (code, body) = source.api("POST", "issues", Some(r#"{"title":"carried over issue"}"#));
+    assert!((200..300).contains(&code), "could not seed an issue: {code} {body}");
+
+    let name = inst.unique_repo_name("rc-migdst");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}", inst.internal_url(), source.slug());
+    let run = inst.gea_stdin(
+        [
+            "repo",
+            "migrate",
+            &url,
+            &dest,
+            "--service",
+            "gitea",
+            "--issues",
+            "--labels",
+            "--private",
+            "--auth-token-file",
+            "-",
+        ],
+        &format!("{}\n", inst.token),
+    );
+    run.assert_ok("gea repo migrate --service gitea");
+
+    let (code, issues) = inst.api("GET", &format!("repos/{dest}/issues?state=all"), None);
+    assert_eq!(code, 200, "{issues}");
+    assert!(issues.contains("carried over issue"), "the issue did not come along: {issues}");
+    let (code, labels) = inst.api("GET", &format!("repos/{dest}/labels"), None);
+    assert_eq!(code, 200, "{labels}");
+    assert!(labels.contains("carried-label"), "the label did not come along: {labels}");
+    assert_eq!(repo_json(inst, &dest)["private"], serde_json::json!(true));
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// `--mirror --mirror-interval` produces a pull mirror on the source's commit, with the interval
+/// as Gitea stores it.
+#[test]
+fn migrating_as_a_mirror_records_the_interval() {
+    let inst = instance_or_skip!();
+    let source = TestRepo::create_initialized(inst, "rc-migmir");
+    source.api("PATCH", "", Some(r#"{"private":false}"#));
+    cover!(porcelain: ["repo migrate"], hits: ["repoMigrate"]);
+
+    let name = inst.unique_repo_name("rc-migmird");
+    let dest = format!("{}/{name}", inst.user);
+    let url = format!("{}/{}.git", inst.internal_url(), source.slug());
+    inst.gea(["repo", "migrate", &url, &dest, "--mirror", "--mirror-interval", "10m", "--public"])
+        .assert_ok("gea repo migrate --mirror");
+
+    let made = repo_json(inst, &dest);
+    assert_eq!(made["mirror"], serde_json::json!(true), "{made}");
+    assert_eq!(made["mirror_interval"], serde_json::json!("10m0s"), "{made}");
+    assert_eq!(made["private"], serde_json::json!(false), "{made}");
+    assert_eq!(
+        branch_head(inst, &dest, "main"),
+        branch_head(inst, &source.slug(), "main"),
+        "the mirror is not on its source's commit"
+    );
+
+    let _ = inst.api("DELETE", &format!("repos/{dest}"), None);
+}
+
+/// A mirror cannot carry issues; that is refused before anything is created.
+#[test]
+fn a_mirror_with_issues_is_refused_locally() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["repo migrate"]);
+    let name = inst.unique_repo_name("rc-migref");
+    let dest = format!("{}/{name}", inst.user);
+    let run = inst.gea([
+        "repo",
+        "migrate",
+        "https://example.com/a/b.git",
+        &dest,
+        "--mirror",
+        "--issues",
+        "--service",
+        "github",
+        "--private",
+    ]);
+    run.assert_code(2, "a mirror with issues");
+    assert!(run.stderr.contains("a mirror copies git data only"), "{}", run.stderr);
+    assert!(!exists(inst, &dest), "a refused import created {dest}");
 }
 
 // ---------------------------------------------------------------- repository Actions

@@ -99,7 +99,16 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
         elsewhere: &["auth export", "auth import", "auth login"],
     },
     EDITOR,
+    SELECT,
 ];
+
+/// `--select`, refused by a dry run and by `--no-input` alike: it asks which row to act on.
+const SELECT: Flag = Flag {
+    id: "select",
+    spelled: "--select",
+    why: "it asks which item to act on, and runs what you pick",
+    elsewhere: &[],
+};
 
 /// `-e/--editor`, refused by a dry run and by `--no-input` alike.
 const EDITOR: Flag = Flag {
@@ -129,6 +138,7 @@ impl Reads {
 /// writes, with a case in the dry-run tests, or is refused; a test holds the whole command tree
 /// to that.
 pub const READ_ONLY: &[Reads] = &[
+    Reads::only("activity"),
     Reads::only("admin adopt list"),
     Reads::only("admin cron list"),
     Reads::only("admin email search"),
@@ -205,6 +215,13 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("reaction list"),
     Reads::only("release list"),
     Reads::only("release view"),
+    Reads::only("repo activity"),
+    Reads::only("repo gitignore list"),
+    Reads::only("repo gitignore view"),
+    Reads::only("repo label-set list"),
+    Reads::only("repo label-set view"),
+    Reads::only("repo license list"),
+    Reads::only("repo license view"),
     Reads::only("repo list"),
     Reads::only("repo view"),
     Reads::only("run artifacts"),
@@ -302,6 +319,7 @@ impl Effect {
 /// Leaves that honour `--page`. Anything else refuses it, because a list that ignored it would
 /// print page 1 and let a script believe it had page 3.
 pub const PAGED: &[&str] = &[
+    "activity",
     "admin adopt list",
     "admin cron list",
     "admin email search",
@@ -323,12 +341,39 @@ pub const PAGED: &[&str] = &[
     "pr list",
     "release list",
     "reaction list",
+    "repo activity",
+    "repo gitignore list",
+    "repo label-set list",
+    "repo license list",
     "repo list",
     "search issues",
     "search prs",
     "tag list",
     "webhook list",
 ];
+
+/// `--select` with what it replaces or cannot work with: a picker is a person choosing, so
+/// machine output (a bare `--json` included), a browser and "every page" have nothing to give it.
+fn select_conflicts(matches: &ArgMatches, globals: &GlobalOpts) -> Result<()> {
+    let clash = [
+        // `--csv` is `--json` encoded differently; name whichever was typed.
+        (globals.json.is_some(), globals.fields_flag()),
+        (globals.jq.is_some(), "--jq"),
+        (globals.template.is_some(), "--template"),
+        (given(matches, "web"), "--web"),
+        (globals.paginate, "--paginate"),
+        // The list prints nothing to the file, and a follow-up does not write there either.
+        (globals.output.is_some(), "--output"),
+    ]
+    .into_iter()
+    .find_map(|(on, flag)| on.then_some(flag));
+    match clash {
+        Some(flag) => Err(usage(format!(
+            "--select asks you to pick a row, so it cannot be combined with {flag}; drop one"
+        ))),
+        None => Ok(()),
+    }
+}
 
 /// Refuse what `globals` asks of `leaf` that it cannot do. Called once, before the command runs.
 pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<()> {
@@ -351,6 +396,15 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
         return Err(usage(
             "--no-input cannot be combined with --editor; pass the text with --body or \
              --body-file instead",
+        ));
+    }
+    if SELECT.applies_to(leaf, matches) {
+        select_conflicts(matches, globals)?;
+    }
+    if globals.no_input && SELECT.applies_to(leaf, matches) {
+        return Err(usage(
+            "--no-input cannot be combined with --select, which asks you to pick; drop --select \
+             to list, or name the item on the command line",
         ));
     }
     if globals.page.is_some() && !PAGED.contains(&leaf) {
@@ -478,7 +532,8 @@ mod tests {
         let mut leaves = Vec::new();
         collect_commands(&crate::cli::command(), String::new(), &mut leaves);
         // A word a leaf's help for each flag contains when it has the meaning refused.
-        const MEANINGS: &[(&str, &str)] = &[("web", "browser"), ("editor", "the editor")];
+        const MEANINGS: &[(&str, &str)] =
+            &[("web", "browser"), ("editor", "the editor"), ("select", "Pick one")];
         for flag in DRY_RUN_REFUSED_FLAGS {
             let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);
             let meaning = meaning.unwrap_or_else(|| panic!("no meaning recorded for {}", flag.id));

@@ -65,14 +65,35 @@ impl FromStr for Principal {
             let Ok(user) = raw.parse::<UserArg>();
             return Ok(Self::User(user));
         };
-        let (org, team) = (&raw[..slash], &raw[slash + 1..]);
-        if org.is_empty() || team.is_empty() || team.contains('/') {
-            return Err(Refusal::new(format!(
+        TeamRef::split(raw, slash).map(Self::Team).ok_or_else(|| {
+            Refusal::new(format!(
                 "{raw:?} is neither USER nor ORG/TEAM; a team is its organization, one '/', and \
                  its name"
-            )));
-        }
-        Ok(Self::Team(TeamRef { full: raw.to_owned(), slash }))
+            ))
+        })
+    }
+}
+
+impl TeamRef {
+    /// `raw` as `ORG/TEAM` with its `/` at `slash`, when both halves are non-empty and the team
+    /// holds no further `/`.
+    fn split(raw: &str, slash: usize) -> Option<Self> {
+        let (org, team) = (&raw[..slash], &raw[slash + 1..]);
+        (!org.is_empty() && !team.is_empty() && !team.contains('/'))
+            .then(|| Self { full: raw.to_owned(), slash })
+    }
+}
+
+/// A team on its own (`--team ORG/TEAM`), where a user is not an answer.
+impl FromStr for TeamRef {
+    type Err = Refusal;
+
+    fn from_str(raw: &str) -> Result<Self, Refusal> {
+        raw.find('/').and_then(|slash| Self::split(raw, slash)).ok_or_else(|| {
+            Refusal::new(format!(
+                "{raw:?} is not ORG/TEAM; a team is its organization, one '/', and its name"
+            ))
+        })
     }
 }
 
@@ -119,6 +140,15 @@ mod tests {
         for bad in ["acme/", "/t", "a/b/c", "", "  ", "/"] {
             let err = gitea_core::Error::from(bad.parse::<Principal>().expect_err(bad));
             assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn team_ref_is_org_slash_team() {
+        let t: TeamRef = "acme/core".parse().unwrap();
+        assert_eq!((t.org(), t.team(), t.to_string().as_str()), ("acme", "core", "acme/core"));
+        for bad in ["acme", "acme/", "/core", "a/b/c", ""] {
+            assert!(bad.parse::<TeamRef>().is_err(), "{bad}");
         }
     }
 
