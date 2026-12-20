@@ -27,9 +27,10 @@ use anstyle::{AnsiColor, Style};
 
 use super::read_back::{ReadBack, read_back};
 use super::{
-    AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
+    AgitRemedy, Attempt, CallbackFailure, CheckSubject, CredentialKind, Error, ErrorKind,
+    FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal,
+    RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource,
+    UpgradeProblem, WarningFix,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -381,9 +382,11 @@ fn not_found_headline(
 /// Rust string literal (`"my team"`), which keeps a name with a space in it one name and shows a
 /// control character as an escape rather than sending it to the terminal. Prose, not a command:
 /// a command quotes with [`shell_word`](crate::dry_run::shell_word).
-fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        format!("{name:?}").into()
+pub(crate) fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let unprintable = crate::text::unprintable;
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || unprintable(c)) {
+        // `Debug` escapes control characters but may leave a bidi control raw.
+        crate::text::escape_unprintable(&format!("{name:?}")).into_owned().into()
     } else {
         name.into()
     }
@@ -483,14 +486,17 @@ pub fn headline(kind: &ErrorKind) -> String {
                 None => format!("operation unavailable in the current state of {what}"),
             }
         }
-        ChecksPending { pr, .. } => {
-            format!("checks are pending on pull request {pr}")
+        ChecksPending { subject, .. } => {
+            format!("checks are pending on {}", subject.describe())
         }
-        ChecksFailed { pr, failed, .. } => match failed.len() {
-            1 => format!("a check on pull request {pr} failed"),
-            0 => format!("the checks on pull request {pr} did not pass"),
-            n => format!("{n} checks on pull request {pr} failed"),
-        },
+        ChecksFailed { subject, failed, .. } => {
+            let what = subject.describe();
+            match failed.len() {
+                1 => format!("a check on {what} failed"),
+                0 => format!("the checks on {what} did not pass"),
+                n => format!("{n} checks on {what} failed"),
+            }
+        }
         RunFailed { run, conclusion, .. } => match conclusion.trim() {
             "" => format!("workflow run {run} did not succeed"),
             c => format!("workflow run {run} ended in {c}"),
@@ -895,9 +901,22 @@ impl Command {
     }
 }
 
+/// Every part of a printed command is defanged as it is written, every unprintable character (a
+/// control, a line separator, a bidi control) escaped: shell quoting keeps an operand one word, but
+/// does nothing for the terminal the advice is read on, and a ref name may hold any of them. Such a
+/// command no longer pastes as the original value, which it could not have anyway.
 impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let operands = |f: &mut std::fmt::Formatter<'_>| {
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        f.write_str(&defanged(&raw))
+    }
+}
+
+impl Command {
+    /// The command as quoted for a shell, before [`defanged`].
+    fn write_raw(&self, f: &mut String) -> std::fmt::Result {
+        let operands = |f: &mut String| {
             self.operands.iter().try_for_each(|o| write!(f, " {}", crate::dry_run::shell_word(o)))
         };
         let flag_like = self.operands.iter().any(|o| o.starts_with('-'));
@@ -1033,6 +1052,12 @@ pub fn ci_command(
     command_with(&format!("ci {verb}"), &operands, host, repo)
 }
 
+/// The command that shows `subject`'s checks again, with its operand quoted.
+fn recheck(subject: &CheckSubject, host: Option<&str>, repo: Option<&RepoSlug>) -> Command {
+    let (words, operand) = subject.recheck();
+    command_with(words, &[operand], host, repo)
+}
+
 /// [`command`] on the instance the command ran against ([`RequestCtx::instance`]), or on
 /// `fallback` — the host the error itself names — until that is known.
 fn here(ctx: &RequestCtx, fallback: Option<&str>, words: &str, repo: Option<&RepoSlug>) -> String {
@@ -1157,6 +1182,19 @@ fn attempts(mut a: Advice, tried: &[Attempt]) -> Advice {
     a
 }
 
+/// What a set of checks was about, as the first fact: `pull request: 42`, or `commit: main`
+/// with the resolved full SHA unless the revision is that SHA (in any case), so the reader
+/// always sees which commit the checks are on.
+fn subject_fact(a: Advice, subject: &CheckSubject) -> Advice {
+    match subject {
+        CheckSubject::PullRequest { index } => a.fact("pull request", index),
+        CheckSubject::Commit { rev, sha } if rev.eq_ignore_ascii_case(sha.as_str()) => {
+            a.fact("commit", rev)
+        }
+        CheckSubject::Commit { rev, sha } => a.fact("commit", format!("{rev} ({sha})")),
+    }
+}
+
 fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
     for f in fields {
         a = match &f.field {
@@ -1182,6 +1220,19 @@ fn list_command(
         Resource::Label => "label list",
         Resource::Milestone => "milestone list",
         Resource::WorkflowRun => "run list",
+        Resource::Branch => "branch list",
+        Resource::BranchProtection => "branch protection list",
+        Resource::Commit => "commit list",
+        Resource::Tag => "tag list",
+        Resource::TagProtection => "tag protection list",
+        // A ref is a branch or a tag, and the two are listed apart.
+        Resource::Ref => {
+            return format!(
+                "{}; {}",
+                here(ctx, None, "branch list", slug),
+                here(ctx, None, "tag list", slug)
+            );
+        }
         // `team list` lists one organization's teams, so without one it is the organizations.
         Resource::Team => {
             return match org {
@@ -1196,11 +1247,8 @@ fn list_command(
         // No porcelain lists these on its own, so point at what does exist.
         Resource::Asset
         | Resource::Attachment
-        | Resource::Branch
-        | Resource::BranchProtection
         | Resource::Collaborator
         | Resource::Comment
-        | Resource::Commit
         | Resource::File
         | Resource::GpgKey
         | Resource::Job
@@ -1208,12 +1256,10 @@ fn list_command(
         | Resource::Member
         | Resource::Package
         | Resource::PushMirror
-        | Resource::Ref
         | Resource::Review
         | Resource::ReviewComment
         | Resource::Runner
         | Resource::Secret
-        | Resource::Tag
         | Resource::Token
         | Resource::Topic
         | Resource::TrackedTime
@@ -2071,25 +2117,29 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "changing token scopes does not resolve a state conflict.",
             )),
 
-        ChecksPending { repo, pr, pending } => {
+        ChecksPending { repo, subject, pending } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
-            let a = a
-                .fact("pull request", pr)
+            let a = subject_fact(a, subject)
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
                     if pending.is_empty() { String::new() } else { pending.join(", ") },
                 );
-            a.todo(Line::text(
-                "wait for the pending checks to finish.",
-            ))
-            .todo(Line::step(1, command(&format!("pr checks {pr}"), host, slug)).and_text("  (run it again in a minute)"))
-            .todo(
-                Line::text("2. or enable automatic merge: ")
-                    .and_cmd(command_with(&format!("pr merge {pr}"), &[], host, slug).flag("--auto"))
-                    .hang(3),
-            )
-            .todo(Line::note(
+            let a = a
+                .todo(Line::text(
+                    "wait for the pending checks to finish.",
+                ))
+                .todo(Line::step(1, recheck(subject, host, slug)).and_text("  (run it again in a minute)"));
+            // Only a pull request has a merge to automate.
+            let a = match subject {
+                CheckSubject::PullRequest { index } => a.todo(
+                    Line::text("2. or enable automatic merge: ")
+                        .and_cmd(command_with(&format!("pr merge {index}"), &[], host, slug).flag("--auto"))
+                        .hang(3),
+                ),
+                CheckSubject::Commit { .. } => a,
+            };
+            a.todo(Line::note(
                 "pending checks return exit code 8. Rate limits also use this code.",
             ))
         }
@@ -2097,9 +2147,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // No invented remedy. The checks table printed directly above already names the check
         // that failed, and gea does not know why it failed — a status check is a name, a state
         // and a URL. So the advice is the URL, and the reason there is no `gea run view` here.
-        ChecksFailed { repo, pr, failed } => {
+        ChecksFailed { repo, subject, failed } => {
             let (host, slug) = addressed(repo.as_ref(), ctx);
-            let mut a = a.fact("pull request", pr).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
+            let mut a = subject_fact(a, subject).fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, FailedCheck { name, url }) in failed.iter().enumerate() {
                 let text = match url.as_deref() {
                     Some(u) => format!("{name} — {u}"),
@@ -2126,15 +2176,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .hang(3),
                 )
             };
-            a.todo(
-                Line::step(2, command_with(&format!("pr checks {pr}"), &[], host, slug).flag("--web"))
-                    .and_text("  (the same checks in a browser)"),
-            )
-            .todo(Line::note(
+            // `pr checks --web` opens the checks; a commit's page has no checks tab to open.
+            let a = match subject {
+                CheckSubject::PullRequest { .. } => a.todo(
+                    Line::step(2, recheck(subject, host, slug).flag("--web"))
+                        .and_text("  (the same checks in a browser)"),
+                ),
+                CheckSubject::Commit { .. } => a,
+            };
+            a.todo(Line::note(
                 "checks may come from external services. For Gitea Actions, this prints the failed \
                  jobs' logs:",
             ))
-            .todo(Line::text("      ").and_cmd(ci_command("logs", Some(pr), host, slug)))
+            .todo(Line::text("      ").and_cmd(ci_command("logs", Some(subject.ci_target()), host, slug)))
         }
 
         RunFailed { repo, run, conclusion, failed_jobs, url } => {
@@ -2623,28 +2677,11 @@ fn masked_note() -> Line {
     ))
 }
 
-/// `s` with every control character written in caret notation (`ESC` as `^[`, a newline as
-/// `^J`, `DEL` as `^?`) or, past the C0 range, as `\u{…}`: text from a request body is shown
-/// as data, and a raw escape sequence in it would reprogram the terminal reading the remedy.
+/// `s` with every [unprintable](crate::text::unprintable) character escaped: text from a request
+/// body or a printed command is shown as data, and a raw escape sequence or bidi control in it
+/// would reprogram or reorder the terminal reading the remedy.
 fn defanged(s: &str) -> Cow<'_, str> {
-    if !s.chars().any(char::is_control) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match u32::from(c) {
-            n @ 0..=0x1f => {
-                out.push('^');
-                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
-            }
-            0x7f => out.push_str("^?"),
-            n if c.is_control() => {
-                let _ = write!(out, "\\u{{{n:x}}}");
-            }
-            _ => out.push(c),
-        }
-    }
-    Cow::Owned(out)
+    crate::text::escape_unprintable(s)
 }
 
 const RELEASES_URL: &str = "https://github.com/perfectra1n/gea/releases";
@@ -3324,13 +3361,13 @@ mod tests {
             },
             ChecksPending {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 pending: vec!["build / test (pull_request)".into()],
             },
-            ChecksPending { repo: None, pr: "4212".into(), pending: vec![] },
+            ChecksPending { repo: None, subject: CheckSubject::PullRequest { index: "4212".into() }, pending: vec![] },
             ChecksFailed {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new(
                     "build / test (pull_request)",
                     Some("https://ci.example.org/runs/9".into()),
@@ -3339,10 +3376,10 @@ mod tests {
             // A check that published no URL: the advice must not tell the reader to open one.
             ChecksFailed {
                 repo: None,
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new("lint", None)],
             },
-            ChecksFailed { repo: None, pr: "4212".into(), failed: vec![] },
+            ChecksFailed { repo: None, subject: CheckSubject::PullRequest { index: "4212".into() }, failed: vec![] },
             RunFailed {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 run: "918".into(),
@@ -4374,7 +4411,7 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksPending {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 pending: vec!["build / test (pull_request)".into(), "lint".into()],
             },
             c
@@ -4392,7 +4429,7 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
                 repo: Some(RepoSlug::new("perf3ct", "gea").into()),
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![
                     FailedCheck::new(
                         "build / test (pull_request)",
@@ -4412,11 +4449,59 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::ChecksFailed {
                 repo: None,
-                pr: "4212".into(),
+                subject: CheckSubject::PullRequest { index: "4212".into() },
                 failed: vec![FailedCheck::new("lint", None)],
             },
             RequestCtx::default()
         ));
+    }
+
+    /// A commit's checks: the advice re-runs `gea commit status`, offers no automatic merge
+    /// (there is no pull request to merge), and points `gea ci` at the commit, not the branch.
+    /// Bug this prevents: `commit: ad` for branch `ad` whose tip is `ad41…`, hiding which commit
+    /// the checks were on, and `commit: F36D1A7 (f36d1a7)` for an id typed in capitals. The full
+    /// id shows unless the revision is that id, in any case.
+    #[test]
+    fn the_commit_fact_shows_the_full_id_unless_the_revision_is_it() {
+        let sha: crate::types::CommitSha =
+            "ad41a7c0ffee0ddba11f00dfeedface0b5e55ed0".parse().expect("a full id");
+        let fact = |rev: &str| {
+            let subject = CheckSubject::Commit { rev: rev.into(), sha: sha.clone() };
+            let text = snap(
+                ErrorKind::ChecksFailed { repo: None, subject, failed: vec![] },
+                RequestCtx::default(),
+            );
+            text.lines().find(|l| l.trim_start().starts_with("commit:")).unwrap_or("").to_owned()
+        };
+        assert!(fact("ad").contains(&format!("ad ({sha})")));
+        assert!(fact("AD41A7").contains(&format!("AD41A7 ({sha})")));
+        let upper = sha.as_str().to_ascii_uppercase();
+        let shown = fact(&upper);
+        assert!(shown.contains(&upper) && !shown.contains('('), "{shown}");
+    }
+
+    #[test]
+    fn snapshot_checks_on_a_commit() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
+        let subject = CheckSubject::Commit { rev: "main".into(), sha };
+        let pending = snap(
+            ErrorKind::ChecksPending {
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
+                subject: subject.clone(),
+                pending: vec!["lint".into()],
+            },
+            RequestCtx::default(),
+        );
+        let failed = snap(
+            ErrorKind::ChecksFailed {
+                repo: None,
+                subject,
+                failed: vec![FailedCheck::new("lint", None)],
+            },
+            RequestCtx::default(),
+        );
+        insta::assert_snapshot!(format!("{pending}\n----\n{failed}"));
     }
 
     /// An AGit refusal, which used to render as a multi-line `Usage` headline. The diagnosis is
@@ -4765,6 +4850,35 @@ mod tests {
         // Before the `--` that ends the flags, like any flag.
         let dashed = command_with("ci", &["-wip"], None, None).flag_value("-R", "-o/r");
         assert_eq!(dashed.to_string(), "gea ci -R=-o/r -- -wip");
+    }
+
+    /// **Security.** Bug this prevents: a hint naming a ref or a value that holds a control
+    /// character (an ESC sequence, a C1 CSI) or a line separator, which the terminal reading the
+    /// advice would obey. Quoting keeps a word one word for a shell; it does nothing for a
+    /// terminal, so every part of a printed command is defanged too.
+    #[test]
+    fn a_printed_command_shows_bidi_controls_as_text() {
+        let text = command_with("branch delete", &["\u{202e}niam\u{2066}"], None, None).to_string();
+        assert_eq!(text, "gea branch delete '\\u{202e}niam\\u{2066}'");
+    }
+
+    /// A name in prose shows a bidi control as an escape, as a command does.
+    #[test]
+    fn a_prose_name_shows_bidi_controls_as_escapes() {
+        assert_eq!(prose_name("\u{202e}niam"), r#""\u{202e}niam""#);
+        assert_eq!(prose_name("plain"), "plain");
+    }
+
+    #[test]
+    fn a_printed_command_shows_control_characters_as_text() {
+        let cmd = command_with("commit status", &["a\u{1b}]0;owned\u{7}b"], Some("h"), None)
+            .flag_value("--head", "x\u{9b}2Jy\u{2028}z");
+        let text = cmd.to_string();
+        assert!(!text.chars().any(|c| c.is_control() || c == '\u{2028}'), "{text:?}");
+        assert_eq!(
+            text,
+            "gea commit status 'a^[]0;owned^Gb' --host h --head 'x\\u{9b}2Jy\\u{2028}z'"
+        );
     }
 
     /// A wait that reached its deadline: the headline says what and for how long, in the
@@ -5177,11 +5291,18 @@ mod tests {
         });
         assert!(run.contains(&format!("gea run view 6442{scope} --log-failed")), "{run}");
         assert!(run.contains(&format!("gea run logs 6442{scope}")), "{run}");
-        let pending =
-            out(ErrorKind::ChecksPending { repo: repo.clone(), pr: "42".into(), pending: vec![] });
+        let pending = out(ErrorKind::ChecksPending {
+            repo: repo.clone(),
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            pending: vec![],
+        });
         assert!(pending.contains(&format!("gea pr checks 42{scope}")), "{pending}");
         assert!(pending.contains(&format!("gea pr merge 42{scope} --auto")), "{pending}");
-        let failed = out(ErrorKind::ChecksFailed { repo, pr: "42".into(), failed: vec![] });
+        let failed = out(ErrorKind::ChecksFailed {
+            repo,
+            subject: CheckSubject::PullRequest { index: "42".into() },
+            failed: vec![],
+        });
         assert!(failed.contains(&format!("gea pr checks 42{scope} --web")), "{failed}");
         // The note wraps; the command in it is whole once the lines are joined.
         let joined = failed.split_whitespace().collect::<Vec<_>>().join(" ");

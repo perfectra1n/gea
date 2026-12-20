@@ -1,6 +1,5 @@
 ---
-source: crates/gea/src/cmd/pr/checks.rs
-assertion_line: 761
+source: crates/gea/src/cmd/status_checks.rs
 expression: human(&s)
 ---
 CHECK       STATE    AGE  DETAILS

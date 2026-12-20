@@ -11,8 +11,8 @@ use gitea_core::Result;
 use gitea_model::ChangedFile;
 
 use super::common;
-use super::diff::sanitize;
 use crate::args::PrSelector;
+use crate::cmd::diff_view::sanitize_line;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -84,7 +84,7 @@ pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> 
     t.headers(["FILE", "STATUS", "+", "-"]);
     for file in files {
         t.row([
-            sanitize(&display_path(file), allow_escapes),
+            sanitize_line(&display_path(file), allow_escapes),
             support::render::state_cell(term, &file.status),
             format!("+{}", file.additions),
             format!("-{}", file.deletions),
@@ -105,6 +105,15 @@ fn display_path(file: &ChangedFile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: a file name holding a newline forging a row of its own
+    /// (a file the pull request does not touch) in the table a reviewer reads.
+    #[test]
+    fn a_file_name_is_one_line() {
+        let out = table(&[file("a.txt\nevil.rs\tadded", "added", 1, 0)], &Term::piped(), false);
+        assert_eq!(out.lines().count(), 1, "one row: {out:?}");
+        assert!(out.contains("a.txt^Jevil.rs^I"), "{out:?}");
+    }
 
     fn file(name: &str, status: &str, add: i64, del: i64) -> ChangedFile {
         ChangedFile {

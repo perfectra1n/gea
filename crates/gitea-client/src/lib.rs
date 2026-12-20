@@ -46,6 +46,9 @@ pub use gitea_model;
 
 pub mod meta_types;
 
+mod diff_bytes;
+mod status_page;
+
 // `#[path]` rather than a `generated/mod.rs` facade: every emitter owns its own subtree of
 // `src/generated/`, and `xtask codegen` deletes and rewrites that tree wholesale. A shared
 // `generated/mod.rs` would have to be produced by one emitter and edited by the others, which
@@ -115,12 +118,18 @@ impl From<Client> for Api {
 /// perfectly well contain a binary file's bytes; failing the whole command with a UTF-8 error
 /// would be worse than a replacement character in a hunk nobody was going to read.
 pub(crate) async fn text(client: &Client, req: Request) -> Result<String> {
+    Ok(String::from_utf8_lossy(&body_bytes(client, req).await?).into_owned())
+}
+
+/// Collect a response body as the bytes that arrived: [`text`] without the decoding, for a
+/// caller that must hand the body on unchanged (a patch for `git am`; see [`diff_bytes`]).
+pub(crate) async fn body_bytes(client: &Client, req: Request) -> Result<Vec<u8>> {
     let (_, mut body) = client.bytes(req).await?;
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = body.next().await {
         buf.extend_from_slice(&chunk?);
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }
 
 /// Walk the collection `req` builds, with `Client::items`.

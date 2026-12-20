@@ -733,6 +733,7 @@ const KINDS: &[(&str, Resource, IdShape)] = &[
     ("runners", Resource::Runner, IdShape::Segment),
     ("runs", Resource::WorkflowRun, IdShape::Segment),
     ("secrets", Resource::Secret, IdShape::Segment),
+    ("tag_protections", Resource::TagProtection, IdShape::Segment),
     ("tags", Resource::Tag, IdShape::Segment),
     ("teams", Resource::Team, IdShape::Segment),
     ("times", Resource::TrackedTime, IdShape::Segment),

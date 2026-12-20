@@ -1,0 +1,106 @@
+---
+source: crates/gea/src/cmd/tag/tests.rs
+expression: "t::output_report(runs, &fake, t::checkout)"
+---
+$ gea tag list
+v2	f36d1a7	Second
+v1	f36d1a7	
+-> ok
+
+$ gea tag list --json name
+[{"name":"v2"},{"name":"v1"}]
+-> ok
+
+$ gea tag list --jq .[].name
+v2
+v1
+-> ok
+
+$ gea tag list --json
+commit
+id
+message
+name
+tarball_url
+zipball_url
+-> ok
+
+$ gea tag list -R o/empty
+-> ok
+
+$ gea tag list -R o/empty --json name
+[]
+-> ok
+
+$ gea tag view v2
+tag	v2
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+
+Second
+-> ok
+
+$ gea tag view v1 --json name,message
+{"name":"v1","message":""}
+-> ok
+
+$ gea tag view v1 --json
+commit
+id
+message
+name
+tarball_url
+zipball_url
+-> ok
+
+$ gea tag create v3
+tag	v3
+commit	f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+-> ok
+
+$ gea tag create v3 --jq .name
+v3
+-> ok
+
+$ gea tag delete v1 --yes
+-> ok
+
+$ gea tag protect v* --add-allowed bob
+pattern	v*
+users	alice, bob
+teams	-
+-> ok
+
+$ gea tag protect v*
+pattern	v*
+users	alice
+teams	-
+-> ok
+
+$ gea tag protect v* --json
+created_at
+id
+name_pattern
+updated_at
+whitelist_teams
+whitelist_usernames
+-> ok
+
+$ gea tag unprotect v* --yes
+-> ok
+
+$ gea tag protection list
+v*	alice	-
+-> ok
+
+$ gea tag protection list --json name_pattern
+[{"name_pattern":"v*"}]
+-> ok
+
+$ gea tag protection list --json
+created_at
+id
+name_pattern
+updated_at
+whitelist_teams
+whitelist_usernames
+-> ok

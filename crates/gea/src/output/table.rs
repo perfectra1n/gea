@@ -282,55 +282,63 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
 /// caret notation. A newline in a cell would forge a row of its own, and a tab a column, in
 /// exactly the TSV a script splits. [`Table::text_row`] uses this; a plain [`Table::row`] (and so
 /// `Emit::detail`) does not, so its caller defangs any server text it passes.
-///
-/// Control characters become caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
-/// visible, harmless, and reversible by eye. The invisible format characters that reorder or
-/// hide text (bidi embeddings, overrides and isolates, zero-width spaces and joiners, the BOM)
-/// become `\u{..}` too: a reversed version name in a confirmation reads as another version.
 pub fn defang_line(text: &str) -> String {
-    let dangerous = |c: char| c.is_control() || is_invisible_format(c);
+    escape(text, Keep::Nothing)
+}
+
+/// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message):
+/// control characters become caret notation, but `\t`, `\n` and `\r` survive, because a diff of
+/// a file containing tabs has to remain one, and none of the three can reprogram a terminal.
+pub fn defang_block(text: &str) -> String {
+    escape(text, Keep::Layout)
+}
+
+/// Which harmless control characters survive [`escape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// None: the text is one cell.
+    Nothing,
+    /// `\t`, `\n`, `\r`: the text is a block with its own layout.
+    Layout,
+}
+
+/// [Unprintable](gitea_core::text::unprintable) characters escaped as a printed command escapes
+/// them (C0 and DEL as `^X`, the rest as `\u{..}`): visible, harmless, and reversible by eye.
+/// `keep` spares the layout characters of a block.
+fn escape(text: &str, keep: Keep) -> String {
+    let dangerous = |c: char| match (c, keep) {
+        ('\t' | '\n' | '\r', Keep::Layout) => false,
+        (c, Keep::Layout | Keep::Nothing) => gitea_core::text::unprintable(c),
+    };
     if !text.chars().any(dangerous) {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        if !dangerous(c) {
+        if dangerous(c) {
+            gitea_core::text::push_escaped(&mut out, c);
+        } else {
             out.push(c);
-            continue;
-        }
-        match u32::from(c) {
-            // C0 and DEL have the classic caret spelling: ESC is `^[`, DEL is `^?`.
-            n @ 0..=0x1f => {
-                out.push('^');
-                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
-            }
-            0x7f => out.push_str("^?"),
-            // C1 and the format characters have no caret spelling; `\u{…}` is unambiguous and
-            // still obviously not text.
-            n => out.push_str(&format!("\\u{{{n:x}}}")),
         }
     }
     out
 }
 
-/// The Unicode characters beyond the controls that change how surrounding text is laid out, hide
-/// it, or break a line: the bidi marks, embeddings, overrides and isolates (U+061C, U+200E–U+200F,
-/// U+202A–U+202E, U+2066–U+2069), the zero-width and invisible format characters (U+200B–U+200D,
-/// U+2060–U+2065, U+FEFF), and the line and paragraph separators (U+2028, U+2029), which a
-/// script's line splitting may honour.
-fn is_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    /// **Security.** A cell or a block shows a bidi control or a line separator as an escape,
+    /// as a printed command does: one predicate for both.
+    #[test]
+    fn bidi_controls_are_escaped_in_cells_and_blocks() {
+        assert_eq!(super::defang_line("\u{202e}niam\u{2028}"), "\\u{202e}niam\\u{2028}");
+        assert_eq!(super::defang_block("a\n\u{2066}b"), "a\n\\u{2066}b");
+    }
+
+    /// A block keeps its layout (`\t`, `\n`) and loses the rest of the controls.
+    #[test]
+    fn a_block_keeps_its_layout() {
+        assert_eq!(defang_block("a\tb\nc\x1b"), "a\tb\nc^[");
+    }
 
     use super::*;
 

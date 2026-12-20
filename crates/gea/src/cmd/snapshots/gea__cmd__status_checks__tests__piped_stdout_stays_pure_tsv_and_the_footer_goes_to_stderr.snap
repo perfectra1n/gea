@@ -1,6 +1,5 @@
 ---
-source: crates/gea/src/cmd/pr/checks.rs
-assertion_line: 739
+source: crates/gea/src/cmd/status_checks.rs
 expression: "format!(\"== stdout\\n{out}== stderr\\n{err}\")"
 ---
 == stdout
