@@ -1910,9 +1910,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             BasicRefusal::WebAuthnEnrolled => a
                 .fact("host", host)
                 .todo(Line::text("sign in another way:"))
-                .todo(Line::step(1, format!("gea auth login --host {host} --web")).and_text("  (in your browser)"))
+                .todo(Line::step(1, command("auth login --web", Some(host), None)).and_text("  (in your browser)"))
                 .todo(
-                    Line::step(2, format!("gea auth login --host {host} --with-token"))
+                    Line::step(2, command("auth login --with-token", Some(host), None))
                         .and_text("  (a token made in the web UI)"),
                 ),
             BasicRefusal::TooManyOtpAttempts => a
@@ -2055,11 +2055,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("").and_cmd(command(&format!("config set {key} VALUE"), Some(host), None))),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
-            .todo(Line::text("").and_cmd(command(
-                &format!("config set headers {}", crate::dry_run::shell_word(&format!("{header}:"))),
-                Some(host),
-                None,
-            ))),
+            .todo(Line::text("").and_cmd(
+                command_with("config set headers", &[&format!("{header}:")], Some(host), None)
+                    .to_string(),
+            )),
 
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
@@ -2219,11 +2218,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(
                 Line::step(
                     1,
-                    command(
-                        &format!("config set ssh_host {}", crate::dry_run::shell_word(host)),
-                        Some(configured),
-                        None,
-                    ),
+                    command_with("config set ssh_host", &[host], Some(configured), None).to_string(),
                 )
                 .and_text(format!("  (if {host} is an SSH alias for {configured})")),
             )

@@ -11,8 +11,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use gitea_core::config::{Grant, HostEntry, SignerKey, StoredSigner};
-use gitea_core::dry_run::shell_word;
-use gitea_core::error::render::command;
+use gitea_core::error::render::{command, command_with};
 use gitea_core::error::{Error, ErrorKind, Proof, Result, SignFailure};
 use gitea_core::http::sign::key::LoadError;
 use gitea_core::http::sign::{AgentSigner, FileSigner, KeyId, SshSigner};
@@ -80,11 +79,8 @@ pub(super) fn run(
                     LoadError::Key(f) => fail(&shown, f),
                     LoadError::Other(e) => e,
                 })?;
-            let add = command(
-                &format!("user key add {}", shell_word(&format!("{shown}.pub"))),
-                Some(host),
-                None,
-            );
+            let add = command_with("user key add", &[&format!("{shown}.pub")], Some(host), None)
+                .to_string();
             (Arc::new(signer), SignerKey::File { path }, add)
         }
         KeyChoice::Agent(choice) => {
