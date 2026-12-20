@@ -21,6 +21,7 @@
 pub mod hosts;
 pub mod secrets;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -214,7 +215,7 @@ pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Erro
     let what = if spanned.trim().is_empty() {
         crate::http::redact::text(e.message(), &[])
     } else {
-        unechoed(e.message()).into()
+        unechoed(e.message())
     };
     crate::error::usage(format!(
         "{} is not valid TOML: {}{what}",
@@ -224,21 +225,72 @@ pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Erro
 }
 
 /// What is wrong at a spanned value, in words that carry nothing of it: the kind of error, read
-/// from the fixed opening serde and the TOML parser give each kind, and never any text after it.
-fn unechoed(message: &str) -> &'static str {
-    const KINDS: &[(&str, &str)] = &[
-        ("invalid type", "a value of the wrong type"),
-        ("invalid value", "invalid value"),
-        ("invalid length", "a list of the wrong length"),
-        ("unknown variant", "a value that is not one of the accepted ones"),
-        ("unknown field", "a key gea does not know"),
-        ("duplicate key", "a key given twice"),
-        ("duplicate field", "a key given twice"),
+/// from the fixed opening serde and the TOML parser give each kind.
+///
+/// A kind whose message can quote a value (`invalid type: string "…"`, `unknown variant `…``)
+/// is said in gea's words, and so is any message not recognised here. A kind that names a key
+/// keeps the key, which is not a secret, in backticks. A syntax error is the parser's own
+/// sentence, which is fixed text and the tokens it expected, never anything from the file.
+fn unechoed(message: &str) -> Cow<'static, str> {
+    /// How a kind of error is said.
+    enum Said {
+        /// In these words, and nothing of the message.
+        Words(&'static str),
+        /// In these words, then the key the message names.
+        Key(&'static str),
+        /// As the parser said it.
+        Syntax,
+    }
+    use Said::{Key, Syntax, Words};
+    // Order matters where one opening starts another: serde's `invalid value: …` before the
+    // parser's other `invalid …`, and `missing field` before its other `missing …`.
+    const KINDS: &[(&str, Said)] = &[
+        ("invalid type", Words("a value of the wrong type")),
+        ("invalid value", Words("invalid value")),
+        ("invalid length", Words("a list of the wrong length")),
+        ("unknown variant", Words("a value that is not one of the accepted ones")),
+        ("missing field", Key("a key that must be set is missing:")),
+        ("unknown field", Key("a key gea does not know:")),
+        ("duplicate field", Key("a key given twice:")),
+        ("duplicate key", Words("a key given twice")),
+        ("invalid ", Syntax),
+        ("missing ", Syntax),
+        ("unclosed ", Syntax),
+        ("unexpected ", Syntax),
+        ("extra ", Syntax),
+        ("expected ", Syntax),
+        ("key with no value", Syntax),
+        ("keys cannot be ", Syntax),
+        ("unquoted keys cannot be empty", Syntax),
+        ("string values must be quoted", Syntax),
+        ("carriage return must be followed by newline", Syntax),
+        ("integers with a radix cannot be signed", Syntax),
+        ("radix must be lowercase", Syntax),
+        ("redundant ", Syntax),
+        ("too few unicode value digits", Syntax),
+        ("`_` may only go between digits", Syntax),
+        ("cannot recurse further", Syntax),
+        ("recursion limit", Syntax),
     ];
-    KINDS
-        .iter()
-        .find(|(opening, _)| message.starts_with(opening))
-        .map_or("invalid value", |(_, said)| said)
+    let Some((opening, said)) = KINDS.iter().find(|(opening, _)| message.starts_with(opening))
+    else {
+        return "invalid value".into();
+    };
+    match said {
+        Words(words) => (*words).into(),
+        Syntax => crate::http::redact::text(message, &[]).into_owned().into(),
+        Key(words) => match key_named(&message[opening.len()..]) {
+            Some(key) => format!("{words} `{key}`").into(),
+            None => words.trim_end_matches(':').to_owned().into(),
+        },
+    }
+}
+
+/// The key serde names after a kind's opening: `` `name` `` in `` missing field `name` `` and
+/// in `` unknown field `name`, expected one of … ``.
+fn key_named(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix(" `")?;
+    rest.split_once("`, ").map_or_else(|| rest.strip_suffix('`'), |(key, _)| Some(key))
 }
 
 /// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
@@ -767,6 +819,49 @@ mod tests {
             let message = e.split_once(": line 3, column 10: ").map(|(_, m)| m).expect(&e);
             assert!(!message.contains(decoded), "{text:?}: {e}");
             assert_eq!(message, "a value of the wrong type", "{text:?}: {e}");
+        }
+    }
+
+    /// Bug this prevents: every kind of error outside a short list said as "invalid value", so
+    /// a missing `name`, an unclosed table or a missing `=` read like a bad value somewhere.
+    /// A key is named, since keys are not secret; a syntax error is the parser's own fixed
+    /// sentence; a value never is.
+    #[test]
+    fn a_broken_file_says_which_key_or_what_syntax() {
+        let dir = tmp();
+        let path = dir.path().join(HOSTS_FILE);
+        for (text, said, secret) in [
+            ("[[hosts]]\nurl = \"https://h\"\n", "a key that must be set is missing: `name`", ""),
+            (
+                "[[hosts]]\nname = \"h\"\nlogins = [1,,2]\n",
+                "extra comma in array, expected value",
+                "",
+            ),
+            (
+                "[[hosts]]\nname = \"h\"\ntoken = S3cr3tT0ken\n",
+                "string values must be quoted",
+                "S3cr3t",
+            ),
+            ("[[hosts]]\nname = \"h\"\nport = 12sekrit\n", "invalid float", "sekrit"),
+            ("[hosts\nname = \"h\"\n", "unclosed table, expected `]`", ""),
+            ("[[hosts]]\nname \"h\"\n", "key with no value, expected `=`", ""),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            assert!(e.contains(said), "{text:?}: {e}");
+            assert!(secret.is_empty() || !e.contains(secret), "{text:?}: {e}");
+        }
+        for (message, said) in [
+            ("unknown field `bogus`, expected `name` or `url`", "a key gea does not know: `bogus`"),
+            ("duplicate field `url`", "a key given twice: `url`"),
+            (
+                "unknown variant `S3cr3t`, expected `a` or `b`",
+                "a value that is not one of the accepted ones",
+            ),
+            ("invalid value: string \"S3cr3t\", expected a host", "invalid value"),
+            ("something gea has never seen: S3cr3t", "invalid value"),
+        ] {
+            assert_eq!(unechoed(message), said, "{message}");
         }
     }
 
