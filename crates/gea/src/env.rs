@@ -86,9 +86,15 @@ pub fn lookup(key: &str, raw: impl Fn(&str) -> Option<String>) -> Option<EnvValu
 /// in a workflow step with no setup. Outside Actions `GITEA_SERVER_URL` is ignored: it is too
 /// generic a name to trust on a developer machine.
 pub fn fallback_host(env: &dyn Env) -> Option<String> {
-    env.get("GITEA_INSTANCE_URL").or_else(|| {
+    fallback_host_from(env).map(|(_, url)| url)
+}
+
+/// [`fallback_host`], with the variable that named it: what `gea doctor` reports as the host's
+/// source.
+pub fn fallback_host_from(env: &dyn Env) -> Option<(&'static str, String)> {
+    env.get("GITEA_INSTANCE_URL").map(|url| ("GITEA_INSTANCE_URL", url)).or_else(|| {
         (env.get("GITEA_ACTIONS").as_deref() == Some("true"))
-            .then(|| env.get("GITEA_SERVER_URL"))
+            .then(|| env.get("GITEA_SERVER_URL").map(|url| ("GITEA_SERVER_URL", url)))
             .flatten()
     })
 }

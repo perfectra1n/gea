@@ -57,6 +57,8 @@ pub enum Why {
     Config,
     /// stdin or stdout is not a terminal.
     NotATerminal,
+    /// `gea doctor` or shell completion, which only look (see `crate::session::begin_inspect`).
+    Inspect,
 }
 
 impl Prompting {
@@ -74,6 +76,7 @@ impl std::fmt::Display for Why {
             Self::Env => "GEA_PROMPT_DISABLED is set",
             Self::Config => "prompt = \"disabled\" is configured",
             Self::NotATerminal => "stdin or stdout is not a terminal",
+            Self::Inspect => "gea doctor and shell completion never ask",
         })
     }
 }
@@ -104,7 +107,9 @@ pub enum Asking {
 /// streams to be terminals. `config_disabled` is that host setting, read by a caller that has
 /// the configuration; once a runtime has adopted its host's setting the session carries it too.
 pub fn refusal(asking: Asking, config_disabled: bool) -> Option<Why> {
-    if crate::session::previews_writes() {
+    if crate::session::inspecting() {
+        Some(Why::Inspect)
+    } else if crate::session::previews_writes() {
         Some(Why::DryRun)
     } else if crate::session::no_input() {
         Some(Why::NoInput)

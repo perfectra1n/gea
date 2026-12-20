@@ -39,11 +39,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use gitea_core::config::StoredSigner;
-use gitea_core::config::secrets::{CredStore, EnvStore, Grant, Slot};
+use gitea_core::config::secrets::{CredStore, EnvStore, Grant, Slot, Token};
 use gitea_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use gitea_core::context::git::TrustedRoots;
 use gitea_core::context::remote_url::RemoteTarget;
-use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
+use gitea_core::context::{GitCli, GitCtx, RepoContext, RepoSource, ResolveOptions, resolve_repo};
 use gitea_core::dry_run::DryRunGit;
 use gitea_core::error::{Error, ErrorKind, Result, TokenSource, render};
 use gitea_core::http::{
@@ -51,6 +51,7 @@ use gitea_core::http::{
     Credentials as HttpCredentials, InsecureSource, RetryPolicy, TlsPolicy, WaitNotice,
 };
 use gitea_core::oauth::StoredOauth;
+use gitea_core::types::HttpTimeout;
 use gitea_core::web::{WebClient, WebCredential};
 
 use crate::cmd::support;
@@ -74,7 +75,11 @@ pub struct Runtime {
     config: Config,
     hosts: Hosts,
     host: HostKey,
+    /// Why [`locate`] chose `host`.
+    source: HostSource,
     login: Option<String>,
+    /// What the credential the client sends is, and where it came from; never its value.
+    credential: CredentialState,
     client: Client,
     term: Term,
     /// `git` in `--cwd` or the current directory, behind [`DryRunGit`] during a dry run.
@@ -91,6 +96,108 @@ pub struct Runtime {
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
     /// on a command that needs no repository, and that must not fail the command.
     repo: OnceCell<RepoContext>,
+    /// What [`Runtime::inspect`] would have warned about, kept for [`Runtime::take_warnings`]
+    /// instead of printed. Always empty for [`Runtime::new`], which prints them.
+    warnings: Vec<Error>,
+}
+
+/// Why [`locate`] chose the host it did: what `gea doctor` reports, and what shell completion
+/// checks before it asks an instance anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSource {
+    /// `--host`.
+    Flag,
+    /// `$GEA_HOST` or `$GITEA_HOST`, named as the variable that answered (which may be `gt`'s
+    /// spelling of it).
+    Env(String),
+    /// Chosen with the repository: `-R`, `$GEA_REPO`, or the checkout's remote.
+    Repo(RepoSource),
+    /// `active` in `hosts.toml`.
+    Active,
+    /// The one host `hosts.toml` saves.
+    OnlyHost,
+    /// The environment's last resort, `$GITEA_INSTANCE_URL` or, in Gitea Actions,
+    /// `$GITEA_SERVER_URL`.
+    Fallback(&'static str),
+}
+
+impl HostSource {
+    /// `from --host`, `from the checkout's remote "origin"`: the clause a report adds after the
+    /// host's name.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Flag => "from --host".to_owned(),
+            Self::Env(var) => format!("from ${var}"),
+            Self::Repo(RepoSource::Remote { remote, .. }) => {
+                format!("from the checkout's remote {remote:?}")
+            }
+            Self::Repo(RepoSource::GitConfig { remote, .. }) => {
+                format!("from the repository set for remote {remote:?} (gea repo set-default)")
+            }
+            Self::Repo(source @ (RepoSource::Flag | RepoSource::Env { .. })) => {
+                format!("with the repository from {source}")
+            }
+            Self::Active => "the active host in hosts.toml".to_owned(),
+            Self::OnlyHost => "the only host in hosts.toml".to_owned(),
+            Self::Fallback(var) => format!("from ${var}"),
+        }
+    }
+}
+
+/// The host a command talks to, why, and the repository resolution that chose it, when it did.
+#[derive(Debug, Clone)]
+pub struct Selection {
+    pub host: HostKey,
+    pub source: HostSource,
+    pub repo: Option<RepoContext>,
+}
+
+/// The credential a runtime's client sends, described: its kind and where it was found, never
+/// its value.
+#[derive(Debug)]
+pub enum CredentialState {
+    /// Nothing was found for the host and login: requests go out anonymous.
+    None,
+    /// A personal access token.
+    Token { source: TokenSource },
+    /// An OAuth session. `refreshable` is whether the next command that runs would renew it.
+    Oauth { source: TokenSource, expires_at: jiff::Timestamp, refreshable: bool },
+    /// Requests signed with an SSH key, described as `SHA256:… (where)`.
+    Signed { source: TokenSource, key: String },
+    /// A credential was found and cannot be used (an SSH key that will not load): requests go
+    /// out anonymous. `reason` is why, and `fix` the first remedy gea gives for it.
+    Unusable { source: TokenSource, reason: String, fix: Option<String> },
+}
+
+impl CredentialState {
+    /// Where the credential came from, when there is one.
+    pub fn source(&self) -> Option<&TokenSource> {
+        match self {
+            Self::None => None,
+            Self::Token { source }
+            | Self::Oauth { source, .. }
+            | Self::Signed { source, .. }
+            | Self::Unusable { source, .. } => Some(source),
+        }
+    }
+}
+
+/// What a runtime that only looks ([`Runtime::inspect`]) may spend on the instance.
+#[derive(Debug, Clone, Copy)]
+pub struct Inspect {
+    /// The longest a connection may stall, whatever `http_timeout` says.
+    pub request_timeout: Duration,
+    pub retry: RetryPolicy,
+}
+
+/// How [`Runtime::build`] behaves.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    /// A command: renews an expiring OAuth session, records which credential store answered,
+    /// prints its warnings, may ask for a key passphrase.
+    Command,
+    /// [`Runtime::inspect`].
+    Inspect(Inspect),
 }
 
 impl Runtime {
@@ -100,8 +207,28 @@ impl Runtime {
         if let Some(seam) = testing::installed() {
             return testing::runtime(seam);
         }
+        Self::build(globals, Mode::Command)
+    }
+
+    /// A runtime that only looks, for `gea doctor` and shell completion: the host, login and
+    /// repository a command here would use, with a client to read with.
+    ///
+    /// It writes nothing, structurally: an OAuth session is used as stored and never renewed (a
+    /// renewal writes the new token back), `hosts.toml` is not saved, nothing is asked, and every
+    /// client and git context it hands out withholds what would write, `--dry-run` or not (see
+    /// [`crate::session::begin_inspect`]). Its warnings are kept for [`Runtime::take_warnings`]
+    /// rather than printed. Requests use `how`'s retry policy and stall timeout.
+    pub fn inspect(globals: &GlobalOpts, how: Inspect) -> Result<Self> {
+        crate::session::begin_inspect();
+        #[cfg(test)]
+        if let Some(seam) = testing::installed() {
+            return testing::runtime(seam);
+        }
+        Self::build(globals, Mode::Inspect(how))
+    }
+
+    fn build(globals: &GlobalOpts, mode: Mode) -> Result<Self> {
         let env: &'static dyn Env = SYS_ENV;
-        let color = exit::color();
         let mut warnings: Vec<Error> = Vec::new();
 
         let config = Config::load(env)?;
@@ -112,9 +239,26 @@ impl Runtime {
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let (host, resolved) = locate(globals, &mut hosts, &resolver, env)?;
+        let selection = locate(globals, &mut hosts, &resolver, env)?;
+        let host = selection.host.clone();
         // Before any request, the OAuth refresh's included: it reaches the instance too.
-        let conn = connection(globals, &config, hosts.get(&host))?;
+        let conn = match mode {
+            Mode::Command => connection(globals, &config, hosts.get(&host))?,
+            Mode::Inspect(how) => {
+                let (conn, said) = resolve_connection(
+                    globals,
+                    &config,
+                    hosts.get(&host),
+                    Some(how.request_timeout),
+                )?;
+                warnings.extend(said.into_iter().map(|w| Error::new(ErrorKind::from(w))));
+                if let TlsPolicy::AcceptInvalidCerts(source) = conn.tls() {
+                    let kind = ErrorKind::TlsVerificationDisabled { source: source.clone() };
+                    warnings.push(Error::new(kind));
+                }
+                conn
+            }
+        };
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `gea api version` needs no credential, and a 401 from the server carries a
@@ -138,68 +282,28 @@ impl Runtime {
 
         // The credential search caches which store answered, so that the next invocation does
         // not pay for a D-Bus round trip that will not work. Failing to record that is not
-        // worth failing the command over.
-        if let Err(e) = hosts.save_if_dirty() {
+        // worth failing the command over. A runtime that only looks writes nothing.
+        if matches!(mode, Mode::Command)
+            && let Err(e) = hosts.save_if_dirty()
+        {
             warnings.push(e);
         }
 
-        // A personal access token parses as `None` here and nothing below runs: one byte
-        // comparison, no I/O, on the overwhelmingly common path.
-        let (auth, token_source) = match &token {
+        let Authenticated { auth, credential } = match token {
             Some(t) => {
-                let source = Some(t.source().clone());
-                match StoredOauth::parse(t.expose()) {
-                    Some(stored) => {
-                        let entry_url = hosts.get(&host).map(|e| e.url.clone());
-                        let fresh = match (&login, &entry_url) {
-                            (Some(l), Some(url))
-                                if stored.can_refresh()
-                                    && stored.is_expiring(
-                                        oauth_refresh::SKEW,
-                                        jiff::Timestamp::now(),
-                                    ) =>
-                            {
-                                match oauth_refresh::refresh_blocking(
-                                    &stored, &mut hosts, &host, l, &mut creds, url, &conn,
-                                ) {
-                                    Ok(fresh) => Some(fresh),
-                                    // Not fatal. The command proceeds with whatever life the
-                                    // old token has left, and if it has none the server's own
-                                    // 401 arrives with full request context — a better message
-                                    // than anything that could be produced here, where no
-                                    // request has been made yet. Failing outright would also
-                                    // break commands that need no credential at all.
-                                    Err(e) => {
-                                        warnings.push(e);
-                                        None
-                                    }
-                                }
-                            }
-                            _ => None,
-                        };
-                        let session = fresh.unwrap_or(stored);
-                        (Auth::Bearer(session.access_token.clone()), source)
-                    }
-                    None => match StoredSigner::parse(t.expose()) {
-                        // A login that signs its requests: build the signer now, so a missing
-                        // agent or an unreadable key is reported before any request. Not fatal,
-                        // like a failed refresh above: a command that needs no credential (an
-                        // anonymous read, `nodeinfo`) still runs, and one that does gets the
-                        // server's 401 after the warning that says why nothing was signed.
-                        Some(stored) => match stored.signer(host.as_str(), env, || {
-                            crate::cmd::auth::common::key_passphrase(support::may_prompt())
-                        }) {
-                            Ok(signer) => (Auth::Signed(signer), source),
-                            Err(e) => {
-                                warnings.push(e);
-                                (Auth::None, None)
-                            }
-                        },
-                        None => (Auth::token(t.expose()), source),
-                    },
-                }
+                let ctx = AuthCtx {
+                    hosts: &mut hosts,
+                    host: &host,
+                    login: login.as_deref(),
+                    conn: &conn,
+                };
+                authenticate(t, ctx, &mut creds, mode, env, &mut warnings)
             }
-            None => (Auth::None, None),
+            None => Authenticated { auth: Auth::None, credential: CredentialState::None },
+        };
+        let token_source = match &credential {
+            CredentialState::Unusable { .. } | CredentialState::None => None,
+            other => other.source().cloned(),
         };
         let mut http_creds = HttpCredentials::new(auth);
         if let Some(user) = &globals.sudo {
@@ -210,14 +314,22 @@ impl Runtime {
         }
 
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        let mut builder = client_builder(&entry.url, http_creds, &conn)
-            .retry(retry_policy(globals))
-            // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
-            // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
-            // A warning the client gives as it carries on, such as an `http://` instance that
-            // redirects to `https://`, with the fix it names.
-            .on_warning(move |w: &Error| exit::warn(w, color));
+        let mut builder = client_builder(&entry.url, http_creds, &conn);
+        builder = match mode {
+            Mode::Command => {
+                let color = exit::color();
+                builder
+                    .retry(retry_policy(globals))
+                    // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in
+                    // the middle of a retry that was about to succeed.
+                    .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
+                    // A warning the client gives as it carries on, such as an `http://` instance
+                    // that redirects to `https://`, with the fix it names.
+                    .on_warning(move |w: &Error| exit::warn(w, color))
+            }
+            // Nothing is printed: a completion's stderr lands on the user's prompt.
+            Mode::Inspect(how) => builder.retry(how.retry),
+        };
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$GITEA_TOKEN` — which is the whole difference between an actionable auth
@@ -237,11 +349,14 @@ impl Runtime {
         spell_hosts(&hosts);
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
-        let rt = Self {
+        let Selection { source, repo: resolved, .. } = selection;
+        let mut rt = Self {
             config,
             hosts,
             host,
+            source,
             login,
+            credential,
             client,
             term,
             git,
@@ -249,12 +364,19 @@ impl Runtime {
             connection: conn,
             trusted,
             repo: seeded(resolved),
+            warnings: Vec::new(),
         };
 
-        for warning in &warnings {
-            exit::warn(warning, color);
+        match mode {
+            Mode::Command => {
+                let color = exit::color();
+                for warning in &warnings {
+                    exit::warn(warning, color);
+                }
+            }
+            Mode::Inspect(_) => rt.warnings = warnings,
         }
-        if rt.debug {
+        if rt.debug && matches!(mode, Mode::Command) {
             rt.trace(&format!(
                 "host {} (login {}), credential {}",
                 rt.host,
@@ -275,6 +397,21 @@ impl Runtime {
             }
         }
         Ok(rt)
+    }
+
+    /// Why this runtime's host was chosen.
+    pub fn host_source(&self) -> &HostSource {
+        &self.source
+    }
+
+    /// The credential this runtime's client sends, described; never its value.
+    pub fn credential(&self) -> &CredentialState {
+        &self.credential
+    }
+
+    /// The warnings a runtime that only looks kept instead of printing, handed over once.
+    pub fn take_warnings(&mut self) -> Vec<Error> {
+        std::mem::take(&mut self.warnings)
     }
 
     pub fn client(&self) -> &Client {
@@ -439,6 +576,98 @@ impl Runtime {
     }
 }
 
+/// What [`authenticate`] needs to know about where the credential is for.
+struct AuthCtx<'a> {
+    hosts: &'a mut Hosts,
+    host: &'a HostKey,
+    login: Option<&'a str>,
+    conn: &'a Connection,
+}
+
+/// What the client sends, and what it is.
+struct Authenticated {
+    auth: Auth,
+    credential: CredentialState,
+}
+
+/// Turn a stored credential into what the client sends.
+///
+/// A personal access token parses as neither document and nothing below runs but two byte
+/// comparisons, on the overwhelmingly common path. An OAuth session about to lapse is renewed
+/// first under [`Mode::Command`], and used as stored under [`Mode::Inspect`].
+fn authenticate(
+    token: Token,
+    ctx: AuthCtx<'_>,
+    creds: &mut gitea_core::config::Credentials<'static>,
+    mode: Mode,
+    env: &'static dyn Env,
+    warnings: &mut Vec<Error>,
+) -> Authenticated {
+    let source = token.source().clone();
+    if let Some(stored) = StoredOauth::parse(token.expose()) {
+        let refreshable = stored.can_refresh();
+        let url = ctx.hosts.get(ctx.host).map(|e| e.url.clone());
+        let fresh = match (mode, ctx.login, &url) {
+            (Mode::Command, Some(l), Some(url))
+                if refreshable
+                    && stored.is_expiring(oauth_refresh::SKEW, jiff::Timestamp::now()) =>
+            {
+                match oauth_refresh::refresh_blocking(
+                    &stored, ctx.hosts, ctx.host, l, creds, url, ctx.conn,
+                ) {
+                    Ok(fresh) => Some(fresh),
+                    // Not fatal. The command proceeds with whatever life the old token has
+                    // left, and if it has none the server's own 401 arrives with full request
+                    // context — a better message than anything that could be produced here,
+                    // where no request has been made yet. Failing outright would also break
+                    // commands that need no credential at all.
+                    Err(e) => {
+                        warnings.push(e);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let session = fresh.unwrap_or(stored);
+        let credential =
+            CredentialState::Oauth { source, expires_at: session.expires_at, refreshable };
+        return Authenticated { auth: Auth::Bearer(session.access_token.clone()), credential };
+    }
+    match StoredSigner::parse(token.expose()) {
+        // A login that signs its requests: build the signer now, so a missing agent or an
+        // unreadable key is reported before any request. Not fatal, like a failed refresh above:
+        // a command that needs no credential (an anonymous read, `nodeinfo`) still runs, and one
+        // that does gets the server's 401 after the warning that says why nothing was signed.
+        // An encrypted key asks for its passphrase only where a prompt is allowed, which a
+        // runtime that only looks never is.
+        Some(stored) => {
+            let key = format!("{} ({})", stored.key_id, stored.describe());
+            match stored.signer(ctx.host.as_str(), env, || {
+                crate::cmd::auth::common::key_passphrase(support::may_prompt())
+            }) {
+                Ok(signer) => Authenticated {
+                    auth: Auth::Signed(signer),
+                    credential: CredentialState::Signed { source, key },
+                },
+                Err(e) => {
+                    let credential = CredentialState::Unusable {
+                        source,
+                        reason: render::error_headline(&e),
+                        fix: render::first_remedy(&e),
+                    };
+                    warnings.push(e);
+                    Authenticated { auth: Auth::None, credential }
+                }
+            }
+        }
+        None => Authenticated {
+            auth: Auth::token(token.expose()),
+            credential: CredentialState::Token { source },
+        },
+    }
+}
+
 /// Where a command would go, worked out without a credential: the instance's API base and the
 /// repository, from `config.toml`, `hosts.toml` and the checkout.
 ///
@@ -461,7 +690,8 @@ impl Located {
         let git = checkout_git(crate::session::checkout_path(None).as_ref());
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
-        let Ok((host, resolved)) = locate(globals, &mut hosts, &git, env) else {
+        let Ok(Selection { host, repo: resolved, .. }) = locate(globals, &mut hosts, &git, env)
+        else {
             return Self { api_base: None, repo: flagged };
         };
         let resolved = match resolved {
@@ -497,15 +727,15 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
     }
 }
 
-/// A git context as commands get it: behind [`DryRunGit`] during a dry run, so every write it
-/// would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
+/// A git context as commands get it: behind [`DryRunGit`] during a dry run (or in a runtime that
+/// only looks), so every write it would make is withheld — `repo clone` would otherwise clone, and `pr checkout` would check
 /// out, with `--dry-run` on the line. `shown_dir` is what the report names as `git -C`.
 fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<dyn GitCtx> {
-    match crate::session::dry_run() {
-        Some(dry_run) => {
+    match crate::session::withholding_log() {
+        Some(log) => {
             let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
             let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
-            Box::new(DryRunGit::new(cli, dry_run.log(), shown))
+            Box::new(DryRunGit::new(cli, log, shown))
         }
         None => Box::new(cli),
     }
@@ -544,24 +774,29 @@ fn retry_policy(globals: &GlobalOpts) -> RetryPolicy {
 /// 3. `hosts.toml`: `active`, or the only host;
 /// 4. a last resort, [`resolve_host`]'s environment fallback.
 ///
-/// Returned as a pair deliberately. They are one decision, and handing a caller the host without
-/// the context it came from is exactly how the two drifted apart: the client ended up on
-/// `hosts.toml`'s `active` while the repository came from the checkout's remote.
+/// Returned as one [`Selection`] deliberately. They are one decision, and handing a caller the
+/// host without the context it came from is exactly how the two drifted apart: the client ended
+/// up on `hosts.toml`'s `active` while the repository came from the checkout's remote.
 pub fn locate(
     globals: &GlobalOpts,
     hosts: &mut Hosts,
     git: &dyn GitCtx,
     env: &dyn Env,
-) -> Result<(HostKey, Option<RepoContext>)> {
+) -> Result<Selection> {
     hosts.adopt_env_host(globals.host.as_deref(), env)?;
     // An explicit `--host`/`$GEA_HOST`/`$GITEA_HOST` outranks anything resolution could find,
     // so there is nothing to learn from `git` — and no reason to spend three subprocesses on a
     // CI invocation that already named its host.
-    if host_named_explicitly(globals, env) {
-        return Ok((resolve_host(globals.host.as_deref(), hosts, env)?, None));
+    if let Some(source) = named_explicitly(globals, env) {
+        let host = resolve_host(globals.host.as_deref(), hosts, env)?;
+        return Ok(Selection { host, source, repo: None });
     }
     match resolve_repo(&resolve_options(globals), hosts, git, env) {
-        Ok(ctx) => Ok((ctx.host.clone(), Some(ctx))),
+        Ok(ctx) => Ok(Selection {
+            host: ctx.host.clone(),
+            source: HostSource::Repo(ctx.source.clone()),
+            repo: Some(ctx),
+        }),
         // No repository here: not a work tree, a remote on a host `hosts.toml` does not know, or
         // two equally plausible remotes. None of those is fatal — `gea api user` and `gea repo
         // list` need no repository at all — so `hosts.toml` still answers the host question.
@@ -570,7 +805,10 @@ pub fn locate(
         // repository asks [`Runtime::repo`], which re-runs resolution and renders the full
         // "here is what I tried" list. Raising it here would replace that report with a
         // host complaint on commands that never asked.
-        Err(_) => Ok((resolve_host(globals.host.as_deref(), hosts, env)?, None)),
+        Err(_) => {
+            let (host, source) = saved_host(hosts, env)?;
+            Ok(Selection { host, source, repo: None })
+        }
     }
 }
 
@@ -585,25 +823,53 @@ pub fn locate(
 pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<HostKey> {
     match hosts.resolve_host(flag, env) {
         Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
-            fallback_host(hosts, env)?.ok_or(e)
+            fallback_host(hosts, env)?.map(|(host, _)| host).ok_or(e)
         }
         other => other,
     }
 }
 
-/// The environment's last-resort instance, when it is usable: saved, or adoptable. A refusal
-/// (an instance saved twice, a URL that is not a host) is passed on, not taken for "no host".
-fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<HostKey>> {
-    let Some(url) = crate::env::fallback_host(env) else { return Ok(None) };
-    if let Some(saved) = hosts.resolve(&url)? {
-        return Ok(Some(saved.name.clone()));
+/// The host when nothing named one: `hosts.toml`'s `active`, its only host, or the environment's
+/// last resort — [`resolve_host`] with no flag, saying which of the three answered.
+fn saved_host(hosts: &mut Hosts, env: &dyn Env) -> Result<(HostKey, HostSource)> {
+    match hosts.resolve_host(None, env) {
+        Ok(host) => {
+            let source = match hosts.active() {
+                Ok(Some(active)) if *active == host => HostSource::Active,
+                _ => HostSource::OnlyHost,
+            };
+            Ok((host, source))
+        }
+        Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
+            match fallback_host(hosts, env)? {
+                Some((host, var)) => Ok((host, HostSource::Fallback(var))),
+                None => Err(e),
+            }
+        }
+        Err(e) => Err(e),
     }
-    hosts.adopt_env_host(Some(&url), env)
 }
 
-/// Whether the user named a host outright, in either of the three places that count.
-fn host_named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> bool {
-    globals.host.is_some() || env.get("GEA_HOST").is_some() || env.get("GITEA_HOST").is_some()
+/// The environment's last-resort instance, when it is usable: saved, or adoptable, with the
+/// variable that named it. A refusal (an instance saved twice, a URL that is not a host) is
+/// passed on, not taken for "no host".
+fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<(HostKey, &'static str)>> {
+    let Some((var, url)) = crate::env::fallback_host_from(env) else { return Ok(None) };
+    if let Some(saved) = hosts.resolve(&url)? {
+        return Ok(Some((saved.name.clone(), var)));
+    }
+    Ok(hosts.adopt_env_host(Some(&url), env)?.map(|host| (host, var)))
+}
+
+/// Where the user named a host outright, if they did, in either of the three places that count.
+fn named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> Option<HostSource> {
+    if globals.host.is_some() {
+        return Some(HostSource::Flag);
+    }
+    ["GEA_HOST", "GITEA_HOST"]
+        .iter()
+        .find_map(|key| env.lookup(key))
+        .map(|found| HostSource::Env(found.name))
 }
 
 /// The resolution inputs, in one place, so [`client_host`] and [`Runtime::repo`] cannot ask
@@ -760,12 +1026,29 @@ pub fn connection_unsaid(
     config: &Config,
     entry: Option<&HostEntry>,
 ) -> Result<(Connection, Vec<ConnectionWarning>)> {
+    resolve_connection(globals, config, entry, None)
+}
+
+/// [`connection_unsaid`], its stall timeout no longer than `cap` when one is given: what a
+/// runtime that only looks may wait, whatever `http_timeout` allows.
+fn resolve_connection(
+    globals: &GlobalOpts,
+    config: &Config,
+    entry: Option<&HostEntry>,
+    cap: Option<Duration>,
+) -> Result<(Connection, Vec<ConnectionWarning>)> {
     let host = entry.map(|e| &e.name);
+    let configured = config.http_timeout(host.map(HostKey::as_str));
+    let timeout = match (configured.get(), cap) {
+        (Some(set), Some(cap)) => HttpTimeout::after(set.min(cap)),
+        (None, Some(cap)) => HttpTimeout::after(cap),
+        (_, None) => configured,
+    };
     let spec = ConnectionSpec {
         host,
         flag_insecure: globals.insecure_skip_tls_verify,
         settings: entry.map(|e| &e.settings),
-        timeout: config.http_timeout(host.map(HostKey::as_str)),
+        timeout,
     };
     Connection::resolve(spec, SYS_ENV)
 }
@@ -785,8 +1068,9 @@ fn first_sight(source: &InsecureSource) -> bool {
     WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(source.clone())
 }
 
-/// An API client builder with gea's user agent and `conn`, and during a dry run the session's
-/// log, so that no client a command makes can send a write under `--dry-run`. The one place a
+/// An API client builder with gea's user agent and `conn`, and during a dry run (or in a runtime
+/// that only looks) the session's log, so that no client a command makes can send a write under
+/// `--dry-run`. The one place a
 /// [`Client`] for a command starts.
 pub fn client_builder(
     url: &str,
@@ -794,8 +1078,8 @@ pub fn client_builder(
     conn: &Connection,
 ) -> ClientBuilder {
     let builder = upkeep_client_builder(url, creds, conn);
-    match crate::session::dry_run() {
-        Some(dry_run) => builder.dry_run(dry_run.log()),
+    match crate::session::withholding_log() {
+        Some(log) => builder.dry_run(log),
         None => builder,
     }
 }
@@ -849,6 +1133,14 @@ pub mod testing {
         static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) };
         static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+        static CREDENTIAL: RefCell<Option<CredentialState>> = const { RefCell::new(None) };
+    }
+
+    /// Have the next runtime this thread builds describe its credential as `state` (a seam's
+    /// client sends a fixed token whatever it says): for a test of what a command makes of an
+    /// OAuth session or a missing credential.
+    pub fn credential(state: CredentialState) {
+        CREDENTIAL.with(|c| *c.borrow_mut() = Some(state));
     }
 
     /// Make every [`Runtime::new`] on this thread use `seam` until [`clear`].
@@ -860,6 +1152,7 @@ pub mod testing {
         SEAM.with(|s| *s.borrow_mut() = None);
         TERM.with(|t| *t.borrow_mut() = None);
         SETTINGS.with(|c| c.borrow_mut().clear());
+        CREDENTIAL.with(|c| *c.borrow_mut() = None);
     }
 
     /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:
@@ -912,17 +1205,24 @@ pub mod testing {
                 .retry(RetryPolicy::none())
                 .probe_404(false)
                 .build()?;
-        let git: Box<dyn GitCtx> = match crate::session::dry_run() {
-            Some(dry_run) => Box::new(DryRunGit::new((seam.git)(), dry_run.log(), None)),
+        let git: Box<dyn GitCtx> = match crate::session::withholding_log() {
+            Some(log) => Box::new(DryRunGit::new((seam.git)(), log, None)),
             None => Box::new((seam.git)()),
         };
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
+        let credential =
+            CREDENTIAL.with(|c| c.borrow_mut().take()).unwrap_or_else(|| CredentialState::Token {
+                source: TokenSource::Keyring { entry: "gea:tester@forge.test".to_owned() },
+            });
         Ok(Runtime {
             config,
             hosts,
             host,
+            source: HostSource::Active,
             login: Some("tester".to_owned()),
+            credential,
+            warnings: Vec::new(),
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git,
@@ -1170,6 +1470,108 @@ mod tests {
         assert!(line.contains("git.example.org"), "{line}");
         assert!(line.contains("rate limited"), "{line}");
         assert!(line.contains("attempt 2 of 3"), "{line}");
+    }
+
+    /// `locate` says why it chose its host, for each of the places a host can come from.
+    #[test]
+    fn locate_names_its_source() {
+        use gitea_core::config::MapEnv;
+        use gitea_core::context::git::FakeGit;
+        let dir = tempfile::tempdir().unwrap();
+        let saved = |active: bool, extra: bool| {
+            let mut text = String::new();
+            if active {
+                text.push_str("active = \"a.example\"\n");
+            }
+            text.push_str("[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n");
+            if extra {
+                text.push_str("[[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n");
+            }
+            let path = dir.path().join("hosts.toml");
+            std::fs::write(&path, text).unwrap();
+            Hosts::load_at(&path).unwrap()
+        };
+        let source = |globals: &GlobalOpts, mut hosts: Hosts, git: FakeGit, env: MapEnv| {
+            locate(globals, &mut hosts, &git, &env).map(|s| (s.host.to_string(), s.source))
+        };
+        let none = GlobalOpts::default();
+        let flag = GlobalOpts { host: Some("a.example".into()), ..GlobalOpts::default() };
+        let repo_flag = GlobalOpts { repo: "a.example/o/r".parse().ok(), ..GlobalOpts::default() };
+        let checkout = || FakeGit::repo().with_remote("origin", "https://a.example/o/r.git");
+
+        assert_eq!(
+            source(&flag, saved(false, true), FakeGit::not_a_repo(), MapEnv::new()).unwrap(),
+            ("a.example".to_owned(), HostSource::Flag)
+        );
+        let env = MapEnv::new().with("GEA_HOST", "a.example");
+        assert_eq!(
+            source(&none, saved(false, true), FakeGit::not_a_repo(), env).unwrap().1,
+            HostSource::Env("GEA_HOST".to_owned())
+        );
+        let compat = crate::env::CompatEnv(MapEnv::new().with("GITEA_CLI_HOST", "a.example"));
+        let mut hosts = saved(false, true);
+        let found = locate(&none, &mut hosts, &FakeGit::not_a_repo(), &compat).unwrap();
+        assert_eq!(found.source, HostSource::Env("GITEA_CLI_HOST".to_owned()));
+        assert_eq!(found.source.describe(), "from $GITEA_CLI_HOST");
+        let (_, remote) = source(&none, saved(false, true), checkout(), MapEnv::new()).unwrap();
+        assert!(
+            matches!(&remote, HostSource::Repo(RepoSource::Remote { remote, .. }) if remote == "origin"),
+            "{remote:?}"
+        );
+        assert!(remote.describe().contains("\"origin\""), "{}", remote.describe());
+        assert_eq!(
+            source(&repo_flag, saved(false, true), FakeGit::not_a_repo(), MapEnv::new()).unwrap().1,
+            HostSource::Repo(RepoSource::Flag)
+        );
+        assert_eq!(
+            source(&none, saved(true, true), FakeGit::not_a_repo(), MapEnv::new()).unwrap().1,
+            HostSource::Active
+        );
+        assert_eq!(
+            source(&none, saved(false, false), FakeGit::not_a_repo(), MapEnv::new()).unwrap().1,
+            HostSource::OnlyHost
+        );
+        let env =
+            MapEnv::new().with("GITEA_INSTANCE_URL", "https://ci.example").with("GITEA_TOKEN", "t");
+        let empty = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        assert_eq!(
+            source(&none, empty, FakeGit::not_a_repo(), env).unwrap(),
+            ("ci.example".to_owned(), HostSource::Fallback("GITEA_INSTANCE_URL"))
+        );
+    }
+
+    /// Bug this prevents: `gea doctor` or a completion sending a write because a bug asked for
+    /// one. A runtime that only looks withholds it, `--dry-run` or not.
+    #[test]
+    fn inspect_withholds_a_write_even_without_dry_run() {
+        use gitea_core::http::{Method, Request};
+        crate::session::begin(&GlobalOpts::default());
+        let fake = std::sync::Arc::new(crate::cmd::support::testing::transport());
+        testing::install(testing::Seam {
+            transport: fake.clone(),
+            git: gitea_core::context::git::FakeGit::repo,
+        });
+        let how = Inspect { request_timeout: Duration::from_secs(1), retry: RetryPolicy::none() };
+        let rt = Runtime::inspect(&GlobalOpts::default(), how).unwrap();
+        let sent =
+            block_on_value(rt.client().empty(Request::new(Method::POST, "/repos/o/r/issues")));
+        testing::clear();
+        crate::session::begin(&GlobalOpts::default());
+        let e = sent.expect_err("withheld");
+        assert!(gitea_core::dry_run::withheld(&e), "{e:?}");
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    /// Nothing may be asked while only looking, whatever the terminal.
+    #[test]
+    fn inspect_never_prompts() {
+        use crate::cmd::support::interact::{Asking, Why, refusal};
+        crate::session::begin(&GlobalOpts::default());
+        crate::session::begin_inspect();
+        assert_eq!(refusal(Asking::Question, false), Some(Why::Inspect));
+        assert_eq!(refusal(Asking::Editor, false), Some(Why::Inspect));
+        crate::session::begin(&GlobalOpts::default());
+        assert!(!crate::session::inspecting());
     }
 
     /// The token itself must never appear in a source description; only where it came from.

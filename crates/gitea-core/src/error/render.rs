@@ -326,6 +326,20 @@ impl Advice {
     }
 }
 
+/// The first runnable command in the "what to do" section [`render`] gives `err`, as text, or
+/// `None` when no step of it is a command (or the error has no such section).
+///
+/// What a report that lists several problems at once (`gea doctor`) offers as each one's fix, so
+/// that it and the failing command it stands in for always say the same thing.
+pub fn first_remedy(err: &Error) -> Option<String> {
+    advise(&err.kind, &err.ctx).todo.iter().find_map(|line| {
+        line.frags.iter().find_map(|f| match f {
+            Frag::Cmd(c) => Some(c.clone()),
+            Frag::Plain(_) | Frag::Url(_) | Frag::Literal(_) => None,
+        })
+    })
+}
+
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
 /// A resource `gea` found missing itself, in a list it read, says no HTTP status.
 ///
