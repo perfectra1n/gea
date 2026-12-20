@@ -14,7 +14,7 @@
     7    server error (5xx)
     8    no result yet: rate limited, checks or CI still pending, no CI run appeared
          before `ci watch --appear-timeout`, or a command that waits with --timeout
-         reached it first (for notification watch: its first check had not finished);
+         reached it first (for notification watch: a check had not finished);
          wait and retry
     130  interrupted with Ctrl-C, also at a prompt
 

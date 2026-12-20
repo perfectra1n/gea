@@ -115,6 +115,11 @@ impl Filters {
         self.types.iter().map(|t| t.as_query().to_owned()).collect()
     }
 
+    /// `--since`, narrowed by `after` (a watch's next poll): the later of the two.
+    fn since_after(&self, after: Option<Timestamp>) -> Option<Timestamp> {
+        self.since.map(|TimeBound(t)| t).max(after)
+    }
+
     /// The threads these filters select: the instance route, or the repository route for a
     /// typed `-R`. `after` narrows `--since` further (a watch's next poll); the later wins.
     ///
@@ -127,7 +132,7 @@ impl Filters {
         globals: &GlobalOpts,
         after: Option<Timestamp>,
     ) -> ItemStream<NotificationThread> {
-        let since = self.since.map(|TimeBound(t)| t).max(after);
+        let since = self.since_after(after);
         let before = self.until.map(|EndBound(t)| t);
         let (all, status_types) = self.scope();
         match &globals.repo {

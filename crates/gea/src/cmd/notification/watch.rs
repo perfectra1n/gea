@@ -28,7 +28,7 @@ use crate::output::Term;
 /// How long a watch whose output is not a terminal runs when `--timeout` is not given.
 const PIPED_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, ClapArgs)]
+#[derive(Debug, Clone, ClapArgs)]
 #[command(after_long_help = WATCH_HELP)]
 pub struct WatchArgs {
     #[command(flatten)]
@@ -52,10 +52,11 @@ shows at most --limit threads (30 by default; --paginate shows all) and says how
 out; every later check prints everything that moved.
 
 When the output is not a terminal (a pipe, or --output's file) and --timeout is not given, the
-watch stops after a minute, so a script that forgot --timeout does not hang a CI job. Reaching --timeout after a check that
-answered is success (exit 0). A watch that may have missed threads is not: if the latest checks
-were failing when --timeout came, it exits with that failure's code (6 network, 7 server
-error, ...); if the first check had not finished, it exits 8 (still pending).
+watch stops after a minute, so a script that forgot --timeout does not hang a CI job. Reaching
+--timeout after a check that answered is success (exit 0). A watch that may have missed threads
+is not: if the latest checks were failing when --timeout came, it exits with that failure's code
+(6 network, 7 server error, ...); if a check had not finished, it prints what that check read
+and exits 8 (still pending), naming the watch that picks up from there.
 
   gea notification watch
   gea notification watch --type pull -R owner/repo
@@ -83,39 +84,61 @@ pub(super) async fn watch(
     loop {
         let cap = first;
         let read = cap.map_or(usize::MAX, |cap| cap.saturating_add(1));
+        let since = args.filters.since_after(seen.next_since());
         // One copy of each thread (at one `updated_at`) per walk, before the cap counts them: a
         // same-second tie Gitea repeats across a page boundary must not fill the cap's `+ 1`.
         let mut walked = BTreeSet::new();
         let stream = args
             .filters
-            .threads(api, globals, seen.next_since())
-            .try_filter(move |t| std::future::ready(walked.insert((t.id, t.updated_at))));
-        // A walk of many pages is cut short by the deadline too, ending the watch as a timeout
-        // between polls does.
-        let Some(poll) = within(ticker.deadline(), stream.take(read).try_collect()).await else {
-            at_deadline(first.is_some(), &mut outage, || unfinished(globals, args, timeout))?;
-            // A watch that printed nothing still leaves `--output`'s file holding this run's
-            // (empty) answer.
-            return emit.nothing();
+            .threads(api, globals, since)
+            .try_filter(move |t| std::future::ready(walked.insert((t.id, t.updated_at))))
+            .take(read);
+        // Collected outside the walk, so what it read survives the deadline cutting it short.
+        let mut got = Vec::new();
+        let walk = async {
+            let mut stream = std::pin::pin!(stream);
+            while let Some(thread) = stream.try_next().await? {
+                got.push(thread);
+            }
+            Ok(())
         };
-        if let Some(batch) = outage.record(poll)? {
+        // A walk of many pages is cut short by the deadline too. What it read is printed, but
+        // the threads on the pages it never reached are missed, so that is not a clean end.
+        let Some(walked) = within(ticker.deadline(), walk).await else {
+            print(emit, &mut seen, got, cap)?;
+            return Err(cut_short(globals, args, timeout, &mut outage, cap.is_some(), since));
+        };
+        if let Some(batch) = outage.record(walked.map(|()| got))? {
             // Only a poll that answered uses up the cap: after a failed first poll, the next one
             // is still the first look at the inbox and must stay capped.
             first = None;
-            let fresh = shown(seen.fresh(batch), cap);
-            for thread in &fresh {
-                emit.record(thread, |term| watch_line(thread, term))?;
-                seen.printed(thread);
-            }
+            print(emit, &mut seen, batch, cap)?;
         }
         match ticker.next().await {
             Tick::Poll => {}
             Tick::TimedOut => {
                 at_deadline(first.is_some(), &mut outage, || unfinished(globals, args, timeout))?;
+                // A watch that printed nothing still leaves `--output`'s file holding this run's
+                // (empty) answer.
                 return emit.nothing();
             }
         }
     }
+}
+
+/// Print the threads of `batch` not printed yet, oldest first (the newest `cap` of them on the
+/// first poll), and remember them.
+fn print(
+    emit: &mut Emit,
+    seen: &mut Seen,
+    batch: Vec<NotificationThread>,
+    cap: Option<usize>,
+) -> Result<()> {
+    for thread in &shown(seen.fresh(batch), cap) {
+        emit.record(thread, |term| watch_line(thread, term))?;
+        seen.printed(thread);
+    }
+    Ok(())
 }
 
 /// Refuse `--until` on a watch, before the window check (whose "swap them" would mislead): a
@@ -173,6 +196,34 @@ fn unfinished(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Error
         what: "the first check of the notifications".to_owned(),
         waited,
         resume: resume(globals, args, doubled),
+    })
+}
+
+/// A check the deadline cut short, after printing what it read: the failure of an outage still
+/// under way, as [`at_deadline`] says, or else still pending (exit 8), resumed by the same watch
+/// from where that check began (`since`), so the threads on the pages it never reached are
+/// printed then.
+fn cut_short(
+    globals: &GlobalOpts,
+    args: &WatchArgs,
+    timeout: Timeout,
+    outage: &mut Outage,
+    first: bool,
+    since: Option<Timestamp>,
+) -> Error {
+    if let Some(e) = outage.take_failure() {
+        return e;
+    }
+    if first {
+        return unfinished(globals, args, timeout);
+    }
+    let waited = timeout.get().unwrap_or_default();
+    let mut from = args.clone();
+    from.filters.since = since.map(TimeBound);
+    Error::new(ErrorKind::StillPending {
+        what: "a check of the notifications".to_owned(),
+        waited,
+        resume: resume(globals, &from, Timeout::after(waited.saturating_mul(2))),
     })
 }
 
@@ -589,8 +640,7 @@ mod tests {
     }
 
     /// Bug this prevents: a first check still walking at the timeout exiting 0 with nothing
-    /// printed, which reads as an empty inbox. (`within` cutting the walk is tested above; the
-    /// fake transport answers at once, so the cut itself cannot be staged end to end.)
+    /// printed, which reads as an empty inbox. (A walk cut short end to end is staged below.)
     #[test]
     fn a_first_check_cut_off_by_the_timeout_is_still_pending() {
         let mut a = args("3");
@@ -667,6 +717,68 @@ mod tests {
         let global = |id: &str| raw(&m, id);
         assert_eq!(global(crate::global::CSV), ["id"], "{line}");
         assert_eq!(global(crate::global::TEMPLATE), ["{{.id}}"], "{line}");
+    }
+
+    /// A transport that answers a later poll's second page only after a minute: a walk the
+    /// deadline cuts short halfway.
+    struct Stalls(Arc<FakeTransport>);
+
+    impl gitea_core::http::Transport for Stalls {
+        fn execute(
+            &self,
+            req: gitea_core::http::HttpRequest,
+        ) -> futures::future::BoxFuture<'_, Result<gitea_core::http::Response>> {
+            let stalls = req.url.contains("since=") && req.url.contains("page=2");
+            let answer = self.0.execute(req);
+            Box::pin(async move {
+                if stalls {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                answer.await
+            })
+        }
+    }
+
+    /// Bug this prevents: a later check still walking at the timeout dropping the pages it had
+    /// read and exiting 0, though the threads on the pages it never reached were missed.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_check_cut_short_prints_what_it_read_and_is_still_pending() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", |c| {
+            match c.query_param("since") {
+                None => t::paged(c, &json!([thread(1, T1)]).to_string()),
+                // The walk asks for the next page, which stalls.
+                Some(_) => t::paged(c, &json!([thread(3, T2), thread(2, T2)]).to_string()),
+            }
+        }));
+        let client = gitea_core::http::Client::builder(t::BASE, gitea_core::http::Auth::token("t"))
+            .transport(Arc::new(Stalls(fake)))
+            .retry(gitea_core::http::RetryPolicy::none())
+            .probe_404(false)
+            .build()
+            .expect("a client");
+        let globals = GlobalOpts::default();
+        let table = FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD);
+        let (mut emit, buf) = t::buffered(&globals, table, &Term::piped());
+        let started = Instant::now();
+        let result = watch(&mut emit, &globals, &Api::new(client), &args("8")).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(8), "cut at the deadline");
+        let out = buf.text();
+        let ids: Vec<&str> = out.lines().filter_map(|l| l.split('\t').next()).collect();
+        assert_eq!(ids, ["1", "2", "3"], "what the cut check read is printed: {out}");
+        let e = result.expect_err("threads on the pages never reached were missed");
+        assert_eq!(e.exit_code(), 8, "{e}");
+        let ErrorKind::StillPending { resume, .. } = e.kind() else { panic!("{e:?}") };
+        // From where the cut check began, so nothing it never reached is skipped.
+        assert_eq!(
+            resume.to_string(),
+            "gea notification watch --since 2026-01-01T09:59:59Z -i 5s --timeout 16s"
+        );
     }
 
     /// Bug this prevents: a watch with `--until` (fixed at start) matching nothing that arrives,
