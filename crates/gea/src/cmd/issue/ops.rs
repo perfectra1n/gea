@@ -12,8 +12,6 @@
 //!   body.** `PUT /issues/{i}/labels` replaces the whole set, so an edit that used it would
 //!   silently discard a label somebody else added between the read and the write.
 
-use std::io::Write as _;
-
 use futures::TryStreamExt;
 use gitea_client::fields;
 use gitea_client::query::{
@@ -39,15 +37,25 @@ use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::interact::Needed;
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
-use crate::cmd::support::{self, Compare, SetEdit, usage};
+use crate::cmd::support::targets::Plan;
+use crate::cmd::support::{self, Compare, SetEdit};
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The field table depends on what the verb answers with, and `--json` discovery has to be
     // able to answer before anything is built. `comment` produces a Comment; everything that
     // produces output at all produces an Issue.
-    let table = match &args.cmd {
+    let table = match &args.command {
         Cmd::Comment(_) => fields::FIELDS_COMMENT,
-        _ => fields::FIELDS_ISSUE,
+        Cmd::Create(_)
+        | Cmd::List(_)
+        | Cmd::View(_)
+        | Cmd::Close(_)
+        | Cmd::Reopen(_)
+        | Cmd::Edit(_)
+        | Cmd::Delete(_)
+        | Cmd::Pin(_)
+        | Cmd::Unpin(_)
+        | Cmd::Depends(_) => fields::FIELDS_ISSUE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());
@@ -56,7 +64,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
-        match &args.cmd {
+        match &args.command {
             Cmd::Create(a) => create(cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
@@ -95,52 +103,57 @@ struct Draft {
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
-        let prefill: Vec<(&str, &str)> =
-            [("title", a.title.as_deref()), ("body", a.body.as_deref())]
-                .into_iter()
-                .filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| (k, v)))
-                .collect();
-        let url = cx.web.clone().repo(cx.repo()?)?.path("issues/new").query(&prefill);
-        return cx.interact.open(&url);
+        return open_new_issue_page(cx, a);
     }
-
-    let mut draft = Draft {
-        labels: a.label.clone(),
-        assignees: a.assignee.clone(),
-        milestone: a.milestone.clone(),
-        ..Draft::default()
+    let draft = compose(cx, a).await?;
+    let body = create_option(cx, &draft).await?;
+    let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
+        Ok(i) => i,
+        // A dry run's withheld request is not a failure: there is no draft to rescue.
+        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+        Err(e) => {
+            // Never swallow the server's reason; add the draft path and re-raise.
+            if let Some(path) = save_draft(&draft) {
+                support::warn(&format!(
+                    "the issue was not created; your draft is at {} — retry with `gea issue \
+                     create --recover {}`",
+                    path.display(),
+                    path.display()
+                ));
+            }
+            return Err(e);
+        }
     };
+    emit_issue(cx, &issue, "Created")
+}
 
+/// `--web`: the new-issue page, prefilled with whatever title and body were given.
+fn open_new_issue_page(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
+    let prefill: Vec<(&str, &str)> = [("title", a.title.as_deref()), ("body", a.body.as_deref())]
+        .into_iter()
+        .filter_map(|(k, v)| v.filter(|v| !v.is_empty()).map(|v| (k, v)))
+        .collect();
+    let url = cx.web.clone().repo(cx.repo()?)?.path("issues/new").query(&prefill);
+    cx.interact.open(&url)
+}
+
+/// The draft the flags describe, layered in order: a recovered draft, then a template, then the
+/// body and title flags, then the editor, then a prompt for a title still missing.
+async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Draft> {
     // `--recover` first, so a template and explicit flags can still override the recovered
     // draft rather than being overridden by it.
-    if let Some(path) = &a.recover {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
-        let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-            support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
-        })?;
-        draft = Draft {
-            labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
-            assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
-            milestone: a.milestone.clone().or(saved.milestone),
-            title: saved.title,
-            body: saved.body,
-        };
-    }
+    let mut draft = match &a.recover {
+        Some(path) => recovered(a, path)?,
+        None => Draft {
+            labels: a.label.clone(),
+            assignees: a.assignee.clone(),
+            milestone: a.milestone.clone(),
+            ..Draft::default()
+        },
+    };
 
     if let Some(name) = &a.template {
-        let chosen = pick_template(cx, name).await?;
-        if draft.title.is_empty() {
-            draft.title = chosen.title;
-        }
-        if draft.body.is_empty() {
-            draft.body = chosen.content;
-        }
-        for label in chosen.labels {
-            if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
-                draft.labels.push(label);
-            }
-        }
+        apply_template(&mut draft, pick_template(cx, name).await?);
     }
 
     if let Some(body) = (BodySource {
@@ -167,22 +180,65 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         draft.body = body;
     }
 
-    if draft.title.trim().is_empty() {
-        if !support::may_prompt() {
-            return Err(support::usage(
-                "an issue needs a title; pass --title, or -e/--editor to write one (the first \
-                 line is the title)",
-            ));
-        }
-        draft.title = support::interact::ask(Needed::Flag("--title"), "Title", None)?;
-        if draft.title.trim().is_empty() {
-            return Err(support::usage("an issue needs a title"));
+    ensure_title(&mut draft)?;
+    Ok(draft)
+}
+
+/// The draft saved at `path` by a failed create, with any label, assignee or milestone flag
+/// given now taking precedence over the saved one.
+fn recovered(a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
+    let saved: Draft = serde_json::from_str(&text).map_err(|e| {
+        support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
+    })?;
+    Ok(Draft {
+        labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
+        assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
+        milestone: a.milestone.clone().or(saved.milestone),
+        title: saved.title,
+        body: saved.body,
+    })
+}
+
+/// Fill what the draft lacks from `template`, and add its labels to the draft's.
+fn apply_template(draft: &mut Draft, template: gitea_model::IssueTemplate) {
+    if draft.title.is_empty() {
+        draft.title = template.title;
+    }
+    if draft.body.is_empty() {
+        draft.body = template.content;
+    }
+    for label in template.labels {
+        if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
+            draft.labels.push(label);
         }
     }
+}
 
-    // Named labels and a named milestone are resolved before anything is written, so a typo is
-    // a validation error naming the labels that do exist rather than a half-created issue.
-    //
+/// Refuse a draft with no title, asking for one first where a prompt is allowed.
+fn ensure_title(draft: &mut Draft) -> Result<()> {
+    if !draft.title.trim().is_empty() {
+        return Ok(());
+    }
+    if !support::may_prompt() {
+        return Err(support::usage(
+            "an issue needs a title; pass --title, or -e/--editor to write one (the first line \
+             is the title)",
+        ));
+    }
+    draft.title = support::interact::ask(Needed::Flag("--title"), "Title", None)?;
+    if draft.title.trim().is_empty() {
+        return Err(support::usage("an issue needs a title"));
+    }
+    Ok(())
+}
+
+/// The request body for `draft`, its names resolved to ids.
+///
+/// Named labels and a named milestone are resolved before anything is written, so a typo is a
+/// validation error naming the labels that do exist rather than a half-created issue.
+async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssueOption> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
     // correctness choice: today a bad label name always beats a bad milestone title because the
@@ -206,35 +262,14 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let milestone = resolved.1?;
     let assignees = resolved.2?;
 
-    let mut body = gitea_model::CreateIssueOption {
+    Ok(gitea_model::CreateIssueOption {
         title: draft.title.clone(),
         body: Some(draft.body.clone()),
-        assignees: Some(assignees.clone()),
+        assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
+        milestone: milestone.map(|m| m.get()),
         ..gitea_model::CreateIssueOption::default()
-    };
-    if let Some(m) = &milestone {
-        body.milestone = Some(m.get());
-    }
-
-    let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
-        Ok(i) => i,
-        // A dry run's withheld request is not a failure: there is no draft to rescue.
-        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-        Err(e) => {
-            // Never swallow the server's reason; add the draft path and re-raise.
-            if let Some(path) = save_draft(&draft) {
-                support::warn(&format!(
-                    "the issue was not created; your draft is at {} — retry with `gea issue \
-                     create --recover {}`",
-                    path.display(),
-                    path.display()
-                ));
-            }
-            return Err(e);
-        }
-    };
-    emit_issue(cx, &issue, "Created")
+    })
 }
 
 /// Save a draft as a new private file in the temporary directory, returning where.
@@ -469,35 +504,52 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 // ------------------------------------------------------------------- close, reopen, delete
 
 async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
-    // The comment goes first: closing and *then* failing to explain why is the worse order.
-    if let Some(text) = comment_text {
-        let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
-        cx.api.issue().create_comment(cx.owner()?, cx.name()?, target.number.get(), &body).await?;
-    }
-    let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
-    let issue = shared::patch_issue(cx, target.number, &patch).await?;
-    emit_issue(cx, &issue, "Closed")
+    let plan = numbered(&target.number).await?;
+    plan.run(async |index| {
+        // The comment goes first: closing and *then* failing to explain why is the worse order.
+        if let Some(text) = comment_text {
+            let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
+            cx.api.issue().create_comment(cx.owner()?, cx.name()?, index.get(), &body).await?;
+        }
+        let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
+        let issue = shared::patch_issue(cx, index, &patch).await?;
+        emit_issue(cx, &issue, "Closed")
+    })
+    .await
 }
 
 async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
-    let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
-    let issue = shared::patch_issue(cx, a.number, &patch).await?;
-    emit_issue(cx, &issue, "Reopened")
+    let plan = numbered(&a.number).await?;
+    plan.run(async |index| {
+        let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
+        let issue = shared::patch_issue(cx, index, &patch).await?;
+        emit_issue(cx, &issue, "Reopened")
+    })
+    .await
+}
+
+/// The plan for a state change. An issue number needs no lookup to be acted on: the write is
+/// what finds a missing one, so the request sequence stays one `PATCH` per issue.
+async fn numbered(number: &IssueIndex) -> Result<Plan<IssueIndex>> {
+    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n), |n| *n).await
 }
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let issue = shared::get_issue(cx, a.target.number).await?;
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
-            "Delete issue #{} ({}) from {}",
-            issue.number,
-            issue.title,
-            cx.repo()?
-        )),
-    )?;
-    cx.api.issue().delete(cx.owner()?, cx.name()?, a.target.number.get()).await?;
-    cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
+    let plan = Plan::resolve(
+        std::slice::from_ref(&a.target.number),
+        async |n: &IssueIndex| shared::get_issue(cx, *n).await,
+        |issue| issue.number,
+    )
+    .await?;
+    let repo = cx.repo()?.to_string();
+    plan.confirm(a.yes, |issue| {
+        format!("Delete issue #{} ({}) from {repo}", issue.number, issue.title)
+    })?;
+    plan.run(async |issue| {
+        cx.api.issue().delete(cx.owner()?, cx.name()?, issue.number.get()).await?;
+        cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
+    })
+    .await
 }
 
 // -------------------------------------------------------------------------------- comment
@@ -574,6 +626,48 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 /// `--remove-label` naming a label that is not attached). The notes come back only once the last
 /// write has gone through, so a failed edit never prints a note about a change it did not make.
 async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
+    let assignees = validate_edit(a)?;
+
+    // Read up front when a flag will need it, so a missing issue is reported before stdin or
+    // an editor is consumed; the flags below then take the copy already read.
+    let mut current = Current::of(a.target.number);
+    if a.editor || !assignees.is_empty() {
+        current.get(cx).await?;
+    }
+
+    let mut patch = IssuePatch::default();
+    edit_text(cx, a, &mut current, &mut patch).await?;
+
+    if let Some(title) = &a.milestone {
+        patch.milestone = Some(
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get(),
+        );
+    }
+    if a.remove_milestone {
+        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the
+        // whole reason this body is a sparse patch.
+        patch.milestone = Some(0);
+    }
+
+    if !assignees.is_empty() {
+        patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
+    }
+
+    let notes = edit_labels(cx, a, &mut current).await?;
+
+    let issue = if patch.is_empty() {
+        shared::get_issue(cx, a.target.number).await?
+    } else {
+        shared::patch_issue(cx, a.target.number, &patch).await?
+    };
+    Ok((issue, notes))
+}
+
+/// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
+/// answer its assignee edit.
+fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
@@ -593,12 +687,16 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
              --remove-milestone",
         ));
     }
+    Ok(assignees)
+}
 
-    let needs_current = a.editor || !assignees.is_empty();
-    let current =
-        if needs_current { Some(shared::get_issue(cx, a.target.number).await?) } else { None };
-
-    let mut patch = IssuePatch::default();
+/// The title and body `edit` sends: from the flags, then from the editor seeded with them.
+async fn edit_text(
+    cx: &mut Cx,
+    a: &EditArgs,
+    current: &mut Current,
+    patch: &mut IssuePatch,
+) -> Result<()> {
     if let Some(title) = &a.title {
         patch.title = Some(title.clone());
     }
@@ -611,7 +709,7 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         patch.body = Some(body);
     }
     if a.editor {
-        let issue = current.as_ref().expect("needs_current covers --editor");
+        let issue = current.get(cx).await?;
         let seed = support::editor_seed(
             patch.title.as_deref().unwrap_or(&issue.title),
             patch.body.as_deref().unwrap_or(&issue.body),
@@ -622,62 +720,71 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
         patch.title = Some(title);
         patch.body = Some(body);
     }
+    Ok(())
+}
 
-    if let Some(title) = &a.milestone {
-        patch.milestone = Some(
-            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
-                .await?
-                .get(),
-        );
+/// The whole assignee set after `assignees` is applied to the issue's current one.
+///
+/// Assignees are a replace-only field on the API, so "add one" has to read first. This is the
+/// one place `edit` is racy, and it is racy because the endpoint offers nothing better.
+async fn edited_assignees(
+    cx: &Cx,
+    assignees: &SetEdit<'_, UserArg>,
+    current: &mut Current,
+) -> Result<Vec<String>> {
+    let issue = current.get(cx).await?;
+    let add = resolve_users(&cx.api, assignees.add).await?;
+    let remove = resolve_users(&cx.api, assignees.remove).await?;
+    // Again once `@me` is a login, since `@me` and your own login are one assignee.
+    let resolved = SetEdit::new(&add, &remove);
+    resolved.validate("assignee", Compare::IgnoreCase)?;
+    let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
+    Ok(resolved.apply(who, Compare::IgnoreCase))
+}
+
+/// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
+/// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
+/// resolved before the first write, so a typo in the second name changes nothing. Answers the
+/// notes about the edit, for the caller to print once its last write has gone through.
+async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Vec<String>> {
+    let labels = SetEdit::new(&a.add_label, &a.remove_label);
+    if labels.is_empty() {
+        return Ok(Vec::new());
     }
-    if a.remove_milestone {
-        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the
-        // whole reason this body is a sparse patch.
-        patch.milestone = Some(0);
+    let attached = current.get(cx).await?.labels.clone();
+    let (change, notes) =
+        support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+    if !change.add.is_empty() {
+        shared::add_labels(cx, a.target.number, &change.add).await?;
+    }
+    for id in change.remove {
+        cx.api
+            .issue()
+            .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
+            .await?;
+    }
+    Ok(notes)
+}
+
+/// The issue as the server has it now, read at most once and only when a flag needs it.
+struct Current {
+    number: IssueIndex,
+    issue: Option<Issue>,
+}
+
+impl Current {
+    fn of(number: IssueIndex) -> Self {
+        Self { number, issue: None }
     }
 
-    // Assignees are a replace-only field on the API, so "add one" has to read first. This is
-    // the one place `edit` is racy, and it is racy because the endpoint offers nothing better.
-    if !assignees.is_empty() {
-        let issue = current.as_ref().expect("needs_current covers assignee flags");
-        let add = resolve_users(&cx.api, assignees.add).await?;
-        let remove = resolve_users(&cx.api, assignees.remove).await?;
-        // Again once `@me` is a login, since `@me` and your own login are one assignee.
-        let resolved = SetEdit::new(&add, &remove);
-        resolved.validate("assignee", Compare::IgnoreCase)?;
-        let who = issue.assignees.iter().map(|u| u.login.clone()).collect();
-        patch.assignees = Some(resolved.apply(who, Compare::IgnoreCase));
-    }
-
-    // Labels go through the label endpoints. `PUT /labels` would replace the set, which is
-    // exactly the silent data loss `--add-label` exists to avoid. Every name is resolved before
-    // the first write, so a typo in the second name changes nothing.
-    let mut notes = Vec::new();
-    if !labels.is_empty() {
-        let attached = match &current {
-            Some(issue) => issue.labels.clone(),
-            None => shared::get_issue(cx, a.target.number).await?.labels,
+    /// The issue, read on the first call and remembered for the rest.
+    async fn get(&mut self, cx: &Cx) -> Result<&Issue> {
+        let issue = match self.issue.take() {
+            Some(issue) => issue,
+            None => shared::get_issue(cx, self.number).await?,
         };
-        let (change, label_notes) =
-            support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
-        notes = label_notes;
-        if !change.add.is_empty() {
-            shared::add_labels(cx, a.target.number, &change.add).await?;
-        }
-        for id in change.remove {
-            cx.api
-                .issue()
-                .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
-                .await?;
-        }
+        Ok(self.issue.insert(issue))
     }
-
-    let issue = if patch.is_empty() {
-        shared::get_issue(cx, a.target.number).await?
-    } else {
-        shared::patch_issue(cx, a.target.number, &patch).await?
-    };
-    Ok((issue, notes))
 }
 
 // ------------------------------------------------------------------------------ pin, unpin
@@ -858,20 +965,6 @@ fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
     cx.emit.one_text(issue, |_| {
         format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
     })
-}
-
-/// `ErrorKind` for a wrong-kind index, kept here so the wording is identical wherever it is
-/// raised.
-#[allow(dead_code, reason = "used by tests and by future verbs that reject a pull request")]
-fn not_an_issue(index: IssueIndex) -> Error {
-    usage(format!("#{index} is a pull request, not an issue; use `gea pr` for it"))
-}
-
-/// Write a line to stderr. Used for progress, never for results.
-#[allow(dead_code, reason = "kept beside `note` so both spellings live in one place")]
-fn progress(message: &str) {
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "{message}");
 }
 
 #[cfg(test)]
@@ -1387,6 +1480,43 @@ mod tests {
         view(&mut machine, &args()).await.unwrap();
         assert_eq!(fake.call_count(), 1, "--json must not pay for comments: {:?}", fake.calls());
         assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/gea/issues/42");
+    }
+
+    /// `--jq` is a filter over the whole document, never a field selection: only `--json FIELDS`
+    /// is checked against the field table. jq's object shorthand (`{dependency, number}`) names
+    /// keys of the document, `dependency` among them though no field table lists it.
+    #[test]
+    fn jq_object_shorthand_is_a_filter_not_a_field_selection() {
+        let routes = || {
+            let fake = testing::on_fn(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/issues/42/dependencies",
+                |c| testing::paged(c, r#"[{"number":7}]"#),
+            );
+            Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/42/blocks", |c| {
+                testing::paged(c, r#"[{"number":9}]"#)
+            }))
+        };
+        let both = r#"[{"dependency":"blocked_by","number":7},{"dependency":"blocks","number":9}]"#;
+        for (jq, want) in [
+            ("map({dependency, number})", both),
+            ("map({dependency: .dependency, number})", both),
+            (r#"map({"dependency", number})"#, both),
+            ("map({a: .number})", r#"[{"a":7},{"a":9}]"#),
+            (r#""number" as $k | map({$k})"#, r#"[{"k":"number"},{"k":"number"}]"#),
+        ] {
+            let argv = ["issue", "depends", "list", "42", "--jq", jq];
+            let (result, out) = testing::run_captured(&argv, routes(), testing::checkout);
+            assert!(result.is_ok(), "{jq}: {result:?}");
+            assert_eq!(out.trim_end(), want, "{jq}");
+        }
+        // A jq syntax error is still a usage error, before any request.
+        let fake = routes();
+        let argv = ["issue", "depends", "list", "42", "--jq", "map({dependency"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
     }
 
     /// Bug this prevents: `--blocked-by` and `--blocks` being wired to each other's endpoint.

@@ -36,6 +36,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,7 @@ use serde::de::DeserializeOwned;
 
 use crate::capabilities::{self, Capabilities};
 use crate::error::classify::{self, ClassifyCtx, RepoProbe};
-use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource};
+use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource, usage};
 
 /// The HTTP method type, re-exported.
 ///
@@ -300,7 +301,7 @@ impl Request {
         let bytes = serde_json::to_vec(body).map_err(|e| {
             // A model that cannot serialise is our bug, not the user's, so say so plainly
             // instead of dressing it up as a server or usage problem.
-            Error::new(ErrorKind::Usage(format!("could not serialise the request body: {e}")))
+            usage(format!("could not serialise the request body: {e}"))
         })?;
         self.body = Body::Json(bytes);
         Ok(self)
@@ -386,6 +387,7 @@ impl Paging {
 // -------------------------------------------------------------------------------- the client
 
 type WaitSink = Arc<dyn Fn(&WaitNotice) + Send + Sync>;
+type WarningSink = Arc<dyn Fn(&Error) + Send + Sync>;
 
 struct Inner {
     /// `https://host[/subpath]/api/v1`, no trailing slash.
@@ -407,6 +409,9 @@ struct Inner {
     /// See [`Client::capabilities`] for the deadlock that conflating the two would cause.
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
+    on_warning: Option<WarningSink>,
+    /// Whether the `http` → `https` upgrade warning has been given; it is given once.
+    upgrade_warned: AtomicBool,
 }
 
 /// The API client. Cheap to clone (one `Arc`), which the paginated streams rely on.
@@ -436,6 +441,7 @@ pub struct ClientBuilder {
     login: Option<String>,
     probe_404: bool,
     on_wait: Option<WaitSink>,
+    on_warning: Option<WarningSink>,
     tls: TlsPolicy,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
@@ -461,6 +467,7 @@ impl Client {
             login: None,
             probe_404: true,
             on_wait: None,
+            on_warning: None,
             tls: TlsPolicy::Verify,
             dry_run: None,
         }
@@ -679,6 +686,8 @@ impl Client {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
+                on_warning: self.inner.on_warning.clone(),
+                upgrade_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -821,9 +830,14 @@ impl Client {
             let http = self.prepare(req, url)?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
+            let sent =
+                (http.headers.contains_key(http::header::AUTHORIZATION)).then(|| http.url.clone());
 
             match self.inner.transport.execute(http).await {
                 Ok(resp) => {
+                    if let Some(sent) = &sent {
+                        self.note_upgrade(sent, &resp);
+                    }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
                     let decision = self.inner.retry.on_status(
@@ -864,6 +878,41 @@ impl Client {
         }
     }
 
+    /// Warn, once per client, when a request that carried a credential to `sent`, an `http://`
+    /// URL, was answered from `https://` on the same host. The credential crossed plain http
+    /// before the redirect. And when the upgrade left the instance, as the transport judges it
+    /// ([`InstanceScope`]: another port once each scheme's default is filled in, such as 80 to
+    /// 443, or a path outside the base), the redirected request went without the credential and
+    /// was answered as if none had been sent; within it, it kept the credential. Saving the
+    /// instance as `https://` sends every request there directly.
+    fn note_upgrade(&self, sent: &str, resp: &Response) {
+        let (Some(sink), Some(landed)) = (&self.inner.on_warning, resp.redirected_to.as_deref())
+        else {
+            return;
+        };
+        let (Ok(from), Ok(to)) = (url::Url::parse(sent), url::Url::parse(landed)) else {
+            return;
+        };
+        if from.scheme() != "http" || to.scheme() != "https" || from.host_str() != to.host_str() {
+            return;
+        }
+        if self.inner.upgrade_warned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Ok(base) = base_url(&self.inner.web_base) else {
+            return;
+        };
+        let dropped = !InstanceScope::new(base.clone()).holds(&to);
+        let subpath = base.path().trim_end_matches('/').to_owned();
+        let (from, to) = (from.origin().ascii_serialization(), to.origin().ascii_serialization());
+        let problem = format!(
+            "{from} redirects to {to}: the credential went over plain http before the redirect{}",
+            if dropped { ", and the redirected request went without it" } else { "" }
+        );
+        let fix = crate::error::WarningFix::SaveAsHttps { host: format!("{to}{subpath}") };
+        sink(&Error::new(ErrorKind::Warning { problem, fix }));
+    }
+
     /// Announce a wait that a user would otherwise experience as a hang, then sleep.
     async fn wait(&self, attempt: u32, after: Duration, reason: retry::RetryReason) {
         if after >= retry::NOTIFY_THRESHOLD
@@ -890,9 +939,8 @@ impl Client {
         let extra_query = self.inner.creds.apply(&mut headers)?;
 
         for (name, value) in &req.extra_headers {
-            let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                Error::new(ErrorKind::Usage(format!("{name:?} is not a valid header name")))
-            })?;
+            let name = http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| usage(format!("{name:?} is not a valid header name")))?;
             headers.insert(name, http::HeaderValue::from_str(value)?);
         }
 
@@ -1090,34 +1138,39 @@ impl Client {
         }
         // The search endpoints wrap their results: `{"ok": true, "data": [...]}`. Unwrapping
         // here rather than at 20 call sites keeps `items()` usable for them.
-        let value: serde_json::Value = self.decode(req, bytes)?;
-        if value.get("data").is_some_and(serde_json::Value::is_null) {
-            return Ok(Vec::new());
+        let mut value: serde_json::Value = self.decode(req, bytes)?;
+        match value.get_mut("data").map(serde_json::Value::take) {
+            Some(serde_json::Value::Null) => Ok(Vec::new()),
+            Some(serde_json::Value::Array(items)) => self.decode_data_items(req, items, bytes),
+            // Absent, or not a list: neither a page nor a wrapper around one.
+            _ => Err(Error::new(ErrorKind::Decode {
+                pointer: "/".to_owned(),
+                expected: "a JSON array of items".to_owned(),
+                body_excerpt: excerpt(bytes),
+            })
+            .with_ctx(self.ctx(req, None))),
         }
-        if let Some(items) = value.get("data").and_then(|d| d.as_array()) {
-            let mut out = Vec::with_capacity(items.len());
-            if items.iter().any(serde_json::Value::is_null) {
-                crate::error::compat::note_null_rows(&format!("{} {}", req.method, req.path));
-            }
-            for (i, item) in items.iter().enumerate().filter(|(_, v)| !v.is_null()) {
-                let v: T = serde_path_to_error::deserialize(item.clone()).map_err(|e| {
-                    self.decode_error(
-                        req,
-                        &format!("/data/{i}{}", json_pointer(e.path())),
-                        &e,
-                        bytes,
-                    )
-                })?;
-                out.push(v);
-            }
-            return Ok(out);
+    }
+
+    /// The rows of a search endpoint's `data` array, each decoded in place, nulls dropped and
+    /// noted. See [`Client::decode_items`].
+    fn decode_data_items<T: DeserializeOwned>(
+        &self,
+        req: &Request,
+        items: Vec<serde_json::Value>,
+        bytes: &[u8],
+    ) -> Result<Vec<T>> {
+        let mut out = Vec::with_capacity(items.len());
+        if items.iter().any(serde_json::Value::is_null) {
+            crate::error::compat::note_null_rows(&format!("{} {}", req.method, req.path));
         }
-        Err(Error::new(ErrorKind::Decode {
-            pointer: "/".to_owned(),
-            expected: "a JSON array of items".to_owned(),
-            body_excerpt: excerpt(bytes),
-        })
-        .with_ctx(self.ctx(req, None)))
+        for (i, item) in items.into_iter().enumerate().filter(|(_, v)| !v.is_null()) {
+            let v: T = serde_path_to_error::deserialize(item).map_err(|e| {
+                self.decode_error(req, &format!("/data/{i}{}", json_pointer(e.path())), &e, bytes)
+            })?;
+            out.push(v);
+        }
+        Ok(out)
     }
 
     /// `rows` without its `None`s, recording that there were any. See [`Client::decode_items`].
@@ -1206,6 +1259,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Called with a warning the client gives while it carries on: an [`ErrorKind::Warning`]
+    /// naming its own fix, such as an instance saved as `http://` that redirects to
+    /// `https://`. The binary prints it as a warning; the SDK's other users can ignore it.
+    pub fn on_warning<F: Fn(&Error) + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_warning = Some(Arc::new(f));
+        self
+    }
+
     /// Send reads, and withhold every write into `log` instead of sending it.
     ///
     /// Wraps whichever transport [`ClientBuilder::build`] ends up with — the default one or one
@@ -1245,6 +1306,8 @@ impl ClientBuilder {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
+                on_warning: self.on_warning,
+                upgrade_warned: AtomicBool::new(false),
             }),
         })
     }
@@ -1298,7 +1361,7 @@ fn base_url(base: &str) -> Result<url::Url> {
 fn normalize_base(base: &str) -> Result<(String, String)> {
     let trimmed = base.trim();
     if trimmed.is_empty() {
-        return Err(Error::new(ErrorKind::Usage("the host URL is empty".to_owned())));
+        return Err(usage("the host URL is empty"));
     }
     // No scheme: assume https. Plain http on a non-loopback host is a downgrade nobody asked
     // for, so it is never inferred — an http instance must be spelled out.
@@ -1312,7 +1375,7 @@ fn normalize_base(base: &str) -> Result<(String, String)> {
     // typed is refused, rather than sent to whatever host the standard makes of it.
     if let Err(why) = crate::types::TypedUrl::parse_site(&with_scheme) {
         let shown = redact::typed(base);
-        return Err(Error::new(ErrorKind::Usage(format!("{shown:?} is not a usable host: {why}"))));
+        return Err(usage(format!("{shown:?} is not a usable host: {why}")));
     }
     let web = with_scheme
         .trim_end_matches('/')
@@ -1376,7 +1439,7 @@ async fn collect(mut body: ByteStream) -> Result<Bytes> {
 /// must still not panic in a library.
 impl From<http::header::InvalidHeaderValue> for Error {
     fn from(e: http::header::InvalidHeaderValue) -> Self {
-        Error::new(ErrorKind::Usage(format!("invalid header value: {e}")))
+        usage(format!("invalid header value: {e}"))
     }
 }
 
@@ -1739,6 +1802,49 @@ mod tests {
         );
     }
 
+    /// The search endpoints' `{"ok": true, "data": [...]}` wrapper: rows decode as if the array
+    /// were the body, a null row is dropped and reported, and a bad row's pointer names its place
+    /// inside `data`.
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the guard serialises the process-global note store across the request"
+    )]
+    #[tokio::test]
+    async fn a_wrapped_data_page_decodes_its_rows_and_points_into_data() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Item {
+            id: i64,
+        }
+        let _serial = crate::error::compat::test_guard();
+        crate::error::compat::forget();
+        let ok = client(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/repos/search",
+            Canned::json(200, r#"{"ok":true,"data":[{"id":1},null,{"id":3}]}"#),
+        ));
+        let (items, _) = ok.page::<Item>(Request::get("/repos/search")).await.expect("a page");
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 3]);
+        assert!(
+            crate::error::compat::drain().iter().any(|n| matches!(
+                n,
+                crate::error::compat::Note::NullRows { request } if request.contains("/repos/search")
+            )),
+            "the dropped row must be reported"
+        );
+
+        let bad = client(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/repos/search",
+            Canned::json(200, r#"{"ok":true,"data":[{"id":1},null,{"id":"x"}]}"#),
+        ));
+        let e = bad.page::<Item>(Request::get("/repos/search")).await.unwrap_err();
+        let ErrorKind::Decode { pointer, .. } = e.kind() else {
+            panic!("expected Decode, got {:?}", e.kind());
+        };
+        assert_eq!(pointer, "/data/2/id");
+        crate::error::compat::forget();
+    }
+
     /// A body that is neither an array, a `null`, nor a `data` wrapper is still a decode error —
     /// the null case must not have widened into "anything goes".
     #[tokio::test]
@@ -1944,6 +2050,93 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------ web_bytes
+
+    /// Bug this prevents: an instance saved as `http://` that redirects to `https://` costing a
+    /// request its credential without a word. The token went over plain http before the
+    /// redirect, and the redirected request went without it when the upgrade left the instance:
+    /// a port change (80 to 443) or a path outside its base. The warning says which, once per
+    /// client, with the fix, and never for an anonymous request.
+    #[tokio::test]
+    async fn an_authenticated_request_upgraded_to_https_warns_once() {
+        let warned = |base: &str, auth: Auth, landed: &str| {
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let sink = Arc::clone(&seen);
+            let t = FakeTransport::new()
+                .fallback(Canned::json(200, "{}").with_redirect_to(landed.to_owned()));
+            let c = Client::builder(base, auth)
+                .transport(Arc::new(t))
+                .on_warning(move |e: &Error| {
+                    let text = crate::error::render::render(e, crate::error::render::Color::Never);
+                    sink.lock().unwrap().push(text);
+                })
+                .build()
+                .unwrap();
+            (c, seen)
+        };
+
+        let (c, seen) = warned(
+            "http://git.example.org",
+            Auth::token("tok"),
+            "https://git.example.org/api/v1/user",
+        );
+        c.value(Request::get("/user")).await.unwrap();
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "once per client: {seen:?}");
+        assert!(
+            seen[0].contains("http://git.example.org redirects to https://git.example.org"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains("went without it"), "{}", seen[0]);
+        assert!(
+            seen[0].lines().any(|l| l.trim() == "gea auth login --host https://git.example.org"),
+            "{}",
+            seen[0]
+        );
+
+        // Same port: the upgrade stays on the instance, so the redirected request kept the
+        // credential, which still crossed plain http first; a subpath install is named with
+        // its subpath.
+        let (c, seen) = warned(
+            "http://h.example:3000/gitea",
+            Auth::token("tok"),
+            "https://h.example:3000/gitea/api/v1/user",
+        );
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("went over plain http"), "{}", seen[0]);
+        assert!(!seen[0].contains("went without it"), "{}", seen[0]);
+        assert!(
+            seen[0]
+                .lines()
+                .any(|l| l.trim() == "gea auth login --host https://h.example:3000/gitea"),
+            "{}",
+            seen[0]
+        );
+
+        // Same port but out of the subpath: off the instance, so without the credential.
+        let (c, seen) = warned(
+            "http://h.example:3000/gitea",
+            Auth::token("tok"),
+            "https://h.example:3000/other-app/api/v1/user",
+        );
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0].contains("went without it"), "{}", seen[0]);
+
+        // Nothing to warn about: no credential, or no upgrade.
+        for (base, auth, landed) in [
+            ("http://git.example.org", Auth::None, "https://git.example.org/api/v1/user"),
+            ("https://git.example.org", Auth::token("t"), "https://git.example.org/api/v1/u2"),
+            ("http://git.example.org", Auth::token("t"), "https://other.example/api/v1/user"),
+        ] {
+            let (c, seen) = warned(base, auth, landed);
+            c.value(Request::get("/user")).await.unwrap();
+            assert!(seen.lock().unwrap().is_empty(), "{base} -> {landed}");
+        }
+    }
 
     /// Bug this prevents: `--sudo` under the query style dropped from every request sent to a
     /// URL rather than built from parts — a release asset on the web root, a `Link` page — so

@@ -20,6 +20,7 @@ use crate::cmd::issue::shared::{self, Cx, MilestonePatch};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -27,7 +28,7 @@ use crate::runtime::Runtime;
 #[command(long_about = LONG_ABOUT)]
 pub struct Args {
     #[command(subcommand)]
-    pub cmd: Cmd,
+    pub command: Cmd,
 }
 
 const LONG_ABOUT: &str = "\
@@ -140,9 +141,14 @@ pub struct IssuesArgs {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `issues` answers with issues; everything else with milestones. The table has to be right
     // before the first request, because bare `--json` is answered without one.
-    let table = match &args.cmd {
+    let table = match &args.command {
         Cmd::Issues(_) => gitea_client::fields::FIELDS_ISSUE,
-        _ => gitea_client::fields::FIELDS_MILESTONE,
+        Cmd::List(_)
+        | Cmd::Create(_)
+        | Cmd::Edit(_)
+        | Cmd::Close(_)
+        | Cmd::Reopen(_)
+        | Cmd::Delete(_) => gitea_client::fields::FIELDS_MILESTONE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());
@@ -151,7 +157,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
-        match &args.cmd {
+        match &args.command {
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::Create(a) => create(cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
@@ -251,32 +257,45 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 }
 
 async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> {
-    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.title).await?;
+    let plan = titled(cx, &a.title).await?;
     // A sparse patch: `EditMilestoneOption` would also send `description:""`, erasing it, and
     // `title:""`, which Gitea rejects outright.
     let patch = MilestonePatch { state: Some(state), ..MilestonePatch::default() };
-    let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
     let verb = match state {
         OpenClosed::Closed => "Closed",
         OpenClosed::Open => "Reopened",
     };
-    emit(cx, &milestone, verb)
+    plan.run(async |existing| {
+        let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
+        emit(cx, &milestone, verb)
+    })
+    .await
 }
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
-    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
-    support::confirm(
-        a.yes,
-        support::Action::Fragment(&format!(
-            "Delete milestone {:?} from {} ({} open, {} closed issue(s) lose it)",
-            existing.title,
-            cx.repo()?,
-            existing.open_issues,
-            existing.closed_issues
-        )),
-    )?;
-    cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
-    cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
+    let plan = titled(cx, &a.target.title).await?;
+    let repo = cx.repo()?.to_string();
+    plan.confirm(a.yes, |existing| {
+        format!(
+            "Delete milestone {:?} from {repo} ({} open, {} closed issue(s) lose it)",
+            existing.title, existing.open_issues, existing.closed_issues
+        )
+    })?;
+    plan.run(async |existing| {
+        cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
+        cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
+    })
+    .await
+}
+
+/// Every milestone named, looked up by title before any is changed.
+async fn titled(cx: &Cx, title: &str) -> Result<Plan<Milestone>> {
+    Plan::resolve(
+        &[title],
+        async |title: &&str| support::resolve::milestone(&cx.api, cx.repo()?, title).await,
+        |milestone| milestone.id,
+    )
+    .await
 }
 
 // -------------------------------------------------------------------------------- issues

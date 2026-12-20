@@ -36,7 +36,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::error::{Error, ErrorKind, Result, local_failure};
+use crate::error::{Result, local_failure, usage};
 use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
@@ -234,9 +234,8 @@ impl WebClient {
     ///
     /// A usage error for a path that leaves the web root once normalised.
     pub fn url_for(&self, path: &str) -> Result<String> {
-        let base = url::Url::parse(&self.web_base).map_err(|e| {
-            Error::new(ErrorKind::Usage(format!("{} is not a usable host: {e}", self.web_base)))
-        })?;
+        let base = url::Url::parse(&self.web_base)
+            .map_err(|e| usage(format!("{} is not a usable host: {e}", self.web_base)))?;
         let joined = format!("{}/{}", self.web_base, path.trim_start_matches('/'));
         Ok(crate::http::confine(&joined, &base)?.into())
     }
@@ -269,10 +268,7 @@ impl WebClient {
                 .collect::<Vec<_>>()
                 .join("; ");
             let mut v = HeaderValue::from_str(&joined).map_err(|_| {
-                Error::new(ErrorKind::Usage(
-                    "the stored web session contains characters that cannot be sent as a cookie"
-                        .to_owned(),
-                ))
+                usage("the stored web session contains characters that cannot be sent as a cookie")
             })?;
             // So `--debug` and any panic print `Cookie: <redacted>` rather than the session.
             v.set_sensitive(true);

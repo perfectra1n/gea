@@ -39,7 +39,6 @@ pub mod scope;
 pub mod user;
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
 use gitea_core::error::Result;
 
 use crate::cmd::support::{Emit, FieldTable, Prepared};
@@ -123,7 +122,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         // Deliberately never `rt.repo(globals)`: administering an instance is not something you
         // do from inside one of its clones.
         let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+        let api = crate::cmd::support::api(&rt);
         let host = rt.client().host().to_owned();
         let settings = rt.client().settings_url();
         let mut emit = emit.bind(rt.term());
@@ -172,7 +171,7 @@ mod tests {
     fn reads_ask_for_read_admin_and_writes_for_write_admin() {
         let list = Cmd::Cron(cron::Cmd::List);
         assert_eq!(list.scope(), "read:admin");
-        let run = Cmd::Cron(cron::Cmd::Run(cron::Run {
+        let run = Cmd::Cron(cron::Cmd::Run(cron::RunArgs {
             task: "update_mirrors".into(),
             yes: crate::args::YesArg { yes: true },
         }));

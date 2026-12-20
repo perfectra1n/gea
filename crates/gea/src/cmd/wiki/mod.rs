@@ -10,8 +10,8 @@
 //! # The three things that make this more than `gea raw`
 //!
 //! 1. **Content is base64.** `WikiPage.content_base64` says so; `sidebar` and `footer` are
-//!    encoded too and the specification does *not* say so. See [`b64`], whose decoder is lenient
-//!    for exactly that reason.
+//!    encoded too and the specification does *not* say so. They are read with
+//!    [`base64::decode_lossy`], which is lenient for exactly that reason.
 //! 2. **A partial edit must not blank the page.** `PATCH …/wiki/page/{name}` takes a whole
 //!    `CreateWikiPageOptions`, so renaming a page with `--title` and no body would send an empty
 //!    `content_base64` and commit an empty page. [`edit`] reads the page first and resends its
@@ -20,13 +20,13 @@
 //! 3. **Markdown is for reading.** On a terminal the page is rendered ([`markdown`]); piped, it
 //!    is the raw bytes that were committed, so `gea wiki view Home > Home.md` produces the file.
 
-pub(crate) mod b64;
 pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, Result};
+use gitea_core::http::base64;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::sha::abbreviate;
 use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
@@ -222,7 +222,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
-        let api = Api::new(rt.client().clone());
+        let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
         let emit = &mut emit;
@@ -299,7 +299,7 @@ async fn view(
         (_, true) => ("footer", page.footer.as_str()),
         _ => ("page", page.content_base64.as_str()),
     };
-    let content = b64::decode(raw);
+    let content = base64::decode_lossy(raw);
     if content.trim().is_empty() {
         return emit.empty(&format!("{} has no {what} content", page.title));
     }
@@ -374,7 +374,7 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
         let _ = writeln!(o, "url        {}", support::render::dash(&page.html_url));
         // The decoded length, not the base64 one: `content_base64.len()` is a third larger and
         // would not match what `gea wiki view Home | wc -c` reports.
-        let _ = writeln!(o, "bytes      {}", b64::decode(&page.content_base64).len());
+        let _ = writeln!(o, "bytes      {}", base64::decode_lossy(&page.content_base64).len());
     } else {
         let _ = writeln!(o, "{}\t{}\t{}\t{}", page.title, page.commit_count, sha, page.html_url);
     }
@@ -417,7 +417,7 @@ async fn create(
     };
 
     let body = CreateWikiPageOptions {
-        content_base64: Some(b64::encode(&content)),
+        content_base64: Some(base64::encode(&content)),
         message: Some(args.message.clone().unwrap_or_else(|| format!("Create {title}"))),
         title: Some(title.clone()),
     };
@@ -445,18 +445,17 @@ async fn edit(
     // Read before writing, always. `PATCH …/wiki/page/{name}` replaces the whole page, so a
     // rename with no body would commit an empty one — and `-e` needs the current text to edit.
     let current = fetch(api, slug, &args.page).await?;
-    let existing = b64::decode(&current.content_base64);
+    let existing = base64::decode_lossy(&current.content_base64);
     let content = args.body.read(rt, &existing, support::Ext::Markdown)?.unwrap_or(existing);
+    let title = args.title.as_deref().unwrap_or(&current.title);
 
     let body = CreateWikiPageOptions {
-        content_base64: Some(b64::encode(&content)),
-        message: Some(args.message.clone().unwrap_or_else(|| {
-            format!("Update {}", args.title.as_deref().unwrap_or(&current.title))
-        })),
+        content_base64: Some(base64::encode(&content)),
+        message: Some(args.message.clone().unwrap_or_else(|| format!("Update {title}"))),
         // Never omitted, though the spec marks it optional: an absent title renamed the page to
         // `unnamed` on Gitea 1.27, and Gitea 28 rejects it with `422 [Title]: Required`. Not
         // renaming means resending the title the page already has.
-        title: Some(args.title.clone().unwrap_or_else(|| current.title.clone())),
+        title: Some(title.to_owned()),
     };
     let page = api
         .repo()
@@ -644,7 +643,7 @@ mod tests {
     fn page_json(title: &str, markdown: &str) -> String {
         serde_json::json!({
             "title": title,
-            "content_base64": b64::encode(markdown),
+            "content_base64": base64::encode(markdown),
             "commit_count": 3,
             "html_url": format!("https://git.example.org/them/proj/wiki/{title}"),
             "sub_url": title,
@@ -688,10 +687,10 @@ mod tests {
         let slug = RepoSlug::new("them", "proj");
 
         let current = fetch(&api, &slug, "Home").await.unwrap();
-        let existing = b64::decode(&current.content_base64);
+        let existing = base64::decode_lossy(&current.content_base64);
         assert_eq!(existing, markdown, "the fixture must round-trip through base64");
         let body = CreateWikiPageOptions {
-            content_base64: Some(b64::encode(&existing)),
+            content_base64: Some(base64::encode(&existing)),
             message: Some("Update Home".to_owned()),
             title: Some("Start Here".to_owned()),
         };
@@ -703,7 +702,7 @@ mod tests {
             serde_json::from_slice(call.body.as_ref().expect("a JSON body")).unwrap();
         assert_eq!(sent["title"], "Start Here");
         assert_ne!(sent["content_base64"], "", "an empty body would commit a blank page");
-        assert_eq!(b64::decode(sent["content_base64"].as_str().unwrap()), markdown);
+        assert_eq!(base64::decode_lossy(sent["content_base64"].as_str().unwrap()), markdown);
     }
 
     /// Bug this prevents: addressing a page by its display title, so `Release Process` 404s.
@@ -873,7 +872,7 @@ mod output_contract {
     fn page() -> String {
         serde_json::json!({
             "title": "Home",
-            "content_base64": super::b64::encode("# Wiki\n\n- one\n"),
+            "content_base64": gitea_core::http::base64::encode("# Wiki\n\n- one\n"),
             "commit_count": 3,
             "html_url": "https://git.example.org/them/proj/wiki/Home",
             "sub_url": "Home",
@@ -901,6 +900,28 @@ mod output_contract {
         );
         let argv = ["wiki", "view", "Home", "--sidebar", "-R", "them/proj"];
         assert_eq!(t::saved_over_stale(&argv, &Arc::new(fake), t::checkout), "");
+    }
+
+    /// A page whose committed bytes are not UTF-8 is still printed, with a replacement character
+    /// standing in for the bad byte, rather than failing the command or showing the base64.
+    #[test]
+    fn a_page_that_is_not_utf8_is_shown_lossily() {
+        let mut body: serde_json::Value = serde_json::from_str(&page()).unwrap();
+        body["content_base64"] =
+            gitea_core::http::base64::encode(b"# Wiki\n\ncaf\xe9 au lait\n").into();
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/wiki/page/Home",
+            Canned::json(200, body.to_string()),
+        );
+        let (result, out) = t::run_captured(
+            &["wiki", "view", "Home", "-R", "them/proj"],
+            Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo,
+        );
+        result.unwrap();
+        assert_eq!(out, "# Wiki\n\ncaf\u{fffd} au lait\n");
     }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty lists, per leaf.

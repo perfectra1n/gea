@@ -9,7 +9,7 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::config::{Config, HostKey, KEYS};
-use gitea_core::error::Result;
+use gitea_core::error::{ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
 use super::auth::common::{self, Setup};
@@ -182,12 +182,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // one's settings vanished.
     let unknown = config.unknown_keys();
     if !unknown.is_empty() {
-        common::warn(&gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
-            "{} has {} key(s) this build does not recognise ({}); they are preserved, not applied",
-            config.path().display(),
-            unknown.len(),
-            unknown.join(", ")
-        ))));
+        common::warn(&gitea_core::Error::new(unknown_keys(config.path(), &unknown)));
     }
 
     let rows = rows(&config, host.as_ref().map(HostKey::as_str));
@@ -223,6 +218,20 @@ fn rows(config: &Config, host: Option<&str>) -> Vec<(String, String, &'static st
             (key.to_owned(), value, source)
         })
         .collect()
+}
+
+/// The warning for `keys` in the `config.toml` at `path` that this build does not know: kept,
+/// not applied, until a newer gea applies them or they are deleted.
+pub(crate) fn unknown_keys(path: &std::path::Path, keys: &[String]) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!(
+            "{} has {} key(s) this build does not recognise ({}); they are preserved, not applied",
+            path.display(),
+            keys.len(),
+            keys.join(", ")
+        ),
+        fix: WarningFix::UpgradeOrDelete { path: path.to_owned() },
+    }
 }
 
 #[cfg(test)]

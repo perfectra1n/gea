@@ -35,7 +35,7 @@ mod watch;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, FailedRun, Result};
+use gitea_core::error::{Error, ErrorKind, FailedRun, Result, StepFailure, TargetsPhase};
 use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::ActionWorkflowRun;
 
@@ -44,7 +44,7 @@ use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{RUN_FIELDS, Rerun, request_rerun, warn_if_actions_disabled, workflow_file};
 use crate::cmd::run_ref::JobRef;
 use crate::cmd::support;
-use crate::cmd::support::{Emit, FieldTable, Prepared};
+use crate::cmd::support::{Emit, FieldTable, Interval, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -181,9 +181,8 @@ pub struct WatchArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<Target>,
     /// Seconds between polls
-    #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 5,
-          value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub interval: u64,
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "5")]
+    pub interval: Interval,
     /// Seconds to wait for a first run to appear before giving up
     #[arg(long = "appear-timeout", value_name = "SECONDS", default_value_t = 60,
           value_parser = clap::value_parser!(u64).range(0..=86400))]
@@ -269,14 +268,22 @@ pub(crate) fn select<'a>(
 /// Built by the same [`ci_command`](gitea_core::error::render::ci_command) as that advice, so it
 /// is as pasteable: no credentials, and shell-quoted.
 pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
-    let repo = repo_flag(resolved, globals, FollowUp::Ci);
+    command(verb, resolved, repo_flag(resolved, globals, FollowUp::Ci).as_ref()).to_string()
+}
+
+/// [`hint`], with the `-R` decision ([`repo_flag`]) already made, kept in parts for an error to
+/// carry.
+fn command(
+    verb: &str,
+    resolved: &Resolved,
+    repo: Option<&RepoRef>,
+) -> gitea_core::error::render::Command {
     gitea_core::error::render::ci_command(
         verb,
         resolved.selector.as_deref(),
         Some(&resolved.host.to_string()),
-        repo.as_ref().map(|r| &r.slug),
+        repo.map(|r| &r.slug),
     )
-    .to_string()
 }
 
 /// The command a hint or an error's advice names next, for [`repo_flag`].
@@ -379,7 +386,25 @@ async fn status(
     let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, args.all, args.workflow.as_deref());
-    report(rt, emit, globals, api, &resolved, &runs, &selected, args.workflow.as_deref()).await
+    let shown = Shown {
+        resolved: &resolved,
+        runs: &runs,
+        selected: &selected,
+        workflow: args.workflow.as_deref(),
+    };
+    report(rt, emit, globals, api, &shown).await
+}
+
+/// The runs a commit has, and which of them a status view shows.
+pub(crate) struct Shown<'a> {
+    /// The commit the runs belong to.
+    pub resolved: &'a Resolved,
+    /// Every run of that commit.
+    pub runs: &'a [ActionWorkflowRun],
+    /// The ones to show: a subset of `runs`.
+    pub selected: &'a [&'a ActionWorkflowRun],
+    /// The `--workflow` filter, when one was given.
+    pub workflow: Option<&'a str>,
 }
 
 /// Print the status view (or `--json`) for `selected`, and turn it into the exit code.
@@ -391,17 +416,14 @@ async fn status(
 /// `selected` that a newer one superseded is marked as such in the human view and ignored by
 /// both. An empty `selected` is success: a listing with nothing in it is not an error, and
 /// gating on "CI looked at this commit" is `gea ci watch`'s job.
-#[allow(clippy::too_many_arguments, reason = "the status view needs every one of them")]
 pub(crate) async fn report(
     rt: &Runtime,
     emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
-    resolved: &Resolved,
-    runs: &[ActionWorkflowRun],
-    selected: &[&ActionWorkflowRun],
-    workflow: Option<&str>,
+    shown: &Shown<'_>,
 ) -> Result<()> {
+    let Shown { resolved, runs, selected, workflow } = *shown;
     let machine = emit.machine();
     // The waiting diagnosis costs requests and only the human view prints it.
     let mut views = view::gather(api, &resolved.slug, selected, !machine).await?;
@@ -458,11 +480,15 @@ async fn rerun(
 pub(crate) struct Reruns {
     /// The runs whose failed jobs were rerun.
     pub reran: usize,
-    /// What stopped the loop: a failure no other run would fare better against (a token
-    /// refused, a permission missing, the connection gone), after the reruns before it.
+    /// What stopped the loop: a failure no other run would fare better against
+    /// ([`stops_the_reruns`]), after the reruns before it.
     stopped: Option<Error>,
-    /// Each run the server refused to rerun, in order; each was reported as it happened.
-    refused: Vec<Error>,
+    /// How many failed runs were tried.
+    tried: usize,
+    /// Each run the server refused to rerun, named, in order. Said nowhere as it happened: the
+    /// error [`Reruns::into_result`] answers lists each, as the target executor lists a failed
+    /// target.
+    refused: Vec<(String, Error)>,
     /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
     withheld: Option<Error>,
     /// The failed runs skipped because their conclusion cannot be read, so there is no failed job
@@ -471,9 +497,11 @@ pub(crate) struct Reruns {
 }
 
 impl Reruns {
-    /// How many runs were rerun, or what stopped the loop, or the first refusal once every run
-    /// was tried (its own exit code: 1 for a run the server will not rerun), or the dry run's
-    /// withheld write.
+    /// How many runs were rerun; or what stopped the loop; or, once every run was tried, the
+    /// refusals: the only run tried refused is its own error, and otherwise they are
+    /// [`ErrorKind::TargetsFailed`] (naming each run, under the exit code they share or 1,
+    /// retried by `gea ci rerun` for the same target), as the target executor reports one target
+    /// or several; or the dry run's withheld write.
     ///
     /// Nothing rerun while a run of `resolved` that cannot be read counts as failed is the
     /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `repo` as [`repo_flag`]): a
@@ -482,10 +510,10 @@ impl Reruns {
         if let Some(stopped) = self.stopped {
             return Err(stopped);
         }
-        match (self.refused.into_iter().next(), self.withheld) {
-            (Some(refused), _) => Err(refused),
-            (None, Some(withheld)) => Err(withheld),
-            (None, None) if self.reran == 0 && !self.unreadable.is_empty() => {
+        let mut refused = self.refused;
+        match (refused.len(), self.withheld) {
+            (0, Some(withheld)) => Err(withheld),
+            (0, None) if self.reran == 0 && !self.unreadable.is_empty() => {
                 Err(Error::new(ErrorKind::CiFailed {
                     repo,
                     target: resolved.selector.clone(),
@@ -493,9 +521,43 @@ impl Reruns {
                     failed: self.unreadable,
                 }))
             }
-            (None, None) => Ok(self.reran),
+            (0, None) => Ok(self.reran),
+            (1, _) if self.tried == 1 => match refused.pop() {
+                Some((_, only)) => Err(only),
+                None => Ok(self.reran),
+            },
+            // The runs' labels are not arguments `gea ci rerun` takes; the command for the same
+            // target is the retry, as it reruns whatever is still failed and leaves the rest.
+            (_, _) => {
+                let failed =
+                    refused.into_iter().map(|(run, e)| (run, StepFailure::from(&e))).collect();
+                Err(Error::new(ErrorKind::TargetsFailed {
+                    phase: TargetsPhase::Act,
+                    failed,
+                    total: self.tried,
+                    retry: Some(command("rerun", resolved, repo.as_ref())),
+                }))
+            }
         }
     }
+}
+
+/// Whether a failed rerun stops the reruns after it: what stops any batch
+/// ([`Error::stops_a_batch`]), and also a 403 and every 5xx.
+///
+/// Stricter than the target executor's rule on purpose. There a 403 or a 500 can be about the
+/// one object a target named, so the next target is tried. Here every request is the same
+/// rerun route on the same repository: the permission to rerun is the repository's, not one
+/// run's, so a 403 for one run is a 403 for all of them, and a server failing to rerun one run
+/// is failing on the route every other run would take.
+fn stops_the_reruns(e: &Error) -> bool {
+    e.stops_a_batch()
+        || matches!(
+            e.kind(),
+            ErrorKind::Forbidden { .. }
+                | ErrorKind::ServerError { .. }
+                | ErrorKind::UnexpectedStatus { status: 403 | 500..=599, .. }
+        )
 }
 
 /// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes.
@@ -504,20 +566,31 @@ impl Reruns {
 /// is still going is not touched: rerunning a green workflow is not what "rerun CI" means, and
 /// Gitea refuses one that has not finished. Nor is one whose conclusion cannot be read: it
 /// counts as failed for the exit code, but there is no failed job in it to rerun, so it is
-/// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A rerun the
-/// server refuses for that run alone ([`refuses_only_this_run`]) is said and the next run is
-/// tried, so one refusal does not leave the rest unrerun; any other failure — a token refused, a
-/// permission missing, the connection gone — would fail every run alike, so it stops the loop
-/// and is [`Reruns::into_result`]'s answer, with the reruns before it still counted.
+/// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A failure that
+/// every run would meet alike ([`stops_the_reruns`]: a token refused or short of a scope,
+/// a 403, the connection gone, the server failing, the rate limit) stops the loop and is [`Reruns::into_result`]'s answer,
+/// with the reruns before it still counted, and the refusals before it and the runs not tried
+/// said through `say` as the target executor says them; any other refusal is about that run, so
+/// the next run is tried, and one refusal does not leave the rest unrerun. A refusal is not said
+/// as it happens: [`Reruns::into_result`]'s error lists it, once.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
     selected: &[&ActionWorkflowRun],
     mut say: impl FnMut(&str),
 ) -> Reruns {
-    let mut reruns =
-        Reruns { reran: 0, stopped: None, refused: Vec::new(), withheld: None, unreadable: vec![] };
-    for run in selected.iter().filter(|r| r.verdict().fails()) {
+    let mut reruns = Reruns {
+        reran: 0,
+        stopped: None,
+        tried: 0,
+        refused: Vec::new(),
+        withheld: None,
+        unreadable: vec![],
+    };
+    let failing: Vec<&ActionWorkflowRun> =
+        selected.iter().copied().filter(|r| r.verdict().fails()).collect();
+    let label = |run: &ActionWorkflowRun| format!("{} (run {})", workflow_file(&run.path), run.id);
+    for (i, run) in failing.iter().enumerate() {
         let workflow = workflow_file(&run.path);
         if run.verdict() == Verdict::Unreadable {
             say(&format!(
@@ -528,6 +601,7 @@ pub(crate) async fn rerun_failed(
             reruns.unreadable.push(view::failed_run(run, Vec::new()));
             continue;
         }
+        reruns.tried += 1;
         match request_rerun(api, slug, run.id, Rerun::Failed).await {
             Ok(_) => {
                 say(&format!("reran failed jobs of {workflow} (run {})", run.id));
@@ -536,39 +610,22 @@ pub(crate) async fn rerun_failed(
             Err(e) if gitea_core::dry_run::withheld(&e) => {
                 reruns.withheld = reruns.withheld.or(Some(e));
             }
-            Err(e) if !refuses_only_this_run(&e) => {
+            Err(e) if stops_the_reruns(&e) => {
+                let before: Vec<(String, StepFailure)> =
+                    reruns.refused.iter().map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
+                let rest: Vec<String> = failing[i + 1..]
+                    .iter()
+                    .filter(|r| r.verdict() != Verdict::Unreadable)
+                    .map(|r| label(r))
+                    .collect();
+                support::targets::say_stopped(&mut say, &before, &rest, &label(run));
                 reruns.stopped = Some(e);
                 break;
             }
-            Err(e) => {
-                say(&format!(
-                    "could not rerun the failed jobs of {workflow} (run {}): {}",
-                    run.id,
-                    gitea_core::error::render::error_line(&e)
-                ));
-                reruns.refused.push(e);
-            }
+            Err(e) => reruns.refused.push((label(run), e)),
         }
     }
     reruns
-}
-
-/// Whether `e` is the server refusing to rerun one run — it is not in a state to rerun, it is
-/// gone, the request about it was invalid — rather than refusing the caller or not being reached,
-/// which no other run would fare better against.
-fn refuses_only_this_run(e: &Error) -> bool {
-    match e.kind() {
-        ErrorKind::Conflict { .. }
-        | ErrorKind::StateConflict { .. }
-        | ErrorKind::Validation { .. }
-        | ErrorKind::ResourceNotFound { .. } => true,
-        ErrorKind::UnexpectedStatus { status, .. } => {
-            (400..500).contains(status) && !matches!(status, 401 | 403 | 407 | 429)
-        }
-        // Authentication and permission, transport, rate limits, the server failing, and
-        // anything a rerun's answer cannot otherwise be: the same for every run.
-        _ => false,
-    }
 }
 
 #[cfg(test)]

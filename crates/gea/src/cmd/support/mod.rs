@@ -57,12 +57,15 @@ pub mod fs;
 pub mod interact;
 pub mod machine;
 pub mod page;
+pub mod poll;
 pub mod render;
 pub mod resolve;
 pub mod set_edit;
 pub mod size;
+pub mod targets;
 #[cfg(test)]
 pub mod testing;
+pub mod value_file;
 pub mod web;
 
 pub use editor::{
@@ -75,7 +78,9 @@ pub use page::{
     DEFAULT_LIMIT, Fetched, PAGE_SIZE, Walked, Window, banner, envelope, fetch, pages, pages_where,
     plural_s, total_if_truncated, truncation_banner,
 };
+pub use poll::{Interval, Outage, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
+pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;
 
 /// A usage error: exit 2, and the message is the whole content.

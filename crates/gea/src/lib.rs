@@ -17,12 +17,11 @@
 // demoting them to inert code spans. The published crates (gitea-core, -model, -client) do
 // NOT carry this allow: docs.rs renders no private items, so there a link to one is genuinely
 // broken for the only audience that sees it.
-#![allow(rustdoc::private_intra_doc_links)]
+#![allow(
+    rustdoc::private_intra_doc_links,
+    reason = "contributors read this crate's docs with --document-private-items, where links to private helpers resolve"
+)]
 #![forbid(unsafe_code)]
-// `gitea_core::Error` is 16 bytes but `ErrorKind` behind it is not, and clippy measures the
-// enum rather than the handle on some paths. The right fix is upstream in `error/mod.rs`; the
-// same allow already sits at the top of `gitea-core`'s `config` and `context` modules.
-#![allow(clippy::result_large_err)]
 
 pub mod api;
 pub mod args;

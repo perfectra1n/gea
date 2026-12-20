@@ -29,7 +29,7 @@ use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, SavedNameFix, TlsProblem, TokenSource, UpgradeProblem,
+    Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -416,7 +416,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
-        SavedHostName { problem, .. } => problem.clone(),
+        Warning { problem, .. } => problem.clone(),
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
         }
@@ -508,6 +508,9 @@ pub fn headline(kind: &ErrorKind) -> String {
             Some(w) => format!("no Actions run of {w} appeared for commit {}", sha.short()),
             None => format!("no Actions run appeared for commit {}", sha.short()),
         },
+        StillPending { what, waited, .. } => {
+            format!("{what} is still pending after {}", span(*waited))
+        }
         PaginationDidNotTerminate { pages, .. } => {
             format!("pagination stopped after {pages} pages without reaching the end")
         }
@@ -536,6 +539,17 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         Upgrade(problem) => upgrade_headline(problem),
         Io(e) => format!("a local file operation failed: {e}"),
+        TargetsFailed { phase: TargetsPhase::Check, failed, total, .. } => {
+            format!("{} of {total} targets failed their check; nothing was changed", failed.len())
+        }
+        TargetsFailed { phase: TargetsPhase::Act, failed, total, .. } => {
+            format!("{} of {total} targets failed", failed.len())
+        }
+        PartlyDone { what, failed, .. } => format!(
+            "{what}, but {} step{} after it failed",
+            failed.len(),
+            if failed.len() == 1 { "" } else { "s" }
+        ),
         Cancelled => "cancelled".to_owned(),
         DryRunWithheld { what } => format!("dry run: withheld {what}"),
     }
@@ -912,6 +926,32 @@ impl From<Command> for String {
     }
 }
 
+/// A command an error carries for the user to run next: a `gea` command, kept in parts so the
+/// rendering can name the instance in it ([`Command::with_host`]), or another program's (`git
+/// …`), printed as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Carried {
+    /// A `gea` command.
+    Gea(Command),
+    /// Another program's command, as the user would type it.
+    Other(String),
+}
+
+impl From<Command> for Carried {
+    fn from(cmd: Command) -> Self {
+        Carried::Gea(cmd)
+    }
+}
+
+impl std::fmt::Display for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Carried::Gea(cmd) => cmd.fmt(f),
+            Carried::Other(cmd) => f.write_str(cmd),
+        }
+    }
+}
+
 thread_local! {
     /// Saved host names a printed `--host` spells as an address instead; see [`spell_host_as`].
     static ADDRESSES: std::cell::RefCell<Vec<(String, String)>> =
@@ -1009,6 +1049,44 @@ fn here_command(
     command_with(words, &[], ctx.instance.as_deref().or(fallback), repo)
 }
 
+/// A `gea` command a variant carries ([`ErrorKind::StillPending`]'s resume,
+/// [`ErrorKind::TargetsFailed`]'s retry), on the instance the command ran against: one that names
+/// no host gets `--host <instance>`, as every command [`command`] builds does, through
+/// [`Command::with_host`], which spells the host as [`command`] does ([`spell_host_as`]) and keeps
+/// it before any `--` that ends the flags. One that names a host keeps it.
+fn reaching(ctx: &RequestCtx, cmd: &Command) -> Command {
+    match ctx.instance.as_deref() {
+        Some(h) if !cmd.has_host() => cmd.clone().with_host(h),
+        Some(_) | None => cmd.clone(),
+    }
+}
+
+/// [`reaching`] for a command that may be another program's ([`ErrorKind::PartlyDone`]'s
+/// retries): a `gea` one names the instance, anything else (`git …`) is left as it is.
+fn reaching_carried(ctx: &RequestCtx, cmd: &Carried) -> Step {
+    match cmd {
+        Carried::Gea(cmd) => Step::Gea(reaching(ctx, cmd)),
+        Carried::Other(cmd) => Step::Cmd(cmd.clone()),
+    }
+}
+
+/// The `failed:` fact of [`ErrorKind::TargetsFailed`] and [`ErrorKind::PartlyDone`]: each target
+/// or step, `name: reason`, with the request and the hint of the error that stopped it beneath,
+/// as that error alone would have shown them.
+fn failures(mut a: Advice, failed: &[(String, StepFailure)]) -> Advice {
+    for (i, (name, why)) in failed.iter().enumerate() {
+        let line = format!("{name}: {}", why.reason);
+        a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
+        if let Some(request) = &why.request {
+            a = a.cont(format!("  request: {request}"));
+        }
+        if let Some(hint) = &why.hint {
+            a = a.cont(format!("  note: {hint}"));
+        }
+    }
+    a
+}
+
 /// The host and repository a variant that carries its own `-R` decision names: its repository's
 /// host, as saved, or the instance the command ran against.
 fn addressed<'a>(
@@ -1033,6 +1111,16 @@ fn failed_run_line(run: &FailedRun) -> String {
         line.push_str(&format!(" — {u}"));
     }
     line
+}
+
+/// A wait's length as the duration grammar writes it, so it can be passed back as a
+/// `--timeout`: `45s`, `10m`, `1h30m`, `2h0m5s` reads `2h5s`. Whole seconds; zero is `0s`.
+fn span(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    let parts = [(secs / 3600, "h"), (secs / 60 % 60, "m"), (secs % 60, "s")];
+    let text: String =
+        parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n}{unit}")).collect();
+    if text.is_empty() { "0s".to_owned() } else { text }
 }
 
 fn quoted(server_message: &str) -> String {
@@ -1400,7 +1488,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // Sending someone whose OAuth session lapsed to the token settings page is sending them
         // to the wrong screen, and they will do what it says before discovering that.
         TokenRejected { host, login, settings_url } => {
-            let a = a.fact("host", host).fact("login", login.clone().unwrap_or_default());
+            let a = a.fact("host", host).fact("login", login.as_deref().unwrap_or_default());
             match ctx.credential_kind {
                 Some(CredentialKind::Oauth2) => a
                     .todo(Line::text(
@@ -1590,19 +1678,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, format!("chmod 600 {}", path.display())))
             .todo(Line::note("gea will not read the file until its permissions are restricted.")),
 
-        // The headline says what is wrong with the name; the remedy is specific to it, never
-        // the generic `gea --help`, which cannot change a file.
-        SavedHostName { fix: SavedNameFix::RemoveCredentials { masked, host, path }, .. } => a
+        // The headline says what is wrong; the remedy is specific to it, never the generic
+        // `gea --help`, which clears no warning.
+        Warning { fix: WarningFix::RemoveCredentials { masked, host, path }, .. } => a
             .todo(
                 Line::text(format!("remove the credentials from `{masked}` in "))
                     .and_literal(path.display().to_string()),
             )
             .todo(
                 Line::text("a token belongs in ")
-                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+                    .and_cmd(command("auth login", Some(host), None)),
             ),
-        SavedHostName {
-            fix: SavedNameFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
+        Warning {
+            fix: WarningFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
         } => {
             let a = a.todo(
                 Line::text(format!("remove the credentials from `{masked}` in "))
@@ -1613,12 +1701,60 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 a.todo(Line::text(lead).and_cmd(command.clone()))
             })
         }
-        SavedHostName { fix: SavedNameFix::LogOut(commands), .. } => {
+        Warning { fix: WarningFix::LogOut(commands), .. } => {
             commands.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
                 a.todo(Line::text(lead).and_cmd(command.clone()))
             })
         }
+        // Stdin is read once: importing `-` again reads nothing, so the input goes to a file.
+        Warning { fix: WarningFix::ReplaceAlias { file }, .. } if file == "-" => a
+            .todo(Line::text(
+                "stdin is read once: save the same input to a file, then replace it with",
+            ))
+            .todo(Line::text("").and_cmd("gea alias import --clobber aliases.toml")),
+        Warning { fix: WarningFix::ReplaceAlias { file }, .. } => a.todo(
+            Line::text("replace it with ")
+                .and_cmd(command_with("alias import --clobber", &[file], None, None)),
+        ),
+        Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
+            // `-` is stdin, which `alias import` takes as its operand, not a flag to put `--`
+            // ahead of.
+            let (source, again) = if file == "-" {
+                ("what was read from stdin".to_owned(), command("alias import -", None, None))
+            } else {
+                (file.clone(), command_with("alias import", &[file], None, None).to_string())
+            };
+            a.todo(
+                Line::text(format!("correct {name} in "))
+                    .and_literal(source)
+                    .and_text(", then ")
+                    .and_cmd(again),
+            )
+        }
+        Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
+            .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
+            .todo(
+                Line::text("")
+                    .and_cmd(command("auth login", Some(host), None)),
+            ),
+        Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
+            Line::text("only the shell that set it can clear it: ")
+                .and_cmd(format!("unset {}", vars.join(" "))),
+        ),
+        Warning { fix: WarningFix::SetOneOf { var, values }, .. } => a.todo(
+            Line::text("set it to one of the values gea reads: ")
+                .and_cmd(format!("export {var}=<{}>", values.join("|"))),
+        ),
+        Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
+            .todo(Line::text("a newer gea applies them: ").and_cmd("gea upgrade"))
+            .todo(Line::text("or delete them from ").and_literal(path.display().to_string())),
+        Warning { fix: WarningFix::SaveAsHttps { host }, .. } => a
+            .todo(Line::text("save the host as https, so no request crosses plain http:"))
+            .todo(
+                Line::text("")
+                    .and_cmd(command("auth login", Some(host), None)),
+            ),
 
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
@@ -1740,7 +1876,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("repository", format!("{slug}  (not checked)"))
             .fact("host", host)
             .fact("logged in as", login.clone().unwrap_or_else(|| "(not logged in)".to_owned()))
-            .fact("server says", server_message.clone().unwrap_or_default())
+            .fact("server says", server_message.as_deref().unwrap_or_default())
             .todo(Line::text(
                 "the repository check was disabled or failed. The repository or a referenced resource may be missing.",
             ))
@@ -1757,7 +1893,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("logged in as", login.clone().unwrap_or_else(|| "(not logged in)".to_owned()))
             // Present only when the probe was skipped or failed and the body said more than
             // "not found" — but when it is there it usually outranks all three guesses below.
-            .fact("server says", server_message.clone().unwrap_or_default())
+            .fact("server says", server_message.as_deref().unwrap_or_default())
             .todo(Line::text("check these possible causes:"))
             .todo(
                 Line::text("1. check the owner and repository name; the repository may have been")
@@ -1780,7 +1916,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     "repository",
                     slug.clone().map(|s| format!("{s}  (found)")).unwrap_or_default(),
                 )
-                .fact("server says", server_message.clone().unwrap_or_default());
+                .fact("server says", server_message.as_deref().unwrap_or_default());
             let a = a.todo(Line::text(format!(
                 "this request has no {kind} identifier. Check referenced branch, tag, or user names.",
             )));
@@ -1817,7 +1953,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .fact("repository", slug.clone().map(|s| format!("{s}  (found)")).unwrap_or_default())
                 .fact("organization", org.clone().unwrap_or_default())
                 .fact(kind.name(), id)
-                .fact("server says", server_message.clone().unwrap_or_default());
+                .fact("server says", server_message.as_deref().unwrap_or_default());
             a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
             )))
@@ -1873,7 +2009,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         QuotaExceeded { server_message, uploading } => a
-            .fact("uploading", uploading.clone().unwrap_or_default())
+            .fact("uploading", uploading.as_deref().unwrap_or_default())
             .fact("server says", quoted(server_message))
             .todo(Line::text(
                 "check storage usage, including LFS objects, packages, and release assets.",
@@ -1918,8 +2054,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // Gitea answers a refused operation with 405 as readily as with 409, so the status is
         // not the signal here — the message is, and it is the whole point of the variant.
         StateConflict { resource, state, server_message } => a
-            .fact("resource", resource.clone().unwrap_or_default())
-            .fact("state", state.clone().unwrap_or_default())
+            .fact("resource", resource.as_deref().unwrap_or_default())
+            .fact("state", state.as_deref().unwrap_or_default())
             .fact("server says", quoted(server_message))
             .todo(Line::text(
                 "the current state prevents this operation. Check the server message above.",
@@ -2011,7 +2147,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     "failed jobs",
                     if failed_jobs.is_empty() { String::new() } else { failed_jobs.join(", ") },
                 )
-                .fact("web", url.clone().unwrap_or_default());
+                .fact("web", url.as_deref().unwrap_or_default());
             a.todo(Line::text(
                 "inspect the workflow logs to find the cause.",
             ))
@@ -2038,7 +2174,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
                 .fact("commit", sha.as_str())
-                .fact("target", target.clone().unwrap_or_default())
+                .fact("target", target.as_deref().unwrap_or_default())
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default());
             for (i, run) in failed.iter().enumerate() {
                 let text = failed_run_line(run);
@@ -2078,7 +2214,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let (host, slug) = addressed(repo.as_ref(), ctx);
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             a.fact("commit", sha.as_str())
-                .fact("target", target.clone().unwrap_or_default())
+                .fact("target", target.as_deref().unwrap_or_default())
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
                 .fact(
                     "still running",
@@ -2103,9 +2239,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let ci = |verb| ci_command(verb, target.as_deref(), host, slug);
             let mut a = a
                 .fact("commit", sha.as_str())
-                .fact("target", target.clone().unwrap_or_default())
+                .fact("target", target.as_deref().unwrap_or_default())
                 .fact("repository", repo.as_ref().map(ToString::to_string).unwrap_or_default())
-                .fact("workflow", workflow.clone().unwrap_or_default())
+                .fact("workflow", workflow.as_deref().unwrap_or_default())
                 .todo(Line::text("CI has not looked at this commit; the usual reasons are:"))
                 .todo(Line::text(
                     "- the workflows' `on:` filters (branches, paths, events) do not match it",
@@ -2125,6 +2261,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "no CI result yet returns exit code 8, as pending CI does.",
             ))
         }
+
+        // The loop knows what it waited on and how to resume; nothing has failed, so the one
+        // remedy is to wait again, from where it stopped.
+        StillPending { resume, .. } => a
+            .todo(Line::text("nothing has failed yet; it needs more time."))
+            .todo(Line::step(1, reaching(ctx, resume)).and_text("  (keep waiting)"))
+            .todo(Line::note("still pending returns exit code 8. Rate limits also use this code.")),
 
         // The content of this advice is load-bearing: `http::paginate`'s rule-(f) test asserts
         // that the rendering names the page count, a `?page`-ignoring instance, a
@@ -2239,7 +2382,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, "gea raw search <words>").and_text("  (find the operation you want)")),
 
         UnknownJsonField { given, available, suggest } => {
-            let a = a.fact("asked for", given).fact("did you mean", suggest.clone().unwrap_or_default());
+            let a = a.fact("asked for", given).fact("did you mean", suggest.as_deref().unwrap_or_default());
             let a = if available.is_empty() {
                 a
             } else {
@@ -2378,6 +2521,60 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("check the local path, permissions, and available disk space."))
             .todo(Line::step(1, "df -h .").and_text("  (out of space?)"))
             .todo(Line::text("2. check that the path exists and is writable by you")),
+
+        // Each target's own reason, then the retry. A failed check changed nothing, so the
+        // retry is the whole command: running only the failed targets would never act on the
+        // ones that passed. A failure while acting left the rest done, and acting on them again
+        // is not a no-op for every verb (a second delete is a 404), so the retry is only what
+        // failed, or a command that redoes only what is undone.
+        TargetsFailed { phase, failed, retry, .. } => {
+            let a = failures(a, failed);
+            let names = || {
+                let quoted: Vec<String> =
+                    failed.iter().map(|(target, _)| crate::dry_run::shell_word(target)).collect();
+                quoted.join(" ")
+            };
+            match (phase, retry) {
+                (TargetsPhase::Check, Some(cmd)) => a
+                    .todo(Line::text(
+                        "nothing was changed. Fix what each failure names, then run the whole \
+                         command again:",
+                    ))
+                    .todo(Line::step(1, reaching(ctx, cmd))),
+                (TargetsPhase::Check, None) => a.todo(Line::text(
+                    "nothing was changed. Fix what each failure names, then run the whole \
+                     command again, every target included.",
+                )),
+                // The caller's retry: only the failed targets, or a command that redoes only
+                // what is still undone (`gea ci rerun` for the same commit), so the wording
+                // promises neither.
+                (TargetsPhase::Act, Some(cmd)) => a
+                    .todo(Line::text(
+                        "the other targets are done. Fix what each failure names, then run:",
+                    ))
+                    .todo(Line::step(1, reaching(ctx, cmd))),
+                (TargetsPhase::Act, None) => a
+                    .todo(Line::text(
+                        "the other targets are done. Fix what each failure names, then run the \
+                         command again naming only these targets:",
+                    ))
+                    .todo(Line::text("  ").and_literal(names())),
+            }
+        }
+
+        // What ran, what failed and why, then the commands that finish the job, in order.
+        PartlyDone { done, failed, retry, .. } => {
+            let mut a = a;
+            for (i, step) in done.iter().enumerate() {
+                a = if i == 0 { a.fact("done", step.clone()) } else { a.cont(step.clone()) };
+            }
+            a = failures(a, failed);
+            a = a.todo(Line::text("finish the rest with:"));
+            for (i, cmd) in retry.iter().enumerate() {
+                a = a.todo(Line::step(i + 1, reaching_carried(ctx, cmd)));
+            }
+            a
+        }
 
         Cancelled => a
             .todo(Line::text("check the operation's result before retrying."))
@@ -2730,7 +2927,7 @@ mod tests {
             TwoFactorRequired { .. } => "TwoFactorRequired",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
-            SavedHostName { .. } => "SavedHostName",
+            Warning { .. } => "Warning",
             TlsVerificationDisabled => "TlsVerificationDisabled",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             RedirectRefused { .. } => "RedirectRefused",
@@ -2753,6 +2950,7 @@ mod tests {
             CiFailed { .. } => "CiFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
+            StillPending { .. } => "StillPending",
             RateLimited { .. } => "RateLimited",
             Forbidden { .. } => "Forbidden",
             ServerError { .. } => "ServerError",
@@ -2767,6 +2965,8 @@ mod tests {
             UpdateAvailable { .. } => "UpdateAvailable",
             Upgrade(_) => "Upgrade",
             Io(_) => "Io",
+            TargetsFailed { .. } => "TargetsFailed",
+            PartlyDone { .. } => "PartlyDone",
             Cancelled => "Cancelled",
             DryRunWithheld { .. } => "DryRunWithheld",
         }
@@ -2988,39 +3188,6 @@ mod tests {
                 path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
                 mode: 0o644,
             },
-            SavedHostName {
-                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
-                          credentials in its name; gea uses it as 'git.example.org'"
-                    .into(),
-                fix: SavedNameFix::RemoveCredentials {
-                    masked: "https://<redacted>@git.example.org".into(),
-                    host: "git.example.org".into(),
-                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
-                },
-            },
-            SavedHostName {
-                problem: "hosts.toml saves the host 'https://<redacted>@git.example.org' with \
-                          credentials in its name, and without them it names the instance \
-                          'git.example.org' is saved for; gea keeps it as written"
-                    .into(),
-                fix: SavedNameFix::RemoveCredentialsOrEntry {
-                    masked: "https://<redacted>@git.example.org".into(),
-                    path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
-                    logout: vec![
-                        "gea auth logout --host 'https://<redacted>@git.example.org' --login a"
-                            .into(),
-                    ],
-                },
-            },
-            SavedHostName {
-                problem: "\"not a host\" is not a usable host: contains a space; hosts.toml \
-                          saves a host by that name, which only that exact name selects"
-                    .into(),
-                fix: SavedNameFix::LogOut(vec![
-                    "gea auth logout --host 'not a host' --login alice".into(),
-                    "gea auth logout --host 'not a host' --login bob".into(),
-                ]),
-            },
             TlsVerificationDisabled,
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
@@ -3233,6 +3400,11 @@ mod tests {
                 sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
                 workflow: None,
             },
+            StillPending {
+                what: "run 6442".into(),
+                waited: Duration::from_secs(600),
+                resume: Command::new("run watch 6442 -R perf3ct/gea --timeout 10m"),
+            },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
             RateLimited {
                 host: "git.example.org".into(),
@@ -3292,12 +3464,111 @@ mod tests {
             },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
+            TargetsFailed {
+                phase: TargetsPhase::Act,
+                failed: vec![
+                    ("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea")),
+                    ("7".into(), crate::error::StepFailure::from("the server answered 403: permission denied")),
+                ],
+                total: 3,
+                retry: None,
+            },
+            TargetsFailed {
+                phase: TargetsPhase::Check,
+                failed: vec![("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea"))],
+                total: 3,
+                retry: Some(Command::new("issue delete 1 4 7")),
+            },
+            PartlyDone {
+                what: "acme/x was created".into(),
+                done: vec!["clone it into x".into()],
+                failed: vec![("give team devs access".into(), "the server answered 403".into())],
+                retry: vec![Command::new("raw repo add-team acme x devs").into()],
+            },
             Cancelled,
             DryRunWithheld { what: "POST https://git.example.org/api/v1/repos/o/r/issues".into() },
         ]
         .into_iter()
         .chain(all_upgrade_problems().into_iter().map(Upgrade))
+        .chain(
+            all_warning_fixes()
+                .into_iter()
+                .map(|fix| Warning { problem: format!("{} needs fixing", fix_name(&fix)), fix }),
+        )
         .collect()
+    }
+
+    /// One of every [`WarningFix`], named. Exhaustive on purpose, for the reason `variant_name`
+    /// is: a new fix fails to compile here until it is added to `all_warning_fixes`, which is
+    /// what puts it in front of the remedy test and the generic-help test.
+    fn fix_name(f: &WarningFix) -> &'static str {
+        use WarningFix::*;
+        match f {
+            RemoveCredentials { .. } => "RemoveCredentials",
+            LogOut(_) => "LogOut",
+            RemoveCredentialsOrEntry { .. } => "RemoveCredentialsOrEntry",
+            ReplaceAlias { .. } => "ReplaceAlias",
+            CorrectAlias { .. } => "CorrectAlias",
+            LogInAs { .. } => "LogInAs",
+            Unset(_) => "Unset",
+            SetOneOf { .. } => "SetOneOf",
+            UpgradeOrDelete { .. } => "UpgradeOrDelete",
+            SaveAsHttps { .. } => "SaveAsHttps",
+        }
+    }
+
+    fn all_warning_fixes() -> Vec<WarningFix> {
+        use WarningFix::*;
+        vec![
+            RemoveCredentials {
+                masked: "https://<redacted>@git.example.org".into(),
+                host: "git.example.org".into(),
+                path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+            },
+            LogOut(vec![
+                "gea auth logout --host 'not a host' --login alice".into(),
+                "gea auth logout --host 'not a host' --login bob".into(),
+            ]),
+            RemoveCredentialsOrEntry {
+                masked: "https://<redacted>@git.example.org".into(),
+                path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
+                logout: vec![
+                    "gea auth logout --host 'https://<redacted>@git.example.org' --login a".into(),
+                ],
+            },
+            ReplaceAlias { file: "my aliases.toml".into() },
+            CorrectAlias { name: "co".into(), file: "-".into() },
+            LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
+            SetOneOf {
+                var: "GEA_CREDENTIAL_STORE".into(),
+                values: vec!["keyring".into(), "file".into(), "env".into()],
+            },
+            UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
+            SaveAsHttps { host: "https://git.example.org".into() },
+        ]
+    }
+
+    /// Bug this prevents: a [`WarningFix`] added without a fixture, which the remedy test would
+    /// then never render.
+    #[test]
+    fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
+        let named: std::collections::BTreeSet<&str> =
+            all_warning_fixes().iter().map(fix_name).collect();
+        assert_eq!(named.len(), 10, "a fix has no fixture in all_warning_fixes: {named:?}");
+    }
+
+    /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
+    /// Only a usage error, the one variant about how gea was invoked, may offer it; a warning
+    /// built as one is rendered without it (see the warning writer in the binary).
+    #[test]
+    fn only_a_usage_error_offers_the_generic_help() {
+        for kind in all_variants() {
+            let name = variant_name(&kind);
+            let usage = matches!(kind, ErrorKind::Usage(_));
+            let text = render(&Error::new(kind), Color::Never);
+            assert_eq!(text.contains("gea --help"), usage, "{name}: {text}");
+        }
     }
 
     /// Bug this prevents: an [`UpgradeProblem`] added without a fixture. `Upgrade(_)` is one
@@ -3458,9 +3729,13 @@ mod tests {
             // shown as data because a command rebuilt from it would be a different request.
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
-            let own_command = matches!(kind, ErrorKind::DryRunWithheld { .. })
-                || (ctx.path.is_none()
-                    && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
+            // And several targets' failure when the command could not be named: its remedy is
+            // the user's own command, whole or with only the failed targets, said in words.
+            let own_command = matches!(
+                kind,
+                ErrorKind::DryRunWithheld { .. } | ErrorKind::TargetsFailed { retry: None, .. }
+            ) || (ctx.path.is_none()
+                && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
                 assert!(
                     advice.todo.iter().any(Line::has_command),
@@ -3478,16 +3753,19 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: a `hosts.toml` warning about a saved name ending in the generic
-    /// `gea --help`, which cannot change a file. Each names its own fix: the file to remove the
-    /// credentials from, or every logout that removes the entry.
+    /// Bug this prevents: a warning ending in the generic `gea --help`, which clears none of
+    /// them. Each names its own fix: the file to remove a saved name's credentials from, every
+    /// logout that removes an entry, the import to run again, the login to make, the variables
+    /// to unset, the upgrade that applies unknown keys.
     #[test]
-    fn a_saved_host_name_renders_its_own_fix() {
-        let render_fix = |fix: SavedNameFix| {
-            let kind = ErrorKind::SavedHostName { problem: "p".into(), fix };
-            render(&Error::new(kind), Color::Never)
+    fn a_warning_renders_its_own_fix() {
+        let render_fix = |fix: WarningFix| {
+            let kind = ErrorKind::Warning { problem: "p".into(), fix };
+            let text = render(&Error::new(kind), Color::Never);
+            assert!(!text.contains("gea --help"), "{text}");
+            text
         };
-        let text = render_fix(SavedNameFix::RemoveCredentials {
+        let text = render_fix(WarningFix::RemoveCredentials {
             masked: "https://<redacted>@git.example.org".into(),
             host: "git.example.org".into(),
             path: PathBuf::from(
@@ -3504,13 +3782,13 @@ mod tests {
             "{text}"
         );
         // The host is a word of a command, quoted as one: an IPv6 literal's brackets are a glob.
-        let text = render_fix(SavedNameFix::RemoveCredentials {
+        let text = render_fix(WarningFix::RemoveCredentials {
             masked: "https://<redacted>@[::1]:3000".into(),
             host: "[::1]:3000".into(),
             path: PathBuf::from("/h/hosts.toml"),
         });
         assert!(text.ends_with("gea auth login --host '[::1]:3000'"), "{text}");
-        let text = render_fix(SavedNameFix::RemoveCredentialsOrEntry {
+        let text = render_fix(WarningFix::RemoveCredentialsOrEntry {
             masked: "https://<redacted>@git.example.org".into(),
             path: PathBuf::from("/h/hosts.toml"),
             logout: vec![
@@ -3528,7 +3806,7 @@ mod tests {
             ),
             "{text}"
         );
-        let text = render_fix(SavedNameFix::LogOut(vec![
+        let text = render_fix(WarningFix::LogOut(vec![
             "gea auth logout --host 'not a host' --login alice".into(),
             "gea auth logout --host 'not a host' --login bob".into(),
         ]));
@@ -3540,6 +3818,55 @@ mod tests {
                  and gea auth logout --host 'not a host' --login bob"
             ),
             "{text}"
+        );
+        let ends = |fix: WarningFix, todo: &str| {
+            let text = render_fix(fix);
+            assert!(text.ends_with(&format!("what to do:\n{todo}")), "{text}");
+        };
+        ends(
+            WarningFix::ReplaceAlias { file: "my aliases.toml".into() },
+            "  replace it with gea alias import --clobber 'my aliases.toml'",
+        );
+        // Stdin was read once, so importing `-` again would read nothing: the input is saved
+        // to a file first, and that file imported.
+        ends(
+            WarningFix::ReplaceAlias { file: "-".into() },
+            "  stdin is read once: save the same input to a file, then replace it with\n  \
+             gea alias import --clobber aliases.toml",
+        );
+        ends(
+            WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },
+            "  correct co in aliases.toml, then gea alias import aliases.toml",
+        );
+        ends(
+            WarningFix::CorrectAlias { name: "co".into(), file: "-".into() },
+            "  correct co in what was read from stdin, then gea alias import -",
+        );
+        ends(
+            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            "  to save a token as alice, log in with one alice created:\n  \
+             gea auth login --host git.example.org",
+        );
+        // The host as one shell word, so the command pastes whatever the saved name is.
+        ends(
+            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org/my gitea".into() },
+            "  to save a token as alice, log in with one alice created:\n  \
+             gea auth login --host 'git.example.org/my gitea'",
+        );
+        ends(
+            WarningFix::Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
+            "  only the shell that set it can clear it: unset GEA_TOKEN GITEA_TOKEN",
+        );
+        ends(
+            WarningFix::SetOneOf {
+                var: "GEA_CREDENTIAL_STORE".into(),
+                values: vec!["keyring".into(), "file".into()],
+            },
+            "  set it to one of the values gea reads: export GEA_CREDENTIAL_STORE=<keyring|file>",
+        );
+        ends(
+            WarningFix::UpgradeOrDelete { path: PathBuf::from("/home/u/config.toml") },
+            "  a newer gea applies them: gea upgrade\n  or delete them from /home/u/config.toml",
         );
     }
 
@@ -4108,6 +4435,119 @@ mod tests {
         ));
     }
 
+    /// Several targets, two failed while acting: each reason on its own line under the
+    /// headline's count, and a retry that names only the failed targets, because the rest are
+    /// already done. Without a command to name, the targets are named, quoted for a shell.
+    #[test]
+    fn snapshot_targets_failed_lists_each_failure_and_retries_only_those() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::TargetsFailed {
+                phase: TargetsPhase::Act,
+                failed: vec![
+                    (
+                        "4".into(),
+                        crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea")
+                    ),
+                    (
+                        "#7".into(),
+                        crate::error::StepFailure {
+                            reason: "the server answered 422: issue is locked".into(),
+                            request: Some("DELETE /api/v1/repos/perf3ct/gea/issues/7".into()),
+                            hint: Some("unlock it with `gea issue unlock 7`".into()),
+                            exit: 1,
+                        }
+                    ),
+                ],
+                total: 3,
+                retry: None,
+            },
+            RequestCtx::default()
+        ));
+        insta::assert_snapshot!(
+            "targets_failed_act_with_its_command",
+            snap(
+                ErrorKind::TargetsFailed {
+                    phase: TargetsPhase::Act,
+                    failed: vec![(
+                        "4".into(),
+                        crate::error::StepFailure::from(
+                            "the server answered 403: permission denied"
+                        )
+                    )],
+                    total: 3,
+                    retry: Some(Command::new("issue delete 4")),
+                },
+                RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
+            )
+        );
+    }
+
+    /// Bug this prevents: `issue delete 1 2 3` with 2 missing advising a rerun of only `2`, so 1
+    /// and 3, which passed their check but were never deleted because nothing is changed after
+    /// a failed check, would never be deleted. A failed check retries the whole command.
+    #[test]
+    fn snapshot_a_failed_check_retries_the_whole_command() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::TargetsFailed {
+                phase: TargetsPhase::Check,
+                failed: vec![(
+                    "2".into(),
+                    crate::error::StepFailure::from("issue #2 was not found in perf3ct/gea")
+                )],
+                total: 3,
+                retry: Some(Command::new("issue delete 1 2 3")),
+            },
+            RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
+        ));
+        insta::assert_snapshot!(
+            "targets_failed_check_without_a_command",
+            snap(
+                ErrorKind::TargetsFailed {
+                    phase: TargetsPhase::Check,
+                    failed: vec![(
+                        "2".into(),
+                        crate::error::StepFailure::from("issue #2 was not found in perf3ct/gea")
+                    )],
+                    total: 3,
+                    retry: None,
+                },
+                RequestCtx::default()
+            )
+        );
+    }
+
+    /// The main write done, a later step failed: what ran, what failed, and the commands that
+    /// finish the job, in order.
+    #[test]
+    fn snapshot_partly_done_lists_the_steps_and_the_retries_in_order() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::PartlyDone {
+                what: "acme/x was created".into(),
+                done: vec!["clone it into x".into()],
+                failed: vec![
+                    (
+                        "give team devs access".into(),
+                        crate::error::StepFailure {
+                            reason: "the server answered 403: forbidden".into(),
+                            request: Some("PUT /api/v1/teams/7/repos/acme/x".into()),
+                            hint: Some("the team needs an owner to grant it".into()),
+                            exit: 4,
+                        },
+                    ),
+                    ("add remote origin in /src/x".into(), "origin points elsewhere".into()),
+                ],
+                retry: vec![
+                    Command::new("raw repo add-team acme x devs").into(),
+                    Carried::Other(
+                        "git -C /src/x remote set-url origin https://h/acme/x.git".into()
+                    ),
+                    Carried::Other("git -C /src/x push -u origin HEAD".into()),
+                ],
+            },
+            RequestCtx::default()
+        ));
+    }
+
     /// The refusal nothing on the client side can fix, which is exactly why exit 2 was wrong:
     /// no command line could have avoided this.
     #[test]
@@ -4325,6 +4765,33 @@ mod tests {
         // Before the `--` that ends the flags, like any flag.
         let dashed = command_with("ci", &["-wip"], None, None).flag_value("-R", "-o/r");
         assert_eq!(dashed.to_string(), "gea ci -R=-o/r -- -wip");
+    }
+
+    /// A wait that reached its deadline: the headline says what and for how long, in the
+    /// duration grammar, and the remedy is the command that resumes it.
+    #[test]
+    fn snapshot_still_pending() {
+        let out = snap(
+            ErrorKind::StillPending {
+                what: "run 6442".into(),
+                waited: Duration::from_secs(3_900),
+                resume: Command::new("run watch 6442 -R perf3ct/gea --timeout 1h5m"),
+            },
+            RequestCtx::default(),
+        );
+        assert!(out.contains("run 6442 is still pending after 1h5m"), "{out}");
+        assert!(out.contains("gea run watch 6442 -R perf3ct/gea --timeout 1h5m"), "{out}");
+        insta::assert_snapshot!(out);
+    }
+
+    #[test]
+    fn a_span_is_written_as_a_duration_flag_takes_it() {
+        let secs = |n| span(Duration::from_secs(n));
+        assert_eq!(secs(0), "0s");
+        assert_eq!(secs(45), "45s");
+        assert_eq!(secs(600), "10m");
+        assert_eq!(secs(5_400), "1h30m");
+        assert_eq!(secs(7_205), "2h5s");
     }
 
     /// Every line of git's stderr survives, one physical line each.
@@ -4830,15 +5297,15 @@ mod tests {
     }
 
     /// Commands that reach no instance, or name the one they mean themselves, and so carry no
-    /// `--host`: the list of every configured host, signing in (which names its host when it
-    /// knows it), the local help and operation search, a checkout's saved default, and upgrading
-    /// gea itself or naming its version.
+    /// `--host`: signing in and out (which name their host when they know it) and the list of
+    /// every configured host, the local help and operation search, a checkout's saved default,
+    /// local aliases, and upgrading gea itself or naming its version.
     const HOST_FREE: &[&str] = &[
-        "gea auth status",
-        "gea auth login",
+        "gea auth ",
         "gea --help",
         "gea raw search",
         "gea repo set-default",
+        "gea alias ",
         "gea upgrade",
         "gea --version",
     ];
@@ -4872,6 +5339,77 @@ mod tests {
                 assert!(cmd.contains(" --host "), "{name}: {cmd}");
             }
         }
+    }
+
+    /// Bug this prevents: a wait that timed out on `--host other.example` advising the resume
+    /// its caller wrote, `gea run watch 6442 -R o/r`, which waits on the default host's run 6442.
+    /// A command a variant carries gets the instance too, unless it already names a host.
+    #[test]
+    fn a_carried_command_reaches_the_instance_too() {
+        let on = RequestCtx { instance: Some("bücher.example:3000".into()), ..ctx() };
+        let printed = |ctx: &RequestCtx, cmd: Command| reaching(ctx, &cmd).to_string();
+        assert_eq!(
+            printed(&on, Command::new("run watch 6442 -R o/r")),
+            "gea run watch 6442 -R o/r --host 'bücher.example:3000'"
+        );
+        assert_eq!(
+            printed(&on, Command::new("api version").with_host("h")),
+            "gea api version --host h"
+        );
+        assert_eq!(printed(&ctx(), Command::new("run watch 1")), "gea run watch 1");
+        let other = Carried::Other("git push origin main".into());
+        assert_eq!(reaching_carried(&on, &other), Step::Cmd("git push origin main".into()));
+    }
+
+    /// Bug this prevents: a carried command whose operand starts with `-` (`gea ci rerun --
+    /// -wip`) given its `--host` after the `--`, where a pasted command reads it as two more
+    /// operands; one whose quoted operand contains ` -- ` (`'v1 -- beta'`) given its `--host`
+    /// inside the quotes, found by searching the printed text for the `--`; and a plain-http host
+    /// named by the bare name a later run reads as https. The host goes in among the flags of the
+    /// command's parts, so every operand stays one word after the real `--`, if any.
+    #[test]
+    fn a_carried_command_names_its_host_among_the_flags_and_as_printed_everywhere() {
+        let on = RequestCtx { instance: Some("h.example:3000".into()), ..ctx() };
+        let printed = |cmd: Command| reaching(&on, &cmd).to_string();
+        assert_eq!(
+            printed(command_with("ci rerun", &["-wip"], None, None)),
+            "gea ci rerun --host h.example:3000 -- -wip"
+        );
+        assert_eq!(
+            printed(command_with("release view", &["v1 -- beta"], None, None)),
+            "gea release view 'v1 -- beta' --host h.example:3000"
+        );
+        assert_eq!(
+            printed(command_with("release view", &["-v1 -- beta"], None, None)),
+            "gea release view --host h.example:3000 -- '-v1 -- beta'"
+        );
+        let named = command_with("ci rerun", &["-wip"], Some("other.example"), None);
+        assert_eq!(printed(named.clone()), named.to_string());
+        spell_host_as("h.example:3000", "http://h.example:3000");
+        assert_eq!(
+            printed(Command::new("run watch 6442 -R o/r")),
+            "gea run watch 6442 -R o/r --host http://h.example:3000"
+        );
+    }
+
+    /// A partly done write's retries: each `gea` one names the instance, among its flags; another
+    /// program's prints as written.
+    #[test]
+    fn a_partly_done_write_names_the_instance_in_its_gea_retries_only() {
+        let out = snap(
+            ErrorKind::PartlyDone {
+                what: "the release v1 -- beta was created".into(),
+                done: vec![],
+                failed: vec![("upload a.bin".into(), "the server answered 413".into())],
+                retry: vec![
+                    command_with("release upload", &["v1 -- beta", "a.bin"], None, None).into(),
+                    Carried::Other("git push origin 'v1 -- beta'".into()),
+                ],
+            },
+            RequestCtx { instance: Some("h.example".into()), ..ctx() },
+        );
+        assert!(out.contains("1. gea release upload 'v1 -- beta' a.bin --host h.example"), "{out}");
+        assert!(out.contains("2. git push origin 'v1 -- beta'"), "{out}");
     }
 
     /// Bug this prevents: a conflict on `--host other.example` advising `gea api …` with no

@@ -83,6 +83,7 @@ use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, UserArg, YesArg};
 use crate::cmd::support;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 
 /// How many job logs [`print_logs`] fetches at once.
@@ -253,7 +254,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     support::in_runtime(globals, emit, async |rt, emit| {
-        let api = Api::new(rt.client().clone());
+        let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view(rt, emit, globals, &api, a).await,
@@ -636,32 +637,40 @@ pub(crate) async fn request_rerun(
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let run = delete_run(api, here(rt, globals)?, &args.run, |prompt| {
-        support::confirm(args.yes, support::Action::Fragment(prompt))
+    delete_runs(api, here(rt, globals)?, std::slice::from_ref(&args.run), args.yes, |run| {
+        support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
     })
-    .await?;
-    support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
-    Ok(())
+    .await
 }
 
-/// Resolve, confirm, delete; the run that was deleted.
+/// Resolve every run, confirm once, delete each, and tell `deleted` about each one that went.
 ///
 /// Resolved before the prompt, so what is confirmed is the run that will go — by its id and its
 /// number, whichever of the two the user typed. [`Fallback::Never`], because `--yes` skips that
 /// prompt: `gea run delete 6442 --yes` run a second time, after 6442 is gone, would otherwise
-/// delete the unrelated run numbered #6442. Split from [`delete`] (with the prompt passed in) so a
-/// `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
-async fn delete_run(
+/// delete the unrelated run numbered #6442. Split from [`delete`] (with the report passed in) so
+/// a `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
+async fn delete_runs(
     api: &Api,
     here: &RepoContext,
-    r: &RunRef,
-    confirm: impl FnOnce(&str) -> Result<()>,
-) -> Result<ActionWorkflowRun> {
+    runs: &[RunRef],
+    yes: YesArg,
+    mut deleted: impl FnMut(&ActionWorkflowRun),
+) -> Result<()> {
     let slug = &here.slug;
-    let run = resolve_run(api, here, r, Fallback::Never).await?;
-    confirm(&delete_prompt(&run, slug))?;
-    api.run().delete(&slug.owner, &slug.name, int(run.id.get())?).await?;
-    Ok(run)
+    let plan = Plan::resolve(
+        runs,
+        async |r: &RunRef| resolve_run(api, here, r, Fallback::Never).await,
+        |run| run.id,
+    )
+    .await?;
+    plan.confirm(yes, |run| delete_prompt(run, slug))?;
+    plan.run(async |run| {
+        api.run().delete(&slug.owner, &slug.name, int(run.id.get())?).await?;
+        deleted(&run);
+        Ok(())
+    })
+    .await
 }
 
 fn delete_prompt(run: &ActionWorkflowRun, slug: &RepoSlug) -> String {
@@ -1690,7 +1699,7 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         assert!(
             Harness::command()
@@ -1698,7 +1707,7 @@ mod tests {
                 .is_err()
         );
         let m = Harness::try_parse_from(["gea", "watch", "1"]).unwrap();
-        let Cmd::Watch(w) = m.cmd else { panic!("watch") };
+        let Cmd::Watch(w) = m.command else { panic!("watch") };
         assert_eq!(w.interval, 3);
     }
 
@@ -1803,7 +1812,8 @@ mod tests {
         let r: RunRef = "https://other.example/o/r/actions/runs/6442/jobs/23".parse().unwrap();
         let usage = |e: Error| assert_eq!(e.exit_code(), 2, "{e}");
         usage(fetch_view(&api, &here(), &r).await.unwrap_err());
-        usage(delete_run(&api, &here(), &r, |_| Ok(())).await.unwrap_err());
+        let yes = YesArg { yes: true };
+        usage(delete_runs(&api, &here(), std::slice::from_ref(&r), yes, |_| {}).await.unwrap_err());
         for failed in [false, true] {
             let args = RerunArgs { run: r.clone(), failed, job: None };
             usage(rerun_run(&api, &here(), &args).await.unwrap_err());
@@ -1982,11 +1992,13 @@ mod tests {
     #[tokio::test]
     async fn delete_never_falls_back_from_a_missing_id_to_a_run_number() {
         let fake = id_6442_gone_but_numbered_6442_exists();
-        let err = delete_run(
+        let yes = YesArg { yes: true };
+        let err = delete_runs(
             &api_for(fake.clone()),
             &crate::cmd::support::testing::here("o", "r"),
-            &RunRef::Bare(RunId::new(6442)),
-            |_| Ok(()),
+            &[RunRef::Bare(RunId::new(6442))],
+            yes,
+            |_| {},
         )
         .await
         .unwrap_err();
@@ -1994,15 +2006,17 @@ mod tests {
         assert_read_only(&fake);
 
         // `#6442` is explicit, and still reaches the run by its number.
-        let run = delete_run(
+        let mut gone = Vec::new();
+        delete_runs(
             &api_for(fake.clone()),
             &crate::cmd::support::testing::here("o", "r"),
-            &RunRef::Number(RunNumber::new(6442)),
-            |_| Ok(()),
+            &[RunRef::Number(RunNumber::new(6442))],
+            yes,
+            |run| gone.push(run.id.get()),
         )
         .await
         .unwrap();
-        assert_eq!(run.id.get(), 9001);
+        assert_eq!(gone, [9001]);
     }
 
     /// As for `delete`: a rerun of the wrong run burns runner time and posts statuses onto a
@@ -2047,10 +2061,10 @@ mod tests {
         #[derive(Parser)]
         struct Harness {
             #[command(subcommand)]
-            cmd: Cmd,
+            command: Cmd,
         }
         let m = Harness::try_parse_from(["gea", "view", "#3623", "--log", "-j", "lint"]).unwrap();
-        let Cmd::View(v) = m.cmd else { panic!("view") };
+        let Cmd::View(v) = m.command else { panic!("view") };
         assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
         assert_eq!(v.job, Some(JobRef::Name("lint".into())));
         for sub in ["view", "rerun", "delete", "logs", "watch", "jobs", "artifacts"] {

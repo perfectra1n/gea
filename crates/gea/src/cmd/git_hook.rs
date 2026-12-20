@@ -44,7 +44,6 @@
 //! `gea raw` kept working. Guessing wrong costs one 404 that names the hook.
 
 use clap::{Args as ClapArgs, Subcommand};
-use gitea_client::Api;
 use gitea_client::gitea_model::{EditGitHookOption, GitHook};
 use gitea_core::error::{Error, Result};
 
@@ -86,28 +85,28 @@ pub enum Cmd {
     /// List the repository's git hooks and which ones are active
     List,
     /// Print one hook's script, verbatim
-    View(View),
+    View(ViewArgs),
     /// Replace one hook's script
-    Edit(Edit),
+    Edit(EditArgs),
     /// Empty one hook's script, so it stops running
-    Disable(Disable),
+    Disable(DisableArgs),
     /// Not a real operation; explains why and points at `disable`
     ///
     /// Hidden on purpose: it exists so that the obvious-but-wrong command answers with the truth
     /// instead of "unrecognized subcommand".
     #[command(hide = true)]
-    Delete(Disable),
+    Delete(DisableArgs),
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct View {
+pub struct ViewArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Edit {
+pub struct EditArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
@@ -126,7 +125,7 @@ pub struct Edit {
 }
 
 #[derive(Debug, ClapArgs)]
-pub struct Disable {
+pub struct DisableArgs {
     /// Hook name: pre-receive, update or post-receive
     #[arg(value_name = "HOOK")]
     pub hook: String,
@@ -156,25 +155,24 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // file rather than behind a complaint about configuration, a blocking stdin read does not
     // belong inside the async block, and — the part that matters — `edit` with no script at all
     // must fail **before** it spends a request finding out.
-    let given = match &args.command {
-        Cmd::Edit(a) => Some(Source::read(a, &mut std::io::stdin())?),
-        _ => None,
-    };
+    let ready = Ready::read(&args.command, &mut std::io::stdin())?;
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         // Settled again now that the host's `prompt` setting is in the session, and still before
         // any request.
-        let given = match (given, &args.command) {
-            (Some(source), Cmd::Edit(a)) => Some(source.settle(support::can_prompt(&rt), &a.hook)?),
-            (given, _) => given,
+        let ready = match ready {
+            Ready::Edit(a, source) => {
+                Ready::Edit(a, source.settle(support::can_prompt(&rt), &a.hook)?)
+            }
+            ready => ready,
         };
-        let api = Api::new(rt.client().clone());
+        let api = support::api(&rt);
         let slug = rt.repo(globals)?.slug.clone();
         let mut emit = emit.bind(rt.term());
 
-        match &args.command {
-            Cmd::List => {
+        match ready {
+            Ready::List => {
                 let hooks = api.repo().list_git_hooks(&slug.owner, &slug.name).await?;
                 // Not paginated: the route answers with the whole fixed set in one response, so
                 // there is no total to claim beyond what we were handed.
@@ -186,7 +184,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 })
             }
 
-            Cmd::View(a) => {
+            Ready::View(a) => {
                 let hook = api.repo().get_git_hook(&slug.owner, &slug.name, &a.hook).await?;
                 if emit.machine() {
                     return emit.one(&hook, |t| detail(t, &hook));
@@ -199,9 +197,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 emit.text(&verbatim(&hook.content))
             }
 
-            Cmd::Edit(a) => {
-                let content = match given.as_ref().expect("Edit always resolves a source") {
-                    Source::Text(t) => t.clone(),
+            Ready::Edit(a, given) => {
+                let content = match given {
+                    Source::Text(t) => t,
                     // Both the explicit `-e` and the interactive fallback need what is there
                     // now, which is the second call that makes this more than a renamed PATCH.
                     // (`settle` has turned the fallback into one or the other.)
@@ -219,7 +217,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 emit.one(&hook, |t| detail(t, &hook))
             }
 
-            Cmd::Disable(a) => {
+            Ready::Disable(a) => {
                 // Worded as what it is. "delete the pre-receive hook" would be a confirmation
                 // for something that is not about to happen.
                 support::confirm(
@@ -236,11 +234,30 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 ));
                 Ok(())
             }
-
-            // Refused above, before any of this ran.
-            Cmd::Delete(a) => Err(delete_is_not_what_it_sounds_like(&a.hook)),
         }
     })
+}
+
+/// A subcommand with what it reads locally already read, so `edit` with no script fails before
+/// the runtime starts.
+enum Ready<'a> {
+    List,
+    View(&'a ViewArgs),
+    Edit(&'a EditArgs, Source),
+    Disable(&'a DisableArgs),
+}
+
+impl<'a> Ready<'a> {
+    fn read(command: &'a Cmd, stdin: &mut dyn std::io::Read) -> Result<Self> {
+        Ok(match command {
+            Cmd::List => Self::List,
+            Cmd::View(a) => Self::View(a),
+            Cmd::Edit(a) => Self::Edit(a, Source::read(a, stdin)?),
+            Cmd::Disable(a) => Self::Disable(a),
+            // `run` refuses this before reading anything; the same refusal if it ever gets here.
+            Cmd::Delete(a) => return Err(delete_is_not_what_it_sounds_like(&a.hook)),
+        })
+    }
 }
 
 /// Where `edit`'s new script comes from, settled from the flags alone, then again once the
@@ -266,7 +283,7 @@ impl Source {
     /// launched from a CI job either fails oddly or waits for a keystroke nobody will type. Doing
     /// this here rather than after the `GET` is the difference between a usage error and a usage
     /// error charged to the user's rate limit.
-    fn read(args: &Edit, stdin: &mut dyn std::io::Read) -> Result<Self> {
+    fn read(args: &EditArgs, stdin: &mut dyn std::io::Read) -> Result<Self> {
         if let Some(text) = &args.body {
             return Ok(Self::Text(text.clone()));
         }
@@ -510,7 +527,7 @@ mod tests {
 
     #[test]
     fn body_and_body_file_are_read_before_anything_else_and_dash_means_stdin() {
-        let args = Edit {
+        let args = EditArgs {
             hook: "update".into(),
             body: Some("echo hi\n".into()),
             body_file: None,
@@ -521,8 +538,12 @@ mod tests {
             Source::Text("echo hi\n".to_owned())
         );
 
-        let args =
-            Edit { hook: "update".into(), body: None, body_file: Some("-".into()), editor: false };
+        let args = EditArgs {
+            hook: "update".into(),
+            body: None,
+            body_file: Some("-".into()),
+            editor: false,
+        };
         let mut stdin = SCRIPT.as_bytes();
         assert_eq!(
             Source::read(&args, &mut stdin).unwrap(),
@@ -541,7 +562,7 @@ mod tests {
         if support::interact::streams_are_terminals() {
             return;
         }
-        let args = Edit { hook: "update".into(), body: None, body_file: None, editor: false };
+        let args = EditArgs { hook: "update".into(), body: None, body_file: None, editor: false };
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         for flag in ["-b/--body", "-F/--body-file", "-e/--editor"] {
@@ -550,7 +571,7 @@ mod tests {
 
         // An explicit `-e` is honoured without a terminal (a GUI editor needs none), and refused
         // only for the reasons every editor is, each naming itself.
-        let args = Edit { hook: "update".into(), body: None, body_file: None, editor: true };
+        let args = EditArgs { hook: "update".into(), body: None, body_file: None, editor: true };
         assert!(matches!(Source::read(&args, &mut std::io::empty()), Ok(Source::Editor)));
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         let e = Source::read(&args, &mut std::io::empty()).unwrap_err();

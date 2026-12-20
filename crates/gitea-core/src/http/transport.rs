@@ -54,7 +54,7 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -65,7 +65,9 @@ use http::{HeaderMap, Method, StatusCode};
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
 use crate::config::hosts;
-use crate::error::{Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure};
+use crate::error::{
+    Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure, usage,
+};
 
 /// A stream of response body chunks.
 ///
@@ -190,6 +192,9 @@ pub struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: ByteStream,
+    /// The URL that answered, when a followed redirect moved the request from the one sent;
+    /// `None` when the URL sent answered.
+    pub redirected_to: Option<String>,
 }
 
 impl fmt::Debug for Response {
@@ -197,19 +202,20 @@ impl fmt::Debug for Response {
         f.debug_struct("Response")
             .field("status", &self.status.as_u16())
             .field("headers", &redact::header_map(&self.headers))
+            .field("redirected_to", &self.redirected_to.as_deref().map(redact::url))
             .finish_non_exhaustive()
     }
 }
 
 impl Response {
     pub fn new(status: StatusCode, headers: HeaderMap, body: ByteStream) -> Self {
-        Self { status, headers, body }
+        Self { status, headers, body, redirected_to: None }
     }
 
     /// Build a fully-buffered response. Used by fakes and by anything that has already read
     /// the body.
     pub fn from_bytes(status: StatusCode, headers: HeaderMap, body: Bytes) -> Self {
-        Self { status, headers, body: once_stream(body) }
+        Self { status, headers, body: once_stream(body), redirected_to: None }
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -333,7 +339,7 @@ impl InstanceScope {
     /// Whether `url` is on the instance, as [`confine`](crate::http::confine()) judges it, or is
     /// an `https` upgrade of a URL that is: an `http` instance's own host and port (each scheme's
     /// default filled in) under `https`.
-    fn holds(&self, url: &reqwest::Url) -> bool {
+    pub(crate) fn holds(&self, url: &reqwest::Url) -> bool {
         super::confine::is_within(url, &self.base) || self.upgraded(url)
     }
 
@@ -461,7 +467,7 @@ impl ReqwestTransport {
     ) -> Result<Response> {
         let Ok(start) = reqwest::Url::parse(&req.url) else {
             // Not a URL: reqwest refuses it, with the error every other caller sees.
-            return self.send(req).await.map(into_response);
+            return Ok(into_response(self.send(req).await?, None));
         };
         let origin;
         let scope = match scope {
@@ -490,12 +496,13 @@ impl ReqwestTransport {
             }
             let resp = self.send(hop).await?;
 
+            let redirected_to = (current != start).then(|| current.to_string());
             let Some(next) = redirect_target(&resp, &current) else {
-                return Ok(into_response(resp));
+                return Ok(into_response(resp, redirected_to));
             };
             let Some((method, body, headers)) = redirected(resp.status(), method, replay, headers)
             else {
-                return Ok(into_response(resp));
+                return Ok(into_response(resp, redirected_to));
             };
             if followed == MAX_REDIRECTS {
                 return Err(redirect_refused(
@@ -513,7 +520,7 @@ impl ReqwestTransport {
             // A body is the request itself, a secret's value or an issue's text, and the
             // instance is the only place it was meant for. The caller gets the redirect.
             if off_instance && !matches!(body, OutBody::Empty) {
-                return Ok(into_response(resp));
+                return Ok(into_response(resp, redirected_to));
             }
             if tls == TlsPolicy::AcceptInvalidCerts && !may_follow(&start, &next) {
                 return Err(Error::new(ErrorKind::InsecureRedirectRefused {
@@ -651,7 +658,9 @@ fn redirect_refused(reason: RedirectRefusal, next: &reqwest::Url) -> Error {
 /// the instance's base. A redirect sees only the URL the request started at, which is not the
 /// base, and this question is a different one: how far `--insecure-skip-tls-verify` reaches,
 /// which is an origin, upgrade included. What a followed redirect *carries* is decided
-/// separately, by [`InstanceScope`]; see the module documentation.
+/// separately, by [`InstanceScope`]; see the module documentation. A followed upgrade is
+/// reported once by the client that sent a credential through it (see `Client::note_upgrade`),
+/// since the token crossed plain http to reach it.
 fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
     let upgrade = start.scheme() == "http"
         && next.scheme() == "https"
@@ -670,8 +679,9 @@ fn origin_of(url: &reqwest::Url) -> String {
     )
 }
 
-/// The [`Response`] for what reqwest answered: status, headers and the body as a stream.
-fn into_response(resp: reqwest::Response) -> Response {
+/// The [`Response`] for what reqwest answered: status, headers and the body as a stream, and
+/// [`Response::redirected_to`].
+fn into_response(resp: reqwest::Response, redirected_to: Option<String>) -> Response {
     let host = host_of(resp.url().as_str());
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -680,7 +690,7 @@ fn into_response(resp: reqwest::Response) -> Response {
     // retry policy treats them differently: bytes already delivered means the request
     // *was* processed.
     let body = resp.bytes_stream().map_err(move |e| classify_reqwest_body(&e, &host)).boxed();
-    Response::new(status, headers, body)
+    Response { redirected_to, ..Response::new(status, headers, body) }
 }
 
 impl Transport for ReqwestTransport {
@@ -688,7 +698,13 @@ impl Transport for ReqwestTransport {
         Box::pin(async move {
             match &self.redirects {
                 Redirects::Followed(tls, scope) => self.follow(req, *tls, scope.as_ref()).await,
-                Redirects::ByClient => self.send(req).await.map(into_response),
+                Redirects::ByClient => {
+                    let sent = reqwest::Url::parse(&req.url).ok();
+                    let resp = self.send(req).await?;
+                    let redirected_to =
+                        sent.filter(|sent| sent != resp.url()).map(|_| resp.url().to_string());
+                    Ok(into_response(resp, redirected_to))
+                }
             }
         })
     }
@@ -893,6 +909,9 @@ pub struct Canned {
     pub status: StatusCode,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// Where a redirect the fake pretends to have followed landed: the response's
+    /// [`Response::redirected_to`].
+    pub redirected_to: Option<String>,
 }
 
 impl Canned {
@@ -901,6 +920,7 @@ impl Canned {
             status: StatusCode::from_u16(status).expect("test used an invalid status code"),
             headers: Vec::new(),
             body: Bytes::new(),
+            redirected_to: None,
         }
     }
 
@@ -931,6 +951,12 @@ impl Canned {
 
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
         self.headers.push((name.to_owned(), value.into()));
+        self
+    }
+
+    /// Answer as if a redirect to `url` had been followed.
+    pub fn with_redirect_to(mut self, url: impl Into<String>) -> Self {
+        self.redirected_to = Some(url.into());
         self
     }
 }
@@ -1026,7 +1052,7 @@ impl FakeTransport {
         assert!(!replies.is_empty(), "on_sequence needs at least one reply");
         let n = Mutex::new(0usize);
         self.on_fn(method, path, move |_| {
-            let mut i = n.lock().expect("fake transport counter");
+            let mut i = n.lock().unwrap_or_else(PoisonError::into_inner);
             let idx = (*i).min(replies.len() - 1);
             *i += 1;
             replies[idx].clone()
@@ -1042,11 +1068,11 @@ impl FakeTransport {
 
     /// Everything that was requested, in order.
     pub fn calls(&self) -> Vec<RecordedCall> {
-        self.calls.lock().expect("fake transport call log").clone()
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn call_count(&self) -> usize {
-        self.calls.lock().expect("fake transport call log").len()
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// Calls matching a `(method, path)` pair, which is what most assertions want.
@@ -1085,7 +1111,7 @@ impl Transport for FakeTransport {
                 _ => None,
             },
         };
-        self.calls.lock().expect("fake transport call log").push(call.clone());
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).push(call.clone());
 
         let reply = self
             .routes
@@ -1098,11 +1124,11 @@ impl Transport for FakeTransport {
             let Some(reply) = reply else {
                 let known: Vec<String> =
                     self.routes.iter().map(|r| format!("{} {}", r.method, r.path)).collect();
-                return Err(Error::new(ErrorKind::Usage(format!(
+                return Err(usage(format!(
                     "FakeTransport has no canned response for {} {path}; registered: [{}]",
                     req.method,
                     known.join(", ")
-                ))));
+                )));
             };
             let mut headers = HeaderMap::new();
             for (n, v) in &reply.headers {
@@ -1111,7 +1137,10 @@ impl Transport for FakeTransport {
                     http::HeaderValue::from_str(v).expect("test header value"),
                 );
             }
-            Ok(Response::from_bytes(reply.status, headers, reply.body))
+            Ok(Response {
+                redirected_to: reply.redirected_to,
+                ..Response::from_bytes(reply.status, headers, reply.body)
+            })
         })
     }
 

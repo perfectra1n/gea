@@ -256,7 +256,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TwoFactorRequired { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
-        | SavedHostName { .. }
+        | Warning { .. }
         | OauthNotSupported { .. }
         | OauthAuthorizationDenied { .. }
         | OauthStateMismatch { .. }
@@ -277,6 +277,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | CiFailed { .. }
         | CiPending { .. }
         | CiNoRuns { .. }
+        | StillPending { .. }
         | Usage(_)
         | UnknownJsonField { .. }
         | JqCompile { .. }
@@ -286,6 +287,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | UpdateAvailable { .. }
         | Upgrade(_)
         | Io(_)
+        | TargetsFailed { .. }
+        | PartlyDone { .. }
         | Cancelled
         | DryRunWithheld { .. } => false,
     }

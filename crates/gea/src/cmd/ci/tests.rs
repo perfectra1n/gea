@@ -14,8 +14,9 @@ use gitea_model::ActionWorkflowJob;
 use serde_json::json;
 
 use super::view::{self, RunView};
-use super::watch::{Poll, appeared, changes, follow, states};
+use super::watch::{Poll, appeared, follow, states};
 use super::*;
+use crate::cmd::support::poll::changes;
 use crate::cmd::support::testing::{self, on, on_fn};
 
 const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
@@ -156,13 +157,18 @@ fn logs_all_and_job_are_exclusive() {
 fn the_watch_interval_cannot_be_zero_and_defaults_are_as_documented() {
     assert!(parse(&["watch", "--interval", "0"]).is_err());
     let Some(Cmd::Watch(w)) = parse(&["watch"]).unwrap().command else { panic!("watch") };
-    assert_eq!((w.interval, w.appear_timeout), (5, 60));
+    assert_eq!((w.interval.get(), w.appear_timeout), (Duration::from_secs(5), 60));
     let Some(Cmd::Watch(w)) =
         parse(&["watch", "-i", "2", "--appear-timeout", "0"]).unwrap().command
     else {
         panic!("watch")
     };
-    assert_eq!((w.interval, w.appear_timeout), (2, 0));
+    assert_eq!((w.interval.get(), w.appear_timeout), (Duration::from_secs(2), 0));
+    // The duration grammar works too, and the help is unchanged: SECONDS, default 5.
+    let Some(Cmd::Watch(w)) = parse(&["watch", "-i", "1m"]).unwrap().command else {
+        panic!("watch")
+    };
+    assert_eq!(w.interval.get(), Duration::from_secs(60));
 }
 
 #[test]
@@ -1027,7 +1033,8 @@ async fn rerun_hits_the_failed_jobs_route_for_failed_runs_only() {
 /// Bug this prevents: a run with no conclusion, or one this build cannot read, sent to the
 /// rerun route, which Gitea refuses for a run that did not fail; and that one refusal stopping
 /// the loop, so the failed runs after it were never rerun. Only a failed run is rerun, every one
-/// is tried, each is reported, and a refusal fails the command afterwards.
+/// is tried, and a refusal fails the command afterwards, said once: in that error, naming the
+/// run, as the target executor lists a failed target, not as it happens as well.
 #[tokio::test]
 async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_rest() {
     let fake = on(
@@ -1055,13 +1062,54 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
         paths,
         [format!("{RUNS}/6442/rerun-failed-jobs"), format!("{RUNS}/6445/rerun-failed-jobs")]
     );
-    assert_eq!(said.len(), 4, "{said:?}");
-    assert!(said[0].starts_with("could not rerun the failed jobs of ci.yml (run 6442): "));
-    assert_eq!(said[1], "reran failed jobs of lint.yml (run 6445)");
-    assert!(said[2].starts_with("skipped none.yml (run 6447): "), "{said:?}");
-    assert!(said[3].starts_with("skipped odd.yml (run 6446): "), "{said:?}");
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert_eq!(said[0], "reran failed jobs of lint.yml (run 6445)");
+    assert!(said[1].starts_with("skipped none.yml (run 6447): "), "{said:?}");
+    assert!(said[2].starts_with("skipped odd.yml (run 6446): "), "{said:?}");
     let err = reruns.into_result(&resolved(None), None).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
+    assert_eq!((failed.len(), *total), (1, 2), "{err}");
+    let text = rendered(&err);
+    assert_eq!(text.matches("ci.yml (run 6442)").count(), 1, "{text}");
+}
+
+/// Bug this prevents: a refusal said as it happened, then lost when a refused token stopped
+/// the loop on a later run, since the token's error is the answer. As the target executor
+/// does, what failed before the stop and what was not tried are said beside that error.
+#[tokio::test]
+async fn a_refusal_before_a_stop_is_said_beside_it() {
+    let fake = on(
+        testing::transport(),
+        "POST",
+        &format!("{RUNS}/6442/rerun-failed-jobs"),
+        Canned::json(409, r#"{"message":"this run cannot be rerun"}"#),
+    );
+    let fake = Arc::new(on(
+        fake,
+        "POST",
+        &format!("{RUNS}/6446/rerun-failed-jobs"),
+        Canned::json(401, r#"{"message":"token is required"}"#),
+    ));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "failure"),
+        run(6446, "docs.yml", "completed", "failure"),
+    ];
+    let selected = select(&runs, false, None);
+    let mut said = Vec::new();
+    let reruns =
+        rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
+            .await;
+    assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
+    let err = reruns.into_result(&resolved(None), None).unwrap_err();
+    assert_eq!(err.exit_code(), 4, "{err}");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("failed: ci.yml (run 6442): "), "{said:?}");
+    assert_eq!(
+        said[1],
+        "not tried: lint.yml (run 6445), which would fail the same way as docs.yml (run 6446)"
+    );
 }
 
 /// Bug this prevents: `gea ci rerun` passing over a run whose conclusion it cannot read without a
@@ -1123,16 +1171,23 @@ fn ci_status_advice_explains_a_run_it_cannot_read_instead_of_a_rerun() {
     assert!(flat.contains(&crate::args::actions::unreadable_reason("stale")), "{out}");
 }
 
-/// Bug this prevents: a refused token, a missing permission or a dead connection on the first
-/// rerun reported once per failed run, each request sent anyway against a server that had already
-/// said no to all of them. Only the server refusing that one run moves the loop on to the next;
-/// an auth or transport failure is the command's answer at once.
+/// Bug this prevents: a refused token, a missing permission, a rate limit or a failing server
+/// on the first rerun reported once per failed run, each request sent anyway against a server
+/// that had already said no to all of them. What every run would meet alike (`stops_the_reruns`,
+/// which unlike several targets counts a 403 and every 5xx) is the command's answer at once;
+/// the server refusing that one run moves the loop on to the next.
 #[tokio::test]
 async fn an_auth_failure_stops_the_reruns_at_once() {
     for (status, body) in [
         (401, r#"{"message":"token is required"}"#),
         (403, r#"{"message":"forbidden"}"#),
+        (429, r#"{"message":"slow down"}"#),
+        // Unlike several targets, a 403 and every 5xx stop the reruns too: a rerun permission
+        // is the repository's, not one run's, and the next run would meet the same server.
         (500, "{}"),
+        (501, "{}"),
+        (502, "bad gateway"),
+        (504, "gateway timeout"),
     ] {
         let fake = on(
             testing::transport(),
@@ -1154,7 +1209,11 @@ async fn an_auth_failure_stops_the_reruns_at_once() {
         .await;
         let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
         assert_eq!(paths, [format!("{RUNS}/6442/rerun-failed-jobs")], "{status}");
-        assert!(said.is_empty(), "{status}: {said:?}");
+        assert_eq!(
+            said,
+            ["not tried: lint.yml (run 6445), which would fail the same way as ci.yml (run 6442)"],
+            "{status}"
+        );
         assert_eq!(reruns.reran, 0, "{status}");
         let err = reruns.into_result(&resolved(None), None).expect_err("stops at the first");
         assert_ne!(err.exit_code(), 0, "{status}");
@@ -1340,4 +1399,60 @@ fn rerun_with_nothing_to_rerun_replaces_an_old_output_file() {
             "{workflow}"
         );
     }
+}
+
+/// Two runs refused are reported as the target executor reports several failed targets: exit 1,
+/// naming each run and why, out of how many were tried. One refusal stays its own error.
+#[tokio::test]
+async fn several_refused_reruns_are_targets_failed() {
+    let refuse = || Canned::json(409, r#"{"message":"this run cannot be rerun"}"#);
+    let fake =
+        on(testing::transport(), "POST", &format!("{RUNS}/6442/rerun-failed-jobs"), refuse());
+    let fake = on(fake, "POST", &format!("{RUNS}/6445/rerun-failed-jobs"), refuse());
+    let fake =
+        Arc::new(on(fake, "POST", &format!("{RUNS}/6446/rerun-failed-jobs"), testing::empty()));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "failure"),
+        run(6446, "docs.yml", "completed", "failure"),
+    ];
+    let selected = select(&runs, false, None);
+    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await;
+    assert_eq!(reruns.reran, 1);
+    let err = reruns.into_result(&resolved(None), None).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
+    assert_eq!(*total, 3);
+    let named: Vec<&str> = failed.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(named, ["ci.yml (run 6442)", "lint.yml (run 6445)"]);
+}
+
+/// Bug this prevents: the retry for several refused reruns naming the runs' labels
+/// (`ci.yml (run 6442)`) as if `gea ci rerun` took them, unquoted. The retry is `gea ci rerun`
+/// for the same target, which reruns whatever is still failed; refusals that share an exit
+/// class keep it (`TargetsFailed`'s own tests pin the rule).
+#[tokio::test]
+async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
+    let refuse = || Canned::json(409, r#"{"message":"this run cannot be rerun"}"#);
+    let fake =
+        on(testing::transport(), "POST", &format!("{RUNS}/6442/rerun-failed-jobs"), refuse());
+    let fake = Arc::new(on(fake, "POST", &format!("{RUNS}/6445/rerun-failed-jobs"), refuse()));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "failure"),
+    ];
+    let selected = select(&runs, false, None);
+    let reruns = rerun_failed(&testing::api(fake), &slug(), &selected, |_| {}).await;
+    let err = reruns.into_result(&resolved(Some("main")), None).unwrap_err();
+    assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { retry, .. } = err.kind() else { panic!("{err:?}") };
+    assert_eq!(
+        retry.as_ref().map(ToString::to_string).as_deref(),
+        Some("gea ci rerun main --host git.example.org")
+    );
+    let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(text.contains("1. gea ci rerun main --host git.example.org"), "{text}");
+    assert!(!text.contains("1. ci.yml"), "{text}");
+    // The retry reruns whatever is still failed for the target, not only the runs named.
+    assert!(!text.contains("only these"), "{text}");
 }

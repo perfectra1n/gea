@@ -38,7 +38,7 @@ use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Duration;
 
-use gitea_core::config::secrets::{CredStore, EnvStore, Slot};
+use gitea_core::config::secrets::{CredStore, EnvStore, Grant, Slot};
 use gitea_core::config::{ColorPref, Config, Env, HostEntry, HostKey, Hosts};
 use gitea_core::context::git::TrustedRoots;
 use gitea_core::context::{GitCli, GitCtx, RepoContext, ResolveOptions, resolve_repo};
@@ -50,6 +50,7 @@ use gitea_core::http::{
 use gitea_core::oauth::StoredOauth;
 use gitea_core::web::{WebClient, WebCredential};
 
+use crate::cmd::support;
 use crate::exit;
 use crate::global::GlobalOpts;
 use crate::oauth_refresh;
@@ -95,7 +96,7 @@ impl Runtime {
     pub fn new(globals: &GlobalOpts) -> Result<Self> {
         #[cfg(test)]
         if let Some(seam) = testing::installed() {
-            return testing::runtime(globals, seam);
+            return testing::runtime(seam);
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
@@ -195,7 +196,10 @@ impl Runtime {
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| eprintln!("{}", wait_line(n)));
+            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
+            // A warning the client gives as it carries on, such as an `http://` instance that
+            // redirects to `https://`, with the fix it names.
+            .on_warning(move |w: &Error| exit::warn(w, color));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$GITEA_TOKEN` — which is the whole difference between an actionable auth
@@ -334,7 +338,7 @@ impl Runtime {
     /// masked too.
     pub fn trace(&self, message: &str) {
         if self.debug {
-            eprintln!("debug: {message}");
+            support::warn(&format!("debug: {message}"));
         }
     }
 
@@ -399,7 +403,7 @@ impl Runtime {
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
         // write, not a wrong one, but the convention (see `Credentials::secret` above) is that
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
-        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Vec::new(), None)?;
+        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Grant::default())?;
         for kind in creds.take_warnings() {
             exit::warn(&Error::new(kind), exit::color());
         }
@@ -819,7 +823,7 @@ pub mod testing {
         installed().is_some()
     }
 
-    pub(super) fn runtime(_globals: &GlobalOpts, seam: Seam) -> Result<Runtime> {
+    pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;

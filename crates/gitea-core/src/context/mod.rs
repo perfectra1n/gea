@@ -38,16 +38,11 @@
 //!    scoring, the same walk and the same order this module uses for the repository.
 //! 4. `active`, or the sole configured host.
 
-// See the note in `crate::config`: `crate::Error` exceeds clippy's 128-byte threshold because
-// `RequestCtx` is stored inline, so this fires on every fallible function here. The fix
-// belongs in `error/mod.rs`.
-#![allow(clippy::result_large_err)]
-
 pub mod git;
 pub mod remote_url;
 
 use crate::config::{Env, HostKey, Hosts};
-use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result};
+use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result, usage};
 use crate::types::{RepoRef, RepoSlug};
 
 pub use git::{FakeGit, GitCli, GitCtx, Remote};
@@ -282,10 +277,10 @@ pub fn resolve_repo(
                 if a != b {
                     // Silently preferring one would send the request to a host the user did
                     // not name, which for a destructive command is unacceptable.
-                    return Err(Error::new(ErrorKind::Usage(format!(
+                    return Err(usage(format!(
                         "-R names host {a}, but {label} says {b}; they must agree, so drop \
                          one of them"
-                    ))));
+                    )));
                 }
                 // One instance: the entry is the one `--host` spells, as the runtime that builds
                 // the client reads it, so the repository and the client share credentials.
@@ -306,9 +301,10 @@ pub fn resolve_repo(
             tried.push(Attempt::new(label, "not set"));
             continue;
         };
-        let r: RepoRef = found.value.parse().map_err(|e| {
-            Error::new(ErrorKind::Usage(format!("${} is not a repository: {e}", found.name)))
-        })?;
+        let r: RepoRef = found
+            .value
+            .parse()
+            .map_err(|e| usage(format!("${} is not a repository: {e}", found.name)))?;
         let host = match &r.host {
             Some(h) => hosts.lookup(h)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
@@ -405,10 +401,10 @@ pub fn resolve_repo(
         // exactly why `set-default` is the documented escape hatch for SSH aliases and for
         // any URL shape this parser gets wrong.
         let r: RepoRef = value.parse().map_err(|e| {
-            Error::new(ErrorKind::Usage(format!(
+            usage(format!(
                 "git config {key} is {value:?}, which is not `{RESOLVED_BASE}`, \
                  `{RESOLVED_NONE}`, `owner/name`, or `host/owner/name`: {e}"
-            )))
+            ))
         })?;
         let host = match &r.host {
             Some(h) => hosts.lookup(h)?,

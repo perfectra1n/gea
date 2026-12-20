@@ -26,7 +26,7 @@ use std::ffi::OsString;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::config::Config;
-use gitea_core::error::Result;
+use gitea_core::error::{Error, ErrorKind, Result, WarningFix};
 use serde_json::{Value, json};
 
 use super::auth::common::{self};
@@ -135,16 +135,16 @@ pub struct ImportArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     match &args.command {
-        Cmd::Set(a) => set(globals, a),
+        Cmd::Set(a) => set(a),
         Cmd::List(a) => list(globals, a),
-        Cmd::Delete(a) => delete(globals, a),
-        Cmd::Import(a) => import(globals, a),
+        Cmd::Delete(a) => delete(a),
+        Cmd::Import(a) => import(a),
     }
 }
 
 // ------------------------------------------------------------------------------------ set
 
-fn set(_globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
+fn set(args: &SetArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let expansion = args.expansion.trim();
@@ -277,7 +277,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- delete
 
-fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
+fn delete(args: &DeleteArgs) -> Result<()> {
     let mut config = Config::load(common::env())?;
     let name = args.name.trim();
     let Some(expansion) = config.alias(name) else {
@@ -293,7 +293,7 @@ fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
 
 // --------------------------------------------------------------------------------- import
 
-fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
+fn import(args: &ImportArgs) -> Result<()> {
     let text = if args.file == "-" {
         support::read_stdin("", &mut std::io::stdin())?
     } else {
@@ -313,12 +313,12 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
         // twenty-nine, not zero.
         let existing = config.aliases();
         if existing.contains_key(name) && !args.clobber {
-            skipped.push(format!("{name}: already set (pass --clobber to replace it)"));
+            skipped.push(already_set(name, &args.file));
             continue;
         }
         if let Err(e) = check_name(name).and_then(|()| check_expansion(name, expansion, &existing))
         {
-            skipped.push(format!("{name}: {e}"));
+            skipped.push(refused(name, &e, &args.file));
             continue;
         }
         config.set_alias(name, expansion)?;
@@ -328,13 +328,29 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     if added > 0 {
         config.save()?;
     }
-    for line in &skipped {
-        common::warn(&gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
-            "skipped {line}"
-        ))));
+    for kind in skipped {
+        common::warn(&gitea_core::Error::new(kind));
     }
     support::note(&term, &format!("imported {added} of {} alias(es)", incoming.len()));
     Ok(())
+}
+
+/// The warning for an imported alias skipped because one by that name exists; importing `file`
+/// again with `--clobber` replaces it.
+pub(crate) fn already_set(name: &str, file: &str) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!("skipped {name}: an alias by that name exists"),
+        fix: WarningFix::ReplaceAlias { file: file.to_owned() },
+    }
+}
+
+/// The warning for an imported alias refused for `why`; correcting it in `file` and importing
+/// again installs it.
+pub(crate) fn refused(name: &str, why: &Error, file: &str) -> ErrorKind {
+    ErrorKind::Warning {
+        problem: format!("skipped {name}: {why}"),
+        fix: WarningFix::CorrectAlias { name: name.to_owned(), file: file.to_owned() },
+    }
 }
 
 /// Both shapes a hand-written file takes: a bare table of `name = "expansion"`, and one wrapped in
