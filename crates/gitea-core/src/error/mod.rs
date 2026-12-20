@@ -492,7 +492,8 @@ impl CheckSubject {
     pub fn describe(&self) -> String {
         match self {
             Self::PullRequest { index } => format!("pull request {index}"),
-            Self::Commit { rev, .. } => format!("commit {rev}"),
+            // A ref name may hold what a terminal would obey (a C1 control, a line separator).
+            Self::Commit { rev, .. } => format!("commit {}", render::prose_name(rev)),
         }
     }
 
@@ -1798,6 +1799,18 @@ mod tests {
         // A refusal is not a usage error: the command line was fine, the install is not ours.
         let refused = ErrorKind::Upgrade(UpgradeProblem::CargoManaged { path: "/x/gea".into() });
         assert_eq!(refused.exit_code(), 1);
+    }
+
+    /// **Security.** Bug this prevents: a headline naming a ref that holds a C1 control or a
+    /// line separator, which git allows in a ref name, sending it raw to the terminal.
+    #[test]
+    fn a_subject_in_prose_shows_control_characters_as_escapes() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
+        let subject = CheckSubject::Commit { rev: "a\u{9b}2Jb\u{2028}c".into(), sha };
+        let text = subject.describe();
+        assert!(!text.chars().any(|c| c.is_control() || c == '\u{2028}'), "{text:?}");
+        assert_eq!(text, r#"commit "a\u{9b}2Jb\u{2028}c""#);
     }
 
     /// Bug this prevents: the advice for a pending check on branch `fix$(touch x)` printing

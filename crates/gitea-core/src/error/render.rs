@@ -382,7 +382,7 @@ fn not_found_headline(
 /// Rust string literal (`"my team"`), which keeps a name with a space in it one name and shows a
 /// control character as an escape rather than sending it to the terminal. Prose, not a command:
 /// a command quotes with [`shell_word`](crate::dry_run::shell_word).
-fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
     if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
         format!("{name:?}").into()
     } else {
@@ -899,9 +899,22 @@ impl Command {
     }
 }
 
+/// Every part of a printed command is defanged as it is written, control characters shown as
+/// caret notation: shell quoting keeps an operand one word, but does nothing for the terminal the
+/// advice is read on, and a ref name may hold a C1 control or a line separator. Such a command no longer pastes as the original
+/// value, which it could not have anyway.
 impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let operands = |f: &mut std::fmt::Formatter<'_>| {
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        f.write_str(&defanged(&raw))
+    }
+}
+
+impl Command {
+    /// The command as quoted for a shell, before [`defanged`].
+    fn write_raw(&self, f: &mut String) -> std::fmt::Result {
+        let operands = |f: &mut String| {
             self.operands.iter().try_for_each(|o| write!(f, " {}", crate::dry_run::shell_word(o)))
         };
         let flag_like = self.operands.iter().any(|o| o.starts_with('-'));
@@ -2663,10 +2676,12 @@ fn masked_note() -> Line {
 }
 
 /// `s` with every control character written in caret notation (`ESC` as `^[`, a newline as
-/// `^J`, `DEL` as `^?`) or, past the C0 range, as `\u{…}`: text from a request body is shown
-/// as data, and a raw escape sequence in it would reprogram the terminal reading the remedy.
+/// `^J`, `DEL` as `^?`) or, past the C0 range, as `\u{…}`, and the line and paragraph separators
+/// (U+2028, U+2029) as `\u{…}` too: text from a request body or a printed command is shown as
+/// data, and a raw escape sequence in it would reprogram the terminal reading the remedy.
 fn defanged(s: &str) -> Cow<'_, str> {
-    if !s.chars().any(char::is_control) {
+    let unprintable = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !s.chars().any(unprintable) {
         return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len() + 8);
@@ -2677,7 +2692,7 @@ fn defanged(s: &str) -> Cow<'_, str> {
                 out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
             }
             0x7f => out.push_str("^?"),
-            n if c.is_control() => {
+            n if unprintable(c) => {
                 let _ = write!(out, "\\u{{{n:x}}}");
             }
             _ => out.push(c),
@@ -4852,6 +4867,22 @@ mod tests {
         // Before the `--` that ends the flags, like any flag.
         let dashed = command_with("ci", &["-wip"], None, None).flag_value("-R", "-o/r");
         assert_eq!(dashed.to_string(), "gea ci -R=-o/r -- -wip");
+    }
+
+    /// **Security.** Bug this prevents: a hint naming a ref or a value that holds a control
+    /// character (an ESC sequence, a C1 CSI) or a line separator, which the terminal reading the
+    /// advice would obey. Quoting keeps a word one word for a shell; it does nothing for a
+    /// terminal, so every part of a printed command is defanged too.
+    #[test]
+    fn a_printed_command_shows_control_characters_as_text() {
+        let cmd = command_with("commit status", &["a\u{1b}]0;owned\u{7}b"], Some("h"), None)
+            .flag_value("--head", "x\u{9b}2Jy\u{2028}z");
+        let text = cmd.to_string();
+        assert!(!text.chars().any(|c| c.is_control() || c == '\u{2028}'), "{text:?}");
+        assert_eq!(
+            text,
+            "gea commit status 'a^[]0;owned^Gb' --host h --head 'x\\u{9b}2Jy\\u{2028}z'"
+        );
     }
 
     /// A wait that reached its deadline: the headline says what and for how long, in the
