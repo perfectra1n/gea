@@ -102,9 +102,11 @@ async fn follow_one(
         }
         let read = log_outage.record(log_so_far(tail, job.id).await)?;
         // A log that printed and then reads as missing may be one moving to storage as its job
-        // ends: read again a few times before calling it replaced.
+        // ends, and so may the log of a job that ran and finished before its first read: read
+        // again a few times before calling it replaced, or empty.
+        let may_come = !seen.is_empty() || finished.as_ref().is_some_and(ran);
         let read = match read {
-            Some(log) if log.is_empty() && !seen.is_empty() && vanished < VANISHED_POLLS => {
+            Some(log) if log.is_empty() && may_come && vanished < VANISHED_POLLS => {
                 vanished += 1;
                 None
             }
@@ -129,10 +131,12 @@ async fn follow_one(
             if let Some(done) = &finished {
                 out(&lines.finish())?;
                 if seen.is_empty() {
-                    note(&format!(
-                        "{name}: never started ({})",
-                        defang_line(super::outcome(&done.status, &done.conclusion))
-                    ));
+                    let outcome = defang_line(super::outcome(&done.status, &done.conclusion));
+                    note(&if ran(done) {
+                        format!("{name}: finished ({outcome}), but its log could not be read")
+                    } else {
+                        format!("{name}: never started ({outcome})")
+                    });
                 }
                 return Ok(Followed::Done);
             }
@@ -146,6 +150,12 @@ async fn follow_one(
             return Ok(Followed::TimedOut);
         }
     }
+}
+
+/// Whether a runner took the job: it has a start time or steps. Decided by the job, never by an
+/// empty log, which a job that ran can have for a moment as its log moves to storage.
+fn ran(job: &ActionWorkflowJob) -> bool {
+    job.started_at.is_some() || !job.steps.is_empty()
 }
 
 /// How many polls in a row a log that has printed may read as missing before the follow stops.
@@ -409,6 +419,47 @@ mod tests {
         let (got, out, _) = follow(fake, &[job(11, "build")], "0", true).await;
         assert_eq!(got.unwrap(), Followed::Done);
         assert_eq!(out, "a\nb\nlast\n");
+    }
+
+    /// A job that ran and finished, as the server reports it.
+    fn ran_and_finished() -> Canned {
+        Canned::json(
+            200,
+            r#"{"id":11,"status":"completed","conclusion":"success","started_at":"2026-12-20T10:00:00Z"}"#,
+        )
+    }
+
+    /// Bug this prevents: a job that ran, whose log was not readable yet on the first read after
+    /// it finished (a 404 while it moves to storage), noted as "never started" with its whole log
+    /// unprinted. The log is read again with the grace a vanished log gets.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_jobs_first_missing_log_is_read_again() {
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = FakeTransport::new()
+            .on(testing::method("GET"), JOB_11, ran_and_finished())
+            .on_sequence(
+                testing::method("GET"),
+                LOG_11,
+                vec![missing(), missing(), Canned::text(200, "built\n")],
+            );
+        let (got, out, notes) = follow(fake, &[job(11, "build")], "0", true).await;
+        assert_eq!(got.unwrap(), Followed::Done);
+        assert_eq!(out, "built\n");
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// A job that ran but whose log never became readable is not one that "never started".
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_ran_without_a_readable_log_does_not_read_as_never_started() {
+        let fake = FakeTransport::new().on(testing::method("GET"), JOB_11, ran_and_finished()).on(
+            testing::method("GET"),
+            LOG_11,
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let (got, out, notes) = follow(fake, &[job(11, "build")], "0", true).await;
+        assert_eq!(got.unwrap(), Followed::Done);
+        assert_eq!(out, "");
+        assert_eq!(notes, ["build: finished (success), but its log could not be read"]);
     }
 
     /// A job cancelled before a runner took it: nothing to print, and the note says why.
