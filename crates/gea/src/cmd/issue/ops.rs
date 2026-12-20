@@ -1416,7 +1416,7 @@ mod tests {
         );
         let e = result.unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
-        assert!(e.to_string().contains("gea pr close 2"), "{e}");
+        assert!(e.to_string().contains("gea pr close 2 --host forge.test -R o/r"), "{e}");
         assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
 
         let (result, _) = testing::run_captured(

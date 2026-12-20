@@ -381,17 +381,25 @@ impl IssueVerb {
         }
     }
 
-    /// The refusal for `gea issue <verb> N` on a pull request, naming what to run instead.
-    fn refuse_pull_request(self, n: IssueIndex) -> gitea_core::Error {
+    /// The refusal for `gea issue <verb> N` on a pull request in `slug`, naming what to run
+    /// instead, on the same instance and repository.
+    fn refuse_pull_request(self, n: IssueIndex, slug: &RepoSlug) -> gitea_core::Error {
+        let pr = |verb: &str| {
+            gitea_core::error::render::command(
+                &format!("pr {verb} {n}"),
+                crate::session::instance().as_deref(),
+                Some(slug),
+            )
+        };
         match self {
             Self::Delete => support::usage(format!(
                 "#{n} is a pull request, and `gea issue delete` deletes only issues; close it \
-                 with `gea pr close {n}`"
+                 with `{}`",
+                pr("close")
             )),
-            Self::Close | Self::Reopen | Self::Lock | Self::Unlock => support::usage(format!(
-                "#{n} is a pull request; use `gea pr {} {n}`",
-                self.as_str()
-            )),
+            Self::Close | Self::Reopen | Self::Lock | Self::Unlock => {
+                support::usage(format!("#{n} is a pull request; use `{}`", pr(self.as_str())))
+            }
         }
     }
 }
@@ -409,7 +417,7 @@ pub async fn issue_target(
 ) -> Result<Issue> {
     let issue = get_issue(api, slug, n).await?;
     if issue.pull_request.is_some() {
-        return Err(verb.refuse_pull_request(n));
+        return Err(verb.refuse_pull_request(n, slug));
     }
     Ok(issue)
 }
