@@ -422,8 +422,9 @@ struct Minted<'a> {
 
 /// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
 /// way `gea config set` validates them. A login without them keeps what the host has; a new
-/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate, unless
-/// `--client-key` names the new one's. Returns the settings dropped that way, to be said.
+/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate; with
+/// `--client-key` the two are checked and set as a pair. Returns the settings dropped, to be
+/// said.
 fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<InstanceKey>> {
     let cwd = std::env::current_dir()?;
     let text = |flag: &str, p: &Path| {
@@ -436,15 +437,19 @@ fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<I
         setup.hosts.instance_set(key, InstanceKey::CaFile, &text("--ca-file", ca)?, &cwd)?;
     }
     if let Some(cert) = &args.client_cert {
-        // A new certificate clears a stored key, which belonged to the old one; the
-        // certificate alone may lack the key, and the pair is checked when the key is set.
         let cert = text("--client-cert", cert)?;
-        cleared = setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
-        if let Some(k) = &args.client_key {
-            let k = text("--client-key", k)?;
-            setup.hosts.instance_set(key, InstanceKey::ClientKey, &k, &cwd)?;
-            // The old key was replaced, not left unset: nothing to say.
-            cleared.retain(|c| *c != InstanceKey::ClientKey);
+        match &args.client_key {
+            // Checked and set as a pair, whatever key was stored: a certificate renewed in
+            // place with its new key is one step.
+            Some(k) => {
+                let k = text("--client-key", k)?;
+                setup.hosts.instance_set_identity(key, &cert, &k, &cwd)?;
+            }
+            // A new certificate clears a stored key, which belonged to the old one; the
+            // certificate alone may lack the key, and the pair is checked when the key is set.
+            None => {
+                cleared = setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?
+            }
         }
     }
     for header in &args.headers {

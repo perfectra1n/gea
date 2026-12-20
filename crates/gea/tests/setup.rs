@@ -1084,6 +1084,44 @@ fn a_login_with_a_new_client_cert_says_the_old_key_was_cleared() {
     assert!(!text.contains("client.key"), "{text}");
 }
 
+/// Bug this prevents: a client certificate renewed in place (the same path, a new key) refused
+/// by `config set client_cert` because the old key no longer fits it, and refused by
+/// `auth login --client-cert --client-key` because the certificate was checked against the old
+/// key before the new one was set.
+#[test]
+fn a_certificate_renewed_in_place_is_taken_by_config_set_and_by_login() {
+    let dir = tmp();
+    let host = user_stub("tester");
+    let copy = |from: &str, to: &str| {
+        std::fs::copy(tls_fixture(from), dir.path().join(to)).unwrap();
+    };
+    let at = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
+    let login = |cert: &str, key: &str| {
+        cmd(dir.path())
+            .args(["auth", "login", "--host", &host, "--with-token"])
+            .args(["--client-cert", cert, "--client-key", key])
+            .write_stdin("tok\n")
+            .assert()
+            .success()
+    };
+    copy("client.pem", "me.pem");
+    copy("client.key", "old.key");
+    login(&at("me.pem"), &at("old.key"));
+    // Renewed in place, its new key beside it: one login sets the pair, said as no clearing.
+    copy("server.pem", "me.pem");
+    copy("server.key", "new.key");
+    login(&at("me.pem"), &at("new.key")).stderr(contains("client_key cleared").not());
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(text.contains("new.key") && !text.contains("old.key"), "{text}");
+    // Renewed again, through config set: the key it no longer fits is cleared, and said.
+    copy("client.pem", "me.pem");
+    cmd(dir.path())
+        .args(["config", "set", "client_cert", &at("me.pem"), "--host", &host])
+        .assert()
+        .success()
+        .stderr(contains("client_key cleared"));
+}
+
 /// Bug this prevents: a login that failed leaving its connection flags behind in hosts.toml, or
 /// a bad file accepted and only failing the next command.
 #[test]

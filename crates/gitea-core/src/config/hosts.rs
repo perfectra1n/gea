@@ -892,21 +892,33 @@ impl Hosts {
             }
             InstanceKey::ClientCert => {
                 let path = pem()?;
-                // The certificate already stored keeps its key, and is checked with it. Another
-                // is checked alone: a saved `client_key` belonged to the old certificate, so it
-                // is cleared rather than tried against the new one. A file holding the key too
-                // must hold a usable pair; one holding only the certificate waits for
-                // `client_key`, which checks the pair.
+                // Another certificate is checked alone: a saved `client_key` belonged to the
+                // old one, so it is cleared rather than tried against the new one. The
+                // certificate already stored keeps its key and is checked with it, unless it
+                // was renewed in place and the key no longer fits: then the key is cleared, as
+                // for another certificate. A file holding the key too must hold a usable pair;
+                // one holding only the certificate waits for `client_key`, which checks the pair.
                 let same = settings.client_cert.as_ref() == Some(&path);
                 if !same && settings.client_key.take().is_some() {
                     cleared.push(InstanceKey::ClientKey);
                 }
                 let with_key = std::fs::read(path.as_path()).is_ok_and(|b| holds_private_key(&b));
-                let key = settings.client_key.as_ref().map(PemPath::as_path);
-                let checked = if key.is_some() || with_key {
-                    load_identity(path.as_path(), key).map(drop).map_err(|(_, why)| why)
-                } else {
-                    load_roots(path.as_path()).map(drop)
+                let check = |key: Option<&Path>| {
+                    if key.is_some() || with_key {
+                        load_identity(path.as_path(), key).map(drop).map_err(|(_, why)| why)
+                    } else {
+                        load_roots(path.as_path()).map(drop)
+                    }
+                };
+                let stored = settings.client_key.clone();
+                let checked = match stored.as_ref().map(PemPath::as_path).map(|k| check(Some(k))) {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(_)) => {
+                        settings.client_key = None;
+                        cleared.push(InstanceKey::ClientKey);
+                        check(None)
+                    }
+                    None => check(None),
                 };
                 checked.map_err(|why| refuse(k, &path, why))?;
                 settings.client_cert = Some(path);
@@ -939,6 +951,37 @@ impl Hosts {
             entry.settings = settings;
         }
         Ok(cleared)
+    }
+
+    /// Set `client_cert` and `client_key` on `key` together, from paths as typed (resolved as
+    /// [`Hosts::instance_set`] resolves them), after checking that they make a pair. Whatever
+    /// key was stored before is replaced, so a certificate renewed in place with its new key is
+    /// one step, not a certificate checked against the old key first. Nothing changes when the
+    /// pair does not fit.
+    pub fn instance_set_identity(
+        &mut self,
+        key: &HostKey,
+        cert: &str,
+        private_key: &str,
+        cwd: &Path,
+    ) -> Result<()> {
+        if self.get(key).is_none() {
+            return Err(self.unknown_host(key.as_str()));
+        }
+        let cert = PemPath::resolve(Path::new(cert.trim()), cwd)?;
+        let private_key = PemPath::resolve(Path::new(private_key.trim()), cwd)?;
+        load_identity(cert.as_path(), Some(private_key.as_path())).map_err(|(k, why)| {
+            let path = match k {
+                InstanceKey::ClientKey => &private_key,
+                _ => &cert,
+            };
+            usage(format!("{} for {k} cannot be used: {why}", path.as_path().display()))
+        })?;
+        if let Some(entry) = self.get_mut(key) {
+            entry.settings.client_cert = Some(cert);
+            entry.settings.client_key = Some(private_key);
+        }
+        Ok(())
     }
 
     /// Remove `k` from `key`, returning every key that was removed: unsetting `client_cert`
@@ -2367,6 +2410,38 @@ kind = "pat"
             h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
         assert!(cleared.is_empty());
         assert!(h.instance_get(&key, InstanceKey::ClientKey).is_some());
+    }
+
+    /// Bug this prevents: a certificate renewed in place (the same path, a new key elsewhere)
+    /// refused by `config set client_cert`, checked against the old key it no longer fits.
+    /// The old key is cleared and the certificate checked alone, as for a new path.
+    #[test]
+    fn a_certificate_renewed_in_place_clears_the_key_it_no_longer_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let copy = |from: &str, to: &str| {
+            std::fs::copy(tls_fixtures().join(from), dir.path().join(to)).unwrap();
+        };
+        copy("client.pem", "me.pem");
+        copy("client.key", "old.key");
+        h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "old.key", dir.path()).unwrap();
+        // Renewed: the same file now holds another certificate, whose key is elsewhere.
+        copy("server.pem", "me.pem");
+        copy("server.key", "new.key");
+        let cleared = h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path()).unwrap();
+        assert_eq!(cleared, [InstanceKey::ClientKey]);
+        h.instance_set(&key, InstanceKey::ClientKey, "new.key", dir.path()).unwrap();
+        // Both set at once, as a pair: checked together, whatever key was stored.
+        copy("client.pem", "me.pem");
+        copy("client.key", "newer.key");
+        h.instance_set_identity(&key, "me.pem", "newer.key", dir.path()).unwrap();
+        let stored = h.instance_get(&key, InstanceKey::ClientKey).unwrap();
+        assert!(stored.ends_with("newer.key"), "{stored}");
+        // A pair that does not fit is refused, and nothing changes.
+        let e = h.instance_set_identity(&key, "me.pem", "new.key", dir.path());
+        assert!(e.is_err());
+        assert!(h.instance_get(&key, InstanceKey::ClientKey).unwrap().ends_with("newer.key"));
     }
 
     #[test]
