@@ -3,6 +3,7 @@ source: crates/gea/tests/setup.rs
 expression: report
 ---
 == gea config list
+api_completion	enabled	default
 browser		default
 color	auto	default
 credential_store	keyring	default

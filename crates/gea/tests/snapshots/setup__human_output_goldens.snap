@@ -15,6 +15,7 @@ git.example.org (https://git.example.org)
 
 == gea config list
 KEY               VALUE    SOURCE
+api_completion    enabled  default
 browser                    default
 color             auto     default
 credential_store  keyring  default
@@ -27,6 +28,7 @@ prompt            enabled  default
 
 == gea config list --host git.example.org
 KEY               VALUE    SOURCE
+api_completion    enabled  default
 browser                    default
 color             auto     default
 credential_store  keyring  default

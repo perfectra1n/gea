@@ -413,7 +413,18 @@ pub enum GitProtocol {
     Ssh,
 }
 
+/// Whether shell completion may ask the instance for values (issue numbers, labels, branches):
+/// the `api_completion` preference. Values from `hosts.toml`, `config.toml` and git complete
+/// either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApiCompletion {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
 str_enum!(Prompt, Enabled => "enabled", Disabled => "disabled");
+str_enum!(ApiCompletion, Enabled => "enabled", Disabled => "disabled");
 str_enum!(GitProtocol, Https => "https", Ssh => "ssh");
 str_enum!(ColorPref, Auto => "auto", Always => "always", Never => "never");
 
@@ -423,6 +434,7 @@ str_enum!(ColorPref, Auto => "auto", Always => "always", Never => "never");
 /// [`Config::aliases`] / [`Config::set_alias`] instead of `config set`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PrefKey {
+    ApiCompletion,
     Browser,
     Color,
     CredentialStore,
@@ -437,6 +449,7 @@ pub enum PrefKey {
 impl PrefKey {
     /// Every preference, in the order `config list` shows them.
     pub const ALL: &'static [Self] = &[
+        Self::ApiCompletion,
         Self::Browser,
         Self::Color,
         Self::CredentialStore,
@@ -450,6 +463,7 @@ impl PrefKey {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ApiCompletion => "api_completion",
             Self::Browser => "browser",
             Self::Color => "color",
             Self::CredentialStore => "credential_store",
@@ -472,6 +486,7 @@ impl std::fmt::Display for PrefKey {
 /// Recognized preference keys, following `gh`'s vocabulary wherever `gh` has one: the names of
 /// [`PrefKey::ALL`], for callers that want strings.
 pub const KEYS: &[&str] = &[
+    "api_completion",
     "browser",
     "color",
     "credential_store",
@@ -744,6 +759,11 @@ impl Config {
         self.parsed(host, "prompt")
     }
 
+    /// Whether shell completion may ask `host` for values. Default: [`ApiCompletion::Enabled`].
+    pub fn api_completion(&self, host: Option<&str>) -> ApiCompletion {
+        self.parsed(host, "api_completion")
+    }
+
     pub fn browser(&self, host: Option<&str>) -> Option<String> {
         self.string(host, "browser")
     }
@@ -862,6 +882,10 @@ fn check_value(key: &'static str, value: &str) -> Result<String> {
         "prompt" => {
             value.parse::<Prompt>().map(|v| v.as_str().to_owned()).map_err(|()| bad(Prompt::VALUES))
         }
+        "api_completion" => value
+            .parse::<ApiCompletion>()
+            .map(|v| v.as_str().to_owned())
+            .map_err(|()| bad(ApiCompletion::VALUES)),
         "color" => value
             .parse::<ColorPref>()
             .map(|v| v.as_str().to_owned())
@@ -884,6 +908,7 @@ fn check_value(key: &'static str, value: &str) -> Result<String> {
 fn default_for(key: &str) -> String {
     match key {
         "prompt" => Prompt::default().as_str().to_owned(),
+        "api_completion" => ApiCompletion::default().as_str().to_owned(),
         "color" => ColorPref::default().as_str().to_owned(),
         "credential_store" => CredentialStore::default().as_str().to_owned(),
         "git_protocol" => GitProtocol::default().as_str().to_owned(),
