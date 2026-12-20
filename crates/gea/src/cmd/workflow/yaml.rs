@@ -337,9 +337,10 @@ fn read_field<'a>(
             let shown = readable(line.value).unwrap_or_default().to_owned();
             if key == "default" {
                 current.default = shown;
-                // A bare `default:` is YAML's null, no default at all, unless its value is
-                // indented below it (see `swallowed`).
-                current.default_declared = !line.value.is_empty();
+                // A bare `default:` and an unquoted null are YAML's null, no default at all,
+                // unless the value is indented below the key (see `swallowed`).
+                current.default_declared =
+                    !matches!(line.value, "" | "~" | "null" | "Null" | "NULL");
             } else {
                 current.description = shown;
             }
@@ -441,6 +442,22 @@ jobs:
         assert!(by("bare").required);
         assert!(!by("commented").default_declared, "{:?}", by("commented"));
         assert!(by("below").default_declared, "{:?}", by("below"));
+    }
+
+    /// YAML's spellings of null are no default either; quoted, they are the text.
+    #[test]
+    fn a_null_default_declares_no_default() {
+        let p = parse(
+            "on:\n  workflow_dispatch:\n    inputs:\n      tilde:\n        default: ~\n      lower:\n        default: null\n      title:\n        default: Null\n      upper:\n        default: NULL # none\n      quoted:\n        default: \"null\"\n      word:\n        default: nullable\n",
+        );
+        let inputs = p.dispatch.unwrap();
+        let by = |n: &str| inputs.iter().find(|i| i.name == n).unwrap();
+        for none in ["tilde", "lower", "title", "upper"] {
+            assert!(!by(none).default_declared, "{:?}", by(none));
+        }
+        assert!(by("quoted").default_declared);
+        assert_eq!(by("quoted").default, "null");
+        assert!(by("word").default_declared);
     }
 
     /// Bug this prevents: `default: |` read as the default `|`, which a prompt then pre-filled
