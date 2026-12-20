@@ -288,6 +288,72 @@ mod tests {
         }
     }
 
+    /// What `render::command_with` relies on: every leaf with an operand reads one that starts
+    /// with `-` as that operand when it follows `--`, with the global flags before it, so a
+    /// printed `gea milestone view --host h -R o/r -- -rc1` runs as shown. `gea api` included.
+    #[test]
+    fn every_leaf_reads_an_operand_after_a_double_dash() {
+        fn leaves(cmd: &clap::Command, path: &[String], out: &mut Vec<Vec<String>>) {
+            if !cmd.has_subcommands() {
+                if cmd.get_positionals().next().is_some() {
+                    out.push(path.to_vec());
+                }
+                return;
+            }
+            for sub in cmd.get_subcommands().filter(|s| s.get_name() != "raw") {
+                let mut deeper = path.to_vec();
+                deeper.push(sub.get_name().to_owned());
+                leaves(sub, &deeper, out);
+            }
+        }
+        let mut found = Vec::new();
+        leaves(&root(), &[], &mut found);
+        assert!(found.iter().any(|p| p == &["api"]), "{found:?}");
+        for path in found {
+            let mut argv = vec!["gea".to_owned()];
+            argv.extend(path.iter().cloned());
+            argv.extend(["--host", "h.example", "-R", "o/r", "--", "-x"].map(str::to_owned));
+            match root().try_get_matches_from(&argv) {
+                Ok(m) => {
+                    let mut leaf = &m;
+                    while let Some((_, sub)) = leaf.subcommand() {
+                        leaf = sub;
+                    }
+                    let first = leaf.ids().find(|id| {
+                        leaf.get_raw(id.as_str()).is_some_and(|mut v| v.any(|v| v == "-x"))
+                    });
+                    assert!(first.is_some(), "{argv:?} did not read -x as an operand");
+                }
+                // Read as a value, then found wanting (a number, a missing second operand).
+                Err(e) => assert!(
+                    !matches!(
+                        e.kind(),
+                        clap::error::ErrorKind::UnknownArgument
+                            | clap::error::ErrorKind::InvalidSubcommand
+                    ),
+                    "{argv:?}: {e}"
+                ),
+            }
+        }
+    }
+
+    /// A printed command with an operand that starts with `-` parses back to that operand.
+    #[test]
+    fn a_printed_command_with_a_dash_operand_parses_back_to_it() {
+        let printed = gitea_core::error::render::command_with(
+            "package view --type cargo",
+            &["-rc1", "1.0"],
+            Some("forge.test"),
+            None,
+        );
+        assert_eq!(printed, "gea package view --type cargo --host forge.test -- -rc1 1.0");
+        let m = root().try_get_matches_from(printed.split_whitespace()).expect("it parses");
+        let Some(("package", m)) = m.subcommand() else { panic!("package") };
+        let Some(("view", m)) = m.subcommand() else { panic!("view") };
+        assert_eq!(m.get_one::<String>("name").map(String::as_str), Some("-rc1"));
+        assert_eq!(m.get_one::<String>("version").map(String::as_str), Some("1.0"));
+    }
+
     /// `gea --remote origin pr list` parses — and is then refused with the nudge, before any
     /// command runs.
     #[test]

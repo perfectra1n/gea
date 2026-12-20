@@ -760,10 +760,38 @@ fn settings_hint(ctx: &RequestCtx) -> String {
 /// caller that knows the instance passes it.
 ///
 /// The one rendering of such a command, for every remedy in this module and every hint `gea`
-/// prints, so none can name a command without its host.
+/// prints, so none can name a command without its host. A command that names data the user
+/// gave (a branch, a milestone, a package) passes it to [`command_with`] instead.
 pub fn command(words: &str, host: Option<&str>, repo: Option<&RepoSlug>) -> String {
+    command_with(words, &[], host, repo)
+}
+
+/// [`command`] for a command with operands: data the user named, which this quotes. `words` are
+/// the verb and any flags, as the caller writes them.
+///
+/// An operand that starts with `-` (a milestone `-rc1`) would be read as a flag when the command
+/// is pasted, so then `--host` and `-R` come first and `--` ends the flags before the operands:
+/// `gea milestone view --host h -R o/r -- -rc1`. Otherwise the operands keep their place after
+/// `words`. Either way nothing may be appended to the result: it ends with the operands or with
+/// `-R`, and a flag added after `--` would be read as one more operand.
+pub fn command_with(
+    words: &str,
+    operands: &[&str],
+    host: Option<&str>,
+    repo: Option<&RepoSlug>,
+) -> String {
     let word = crate::dry_run::shell_word;
+    let operands_of = |out: &mut String| {
+        for operand in operands {
+            out.push(' ');
+            out.push_str(&word(operand));
+        }
+    };
+    let flag_like = operands.iter().any(|o| o.starts_with('-'));
     let mut out = format!("gea {words}");
+    if !flag_like {
+        operands_of(&mut out);
+    }
     if let Some(h) = host.filter(|h| !h.is_empty()) {
         out.push_str(" --host ");
         out.push_str(&word(h));
@@ -771,6 +799,10 @@ pub fn command(words: &str, host: Option<&str>, repo: Option<&RepoSlug>) -> Stri
     if let Some(r) = repo {
         out.push_str(" -R ");
         out.push_str(&word(&r.to_string()));
+    }
+    if flag_like {
+        out.push_str(" --");
+        operands_of(&mut out);
     }
     out
 }
@@ -791,17 +823,15 @@ pub fn ci_command(
     host: Option<&str>,
     repo: Option<&RepoSlug>,
 ) -> String {
-    let mut words = format!("ci {verb}");
-    if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
-        let t = if crate::types::written_as_url(t) {
+    let target = target.map(str::trim).filter(|t| !t.is_empty()).map(|t| {
+        if crate::types::written_as_url(t) {
             crate::http::redact::without_credentials(t)
         } else {
             t.to_owned()
-        };
-        words.push(' ');
-        words.push_str(&crate::dry_run::shell_word(&t));
-    }
-    command(&words, host, repo)
+        }
+    });
+    let operands: Vec<&str> = target.iter().map(String::as_str).collect();
+    command_with(&format!("ci {verb}"), &operands, host, repo)
 }
 
 /// [`command`] on the instance the command ran against ([`RequestCtx::instance`]), or on
@@ -898,9 +928,7 @@ fn list_command(
         // `team list` lists one organization's teams, so without one it is the organizations.
         Resource::Team => {
             return match org {
-                Some(org) => {
-                    here(ctx, None, &format!("team list {}", crate::dry_run::shell_word(org)), None)
-                }
+                Some(org) => command_with("team list", &[org], ctx.instance.as_deref(), None),
                 None => here(ctx, None, "org list", None),
             };
         }
@@ -4496,6 +4524,32 @@ mod tests {
         ] {
             assert_eq!(ci_command("logs", Some("main"), host, repo), want, "{host:?} {repo:?}");
         }
+    }
+
+    /// Bug this prevents: an operand the user named that starts with `-` (a milestone `-rc1`, a
+    /// branch `-wip`) read as a flag when the printed command is pasted. `--host` and `-R` then
+    /// come first and `--` ends the flags; an ordinary operand keeps its place before them.
+    #[test]
+    fn an_operand_that_looks_like_a_flag_follows_a_double_dash() {
+        let slug = RepoSlug::new("o", "r");
+        let host = Some("h.example");
+        assert_eq!(
+            command_with("milestone view", &["-rc1"], host, Some(&slug)),
+            "gea milestone view --host h.example -R o/r -- -rc1"
+        );
+        assert_eq!(
+            command_with("package view", &["web", "-rc 1"], None, None),
+            "gea package view -- web '-rc 1'"
+        );
+        assert_eq!(
+            command_with("package view", &["web", "1.0"], host, None),
+            "gea package view web 1.0 --host h.example"
+        );
+        assert_eq!(command_with("repo view", &[], host, None), command("repo view", host, None));
+        assert_eq!(
+            ci_command("logs", Some("-wip"), host, Some(&slug)),
+            "gea ci logs --host h.example -R o/r -- -wip"
+        );
     }
 
     /// Commands that reach no instance, or name the one they mean themselves, and so carry no

@@ -365,7 +365,7 @@ async fn list(
 fn empty_branch_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
     args.branch.as_ref().map(|b| match b.parse::<Target>() {
         Ok(Target::Branch(_)) => {
-            let ci = here.command(&format!("ci {}", gitea_core::dry_run::shell_word(b)));
+            let ci = here.command_with("ci", &[b]);
             format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
         }
         Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
