@@ -132,13 +132,14 @@ impl From<Command> for Step {
 }
 
 impl Step {
-    /// A built command with `flags` added before any `--` that ends its flags; a command written
-    /// out as text, and prose, as they are.
-    fn with_flags(self, flags: &str) -> Self {
+    /// A `gea api` read with `flags` added before any `--` that ends its flags; any other step as
+    /// it is. Only [`Step::Api`]: the flags given here (`-i`, `--paginate`) are `gea api`'s, and
+    /// another command, such as the `gea repo view` [`api_command`] falls back to, takes none
+    /// of them.
+    fn with_api_flags(self, flags: &str) -> Self {
         match self {
-            Step::Gea(c) => Step::Gea(c.flag(flags)),
             Step::Api(c) => Step::Api(c.flag(flags)),
-            as_written @ (Step::Cmd(_) | Step::Prose(_)) => as_written,
+            other @ (Step::Gea(_) | Step::Cmd(_) | Step::Prose(_)) => other,
         }
     }
 }
@@ -2124,10 +2125,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let report = "report unexpected pagination behavior to the server or proxy administrator";
             let a = match api_request(ctx) {
                 Some(cmd) => a
-                    .todo(Line::text("1. inspect the response headers: ").and_step(cmd.clone().with_flags("-i")).hang(3))
+                    .todo(Line::text("1. inspect the response headers: ").and_step(cmd.clone().with_api_flags("-i")).hang(3))
                     .todo(
                         Line::text("2. request a limited number of items: ")
-                            .and_step(cmd.with_flags("--paginate --limit 500"))
+                            .and_step(cmd.with_api_flags("--paginate --limit 500"))
                             .hang(3),
                     )
                     .todo(Line::text(format!("3. {report}"))),
@@ -2184,7 +2185,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("body", quoted(body_excerpt))
             .todo(Line::text("inspect the response for details."))
-            .todo(Line::step(1, api_command(ctx).with_flags("-i")).and_text("  (read it, headers included)"))
+            .todo(match api_command(ctx) {
+                // No request to read: the repository it was about, whose `repo view` shows no
+                // headers.
+                view @ Step::Gea(_) => Line::step(1, view),
+                read => Line::step(1, read.with_api_flags("-i")).and_text("  (read it, headers included)"),
+            })
             .todo(
                 Line::text(
                     "2. check the server and reverse proxy logs",
@@ -3985,6 +3991,20 @@ mod tests {
         let text =
             render(&Error::new(unexpected()).with_ctx(at("/gitea/api/v1/repos/o/r")), Color::Never);
         assert!(text.contains("gea api repos/o/r -i"), "{text}");
+    }
+
+    /// Bug this prevents: an unexpected status with no request to read back suggesting
+    /// `gea repo view o/r -i`, a flag `repo view` does not take. `-i` goes on a `gea api` read
+    /// alone.
+    #[test]
+    fn i_is_added_to_a_gea_api_read_and_never_to_repo_view() {
+        let unsent = RequestCtx { path: None, method: None, status: None, ..ctx() };
+        let kind = || ErrorKind::UnexpectedStatus { status: 418, body_excerpt: String::new() };
+        let text = render(&Error::new(kind()).with_ctx(unsent), Color::Never);
+        assert!(text.contains("repo view"), "{text}");
+        assert!(!text.contains(" -i"), "{text}");
+        let text = render(&Error::new(kind()).with_ctx(ctx()), Color::Never);
+        assert!(text.contains("gea api repos/perf3ct/gea/issues -i"), "{text}");
     }
 
     /// The porcelain shape: the command already knew the state, so there is no server message and
