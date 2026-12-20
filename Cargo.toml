@@ -95,6 +95,12 @@ sha2 = "0.11"
 # zerocopy for a distribution layer we do not want.
 getrandom = "0.4"
 
+# --- archives ---
+# `gea run download` extracts Actions artifacts, which Gitea serves as ZIP archives. Reading
+# deflate only (no compression, no other codecs), through the zlib-rs backend flate2 already
+# links, so the cost is the zip crate itself.
+zip = { version = "9.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
 # --- errors ---
 thiserror = "2"
 

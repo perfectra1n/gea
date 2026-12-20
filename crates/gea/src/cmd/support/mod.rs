@@ -51,6 +51,7 @@ use gitea_core::types::RepoSlug;
 
 use crate::output::Term;
 
+pub mod download;
 pub mod editor;
 pub mod emit;
 pub mod fields;
