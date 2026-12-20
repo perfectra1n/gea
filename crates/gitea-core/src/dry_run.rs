@@ -131,6 +131,25 @@ pub enum WithheldBody {
     Described(String),
 }
 
+impl WithheldBody {
+    /// The body as a dry run's report shows it under the request's line, unindented: the JSON
+    /// pretty-printed, a form's `key=value` pairs, or in parentheses what an upload would have
+    /// been. Nothing for no body. The one rendering of a withheld body, for the report and for
+    /// the error that stops the command.
+    pub fn lines(&self) -> Vec<String> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Json(v) => serde_json::to_string_pretty(v)
+                .unwrap_or_else(|_| v.to_string())
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            Self::Form(pairs) => pairs.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            Self::Described(text) => vec![format!("({text})")],
+        }
+    }
+}
+
 /// A local command a dry run withheld.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithheldCommand {

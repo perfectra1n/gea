@@ -231,7 +231,7 @@ pub struct RequestCtx {
     /// than on [`Error`] so that `Error` stays two pointers wide.
     pub hint: Option<String>,
     /// The body of a write a dry run withheld, masked as the dry run shows it: what lets the
-    /// remedy name the whole request rather than its first line. `None` for every other error.
+    /// remedy show the whole request as the report does. `None` for every other error.
     pub withheld_body: Option<crate::dry_run::WithheldBody>,
 }
 
