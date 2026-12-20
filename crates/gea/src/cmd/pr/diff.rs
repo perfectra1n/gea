@@ -25,13 +25,14 @@ Show a pull request diff.
 
 Terminal escape sequences are displayed as caret notation.
 --allow-escape-sequences disables this protection; use it only for trusted content.
-A --patch that is piped, redirected or saved with --output is written without caret notation
-or color, so it applies with git am.
+A --patch saved with --output (or given --allow-escape-sequences) is the server's exact bytes,
+without caret notation or color, so it applies with git am. A piped --patch is defanged like
+a diff, because a pipe often ends on a terminal.
 Color is controlled by the global --color option.
 
   gea pr diff
   gea pr diff 42 --name-only
-  gea pr diff --patch > change.patch
+  gea pr diff --patch --output change.patch
   gea pr diff --color always | less -R")]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on

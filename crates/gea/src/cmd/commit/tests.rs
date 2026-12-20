@@ -226,16 +226,27 @@ fn view_of_an_unknown_ref_is_not_found_naming_it() {
 fn diff_patch_requests_the_patch_route() {
     let fake = fake(&green());
     let buf = crate::output::capture::install();
-    let result = t::run_argv(&["commit", "diff", SHA, "--patch"], fake.clone(), t::checkout);
+    let argv = ["commit", "diff", SHA, "--patch", "--allow-escape-sequences"];
+    let result = t::run_argv(&argv, fake.clone(), t::checkout);
     crate::output::capture::release();
     result.unwrap();
-    // Piped, a patch is the server's bytes: no caret notation for the form feed, and no U+FFFD
-    // for the Latin-1 byte, either of which makes `git am` reject it.
+    // Asked for, a patch is the server's bytes: no caret notation for the form feed, and no
+    // U+FFFD for the Latin-1 byte, either of which makes `git am` reject it.
     assert_eq!(buf.bytes(), b"From f36d1a7 Mon Sep 17 00:00:00 2001\n+\x0cpage\n+caf\xe9\n");
     assert_eq!(
         t::calls(&fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{SHA}.patch")).len(),
         1
     );
+}
+
+/// **Security.** A patch in a pipe is defanged like a diff: `| cat` or `| less -r` ends on a
+/// terminal, and the patch is text its author chose.
+#[test]
+fn a_piped_patch_is_defanged() {
+    let fake = fake(&green());
+    let (result, out) = t::run_captured(&["commit", "diff", SHA, "--patch"], fake, t::checkout);
+    result.unwrap();
+    assert!(out.contains("^L") && !out.contains('\x0c'), "{out:?}");
 }
 
 /// The same defence as `pr diff`: a commit's diff is text its author chose.

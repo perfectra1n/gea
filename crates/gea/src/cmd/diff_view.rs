@@ -121,14 +121,16 @@ impl Dest {
 
 /// What a diff or patch leaf prints, from the body exactly as the server sent it.
 ///
-/// * A patch going anywhere but a terminal is those bytes, untouched: not decoded (a file in
-///   Latin-1 must keep its bytes), defanged or coloured. It is input for `git am`, and one with
-///   U+FFFD for a byte, `^L` for a form feed, or colour codes on its lines no longer applies.
-///   There is no terminal for it to reprogram.
+/// * A patch saved with `--output`, or any patch under `--allow-escape-sequences`, is those
+///   bytes, untouched: not decoded (a file in Latin-1 must keep its bytes), defanged or coloured.
+///   It is input for `git am`, and one with U+FFFD for a byte, `^L` for a form feed, or colour
+///   codes on its lines no longer applies. A file has no terminal to reprogram, and the flag is
+///   the user saying the bytes are wanted.
+/// * A patch in a pipe is shown like a diff: defanged. A pipe so often ends on a terminal
+///   (`| cat`, `| less -r`) that what a contributor planted in it would reach one.
 /// * A diff saved with `--output` is defanged but never coloured, whatever the terminal the
 ///   command ran in would have shown: a file is not a terminal, and `git apply` reads it.
-/// * Anything else is [`render`]'s view. A diff stays defanged in a pipe, because a pipe so often
-///   ends in a pager or a log read on a terminal, and keeps colour there only when forced.
+/// * Anything else is [`render`]'s view, which keeps colour in a pipe only when forced.
 ///
 /// Everything but the verbatim patch is shown text, decoded lossily first: a byte that is not
 /// UTF-8 is one replacement character on a screen or in a defanged file.
@@ -143,11 +145,10 @@ pub fn for_output<'a>(
         Cow::Owned(render(&String::from_utf8_lossy(body), term, allow_escapes).into_bytes())
     };
     match (kind, dest) {
-        (DiffKind::Patch, Dest::Pipe | Dest::File) => Cow::Borrowed(body),
+        (DiffKind::Patch, Dest::File) => Cow::Borrowed(body),
+        (DiffKind::Patch, Dest::Pipe | Dest::Terminal) if allow_escapes => Cow::Borrowed(body),
         (DiffKind::Diff, Dest::File) => shown(&Term { color: false, ..*term }),
-        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal) | (DiffKind::Diff, Dest::Pipe) => {
-            shown(term)
-        }
+        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal | Dest::Pipe) => shown(term),
     }
 }
 
@@ -197,21 +198,22 @@ mod tests {
         assert_eq!(sanitize("a\u{9b}b", false), "a\\u{9b}b");
     }
 
-    /// Bug this prevents: `gea commit diff REF --patch > x.patch` writing `^L` for a form feed
-    /// and `^[` for an ESC byte, or U+FFFD for a Latin-1 byte, so `git am x.patch` rejected the
-    /// hunk whose context no longer matched the file. A patch off a terminal keeps its bytes; on
-    /// one, and a diff anywhere, is still defanged unless asked. Colour forced into a pipe
-    /// (`CLICOLOR_FORCE=1`, `--color always`) or a terminal writing to `--output` must not reach
-    /// a patch; a diff saved with `--output` is defanged and uncoloured.
+    /// Bug this prevents: `gea commit diff REF --patch --output x.patch` writing `^L` for a form
+    /// feed and `^[` for an ESC byte, or U+FFFD for a Latin-1 byte, so `git am x.patch` rejected
+    /// the hunk whose context no longer matched the file. A patch saved with `--output`, or any
+    /// patch under `--allow-escape-sequences`, keeps its bytes; colour forced on (`CLICOLOR_FORCE=1`,
+    /// `--color always`) must not reach it. A diff saved with `--output` is defanged and
+    /// uncoloured.
     #[test]
-    fn only_a_patch_off_a_terminal_keeps_its_bytes() {
+    fn a_patch_keeps_its_bytes_only_in_a_file_or_when_asked() {
         let patch: &[u8] = b"+\x0cpage caf\xe9\n-gone\n";
         let coloured = Term { tty: true, width: 80, color: true, hyperlinks: false };
-        for dest in [Dest::Pipe, Dest::File] {
+        assert_eq!(&*for_output(patch, &coloured, DiffKind::Patch, Dest::File, false), patch);
+        for dest in [Dest::Pipe, Dest::Terminal, Dest::File] {
             assert_eq!(
-                &*for_output(patch, &coloured, DiffKind::Patch, dest, false),
+                &*for_output(patch, &coloured, DiffKind::Patch, dest, true),
                 patch,
-                "{dest:?}"
+                "asked for, {dest:?}"
             );
         }
         let text = |dest, kind| {
@@ -224,6 +226,18 @@ mod tests {
         assert!(piped.contains("^L"), "a diff stays defanged in a pipe: {piped:?}");
         let saved = text(Dest::File, DiffKind::Diff);
         assert!(saved.contains("^L") && !saved.contains('\x1b'), "{saved:?}");
+    }
+
+    /// **Security.** Bug this prevents: `gea pr diff 5 --patch | cat` (or `| less -r`) writing the
+    /// escape sequences a contributor planted in the pull request straight to the terminal at the
+    /// end of the pipe. A pipe so often ends on one that a patch in it is defanged like a diff.
+    #[test]
+    fn a_patch_in_a_pipe_is_defanged_like_a_diff() {
+        let hostile: &[u8] = b"+\x1b]0;owned\x07\n+\x1b[2Jcleared\n";
+        let piped = for_output(hostile, &Term::piped(), DiffKind::Patch, Dest::Pipe, false);
+        let piped = String::from_utf8(piped.into_owned()).expect("shown text is UTF-8");
+        assert!(!piped.contains('\x1b') && !piped.contains('\x07'), "{piped:?}");
+        assert!(piped.contains("^[") && piped.contains("owned"), "{piped:?}");
     }
 
     /// Bug this prevents: colourising before sanitising, which would strip the SGR codes we just
