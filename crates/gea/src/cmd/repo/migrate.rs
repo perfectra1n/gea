@@ -215,17 +215,19 @@ pub(crate) fn validate(args: &Args) -> Result<Target> {
                  your account"
             ))
         }),
-        None => args
-            .url
-            .repo_name()
-            .map(|name| Target { owner: None, name: name.to_owned() })
-            .ok_or_else(|| {
-                usage(format!(
-                    "{} has no last path segment to name the repository by; name the new \
-                     repository as the argument after the address, OWNER/NAME or a bare NAME",
-                    args.url
-                ))
-            }),
+        None => match (args.url.repo_name(), args.url.last_segment()) {
+            (Some(name), _) => Ok(Target { owner: None, name: name.to_owned() }),
+            (None, Some(segment)) => Err(usage(format!(
+                "{segment} is not a name Gitea takes for a repository (letters, digits, `-`, `_` \
+                 and `.`); name the new repository as the argument after the address, OWNER/NAME \
+                 or a bare NAME"
+            ))),
+            (None, None) => Err(usage(format!(
+                "{} has no last path segment to name the repository by; name the new \
+                 repository as the argument after the address, OWNER/NAME or a bare NAME",
+                args.url
+            ))),
+        },
     }
 }
 
@@ -657,6 +659,11 @@ mod tests {
         assert_eq!(target, Target { owner: Some("acme".to_owned()), name: "p2".to_owned() });
         let e = validate(&parse(&["https://h"]).unwrap()).unwrap_err();
         assert!(e.to_string().contains("name the new repository"), "{e}");
+        // A last segment Gitea refuses as a name is refused here, asking for one.
+        let e = validate(&parse(&["https://h/team/lib@v2.git"]).unwrap()).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("lib@v2 is not a name Gitea takes"), "{e}");
+        assert!(e.to_string().contains("NAME"), "{e}");
     }
 
     /// Only a name with no `/` is a bare repository name; anything else must be OWNER/NAME, and
