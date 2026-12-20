@@ -183,7 +183,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             "no assigned issues, pull requests, review requests, or unread notifications",
         );
     }
-    emit.render_text(|out| write_human(&board, &term, out))
+    let drawn = *emit.term();
+    emit.render_text(|out| write_human(&board, &drawn, out))
 }
 
 /// All four sections, concurrently.

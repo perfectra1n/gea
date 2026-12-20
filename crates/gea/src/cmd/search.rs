@@ -141,8 +141,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let api = Api::new(rt.client().clone());
         match &args.command {
             Cmd::Repos(a) => repos(emit, globals, &api, a).await,
-            Cmd::Issues(a) => issues(rt, emit, globals, &api, a, false).await,
-            Cmd::Prs(a) => issues(rt, emit, globals, &api, a, true).await,
+            Cmd::Issues(a) => issues(emit, globals, &api, a, false).await,
+            Cmd::Prs(a) => issues(emit, globals, &api, a, true).await,
             Cmd::Users(a) => users(emit, globals, &api, a).await,
             Cmd::Topics(a) => topics(emit, globals, &api, a).await,
             Cmd::Code(a) => code(rt, a),
@@ -213,7 +213,6 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
 }
 
 async fn issues(
-    rt: &Runtime,
     emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
@@ -242,13 +241,14 @@ async fn issues(
     let found: Vec<Issue> = window.drain(api.issue().search_issues(&q)).await?;
 
     let noun = if pulls { "pull requests" } else { "issues" };
+    let drawn = *emit.term();
     emit.list_value(support::to_value(&found)?, found.len(), Shown::truncated(noun), |t| {
         t.headers(["REPOSITORY", "#", "STATE", "TITLE", "LABELS", "UPDATED"]);
         for i in &found {
             t.row([
                 i.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
                 i.number.to_string(),
-                support::render::state_cell(rt.term(), i.state.as_str()),
+                support::render::state_cell(&drawn, i.state.as_str()),
                 i.title.clone(),
                 i.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", "),
                 support::render::ago(i.updated_at.as_ref(), Blank::Empty),

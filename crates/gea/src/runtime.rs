@@ -753,6 +753,8 @@ pub mod testing {
 
     thread_local! {
         static SEAM: RefCell<Option<Seam>> = const { RefCell::new(None) };
+        static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
+        static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Make every [`Runtime::new`] on this thread use `seam` until [`clear`].
@@ -762,6 +764,20 @@ pub mod testing {
 
     pub fn clear() {
         SEAM.with(|s| *s.borrow_mut() = None);
+        TERM.with(|t| *t.borrow_mut() = None);
+        SETTINGS.with(|c| c.borrow_mut().clear());
+    }
+
+    /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:
+    /// for a test of what a command does on a terminal.
+    pub fn draw_for(term: Term) {
+        TERM.with(|t| *t.borrow_mut() = Some(term));
+    }
+
+    /// Set `key` to `value` in the configuration every runtime on this thread reads, until
+    /// [`clear`]: an `editor`, a `prompt = "disabled"`.
+    pub fn configure(key: &'static str, value: &str) {
+        SETTINGS.with(|c| c.borrow_mut().push((key, value.to_owned())));
     }
 
     pub(super) fn installed() -> Option<Seam> {
@@ -778,7 +794,11 @@ pub mod testing {
         let mut hosts = Hosts::empty_at(&nowhere.join("hosts.toml"));
         let host = hosts.add_host(BASE)?.name.clone();
         hosts.set_active(&host)?;
-        Ok((Config::empty_at(nowhere), hosts))
+        let mut config = Config::empty_at(nowhere);
+        for (key, value) in SETTINGS.with(|c| c.borrow().clone()) {
+            config.set(None, key, &value)?;
+        }
+        Ok((config, hosts))
     }
 
     /// Whether a seam is installed on this thread.
@@ -806,7 +826,7 @@ pub mod testing {
             host,
             login: Some("tester".to_owned()),
             client,
-            term: Term::piped(),
+            term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git,
             debug: false,
             tls: TlsPolicy::Verify,

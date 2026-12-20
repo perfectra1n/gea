@@ -109,7 +109,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         let otherwise = format!("no {} pull requests matched", args.state);
         support::note(rt.term(), &window.empty_note(None, otherwise));
     }
-    emit.text(&table(&prs, rt.term()))
+    let drawn = *emit.term();
+    emit.text(&table(&prs, &drawn))
 }
 
 async fn fetch(

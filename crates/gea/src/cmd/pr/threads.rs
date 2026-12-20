@@ -100,7 +100,8 @@ pub async fn run_threads(
     if threads.is_empty() {
         support::empty_note(rt.term(), "review threads");
     }
-    emit.text(&render(&threads, rt.term()))
+    let drawn = *emit.term();
+    emit.text(&render(&threads, &drawn))
 }
 
 fn keep(thread: &Thread, args: &ThreadsArgs) -> bool {

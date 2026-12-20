@@ -109,6 +109,19 @@ pub enum Dest {
     File(PathBuf),
 }
 
+impl Dest {
+    /// The terminal what is written here is drawn for, by a command running on `console`:
+    /// `console` itself for stdout, and a pipe for a file. A file is read by a program
+    /// (`git apply`, `cut`, `jq`) as a pipe is, so it gets no colour, padding, banner or
+    /// pretty-printing, whatever terminal wrote it.
+    pub fn drawn_for(&self, console: &Term) -> Term {
+        match self {
+            Self::Stdout => *console,
+            Self::File(_) => Term::piped(),
+        }
+    }
+}
+
 /// The `--json` / `--jq` / `--template` transform chain.
 ///
 /// Borrows its filter and template so one `Pipeline` can be reused across every page of a

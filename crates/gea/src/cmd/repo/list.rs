@@ -100,7 +100,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if repos.is_empty() {
         support::note(rt.term(), &window.empty_note(None, "no repositories matched".to_owned()));
     }
-    emit.text(&table(&repos, rt.term()))
+    let drawn = *emit.term();
+    emit.text(&table(&repos, &drawn))
 }
 
 /// Walk the right collection, filtering as we go, until the window's rows are in hand.

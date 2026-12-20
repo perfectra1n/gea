@@ -302,7 +302,7 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
             format!("no {} issues in milestone {:?}", a.state.as_query(), milestone.title);
         support::note(&cx.term, &window.empty_note(None, otherwise));
     }
-    let term = cx.term;
+    let term = *cx.emit.term();
     cx.emit.one(&found, |table| {
         if found.is_empty() {
             return;

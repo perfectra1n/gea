@@ -255,7 +255,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
     if rows.is_empty() && !cx.emit.machine() {
         support::note(&cx.term, &window.empty_note(Some(total), format!("no labels in {scope}")));
     }
-    let term = cx.term;
+    let term = *cx.emit.term();
     cx.emit.one(&labels, |table| {
         if rows.is_empty() {
             return;

@@ -289,11 +289,13 @@ pub fn run_captured(
     (result, buf.text())
 }
 
-/// `gea <argv>` run twice: once as typed, and once with `--output` naming a fresh file. Returns
-/// what the first printed and what the second wrote to the file, having checked that the second
-/// printed nothing on stdout and succeeded.
+/// `gea <argv>` run twice: once as typed into a pipe, and once on a colour terminal with
+/// `--output` naming a fresh file. Returns what the first printed and what the second wrote to
+/// the file, having checked that the second printed nothing on stdout, wrote no escape sequence,
+/// and succeeded.
 ///
-/// For a test that a leaf's output honours `--output`: the two must be equal.
+/// For a test that a leaf's output honours `--output`: the two must be equal, because a file is
+/// read by a program (`git apply`, `cut`) the way a pipe is, whatever terminal the command ran on.
 pub fn printed_and_saved(
     argv: &[&str],
     fake: &Arc<FakeTransport>,
@@ -306,11 +308,22 @@ pub fn printed_and_saved(
     let path_arg = path.display().to_string();
     let mut with = argv.to_vec();
     with.extend(["--output", path_arg.as_str()]);
+    crate::runtime::testing::draw_for(crate::output::Term {
+        tty: true,
+        width: 80,
+        color: true,
+        hyperlinks: true,
+    });
     let (result, stdout) = run_captured(&with, Arc::clone(fake), git);
     result.unwrap_or_else(|e| panic!("`gea {}` failed: {e}", with.join(" ")));
     assert_eq!(stdout, "", "`gea {}` printed on stdout despite --output", with.join(" "));
     let saved = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("`gea {}` wrote no file: {e}", with.join(" ")));
+    assert!(
+        !saved.contains('\x1b'),
+        "`gea {}` on a terminal wrote escape sequences to its --output file: {saved:?}",
+        with.join(" ")
+    );
     (printed, saved)
 }
 

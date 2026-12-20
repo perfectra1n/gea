@@ -175,7 +175,7 @@ fn show(emit: &mut Emit, topics: &[String]) -> Result<()> {
         return emit.json(&serde_json::json!({ "topics": topics }));
     }
     if topics.is_empty() {
-        support::note(emit.term(), "no topics");
+        emit.done("no topics");
         return Ok(());
     }
     emit.value(serde_json::json!({ "topics": topics }), |table| {

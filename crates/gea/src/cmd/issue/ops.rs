@@ -347,7 +347,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     }
     let n = total.unwrap_or(issues.len() as u64);
     let noun = format!("{} issue{} in {repo}", a.state.as_query(), support::plural_s(n));
-    let term = cx.term;
+    let term = *cx.emit.term();
     // Still exit 0, with an empty table: emptiness is not an error.
     cx.emit.one(&issues, |table| {
         if issues.is_empty() {

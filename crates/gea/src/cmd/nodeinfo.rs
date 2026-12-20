@@ -522,8 +522,10 @@ mod tests {
         let (globals, dir) = to_file(GlobalOpts::default());
 
         overview(&api, &mut emit_for(&globals), "git.example.org").await.unwrap();
+        // A file is drawn for as a pipe is, whatever terminal the command ran on: one
+        // tab-separated line, whose limit field is empty when the settings could not be read.
         let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
-        assert!(out.contains("api limits    unknown"), "{out}");
+        assert_eq!(out, "gitea\t1.27.3\t\n");
     }
 
     #[test]

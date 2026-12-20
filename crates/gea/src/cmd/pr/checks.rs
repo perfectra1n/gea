@@ -115,7 +115,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if emit.machine() {
         emit.json(&status)?;
     } else {
-        let (out, err) = report(&status, rt.term(), &found, Hint { host: rt.host() });
+        let (out, err) = report(&status, emit.term(), &found, Hint { host: rt.host() });
         emit.text(&out)?;
         if !err.is_empty() {
             let mut stderr = std::io::stderr().lock();

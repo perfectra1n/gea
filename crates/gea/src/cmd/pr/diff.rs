@@ -101,7 +101,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         )
         .await?;
 
-    emit.text(&render(&text, rt.term(), args.allow_escape_sequences))
+    let drawn = *emit.term();
+    emit.text(&render(&text, &drawn, args.allow_escape_sequences))
 }
 
 /// Sanitise, then colourise if colour is on.

@@ -63,14 +63,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // exactly one call: forty kilobytes of prose in front of a data pipeline is not a
     // feature, and a README fetch started speculatively and thrown away is worse than the
     // serial one it replaced.
-    let want_readme = rt.term().tty && !args.no_readme && !emit.machine();
+    let want_readme = emit.term().tty && !args.no_readme && !emit.machine();
 
     let (repo, readme) = fetch(&api, &slug, args.r#ref.as_deref(), want_readme).await?;
     if emit.machine() {
         return emit.json(&repo);
     }
 
-    emit.text(&render(&repo, readme.as_deref(), rt.term()))
+    let drawn = *emit.term();
+    emit.text(&render(&repo, readme.as_deref(), &drawn))
 }
 
 /// The repository and, when a human is going to read it, its README — concurrently.

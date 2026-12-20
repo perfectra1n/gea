@@ -158,7 +158,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Status => {
                 let repo = api.repo().get(&slug.owner, &slug.name).await?;
                 if repo.repo_transfer.is_none() {
-                    support::note(emit.term(), &format!("no transfer pending for {slug}"));
+                    emit.done(&format!("no transfer pending for {slug}"));
                 }
                 emit.one(&repo, |t| detail(t, &repo, &slug))
             }

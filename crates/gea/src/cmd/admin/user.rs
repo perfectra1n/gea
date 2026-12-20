@@ -432,7 +432,7 @@ fn prompt_password(emit: &Emit) -> Result<String> {
     if crate::session::previews_writes() {
         return Ok(gitea_core::http::redact::MASK.to_owned());
     }
-    if !emit.term().tty || !support::may_prompt() {
+    if !emit.console().tty || !support::may_prompt() {
         return Err(support::usage(format!(
             "creating an account needs a password, and gea cannot ask for one ({}); pass \
              --password",

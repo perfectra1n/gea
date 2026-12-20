@@ -409,7 +409,8 @@ pub(crate) async fn report(
         emit.json(selected)?;
     } else {
         let next = view::next_verb(&views).map(|verb| hint(verb, resolved, globals));
-        emit.text(&view::render(resolved, &views, rt.term(), next.as_deref()))?;
+        let drawn = *emit.term();
+        emit.text(&view::render(resolved, &views, &drawn, next.as_deref()))?;
     }
     if selected.is_empty() {
         no_runs(rt, api, resolved, runs, workflow).await;

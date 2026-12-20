@@ -23,6 +23,8 @@ Projection happens **before** jq, matching `gh`. So `--json state --jq '.[].numb
 
 The piped form is a stable interface. `gea pr list | cut -f2` works, and empty cells stay empty rather than collapsing, so column positions never shift.
 
+A file named by `--output` always gets the piped form, whatever the terminal and whatever `--color`, `CLICOLOR_FORCE` or `GEA_FORCE_TTY` say: it is read by a program, so `gea pr diff 5 --output fix.patch` is a patch `git apply` takes and `gea pr list --output prs.tsv` is the TSV above. Notes and prompts still go to the terminal on stderr.
+
 Environment:
 
 - `NO_COLOR` (any non-empty value) or `CLICOLOR=0` disables colour.

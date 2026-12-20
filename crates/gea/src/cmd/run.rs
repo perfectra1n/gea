@@ -331,6 +331,7 @@ async fn list(
         );
     }
 
+    let drawn = *emit.term();
     emit.list_value(
         support::to_value(&runs)?,
         runs.len(),
@@ -339,7 +340,7 @@ async fn list(
             t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
             for r in runs {
                 t.row([
-                    support::render::state_cell(rt.term(), outcome(&r.status, &r.conclusion)),
+                    support::render::state_cell(&drawn, outcome(&r.status, &r.conclusion)),
                     r.display_title.clone(),
                     workflow_file(&r.path).to_owned(),
                     r.head_branch.clone(),
@@ -458,11 +459,12 @@ async fn view(
         return exit_status(args.exit_status, here, &run, &jobs);
     }
 
+    let drawn = *emit.term();
     let mut rows = vec![
         ("title".to_owned(), run.display_title.clone()),
         (
             "status".to_owned(),
-            support::render::state_cell(rt.term(), outcome(&run.status, &run.conclusion)),
+            support::render::state_cell(&drawn, outcome(&run.status, &run.conclusion)),
         ),
         ("workflow".to_owned(), workflow_file(&run.path).to_owned()),
         ("event".to_owned(), run.event.clone()),
@@ -933,13 +935,14 @@ async fn jobs(
     let here = here(rt, globals)?;
     let slug = &here.slug;
     let (_, jobs) = fetch_view(api, here, &args.run).await?;
+    let drawn = *emit.term();
     emit.list_value(support::to_value(&jobs)?, jobs.len(), Shown::truncated("jobs"), |t| {
         t.headers(["ID", "NAME", "STATUS", "RUNS-ON", "ATTEMPT", "RUNNER"]);
         for j in &jobs {
             t.row([
                 j.id.to_string(),
                 j.name.clone(),
-                support::render::state_cell(rt.term(), outcome(&j.status, &j.conclusion)),
+                support::render::state_cell(&drawn, outcome(&j.status, &j.conclusion)),
                 labels(&j.labels),
                 j.run_attempt.to_string(),
                 j.runner_name.clone(),
@@ -1027,13 +1030,14 @@ async fn runners(
     };
     items.truncate(limit);
 
+    let drawn = *emit.term();
     emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("runners"), |t| {
         t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
         for r in &items {
             t.row([
                 r.id.to_string(),
                 r.name.clone(),
-                support::render::state_cell(rt.term(), &r.status),
+                support::render::state_cell(&drawn, &r.status),
                 labels(&runner_labels(r)),
                 support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
                 support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),

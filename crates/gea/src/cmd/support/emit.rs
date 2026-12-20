@@ -14,7 +14,9 @@
 //!    never makes that decision itself and cannot print a table into a pipe that asked for JSON.
 //!
 //! The destination is a [`Sink`]: whatever `--output` named, or stdout. A test swaps in a buffer
-//! with [`Emit::to`] and asserts on the bytes, with no process and no terminal.
+//! with [`Emit::to`] and asserts on the bytes, with no process and no terminal. A file is drawn
+//! for as a pipe is, whatever terminal the command runs on: `gea pr diff 5 --output fix.patch`
+//! is read by `git apply`, not by a person, so it gets no colour, padding or banner.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -165,12 +167,27 @@ impl Dest {
     fn sink(sink: Sink) -> Self {
         Self::Lazy { sink, open: None }
     }
+
+    /// The terminal output written here is drawn for, on a command running on `console`: the
+    /// pipe's plain form for `--output`'s file (see [`output::Dest::drawn_for`]), and `console`
+    /// for stdout or a test's buffer.
+    fn drawn_for(&self, console: &Term) -> Term {
+        let Self::Lazy { sink, .. } = self;
+        match sink {
+            Sink::Output(path) => output::dest_for(path.as_deref()).drawn_for(console),
+            #[cfg(test)]
+            Sink::Buffer(_) | Sink::ClosedPipe => *console,
+        }
+    }
 }
 
 /// One command's output channel: the compiled `--json`/`--jq`/`--template` triad, the terminal
 /// description, and somewhere to write.
 pub struct Emit {
+    /// What the output is drawn for: [`Emit::console`], or a pipe when it goes to a file.
     term: Term,
+    /// The terminal the command runs on, which the stderr notes are for.
+    console: Term,
     /// Boxed: a compiled filter and template are large, and an `Emit` is moved around by value.
     triad: Box<Triad>,
     /// The flag that asked for machine output, as typed, for a refusal to name.
@@ -206,6 +223,7 @@ impl Emit {
         Ok(Prepared::Ready(Emit {
             // Until `bind`: the plainest form, so nothing styled reaches an unknown destination.
             term: Term::piped(),
+            console: Term::piped(),
             triad: Box::new(triad),
             machine_flag: globals.machine_flag(),
             dest: Dest::sink(Sink::Output(globals.output.clone())),
@@ -218,16 +236,19 @@ impl Emit {
     pub fn plain(globals: &GlobalOpts) -> Self {
         Emit {
             term: Term::piped(),
+            console: Term::piped(),
             triad: Box::default(),
             machine_flag: globals.machine_flag(),
             dest: Dest::sink(Sink::Output(globals.output.clone())),
         }
     }
 
-    /// Attach the terminal the human view is drawn for (`rt.term()`).
+    /// Attach the terminal the command runs on (`rt.term()`). The human view is drawn for it on
+    /// stdout, and as for a pipe in `--output`'s file.
     #[must_use]
     pub fn bind(mut self, term: &Term) -> Self {
-        self.term = *term;
+        self.console = *term;
+        self.term = self.dest.drawn_for(term);
         self
     }
 
@@ -235,14 +256,23 @@ impl Emit {
     #[must_use]
     pub fn to(mut self, sink: Sink) -> Self {
         self.dest = Dest::sink(sink);
+        self.term = self.dest.drawn_for(&self.console);
         self
     }
 }
 
 impl Emit {
-    /// The terminal the human view is drawn for.
+    /// The terminal the output is drawn for: the one the command runs on, or a pipe when the
+    /// output goes to `--output`'s file. Draw anything this command prints with it, never with
+    /// `rt.term()`, so a file gets what a pipe would.
     pub fn term(&self) -> &Term {
         &self.term
+    }
+
+    /// The terminal the command runs on, whatever `--output` names: for what goes to stderr or
+    /// to the person at it (a note, a prompt), never for what is printed.
+    pub fn console(&self) -> &Term {
+        &self.console
     }
 
     /// True when the caller asked for machine-readable output, so the human view is skipped.
@@ -337,7 +367,7 @@ impl Emit {
         if count == 0
             && let Empty::Note(message) = &shown.empty
         {
-            note(&self.term, message);
+            note(&self.console, message);
             return Ok(());
         }
         let mut table = self.table();
@@ -349,7 +379,7 @@ impl Emit {
         if count == 0
             && let Empty::Table(message) = &shown.empty
         {
-            note(&self.term, message);
+            note(&self.console, message);
         }
         Ok(())
     }
@@ -422,7 +452,7 @@ impl Emit {
     /// stderr because stdout is the machine channel: `gea topic add rust --json topics | jq`
     /// must not receive prose. Terminal only because a script does not read it.
     pub fn done(&self, message: &str) {
-        note(&self.term, message);
+        note(&self.console, message);
     }
 
     /// The pipeline half, with the borrows split by field: the compiled triad is read while the
@@ -790,6 +820,24 @@ mod tests {
         let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Local(LOCAL), &Term::tty(80));
         e.one_text(&json!({"host": "h"}), |term| format!("tty={}\n", term.tty)).unwrap();
         assert_eq!(buf.text(), "tty=true\n");
+    }
+
+    /// Bug this prevents: `gea pr diff 5 --output fix.patch` on a colour terminal writing escape
+    /// codes `git apply` rejects, and `pr list --output prs.tsv` padded, coloured cells. The file
+    /// is drawn for as a pipe; the notes on stderr still follow the terminal.
+    #[test]
+    fn a_file_is_drawn_for_as_a_pipe_while_notes_follow_the_terminal() {
+        let colour = Term { color: true, hyperlinks: true, ..Term::tty(80) };
+        let g = GlobalOpts { output: Some(PathBuf::from("never-opened")), ..GlobalOpts::default() };
+        let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::Ignored) else {
+            panic!("prepared")
+        };
+        let emit = emit.bind(&colour);
+        assert_eq!(*emit.term(), Term::piped());
+        assert_eq!(*emit.console(), colour);
+
+        let (on_stdout, _) = ready(&GlobalOpts::default(), FieldTable::Ignored, &colour);
+        assert_eq!(*on_stdout.term(), colour);
     }
 
     /// `--output` receives the command's output, and a second write appends rather than

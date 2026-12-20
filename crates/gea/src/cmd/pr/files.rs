@@ -62,7 +62,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if files.is_empty() {
         support::empty_note(rt.term(), "changed files");
     }
-    emit.text(&table(&files, rt.term(), args.allow_escape_sequences))
+    let drawn = *emit.term();
+    emit.text(&table(&files, &drawn, args.allow_escape_sequences))
 }
 
 /// How many files to list.
