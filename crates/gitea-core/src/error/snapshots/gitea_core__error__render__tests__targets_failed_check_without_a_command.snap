@@ -1,7 +1,6 @@
 ---
 source: crates/gitea-core/src/error/render.rs
-assertion_line: 4197
-expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Check, failed:\n    vec![(\"2\".into(), \"issue #2 was not found in perf3ct/gea\".into())], total:\n    3, retry: None,\n}, RequestCtx::default())"
+expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Check, failed:\n    vec![(\"2\".into(),\n    crate::error::StepFailure::from(\"issue #2 was not found in perf3ct/gea\"))],\n    total: 3, retry: None,\n}, RequestCtx::default())"
 ---
 error: 1 of 3 targets failed their check; nothing was changed
 

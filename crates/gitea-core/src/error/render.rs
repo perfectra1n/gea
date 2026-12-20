@@ -926,6 +926,32 @@ impl From<Command> for String {
     }
 }
 
+/// A command an error carries for the user to run next: a `gea` command, kept in parts so the
+/// rendering can name the instance in it ([`Command::with_host`]), or another program's (`git
+/// …`), printed as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Carried {
+    /// A `gea` command.
+    Gea(Command),
+    /// Another program's command, as the user would type it.
+    Other(String),
+}
+
+impl From<Command> for Carried {
+    fn from(cmd: Command) -> Self {
+        Carried::Gea(cmd)
+    }
+}
+
+impl std::fmt::Display for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Carried::Gea(cmd) => cmd.fmt(f),
+            Carried::Other(cmd) => f.write_str(cmd),
+        }
+    }
+}
+
 thread_local! {
     /// Saved host names a printed `--host` spells as an address instead; see [`spell_host_as`].
     static ADDRESSES: std::cell::RefCell<Vec<(String, String)>> =
@@ -1023,23 +1049,24 @@ fn here_command(
     command_with(words, &[], ctx.instance.as_deref().or(fallback), repo)
 }
 
-/// A `gea` command a variant carries as its caller wrote it (`StillPending`'s resume,
-/// `PartlyDone`'s retries), on the instance the command ran against: with `--host <instance>`
-/// added when it names no host, as every command [`command`] builds does, and spelled as
-/// [`command`] spells it ([`spell_host_as`]). A global flag goes anywhere among the flags, so it
-/// is added at their end: before a `--` that [`command_with`] put ahead of a flag-like operand,
-/// where it would otherwise be read as one more operand. Anything else (`git …`) is left as it
-/// is.
-fn reaching(ctx: &RequestCtx, cmd: &str) -> String {
-    match ctx.instance.as_deref().filter(|h| !h.is_empty()) {
-        Some(h) if cmd.starts_with("gea ") && !cmd.split(' ').any(|w| w == "--host") => {
-            let host = format!("--host {}", host_word(h));
-            match cmd.split_once(" -- ") {
-                Some((flags, operands)) => format!("{flags} {host} -- {operands}"),
-                None => format!("{cmd} {host}"),
-            }
-        }
-        Some(_) | None => cmd.to_owned(),
+/// A `gea` command a variant carries ([`ErrorKind::StillPending`]'s resume,
+/// [`ErrorKind::TargetsFailed`]'s retry), on the instance the command ran against: one that names
+/// no host gets `--host <instance>`, as every command [`command`] builds does, through
+/// [`Command::with_host`], which spells the host as [`command`] does ([`spell_host_as`]) and keeps
+/// it before any `--` that ends the flags. One that names a host keeps it.
+fn reaching(ctx: &RequestCtx, cmd: &Command) -> Command {
+    match ctx.instance.as_deref() {
+        Some(h) if !cmd.has_host() => cmd.clone().with_host(h),
+        Some(_) | None => cmd.clone(),
+    }
+}
+
+/// [`reaching`] for a command that may be another program's ([`ErrorKind::PartlyDone`]'s
+/// retries): a `gea` one names the instance, anything else (`git …`) is left as it is.
+fn reaching_carried(ctx: &RequestCtx, cmd: &Carried) -> Step {
+    match cmd {
+        Carried::Gea(cmd) => Step::Gea(reaching(ctx, cmd)),
+        Carried::Other(cmd) => Step::Cmd(cmd.clone()),
     }
 }
 
@@ -2544,7 +2571,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             a = failures(a, failed);
             a = a.todo(Line::text("finish the rest with:"));
             for (i, cmd) in retry.iter().enumerate() {
-                a = a.todo(Line::step(i + 1, reaching(ctx, cmd)));
+                a = a.todo(Line::step(i + 1, reaching_carried(ctx, cmd)));
             }
             a
         }
@@ -3376,7 +3403,7 @@ mod tests {
             StillPending {
                 what: "run 6442".into(),
                 waited: Duration::from_secs(600),
-                resume: "gea run watch 6442 -R perf3ct/gea --timeout 10m".into(),
+                resume: Command::new("run watch 6442 -R perf3ct/gea --timeout 10m"),
             },
             PaginationDidNotTerminate { pages: 10_000, items: 500_000 },
             RateLimited {
@@ -3450,13 +3477,13 @@ mod tests {
                 phase: TargetsPhase::Check,
                 failed: vec![("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea"))],
                 total: 3,
-                retry: Some("gea issue delete 1 4 7".into()),
+                retry: Some(Command::new("issue delete 1 4 7")),
             },
             PartlyDone {
                 what: "acme/x was created".into(),
                 done: vec!["clone it into x".into()],
                 failed: vec![("give team devs access".into(), "the server answered 403".into())],
-                retry: vec!["gea raw repo add-team acme x devs".into()],
+                retry: vec![Command::new("raw repo add-team acme x devs").into()],
             },
             Cancelled,
             DryRunWithheld { what: "POST https://git.example.org/api/v1/repos/o/r/issues".into() },
@@ -4448,7 +4475,7 @@ mod tests {
                         )
                     )],
                     total: 3,
-                    retry: Some("gea issue delete 4".into()),
+                    retry: Some(Command::new("issue delete 4")),
                 },
                 RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
             )
@@ -4468,7 +4495,7 @@ mod tests {
                     crate::error::StepFailure::from("issue #2 was not found in perf3ct/gea")
                 )],
                 total: 3,
-                retry: Some("gea issue delete 1 2 3".into()),
+                retry: Some(Command::new("issue delete 1 2 3")),
             },
             RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
         ));
@@ -4510,9 +4537,11 @@ mod tests {
                     ("add remote origin in /src/x".into(), "origin points elsewhere".into()),
                 ],
                 retry: vec![
-                    "gea raw repo add-team acme x devs".into(),
-                    "git -C /src/x remote set-url origin https://h/acme/x.git".into(),
-                    "git -C /src/x push -u origin HEAD".into(),
+                    Command::new("raw repo add-team acme x devs").into(),
+                    Carried::Other(
+                        "git -C /src/x remote set-url origin https://h/acme/x.git".into()
+                    ),
+                    Carried::Other("git -C /src/x push -u origin HEAD".into()),
                 ],
             },
             RequestCtx::default()
@@ -4746,7 +4775,7 @@ mod tests {
             ErrorKind::StillPending {
                 what: "run 6442".into(),
                 waited: Duration::from_secs(3_900),
-                resume: "gea run watch 6442 -R perf3ct/gea --timeout 1h5m".into(),
+                resume: Command::new("run watch 6442 -R perf3ct/gea --timeout 1h5m"),
             },
             RequestCtx::default(),
         );
@@ -5318,31 +5347,69 @@ mod tests {
     #[test]
     fn a_carried_command_reaches_the_instance_too() {
         let on = RequestCtx { instance: Some("bücher.example:3000".into()), ..ctx() };
+        let printed = |ctx: &RequestCtx, cmd: Command| reaching(ctx, &cmd).to_string();
         assert_eq!(
-            reaching(&on, "gea run watch 6442 -R o/r"),
+            printed(&on, Command::new("run watch 6442 -R o/r")),
             "gea run watch 6442 -R o/r --host 'bücher.example:3000'"
         );
-        assert_eq!(reaching(&on, "gea --host h api version"), "gea --host h api version");
-        assert_eq!(reaching(&on, "git push origin main"), "git push origin main");
-        assert_eq!(reaching(&ctx(), "gea run watch 1"), "gea run watch 1");
+        assert_eq!(
+            printed(&on, Command::new("api version").with_host("h")),
+            "gea api version --host h"
+        );
+        assert_eq!(printed(&ctx(), Command::new("run watch 1")), "gea run watch 1");
+        let other = Carried::Other("git push origin main".into());
+        assert_eq!(reaching_carried(&on, &other), Step::Cmd("git push origin main".into()));
     }
 
-    /// Bug this prevents: a carried command built by [`command_with`] for a flag-like operand
-    /// (`gea ci rerun -- -wip`) given its `--host` after the `--`, where a pasted command reads it
-    /// as two more operands; and a plain-http host named by the bare name a later run reads as
-    /// https.
+    /// Bug this prevents: a carried command whose operand starts with `-` (`gea ci rerun --
+    /// -wip`) given its `--host` after the `--`, where a pasted command reads it as two more
+    /// operands; one whose quoted operand contains ` -- ` (`'v1 -- beta'`) given its `--host`
+    /// inside the quotes, found by searching the printed text for the `--`; and a plain-http host
+    /// named by the bare name a later run reads as https. The host goes in among the flags of the
+    /// command's parts, so every operand stays one word after the real `--`, if any.
     #[test]
     fn a_carried_command_names_its_host_among_the_flags_and_as_printed_everywhere() {
         let on = RequestCtx { instance: Some("h.example:3000".into()), ..ctx() };
+        let printed = |cmd: Command| reaching(&on, &cmd).to_string();
         assert_eq!(
-            reaching(&on, &command_with("ci rerun", &["-wip"], None, None).to_string()),
+            printed(command_with("ci rerun", &["-wip"], None, None)),
             "gea ci rerun --host h.example:3000 -- -wip"
         );
+        assert_eq!(
+            printed(command_with("release view", &["v1 -- beta"], None, None)),
+            "gea release view 'v1 -- beta' --host h.example:3000"
+        );
+        assert_eq!(
+            printed(command_with("release view", &["-v1 -- beta"], None, None)),
+            "gea release view --host h.example:3000 -- '-v1 -- beta'"
+        );
+        let named = command_with("ci rerun", &["-wip"], Some("other.example"), None);
+        assert_eq!(printed(named.clone()), named.to_string());
         spell_host_as("h.example:3000", "http://h.example:3000");
         assert_eq!(
-            reaching(&on, "gea run watch 6442 -R o/r"),
+            printed(Command::new("run watch 6442 -R o/r")),
             "gea run watch 6442 -R o/r --host http://h.example:3000"
         );
+    }
+
+    /// A partly done write's retries: each `gea` one names the instance, among its flags; another
+    /// program's prints as written.
+    #[test]
+    fn a_partly_done_write_names_the_instance_in_its_gea_retries_only() {
+        let out = snap(
+            ErrorKind::PartlyDone {
+                what: "the release v1 -- beta was created".into(),
+                done: vec![],
+                failed: vec![("upload a.bin".into(), "the server answered 413".into())],
+                retry: vec![
+                    command_with("release upload", &["v1 -- beta", "a.bin"], None, None).into(),
+                    Carried::Other("git push origin 'v1 -- beta'".into()),
+                ],
+            },
+            RequestCtx { instance: Some("h.example".into()), ..ctx() },
+        );
+        assert!(out.contains("1. gea release upload 'v1 -- beta' a.bin --host h.example"), "{out}");
+        assert!(out.contains("2. git push origin 'v1 -- beta'"), "{out}");
     }
 
     /// Bug this prevents: a conflict on `--host other.example` advising `gea api …` with no

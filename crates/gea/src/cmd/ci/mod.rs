@@ -268,18 +268,22 @@ pub(crate) fn select<'a>(
 /// Built by the same [`ci_command`](gitea_core::error::render::ci_command) as that advice, so it
 /// is as pasteable: no credentials, and shell-quoted.
 pub(crate) fn hint(verb: &str, resolved: &Resolved, globals: &GlobalOpts) -> String {
-    command(verb, resolved, repo_flag(resolved, globals, FollowUp::Ci).as_ref())
+    command(verb, resolved, repo_flag(resolved, globals, FollowUp::Ci).as_ref()).to_string()
 }
 
-/// [`hint`], with the `-R` decision ([`repo_flag`]) already made.
-fn command(verb: &str, resolved: &Resolved, repo: Option<&RepoRef>) -> String {
+/// [`hint`], with the `-R` decision ([`repo_flag`]) already made, kept in parts for an error to
+/// carry.
+fn command(
+    verb: &str,
+    resolved: &Resolved,
+    repo: Option<&RepoRef>,
+) -> gitea_core::error::render::Command {
     gitea_core::error::render::ci_command(
         verb,
         resolved.selector.as_deref(),
         Some(&resolved.host.to_string()),
         repo.map(|r| &r.slug),
     )
-    .to_string()
 }
 
 /// The command a hint or an error's advice names next, for [`repo_flag`].

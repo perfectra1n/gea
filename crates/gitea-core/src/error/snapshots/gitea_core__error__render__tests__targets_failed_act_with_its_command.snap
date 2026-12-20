@@ -1,7 +1,6 @@
 ---
 source: crates/gitea-core/src/error/render.rs
-assertion_line: 4281
-expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Act, failed:\n    vec![(\"4\".into(),\n    crate::error::StepFailure::from(\"the server answered 403: permission denied\"))],\n    total: 3, retry: Some(\"gea issue delete 4\".into()),\n}, RequestCtx\n{ instance: Some(\"git.example.org\".into()), ..RequestCtx::default() })"
+expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Act, failed:\n    vec![(\"4\".into(),\n    crate::error::StepFailure::from(\"the server answered 403: permission denied\"))],\n    total: 3, retry: Some(Command::new(\"issue delete 4\")),\n}, RequestCtx\n{ instance: Some(\"git.example.org\".into()), ..RequestCtx::default() })"
 ---
 error: 1 of 3 targets failed
 

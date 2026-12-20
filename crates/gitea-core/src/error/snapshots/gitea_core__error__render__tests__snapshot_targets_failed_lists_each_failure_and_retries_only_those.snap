@@ -1,6 +1,5 @@
 ---
 source: crates/gitea-core/src/error/render.rs
-assertion_line: 4256
 expression: "snap(ErrorKind::TargetsFailed\n{\n    phase: TargetsPhase::Act, failed:\n    vec![(\"4\".into(),\n    crate::error::StepFailure::from(\"issue #4 was not found in perf3ct/gea\")),\n    (\"#7\".into(), crate::error::StepFailure\n    {\n        reason: \"the server answered 422: issue is locked\".into(), request:\n        Some(\"DELETE /api/v1/repos/perf3ct/gea/issues/7\".into()), hint:\n        Some(\"unlock it with `gea issue unlock 7`\".into()), exit: 1,\n    }),], total: 3, retry: None,\n}, RequestCtx::default())"
 ---
 error: 2 of 3 targets failed

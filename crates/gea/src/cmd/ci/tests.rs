@@ -1442,7 +1442,10 @@ async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
     let err = reruns.into_result(&resolved(Some("main")), None).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
     let ErrorKind::TargetsFailed { retry, .. } = err.kind() else { panic!("{err:?}") };
-    assert_eq!(retry.as_deref(), Some("gea ci rerun main --host git.example.org"));
+    assert_eq!(
+        retry.as_ref().map(ToString::to_string).as_deref(),
+        Some("gea ci rerun main --host git.example.org")
+    );
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
     assert!(text.contains("1. gea ci rerun main --host git.example.org"), "{text}");
     assert!(!text.contains("1. ci.yml"), "{text}");

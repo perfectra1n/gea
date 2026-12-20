@@ -1138,9 +1138,9 @@ pub enum ErrorKind {
         what: String,
         /// How long the command waited before giving up.
         waited: Duration,
-        /// The command that resumes the wait, as the user would type it. The rendering adds
-        /// `--host` for the instance the command ran against when it names none.
-        resume: String,
+        /// The command that resumes the wait. The rendering adds `--host` for the instance the
+        /// command ran against when it names none.
+        resume: render::Command,
     },
     /// Pagination hit its own ceiling: every page came back full and the instance never once
     /// said the collection had ended.
@@ -1265,7 +1265,7 @@ pub enum ErrorKind {
         phase: TargetsPhase,
         failed: Vec<(String, StepFailure)>,
         total: usize,
-        retry: Option<String>,
+        retry: Option<render::Command>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
     /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
@@ -1274,12 +1274,14 @@ pub enum ErrorKind {
     /// failed steps and those that needed them). The exit code is the first failed step's, so a
     /// missing scope still exits 4; never a usage error's 2, because what the command line asked
     /// for is partly in place, so that (and an unknown cause) is 1. The rendering adds `--host`
-    /// for the instance the command ran against to each `gea` retry that names none.
+    /// for the instance the command ran against to each `gea` retry that names none
+    /// ([`render::Carried::Gea`]); another program's ([`render::Carried::Other`]) prints as
+    /// written.
     PartlyDone {
         what: String,
         done: Vec<String>,
         failed: Vec<(String, StepFailure)>,
-        retry: Vec<String>,
+        retry: Vec<render::Carried>,
     },
     Cancelled,
     /// `--dry-run` withheld a write instead of performing it; `what` is the one-line form,
