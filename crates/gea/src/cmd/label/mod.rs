@@ -737,9 +737,14 @@ async fn export(cx: &mut Cx, scope: &LabelScope) -> Result<()> {
     if labels.is_empty() {
         support::note(&cx.term, &format!("{scope} has no labels"));
     }
-    let json_export = scope_command(cx, scope, "label export --json", &[]).to_string();
+    // The fields named, since a bare `--json` lists the fields rather than the labels.
+    let json_export =
+        scope_command(cx, scope, "label export", &[]).flag_value("--json", JSON_FIELDS).to_string();
     cx.emit.text(&LabelFile::render(&labels, &json_export)?)
 }
+
+/// Every field of a label `--json` can print, for the export a label file cannot hold.
+const JSON_FIELDS: &str = "id,name,color,description,exclusive,is_archived,url";
 
 // ------------------------------------------------------------------------------- helpers
 
@@ -1009,6 +1014,43 @@ mod tests {
         };
         let e = delete(&mut cx, &scope, &args).await.unwrap_err().to_string();
         assert!(e.contains("gea api -X DELETE repos/perf3ct/gea/labels/4"), "{e}");
+    }
+
+    /// Bug this prevents: a label no file row can hold advising `gea label export --json`,
+    /// which lists the fields rather than the labels. The advice names every field, so the
+    /// pasted command exports the labels whole; and its words are each a field `--json` takes.
+    #[tokio::test]
+    async fn a_label_no_row_can_hold_points_at_a_whole_json_export() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":50}"#),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/labels",
+                    Vec::from([
+                        Canned::json(200, r#"[{"id":4,"name":"a;b","color":"ee0701"}]"#),
+                        Canned::json(200, "[]"),
+                    ]),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let e = export(&mut cx, &LabelScope::Repo(slug())).await.unwrap_err().to_string();
+        assert!(
+            e.contains(&format!(
+                "`gea label export --host git.example.org -R perf3ct/gea --json {JSON_FIELDS}`"
+            )),
+            "{e}"
+        );
+        let known: Vec<&str> = gitea_client::fields::FIELDS_LABEL.iter().map(|f| f.name).collect();
+        for field in JSON_FIELDS.split(',') {
+            assert!(known.contains(&field), "{field} is not a label field: {known:?}");
+        }
     }
 
     fn cx_again(buf: &Buffer, globals: &GlobalOpts) -> Cx {
