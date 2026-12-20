@@ -126,8 +126,9 @@ impl Dest {
 ///   It is input for `git am`, and one with U+FFFD for a byte, `^L` for a form feed, or colour
 ///   codes on its lines no longer applies. A file has no terminal to reprogram, and the flag is
 ///   the user saying the bytes are wanted.
-/// * A patch in a pipe is shown like a diff: defanged. A pipe so often ends on a terminal
-///   (`| cat`, `| less -r`) that what a contributor planted in it would reach one.
+/// * A patch in a pipe is defanged like a diff, because a pipe so often ends on a terminal
+///   (`| cat`, `| less -r`) that what a contributor planted in it would reach one; but never
+///   coloured, even when colour is forced, because what reads it may be `git am`.
 /// * A diff saved with `--output` is defanged but never coloured, whatever the terminal the
 ///   command ran in would have shown: a file is not a terminal, and `git apply` reads it.
 /// * Anything else is [`render`]'s view, which keeps colour in a pipe only when forced.
@@ -147,8 +148,13 @@ pub fn for_output<'a>(
     match (kind, dest) {
         (DiffKind::Patch, Dest::File) => Cow::Borrowed(body),
         (DiffKind::Patch, Dest::Pipe | Dest::Terminal) if allow_escapes => Cow::Borrowed(body),
-        (DiffKind::Diff, Dest::File) => shown(&Term { color: false, ..*term }),
-        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal | Dest::Pipe) => shown(term),
+        // Read by a program: defanged, but never coloured, whatever colour was forced.
+        (DiffKind::Diff, Dest::File) | (DiffKind::Patch, Dest::Pipe) => {
+            shown(&Term { color: false, ..*term })
+        }
+        (DiffKind::Patch, Dest::Terminal) | (DiffKind::Diff, Dest::Terminal | Dest::Pipe) => {
+            shown(term)
+        }
     }
 }
 
@@ -245,6 +251,18 @@ mod tests {
         let piped = String::from_utf8(piped.into_owned()).expect("shown text is UTF-8");
         assert!(!piped.contains('\x1b') && !piped.contains('\x07'), "{piped:?}");
         assert!(piped.contains("^[") && piped.contains("owned"), "{piped:?}");
+    }
+
+    /// Bug this prevents: colour forced into a pipe (`--color always`, `CLICOLOR_FORCE=1`)
+    /// painting a piped patch's lines, which `git am` then rejects. Defanged, never coloured.
+    #[test]
+    fn a_piped_patch_is_never_coloured() {
+        let coloured = Term { tty: false, width: 80, color: true, hyperlinks: false };
+        let piped =
+            for_output(b"+added\n-removed\n", &coloured, DiffKind::Patch, Dest::Pipe, false);
+        assert_eq!(&*piped, b"+added\n-removed\n");
+        let diff = for_output(b"+added\n", &coloured, DiffKind::Diff, Dest::Pipe, false);
+        assert!(diff.contains(&0x1b), "a diff keeps forced colour in a pipe");
     }
 
     /// Bug this prevents: colourising before sanitising, which would strip the SGR codes we just
