@@ -1132,8 +1132,9 @@ async fn upload(
     }
 
     for (i, &checked) in to_send.iter().enumerate() {
-        // Read again right before the PUT: what is sent is the file as it is now, and the checks
-        // below (and the rerun's) compare the version with that, not with the earlier read.
+        // Read again right before the PUT: what is sent is the file as it is now, and the
+        // recovery check after a failed PUT compares the version with that, not with the
+        // earlier read.
         let fresh = match checked.reread() {
             Ok(fresh) => fresh,
             Err(e) => {
@@ -1142,34 +1143,6 @@ async fn upload(
             }
         };
         let file = &fresh;
-        if fresh != *checked {
-            match fresh.held_in(&existing) {
-                Held::Same => {
-                    support::note(
-                        rt.term(),
-                        &format!(
-                            "{} changed since gea read it, and the version holds it as it is now; \
-                             skipping it",
-                            defang_line(&file.name)
-                        ),
-                    );
-                    done.push(format!("{} already stored", defang_line(&file.name)));
-                    continue;
-                }
-                Held::Different => {
-                    let e = immutable(reach, target.owner, target.name, target.version, &file.name);
-                    return Err(partly_uploaded(
-                        e,
-                        &target,
-                        &done,
-                        &to_send[i..],
-                        reach,
-                        Rerun::Futile,
-                    ));
-                }
-                Held::Absent | Held::Unread => {}
-            }
-        }
         let path = RootPath::new([
             "api",
             "packages",
@@ -1409,10 +1382,12 @@ impl Purpose {
 
     /// A refused `GET /user` (a token scoped to packages only has no `read:user`), explained:
     /// gea asked only to default the owner, and naming one skips that request. The error's kind
-    /// and exit code stand; anything but a 401 or a 403 passes through as it is.
+    /// and exit code stand; anything but a 403 (a missing scope) passes through as it is.
     /// `reach` is how the `list` command the hint names reaches this instance.
     fn owner_needed(self, e: Error, reach: support::Reach<'_>) -> Error {
-        if !matches!(e.ctx.status, Some(401 | 403)) {
+        let refused =
+            matches!(e.kind(), ErrorKind::InsufficientScope { .. }) || e.ctx.status == Some(403);
+        if !refused {
             return e;
         }
         let how = match self {
@@ -2898,6 +2873,23 @@ mod whole_package {
             assert!(shown.contains(flag), "{argv:?}: {shown}");
             assert!(t::requests(&fake).iter().all(|r| !r.starts_with("PUT")), "{argv:?}");
         }
+    }
+
+    /// A 401 is a token that is not valid at all: naming the owner would not help, so the hint
+    /// is the server's own.
+    #[test]
+    fn a_rejected_token_gets_no_owner_hint() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/user",
+            Canned::json(401, r#"{"message":"token is required"}"#),
+        );
+        let (result, _) = run(&["package", "list"], fake);
+        let err = result.unwrap_err();
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("name the owner"), "{shown}");
     }
 
     /// Bug this prevents: a file name the registry refuses stopping an upload after earlier files
