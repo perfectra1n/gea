@@ -27,6 +27,7 @@
 //! has somewhere to put it.
 
 use clap::Args as ClapArgs;
+use gitea_core::config::HostKey;
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
@@ -410,7 +411,7 @@ pub async fn run(
     let mut strategy = strategy.expand(&api, &found.slug, &found.pr).await?;
     match &mut strategy {
         Strategy::CancelAuto => {
-            cancel_auto(&api, &found).await?;
+            cancel_auto(&api, &found, rt.host()).await?;
             support::note(rt.term(), &format!("Cancelled the automatic merge of #{number}"));
             return Ok(());
         }
@@ -427,8 +428,9 @@ pub async fn run(
                     resource: Some(format!("pull request #{number}")),
                     state: Some("a draft".to_owned()),
                     server_message: format!(
-                        "Gitea will not merge a draft; mark it ready with `gea pr ready \
-                         {number}`, then run the merge again"
+                        "Gitea will not merge a draft; mark it ready with `{}`, then run the \
+                         merge again",
+                        found.command(rt.host(), &format!("pr ready {number}"))
                     ),
                 }));
             }
@@ -459,7 +461,7 @@ pub async fn run(
 /// The pull request was just read, so a 404 here means nothing was scheduled. The classifier
 /// would call it a missing repository (a bare 404 under `/repos/{owner}/{repo}` is one), so it is
 /// said as what it is: the pull request is not in the state the command needs, exit 1.
-async fn cancel_auto(api: &gitea_client::Api, found: &common::Found) -> Result<()> {
+async fn cancel_auto(api: &gitea_client::Api, found: &common::Found, host: &HostKey) -> Result<()> {
     let number = found.pr.number;
     match api
         .repo()
@@ -471,7 +473,10 @@ async fn cancel_auto(api: &gitea_client::Api, found: &common::Found) -> Result<(
             state: Some("not scheduled to merge".to_owned()),
             server_message: format!("no automatic merge is scheduled for #{number}"),
         })
-        .with_hint(format!("`gea pr merge {number} --auto` schedules one"))),
+        .with_hint(format!(
+            "`{}` schedules one",
+            found.command(host, &format!("pr merge {number} --auto"))
+        ))),
         other => other,
     }
 }
@@ -1233,7 +1238,8 @@ mod tests {
         let err = run_merge(&fake, &["-e"]).unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::StateConflict { .. }), "{err:?}");
         let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-        assert!(said.contains("gea pr ready 5"), "{said}");
+        assert!(said.contains("gea pr ready 5 --host "), "{said}");
+        assert!(said.contains(" -R o/r`"), "{said}");
         assert!(merge_calls(&fake, "POST").is_empty());
     }
 

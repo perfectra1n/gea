@@ -25,6 +25,7 @@
 //! places.
 
 use gitea_client::Api;
+use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
@@ -66,6 +67,14 @@ pub struct Found {
 impl Found {
     pub fn index(&self) -> i64 {
         self.pr.number.get()
+    }
+
+    /// `gea <words> --host <saved name> -R owner/name`: a command a hint or a refusal names next
+    /// for this pull request, through the shared builder, so it reaches the pull request's
+    /// repository on `host` (the instance the command runs against) from wherever it is pasted;
+    /// one named by URL can live anywhere. `words` are pasted as given.
+    pub fn command(&self, host: &HostKey, words: &str) -> String {
+        gitea_core::error::render::command(words, Some(&host.to_string()), Some(&self.slug))
     }
 }
 
