@@ -220,7 +220,7 @@ pub(crate) fn validate(args: &Args) -> Result<Target> {
             (Some(name), _) => Ok(Target { owner: None, name: name.to_owned() }),
             (None, Some(segment)) => Err(usage(format!(
                 "{segment} is not a name Gitea takes for a repository (letters, digits, `-`, `_` \
-                 and `.`, not ending .git, .wiki, .rss or .atom); name the new repository as the \
+                 and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom); name the new repository as the \
                  argument after the address, OWNER/NAME or a bare NAME"
             ))),
             (None, None) => Err(usage(format!(
@@ -552,6 +552,14 @@ mod tests {
         assert!(said.contains("http or https") && !said.contains("gea raw"), "{said}");
         let said = lfs("https://u:p@lfs.h/a/b").unwrap_err();
         assert!(said.contains("--lfs-endpoint") && !said.contains("--auth-user"), "{said}");
+        // Its refusal prints the address masked, whichever credential name the query uses.
+        for endpoint in ["git://h/a/b?password=s3cret", "lfs.h/a/b?api_key=s3cret"] {
+            // As the user reads it: clap's own frame, which quotes the raw value, is replaced by
+            // the refusal (`Refusal::of_clap`) before anything is printed.
+            let e = parse(&["https://h/a/b", "--lfs", "--lfs-endpoint", endpoint]).unwrap_err();
+            let said = crate::args::Refusal::of_clap(&e).expect("a refusal").to_string();
+            assert!(!said.contains("s3cret"), "{endpoint}: {said}");
+        }
     }
 
     #[test]

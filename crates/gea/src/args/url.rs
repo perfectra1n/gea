@@ -30,14 +30,15 @@ const AT_REFUSED: &str =
 
 /// Whether a remote address may carry a credential, for a warning before it is stored: any
 /// unencoded `@`, wherever it stands, or a userinfo the URL standard reads, whatever else is
-/// wrong with the address. A warning that may be needless beats one that is missing. The one
-/// exception is how ssh names its user, a login with no secret in it: `git@host:o/r` and
-/// `ssh://git@host/o/r` ([`ssh_login_only`]).
+/// wrong with the address, or a query parameter named for a credential (`?private_token=`). A
+/// warning that may be needless beats one that is missing. The one exception to the `@` rule is
+/// how ssh names its user, a login with no secret in it: `git@host:o/r` and `ssh://git@host/o/r`,
+/// also under `git+ssh://` and `ssh+git://` ([`ssh_login_only`]).
 pub fn may_carry_credentials(address: &str) -> bool {
     let address = address.trim();
     let flagged = address.contains('@')
         || TypedUrl::parse(address).is_ok_and(|typed| typed.has_credentials());
-    flagged && !ssh_login_only(address)
+    (flagged && !ssh_login_only(address)) || carries_credential_query(address)
 }
 
 /// Whether `address` is an ssh address whose only `@` ends a bare login name: scp's
@@ -53,7 +54,7 @@ fn ssh_login_only(address: &str) -> bool {
     };
     match address.split_once("://") {
         Some((scheme, rest)) => {
-            scheme.eq_ignore_ascii_case("ssh")
+            ["ssh", "git+ssh", "ssh+git"].iter().any(|ssh| scheme.eq_ignore_ascii_case(ssh))
                 && TypedUrl::parse(address).is_ok()
                 && rest.split_once('@').is_some_and(|(user, after)| {
                     login(user) && !after.is_empty() && !after.starts_with(['/', ':'])
@@ -123,7 +124,10 @@ impl CloneUrl {
     pub fn parse_or(s: &str, credentials: impl FnOnce() -> String) -> Result<Self, Refusal> {
         let s = s.trim();
         let shown = redact::url(s);
-        let Some((scheme, _)) = s.split_once("://") else {
+        // A scheme is named back only when it is one (RFC 3986): the text before a `://` that
+        // comes later (`user:TOKEN@host/…?next=https://…`) is the address's own, unmasked.
+        let scheme = s.split_once("://").map(|(scheme, _)| scheme);
+        let Some(scheme) = scheme.filter(|scheme| redact::is_scheme(scheme)) else {
             return Err(Refusal::new(format!(
                 "{shown} is not an address Gitea can clone; write it as \
                  https://host/owner/name.git ({SERVER_PATHS})"
@@ -162,22 +166,22 @@ const RESERVED_NAMES: &[&str] = &[".", "..", "-"];
 /// Endings Gitea refuses in a repository name (`reservedRepoPatterns`), compared ignoring case.
 const RESERVED_ENDINGS: &[&str] = &[".git", ".wiki", ".rss", ".atom"];
 
-/// Whether Gitea takes `name` as a repository name, as its `IsUsableRepoName` decides: `[-.\w]+`
-/// (ASCII letters, digits, `_`, `-` and `.`), not one of [`RESERVED_NAMES`], and not ending in
-/// one of [`RESERVED_ENDINGS`].
+/// The longest repository name Gitea takes, in bytes.
+const MAX_NAME: usize = 100;
+
+/// Whether Gitea takes `name` as a repository name, as its `IsUsableRepoName` and the form's
+/// size limit decide: `[-.\w]+` (ASCII letters, digits, `_`, `-` and `.`), at most [`MAX_NAME`]
+/// bytes, no `..` anywhere, not one of [`RESERVED_NAMES`], and not ending in one of
+/// [`RESERVED_ENDINGS`].
 pub fn gitea_repo_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     !name.is_empty()
+        && name.len() <= MAX_NAME
+        && !name.contains("..")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
         && !RESERVED_NAMES.contains(&name)
         && !RESERVED_ENDINGS.iter().any(|ending| lower.ends_with(ending))
 }
-
-/// Query parameter names that carry a credential besides [`redact::SENSITIVE_QUERY`] (the ones
-/// every printed address is masked for), compared whole and ignoring case: the names other
-/// forges and storage servers take a secret by.
-const MORE_CREDENTIAL_KEYS: &[&str] =
-    &["auth_token", "oauth_token", "password", "passwd", "secret", "key", "api_key", "apikey"];
 
 /// Whether the query string names a credential (`?private_token=..`, `?access_token=..`,
 /// `?password=..`): Gitea stores the whole address, query included. Each name is read
@@ -186,9 +190,7 @@ fn carries_credential_query(address: &str) -> bool {
     let Some((_, query)) = address.split_once('?') else { return false };
     query.split(['&', '?']).any(|pair| {
         let key = pair.split_once('=').map_or(pair, |(key, _)| key);
-        let key = redact::percent_decoded(key);
-        redact::is_sensitive_query(&key)
-            || MORE_CREDENTIAL_KEYS.iter().any(|known| key.eq_ignore_ascii_case(known))
+        redact::is_sensitive_query(&redact::percent_decoded(key))
     })
 }
 
@@ -278,6 +280,17 @@ mod tests {
             ("h/o/r?token=s3cret", "s3cret"),
             ("https://h/o/r#access_token=s3cret", "s3cret"),
             ("https://h:99999/o/r?token=s3cret", "s3cret"),
+            // The other forges' credential names are masked as well as refused: one list.
+            ("https://h:99999/o/r?password=s3cret", "s3cret"),
+            ("https://h:99999/o/r?api_key=s3cret", "s3cret"),
+            ("https://h/o/r#passwd=s3cret", "s3cret"),
+            ("h/o/r?secret=s3cret", "s3cret"),
+            ("h/o/r?apikey=s3cret&auth_token=t0ken&oauth_token=0auth&key=k3y", "s3cret"),
+            ("h/o/r?apikey=s3cret&auth_token=t0ken&oauth_token=0auth&key=k3y", "t0ken"),
+            ("h/o/r?apikey=s3cret&auth_token=t0ken&oauth_token=0auth&key=k3y", "0auth"),
+            ("h/o/r?apikey=s3cret&auth_token=t0ken&oauth_token=0auth&key=k3y", "k3y"),
+            // No real scheme before `://`: the text before it is not named as one.
+            ("user:T0KEN@host/o/r?next=https://x", "T0KEN"),
         ] {
             let said = bad.parse::<CloneUrl>().unwrap_err().to_string();
             assert!(!said.contains(secret), "{bad}: {said}");
@@ -289,8 +302,13 @@ mod tests {
     /// `.atom`.
     #[test]
     fn a_name_gitea_would_refuse_is_not_offered_as_the_default() {
+        let long = "a".repeat(101);
         for (name, ok) in [
             ("my-lib_2.0", true),
+            ("a..b", false),
+            ("..x", false),
+            (long.as_str(), false),
+            (&long[..100], true),
             ("lib%40v2", false),
             ("..", false),
             (".", false),
@@ -341,6 +359,10 @@ mod tests {
             "ssh://git@h/o/r@x",
             "a/b@h:o/r",
             "https://git@h/o/r",
+            "git+ssh://git:pw@h/o/r",
+            // A credential in the query, with no `@` anywhere.
+            "https://h/o/r?private_token=x",
+            "https://h/o/r?%70assword=x",
             "https://abc/def/ghi@h/o/r",
             "https://h/team/lib@v2.git",
         ] {
@@ -355,6 +377,8 @@ mod tests {
             "ssh://git@h/o/r",
             "ssh://git@h:2222/o/r.git",
             "SSH://git@h/o/r",
+            "git+ssh://git@h/o/r",
+            "SSH+GIT://git@h/o/r",
         ] {
             assert!(!may_carry_credentials(quiet), "{quiet}");
         }

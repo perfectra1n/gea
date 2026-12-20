@@ -221,7 +221,7 @@ async fn add(
     if may_carry_credentials(&args.address) {
         support::note(
             rt.term(),
-            "note: this address may carry a username or password (it has an `@`), which Gitea saves with the mirror and your shell keeps in its history. Use --username and enter the password at the prompt instead; a literal @ in a path is written %40.",
+            "note: this address may carry a credential (an `@` that can end a username or password, or a query parameter such as token= or password=), which Gitea saves with the mirror and your shell keeps in its history. Use --username and enter the password at the prompt instead; a literal @ in a path is written %40.",
         );
     }
 

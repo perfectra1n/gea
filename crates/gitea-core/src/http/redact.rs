@@ -63,6 +63,10 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
 /// URL of the very request that spends it. `client_secret` is here defensively — gea is a public
 /// client and never sends one — because a user pointing `--client-id` at a confidential
 /// application would otherwise put it in a pasted log.
+///
+/// The rest are the names other forges and storage servers take a secret by. They are here, in
+/// the one list, so that an address `gea` refuses for carrying a credential is masked by the same
+/// rule wherever it is printed: a refusal never shows what it refused for.
 pub const SENSITIVE_QUERY: &[&str] = &[
     "token",
     "access_token",
@@ -71,6 +75,14 @@ pub const SENSITIVE_QUERY: &[&str] = &[
     "refresh_token",
     "client_secret",
     "code_verifier",
+    "auth_token",
+    "oauth_token",
+    "password",
+    "passwd",
+    "secret",
+    "key",
+    "api_key",
+    "apikey",
 ];
 
 /// Words that mark a JSON or form key as holding a secret, matched case-insensitively as
@@ -525,7 +537,7 @@ fn authority_start(value: &str) -> usize {
 }
 
 /// RFC 3986's `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
-fn is_scheme(s: &str) -> bool {
+pub fn is_scheme(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic())
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
