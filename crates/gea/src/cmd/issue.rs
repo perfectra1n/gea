@@ -80,7 +80,7 @@ pub enum Cmd {
     Reopen(TargetsArgs),
     /// Add a comment to an issue
     Comment(CommentArgs),
-    /// Change an issue's title, body, labels, assignees or milestone
+    /// Change an issue's title, body, labels, assignees, milestone, due date, boards or dependencies
     // Boxed, as `create` is: the fields they share with `pr` make these the largest leaves,
     // and clippy's `large_enum_variant` measures the whole command tree by its largest one.
     Edit(Box<EditArgs>),
