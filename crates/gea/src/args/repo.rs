@@ -83,17 +83,23 @@ impl FromStr for RepoArg {
                 owner: Some(r.slug.owner),
                 name: r.slug.name,
             }),
-            // No `/` at all: a bare repository name, whose owner `complete` supplies. Not one with
-            // an `@`, which no name has: that is credentials, refused as `RepoRef` refuses them.
-            Err(_) if !s.contains(['/', '@']) && !s.trim().is_empty() => Ok(Self {
+            // No `/` at all: a bare repository name, whose owner `complete` supplies, without a
+            // `.git` as owner/name drops it. Not one with an `@`, which no name has: that is
+            // credentials, refused as `RepoRef` refuses them.
+            Err(_) if !s.contains(['/', '@']) && !bare_name(s).is_empty() => Ok(Self {
                 typed: redact::typed(s),
                 host: None,
                 owner: None,
-                name: s.trim().to_owned(),
+                name: bare_name(s).to_owned(),
             }),
             Err(e) => Err(Refusal::new(e.to_string())),
         }
     }
+}
+
+/// The repository a bare name names: trimmed, and without the `.git` a clone URL ends in.
+fn bare_name(s: &str) -> &str {
+    s.trim().trim_end_matches(".git")
 }
 
 impl fmt::Display for RepoArg {
@@ -122,6 +128,11 @@ mod tests {
         assert_eq!(parts(" gea "), (None, None, "gea".to_owned()));
         assert_eq!(parts("me/gea"), (None, some("me"), "gea".to_owned()));
         assert_eq!(parts("me/gea.git"), (None, some("me"), "gea".to_owned()));
+        // A bare name loses `.git` as owner/name does: `templates.git` is the repository
+        // `templates`, and `.git` alone names none.
+        assert_eq!(parts("templates.git"), (None, None, "templates".to_owned()));
+        assert_eq!(parts(" templates.git "), (None, None, "templates".to_owned()));
+        assert!(".git".parse::<RepoArg>().is_err());
         assert_eq!(parts("h.example/me/gea"), (some("h.example"), some("me"), "gea".to_owned()));
         assert_eq!(
             parts("https://h.example/me/gea.git"),
