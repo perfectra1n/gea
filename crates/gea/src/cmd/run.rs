@@ -75,6 +75,7 @@ use crate::global::GlobalOpts;
 use crate::output::color;
 use crate::runtime::Runtime;
 
+use crate::cmd::ci::target::Target;
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, YesArg};
@@ -346,11 +347,20 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 ///
 /// Gitea records no `head_branch` on a `pull_request` run — the branch filter compares against
 /// that empty field, so a branch whose only CI is its pull request's lists nothing, and reads as
-/// "CI never ran". `gea ci` finds those runs by commit instead, so the note names it.
+/// "CI never ran". `gea ci` finds those runs by commit instead, so the note names it — unless
+/// `gea ci` would read the branch's name as a pull request number or a commit, which it tries
+/// first: then the note says what to give it instead.
 fn empty_branch_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
-    args.branch.as_ref().map(|b| {
-        let ci = here.command(&format!("ci {}", gitea_core::dry_run::shell_word(b)));
-        format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
+    args.branch.as_ref().map(|b| match b.parse::<Target>() {
+        Ok(Target::Branch(_)) => {
+            let ci = here.command(&format!("ci {}", gitea_core::dry_run::shell_word(b)));
+            format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
+        }
+        Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
+            "pull_request runs carry no branch on Gitea; gea ci finds them by commit, given the \
+             branch's pull request number"
+                .to_owned()
+        }
     })
 }
 
@@ -1772,6 +1782,20 @@ mod tests {
         assert!(note.contains("pull_request runs carry no branch"), "{note}");
         assert!(note.contains("`gea ci feature --host git.example.org -R o/r`"), "{note}");
         assert_eq!(empty_branch_note(&no_filters(), &here()), None);
+    }
+
+    /// Bug this prevents: `run list --branch 2024` suggesting `gea ci 2024`, which reads digits
+    /// as pull request 2024 and hex as a commit before it reads a branch. A branch `gea ci`
+    /// would take for something else gets no command, only what to give it instead.
+    #[test]
+    fn an_empty_listing_of_a_branch_gea_ci_reads_otherwise_names_no_command() {
+        for branch in ["2024", "#7", "deadbeef", "a1b2c3d"] {
+            let args = ListArgs { branch: Some(branch.into()), ..no_filters() };
+            let note = empty_branch_note(&args, &here()).unwrap();
+            assert!(note.contains("pull_request runs carry no branch"), "{branch}: {note}");
+            assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
+            assert!(!note.contains("ci '"), "{branch}: {note}");
+        }
     }
 
     /// Run 6442 is gone; the run *numbered* 6442 is some other run (id 9001).
