@@ -77,13 +77,22 @@ impl FromStr for RepoSlug {
         let t = s.trim().trim_end_matches('/');
         let err = |reason| ParseSlugError { input: crate::http::redact::typed(s), reason };
         let (owner, name) = t.split_once('/').ok_or_else(|| err("expected owner/name"))?;
-        if owner.is_empty() || name.is_empty() {
-            return Err(err("owner and name must both be present"));
-        }
         if name.contains('/') {
             return Err(err("expected exactly one '/'"));
         }
-        Ok(Self::new(owner, name.trim_end_matches(".git")))
+        Self::from_parts(owner, name).map_err(err)
+    }
+}
+
+impl RepoSlug {
+    /// `owner/name` from its two parts as written, a `.git` suffix dropped from the name. Both
+    /// must be there once it is: `o/.git` and `/r` name no repository.
+    fn from_parts(owner: &str, name: &str) -> Result<Self, &'static str> {
+        let name = name.trim_end_matches(".git");
+        if owner.is_empty() || name.is_empty() {
+            return Err("owner and name must both be present");
+        }
+        Ok(Self::new(owner, name))
     }
 }
 
@@ -140,7 +149,7 @@ impl FromStr for RepoRef {
             if let [owner, name] = parts.as_slice() {
                 return Ok(Self {
                     host: None,
-                    slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
+                    slug: RepoSlug::from_parts(owner, name).map_err(err)?,
                 });
             }
         }
@@ -152,14 +161,14 @@ impl FromStr for RepoRef {
             // The last two segments are owner/name. Anything between the host and them is a
             // subpath install (Gitea's ROOT_URL may carry a path prefix): part of the host, not
             // of the slug.
-            [prefix @ .., owner, name] if !owner.is_empty() => Ok(Self {
+            [prefix @ .., owner, name] => Ok(Self {
+                slug: RepoSlug::from_parts(owner, name).map_err(err)?,
                 host: Some(
                     std::iter::once(site.typed_authority())
                         .chain(prefix.iter().copied().filter(|s| !s.is_empty()))
                         .collect::<Vec<_>>()
                         .join("/"),
                 ),
-                slug: RepoSlug::new(*owner, name.trim_end_matches(".git")),
             }),
             _ => Err(err("expected owner/name or host/owner/name")),
         }
@@ -201,6 +210,29 @@ mod tests {
         let r: RepoRef = "example.org/a/b/perf3ct/gea.git/".parse().unwrap();
         assert_eq!(r.host.as_deref(), Some("example.org/a/b"));
         assert_eq!(r.slug.to_string(), "perf3ct/gea");
+    }
+
+    /// Bug this prevents: `-R me/.git`, `-R /gea` or `-R host//name` read as a repository with
+    /// an empty owner or name, which every request then addressed as `repos//gea`.
+    #[test]
+    fn an_empty_owner_or_name_is_refused() {
+        for typed in [
+            "me/.git",
+            "/gea",
+            "host//name",
+            "host/o/.git",
+            "https://h.example//name",
+            "https://h.example/o/.git",
+            "https://h.example/sub//r",
+        ] {
+            let e = typed.parse::<RepoRef>().expect_err(typed).to_string();
+            assert!(e.contains("must both be present") || e.contains("expected"), "{typed}: {e}");
+        }
+        for typed in ["me/.git", "/gea"] {
+            assert!(typed.parse::<RepoSlug>().is_err(), "{typed}");
+        }
+        // `.git` alone as an owner is a name like any other.
+        assert_eq!(".git/r".parse::<RepoRef>().map(|r| r.slug.owner).ok().as_deref(), Some(".git"));
     }
 
     #[test]
