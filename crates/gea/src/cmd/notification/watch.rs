@@ -11,13 +11,14 @@ use std::time::Duration;
 use clap::Args as ClapArgs;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
-use gitea_core::error::Result;
+use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::Timestamp;
 use gitea_model::NotificationThread;
 use tokio::time::Instant;
 
 use super::Filters;
 use super::list::row;
+use crate::args::TimeBound;
 use crate::cmd::support;
 use crate::cmd::support::{Emit, Interval, Outage, Tick, Ticker, Timeout, Window};
 use crate::global::GlobalOpts;
@@ -43,11 +44,14 @@ pub struct WatchArgs {
 const WATCH_HELP: &str = "\
 Prints the threads that match now, then each thread that arrives or changes, once, until Ctrl-C
 or --timeout. Under --json each thread is one compact JSON object per line. The first check
-shows at most --limit threads (default 30) and says how many it left out; every later check
-prints everything that moved.
+shows at most --limit threads (30 by default; --paginate shows all) and says how many it left
+out; every later check prints everything that moved.
 
 When stdout is not a terminal and --timeout is not given, the watch stops after a minute, so a
-script that forgot --timeout does not hang a CI job. Reaching --timeout is success (exit 0).
+script that forgot --timeout does not hang a CI job. Reaching --timeout after a check that
+answered is success (exit 0). A watch that may have missed threads is not: if the latest checks
+were failing when --timeout came, it exits with that failure's code (6 network, 7 server
+error, ...); if the first check had not finished, it exits 8 (still pending).
 
   gea notification watch
   gea notification watch --type pull -R owner/repo
@@ -86,17 +90,10 @@ pub(super) async fn watch(
         // A walk of many pages is cut short by the deadline too, ending the watch as a timeout
         // between polls does.
         let Some(poll) = within(ticker.deadline(), stream.take(read).try_collect()).await else {
-            if first.is_some() {
-                // Nothing was printed, and exiting 0 silently would read as an empty inbox.
-                if let Some(e) = outage.take_failure() {
-                    return Err(e);
-                }
-                support::warn(
-                    "the timeout ran out before the first check of the notifications finished; \
-                     raise --timeout to see them",
-                );
-            }
-            return Ok(());
+            at_deadline(first.is_some(), &mut outage, || unfinished(globals, args, timeout))?;
+            // A watch that printed nothing still leaves `--output`'s file holding this run's
+            // (empty) answer.
+            return emit.nothing();
         };
         if let Some(batch) = outage.record(poll)? {
             // Only a poll that answered uses up the cap: after a failed first poll, the next one
@@ -110,13 +107,9 @@ pub(super) async fn watch(
         }
         match ticker.next().await {
             Tick::Poll => {}
-            // A stream of events has nothing pending when it stops: success, unless no poll
-            // ever answered, which is an outage, not an empty inbox.
             Tick::TimedOut => {
-                return match (first, outage.take_failure()) {
-                    (Some(_), Some(e)) => Err(e),
-                    (Some(_), None) | (None, _) => Ok(()),
-                };
+                at_deadline(first.is_some(), &mut outage, || unfinished(globals, args, timeout))?;
+                return emit.nothing();
             }
         }
     }
@@ -145,6 +138,63 @@ pub(super) fn refuse_until(filters: &Filters, globals: &GlobalOpts) -> Result<()
         }
         None => Ok(()),
     }
+}
+
+/// How a watch ends at its deadline. A stream of events has nothing pending when it stops, so
+/// a watch whose last poll answered succeeds; one that may have missed threads does not:
+///
+/// * the latest polls failed (an outage still under way, inside its grace): that failure, with
+///   its own exit code, since threads that arrived meanwhile were never printed;
+/// * the first poll never finished: `unfinished` (still pending, exit 8), since nothing was
+///   printed and exiting 0 would read as an empty inbox.
+fn at_deadline(
+    first_pending: bool,
+    outage: &mut Outage,
+    unfinished: impl FnOnce() -> Error,
+) -> Result<()> {
+    if let Some(e) = outage.take_failure() {
+        return Err(e);
+    }
+    match first_pending {
+        true => Err(unfinished()),
+        false => Ok(()),
+    }
+}
+
+/// The first check did not finish by `--timeout`: still pending, resumed by the same watch with
+/// twice the time (or none, when there was no timeout to double).
+fn unfinished(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Error {
+    let waited = timeout.get().unwrap_or_default();
+    let f = &args.filters;
+    let repo = globals.repo.as_ref();
+    let host = repo.and_then(|r| r.host.clone()).or_else(crate::session::instance);
+    let mut resume = gitea_core::error::render::command_with(
+        "notification watch",
+        &[],
+        host.as_deref(),
+        repo.map(|r| &r.slug),
+    );
+    if f.all {
+        resume = resume.flag("-a");
+    }
+    for state in &f.states {
+        resume = resume.flag(&format!("-s {}", state.as_str()));
+    }
+    for kind in &f.types {
+        resume = resume.flag(&format!("--type {}", kind.as_query()));
+    }
+    if let Some(TimeBound(since)) = f.since {
+        resume = resume.flag_value("--since", &since.to_string());
+    }
+    if let Some(limit) = globals.limit {
+        resume = resume.flag(&format!("-L {limit}"));
+    }
+    let resume = resume.flag(&format!("--timeout {}", waited.as_secs().saturating_mul(2)));
+    Error::new(ErrorKind::StillPending {
+        what: "the first check of the notifications".to_owned(),
+        waited,
+        resume,
+    })
 }
 
 /// `work`'s result, or `None` when `deadline` passes first.
@@ -450,6 +500,78 @@ mod tests {
         let e = result.expect_err("an outage is not an empty inbox");
         assert!(e.kind().is_transient(), "{e}");
         assert_eq!(out, "");
+    }
+
+    /// Bug this prevents: a watch whose server went down after the first check exiting 0 at its
+    /// timeout, though threads that arrived during the outage were never printed.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_that_ends_inside_an_outage_fails_with_it() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&polls);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |c| {
+            match c.query_param("since") {
+                // The first check answers (both of its pages); every later one fails.
+                None => t::paged(c, &json!([thread(1, T1)]).to_string()),
+                Some(_) => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Canned::json(502, r#"{"message":"bad gateway"}"#)
+                }
+            }
+        }));
+        let (result, out) = run_watch(fake, &GlobalOpts::default(), &args("12")).await;
+        let e = result.expect_err("threads may have been missed");
+        assert_eq!(e.exit_code(), 7, "the failure's own code: {e}");
+        assert!(polls.load(Ordering::SeqCst) >= 1);
+        assert!(out.starts_with("1\t"), "the first check was printed: {out}");
+    }
+
+    /// A failure that recovered before the timeout costs nothing: the last check answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_whose_last_check_answered_succeeds() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&polls);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        // Checks at 0s, 5s and 10s: the 5s one fails, the 10s one answers.
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |c| {
+            match (c.query_param("since"), c.query_param("page").is_none_or(|p| p == "1")) {
+                (Some(_), true) if counter.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    Canned::json(502, r#"{"message":"bad gateway"}"#)
+                }
+                _ => t::paged(c, &json!([thread(1, T1)]).to_string()),
+            }
+        }));
+        let (result, _) = run_watch(fake, &GlobalOpts::default(), &args("12")).await;
+        result.expect("the last check answered");
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Bug this prevents: a first check still walking at the timeout exiting 0 with nothing
+    /// printed, which reads as an empty inbox. (`within` cutting the walk is tested above; the
+    /// fake transport answers at once, so the cut itself cannot be staged end to end.)
+    #[test]
+    fn a_first_check_cut_off_by_the_timeout_is_still_pending() {
+        let mut a = args("3");
+        a.filters.types = vec![crate::args::SubjectKind::Pull];
+        let globals = GlobalOpts { limit: Some(5), ..GlobalOpts::default() };
+        let pending = || unfinished(&globals, &a, a.timeout.expect("a timeout"));
+        let e = at_deadline(true, &mut Outage::default(), pending).expect_err("nothing was seen");
+        assert_eq!(e.exit_code(), 8, "{e}");
+        let ErrorKind::StillPending { resume, waited, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(resume.to_string(), "gea notification watch --type pull -L 5 --timeout 6");
+        assert_eq!(*waited, Duration::from_secs(3));
+        // After a check that answered, the deadline is a clean end.
+        at_deadline(false, &mut Outage::default(), pending).expect("the last check answered");
     }
 
     /// Bug this prevents: a watch with `--until` (fixed at start) matching nothing that arrives,
