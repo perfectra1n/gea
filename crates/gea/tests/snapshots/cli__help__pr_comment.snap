@@ -18,7 +18,7 @@ Options:
           Read the body from a file; `-` reads stdin
 
   -e, --editor
-          Open the editor; the whole buffer is the body
+          Open the editor; the whole buffer is the body. With -b or -F, it starts from their text
 
       --edit <COMMENT-ID>
           Edit this comment instead of adding one: a comment id, as `view --comments` prints, not an

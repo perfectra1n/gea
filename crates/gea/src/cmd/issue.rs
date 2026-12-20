@@ -40,7 +40,6 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::Result;
 use gitea_core::types::ids::IssueIndex;
 
-use crate::cmd::support::BodyOpts;
 use crate::global::GlobalOpts;
 
 use crate::args::{EndBound, IssueKind, StateFilter, TimeBound, UserArg, YesArg};
@@ -270,14 +269,12 @@ pub struct CloseArgs {
 }
 
 #[derive(Debug, ClapArgs)]
-// No title here: the editor buffer is the body whole, so `-e` says so.
-#[command(mut_arg("editor", |a| a.help(crate::cmd::support::WHOLE_BUFFER_HELP)))]
 pub struct CommentArgs {
     #[command(flatten)]
     pub target: TargetArgs,
 
     #[command(flatten)]
-    pub body: BodyOpts,
+    pub body: comment::CommentBody,
 
     #[command(flatten)]
     pub mode: comment::CommentMode,

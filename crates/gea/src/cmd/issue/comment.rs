@@ -25,8 +25,61 @@ use super::attachment::{AttachArg, Host};
 use crate::args::YesArg;
 use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::interact::{Action, Needed};
-use crate::cmd::support::{self, BodyOpts, Emit, Ext};
+use crate::cmd::support::{self, Emit, Ext};
 use crate::runtime::Runtime;
+
+/// `-b/--body`, `-F/--body-file` and `-e/--editor` for a comment. Unlike [`BodyOpts`], `-e`
+/// may be given with `-b` or `-F`, whose text then seeds the editor: a draft to finish there.
+/// The buffer is the comment whole; a comment has no title for its first line to become.
+#[derive(Debug, Clone, Default, ClapArgs)]
+pub struct CommentBody {
+    /// Body text
+    #[arg(short = 'b', long, value_name = "TEXT")]
+    pub body: Option<String>,
+
+    /// Read the body from a file; `-` reads stdin
+    #[arg(short = 'F', long = "body-file", value_name = "FILE", conflicts_with = "body")]
+    pub body_file: Option<String>,
+
+    /// Open the editor; the whole buffer is the body. With -b or -F, it starts from their text
+    #[arg(
+        short = 'e',
+        long,
+        help = support::WHOLE_BUFFER_HELP,
+        long_help = "Open the editor; the whole buffer is the body. With -b or -F, it starts from \
+                     their text"
+    )]
+    pub editor: bool,
+}
+
+impl CommentBody {
+    /// Whether any of the three was given.
+    pub fn given(&self) -> bool {
+        self.body.is_some() || self.body_file.is_some() || self.editor
+    }
+
+    /// The text, or `None` when none of the three was given. The editor starts from what `-b`
+    /// or `-F` gave, or else from `current` (the comment an edit changes, or nothing).
+    fn read(&self, rt: &Runtime, current: &str) -> Result<Option<String>> {
+        let given = support::editor::BodySource {
+            text: self.body.as_deref(),
+            file: self.body_file.as_deref(),
+            names: support::editor::BODY,
+        }
+        .read_stdin()?;
+        if self.editor {
+            let edited =
+                support::Interact::of(rt).edit(seed(given.as_deref(), current), Ext::Markdown)?;
+            return Ok(Some(edited));
+        }
+        Ok(given)
+    }
+}
+
+/// What the editor starts from: the text the flags gave, or else `current`.
+fn seed<'a>(given: Option<&'a str>, current: &'a str) -> &'a str {
+    given.unwrap_or(current)
+}
 
 /// What `issue comment` and `pr comment` do. At most one of these picks it; none means add.
 #[derive(Debug, Default, ClapArgs)]
@@ -87,7 +140,7 @@ impl CommentMode {
 
     /// Refuse text or files given to a deletion, before anything is read: they would be
     /// silently ignored.
-    pub fn validate(&self, body: &BodyOpts, attach: &AttachArg) -> Result<()> {
+    pub fn validate(&self, body: &CommentBody, attach: &AttachArg) -> Result<()> {
         match self.action() {
             CommentAction::Delete(_) | CommentAction::DeleteLast
                 if body.given() || !attach.files.is_empty() =>
@@ -152,7 +205,7 @@ pub async fn run(
     api: &Api,
     on: On<'_>,
     mode: &CommentMode,
-    body: &BodyOpts,
+    body: &CommentBody,
     attach: &AttachArg,
     emit: &mut Emit,
 ) -> Result<()> {
@@ -205,8 +258,8 @@ async fn refuse_taken(api: &Api, on: On<'_>, attach: &AttachArg, comment: Commen
 
 /// The text of a new comment: the flags, then a prompt where one may be asked. Every comment
 /// command refuses an empty one the same way.
-fn new_text(rt: &Runtime, body: &BodyOpts) -> Result<String> {
-    let text = match body.read(rt, "", Ext::Markdown)? {
+fn new_text(rt: &Runtime, body: &CommentBody) -> Result<String> {
+    let text = match body.read(rt, "")? {
         Some(text) if !text.trim().is_empty() => text,
         // The editor was opened and closed empty: the user backed out.
         Some(_) if body.editor => return Err(Error::new(ErrorKind::Cancelled)),
@@ -232,7 +285,7 @@ async fn edit(
     api: &Api,
     on: On<'_>,
     comment: Comment,
-    body: &BodyOpts,
+    body: &CommentBody,
     attach: &AttachArg,
 ) -> Result<Comment> {
     // Files and no text: the files go onto the comment as it is, with no editor opened and no
@@ -240,7 +293,7 @@ async fn edit(
     if !body.given() && !attach.files.is_empty() {
         return Ok(comment);
     }
-    let text = match body.read(rt, &comment.body, Ext::Markdown)? {
+    let text = match body.read(rt, &comment.body)? {
         Some(text) => text,
         None if support::can_prompt(rt) => {
             support::Interact::of(rt).edit(&comment.body, Ext::Markdown)?
@@ -327,6 +380,28 @@ mod tests {
     use crate::cmd::support::testing as t;
 
     const COMMENTS: &str = "/api/v1/repos/o/r/issues/4/comments";
+
+    /// Bug this prevents: `issue comment 4 -b draft -e`, and `--edit 12 -b x -e`, refused as
+    /// conflicting, where they used to open the editor on the text given. `-b`/`-F` seed the
+    /// editor; without either, an edit seeds it with the comment as it is.
+    #[test]
+    fn body_flags_seed_the_editor() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            body: super::CommentBody,
+        }
+        let parse = |argv: &[&str]| Line::try_parse_from(argv).map(|l| l.body);
+        let both = parse(&["x", "-b", "draft", "-e"]).expect("-b with -e parses");
+        assert!(both.editor && both.body.as_deref() == Some("draft"));
+        assert!(parse(&["x", "-F", "notes.md", "-e"]).is_ok());
+        assert!(parse(&["x", "-b", "a", "-F", "notes.md"]).is_err(), "-b and -F still conflict");
+
+        assert_eq!(super::seed(Some("draft"), "as it is"), "draft");
+        assert_eq!(super::seed(None, "as it is"), "as it is");
+    }
 
     /// Issue 4 (and pull request 5) with comments by `me` (10, 12) and `bob` (11, 13); comment
     /// 99 is on issue 7. `me` is the signed-in user.
