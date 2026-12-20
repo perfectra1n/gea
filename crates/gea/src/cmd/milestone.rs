@@ -298,13 +298,17 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if let Some(existing) = &existing
         && !a.update_existing
     {
+        let slug = cx.repo()?;
+        let edit = gitea_core::error::render::command_with(
+            "milestone edit",
+            &[&existing.title],
+            crate::session::instance().as_deref(),
+            Some(slug),
+        );
         return Err(support::usage(format!(
-            "{} already has a milestone titled {:?} (id {}); pass --update-existing to change \
-             it, or use `gea milestone edit {}`",
-            cx.repo()?,
-            existing.title,
-            existing.id,
-            gitea_core::dry_run::shell_word(&existing.title)
+            "{slug} already has a milestone titled {:?} (id {}); pass --update-existing to \
+             change it, or use `{edit}`",
+            existing.title, existing.id,
         )));
     }
     let description = create_description(cx, a, existing.as_ref())?;
