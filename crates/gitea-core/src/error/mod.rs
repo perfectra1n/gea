@@ -468,7 +468,7 @@ pub enum CheckSubject {
     },
     /// `gea commit status <rev>`.
     Commit {
-        /// The revision as the user typed it, or the short SHA when they typed none.
+        /// The revision as the user typed it, or the full SHA when they typed none.
         rev: String,
         /// The commit the revision resolved to: what `gea ci` is pointed at, because for
         /// `gea ci` a branch name means that branch's open pull request.
