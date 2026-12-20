@@ -84,9 +84,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
         return Err(usage(format!(
             "#{n} is an AGit pull request, and has no head branch the server can update"
         ))
-        .with_hint(
-            "rebase locally and push with `gea pr create --agit --topic <t> --force-push`",
-        ));
+        .with_hint(format!(
+            "rebase locally and push with `{}`",
+            found.command(rt.host(), "pr create --agit --topic <t> --force-push")
+        )));
     }
     let state = PrState::from(pr);
     if matches!(state, PrState::Merged | PrState::Closed) {

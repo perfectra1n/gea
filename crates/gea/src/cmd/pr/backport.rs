@@ -197,7 +197,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 );
             }
             Ok(Outcome::Conflict { branch, files, kept }) => {
-                let said = conflict(to, &branch, &files, kept);
+                let resume = found.command(rt.host(), "pr backport --continue");
+                let said = conflict(to, &branch, &files, kept.then_some(resume.as_str()));
                 if kept {
                     // Stopped on purpose: what was opened is still shown, and the targets not
                     // reached are named, before the conflict ends the command (exit 1).
@@ -458,13 +459,14 @@ fn empty_pick(git: &dyn GitCtx) -> bool {
         && git.succeeds(&["diff", "--cached", "--quiet", "HEAD"]).unwrap_or(false)
 }
 
-/// The message for a conflict on `to`.
-fn conflict(to: &str, branch: &str, files: &[String], kept: bool) -> String {
+/// The message for a conflict on `to`: kept, with the command that resumes the backport
+/// (`kept`), or undone.
+fn conflict(to: &str, branch: &str, files: &[String], kept: Option<&str>) -> String {
     let files = if files.is_empty() { String::new() } else { format!(" in {}", files.join(", ")) };
-    let said = if kept {
+    let said = if let Some(resume) = kept {
         format!(
             "cherry-picking to {to} conflicts{files}; resolve the conflicts on {branch}, `git add` \
-             them, `git cherry-pick --continue`, then `gea pr backport --continue`"
+             them, `git cherry-pick --continue`, then `{resume}`"
         )
     } else {
         format!(
@@ -760,7 +762,8 @@ mod tests {
         assert!(!lines.contains("cherry-pick --abort") && !lines.contains("branch -D"), "{lines}");
         // The state `--continue` reads is recorded on the branch.
         assert!(lines.contains("branch.backport-42-release-1.gea-backport 42"), "{lines}");
-        assert!(conflict("release/1", "b", &[], true).contains("gea pr backport --continue"));
+        let resume = "gea pr backport --continue --host h -R o/r";
+        assert!(conflict("release/1", "b", &[], Some(resume)).contains(resume));
     }
 
     /// A conflict kept with `--keep` is a partial success: exit 1 (not a usage error), naming
@@ -889,7 +892,7 @@ mod tests {
     /// conflict naming a hostile file.
     #[test]
     fn hostile_file_names_are_defanged() {
-        let said = conflict("release/1", "b", &["a\u{1b}]0;x\u{7}".to_owned()], false);
+        let said = conflict("release/1", "b", &["a\u{1b}]0;x\u{7}".to_owned()], None);
         assert!(!said.contains('\u{1b}'), "{said:?}");
     }
 }
