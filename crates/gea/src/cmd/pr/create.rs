@@ -816,6 +816,7 @@ fn compare_url(
 mod tests {
     use super::*;
     use gitea_core::ErrorKind;
+    use gitea_core::context::git::{FakeGit, GitOutput, agit};
 
     /// A branch typed on the command line reaches the compare page as it is, `/` and all; one
     /// with a `..` segment would climb out of the page and is refused.
@@ -828,7 +829,6 @@ mod tests {
         let e = compare_url(root(), &slug, "main", "feat/../../../admin").unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
     }
-    use gitea_core::context::git::{FakeGit, GitOutput, agit};
 
     /// Bug this prevents: a reviewer request that failed after the pull request was opened ending
     /// the command there, so its boards were never written and nothing said what was left. The
