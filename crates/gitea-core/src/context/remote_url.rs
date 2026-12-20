@@ -12,11 +12,10 @@
 //! because we know it is a subpath, not because of where it happens to sit in the string.
 //!
 //! **2. `:` in an scp-like URL is not a port.** `git@host:owner/repo.git` has no scheme and
-//! no port; the colon separates host from path. But people do write
-//! `git@host:2222/owner/repo.git`, so the disambiguation is "all digits up to the next `/`
-//! is a port, anything else is a path". Note that `git` itself would read `2222/owner/repo`
-//! as a path; we deviate deliberately, because a numerically-named owner is far less likely
-//! than someone mixing up the two SSH URL syntaxes.
+//! no port; the colon separates host from path, and everything after it is the path, as git
+//! reads it: `git@host:2024/repo.git` is the repository `repo` of the owner `2024`. A port is
+//! written only in the `ssh://` form, which is what Gitea advertises for an SSH server off port
+//! 22.
 //!
 //! ## Known limitation, deferred on purpose
 //!
@@ -135,7 +134,7 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
             (site.host().to_owned(), site.port(), site.path().trim_start_matches('/').to_owned())
         }
         None => {
-            // scp-like: [user@]host:[port/]path
+            // scp-like: [user@]host:path; the path may start with digits (an owner `2024`).
             let after_user = strip_userinfo(rest);
             let (host_part, tail) = split_scp(after_user)?;
             let (host, host_port) = split_host_port(host_part)?;
@@ -144,8 +143,7 @@ pub fn parse(input: &str) -> Option<RemoteUrl> {
             if host_port.is_some() {
                 return None;
             }
-            let (port, path) = split_leading_port(tail);
-            (host.to_owned(), port, path.to_owned())
+            (host.to_owned(), None, tail.to_owned())
         }
     };
 
@@ -215,21 +213,6 @@ fn split_scp(s: &str) -> Option<(&str, &str)> {
     }
     let (host, tail) = s.split_once(':')?;
     Some((host, tail))
-}
-
-/// The scp-like port disambiguation: leading digits followed by `/` are a port, anything
-/// else is the start of the path. `:owner/repo` versus `:2222/owner/repo`.
-fn split_leading_port(tail: &str) -> (Option<u16>, &str) {
-    let Some((head, rest)) = tail.split_once('/') else {
-        return (None, tail);
-    };
-    if !head.is_empty()
-        && head.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(p) = head.parse::<u16>()
-    {
-        return (Some(p), rest);
-    }
-    (None, tail)
 }
 
 /// Normalizes a path: no leading or trailing slashes, no trailing `.git`.
@@ -304,13 +287,13 @@ mod tests {
                 note: "scp-like: no scheme, and ':' separates host from path, not a port",
             },
             Row {
-                input: "git@git.example.org:2222/owner/repo.git",
+                input: "git@git.example.org:2024/repo.git",
                 configured: "git.example.org",
                 host: "git.example.org",
                 subpath: "",
-                owner: "owner",
+                owner: "2024",
                 name: "repo",
-                note: "scp-like WITH a port: all digits up to the next '/'",
+                note: "scp-like: digits after ':' are an owner, as git reads them, never a port",
             },
             Row {
                 input: "https://example.org/gitea/owner/repo.git",
@@ -359,12 +342,13 @@ mod tests {
         assert!(u.is_ssh_like());
     }
 
+    /// Bug this prevents: an owner named with digits (`2024`) read as an SSH port, so its
+    /// repositories resolve as `repo` alone and every command fails to find them.
     #[test]
-    fn scp_like_port_is_recognised_by_digits_then_slash() {
-        let u = parse("git@git.example.org:2222/owner/repo.git").unwrap();
-        assert_eq!(u.port, Some(2222));
-        assert_eq!(u.path, "owner/repo");
-        // ...and the port does not reach the host identity, because SSH != API.
+    fn an_scp_like_tail_is_always_a_path() {
+        let u = parse("git@git.example.org:2024/repo.git").unwrap();
+        assert_eq!(u.port, None);
+        assert_eq!(u.path, "2024/repo");
         assert_eq!(u.authority(), "git.example.org");
     }
 
@@ -474,7 +458,7 @@ mod tests {
             ("git@bücher.example:o/r.git", "xn--bcher-kva.example"),
             ("git@BÜCHER.example:o/r.git", "bücher.example"),
             ("git@0x7f.1:o/r.git", "127.0.0.1"),
-            ("git@0x7f.1:2222/o/r.git", "127.0.0.1:3000"),
+            ("git@0x7f.1:o/r.git", "127.0.0.1:3000"),
             ("ssh://git@bücher.example:2222/o/r.git", "xn--bcher-kva.example"),
             ("https://0x7f.1/o/r", "127.0.0.1"),
         ] {
