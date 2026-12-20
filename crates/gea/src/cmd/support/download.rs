@@ -16,12 +16,42 @@ use super::usage;
 use crate::output::table::defang_line;
 use crate::output::{self, Dest, Term};
 
-/// The directory artifacts unpack into: `-D`, or the working directory, created up front so the
-/// archive can be spooled beside it.
-pub fn unpack_dir(save: &SaveArgs) -> Result<PathBuf> {
-    let dir = save.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&dir).map_err(|e| usage(format!("-D/--dir {}: {e}", dir.display())))?;
-    Ok(dir)
+/// The directory artifacts unpack into: `-D`, or the working directory, made so an archive can
+/// be spooled beside it. [`MadeDir::undo`] takes away what this made, for a download refused
+/// before anything was written, so `-D` is only left behind once a file is.
+pub fn unpack_dir(save: &SaveArgs) -> Result<MadeDir> {
+    let path = save.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    // The outermost directory that does not exist yet: everything from it down is this run's.
+    let created = path
+        .ancestors()
+        .filter(|a| !a.as_os_str().is_empty())
+        .take_while(|a| std::fs::symlink_metadata(a).is_err())
+        .last()
+        .map(Path::to_path_buf);
+    std::fs::create_dir_all(&path)
+        .map_err(|e| usage(format!("-D/--dir {}: {e}", path.display())))?;
+    Ok(MadeDir { path, created })
+}
+
+/// A directory [`unpack_dir`] made sure of, and the outermost part of it this run created.
+#[derive(Debug)]
+pub struct MadeDir {
+    /// The directory itself.
+    pub path: PathBuf,
+    created: Option<PathBuf>,
+}
+
+impl MadeDir {
+    /// Remove the directories this run created, innermost first, stopping at any that is not
+    /// empty: only a refused download's leftovers go, never a file.
+    pub fn undo(&self) {
+        let Some(top) = &self.created else { return };
+        for dir in self.path.ancestors() {
+            if std::fs::remove_dir(dir).is_err() || dir == top {
+                break;
+            }
+        }
+    }
 }
 
 /// A whole body spooled to an anonymous temporary file in `dir` and rewound, for an archive that

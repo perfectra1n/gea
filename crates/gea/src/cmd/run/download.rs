@@ -12,7 +12,7 @@
 //!   `run-<id>-logs.zip`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -79,23 +79,16 @@ pub(super) async fn download(
     // Every archive is spooled to a temporary file and placed before any is unpacked, so a file
     // already there under the last artifact, or one two artifacts would both write, refuses the
     // download before the first artifact is written.
-    let mut planned = Vec::with_capacity(live.len());
-    let mut claimed: BTreeMap<String, &str> = BTreeMap::new();
-    for artifact in &live {
-        let (_, mut body) =
-            api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
-        let size = u64::try_from(artifact.size_in_bytes).ok();
-        let bar = ProgressBar::for_transfer(&term, &defang_line(&artifact.name), size);
-        let dir = download::unpack_dir(&args.dest)?;
-        let spooled = download::spool(&mut body, &dir, &bar).await?;
-        bar.finish();
-        let into = if one { dir } else { dir.join(base_name(&artifact.name)?) };
-        let unpack = Unpack::plan(spooled, &into, &args.dest, &term)?;
-        for path in unpack.files() {
-            claim(&mut claimed, path, &artifact.name)?;
+    // -D is made now, right before the first archive is spooled beside it, and taken away again
+    // if the plan refuses: nothing was written, so nothing should be left behind.
+    let made = download::unpack_dir(&args.dest)?;
+    let planned = match plan_all(api, slug, &live, &made.path, one, &args.dest, &term).await {
+        Ok(planned) => planned,
+        Err(e) => {
+            made.undo();
+            return Err(e);
         }
-        planned.push((artifact, into, unpack));
-    }
+    };
     for (artifact, into, unpack) in planned {
         let skipped = unpack.skipped();
         let written = unpack.write()?;
@@ -117,6 +110,36 @@ pub(super) async fn download(
         emit.text(&format!("{line}\n"))?;
     }
     Ok(())
+}
+
+/// Spool every artifact into `dir` and place its entries, refusing before anything is written
+/// when a file is already there or two artifacts would write one path.
+async fn plan_all<'a>(
+    api: &Api,
+    slug: &RepoSlug,
+    live: &[&'a ActionArtifact],
+    dir: &Path,
+    one: bool,
+    save: &SaveArgs,
+    term: &Term,
+) -> Result<Vec<(&'a ActionArtifact, PathBuf, Unpack<std::fs::File>)>> {
+    let mut planned = Vec::with_capacity(live.len());
+    let mut claimed: BTreeMap<String, &str> = BTreeMap::new();
+    for artifact in live {
+        let (_, mut body) =
+            api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
+        let size = u64::try_from(artifact.size_in_bytes).ok();
+        let bar = ProgressBar::for_transfer(term, &artifact.name, size);
+        let spooled = download::spool(&mut body, dir, &bar).await?;
+        bar.finish();
+        let into = if one { dir.to_owned() } else { dir.join(base_name(&artifact.name)?) };
+        let unpack = Unpack::plan(spooled, &into, save, term)?;
+        for path in unpack.files() {
+            claim(&mut claimed, path, &artifact.name)?;
+        }
+        planned.push((*artifact, into, unpack));
+    }
+    Ok(planned)
 }
 
 /// `--zip`: each artifact's archive as `<name>.zip`, every destination checked before any is
@@ -446,6 +469,62 @@ mod tests {
         assert!(!out.contains("Downloaded"), "{out}");
         assert!(out.contains("nothing to download for dist: its one file already exists"), "{out}");
         assert_eq!(std::fs::read_to_string(tmp.path().join("dist/hello.txt")).unwrap(), "mine");
+    }
+
+    /// Bug this prevents: `--zip` printing an artifact's server-chosen name raw in its
+    /// "Downloaded" line, so an escape sequence in the name reached the terminal.
+    #[test]
+    fn a_kept_archives_report_defangs_the_artifact_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().display().to_string();
+        let fake =
+            fake_run(r#"{"total_count":1,"artifacts":[{"id":5,"name":"ev\u001b]0;x\u0007il"}]}"#);
+        let (result, out) = testing::run_captured(
+            &["run", "download", "7", "--zip", "-D", &dir, "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("Downloaded"), "{out}");
+        assert!(!out.contains('\x1b') && !out.contains('\x07'), "{out:?}");
+    }
+
+    /// Bug this prevents: a refused download leaving behind the -D directory it created, when
+    /// its help says it is created only when the first file is written.
+    #[test]
+    fn a_refused_unpack_leaves_no_directory_it_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = tmp.path().join("fresh/out");
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7",
+            Canned::json(200, r#"{"id":7,"status":"completed","conclusion":"success"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/runs/7/artifacts",
+            Canned::json(200, r#"{"total_count":1,"artifacts":[{"id":5,"name":"dist"}]}"#),
+        );
+        // An archive whose entry climbs out of the directory: refused once it is read.
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/artifacts/5/zip",
+            Canned::bytes(
+                200,
+                "application/zip",
+                crate::cmd::support::download::tests::zip_of(&[("../evil.txt", "x")]),
+            ),
+        ));
+        let (result, _) = testing::run_captured(
+            &["run", "download", "7", "-D", &fresh.display().to_string(), "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(!tmp.path().join("fresh").exists(), "the refused run left -D behind");
     }
 
     #[test]
