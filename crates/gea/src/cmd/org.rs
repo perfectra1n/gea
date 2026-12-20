@@ -188,12 +188,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::List(a) => list(emit, globals, &api, a).await,
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::Create(a) => create(rt, emit, &api, a).await,
             Cmd::Edit(a) => edit(emit, &api, a).await,
             Cmd::Delete(a) => delete(rt, &api, a).await,
-            Cmd::Member(MemberCmd::List(a)) => member_list(rt, emit, globals, &api, a).await,
+            Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
         }
@@ -215,13 +215,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(
-    rt: &Runtime,
-    emit: &mut Emit,
-    globals: &GlobalOpts,
-    api: &Api,
-    args: &ListArgs,
-) -> Result<()> {
+async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
     let window = support::Window::new(None, globals);
     let orgs: Vec<Organization> = if args.all {
         let q = query::OrgGetAllQuery::default();
@@ -237,8 +231,7 @@ async fn list(
     };
 
     if orgs.is_empty() && window.skips() && !globals.wants_machine_output() {
-        support::note(rt.term(), &window.empty_note(None, String::new()));
-        return Ok(());
+        return emit.empty(&window.empty_note(None, String::new()));
     }
     emit.list_value(support::to_value(&orgs)?, orgs.len(), Shown::truncated("organizations"), |t| {
         t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
@@ -339,7 +332,6 @@ async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs) -> Result<()> {
 // ----------------------------------------------------------------------------------- members
 
 async fn member_list(
-    rt: &Runtime,
     emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
@@ -355,8 +347,7 @@ async fn member_list(
     };
 
     if members.is_empty() && window.skips() && !globals.wants_machine_output() {
-        support::note(rt.term(), &window.empty_note(None, String::new()));
-        return Ok(());
+        return emit.empty(&window.empty_note(None, String::new()));
     }
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN"]);
@@ -644,5 +635,19 @@ mod output_contract {
             &["org", "member", "remove", "acme", "ada", "--yes", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `--page` past the end leaving an earlier run's organizations or
+    /// members in `--output`'s file, read by a script as this page's.
+    #[test]
+    fn a_page_past_the_end_replaces_an_old_output_file() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/user/orgs", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/members", t::one_page("[]"));
+        let fake = Arc::new(fake);
+        for argv in
+            [&["org", "list", "--page", "3"][..], &["org", "member", "list", "acme", "--page", "2"]]
+        {
+            assert_eq!(t::saved_over_stale(argv, &fake, t::checkout), "", "{argv:?}");
+        }
     }
 }

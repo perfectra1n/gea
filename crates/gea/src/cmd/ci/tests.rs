@@ -1305,3 +1305,13 @@ fn every_leaf_in_every_output_mode() {
     ];
     insta::assert_snapshot!(testing::output_report(&argv, &fake, testing::checkout));
 }
+
+/// Bug this prevents: `gea ci logs` for a commit with no matching run leaving an earlier run's
+/// logs in `--output`'s file, read by a script as this commit's.
+#[test]
+fn logs_with_no_run_replace_an_old_output_file() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let argv = ["ci", "logs", SHA, "--workflow", "nope.yml"];
+    assert_eq!(testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout), "");
+}

@@ -301,8 +301,7 @@ async fn view(
     };
     let content = b64::decode(raw);
     if content.trim().is_empty() {
-        support::note(rt.term(), &format!("{} has no {what} content", page.title));
-        return Ok(());
+        return emit.empty(&format!("{} has no {what} content", page.title));
     }
 
     // Piped: the committed bytes, verbatim, with nothing added. This is the contract that makes
@@ -888,6 +887,20 @@ mod output_contract {
             }
         })
         .to_string()
+    }
+
+    /// Bug this prevents: a page with no sidebar leaving an earlier run's sidebar in
+    /// `--output`'s file, where a script would commit it back as this page's.
+    #[test]
+    fn an_empty_page_replaces_an_old_output_file() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/wiki/page/Home",
+            Canned::json(200, page()),
+        );
+        let argv = ["wiki", "view", "Home", "--sidebar", "-R", "them/proj"];
+        assert_eq!(t::saved_over_stale(&argv, &Arc::new(fake), t::checkout), "");
     }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty lists, per leaf.

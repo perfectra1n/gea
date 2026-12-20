@@ -367,10 +367,7 @@ impl Emit {
         if count == 0
             && let Empty::Note(message) = &shown.empty
         {
-            note(&self.console, message);
-            // Still opened: `--output`'s file must hold this run's empty list, not the rows an
-            // earlier run left there.
-            return self.write_bytes(b"");
+            return self.empty(message);
         }
         let mut table = self.table();
         human(&mut table);
@@ -447,6 +444,21 @@ impl Emit {
         render(out)?;
         out.flush()?;
         Ok(())
+    }
+
+    /// An empty answer (no topics, a page past the end, an empty script): `message` on stderr,
+    /// terminal only, and nothing printed, as [`Emit::nothing`].
+    pub fn empty(&mut self, message: &str) -> Result<()> {
+        note(&self.console, message);
+        self.nothing()
+    }
+
+    /// Print nothing, for a command whose answer is empty and that has said why on stderr.
+    ///
+    /// Still opens the destination: `--output`'s file must hold this run's empty answer, not
+    /// what an earlier run left there for a script to read as this one's.
+    pub fn nothing(&mut self) -> Result<()> {
+        self.write_bytes(b"")
     }
 
     /// A one-line confirmation or hint, on stderr, terminal only.

@@ -104,11 +104,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     let Some(sha) = head_sha(&found.pr) else {
-        support::note(
-            rt.term(),
-            &format!("#{} has no head commit, so there is nothing to check", found.pr.number),
-        );
-        return Ok(());
+        return emit.empty(&format!(
+            "#{} has no head commit, so there is nothing to check",
+            found.pr.number
+        ));
     };
     let status = combined(&api, &found.slug, &sha).await?;
 
@@ -464,6 +463,21 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_model::CommitStatusState;
+
+    /// Bug this prevents: a pull request with no head commit leaving an earlier run's checks in
+    /// `--output`'s file, read by a script as this pull request's.
+    #[test]
+    fn a_pull_request_with_no_head_replaces_an_old_output_file() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            gitea_core::http::transport::Canned::json(200, r#"{"number":5}"#),
+        );
+        let argv = ["pr", "checks", "5", "-R", "o/r"];
+        let saved = testing::saved_over_stale(&argv, &std::sync::Arc::new(fake), testing::checkout);
+        assert_eq!(saved, "");
+    }
 
     fn check(context: &str, state: &str) -> CommitStatus {
         CommitStatus {

@@ -193,11 +193,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 }
                 // The human rendering of a script is the script. See the module comment.
                 if hook.content.is_empty() {
-                    support::note(
-                        rt.term(),
-                        &format!("{} is not active: its script is empty", hook.name),
-                    );
-                    return Ok(());
+                    return emit
+                        .empty(&format!("{} is not active: its script is empty", hook.name));
                 }
                 emit.text(&verbatim(&hook.content))
             }
@@ -693,6 +690,10 @@ mod output_contract {
         let (printed, saved) = t::printed_and_saved(&["git-hook", "list"], &fake, t::checkout);
         assert_eq!(printed, saved);
         assert!(!saved.is_empty());
+
+        // Bug this prevents: an empty script leaving an earlier run's script in `--output`'s
+        // file, where a script would install it as this hook's.
+        assert_eq!(t::saved_over_stale(&["git-hook", "view", "update"], &fake, t::checkout), "");
     }
 
     /// Bug this prevents: the host's `prompt = "disabled"` being read only once the editor was

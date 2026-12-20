@@ -38,7 +38,7 @@ pub(super) async fn run(
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
         no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
-        return Ok(());
+        return emit.nothing();
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
     if picked.is_empty() {

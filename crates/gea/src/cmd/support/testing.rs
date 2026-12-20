@@ -327,6 +327,27 @@ pub fn printed_and_saved(
     (printed, saved)
 }
 
+/// `gea <argv> --output <file>` over a file an earlier run left behind, returning what the file
+/// holds afterwards, having checked that the command succeeded.
+///
+/// For a test that a command whose answer is empty still replaces `--output`'s file, so a script
+/// does not read the earlier run's output as this one's.
+pub fn saved_over_stale(
+    argv: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> gitea_core::context::git::FakeGit,
+) -> String {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("out");
+    std::fs::write(&path, "an earlier run's output\n").expect("the stale file is written");
+    let path_arg = path.display().to_string();
+    let mut with = argv.to_vec();
+    with.extend(["--output", path_arg.as_str()]);
+    let (result, _) = run_captured(&with, Arc::clone(fake), git);
+    result.unwrap_or_else(|e| panic!("`gea {}` failed: {e}", with.join(" ")));
+    std::fs::read_to_string(&path).expect("the output file is still there")
+}
+
 /// Every line of `runs` through [`run_captured`], as one reviewable report: the command line,
 /// what it printed, and how it ended.
 ///

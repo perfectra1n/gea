@@ -175,8 +175,7 @@ fn show(emit: &mut Emit, topics: &[String]) -> Result<()> {
         return emit.json(&serde_json::json!({ "topics": topics }));
     }
     if topics.is_empty() {
-        emit.done("no topics");
-        return Ok(());
+        return emit.empty("no topics");
     }
     emit.value(serde_json::json!({ "topics": topics }), |table| {
         for t in topics {
@@ -414,5 +413,12 @@ mod output_contract {
         let (printed, saved) = t::printed_and_saved(&["topic", "add", "cli"], &fake, t::checkout);
         assert_eq!(printed, saved);
         assert!(!saved.is_empty());
+
+        // Bug this prevents: a repository with no topics leaving an earlier run's topics in
+        // `--output`'s file, read by a script as this repository's.
+        assert_eq!(
+            t::saved_over_stale(&["topic", "list", "-R", "o/empty"], &fake, t::checkout),
+            ""
+        );
     }
 }
