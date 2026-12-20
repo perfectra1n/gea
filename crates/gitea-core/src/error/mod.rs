@@ -1254,9 +1254,10 @@ pub enum ErrorKind {
     /// failure while acting ([`TargetsPhase::Act`]) leaves the other targets done and only the
     /// failed ones are run again. `failed` holds each target that failed, as the user named it,
     /// with why ([`StepFailure`]); `total` is how many distinct targets there were. `retry` is the
-    /// command that runs it again (the whole command after a failed check, the failed targets
-    /// after a failed act), when the caller can build one; without it the advice says which in
-    /// words. With a single target the command returns that target's own error instead, so its
+    /// command that runs it again (the whole command after a failed check; after a failed act,
+    /// the failed targets, or a command that redoes only what is still undone, as `gea ci rerun`
+    /// for the same commit does), when the caller can build one; without it the advice says
+    /// which in words. With a single target the command returns that target's own error instead, so its
     /// exit code (5 for a not-found, 2 for a refusal) is what a script already branches on; with
     /// several, the exit code is the one their failures share (every target missing is still 5),
     /// or 1 when they differ.

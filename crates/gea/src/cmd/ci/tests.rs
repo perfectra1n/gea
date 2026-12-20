@@ -1400,4 +1400,6 @@ async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
     assert!(text.contains("1. gea ci rerun main --host git.example.org"), "{text}");
     assert!(!text.contains("1. ci.yml"), "{text}");
+    // The retry reruns whatever is still failed for the target, not only the runs named.
+    assert!(!text.contains("only these"), "{text}");
 }

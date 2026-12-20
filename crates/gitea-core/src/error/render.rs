@@ -2499,7 +2499,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // retry is the whole command: running only the failed targets would never act on the
         // ones that passed. A failure while acting left the rest done, and acting on them again
         // is not a no-op for every verb (a second delete is a 404), so the retry is only what
-        // failed.
+        // failed, or a command that redoes only what is undone.
         TargetsFailed { phase, failed, retry, .. } => {
             let a = failures(a, failed);
             let names = || {
@@ -2518,10 +2518,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     "nothing was changed. Fix what each failure names, then run the whole \
                      command again, every target included.",
                 )),
+                // The caller's retry: only the failed targets, or a command that redoes only
+                // what is still undone (`gea ci rerun` for the same commit), so the wording
+                // promises neither.
                 (TargetsPhase::Act, Some(cmd)) => a
                     .todo(Line::text(
-                        "the other targets are done. Fix what each failure names, then run the \
-                         command again for only these targets:",
+                        "the other targets are done. Fix what each failure names, then run:",
                     ))
                     .todo(Line::step(1, reaching(ctx, cmd))),
                 (TargetsPhase::Act, None) => a
