@@ -586,8 +586,8 @@ impl Client {
         let (mut req, url) = self.web_request(Method::GET, url)?;
         req.accept = Accept::Json;
         let resp = self.web_send(&req, &url).await?;
-        let bytes = resp.bytes().await?;
-        self.decode(&req, &bytes)
+        let bytes = resp.bytes().await.map_err(|e| on_web(&req, e))?;
+        self.decode(&req, &bytes).map_err(|e| on_web(&req, e))
     }
 
     /// POST an `application/x-www-form-urlencoded` body to the instance's web root.
@@ -609,8 +609,8 @@ impl Client {
     ) -> Result<T> {
         let (req, url) = self.web_form_request(url, fields)?;
         let resp = self.web_send(&req, &url).await?;
-        let bytes = resp.bytes().await?;
-        self.decode(&req, &bytes)
+        let bytes = resp.bytes().await.map_err(|e| on_web(&req, e))?;
+        self.decode(&req, &bytes).map_err(|e| on_web(&req, e))
     }
 
     /// The same form POST, **without** turning a non-2xx status into an `Err`.
@@ -626,17 +626,17 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|mut e| {
-            e.ctx.path = Some(req.path.clone());
-            e.ctx.route = crate::error::Route::Web;
-            e
-        })?;
+        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
             .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("<non-utf8>").to_owned()))
             .collect();
-        Ok(RawResponse { status: status.as_u16(), headers, body: collect(body).await? })
+        Ok(RawResponse {
+            status: status.as_u16(),
+            headers,
+            body: collect(body).await.map_err(|e| on_web(&req, e))?,
+        })
     }
 
     fn web_form_request(
@@ -650,17 +650,10 @@ impl Client {
         Ok((req, url))
     }
 
-    /// Send a request whose URL is on the web root, correcting the path reported on failure.
-    ///
-    /// `wire_path` prefixes the API subpath, which is right for every other request and wrong
-    /// for these — the URL is on the web root. Correcting it here means the `request:` line
-    /// names what was actually fetched rather than an `/api/v1/…` path that does not exist.
+    /// Send a request whose URL is on the web root, correcting the path reported on failure
+    /// ([`on_web`]).
     async fn web_send(&self, req: &Request, url: &url::Url) -> Result<Response> {
-        self.send(req, Some(url.as_str())).await.map_err(|mut e| {
-            e.ctx.path = Some(req.path.clone());
-            e.ctx.route = crate::error::Route::Web;
-            e
-        })
+        self.send(req, Some(url.as_str())).await.map_err(|e| on_web(req, e))
     }
 
     /// The same instance, same transport, same retry policy — with no credential.
@@ -1255,6 +1248,20 @@ impl ClientBuilder {
             }),
         })
     }
+}
+
+/// `e`, an error about `req`, a request on the web root, reported as one: its path the web path
+/// and its route [`Route::Web`](crate::error::Route::Web).
+///
+/// `wire_path` prefixes the API subpath, which is right for every other request and wrong for
+/// these. Correcting it means the `request:` line names what was actually fetched rather than
+/// an `/api/v1/…` path that does not exist, and no remedy offers a `gea api` that cannot send
+/// it. Every error a web-root request can end in goes through here: its send, reading its body,
+/// and decoding it.
+fn on_web(req: &Request, mut e: Error) -> Error {
+    e.ctx.path = Some(req.path.clone());
+    e.ctx.route = crate::error::Route::Web;
+    e
 }
 
 /// Split a user-supplied base URL into the API base and the web base.
@@ -2141,6 +2148,39 @@ mod tests {
         };
         assert_eq!(e.ctx.path.as_deref(), Some("/o/r/releases/download/v1.0/gone.tgz"));
         assert_eq!(e.ctx.route, crate::error::Route::Web, "gea api cannot send it");
+    }
+
+    /// Bug this prevents: a web-root document that would not decode reported against
+    /// `/api/v1/.well-known/…` on the API route, so the `request:` line named a path that was
+    /// never fetched and the remedy offered a `gea api` that cannot send it. A decode failure
+    /// names the web path, as a failed fetch does.
+    #[tokio::test]
+    async fn a_web_document_that_will_not_decode_reports_the_web_path() {
+        let c = client(
+            FakeTransport::new()
+                .on(Method::GET, "/.well-known/openid-configuration", Canned::json(200, "[1]"))
+                .on(Method::POST, "/login/oauth/access_token", Canned::json(200, "{")),
+        );
+        let e = c
+            .web_json::<std::collections::BTreeMap<String, String>>(
+                "https://git.example.org/.well-known/openid-configuration",
+            )
+            .await
+            .expect_err("an array is not a document");
+        assert!(matches!(e.kind(), ErrorKind::Decode { .. }), "{e:?}");
+        assert_eq!(e.ctx.path.as_deref(), Some("/.well-known/openid-configuration"));
+        assert_eq!(e.ctx.route, crate::error::Route::Web);
+
+        let e = c
+            .web_form::<serde_json::Value>(
+                "https://git.example.org/login/oauth/access_token",
+                vec![("grant_type".into(), "refresh_token".into())],
+            )
+            .await
+            .expect_err("truncated");
+        assert!(matches!(e.kind(), ErrorKind::Decode { .. }), "{e:?}");
+        assert_eq!(e.ctx.path.as_deref(), Some("/login/oauth/access_token"));
+        assert_eq!(e.ctx.route, crate::error::Route::Web);
     }
 
     /// OpenID Connect discovery is not an API route, so it goes through the web root — but it
