@@ -502,9 +502,16 @@ pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
             usage(format!(
                 "{:?} has no columns to put the issue in; add one with `{}`",
                 board.title,
-                scope.command("project column add", &[&board.title]).flag("<TITLE>")
+                add_column_command(scope, &board.title)
             ))
         })
+}
+
+/// `gea project column add <board> <TITLE>` for `scope`'s board `board`: the placeholder is an
+/// operand after the board, so a title that starts with `-` (both then follow `--`) keeps them in
+/// order.
+pub fn add_column_command(scope: &Scope, board: &str) -> Command {
+    scope.command("project column add", &[board, "<TITLE>"])
 }
 
 fn read_only(user: &str, host: &str) -> Error {
@@ -593,6 +600,22 @@ mod tests {
                 cards: Vec::new(),
             })
             .collect()
+    }
+
+    /// Bug this prevents: `<TITLE>` added as a flag, so for a board titled like a flag (`-wip`)
+    /// it printed before the `--` that ends the flags while the board title came after it,
+    /// swapping the two when filled in. The placeholder is the second operand, after the board.
+    #[test]
+    fn the_add_column_command_keeps_the_placeholder_after_the_board() {
+        let scope = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
+        assert_eq!(
+            add_column_command(&scope, "Roadmap").to_string(),
+            "gea project column add Roadmap '<TITLE>' --host h.test -R o/r"
+        );
+        assert_eq!(
+            add_column_command(&scope, "-wip").to_string(),
+            "gea project column add --host h.test -R o/r -- -wip '<TITLE>'"
+        );
     }
 
     fn order(moving: i64, to: Move<'_>) -> Vec<i64> {

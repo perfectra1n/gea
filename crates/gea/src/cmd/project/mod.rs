@@ -605,7 +605,7 @@ async fn cmd_create(
                 "board {:?} already exists, and --from-template only sets up a new board's \
                  columns; add columns with `{}`",
                 taken.title,
-                scope.command("project column add", &[&taken.title]).flag("<TITLE>")
+                ops::add_column_command(&scope, &taken.title)
             )));
         }
         let patch = ops::ProjectPatch {
