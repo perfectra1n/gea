@@ -339,7 +339,9 @@ async fn edit(
     let title = args.title.as_deref().unwrap_or(&found.pr.title);
     let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
     let mut body = Map::new();
-    if let Some(title) = args.title.clone().or(supplied.title) {
+    // The editor's first line over `--title`: with `-e` the flag only seeds the buffer, and what
+    // the editor leaves there is the title. An abandoned buffer has none, and the flag stands.
+    if let Some(title) = supplied.title.or_else(|| args.title.clone()) {
         body.insert("title".to_owned(), Value::String(title));
     }
     if let Some(text) = supplied.body {

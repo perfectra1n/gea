@@ -380,6 +380,24 @@ mod output_contract {
         assert_eq!(sent["body"], "Why it matters.");
     }
 
+    /// Bug this prevents: `pr edit -e --title X` dropping the title edited in the editor for the
+    /// flag's. The flag only seeds the buffer's first line; what the editor leaves there is the
+    /// title.
+    #[test]
+    fn pr_edit_takes_the_title_edited_in_the_editor_over_the_flag() {
+        let fake = fake();
+        crate::runtime::testing::configure("editor", "sed -i -e '1s/^/edited /'");
+        t::run_argv(
+            &["pr", "edit", "5", "-e", "--title", "Seeded"],
+            Arc::clone(&fake),
+            t::checkout,
+        )
+        .unwrap();
+        let sent = t::body(&fake, "PATCH", "/api/v1/repos/o/r/pulls/5");
+        assert_eq!(sent["title"], "edited Seeded");
+        assert_eq!(sent["body"], "Why it matters.");
+    }
+
     /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
     /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
     /// have printed.
