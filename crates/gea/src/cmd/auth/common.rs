@@ -19,7 +19,7 @@
 
 use gitea_core::config::secrets::{CredentialStore, Token};
 use gitea_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts};
-use gitea_core::error::{ErrorKind, Result, TokenSource};
+use gitea_core::error::{Result, TokenSource};
 use gitea_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use gitea_core::oauth::StoredOauth;
 
@@ -48,7 +48,7 @@ impl Setup {
         let config = Self::load_config()?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         for kind in hosts.take_warnings() {
-            warn(&kind);
+            warn(&gitea_core::Error::new(kind));
         }
         Ok(Self { config, hosts })
     }
@@ -71,8 +71,8 @@ impl Setup {
 }
 
 /// Report a survivable problem on stderr, keeping the remedy the renderer attaches to it.
-pub fn warn(kind: &ErrorKind) {
-    crate::exit::warn(kind, crate::runtime::diagnostic_color());
+pub fn warn(warning: &gitea_core::Error) {
+    crate::exit::warn(warning, crate::runtime::diagnostic_color());
 }
 
 // ------------------------------------------------------------------------------ token check

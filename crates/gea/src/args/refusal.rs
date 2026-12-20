@@ -164,9 +164,9 @@ impl From<Refusal> for Error {
 impl From<Error> for Refusal {
     /// A usage error keeps its message; anything else is described as it would be printed.
     fn from(e: Error) -> Self {
-        match *e.kind {
-            ErrorKind::Usage(message) => Self::new(message),
-            ref other => Self::new(gitea_core::error::render::headline(other)),
+        match e.kind() {
+            ErrorKind::Usage(message) => Self::new(message.clone()),
+            _ => Self::new(gitea_core::error::render::error_headline(&e)),
         }
     }
 }
@@ -192,6 +192,21 @@ mod tests {
         let e = Error::from(Refusal::new("write it as YYYY-MM-DD"));
         assert_eq!(e.exit_code(), 2);
         assert_eq!(Refusal::from(e), Refusal::new("write it as YYYY-MM-DD"));
+    }
+
+    /// Bug this prevents: a refusal built from a lookup `gea` made itself, in a list it read,
+    /// saying `(HTTP 404)` as if the server had answered so: the headline is the whole error's,
+    /// which knows no server answered.
+    #[test]
+    fn a_refusal_from_a_local_miss_names_no_http_status() {
+        let e = Error::new(ErrorKind::ResourceNotFound {
+            kind: gitea_core::error::Resource::Label,
+            id: "bug".into(),
+            slug: None,
+            org: None,
+            server_message: None,
+        });
+        assert_eq!(Refusal::from(e), Refusal::new("there is no label bug"));
     }
 
     #[test]

@@ -367,7 +367,7 @@ impl Flavour {
 
 /// The first line of a rendered error, for a one-line note.
 fn headline(e: &Error) -> String {
-    gitea_core::error::render::headline(e.kind())
+    gitea_core::error::render::error_headline(e)
 }
 
 /// `/version` missing means this is almost certainly not a Gitea instance.

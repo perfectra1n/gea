@@ -158,7 +158,7 @@ impl Row {
                 "expires_at": until,
             })),
             "is_admin": self.outcome.as_ref().ok().copied().unwrap_or(false),
-            "error": self.outcome.as_ref().err().map(|e| render::headline(&e.kind)),
+            "error": self.outcome.as_ref().err().map(render::error_headline),
         })
     }
 }
@@ -215,7 +215,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     // Records which credential store answered, so the next invocation does not repeat a D-Bus
     // round trip that will not work. Failing the command over it would be absurd.
     if let Err(e) = setup.hosts.save_if_dirty() {
-        common::warn(&e.kind);
+        common::warn(&e);
     }
 
     if machine.is_explicit() {
@@ -351,7 +351,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolic
         let store = creds.effective_store(&setup.hosts, key);
         let token = creds.token(&mut setup.hosts, key, &login);
         for kind in creds.take_warnings() {
-            common::warn(&kind);
+            common::warn(&gitea_core::Error::new(kind));
         }
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
@@ -367,7 +367,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, only: Option<&str>, tls: TlsPolic
                     .map(|c| (source, c.remember_expires_at.strftime("%Y-%m-%d").to_string()))
             });
         for kind in web_creds.take_warnings() {
-            common::warn(&kind);
+            common::warn(&gitea_core::Error::new(kind));
         }
 
         let (source, kind, expires_at, check) = match token {
@@ -460,7 +460,7 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
                     "  {bad_mark} Failed to log in to {} account {}",
                     row.host, row.login
                 )?;
-                writeln!(out, "  - Reason: {}", render::headline(&e.kind))?;
+                writeln!(out, "  - Reason: {}", render::error_headline(e))?;
             }
         }
         writeln!(out, "  - Active account: {}", row.active && row.active_host)?;

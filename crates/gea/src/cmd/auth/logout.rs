@@ -68,7 +68,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     setup.hosts.save_if_dirty()?;
 
     for kind in creds.take_warnings() {
-        common::warn(&kind);
+        common::warn(&gitea_core::Error::new(kind));
     }
 
     warn_if_token_exported();
@@ -91,11 +91,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// A token in the environment outlives any logout: say so, since gea keeps using it.
 fn warn_if_token_exported() {
     if gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| common::env().get(v).is_some()) {
-        common::warn(&gitea_core::ErrorKind::Usage(format!(
+        common::warn(&gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
             "a token is still exported in your environment ({}), and no process can unset a \
              variable in its parent shell; unset it yourself or gea will keep using it",
             gitea_core::config::secrets::TOKEN_VARS.join(" or ")
-        )));
+        ))));
     }
 }
 
@@ -127,7 +127,7 @@ fn remove_bare_host(
     forget_bare_host(&mut creds, &mut setup.hosts, key)?;
     setup.hosts.save_if_dirty()?;
     for kind in creds.take_warnings() {
-        common::warn(&kind);
+        common::warn(&gitea_core::Error::new(kind));
     }
     let mut out = support::writer(globals)?;
     writeln!(out, "{key} had no logins and was removed from hosts.toml")?;

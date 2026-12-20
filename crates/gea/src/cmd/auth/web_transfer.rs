@@ -54,7 +54,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     let mut creds = setup.credentials(Some(&key));
     let found = creds.secret(&mut setup.hosts, &key, &login, Slot::Web)?;
     for kind in creds.take_warnings() {
-        warn(&kind);
+        warn(&gitea_core::Error::new(kind));
     }
     let cred = found
         .as_ref()

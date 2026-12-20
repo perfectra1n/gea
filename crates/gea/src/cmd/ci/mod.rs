@@ -538,7 +538,7 @@ pub(crate) async fn rerun_failed(
                 say(&format!(
                     "could not rerun the failed jobs of {workflow} (run {}): {}",
                     run.id,
-                    gitea_core::error::render::headline(e.kind())
+                    gitea_core::error::render::error_headline(&e)
                 ));
                 reruns.refused.push(e);
             }

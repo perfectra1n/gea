@@ -130,7 +130,7 @@ pub(crate) fn store(setup: &mut Setup, key: &HostKey, cred: &WebCredential) -> R
     let doc = cred.to_json()?;
     creds.store_in(&mut setup.hosts, key, &cred.user, Slot::Web, &doc, Vec::new(), None)?;
     for kind in creds.take_warnings() {
-        warn(&kind);
+        warn(&gitea_core::Error::new(kind));
     }
     setup.hosts.save_if_dirty()
 }

@@ -73,7 +73,7 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
         // The command's own failure is what gets reported and decides the exit code, but a
         // report that could not be written is said too, rather than vanishing behind it.
         (settled, Some(e)) => {
-            warn(e.kind(), color);
+            warn(&e, color);
             settled
         }
         (settled, None) => settled,
@@ -91,7 +91,7 @@ pub fn report(result: Result<(), Fail>) -> ExitCode {
             // A bad value must not hide the failure it was meant to format: say so, then report
             // the failure as text, with its own exit code.
             Err(bad) => {
-                warn(bad.kind(), color);
+                warn(&bad, color);
                 print_failure(&failure, ErrorFormat::Text, color)
             }
         },
@@ -288,7 +288,7 @@ fn write_json_line(v: &serde_json::Value) {
 /// `what to do` block — is not lost just because the problem was survivable. Only the headline
 /// label differs, and it is replaced by dropping `render`'s first line and writing our own,
 /// rather than by styling a second copy of the message.
-pub fn warn(kind: &ErrorKind, color: render::Color) {
+pub fn warn(warning: &Error, color: render::Color) {
     let label = match color {
         render::Color::Never => "warning:".to_owned(),
         render::Color::Always => {
@@ -296,10 +296,10 @@ pub fn warn(kind: &ErrorKind, color: render::Color) {
             format!("{}warning:{}", s.render(), s.render_reset())
         }
     };
-    let full = render::render(&Error::new(clone_kindless(kind)), color);
+    let full = render::render(&Error::new(clone_kindless(warning)), color);
     let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
     let mut err = io::stderr().lock();
-    let _ = writeln!(err, "{label} {}", render::headline(kind));
+    let _ = writeln!(err, "{label} {}", render::error_headline(warning));
     if !body.trim().is_empty() {
         let _ = writeln!(err, "{}", body.trim_end());
     }
@@ -310,8 +310,8 @@ pub fn warn(kind: &ErrorKind, color: render::Color) {
 /// variant that always survives: for everything else we hand the renderer a `Usage` carrying
 /// the headline, which yields the generic remedy, and for the variants that actually appear as
 /// warnings we would rather have the real advice — so those are reconstructed.
-fn clone_kindless(kind: &ErrorKind) -> ErrorKind {
-    match kind {
+fn clone_kindless(warning: &Error) -> ErrorKind {
+    match warning.kind() {
         ErrorKind::KeyringUnavailable { cause } => {
             ErrorKind::KeyringUnavailable { cause: cause.clone() }
         }
@@ -325,7 +325,7 @@ fn clone_kindless(kind: &ErrorKind) -> ErrorKind {
             ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
         }
         ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
-        other => ErrorKind::Usage(render::headline(other)),
+        _ => ErrorKind::Usage(render::error_headline(warning)),
     }
 }
 
@@ -489,7 +489,8 @@ mod tests {
     fn a_keyring_warning_keeps_its_advice() {
         let kind =
             ErrorKind::KeyringUnavailable { cause: gitea_core::error::KeyringCause::NoBackend };
-        let rendered = render::render(&Error::new(clone_kindless(&kind)), render::Color::Never);
+        let rendered =
+            render::render(&Error::new(clone_kindless(&Error::new(kind))), render::Color::Never);
         assert!(rendered.contains("what to do"), "{rendered}");
         assert!(rendered.contains("GEA_CREDENTIAL_STORE"), "{rendered}");
     }

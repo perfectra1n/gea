@@ -99,13 +99,13 @@ impl Runtime {
         }
         let env: &'static dyn Env = SYS_ENV;
         let color = exit::color();
-        let mut warnings: Vec<ErrorKind> = Vec::new();
+        let mut warnings: Vec<Error> = Vec::new();
 
         let tls = tls_policy(globals);
 
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
-        warnings.extend(hosts.take_warnings());
+        warnings.extend(hosts.take_warnings().into_iter().map(Error::new));
 
         // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
         // only reads, so the plain context is enough here; the one commands get is built below,
@@ -131,13 +131,13 @@ impl Runtime {
             // ask only for that.
             None => EnvStore::new(env).get(&host, "", Slot::Api, &hosts)?,
         };
-        warnings.extend(creds.take_warnings());
+        warnings.extend(creds.take_warnings().into_iter().map(Error::new));
 
         // The credential search caches which store answered, so that the next invocation does
         // not pay for a D-Bus round trip that will not work. Failing to record that is not
         // worth failing the command over.
         if let Err(e) = hosts.save_if_dirty() {
-            warnings.push(*e.kind);
+            warnings.push(e);
         }
 
         // A personal access token parses as `None` here and nothing below runs: one byte
@@ -167,7 +167,7 @@ impl Runtime {
                                     // request has been made yet. Failing outright would also
                                     // break commands that need no credential at all.
                                     Err(e) => {
-                                        warnings.push(*e.kind);
+                                        warnings.push(e);
                                         None
                                     }
                                 }
@@ -231,8 +231,8 @@ impl Runtime {
             repo: seeded(resolved),
         };
 
-        for kind in &warnings {
-            exit::warn(kind, color);
+        for warning in &warnings {
+            exit::warn(warning, color);
         }
         if rt.debug {
             rt.trace(&format!(
@@ -372,7 +372,7 @@ impl Runtime {
             .with_preference(self.config.credential_store(Some(self.host.as_str())));
         let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
         for kind in creds.take_warnings() {
-            exit::warn(&kind, exit::color());
+            exit::warn(&Error::new(kind), exit::color());
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found.
@@ -399,7 +399,7 @@ impl Runtime {
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
         creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Vec::new(), None)?;
         for kind in creds.take_warnings() {
-            exit::warn(&kind, exit::color());
+            exit::warn(&Error::new(kind), exit::color());
         }
         Ok(())
     }
@@ -679,7 +679,9 @@ pub fn diagnostic_color() -> render::Color {
 pub fn tls_policy(globals: &GlobalOpts) -> TlsPolicy {
     static WARNED: std::sync::Once = std::sync::Once::new();
     if globals.insecure_skip_tls_verify {
-        WARNED.call_once(|| exit::warn(&ErrorKind::TlsVerificationDisabled, exit::color()));
+        WARNED.call_once(|| {
+            exit::warn(&Error::new(ErrorKind::TlsVerificationDisabled), exit::color())
+        });
         TlsPolicy::AcceptInvalidCerts
     } else {
         TlsPolicy::Verify
