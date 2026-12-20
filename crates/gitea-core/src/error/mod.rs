@@ -422,6 +422,9 @@ pub enum WarningFix {
     LogInAs { asked: String, host: String },
     /// Environment variables gea reads that only the shell that set them can clear.
     Unset(Vec<String>),
+    /// The environment variable `var` holds a value gea does not read: set it to one of
+    /// `values`, the ones it does.
+    SetOneOf { var: String, values: Vec<String> },
     /// `config.toml` at `path` holds keys this build does not know: a newer gea applies them,
     /// and deleting them from the file drops them.
     UpgradeOrDelete { path: PathBuf },

@@ -1685,6 +1685,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
         ),
+        Warning { fix: WarningFix::SetOneOf { var, values }, .. } => a.todo(
+            Line::text("set it to one of the values gea reads: ")
+                .and_cmd(format!("export {var}=<{}>", values.join("|"))),
+        ),
         Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
             .todo(Line::text("a newer gea applies them: ").and_cmd("gea upgrade"))
             .todo(Line::text("or delete them from ").and_literal(path.display().to_string())),
@@ -3461,6 +3465,7 @@ mod tests {
             CorrectAlias { .. } => "CorrectAlias",
             LogInAs { .. } => "LogInAs",
             Unset(_) => "Unset",
+            SetOneOf { .. } => "SetOneOf",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
             SaveAsHttps { .. } => "SaveAsHttps",
         }
@@ -3489,6 +3494,10 @@ mod tests {
             CorrectAlias { name: "co".into(), file: "-".into() },
             LogInAs { asked: "alice".into(), host: "git.example.org".into() },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
+            SetOneOf {
+                var: "GEA_CREDENTIAL_STORE".into(),
+                values: vec!["keyring".into(), "file".into(), "env".into()],
+            },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
         ]
@@ -3500,7 +3509,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 9, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 10, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -3801,6 +3810,13 @@ mod tests {
         ends(
             WarningFix::Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
             "  only the shell that set it can clear it: unset GEA_TOKEN GITEA_TOKEN",
+        );
+        ends(
+            WarningFix::SetOneOf {
+                var: "GEA_CREDENTIAL_STORE".into(),
+                values: vec!["keyring".into(), "file".into()],
+            },
+            "  set it to one of the values gea reads: export GEA_CREDENTIAL_STORE=<keyring|file>",
         );
         ends(
             WarningFix::UpgradeOrDelete { path: PathBuf::from("/home/u/config.toml") },

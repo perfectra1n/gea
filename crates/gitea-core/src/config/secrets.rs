@@ -699,7 +699,13 @@ impl<'a> Credentials<'a> {
                             "ignoring {STORE_VAR}={v:?}; expected one of: {}",
                             CredentialStore::VALUES.join(", ")
                         ),
-                        fix: WarningFix::Unset(vec![STORE_VAR.to_owned()]),
+                        fix: WarningFix::SetOneOf {
+                            var: STORE_VAR.to_owned(),
+                            values: CredentialStore::VALUES
+                                .iter()
+                                .map(|v| (*v).to_owned())
+                                .collect(),
+                        },
                     });
                     None
                 }
@@ -1285,16 +1291,16 @@ mod tests {
     #[test]
     fn bad_store_var_warns_and_is_ignored() {
         let env = MapEnv::new().with(STORE_VAR, "vault");
-        let creds = Credentials::new(&env);
-        assert!(
-            matches!(
-                creds.warnings().first(),
-                Some(ErrorKind::Warning { fix: WarningFix::Unset(vars), .. }) if vars == &[STORE_VAR]
-            ),
-            "{:?}",
-            creds.warnings()
-        );
+        let mut creds = Credentials::new(&env);
         assert!(creds.forced.is_none());
+        // The fix names the values gea reads, rather than only clearing a variable the user set
+        // on purpose.
+        let Some(warning) = creds.take_warnings().into_iter().next() else { panic!("no warning") };
+        let text = crate::error::render::render(
+            &crate::Error::new(warning),
+            crate::error::render::Color::Never,
+        );
+        assert!(text.ends_with("export GEA_CREDENTIAL_STORE=<keyring|file|env>"), "{text}");
     }
 
     #[test]
