@@ -46,6 +46,7 @@ use gitea_model::ContentsResponse;
 use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
+use crate::args::ActionsOutcome;
 use crate::cmd::run::follow::{Followed, Tail, follow_jobs};
 use crate::cmd::run::log_shape::for_terminal;
 use crate::cmd::run::{self};
@@ -307,7 +308,12 @@ async fn view(
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!("yes: `{}`", rt.repo(globals)?.command_with("workflow run", &[&entry.name]))
+                let run = rt.repo(globals)?.command_with("workflow run", &[&entry.name]);
+                let run = match args.git_ref.as_deref() {
+                    Some(r) => run.flag_value("--ref", r),
+                    None => run,
+                };
+                format!("yes: `{run}`")
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -419,7 +425,7 @@ async fn dispatch(
         {
             prompt_inputs(declared, &mut inputs, &Terminal)?;
         }
-        check_inputs(rt.term(), &parsed, &inputs, &filename)?;
+        check_inputs(rt.term(), here, &parsed, &inputs, &filename)?;
     }
 
     let body = gitea_model::CreateActionWorkflowDispatch {
@@ -486,10 +492,18 @@ async fn follow(
     };
     let mut outage = support::Outage::default();
     let jobs = loop {
-        if let Some(jobs) = outage.record(run::fetch_jobs(api, slug, id).await)?
-            && !jobs.is_empty()
-        {
-            break jobs;
+        if let Some(jobs) = outage.record(run::fetch_jobs(api, slug, id).await)? {
+            if !jobs.is_empty() {
+                break jobs;
+            }
+            // A run that ended before any job showed has no log to follow, and would otherwise
+            // be waited on forever: its verdict is the answer.
+            let read = api.run().view(&slug.owner, &slug.name, run::int(id.get())?).await;
+            if let Some(run) = outage.record(read)?
+                && run.run_status().is_finished()
+            {
+                return run::exit_status(true, here, &run, &[]);
+            }
         }
         if ticker.next().await == Tick::TimedOut {
             return Err(pending(&ticker));
@@ -717,15 +731,17 @@ fn scalar(key: &str, value: &Value) -> Result<String> {
 /// must not block a dispatch that would have worked.
 fn check_inputs(
     term: &Term,
+    here: &RepoContext,
     parsed: &yaml::Parsed,
     given: &BTreeMap<String, String>,
     filename: &str,
 ) -> Result<()> {
     let Some(declared) = &parsed.dispatch else {
         return Err(support::usage(format!(
-            "{filename} declares no workflow_dispatch trigger, so it cannot be started from the \
-             API; add `on: workflow_dispatch:` to the file, or run `gea workflow list \
-             --dispatchable` to see which workflows can"
+            "{} declares no workflow_dispatch trigger, so it cannot be started from the API; add \
+             `on: workflow_dispatch:` to the file, or run `{}` to see which workflows can",
+            defang_line(filename),
+            here.command("workflow list --dispatchable")
         )));
     };
     if declared.is_empty() {
@@ -938,7 +954,7 @@ pub(crate) async fn resolve_file(
             "{} workflows in {slug} are named {given:?} ({}); pass the file name instead",
             hits.len(),
             hits.iter()
-                .map(|(name, e)| format!("{name} ({})", e.name))
+                .map(|(name, e)| format!("{} ({})", defang_line(name), defang_line(&e.name)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ))),
@@ -1074,6 +1090,11 @@ fn read_input(source: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// The repository the tests' commands run against.
+    fn here() -> RepoContext {
+        crate::cmd::support::testing::here("o", "r")
+    }
+
     use super::*;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
@@ -1111,6 +1132,19 @@ mod tests {
 
     /// [`dispatchable`], with the dispatch answering `run_id`.
     fn dispatched(state: &str, conclusion: &str, run_id: i64) -> Arc<FakeTransport> {
+        let jobs = format!(
+            r#"{{"total_count":1,"jobs":[{{"id":11,"name":"build","status":"completed","conclusion":"{conclusion}"}}]}}"#
+        );
+        dispatched_with_jobs(state, conclusion, run_id, &jobs)
+    }
+
+    /// [`dispatched`], with run 7's job listing answering `jobs`.
+    fn dispatched_with_jobs(
+        state: &str,
+        conclusion: &str,
+        run_id: i64,
+        jobs: &str,
+    ) -> Arc<FakeTransport> {
         use crate::cmd::support::testing as t;
         let fake = t::on(
             t::transport(),
@@ -1160,12 +1194,7 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/o/r/actions/runs/7/jobs",
-            Canned::json(
-                200,
-                format!(
-                    r#"{{"total_count":1,"jobs":[{{"id":11,"name":"build","status":"completed","conclusion":"{conclusion}"}}]}}"#
-                ),
-            ),
+            Canned::json(200, jobs.to_owned()),
         );
         let fake = t::on(
             fake,
@@ -1233,6 +1262,23 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out, "hello\n");
+    }
+
+    /// Bug this prevents: `--follow` (no deadline by default) polling forever for the jobs of a
+    /// run that ended before any job showed. The run's own verdict ends the wait.
+    #[test]
+    fn follow_ends_on_a_run_that_finished_with_no_jobs() {
+        use crate::cmd::support::testing as t;
+        let fake = dispatched_with_jobs("active", "cancelled", 7, r#"{"total_count":0,"jobs":[]}"#);
+        let (result, out) = t::run_captured(
+            &["workflow", "run", "ci.yml", "--ref", "main", "--follow", "-R", "o/r"],
+            fake,
+            t::checkout,
+        );
+        assert_eq!(out, "");
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
+        assert!(matches!(err.kind(), ErrorKind::RunFailed { .. }), "{err:?}");
     }
 
     /// A dispatch that succeeded is never a usage error: with no run id to follow, the command
@@ -1669,7 +1715,8 @@ on: push
     #[test]
     fn a_workflow_without_dispatch_is_refused_before_the_request() {
         let parsed = yaml::parse("on: push\njobs:\n  a:\n    runs-on: docker\n");
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
+        let e =
+            check_inputs(&Term::piped(), &here(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
         assert!(e.to_string().contains("workflow_dispatch"), "{e}");
     }
 
@@ -1680,19 +1727,20 @@ on: push
         let parsed = yaml::parse(
             "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        required: true\n        type: choice\n        options:\n          - staging\n",
         );
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
+        let e =
+            check_inputs(&Term::piped(), &here(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
         assert!(e.to_string().contains("-f environment="), "{e}");
         assert!(e.to_string().contains("staging"), "{e}");
 
         let mut given = BTreeMap::new();
         given.insert("environment".to_owned(), "staging".to_owned());
-        assert!(check_inputs(&Term::piped(), &parsed, &given, "ci.yml").is_ok());
+        assert!(check_inputs(&Term::piped(), &here(), &parsed, &given, "ci.yml").is_ok());
         // An input the file does not declare is a warning, not a refusal: the scanner is
         // shallow, and being wrong here must not block a dispatch that would have worked.
         let mut odd = BTreeMap::new();
         odd.insert("environment".to_owned(), "staging".to_owned());
         odd.insert("typo".to_owned(), "1".to_owned());
-        assert!(check_inputs(&Term::piped(), &parsed, &odd, "ci.yml").is_ok());
+        assert!(check_inputs(&Term::piped(), &here(), &parsed, &odd, "ci.yml").is_ok());
     }
 
     /// Bug this prevents: `check_inputs` reporting only the *first* missing required input, so a
@@ -1703,7 +1751,8 @@ on: push
         let parsed = yaml::parse(
             "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        required: true\n        type: choice\n        options:\n          - staging\n      version:\n        required: true\n      notes:\n        required: false\n",
         );
-        let e = check_inputs(&Term::piped(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
+        let e =
+            check_inputs(&Term::piped(), &here(), &parsed, &BTreeMap::new(), "ci.yml").unwrap_err();
         assert_eq!(e.exit_code(), 2);
         let text = e.to_string();
         assert!(text.contains("-f environment="), "{text}");
@@ -1715,7 +1764,7 @@ on: push
         // Give one of the two and only the other is still asked for.
         let mut given = BTreeMap::new();
         given.insert("environment".to_owned(), "staging".to_owned());
-        let e = check_inputs(&Term::piped(), &parsed, &given, "ci.yml").unwrap_err();
+        let e = check_inputs(&Term::piped(), &here(), &parsed, &given, "ci.yml").unwrap_err();
         assert!(e.to_string().contains("-f version="), "{e}");
         assert!(!e.to_string().contains("-f environment="), "{e}");
     }

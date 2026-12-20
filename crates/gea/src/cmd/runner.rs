@@ -340,17 +340,23 @@ pub(crate) async fn list(
     // Only an unfiltered empty listing says nothing is registered: `--status` or `--disabled`
     // may have filtered out runners that are there.
     let unfiltered = args.status.is_none() && !args.disabled;
-    if items.is_empty()
+    if let OwnerScope::Repo(slug) = &runners.scope
+        && items.is_empty()
         && unfiltered
         && !window.skips()
-        && matches!(runners.scope, OwnerScope::Repo(_))
     {
+        let host = crate::session::instance();
+        let org =
+            gitea_core::error::render::command("runner list --org <owner>", host.as_deref(), None);
+        let token = gitea_core::error::render::command("runner token", host.as_deref(), Some(slug));
         support::note(
             term,
-            "no runner is registered against this repository. Gitea lists organization and \
-             instance runners separately — try `gea runner list --org <owner>` or `--admin` — and \
-             if none of those carry the labels your workflows' `runs-on:` values name, jobs will \
-             wait forever. Register one with `gea runner token` and `act_runner register`.",
+            &format!(
+                "no runner is registered against this repository. Gitea lists organization and \
+                 instance runners separately — try `{org}` or `--admin` — and if none of those \
+                 carry the labels your workflows' `runs-on:` values name, jobs will wait \
+                 forever. Register one with `{token}` and `act_runner register`."
+            ),
         );
     }
     Ok(())
