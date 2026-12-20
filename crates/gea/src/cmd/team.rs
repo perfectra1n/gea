@@ -40,7 +40,6 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
@@ -229,21 +228,21 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     };
     // The global flags every command a refusal names carries, to reach this same instance.
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list(emit, globals, &api, a).await,
             Cmd::View(a) => view(emit, &api, a).await,
             Cmd::Create(a) => create(rt, emit, &api, a).await,
-            Cmd::Edit(a) => edit(emit, &api, a, &reach).await,
-            Cmd::Delete(a) => delete(rt, &api, a, &reach).await,
+            Cmd::Edit(a) => edit(emit, &api, a, reach).await,
+            Cmd::Delete(a) => delete(rt, &api, a, reach).await,
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_change(rt, &api, a, true).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_change(rt, &api, a, false).await,
             Cmd::Repo(RepoCmd::List(a)) => repo_list(emit, globals, &api, a).await,
-            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true, &reach).await,
-            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false, &reach).await,
+            Cmd::Repo(RepoCmd::Add(a)) => repo_change(rt, &api, a, true, reach).await,
+            Cmd::Repo(RepoCmd::Remove(a)) => repo_change(rt, &api, a, false, reach).await,
         }
     })
 }
@@ -358,7 +357,12 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
     detail(emit, &team)
 }
 
-async fn edit(emit: &mut Emit, api: &Api, args: &EditArgs, reach: &str) -> Result<()> {
+async fn edit(
+    emit: &mut Emit,
+    api: &Api,
+    args: &EditArgs,
+    reach: support::Reach<'_>,
+) -> Result<()> {
     let current = resolve::team(api, &args.org, &args.team).await?;
     if is_owners(&current) && narrows(args, &current) {
         return Err(owners_refusal(reach, &args.org, &current));
@@ -455,14 +459,14 @@ fn narrows(args: &EditArgs, current: &Team) -> bool {
 }
 
 /// The refusal for narrowing, renaming or deleting the owners team, before any request. `reach`
-/// is [`support::reach_args`], for the command it suggests.
-fn owners_refusal(reach: &str, org: &str, team: &Team) -> gitea_core::Error {
+/// is how the command it suggests reaches this instance.
+fn owners_refusal(reach: support::Reach<'_>, org: &str, team: &Team) -> gitea_core::Error {
     support::usage(format!(
         "{} is the owners team of {org}: it always has full access to every repository, and it \
          cannot be renamed or deleted (only its description can change). Create another team for \
-         narrower access: `gea{reach} team create {} NAME --permission read`",
+         narrower access: `{}`",
         defang_line(&team.name),
-        shell_word(org)
+        reach.command("team create").operand(org).operand("NAME").flag("--permission read"),
     ))
 }
 
@@ -473,7 +477,12 @@ fn unit_names(team: &Team) -> String {
     defang_line(&names)
 }
 
-async fn delete(rt: &Runtime, api: &Api, args: &DeleteArgs, reach: &str) -> Result<()> {
+async fn delete(
+    rt: &Runtime,
+    api: &Api,
+    args: &DeleteArgs,
+    reach: support::Reach<'_>,
+) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
     if is_owners(&team) {
         return Err(owners_refusal(reach, &args.org, &team));
@@ -563,7 +572,7 @@ async fn repo_change(
     api: &Api,
     args: &TeamRepoArgs,
     add: bool,
-    reach: &str,
+    reach: support::Reach<'_>,
 ) -> Result<()> {
     // `PUT /teams/{id}/repos/{org}/{repo}` names the owner separately, and a team can only reach
     // repositories of its *own* organization — so a bare `name` is completed with the org, and an
@@ -872,7 +881,11 @@ mod tests {
             testing::checkout,
         );
         let e = result.unwrap_err();
-        assert!(e.to_string().contains("`gea --host forge.test team create acme NAME"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("`gea team create acme NAME --host forge.test --permission read`"),
+            "{e}"
+        );
     }
 
     #[test]

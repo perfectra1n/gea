@@ -166,9 +166,9 @@ pub struct ListArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
-    /// The account's login
+    /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 
     /// Open the account's page in the site administration, in the browser, instead
     #[arg(short = 'w', long)]
@@ -177,9 +177,9 @@ pub struct ViewArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct RenameArgs {
-    /// The account's current login
+    /// The account's current login, or `@me`
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 
     /// The login it should have
     #[arg(value_name = "NEW-USERNAME")]
@@ -380,10 +380,12 @@ pub fn writes(cmd: &Cmd) -> bool {
 /// any credential is looked up.
 pub fn check(cmd: &Cmd) -> Result<()> {
     match cmd {
-        Cmd::Rename(a) if a.username == a.new_username => Err(support::usage(format!(
-            "{} is already called that; give the login it should have instead",
-            a.username
-        ))),
+        Cmd::Rename(a) if a.username.login() == Some(a.new_username.as_str()) => {
+            Err(support::usage(format!(
+                "{} is already called that; give the login it should have instead",
+                a.username
+            )))
+        }
         Cmd::List(_)
         | Cmd::View(_)
         | Cmd::Create(_)
@@ -406,12 +408,12 @@ pub async fn run(
         Cmd::List(a) => list(api, globals, emit, a).await,
         Cmd::View(a) => view(rt, api, emit, a).await,
         Cmd::Create(a) => {
-            create(api, emit, a, support::can_prompt(rt), &support::reach_args(globals)).await
+            create(api, emit, a, support::can_prompt(rt), support::Reach::of(globals)).await
         }
         Cmd::Edit(a) => edit(api, emit, a).await,
         Cmd::Rename(a) => rename(api, emit, a).await,
         Cmd::Delete(a) => delete(api, emit, a).await,
-        Cmd::Badge(c) => badge::run(api, emit, c, &support::reach_args(globals)).await,
+        Cmd::Badge(c) => badge::run(api, emit, c, support::Reach::of(globals)).await,
         Cmd::Key(c) => key::run(api, globals, emit, c).await,
     }
 }
@@ -455,7 +457,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs)
 }
 
 async fn view(rt: &Runtime, api: &Api, emit: &mut Emit, args: &ViewArgs) -> Result<()> {
-    let user = api.user().get(&args.username).await?;
+    let user = api.user().get(&args.username.resolve(api).await?).await?;
     if args.web {
         let page = WebUrl::root(rt).segment("-")?.segment("admin")?.segment("users")?;
         return Interact::of(rt).open(&page.segment(&user.id.to_string())?);
@@ -472,17 +474,23 @@ async fn view(rt: &Runtime, api: &Api, emit: &mut Emit, args: &ViewArgs) -> Resu
 /// Gitea moves every repository with its owner, and redirects the old name only until another
 /// account takes it, so the confirmation names how many repositories that is.
 async fn rename(api: &Api, emit: &mut Emit, args: &RenameArgs) -> Result<()> {
-    let repos = repository_count(api, &args.username).await?;
+    let username = args.username.resolve(api).await?;
+    if username == args.new_username {
+        return Err(support::usage(format!(
+            "{username} is already called that; give the login it should have instead"
+        )));
+    }
+    let repos = repository_count(api, &username).await?;
     support::confirm(
         args.yes,
         support::Action::Fragment(&format!(
-            "rename the account {} to {}; {repos} move to {}/…",
-            args.username, args.new_username, args.new_username
+            "rename the account {username} to {}; {repos} move to {}/…",
+            args.new_username, args.new_username
         )),
     )?;
     let body = RenameUserOption { new_username: args.new_username.clone() };
-    api.admin().rename_user(&args.username, &body).await?;
-    emit.done(&format!("renamed {} to {}", args.username, args.new_username));
+    api.admin().rename_user(&username, &body).await?;
+    emit.done(&format!("renamed {username} to {}", args.new_username));
     Ok(())
 }
 
@@ -506,13 +514,13 @@ async fn repository_count(api: &Api, username: &str) -> Result<String> {
 /// rather than making the operator run two commands is the whole point of the porcelain layer, and
 /// the ordering is the safe one: an account that exists but was not promoted is easy to fix, while
 /// the reverse is not expressible.
-/// `reach` is [`support::reach_args`], for the retry a half-done create prints.
+/// `reach` is how the retry a half-done create prints reaches this instance.
 async fn create(
     api: &Api,
     emit: &mut Emit,
     args: &CreateArgs,
     may_prompt: bool,
-    reach: &str,
+    reach: support::Reach<'_>,
 ) -> Result<()> {
     let password = password(
         emit.term(),
@@ -577,7 +585,12 @@ impl AfterCreate {
     /// were asked for. With `--prohibit-login` that means the account **can sign in**, which
     /// the error says in so many words, with the command that finishes the job. A withheld
     /// dry-run write passes through.
-    fn unfinished(self, e: gitea_core::Error, login: &str, reach: &str) -> gitea_core::Error {
+    fn unfinished(
+        self,
+        e: gitea_core::Error,
+        login: &str,
+        reach: support::Reach<'_>,
+    ) -> gitea_core::Error {
         if gitea_core::dry_run::withheld(&e) {
             return e;
         }
@@ -601,17 +614,7 @@ impl AfterCreate {
             what: format!("created the account {who}"),
             done: vec![format!("created the account {who}")],
             failed: steps.into_iter().map(|step| (step, why.clone())).collect(),
-            retry: vec![{
-                let cmd = gitea_core::error::render::Command::new("admin user edit")
-                    .operand(login)
-                    .flags(flags);
-                // `reach` is already a run of quoted flags.
-                match reach.trim_start() {
-                    "" => cmd,
-                    flags => cmd.flag(flags),
-                }
-                .into()
-            }],
+            retry: vec![reach.command("admin user edit").operand(login).flags(flags).into()],
         })
     }
 
@@ -1065,7 +1068,7 @@ mod tests {
                 &crate::output::Term::piped(),
                 &buf,
             );
-            create(&api, &mut emit, &args, false, "").await.unwrap();
+            create(&api, &mut emit, &args, false, support::Reach::of(&globals)).await.unwrap();
         }
 
         let calls = fake.calls();
@@ -1217,7 +1220,10 @@ mod tests {
         assert_eq!(e.exit_code(), 7, "{e}");
         let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(shown.contains("ada CAN sign in now"), "{shown}");
-        assert!(shown.contains("gea admin user edit ada --prohibit-login"), "{shown}");
+        assert!(
+            shown.contains("gea admin user edit ada --host forge.test --prohibit-login"),
+            "{shown}"
+        );
         assert!(shown.contains("database is locked"), "{shown}");
         // The failed request is kept, as the error alone would have shown it.
         assert!(shown.contains("request: PATCH /api/v1/admin/users/ada"), "{shown}");

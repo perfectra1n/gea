@@ -45,6 +45,7 @@
 
 use std::io::Write;
 
+use gitea_core::error::render::Command;
 use gitea_core::error::{Error, ErrorKind, Resource};
 use gitea_core::types::RepoSlug;
 
@@ -213,19 +214,48 @@ pub fn warn(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
-/// The global flags that picked the instance and the identity a command ran as (`--host`,
-/// `--login`, `--sudo`), as typed and shell-quoted, each after a space. A retry printed in an
-/// error carries them, so pasting it reaches the same instance as the same user rather than the
-/// default one. A host named only by `-R HOST/OWNER/NAME` is carried as `--host HOST`, since the
-/// retry need not repeat `-R`.
-pub fn reach_args(globals: &crate::global::GlobalOpts) -> String {
-    let host = globals.host.as_deref().or_else(|| globals.repo.as_ref()?.host.as_deref());
-    [("--host", host), ("--login", globals.login.as_deref()), ("--sudo", globals.sudo.as_deref())]
-        .into_iter()
-        .filter_map(|(flag, value)| {
-            value.map(|v| format!(" {flag} {}", gitea_core::dry_run::shell_word(v)))
+/// How a `gea` command printed in a hint or a retry reaches the instance and the identity this
+/// one ran as: a [`Command`] from the shared builder with `--host`, then `--login` and `--sudo`
+/// as typed, each added with [`Command::flag_value`] so a value is quoted (and joined with `=`
+/// when it starts with `-`).
+///
+/// The caller adds the rest in parts: data the user or the server named as
+/// [`Command::operand`] or [`Command::flag_value`], constant flags with [`Command::flag`]. So a
+/// value is never pasted into the command's words, and an operand starting with `-` is put
+/// behind `--`, where it is not read as a flag.
+///
+/// `--host` is the instance as `hosts.toml` saves it once the command has picked one
+/// ([`crate::session::instance`]); before that, the host typed with `--host`, or named only by
+/// `-R HOST/OWNER/NAME` (the retry need not repeat `-R`).
+#[derive(Debug, Clone, Copy)]
+pub struct Reach<'a> {
+    globals: &'a crate::global::GlobalOpts,
+}
+
+impl<'a> Reach<'a> {
+    /// The reach of a command run with `globals`.
+    pub fn of(globals: &'a crate::global::GlobalOpts) -> Self {
+        Self { globals }
+    }
+
+    /// `gea <words>` reaching the same instance as the same user. `words` are the verb, pasted
+    /// as given; data goes in through the returned [`Command`].
+    pub fn command(&self, words: &str) -> Command {
+        let g = self.globals;
+        let host = crate::session::instance()
+            .or_else(|| g.host.clone().or_else(|| g.repo.as_ref()?.host.clone()));
+        let cmd = Command::new(words);
+        let cmd = match &host {
+            Some(h) => cmd.with_host(h),
+            None => cmd,
+        };
+        [("--login", &g.login), ("--sudo", &g.sudo)].into_iter().fold(cmd, |cmd, (flag, value)| {
+            match value {
+                Some(v) => cmd.flag_value(flag, v),
+                None => cmd,
+            }
         })
-        .collect()
+    }
 }
 
 #[cfg(test)]
@@ -233,12 +263,16 @@ mod tests {
 
     /// A retry carries the instance and identity flags as typed, quoted, and nothing else.
     #[test]
-    fn reach_args_carry_host_login_and_sudo() {
+    fn a_reached_command_carries_host_login_and_sudo() {
         let mut g = crate::global::GlobalOpts::default();
-        assert_eq!(super::reach_args(&g), "");
+        assert_eq!(Reach::of(&g).command("org list").to_string(), "gea org list");
         g.host = Some("staging.example".to_owned());
+        g.login = Some("ops".to_owned());
         g.sudo = Some("bob smith".to_owned());
-        assert_eq!(super::reach_args(&g), " --host staging.example --sudo 'bob smith'");
+        assert_eq!(
+            Reach::of(&g).command("org view").operand("acme").to_string(),
+            "gea org view acme --host staging.example --login ops --sudo 'bob smith'"
+        );
 
         // A host named only by -R is carried as --host.
         let g = crate::global::GlobalOpts {
@@ -248,8 +282,23 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(super::reach_args(&g), " --host git.b.example");
+        assert_eq!(
+            Reach::of(&g).command("org list").to_string(),
+            "gea org list --host git.b.example"
+        );
     }
+
+    /// Bug this prevents: an identity value or an operand starting with `-` read as a flag when
+    /// the printed command is pasted.
+    #[test]
+    fn a_reached_command_keeps_dashed_values_values() {
+        let g = crate::global::GlobalOpts { login: Some("-ops".to_owned()), ..Default::default() };
+        assert_eq!(
+            Reach::of(&g).command("org view").operand("-acme").to_string(),
+            "gea org view --login=-ops -- -acme"
+        );
+    }
+
     use super::*;
 
     #[test]

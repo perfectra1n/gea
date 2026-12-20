@@ -8,10 +8,9 @@
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::UserBadgeOption;
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Result};
 
-use crate::args::YesArg;
+use crate::args::{UserArg, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::output::table::defang_line;
 
@@ -27,16 +26,16 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
-    /// The account's login
+    /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct ChangeArgs {
-    /// The account's login
+    /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
     /// The badges' slugs, as the site administration UI shows them
     #[arg(value_name = "SLUG", required = true, num_args = 1..)]
     pub slugs: Vec<String>,
@@ -64,8 +63,8 @@ pub fn writes(cmd: &Cmd) -> bool {
     }
 }
 
-/// `reach` is [`support::reach_args`], for the commands a note names.
-pub async fn run(api: &Api, emit: &mut Emit, cmd: &Cmd, reach: &str) -> Result<()> {
+/// `reach` is how the commands a note names reach this instance.
+pub async fn run(api: &Api, emit: &mut Emit, cmd: &Cmd, reach: support::Reach<'_>) -> Result<()> {
     match cmd {
         Cmd::List(a) => list(api, emit, a).await,
         Cmd::Add(a) => add(api, emit, a).await,
@@ -74,7 +73,7 @@ pub async fn run(api: &Api, emit: &mut Emit, cmd: &Cmd, reach: &str) -> Result<(
 }
 
 async fn list(api: &Api, emit: &mut Emit, args: &ListArgs) -> Result<()> {
-    let badges = api.admin().list_user_badges(&args.username).await?;
+    let badges = api.admin().list_user_badges(&args.username.resolve(api).await?).await?;
     emit.list(&badges, Shown::counted("badges"), |t| {
         t.headers(["SLUG", "DESCRIPTION", "IMAGE"]);
         for b in &badges {
@@ -89,19 +88,26 @@ fn body(slugs: &[String]) -> UserBadgeOption {
 }
 
 async fn add(api: &Api, emit: &mut Emit, args: &ChangeArgs) -> Result<()> {
+    let username = args.username.resolve(api).await?;
     api.admin()
-        .add_user_badges(&args.username, &body(&args.slugs))
+        .add_user_badges(&username, &body(&args.slugs))
         .await
         .map_err(|e| where_badges_come_from(e, api.client().web_base()))?;
-    emit.done(&format!("attached {} to {}", args.slugs.join(", "), args.username));
+    emit.done(&format!("attached {} to {username}", args.slugs.join(", ")));
     Ok(())
 }
 
 /// Detach the named badges. Gitea answers a slug the account does not wear with the same success
 /// as one it does, so the account's badges are read first and the report names only what was
 /// attached; a slug that was not is said so, never reported as detached.
-async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs, reach: &str) -> Result<()> {
+async fn remove(
+    api: &Api,
+    emit: &mut Emit,
+    args: &RemoveArgs,
+    reach: support::Reach<'_>,
+) -> Result<()> {
     let ChangeArgs { username, slugs } = &args.change;
+    let username = &username.resolve(api).await?;
     let worn = api.admin().list_user_badges(username).await?;
     // Matched ignoring ASCII case, and sent as the account wears it: how the server compares
     // slugs depends on its database.
@@ -115,9 +121,9 @@ async fn remove(api: &Api, emit: &mut Emit, args: &RemoveArgs, reach: &str) -> R
     }
     if !absent.is_empty() {
         support::warn(&format!(
-            "note: {username} does not wear {}; list theirs with `gea{reach} admin user badge list {}`",
+            "note: {username} does not wear {}; list theirs with `{}`",
             join(&absent),
-            shell_word(username)
+            reach.command("admin user badge list").operand(username)
         ));
     }
     if attached.is_empty() {

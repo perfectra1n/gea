@@ -26,7 +26,6 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
@@ -223,10 +222,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
             Cmd::Member(MemberCmd::Publicize(a)) => {
-                member_visibility(rt, &api, a, true, &support::reach_args(globals)).await
+                member_visibility(rt, &api, a, true, support::Reach::of(globals)).await
             }
             Cmd::Member(MemberCmd::Conceal(a)) => {
-                member_visibility(rt, &api, a, false, &support::reach_args(globals)).await
+                member_visibility(rt, &api, a, false, support::Reach::of(globals)).await
             }
         }
     })
@@ -452,7 +451,7 @@ async fn member_visibility(
     api: &Api,
     args: &VisibilityArgs,
     public: bool,
-    reach: &str,
+    reach: support::Reach<'_>,
 ) -> Result<()> {
     let user = UserArg::resolve_or_me(args.user.as_ref(), api).await?;
     let sent = if public {
@@ -495,10 +494,10 @@ async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> bool {
 /// change it, and says so ("Cannot publicize another member"); a current one also lets an owner
 /// of the organization or a site administrator.
 ///
-/// `reach` is [`support::reach_args`], for the command the hint names.
+/// `reach` is how the command the hint names reaches this instance.
 fn who_can_change(
     e: gitea_core::Error,
-    reach: &str,
+    reach: support::Reach<'_>,
     org: &str,
     user: &str,
     verb: &str,
@@ -511,20 +510,18 @@ fn who_can_change(
             if server_message.contains("another member") =>
         {
             let hint = format!(
-                "only {who} can {verb} their own membership on this Gitea; ask them to run \
-                 `gea{reach} org member {verb} {org_q}`",
+                "only {who} can {verb} their own membership on this Gitea; ask them to run `{}`",
+                reach.command(&format!("org member {verb}")).operand(org),
                 who = defang_line(user),
-                org_q = shell_word(org),
             );
             e.with_hint(hint)
         }
         gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
             "only {who}, an owner of {org_shown} or a site administrator can {verb} {who}'s \
-             membership; ask one of them to run `gea{reach} org member {verb} {org_q} {user_q}`",
+             membership; ask one of them to run `{}`",
+            reach.command(&format!("org member {verb}")).operand(org).operand(user),
             org_shown = defang_line(org),
             who = defang_line(user),
-            org_q = shell_word(org),
-            user_q = shell_word(user)
         )),
         _ => e,
     }
@@ -687,7 +684,7 @@ mod tests {
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(
             hint.contains("only bob can publicize their own membership")
-                && hint.contains("`gea org member publicize acme`"),
+                && hint.contains("`gea org member publicize acme --host forge.test`"),
             "{hint}"
         );
     }
@@ -709,7 +706,7 @@ mod tests {
         );
         let e = result.unwrap_err();
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
-        assert!(hint.contains("`gea --host forge.test org member publicize acme bob`"), "{hint}");
+        assert!(hint.contains("`gea org member publicize acme bob --host forge.test`"), "{hint}");
     }
 
     /// A 403 on your own membership is not about who may change it: the server's words stand.

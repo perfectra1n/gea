@@ -11,12 +11,11 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::ids::KeyId;
 use gitea_model::PublicKey;
 
-use crate::args::YesArg;
+use crate::args::{UserArg, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable, FileArg, Shape, Shown};
 use crate::cmd::user::{ssh_key_body, ssh_key_table};
 use crate::global::GlobalOpts;
@@ -34,16 +33,16 @@ pub enum Cmd {
 
 #[derive(Debug, ClapArgs)]
 pub struct ListArgs {
-    /// The account's login
+    /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct AddArgs {
-    /// The account's login
+    /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
     /// A file containing one public key; `-` reads stdin
     #[arg(value_name = "FILE")]
     pub file: FileArg,
@@ -54,9 +53,9 @@ pub struct AddArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    /// The account's login
+    /// The account's login, or `@me`
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
     /// The key's id, as `gea admin user key list` prints it
     #[arg(value_name = "ID", value_parser = crate::args::refusing::<KeyId>)]
     pub id: KeyId,
@@ -82,14 +81,15 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
     match cmd {
         Cmd::List(a) => list(api, globals, emit, a).await,
         Cmd::Add(a) => add(api, emit, a).await,
-        Cmd::Delete(a) => delete(api, emit, a, &support::reach_args(globals)).await,
+        Cmd::Delete(a) => delete(api, emit, a, support::Reach::of(globals)).await,
     }
 }
 
 async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs) -> Result<()> {
     let q = query::UserListKeysQuery::default();
+    let username = args.username.resolve(api).await?;
     let keys: Vec<PublicKey> =
-        support::Window::new(None, globals).drain(api.user().list_keys(&args.username, &q)).await?;
+        support::Window::new(None, globals).drain(api.user().list_keys(&username, &q)).await?;
     emit.list_value(support::to_value(&keys)?, keys.len(), Shown::truncated("SSH keys"), |t| {
         ssh_key_table(t, &keys);
     })
@@ -98,12 +98,12 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs)
 async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
     let material = support::value_file::read_value("<FILE>", &args.file, Shape::Verbatim)?;
     let body = ssh_key_body(&material, args.title.as_deref())?;
-    let created = api.admin().create_public_key(&args.username, &body).await?;
+    let username = args.username.resolve(api).await?;
+    let created = api.admin().create_public_key(&username, &body).await?;
     emit.done(&format!(
-        "added SSH key {} ({}) to {}",
+        "added SSH key {} ({}) to {username}",
         created.id,
         defang_line(&created.title),
-        args.username
     ));
     emit.detail(
         support::to_value(&created)?,
@@ -115,23 +115,30 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
     )
 }
 
-/// `reach` is [`support::reach_args`], for the listing a refusal names.
-async fn delete(api: &Api, emit: &mut Emit, args: &DeleteArgs, reach: &str) -> Result<()> {
+/// `reach` is how the listing a refusal names reaches this instance.
+async fn delete(
+    api: &Api,
+    emit: &mut Emit,
+    args: &DeleteArgs,
+    reach: support::Reach<'_>,
+) -> Result<()> {
     let q = query::UserListKeysQuery::default();
-    let keys: Vec<PublicKey> = api.user().list_keys(&args.username, &q).try_collect().await?;
+    let username = args.username.resolve(api).await?;
+    let missing = NotListed { username: &username, id: args.id, reach };
+    let keys: Vec<PublicKey> = api.user().list_keys(&username, &q).try_collect().await?;
     // Refused before anything is sent when the id is not in the listing: Gitea skips its owner
     // check when the account is a site administrator, so an id copied from another listing would
     // delete someone else's key.
     let Some(key) = keys.iter().find(|k| k.id == args.id) else {
-        return Err(not_listed(args, reach));
+        return Err(missing.error());
     };
-    let shown = describe(key, &args.username);
+    let shown = describe(key, &username);
     support::confirm(args.yes, support::Action::Fragment(&format!("delete {shown}")))?;
-    api.admin().delete_user_public_key(&args.username, args.id.get()).await.map_err(|e| {
+    api.admin().delete_user_public_key(&username, args.id.get()).await.map_err(|e| {
         if gitea_core::dry_run::withheld(&e) || !refused_as_not_theirs(&e) {
             e
         } else {
-            not_theirs(args, reach, e)
+            missing.not_theirs(e)
         }
     })?;
     emit.done(&format!("deleted {shown}"));
@@ -156,33 +163,42 @@ fn describe(key: &PublicKey, username: &str) -> String {
     format!("SSH key {} (id {}) of {username}", defang_line(&key.title), key.id)
 }
 
-/// An id that is not among the account's keys, as Gitea's refusal of the delete says.
-/// The server's request stays on it.
-fn not_theirs(args: &DeleteArgs, reach: &str, e: Error) -> Error {
-    not_listed(args, reach).with_ctx(*e.ctx).with_hint(not_listed_hint(args, reach))
+/// An id the account's listing does not show, for the refusal: whose keys were looked at, the
+/// id, and how the listing the hint names reaches this instance.
+struct NotListed<'a> {
+    username: &'a str,
+    id: KeyId,
+    reach: support::Reach<'a>,
 }
 
-/// An id the account's listing does not show: refused before anything is deleted.
-fn not_listed(args: &DeleteArgs, reach: &str) -> Error {
-    Error::new(ErrorKind::ResourceNotFound {
-        kind: Resource::Key,
-        id: args.id.to_string(),
-        slug: None,
-        org: None,
-        server_message: None,
-    })
-    .with_hint(not_listed_hint(args, reach))
-}
+impl NotListed<'_> {
+    /// Refused before anything is deleted.
+    fn error(&self) -> Error {
+        Error::new(ErrorKind::ResourceNotFound {
+            kind: Resource::Key,
+            id: self.id.to_string(),
+            slug: None,
+            org: None,
+            server_message: None,
+        })
+        .with_hint(self.hint())
+    }
 
-/// Where the account's keys are listed. Principal (certificate) keys are not in that listing,
-/// so they are deleted in the site administration UI instead.
-fn not_listed_hint(args: &DeleteArgs, reach: &str) -> String {
-    format!(
-        "{} has no SSH key with that id; list theirs with `gea{reach} admin user key list {}` (a \
-         principal key is not listed: remove it in the site administration UI)",
-        defang_line(&args.username),
-        shell_word(&args.username)
-    )
+    /// As Gitea's refusal of the delete says. The server's request stays on it.
+    fn not_theirs(&self, e: Error) -> Error {
+        self.error().with_ctx(*e.ctx).with_hint(self.hint())
+    }
+
+    /// Where the account's keys are listed. Principal (certificate) keys are not in that
+    /// listing, so they are deleted in the site administration UI instead.
+    fn hint(&self) -> String {
+        format!(
+            "{} has no SSH key with that id; list theirs with `{}` (a principal key is not \
+             listed: remove it in the site administration UI)",
+            defang_line(self.username),
+            self.reach.command("admin user key list").operand(self.username)
+        )
+    }
 }
 
 #[cfg(test)]
@@ -216,7 +232,7 @@ mod tests {
         let e = result.unwrap_err();
         assert_eq!(e.exit_code(), 5, "{e}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
-        assert!(hint.contains("`gea admin user key list ada`"), "{hint}");
+        assert!(hint.contains("`gea admin user key list ada --host forge.test`"), "{hint}");
         // Refused before any request: Gitea skips its owner check for an administrator account.
         assert!(t::calls(&fake, "DELETE", "/api/v1/admin/users/ada/keys/9").is_empty());
 
