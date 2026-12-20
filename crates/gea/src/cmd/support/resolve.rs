@@ -590,8 +590,12 @@ pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
 }
 
 /// Whether `slug` has `branch`: asked of the server, which alone knows whether a local branch
-/// was pushed there (and not deleted since). A 404 is the answer `false`, in either shape
-/// `http::classify` gives a missing thing under a repository it did not probe.
+/// was pushed there (and not deleted since).
+///
+/// A 404 is the answer `false` only once the repository itself is known to be there: Gitea
+/// answers 404 for a private repository the caller cannot see too, and that is not "no such
+/// branch". So a 404 costs one more request, for the repository, and its error is returned when
+/// that fails as well.
 pub async fn branch_exists(api: &Api, slug: &RepoSlug, branch: &str) -> Result<bool> {
     match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(_) => Ok(true),
@@ -603,7 +607,7 @@ pub async fn branch_exists(api: &Api, slug: &RepoSlug, branch: &str) -> Result<b
                     | ErrorKind::RepoNotFound { probed: false, .. }
             ) =>
         {
-            Ok(false)
+            api.repo().get(&slug.owner, &slug.name).await.map(|_| false)
         }
         Err(e) => Err(e),
     }

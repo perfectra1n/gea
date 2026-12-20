@@ -1395,6 +1395,39 @@ fn browse_composes_every_route_and_asks_the_server_only_when_it_must() {
     ignored.assert_code(2, "gea browse --labels -b main");
 }
 
+/// A private repository read without a token answers 404 for the branch and for the repository
+/// alike. Inside its checkout that is no "missing branch": `browse` keeps the checked-out branch
+/// and prints the address offline, as it does when the server cannot be asked at all.
+#[test]
+fn browse_in_a_private_checkout_without_a_token_keeps_the_checked_out_branch() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["browse"]);
+    let repo = TestRepo::create_initialized(inst, "browse-private");
+    let outside = Scratch::new("browse-private");
+    let checkout = outside.path().join("clone");
+    repo.clone_to(&checkout);
+    let root = format!("{}/{}", inst.base_url, repo.slug());
+
+    // The checkout names the repository without the token the harness clones with, and the one
+    // configured host has no login: every request goes out anonymous.
+    gea_itest::git(&checkout, &["remote", "set-url", "origin", &format!("{root}.git")]);
+    let config = Config::new("browse-private");
+    let host = inst.base_url.split_once("://").map_or(inst.base_url.as_str(), |(_, h)| h);
+    std::fs::write(
+        config.dir.join("hosts.toml"),
+        format!(
+            "active = \"{host}\"\n\n[[hosts]]\nname = \"{host}\"\nurl = \"{}\"\n",
+            inst.base_url
+        ),
+    )
+    .expect("write hosts.toml");
+    let mut env = config.env();
+    env.extend([("GEA_TOKEN", ""), ("GITEA_TOKEN", ""), ("GEA_HOST", "")]);
+    let run = inst.gea_env(&checkout, &env, ["browse", "-n", "--commits"]);
+    run.assert_ok("gea browse -n --commits in a private checkout without a token");
+    assert_eq!(run.stdout.trim(), format!("{root}/commits/branch/main"));
+}
+
 /// The HTTP status an anonymous `GET` of `url` answers with, through curl rather than gea.
 fn anonymous_status(url: &str) -> u16 {
     let out = Command::new("curl")

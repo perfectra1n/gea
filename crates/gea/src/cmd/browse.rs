@@ -720,10 +720,15 @@ mod output_contract {
         }
         let fake = Arc::new(t::on(
             t::on(
-                t::transport(),
+                t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/repos/o/r/branches/feature",
+                    Canned::json(404, r#"{"message":"not found"}"#),
+                ),
                 "GET",
-                "/api/v1/repos/o/r/branches/feature",
-                Canned::json(404, r#"{"message":"not found"}"#),
+                "/api/v1/repos/o/r",
+                Canned::json(200, r#"{"default_branch":"main"}"#),
             ),
             "GET",
             "/api/v1/repos/o/r/branches/feat%2Fx",
@@ -743,6 +748,38 @@ mod output_contract {
         let argv = ["browse", "-n", "--commits", "-R", "acme/other"];
         let (result, printed) = t::run_captured(&argv, Arc::new(t::transport()), t::checkout);
         assert!(result.is_err(), "{printed}");
+        assert_eq!(printed, "");
+    }
+
+    /// Bug this prevents: a private repository read without a token (Gitea answers 404 for the
+    /// branch and the repository alike) taken as "no such branch", so `browse` asked for the
+    /// default branch and failed where it used to print the checked-out branch's address.
+    #[test]
+    fn a_repository_the_server_will_not_show_is_not_a_missing_branch() {
+        use gitea_core::http::transport::Canned;
+        let hidden = || {
+            let gone = || Canned::json(404, r#"{"message":"not found"}"#);
+            let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/branches/feature", gone());
+            let fake = t::on(fake, "GET", "/api/v1/repos/o/r", gone());
+            let fake = t::on(fake, "GET", "/api/v1/repos/acme/other/branches/feature", gone());
+            Arc::new(t::on(fake, "GET", "/api/v1/repos/acme/other", gone()))
+        };
+        let fake = hidden();
+        let (result, printed) =
+            t::run_captured(&["browse", "-n", "--commits"], Arc::clone(&fake), t::checkout);
+        result.expect("the checkout's repository falls back to its branch");
+        assert_eq!(printed, "https://forge.test/o/r/commits/branch/feature\n");
+        assert!(
+            t::calls(&fake, "GET", "/api/v1/repos/o/r/branches/main").is_empty(),
+            "{:?}",
+            t::requests(&fake)
+        );
+
+        // One named with -R need not have the checkout's branch: the failure is reported.
+        let argv = ["browse", "-n", "--commits", "-R", "acme/other"];
+        let (result, printed) = t::run_captured(&argv, hidden(), t::checkout);
+        let e = result.expect_err("a repository it cannot see");
+        assert!(e.to_string().contains("could not find the repository acme/other"), "{e}");
         assert_eq!(printed, "");
     }
 
