@@ -39,7 +39,7 @@ use gitea_core::types::ids::{CommentId, IssueIndex};
 
 use crate::global::GlobalOpts;
 
-use crate::args::{IssueKind, StateFilter, TimeBound, UserArg, YesArg};
+use crate::args::{EndBound, IssueKind, StateFilter, TimeBound, UserArg, YesArg};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -199,9 +199,9 @@ pub struct ListArgs {
     #[arg(long, value_name = "WHEN")]
     pub since: Option<TimeBound>,
 
-    /// Only issues last updated before: a date, an RFC 3339 instant, or a duration ago (7d)
+    /// Only issues last updated up to this point, as --since takes; a date includes that day
     #[arg(long, value_name = "WHEN")]
-    pub until: Option<TimeBound>,
+    pub until: Option<EndBound>,
 
     /// Maximum number of issues (also settable as --limit)
     #[arg(short = 'L', value_name = "N")]

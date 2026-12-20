@@ -41,7 +41,7 @@ Options:
           Only issues updated since: a date, an RFC 3339 instant, or a duration ago (7d)
 
       --until <WHEN>
-          Only issues last updated before: a date, an RFC 3339 instant, or a duration ago (7d)
+          Only issues last updated up to this point, as --since takes; a date includes that day
 
   -L <N>
           Maximum number of issues (also settable as --limit)
