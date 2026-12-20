@@ -480,6 +480,9 @@ pub enum BasicRefusal {
     TooManyOtpAttempts,
     /// The two-factor code sent with the password was wrong or already used.
     InvalidOtp,
+    /// The login (or email) and password were not accepted: either may be wrong. A 401 to a
+    /// password, never a token's rejection.
+    WrongPassword,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -457,6 +457,9 @@ pub fn headline(kind: &ErrorKind) -> String {
                 format!("{host} has locked two-factor codes after too many failed attempts")
             }
             BasicRefusal::InvalidOtp => format!("{host} did not accept the two-factor code"),
+            BasicRefusal::WrongPassword => {
+                format!("{host} did not accept that login and password")
+            }
         },
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
@@ -1923,6 +1926,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .fact("host", host)
                 .todo(Line::text("codes change every 30 seconds and each works once; use the current one."))
                 .todo(Line::step(1, "gea --otp <CODE> <command>")),
+            BasicRefusal::WrongPassword => a
+                .fact("host", host)
+                .todo(Line::text(
+                    "check the login (or the account's email) and the password, then try again; or sign in another way:",
+                ))
+                .todo(Line::step(1, command("auth login --web", Some(host), None)).and_text("  (in your browser)"))
+                .todo(
+                    Line::step(2, command("auth login --with-token", Some(host), None))
+                        .and_text("  (a token made in the web UI)"),
+                ),
         },
 
         KeyringUnavailable { cause } => a
@@ -5845,6 +5858,19 @@ mod tests {
             ErrorKind::BasicAuthRefused {
                 host: "git.example.org".into(),
                 reason: BasicRefusal::WebAuthnEnrolled,
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    /// Bug this prevents: a wrong password on `--with-password --create-token` reported as a
+    /// rejected token, whose advice (make a new token) is no way out for a password.
+    #[test]
+    fn snapshot_basic_auth_refused_for_a_wrong_password() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::WrongPassword,
             },
             RequestCtx::default()
         ));

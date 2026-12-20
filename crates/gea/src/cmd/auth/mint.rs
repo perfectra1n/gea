@@ -254,10 +254,22 @@ async fn basic_json<T: serde::de::DeserializeOwned>(
         }
         None => {}
     }
-    Err(client
+    let classified = client
         .classify_raw(&req, &resp)
         .await
-        .unwrap_or_else(|| support::usage(format!("{what} failed with HTTP {}", resp.status))))
+        .unwrap_or_else(|| support::usage(format!("{what} failed with HTTP {}", resp.status)));
+    // A credential rejected, on this client, is the login and password: the password is its
+    // only credential, so it is never a token's rejection, whose advice (make a new token) is
+    // no way out. A 403 stays the classifier's: the account's answer about what it may do.
+    match classified.kind() {
+        ErrorKind::TokenRejected { .. } | ErrorKind::NotAuthenticated { .. } if own => {
+            Err(Error::new(ErrorKind::BasicAuthRefused {
+                host: client.host().to_owned(),
+                reason: BasicRefusal::WrongPassword,
+            }))
+        }
+        _ => Err(classified),
+    }
 }
 
 /// Which password refusal a reply is, from the message Gitea sends
@@ -401,6 +413,9 @@ mod tests {
                 BasicRefusal::TooManyOtpAttempts,
             ),
             (401, "invalid provided OTP", BasicRefusal::InvalidOtp),
+            // A wrong login or password: Gitea's 401 names neither, and it is no token's.
+            (401, "user's password is invalid [name: ada]", BasicRefusal::WrongPassword),
+            (401, "Unauthorized", BasicRefusal::WrongPassword),
         ] {
             let body = format!(r#"{{"message":"{message}"}}"#);
             let t = Arc::new(
@@ -421,6 +436,34 @@ mod tests {
                 assert_eq!(e.exit_code(), 4);
             }
         }
+    }
+
+    /// Bug this prevents: an account that needs a two-factor code, asked without one, told its
+    /// password is wrong.
+    #[tokio::test]
+    async fn a_missing_two_factor_code_is_not_a_wrong_password() {
+        let body = r#"{"message":"Two-factor authentication required"}"#;
+        let t = Arc::new(FakeTransport::new().on(
+            gitea_core::http::Method::POST,
+            PATH,
+            Canned::json(401, body),
+        ));
+        let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::TwoFactorRequired { .. }), "{:?}", e.kind());
+    }
+
+    /// Bug this prevents: a 403 on the password client read as a wrong password. It is the
+    /// account's answer about what it may do (another user's tokens), not about the password.
+    #[tokio::test]
+    async fn a_forbidden_mint_is_not_a_wrong_password() {
+        let body = r#"{"message":"user should be the same"}"#;
+        let t = Arc::new(FakeTransport::new().on(
+            gitea_core::http::Method::POST,
+            PATH,
+            Canned::json(403, body),
+        ));
+        let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Forbidden { .. }), "{:?}", e.kind());
     }
 
     /// Bug this prevents: an account with two factors, asked with no code, told its code was
