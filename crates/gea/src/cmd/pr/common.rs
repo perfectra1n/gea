@@ -78,6 +78,16 @@ impl Found {
     }
 }
 
+/// `gea <words>` with the `--host` and `-R` typed on this command line, through the shared
+/// builder: what a refusal made before the runtime exists names, when nothing but those flags
+/// says where the pull request is. Pasted where this command ran, it resolves the same
+/// repository. `words` are pasted as given.
+pub fn typed_command(globals: &GlobalOpts, words: &str) -> String {
+    let repo = globals.repo.as_ref();
+    let host = globals.host.as_deref().or_else(|| repo.and_then(|r| r.host.as_deref()));
+    gitea_core::error::render::command(words, host, repo.map(|r| &r.slug))
+}
+
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
 /// fast-forwards run with `--no-overwrite-ignore`) as a usage error that names them and says
 /// what to do. `what` is git's word for the move: `checkout`, `fast-forward`. Any other

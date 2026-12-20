@@ -723,10 +723,17 @@ async fn agit(
     if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
         // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
         // and description, and the rest have to be applied afterwards.
+        let edit = gitea_core::error::render::command(
+            "pr edit <number>",
+            Some(&rt.host().to_string()),
+            Some(slug),
+        );
         support::note(
             rt.term(),
-            "AGit push options carry only the title and description; apply assignees, labels and \
-             the milestone with `gea pr edit` once the pull request exists",
+            &format!(
+                "AGit push options carry only the title and description; apply assignees, labels \
+                 and the milestone with `{edit}` once the pull request exists"
+            ),
         );
     }
 

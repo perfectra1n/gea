@@ -184,44 +184,50 @@ enum When {
 impl Strategy<AbbrevSha> {
     /// `-s` or its alias, `--commit`, `--auto`, `--admin`, `--match-head-commit`, `--subject`,
     /// the body and `--disable-auto` as one value — or a usage error naming the fix.
-    fn resolve(args: &Args) -> Result<Self> {
+    ///
+    /// `globals` are the `--host` and `-R` typed, which a refusal's printed command carries so it
+    /// reaches the same repository: nothing else is known before the runtime exists.
+    fn resolve(args: &Args, globals: &GlobalOpts) -> Result<Self> {
         if args.disable_auto {
             // clap refuses every other merge flag beside it.
             return Ok(Self::CancelAuto);
         }
         match style_of(args) {
-            MergeStyle::ManuallyMerged => Self::manual(args),
+            MergeStyle::ManuallyMerged => Self::manual(args, globals),
             style => Self::merge(args, style),
         }
     }
 
     /// `-s manually-merged`: a commit, and none of the flags only a real merge reads.
-    fn manual(args: &Args) -> Result<Self> {
+    fn manual(args: &Args, globals: &GlobalOpts) -> Result<Self> {
         let refused = if args.auto {
             Some(
                 "--auto does not apply to -s manually-merged: the change is already on the base \
-                 branch, so there is nothing to wait for; drop --auto",
+                 branch, so there is nothing to wait for; drop --auto"
+                    .to_owned(),
             )
         } else if args.subject.is_some() || args.body.given() {
             Some(
                 "--subject and the body flags do not apply to -s manually-merged: Gitea writes \
-                 no merge commit for it, so there is no message to set; drop them",
+                 no merge commit for it, so there is no message to set; drop them"
+                    .to_owned(),
             )
         } else if args.delete_branch {
             // gea does not delete the branch in Gitea's place: the server's own deletion also
             // retargets pull requests stacked on the head branch, and deleting it any other way
             // closes them.
-            Some(
+            Some(format!(
                 "-d does not apply to -s manually-merged: Gitea deletes no branch on that \
                  path, and deleting it from here would close any pull request based on it; \
                  drop -d, retarget those, then delete the head yourself with \
-                 `git push origin --delete <head>` or \
-                 `gea api -X DELETE repos/{owner}/{repo}/branches/<head>`",
-            )
+                 `git push origin --delete <head>` or `{}`",
+                delete_head(globals)
+            ))
         } else if args.admin || args.match_head_commit.is_some() {
             Some(
                 "--admin and --match-head-commit do not apply to -s manually-merged: Gitea \
-                 checks nothing on that path; drop them",
+                 checks nothing on that path; drop them"
+                    .to_owned(),
             )
         } else {
             None
@@ -386,14 +392,22 @@ fn merge_body(strategy: &Strategy) -> Option<MergePullRequestOption> {
     }
 }
 
+/// `gea api -X DELETE 'repos/{owner}/{repo}/branches/<head>'`, with the `--host` and `-R` typed:
+/// `gea api` fills in `{owner}` and `{repo}` from the repository the command resolves, which
+/// those flags make the one this merge was asked about.
+fn delete_head(globals: &GlobalOpts) -> String {
+    let path = gitea_core::dry_run::shell_word("repos/{owner}/{repo}/branches/<head>");
+    common::typed_command(globals, &format!("api -X DELETE {path}"))
+}
+
 /// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused
 /// without a credential lookup or a request.
 pub struct Requested(Strategy<AbbrevSha>);
 
 impl Requested {
     /// Resolve the flags into one strategy, or a usage error naming the fix.
-    pub fn check(args: &Args) -> Result<Self> {
-        Strategy::resolve(args).map(Self)
+    pub fn check(args: &Args, globals: &GlobalOpts) -> Result<Self> {
+        Strategy::resolve(args, globals).map(Self)
     }
 }
 
@@ -806,7 +820,7 @@ mod tests {
         let full = |typed: AbbrevSha| -> CommitSha {
             typed.as_str().parse().expect("tests pass a full id here")
         };
-        match Strategy::resolve(a).expect("valid") {
+        match Strategy::resolve(a, &GlobalOpts::default()).expect("valid") {
             Strategy::Merge { style, when, message, delete_head, admin, head } => {
                 Strategy::Merge { style, when, message, delete_head, admin, head: head.map(full) }
             }
@@ -842,7 +856,8 @@ mod tests {
     #[test]
     fn manually_merged_without_commit_is_a_usage_error_and_sends_nothing() {
         let err =
-            Strategy::resolve(&args(&["gea", "-s", "manually-merged"])).expect_err("no commit");
+            Strategy::resolve(&args(&["gea", "-s", "manually-merged"]), &GlobalOpts::default())
+                .expect_err("no commit");
         assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--commit")), "{err:?}");
         assert_eq!(err.exit_code(), 2);
     }
@@ -856,7 +871,8 @@ mod tests {
             &["gea", "-s", "rebase", "--commit", SHA][..],
             &["gea", "--commit", SHA][..],
         ] {
-            let err = Strategy::resolve(&args(words)).expect_err("a commit with no manual merge");
+            let err = Strategy::resolve(&args(words), &GlobalOpts::default())
+                .expect_err("a commit with no manual merge");
             assert!(
                 matches!(err.kind(), ErrorKind::Usage(m) if m.contains("manually-merged")),
                 "{words:?}: {err:?}"
@@ -873,7 +889,8 @@ mod tests {
             &["gea", "-s", "rebase", "-e"][..],
             &["gea", "-s", "fast-forward-only", "-b", "why"][..],
         ] {
-            let err = Strategy::resolve(&args(words)).expect_err("no merge commit");
+            let err = Strategy::resolve(&args(words), &GlobalOpts::default())
+                .expect_err("no merge commit");
             assert!(
                 matches!(err.kind(), ErrorKind::Usage(m) if m.contains("no merge commit")),
                 "{words:?}: {err:?}"
@@ -884,7 +901,8 @@ mod tests {
             &["gea", "--squash", "-b", "why"][..],
             &["gea", "-s", "rebase"][..],
         ] {
-            Strategy::resolve(&args(words)).unwrap_or_else(|e| panic!("{words:?}: {e:?}"));
+            Strategy::resolve(&args(words), &GlobalOpts::default())
+                .unwrap_or_else(|e| panic!("{words:?}: {e:?}"));
         }
     }
 
@@ -913,12 +931,15 @@ mod tests {
     /// before the auto-merge schedule is ever consulted.
     #[test]
     fn auto_with_a_manual_merge_is_refused() {
-        let err =
-            Strategy::resolve(&args(&["gea", "-s", "manually-merged", "--commit", SHA, "--auto"]))
-                .expect_err("nothing to wait for");
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "--auto"]),
+            &GlobalOpts::default(),
+        )
+        .expect_err("nothing to wait for");
         assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--auto")), "{err:?}");
         assert_eq!(
-            Strategy::resolve(&args(&["gea", "--squash", "--auto"])).expect("a scheduled squash"),
+            Strategy::resolve(&args(&["gea", "--squash", "--auto"]), &GlobalOpts::default())
+                .expect("a scheduled squash"),
             Strategy::Merge {
                 style: MergeStyle::Squash,
                 when: When::ChecksPass,
@@ -957,15 +978,10 @@ mod tests {
     #[test]
     fn a_message_with_a_manual_merge_is_refused() {
         for flag in ["--subject", "--body"] {
-            let err = Strategy::resolve(&args(&[
-                "gea",
-                "-s",
-                "manually-merged",
-                "--commit",
-                SHA,
-                flag,
-                "x",
-            ]))
+            let err = Strategy::resolve(
+                &args(&["gea", "-s", "manually-merged", "--commit", SHA, flag, "x"]),
+                &GlobalOpts::default(),
+            )
             .expect_err("no merge commit to write it on");
             assert!(
                 matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--subject")),
@@ -980,7 +996,7 @@ mod tests {
         let t = Arc::new(testing::on(testing::transport(), "GET", COMMIT_ROUTE, reply));
         let api = testing::api_at(testing::EXAMPLE, t.clone());
         let a = args(&["gea", "-s", "manually-merged", "--commit", "0123456"]);
-        let strategy = Strategy::resolve(&a).expect("valid");
+        let strategy = Strategy::resolve(&a, &GlobalOpts::default()).expect("valid");
         (strategy.expand(&api, &RepoSlug::new("them", "proj"), &PullRequest::default()).await, t)
     }
 
@@ -1008,7 +1024,7 @@ mod tests {
         let api = testing::api_at(testing::EXAMPLE, t.clone());
         let a = args(&["gea", "-s", "manually-merged", "--commit", SHA]);
         let slug = RepoSlug::new("them", "proj");
-        let expanded = Strategy::resolve(&a)
+        let expanded = Strategy::resolve(&a, &GlobalOpts::default())
             .expect("valid")
             .expand(&api, &slug, &PullRequest::default())
             .await;
@@ -1052,14 +1068,38 @@ mod tests {
     /// way, they are closed. Refused before any request, naming how to do it by hand.
     #[test]
     fn delete_branch_with_a_manual_merge_is_refused() {
-        let err =
-            Strategy::resolve(&args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]))
-                .expect_err("no deletion on the manual path");
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]),
+            &GlobalOpts::default(),
+        )
+        .expect_err("no deletion on the manual path");
         assert_eq!(err.exit_code(), 2);
         let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
         assert!(m.contains("git push origin --delete"), "{m}");
+        // The `gea api` alternative reaches the repository the merge was asked about.
+        let typed = GlobalOpts {
+            host: Some("work".to_owned()),
+            repo: Some(gitea_core::types::RepoRef {
+                host: None,
+                slug: gitea_core::types::RepoSlug::new("o", "r"),
+            }),
+            ..GlobalOpts::default()
+        };
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]),
+            &typed,
+        )
+        .expect_err("no deletion on the manual path");
+        let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
+        assert!(
+            m.contains(
+                "`gea api -X DELETE 'repos/{owner}/{repo}/branches/<head>' --host work -R o/r`"
+            ),
+            "{m}"
+        );
         let Strategy::Merge { delete_head, .. } =
-            Strategy::resolve(&args(&["gea", "--squash", "-d"])).expect("a real merge")
+            Strategy::resolve(&args(&["gea", "--squash", "-d"]), &GlobalOpts::default())
+                .expect("a real merge")
         else {
             panic!("a real merge")
         };
@@ -1170,7 +1210,7 @@ mod tests {
         let api = testing::api_at(testing::EXAMPLE, t);
         let a = args(&["gea", "-s", "manually-merged", "--commit", SHA]);
         let slug = RepoSlug::new("them", "proj");
-        let err = Strategy::resolve(&a)
+        let err = Strategy::resolve(&a, &GlobalOpts::default())
             .expect("valid")
             .expand(&api, &slug, &PullRequest::default())
             .await
@@ -1257,9 +1297,11 @@ mod tests {
 
     #[test]
     fn admin_with_a_manual_merge_is_refused() {
-        let err =
-            Strategy::resolve(&args(&["gea", "-s", "manually-merged", "--commit", SHA, "--admin"]))
-                .expect_err("nothing to force");
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "--admin"]),
+            &GlobalOpts::default(),
+        )
+        .expect_err("nothing to force");
         assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--admin")), "{err:?}");
     }
 

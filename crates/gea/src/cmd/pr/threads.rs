@@ -144,8 +144,8 @@ pub struct ReplyArgs {
 
 /// The one comment `pr reply` answers, and the pull request named with it, read from the flags
 /// before the runtime exists.
-pub(crate) fn reply_target(args: &ReplyArgs) -> Result<Named> {
-    let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
+pub(crate) fn reply_target(args: &ReplyArgs, globals: &GlobalOpts) -> Result<Named> {
+    let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to", globals)?;
     if named.refs.len() != 1 {
         return Err(support::usage("a reply answers one comment; pass --to once"));
     }
@@ -442,7 +442,14 @@ pub(crate) struct Named {
 /// `?token=…` in the query takes the `#issuecomment-` anchor after it along with the value. Read
 /// before the command connects anywhere, so a malformed comment is a usage error whatever the
 /// configuration.
-pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) -> Result<Named> {
+///
+/// A refusal names `gea pr threads` for the pull request named, with the `--host` and `-R` typed.
+pub(crate) fn targets(
+    positional: Option<&str>,
+    flagged: &[String],
+    flag: &str,
+    globals: &GlobalOpts,
+) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
     let mut selector = positional.map(|raw| {
         let Ok(selector) = raw.parse::<PrSelector>();
@@ -454,8 +461,13 @@ pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) 
         refs.insert(0, named);
     }
     if refs.is_empty() {
+        let words = match positional {
+            Some(pr) => format!("pr threads {}", gitea_core::dry_run::shell_word(pr)),
+            None => "pr threads".to_owned(),
+        };
         return Err(support::usage(format!(
-            "name the comment with {flag}, or pass a comment URL; `gea pr threads` lists the ids"
+            "name the comment with {flag}, or pass a comment URL; `{}` lists the ids",
+            common::typed_command(globals, &words)
         )));
     }
     Ok(Named { selector, refs })
@@ -804,8 +816,8 @@ mod tests {
         flagged: &[String],
         flag: &str,
     ) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
-        let checked =
-            targets(positional, flagged, flag)?.on(&HostKey::parse("h").expect("a host"))?;
+        let checked = targets(positional, flagged, flag, &GlobalOpts::default())?
+            .on(&HostKey::parse("h").expect("a host"))?;
         Ok((checked.selector, checked.refs))
     }
 
@@ -903,7 +915,7 @@ mod tests {
         use crate::cmd::support::testing;
 
         let url = "https://h/them/proj/pulls/1#issuecomment-2";
-        let checked = targets(Some("1"), &strings(&[url]), "--comment")
+        let checked = targets(Some("1"), &strings(&[url]), "--comment", &GlobalOpts::default())
             .and_then(|n| n.on(&HostKey::parse("h").expect("a host")))
             .expect("the numbers agree");
         let e = checked.in_slug(&RepoSlug::new("o", "r")).unwrap_err();

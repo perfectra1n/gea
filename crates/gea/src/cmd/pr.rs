@@ -171,7 +171,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| diff::run(rt, globals, a, out).await)
         }
         Cmd::Merge(a) => {
-            let requested = merge::Requested::check(a)?;
+            let requested = merge::Requested::check(a, globals)?;
             in_runtime(globals, emit, async |rt, _| merge::run(rt, globals, a, requested).await)
         }
         Cmd::Close(a) => {
@@ -225,20 +225,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             threads::run_threads(rt, globals, a, out).await
         }),
         Cmd::Reply(a) => {
-            let target = threads::reply_target(a)?;
+            let target = threads::reply_target(a, globals)?;
             in_runtime(globals, emit, async |rt, out| {
                 threads::run_reply(rt, globals, a, target, out).await
             })
         }
         Cmd::Resolve(a) => {
-            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment", globals)?;
             in_runtime(globals, emit, async |rt, _| {
                 threads::run_resolve(rt, globals, targets, true).await
             })
         }
         Cmd::Unresolve(a) => {
             let a = &a.inner;
-            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment", globals)?;
             in_runtime(globals, emit, async |rt, _| {
                 threads::run_resolve(rt, globals, targets, false).await
             })

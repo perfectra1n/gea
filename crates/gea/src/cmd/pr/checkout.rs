@@ -20,7 +20,9 @@ use std::path::Path;
 
 use clap::Args as ClapArgs;
 use gitea_core::Result;
+use gitea_core::config::HostKey;
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
+use gitea_core::error::render::{self, Command};
 use gitea_core::types::RepoSlug;
 use gitea_model::PullRequest;
 
@@ -93,19 +95,21 @@ fn checkout(
     let git = rt.git();
     let index = pr.number.get();
     let pull_ref = format!("refs/pull/{index}/head");
+    // What a refusal advises running again, reaching this pull request from anywhere.
+    let again = retry(args, index, rt.host(), slug).to_string();
 
     if args.detach {
         // No local ref at all: fetch the pull request's head and detach onto its commit, named by
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
-        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
         common::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
 
     let branch = local_branch(args, pr);
-    update_branch(git, remote, pr, &branch, args.force)?;
+    update_branch(git, remote, pr, &branch, args.force, &again)?;
     common::in_the_way(git.checkout(&Checkout::Rev(branch.clone())), "checkout")?;
 
     // Only for a pull request whose head branch is in the base repository. See the module docs.
@@ -139,6 +143,29 @@ fn checkout(
     post(rt, git, args)
 }
 
+/// `gea pr checkout <n>` with the `-b`, `--detach`, `-f`, `--worktree` and
+/// `--recurse-submodules` this run was typed with, and the `--host` and `-R` that reach the pull
+/// request from anywhere: what a refusal worth retrying names.
+fn retry(args: &Args, index: i64, host: &HostKey, slug: &RepoSlug) -> Command {
+    let cmd = render::command_with(
+        &format!("pr checkout {index}"),
+        &[],
+        Some(&host.to_string()),
+        Some(slug),
+    );
+    let cmd = match &args.branch {
+        Some(name) => cmd.flag_value("-b", name),
+        None => cmd,
+    };
+    let cmd = if args.detach { cmd.flag("--detach") } else { cmd };
+    let cmd = if args.force { cmd.flag("-f") } else { cmd };
+    let cmd = match &args.worktree {
+        Some(path) => cmd.flag_value("--worktree", path),
+        None => cmd,
+    };
+    if args.recurse_submodules { cmd.flag("--recurse-submodules") } else { cmd }
+}
+
 /// Bring the local `branch` to the pull request's head: create it, fast-forward it, or with
 /// `force` reset it. A branch that has commits the pull request does not is refused without `-f`.
 ///
@@ -147,23 +174,27 @@ fn checkout(
 /// so its head is fetched into no ref and the branch moved by `merge --ff-only` (or, with `-f`,
 /// `checkout -B` onto it, only on a working tree with no changes and no untracked files). Both
 /// leave an ignored file the head tracks alone (`--no-overwrite-ignore`) and refuse, naming it,
-/// where `reset --hard` would replace it.
+/// where `reset --hard` would replace it. A refusal that is worth retrying names `again`, the
+/// command that does.
 fn update_branch(
     git: &dyn GitCtx,
     remote: &str,
     pr: &PullRequest,
     branch: &str,
     force: bool,
+    again: &str,
 ) -> Result<()> {
     let index = pr.number.get();
     let pull_ref = format!("refs/pull/{index}/head");
     if git.current_branch()?.as_deref() == Some(branch) {
-        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         if git.is_ancestor(&head, branch)? && git.is_ancestor(branch, &head)? {
             // Already the pull request's head: nothing to do, whatever the working tree holds.
             return Ok(());
         }
-        if force {
+        // A branch that only lags the head fast-forwards, `-f` or not: `-f` is for history.
+        let lags = git.is_ancestor(branch, &head)?;
+        if force && !lags {
             // `-f` is about the branch's history, not the files being edited: a change or an
             // untracked file stops it. An ignored file the head tracks is git's to refuse.
             if !git.is_clean()? {
@@ -178,13 +209,13 @@ fn update_branch(
             return common::in_the_way(git.checkout(&reset), "checkout");
         }
         // Asked before merging, so each refusal says which of the two it is.
-        if !git.is_ancestor(branch, &head)? {
+        if !lags {
             return Err(diverged(branch, index));
         }
         if !git.tracked_clean()? {
             return Err(usage(format!(
                 "{branch} is checked out and has uncommitted changes; commit or stash them, then \
-                 run this checkout again to fast-forward it to #{index}"
+                 run `{again}` again to fast-forward it"
             )));
         }
         if common::in_the_way(git.merge_ff_only(&head), "fast-forward")? {
@@ -194,7 +225,7 @@ fn update_branch(
     }
     let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
     if exists && !force {
-        let head = fetch_head_commit(git, remote, &pull_ref, pr)?;
+        let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         guard_existing_branch(git, branch, &head, index)?;
     }
     let refspec = format!("{pull_ref}:{branch}");
@@ -218,6 +249,7 @@ fn fetch_head_commit(
     remote: &str,
     pull_ref: &str,
     pr: &PullRequest,
+    again: &str,
 ) -> Result<String> {
     let fetch = || git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref));
     let present = |id: &str| {
@@ -238,8 +270,7 @@ fn fetch_head_commit(
         }
         return Err(usage(format!(
             "could not resolve the pull request's head commit (it may have just been \
-             force-pushed); retry `gea pr checkout {}`",
-            pr.number.get()
+             force-pushed); retry `{again}`"
         )));
     }
     let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
@@ -318,6 +349,9 @@ mod tests {
     use super::*;
     use gitea_core::types::ids::IssueIndex;
     use gitea_model::{PrBranchInfo, Repository};
+
+    /// What a refusal worth retrying names, as `checkout` builds it.
+    const AGAIN: &str = "gea pr checkout 5 --host h -R o/r";
 
     fn args(words: &[&str]) -> Args {
         #[derive(clap::Parser)]
@@ -416,7 +450,7 @@ mod tests {
             .with_advertised(pull, "fresh")
             .with_rev("fresh^{commit}")
             .with_ancestor("feature", "fresh^{commit}");
-        let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale")).unwrap();
+        let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale"), AGAIN).unwrap();
         assert_eq!(head, "fresh^{commit}", "the advertised commit, not the API's");
         guard_existing_branch(&git, "feature", &head, 5).expect("behind the real head: fine");
         let lines = git.command_lines().join("\n");
@@ -439,13 +473,13 @@ mod tests {
             .with_advertised(pull, "gone")
             .with_advertised(pull, "new")
             .with_rev("new^{commit}");
-        let head = fetch_head_commit(&raced, "origin", pull, &with_sha("api")).unwrap();
+        let head = fetch_head_commit(&raced, "origin", pull, &with_sha("api"), AGAIN).unwrap();
         assert_eq!(head, "new^{commit}");
         let lines = raced.command_lines();
         assert_eq!(lines.iter().filter(|l| l.starts_with("ls-remote")).count(), 2, "{lines:?}");
 
         let lost = FakeGit::repo().with_advertised(pull, "gone").with_advertised(pull, "also-gone");
-        let e = fetch_head_commit(&lost, "origin", pull, &with_sha("api")).unwrap_err();
+        let e = fetch_head_commit(&lost, "origin", pull, &with_sha("api"), AGAIN).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("may have just been force-pushed"), "{e}");
         assert!(
@@ -461,11 +495,11 @@ mod tests {
         use gitea_core::context::git::FakeGit;
         let pull = "refs/pull/5/head";
         let present = FakeGit::repo().with_rev("apisha^{commit}");
-        let head = fetch_head_commit(&present, "origin", pull, &with_sha("apisha")).unwrap();
+        let head = fetch_head_commit(&present, "origin", pull, &with_sha("apisha"), AGAIN).unwrap();
         assert_eq!(head, "apisha^{commit}");
 
         for p in [with_sha("apisha"), with_sha("")] {
-            let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p).unwrap_err();
+            let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p, AGAIN).unwrap_err();
             assert_eq!(e.exit_code(), 2);
             assert!(
                 e.to_string().contains("could not resolve the pull request's head commit"),
@@ -507,7 +541,7 @@ mod tests {
     #[test]
     fn rechecking_out_the_current_branch_fast_forwards_it() {
         let git = current_feature();
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
         assert!(!lines.contains(":feature"), "no refspec into the checked-out branch: {lines}");
@@ -516,8 +550,8 @@ mod tests {
     #[test]
     fn a_diverged_current_branch_is_refused() {
         let git = diverged_feature();
-        let e =
-            update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap_err();
+        let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
+            .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("pass -f"), "{e}");
         assert!(
@@ -526,7 +560,7 @@ mod tests {
         );
         // With -f, a clean checkout is moved onto the pull request's tip.
         let git = diverged_feature();
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
             lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
@@ -539,10 +573,11 @@ mod tests {
     #[test]
     fn a_dirty_current_branch_is_refused_as_dirty_not_diverged() {
         let git = current_feature().with_status(" M f.txt\n");
-        let e =
-            update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap_err();
+        let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
+            .unwrap_err();
         assert!(e.to_string().contains("uncommitted changes"), "{e}");
         assert!(!e.to_string().contains("has commits"), "{e}");
+        assert!(e.to_string().contains(AGAIN), "the retry reaches the pull request: {e}");
         assert!(!git.command_lines().join("\n").contains("merge --ff-only"), "nothing merged");
     }
 
@@ -552,7 +587,7 @@ mod tests {
     fn a_branch_already_at_the_head_is_up_to_date_whatever_the_tree() {
         let git =
             current_feature().with_ancestor("fresh^{commit}", "feature").with_status(" M f.txt\n");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         assert!(!git.command_lines().join("\n").contains("merge --ff-only"));
     }
 
@@ -564,7 +599,7 @@ mod tests {
     fn an_ignored_file_the_head_tracks_blocks_a_reset_and_a_fast_forward() {
         for (git, force) in [(diverged_feature(), true), (current_feature(), false)] {
             let git = git.with_in_the_way(&["config/local.toml"]);
-            let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", force)
+            let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", force, AGAIN)
                 .unwrap_err();
             assert_eq!(e.exit_code(), 2, "{e}");
             assert!(e.to_string().contains("config/local.toml"), "{e}");
@@ -573,7 +608,7 @@ mod tests {
         }
         // With nothing in the way, `-f` moves the branch onto the head.
         let git = diverged_feature();
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
             lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
@@ -587,16 +622,49 @@ mod tests {
     #[test]
     fn untracked_files_block_a_reset_but_not_a_fast_forward() {
         let git = current_feature().with_status("?? scratch.txt\n");
-        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false).unwrap();
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         assert!(
             git.command_lines()
                 .join("\n")
                 .contains("merge --ff-only --no-overwrite-ignore fresh^{commit}")
         );
         let git = diverged_feature().with_status("?? scratch.txt\n");
-        let e =
-            update_branch(&git, "origin", &pr("feature", None, 0), "feature", true).unwrap_err();
+        let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN)
+            .unwrap_err();
         assert!(e.to_string().contains("untracked files"), "{e}");
         assert!(!git.command_lines().join("\n").contains("-B feature"), "nothing reset");
+    }
+
+    /// Bug this prevents: `-f` refusing an untracked file, or moving the branch with
+    /// `checkout -B`, when the branch only lags the pull request's head: that is a fast-forward,
+    /// which leaves untracked files alone, `-f` or not.
+    #[test]
+    fn force_fast_forwards_a_branch_that_only_lags() {
+        let git = current_feature().with_status("?? scratch.txt\n");
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(!lines.contains("-B feature"), "{lines}");
+    }
+
+    /// Bug this prevents: a refusal's "run it again" dropping the `-b`, `--detach` or `-f` the
+    /// command was typed with, so the retry checked out another branch, or refused again.
+    #[test]
+    fn the_retry_carries_the_flags_typed() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |argv: &[&str]| <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
+        let host = gitea_core::config::HostKey::parse("h").unwrap();
+        let slug = RepoSlug::new("o", "r");
+        let said = |argv: &[&str]| retry(&parse(argv), 5, &host, &slug).to_string();
+        assert_eq!(said(&["x", "5"]), "gea pr checkout 5 --host h -R o/r");
+        assert_eq!(
+            said(&["x", "5", "-b", "my work", "-f"]),
+            "gea pr checkout 5 --host h -R o/r -b 'my work' -f"
+        );
+        assert_eq!(said(&["x", "5", "--detach"]), "gea pr checkout 5 --host h -R o/r --detach");
     }
 }
