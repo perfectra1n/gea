@@ -135,14 +135,36 @@ pub struct TokenArgs {
 ///
 /// A runner's name is whatever it registered with, digits included, so bare digits are read
 /// both ways and refused when they name two runners; `id:12` and `name:12` say which is meant.
+/// Only bare ASCII digits are digits: `+7` is a name, and `007` is matched as a name as typed,
+/// never as `7`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerRef {
     /// `id:12`: only the id.
     Id(i64),
     /// `name:12`, or anything that is not all digits: only the name.
     Name(String),
-    /// `12`: the runner with that id or the one with that name, refused when they differ.
-    Digits(i64),
+    /// `12`: the runner with that id or the one named `typed`, refused when they differ.
+    Digits { id: i64, typed: String },
+    /// `admin runner delete 12`: the runner with that id, read alone; the one named `typed`
+    /// only when no runner has the id. The id meaning that command has always had, kept cheap.
+    IdFirst { id: i64, typed: String },
+}
+
+impl RunnerRef {
+    /// [`RunnerRef::IdFirst`] for bare digits spelled as the id they parse to (`12`, not `012`),
+    /// which cannot be meant as anything else as plausibly; anything else unchanged.
+    pub(crate) fn id_first(self) -> Self {
+        match self {
+            Self::Digits { id, typed } if typed == id.to_string() => Self::IdFirst { id, typed },
+            other => other,
+        }
+    }
+}
+
+/// Bare ASCII digits, as an id: `None` for anything else (`+7`, ` 7`, `٧`), or digits too long
+/// for one.
+fn bare_digits(s: &str) -> Option<i64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
 }
 
 impl FromStr for RunnerRef {
@@ -153,7 +175,7 @@ impl FromStr for RunnerRef {
             return Err(Refusal::new("the runner is empty; pass its id or its name"));
         }
         if let Some(id) = s.strip_prefix("id:") {
-            return id.parse::<i64>().map(Self::Id).map_err(|_| {
+            return bare_digits(id).map(Self::Id).ok_or_else(|| {
                 Refusal::new(format!(
                     "{id:?} is not a runner id; id: takes the number `gea runner list` shows"
                 ))
@@ -165,7 +187,10 @@ impl FromStr for RunnerRef {
             }
             return Ok(Self::Name(name.to_owned()));
         }
-        Ok(s.parse::<i64>().map_or_else(|_| Self::Name(s.to_owned()), Self::Digits))
+        Ok(match bare_digits(s) {
+            Some(id) => Self::Digits { id, typed: s.to_owned() },
+            None => Self::Name(s.to_owned()),
+        })
     }
 }
 
@@ -173,7 +198,7 @@ impl fmt::Display for RunnerRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Id(id) => write!(f, "id:{id}"),
-            Self::Digits(n) => write!(f, "{n}"),
+            Self::Digits { typed, .. } | Self::IdFirst { typed, .. } => f.write_str(typed),
             Self::Name(name) => f.write_str(name),
         }
     }
@@ -314,22 +339,38 @@ impl Runners<'_> {
     }
 
     /// The runner `r` names: by id, read directly; by name, the one runner of the scope that
-    /// has it; by digits, whichever of the two exists, refused when both do and differ.
+    /// has it; by digits, whichever of the two exists, refused when both do and differ (the id
+    /// alone when the name check cannot be made, with a warning).
     pub(crate) async fn resolve(&self, r: &RunnerRef) -> Result<ActionRunner> {
         match r {
             RunnerRef::Id(id) => self.get(*id).await,
             RunnerRef::Name(name) => self.named(&self.all().await?, name),
-            RunnerRef::Digits(n) => {
-                let (by_id, all) = futures::join!(self.get(*n), self.all());
-                let all = all?;
-                let name = n.to_string();
+            RunnerRef::Digits { id, typed } => {
+                let (by_id, all) = futures::join!(self.get(*id), self.all());
+                let (all, by_id) = match (all, by_id) {
+                    (Ok(all), by_id) => (all, by_id),
+                    // The id answered but the name check could not be made: the id is what the
+                    // digits most plainly say, so it is used, and the skipped check said.
+                    (Err(e), Ok(runner)) => {
+                        support::warn(&format!(
+                            "warning: could not list the runners of {} to check whether {} is                              also a runner's name ({e}); using runner {} by its id",
+                            self.scope,
+                            defang_line(typed),
+                            runner.id
+                        ));
+                        return Ok(runner);
+                    }
+                    (Err(e), Err(by_id)) if missing(&by_id) => return Err(e),
+                    (Err(_), Err(by_id)) => return Err(by_id),
+                };
                 let named: Vec<String> =
-                    all.iter().filter(|r| r.name == name).map(|r| r.id.to_string()).collect();
+                    all.iter().filter(|r| r.name == *typed).map(|r| r.id.to_string()).collect();
                 match by_id {
-                    Ok(runner) if named.iter().all(|id| *id == runner.id.to_string()) => Ok(runner),
+                    Ok(runner) if named.iter().all(|n| *n == runner.id.to_string()) => Ok(runner),
                     Ok(runner) => Err(usage(format!(
-                        "{n} is both the id of runner {} ({}) and the name of runner {} in {}; \
-                         pass `id:{n}` or `name:{n}` to say which",
+                        "{} is both the id of runner {} ({}) and the name of runner {} in {}; \
+                         pass `id:{typed}` or `name:{typed}` to say which",
+                        defang_line(typed),
                         runner.id,
                         defang_line(&runner.name),
                         named.join(", "),
@@ -337,10 +378,15 @@ impl Runners<'_> {
                     ))),
                     // The scope's listing answered, so a 404 here is the runner, even where the
                     // classifier cannot tell it from a missing repository.
-                    Err(e) if missing(&e) && !named.is_empty() => self.named(&all, &name),
+                    Err(e) if missing(&e) && !named.is_empty() => self.named(&all, typed),
                     Err(e) => Err(e),
                 }
             }
+            RunnerRef::IdFirst { id, typed } => match self.get(*id).await {
+                Ok(runner) => Ok(runner),
+                Err(e) if missing(&e) => self.named(&self.all().await?, typed),
+                Err(e) => Err(e),
+            },
         }
     }
 

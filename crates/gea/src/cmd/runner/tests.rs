@@ -125,7 +125,14 @@ fn run_runners_and_admin_runner_list_print_what_runner_list_prints() {
 
 #[test]
 fn a_runner_reference_is_an_id_or_a_name() {
-    assert_eq!("12".parse::<RunnerRef>().unwrap(), RunnerRef::Digits(12));
+    let digits = |id, typed: &str| RunnerRef::Digits { id, typed: typed.to_owned() };
+    assert_eq!("12".parse::<RunnerRef>().unwrap(), digits(12, "12"));
+    // Bug this prevents: `007` and `+7` read as the number 7, so either reached runner 7 when
+    // a runner named `007` was meant. Only bare digits are digits, kept as typed.
+    assert_eq!("007".parse::<RunnerRef>().unwrap(), digits(7, "007"));
+    assert_eq!("007".parse::<RunnerRef>().unwrap().to_string(), "007");
+    assert_eq!("+7".parse::<RunnerRef>().unwrap(), RunnerRef::Name("+7".into()));
+    assert!("id:+7".parse::<RunnerRef>().is_err());
     assert_eq!("id:12".parse::<RunnerRef>().unwrap(), RunnerRef::Id(12));
     assert_eq!("name:12".parse::<RunnerRef>().unwrap(), RunnerRef::Name("12".into()));
     assert_eq!("ci-box".parse::<RunnerRef>().unwrap(), RunnerRef::Name("ci-box".into()));
@@ -227,4 +234,76 @@ fn every_page_of_runners_is_read() {
             .iter()
             .all(|p| p.ends_with("limit=50"))
     );
+}
+
+/// Runner 7 is `r7`; runner 8 is named `007`.
+fn padded_name() -> Arc<FakeTransport> {
+    let base = "/api/v1/repos/o/r/actions/runners";
+    let fake = on(
+        t::transport(),
+        "GET",
+        base,
+        Canned::json(
+            200,
+            r#"{"total_count":2,"runners":[{"id":7,"name":"r7"},{"id":8,"name":"007"}]}"#,
+        ),
+    );
+    Arc::new(on(fake, "GET", &format!("{base}/7"), Canned::json(200, r#"{"id":7,"name":"r7"}"#)))
+}
+
+/// Bug this prevents: `runner delete 007` meaning runner 7 when a runner is named `007`. The
+/// typed text is matched as a name, and a name and an id that both match are refused.
+#[test]
+fn digits_with_leading_zeros_are_matched_as_typed() {
+    let (result, _) = t::run_captured(
+        &["runner", "view", "007", "--json", "id", "-R", "o/r"],
+        padded_name(),
+        t::checkout,
+    );
+    let msg = result.unwrap_err().to_string();
+    assert!(msg.contains("runner 7") && msg.contains("runner 8"), "{msg}");
+    assert!(msg.contains("id:007") && msg.contains("name:007"), "{msg}");
+
+    let (result, out) = t::run_captured(
+        &["runner", "view", "07", "--json", "id", "-R", "o/r"],
+        padded_name(),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(out.trim(), r#"{"id":7}"#);
+}
+
+/// Bug this prevents: a runner its id names, refused because the listing that checks the
+/// digits are not also a name failed (a permission or a server error): the id is used, with
+/// a warning that the name check was skipped.
+#[test]
+fn a_failed_name_check_falls_back_to_the_id() {
+    let base = "/api/v1/repos/o/r/actions/runners";
+    let fake = on(t::transport(), "GET", base, Canned::json(403, r#"{"message":"forbidden"}"#));
+    let fake = Arc::new(on(
+        fake,
+        "GET",
+        &format!("{base}/7"),
+        Canned::json(200, r#"{"id":7,"name":"r7"}"#),
+    ));
+    let (result, out) =
+        t::run_captured(&["runner", "view", "7", "--json", "id", "-R", "o/r"], fake, t::checkout);
+    result.unwrap();
+    assert_eq!(out.trim(), r#"{"id":7}"#);
+}
+
+/// `admin runner delete <id>` keeps its id meaning cheaply: one read of the runner by id, no
+/// walk of every runner on the instance, when the id answers.
+#[test]
+fn admin_runner_delete_by_id_reads_no_listing() {
+    let fake = every_scope();
+    let (result, _) = t::run_captured(
+        &["admin", "runner", "delete", "1", "--yes"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    let listed = t::calls(&fake, "GET", "/api/v1/admin/actions/runners");
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(t::calls(&fake, "DELETE", "/api/v1/admin/actions/runners/1").len(), 1);
 }

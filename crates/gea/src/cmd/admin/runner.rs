@@ -83,7 +83,10 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             };
             runner::list(&runners, &term, emit, globals, &all).await
         }
-        Cmd::Delete(a) => runner::delete(&runners, &term, std::slice::from_ref(&a.id), a.yes).await,
+        Cmd::Delete(a) => {
+            let target = a.id.clone().id_first();
+            runner::delete(&runners, &term, std::slice::from_ref(&target), a.yes).await
+        }
     }
 }
 
