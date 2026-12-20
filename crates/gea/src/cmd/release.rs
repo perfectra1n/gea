@@ -714,12 +714,17 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                     // A dry run withheld the release DELETE; the tag DELETE belongs in the same
                     // preview, so it is asked for too (and withheld) before the run moves on.
                     // For a draft that is only when its tag exists, which the GET (a read, sent
-                    // even in a dry run) decides as it does for the real run.
-                    if gitea_core::dry_run::withheld(&e)
-                        && let Ok(true) = tag_to_clean(api, &repo, &release, a.cleanup_tag).await
-                    {
-                        let tag = &release.tag_name;
-                        let _ = api.repo().delete_tag(&repo.owner, &repo.name, tag).await;
+                    // even in a dry run) decides as it does for the real run. A GET that fails is
+                    // the answer: the real run would leave the tag behind and fail.
+                    if gitea_core::dry_run::withheld(&e) {
+                        match tag_to_clean(api, &repo, &release, a.cleanup_tag).await {
+                            Ok(true) => {
+                                let tag = &release.tag_name;
+                                let _ = api.repo().delete_tag(&repo.owner, &repo.name, tag).await;
+                            }
+                            Ok(false) => {}
+                            Err(check) => return Err(check),
+                        }
                     }
                     return Err(e);
                 }
@@ -2596,6 +2601,17 @@ mod tests {
         let (result, _, previewed) = delete_a_draft(missing, true).await;
         assert!(gitea_core::dry_run::withheld(&result.unwrap_err()));
         assert_eq!(previewed.len(), 1, "{previewed:?}");
+    }
+
+    /// Bug this prevents: a dry run reading a failed tag GET as "no tag", so its preview showed
+    /// no tag DELETE and exit 0 while the real run would leave the tag behind and fail. The
+    /// GET's error is the dry run's answer.
+    #[tokio::test]
+    async fn a_dry_run_whose_tag_check_fails_says_so() {
+        let failing = Canned::json(500, r#"{"message":"boom"}"#);
+        let (result, _, _) = delete_a_draft(failing, true).await;
+        let e = result.unwrap_err();
+        assert!(!gitea_core::dry_run::withheld(&e), "the failed check was hidden: {e}");
     }
 
     /// Bug this prevents: a 404 for a *published* release's tag (whose tag must exist: a route
