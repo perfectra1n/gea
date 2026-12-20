@@ -109,10 +109,35 @@ pub enum Presented {
     Nothing,
     /// A token, an OAuth session or an SSH signature: a `401` rejects it.
     Token,
-    /// A login and password (HTTP Basic): a `401` that is Gitea's refusal (a JSON message, no
-    /// challenge) is the login and password not accepted, never a token's rejection, whose
-    /// advice (make a new token) is no way out. Another, a proxy's, is read as for a token.
-    Password,
+    /// A login and password (HTTP Basic), with a two-factor code when `with_otp`. Gitea's
+    /// refusals of a password are told apart, each its own reason; a `401` that is otherwise
+    /// Gitea's (a JSON message, no challenge) is the login and password not accepted, never a
+    /// token's rejection, whose advice (make a new token) is no way out. Another, a proxy's, is
+    /// read as for a token.
+    Password { with_otp: bool },
+}
+
+/// Gitea's refusal of a password (`services/auth/basic.go`), told apart by its message: a
+/// security key enrolled, two-factor codes locked, or the code refused. A code refused when
+/// none was sent is the code being asked for ([`ErrorKind::TwoFactorRequired`]).
+fn password_refusal(status: u16, body: &[u8], with_otp: bool, host: &str) -> Option<ErrorKind> {
+    if !matches!(status, 400 | 401 | 403) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let reason = if text.contains("not allowed while webauthn enrolled") {
+        super::BasicRefusal::WebAuthnEnrolled
+    } else if text.contains("too many failed otp attempts") {
+        super::BasicRefusal::TooManyOtpAttempts
+    } else if text.contains("invalid provided otp") {
+        if !with_otp {
+            return Some(ErrorKind::TwoFactorRequired { host: host.to_owned() });
+        }
+        super::BasicRefusal::InvalidOtp
+    } else {
+        return None;
+    };
+    Some(ErrorKind::BasicAuthRefused { host: host.to_owned(), reason })
 }
 
 /// Everything classification needs that is not in the response itself.
@@ -359,6 +384,13 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
     let msg = sb.best_message();
     let path = api_path(&ctx.path);
 
+    // A password's refusals, whatever the status Gitea gave them, come before the rest.
+    if let Presented::Password { with_otp } = ctx.presented
+        && let Some(kind) = password_refusal(status, body, with_otp, &ctx.host)
+    {
+        return kind;
+    }
+
     match status {
         // 400: the server could not make sense of the request. Reported as `Validation`
         // because that is the shape of the remedy — fix a value and try again — even though the
@@ -380,11 +412,11 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
                 && !sb.is_html
                 && !headers.contains_key(http::header::WWW_AUTHENTICATE);
             match ctx.presented {
-                Presented::Password if gitea_refused => ErrorKind::BasicAuthRefused {
+                Presented::Password { .. } if gitea_refused => ErrorKind::BasicAuthRefused {
                     host: ctx.host.clone(),
                     reason: super::BasicRefusal::WrongPassword,
                 },
-                Presented::Token | Presented::Password => ErrorKind::TokenRejected {
+                Presented::Token | Presented::Password { .. } => ErrorKind::TokenRejected {
                     host: ctx.host.clone(),
                     login: ctx.login.clone(),
                     settings_url: ctx.settings_url.clone(),
@@ -1054,7 +1086,7 @@ mod tests {
             ErrorKind::NotAuthenticated { .. }
         ));
         // A password refused is the login and password, never a token to remake.
-        c.presented = Presented::Password;
+        c.presented = Presented::Password { with_otp: false };
         assert!(matches!(
             classify(401, &json(), br#"{"message":"unauthorized"}"#, &c),
             ErrorKind::BasicAuthRefused { reason: super::super::BasicRefusal::WrongPassword, .. }
@@ -1076,6 +1108,39 @@ mod tests {
             classify(401, &json(), br#"{"message":"Two-factor authentication required"}"#, &c),
             ErrorKind::TwoFactorRequired { .. }
         ));
+    }
+
+    /// Bug this prevents: a route of a password client other than minting reading Gitea's
+    /// refusals of the password (a security key enrolled, a code refused) as a wrong password
+    /// or a rejected token, or a code asked for, with none sent, as a code refused.
+    #[test]
+    fn a_password_refusal_is_told_apart_on_any_route() {
+        use super::super::BasicRefusal;
+        let mut c = ctx();
+        let reason = |status, message: &str, c: &ClassifyCtx| {
+            let body = format!(r#"{{"message":"{message}"}}"#);
+            classify(status, &json(), body.as_bytes(), c)
+        };
+        c.presented = Presented::Password { with_otp: false };
+        let webauthn = "basic authorization is not allowed while WebAuthn enrolled";
+        for status in [401, 403] {
+            assert!(matches!(
+                reason(status, webauthn, &c),
+                ErrorKind::BasicAuthRefused { reason: BasicRefusal::WebAuthnEnrolled, .. }
+            ));
+        }
+        assert!(matches!(
+            reason(401, "invalid provided OTP", &c),
+            ErrorKind::TwoFactorRequired { .. }
+        ));
+        c.presented = Presented::Password { with_otp: true };
+        assert!(matches!(
+            reason(401, "invalid provided OTP", &c),
+            ErrorKind::BasicAuthRefused { reason: BasicRefusal::InvalidOtp, .. }
+        ));
+        // A token is never read as a password refused.
+        c.presented = Presented::Token;
+        assert!(matches!(reason(401, webauthn, &c), ErrorKind::TokenRejected { .. }));
     }
 
     /// A 2FA prompt reported as a rejected token sends the user to regenerate a credential that

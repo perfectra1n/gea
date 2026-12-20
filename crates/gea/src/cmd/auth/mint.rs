@@ -8,7 +8,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use gitea_core::error::{BasicRefusal, Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::{Auth, Client, Connection, Credentials, Request, RetryPolicy};
 use gitea_core::types::{Access, Scope};
 use gitea_model::{AccessToken, CreateAccessTokenOption};
@@ -236,47 +236,13 @@ async fn basic_json<T: serde::de::DeserializeOwned>(
             support::usage(format!("the server's reply to {what} did not decode: {e}"))
         });
     }
-    // Gitea answers a password sent with no code, for an account with two factors, "invalid
-    // provided OTP": with none sent, that is the code being asked for, not a code refused.
-    // Only the API's own answer says so: not a page a redirect led to, nor a write's result.
-    let own = resp.hop.is_none() && resp.redirected_write.is_none();
-    match refusal(resp.status, &String::from_utf8_lossy(&resp.body)).filter(|_| own) {
-        Some(BasicRefusal::InvalidOtp) if !client.sends_otp() => {
-            return Err(Error::new(ErrorKind::TwoFactorRequired {
-                host: client.host().to_owned(),
-            }));
-        }
-        Some(reason) => {
-            return Err(Error::new(ErrorKind::BasicAuthRefused {
-                host: client.host().to_owned(),
-                reason,
-            }));
-        }
-        None => {}
-    }
-    // A plain 401 is classified as a wrong login or password: the client presents one.
+    // The classifier reads Gitea's refusals of the password (a security key enrolled, codes
+    // locked, a code refused or asked for, a wrong login or password) as for every route of a
+    // password client; a redirect's or a redirected write's answer is never taken for them.
     Err(client
         .classify_raw(&req, &resp)
         .await
         .unwrap_or_else(|| support::usage(format!("{what} failed with HTTP {}", resp.status))))
-}
-
-/// Which password refusal a reply is, from the message Gitea sends
-/// (`services/auth/basic.go`).
-fn refusal(status: u16, body: &str) -> Option<BasicRefusal> {
-    if !matches!(status, 400 | 401 | 403) {
-        return None;
-    }
-    let text = body.to_ascii_lowercase();
-    if text.contains("not allowed while webauthn enrolled") {
-        Some(BasicRefusal::WebAuthnEnrolled)
-    } else if text.contains("too many failed otp attempts") {
-        Some(BasicRefusal::TooManyOtpAttempts)
-    } else if text.contains("invalid provided otp") {
-        Some(BasicRefusal::InvalidOtp)
-    } else {
-        None
-    }
 }
 
 /// Whether the server refused because it wants HTTP Basic rather than a token.
@@ -306,6 +272,8 @@ mod tests {
 
     use gitea_core::http::FakeTransport;
     use gitea_core::http::transport::Canned;
+
+    use gitea_core::error::BasicRefusal;
 
     use super::*;
 
@@ -449,6 +417,34 @@ mod tests {
                 other => panic!("{other:?}"),
             }
             assert_eq!(e.exit_code(), 4);
+        }
+    }
+
+    /// Bug this prevents: `user token list` on an account with a security key, or with a wrong
+    /// two-factor code, reported as a rejected token or a wrong password, where minting says
+    /// which refusal it is. Every route of the password client reads Gitea's refusals alike.
+    #[tokio::test]
+    async fn user_token_list_tells_the_password_refusals_apart() {
+        use futures::TryStreamExt;
+        for (otp, message, want) in [
+            (
+                None,
+                "basic authorization is not allowed while WebAuthn enrolled",
+                BasicRefusal::WebAuthnEnrolled,
+            ),
+            (Some("123456"), "invalid provided OTP", BasicRefusal::InvalidOtp),
+        ] {
+            let body = format!(r#"{{"message":"{message}"}}"#);
+            let t = Arc::new(FakeTransport::new().fallback(Canned::json(401, body)));
+            let api = gitea_client::Api::new(client(t, otp));
+            let q = gitea_client::query::UserGetTokensQuery::default();
+            let e = api.user().get_tokens("ada", &q).try_collect::<Vec<_>>().await.unwrap_err();
+            match e.kind() {
+                ErrorKind::BasicAuthRefused { reason, .. } => {
+                    assert_eq!(reason, &want, "{message}")
+                }
+                other => panic!("{message}: {other:?}"),
+            }
         }
     }
 

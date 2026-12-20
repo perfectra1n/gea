@@ -114,16 +114,6 @@ impl Auth {
         !self.is_none()
     }
 
-    /// What this sends, as a `401` to it is read.
-    pub fn presented(&self) -> crate::error::classify::Presented {
-        use crate::error::classify::Presented;
-        match self {
-            Auth::None => Presented::Nothing,
-            Auth::Token(_) | Auth::Bearer(_) | Auth::Signed(_) => Presented::Token,
-            Auth::Basic { .. } => Presented::Password,
-        }
-    }
-
     /// The secret material, for the token-leak test and for [`super::redact::text`]. Callers
     /// outside those two uses should not need this.
     pub fn secret(&self) -> Option<&str> {
@@ -202,6 +192,16 @@ impl From<Auth> for Credentials {
 }
 
 impl Credentials {
+    /// What a request with these credentials presents, as a refusal of it is read.
+    pub fn presented(&self) -> crate::error::classify::Presented {
+        use crate::error::classify::Presented;
+        match &self.auth {
+            Auth::None => Presented::Nothing,
+            Auth::Token(_) | Auth::Bearer(_) | Auth::Signed(_) => Presented::Token,
+            Auth::Basic { .. } => Presented::Password { with_otp: self.otp.is_some() },
+        }
+    }
+
     pub fn new(auth: Auth) -> Self {
         auth.into()
     }
