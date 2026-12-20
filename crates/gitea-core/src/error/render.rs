@@ -2066,6 +2066,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::SetAgain { key, host }, .. } => a
             .todo(Line::text("set it again, if you want it:"))
             .todo(Line::text("").and_cmd(command(&format!("config set {key} VALUE"), Some(host), None))),
+        Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
+            .todo(Line::text("set the certificate first, then its key, if you want them:"))
+            .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
+            .todo(Line::step(2, command("config set client_key FILE", Some(host), None))),
+        Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
+            "nothing to set again: {header} cannot be configured, and the next save leaves it out."
+        ))),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
             .todo(Line::text("").and_cmd(
@@ -4130,6 +4137,8 @@ mod tests {
             SaveAsHttps { .. } => "SaveAsHttps",
             SetOrDropHeader { .. } => "SetOrDropHeader",
             SetAgain { .. } => "SetAgain",
+            SetCertFirst { .. } => "SetCertFirst",
+            NotConfigurable { .. } => "NotConfigurable",
         }
     }
 
@@ -4163,6 +4172,8 @@ mod tests {
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
             SetAgain { key: crate::config::InstanceKey::CaFile, host: "git.example.org".into() },
+            SetCertFirst { host: "git.example.org".into() },
+            NotConfigurable { header: "authorization".into() },
             SavedAs { host: "git.example.org".into() },
             SetOrDropHeader {
                 var: "PROXY_TOKEN".into(),
@@ -4178,7 +4189,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 13, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -4405,9 +4416,13 @@ mod tests {
             // user's own command with --limit.
             // And several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
+            // And a header dropped on load that cannot be configured: there is nothing to run,
+            // which is what its remedy says.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. } | ErrorKind::TargetsFailed { retry: None, .. }
+                ErrorKind::DryRunWithheld { .. }
+                    | ErrorKind::TargetsFailed { retry: None, .. }
+                    | ErrorKind::Warning { fix: WarningFix::NotConfigurable { .. }, .. }
             ) || (ctx.path.is_none()
                 && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
@@ -4567,6 +4582,17 @@ mod tests {
             },
             "  export PROXY_TOKEN before running gea, or stop sending the header:\n  \
              gea config set headers x-proxy: --host git.example.org",
+        );
+        ends(
+            WarningFix::SetCertFirst { host: "git.example.org".into() },
+            "  set the certificate first, then its key, if you want them:\n  \
+             1. gea config set client_cert FILE --host git.example.org\n  \
+             2. gea config set client_key FILE --host git.example.org",
+        );
+        ends(
+            WarningFix::NotConfigurable { header: "authorization".into() },
+            "  nothing to set again: authorization cannot be configured, and the next save\n  \
+             leaves it out.",
         );
     }
 

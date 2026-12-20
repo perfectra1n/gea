@@ -546,6 +546,12 @@ pub enum WarningFix {
     /// An instance setting `hosts.toml` holds in a form gea cannot use was dropped on load: set
     /// `key` again for `host` if it is wanted.
     SetAgain { key: crate::config::InstanceKey, host: String },
+    /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
+    /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
+    SetCertFirst { host: String },
+    /// A header no request may carry (gea sets it itself, or it is no header name) was dropped
+    /// on load. There is nothing to set again: it cannot be configured.
+    NotConfigurable { header: String },
 }
 
 /// A single field-level complaint from a 422 response.

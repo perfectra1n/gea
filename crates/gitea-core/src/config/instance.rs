@@ -141,40 +141,41 @@ impl InstanceSettings {
 /// hand-edited value cannot lock the user out of every command (`gea config unset` included).
 ///
 /// `insecure` is a bool, or the strings `"true"`/`"false"`; a path is an absolute one; a
-/// `client_key` has its `client_cert`; `headers` is a table of strings a request can carry. Anything else is
-/// removed, with a warning naming the setting and how to set it again; the next save then leaves
-/// it out.
+/// `client_key` has its `client_cert`; `headers` is a table of strings a request can carry.
+/// Anything else is removed, with a warning naming the setting and the way back: set it again,
+/// set the certificate first, or nothing for a header that cannot be configured. The next save
+/// then leaves it out.
 pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
     let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return };
     for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
         let name = host.get("name").and_then(toml::Value::as_str).unwrap_or("?").to_owned();
-        let mut drop = |table: &mut toml::Table, key: &str, k: InstanceKey, reason: &str| {
+        let again = |k: InstanceKey| WarningFix::SetAgain { key: k, host: name.clone() };
+        let mut drop = |table: &mut toml::Table, key: &str, k: InstanceKey, reason: &str, fix| {
             table.remove(key);
             warnings.push(ErrorKind::Warning {
                 problem: format!(
                     "the {k} setting for {name} in hosts.toml is ignored, and dropped on the \
                      next save: {reason}"
                 ),
-                fix: WarningFix::SetAgain { key: k, host: name.clone() },
+                fix,
             });
         };
+        let insecure = InstanceKey::Insecure;
+        let neither = "it is neither true nor false";
         match host.get("insecure").cloned() {
             None | Some(toml::Value::Boolean(_)) => {}
             Some(toml::Value::String(s)) => match s.trim().parse::<Insecure>() {
                 Ok(i) => {
                     host.insert("insecure".to_owned(), toml::Value::Boolean(bool::from(i)));
                 }
-                Err(_) => {
-                    drop(host, "insecure", InstanceKey::Insecure, "it is neither true nor false")
-                }
+                Err(_) => drop(host, "insecure", insecure, neither, again(insecure)),
             },
-            Some(_) => {
-                drop(host, "insecure", InstanceKey::Insecure, "it is neither true nor false")
-            }
+            Some(_) => drop(host, "insecure", insecure, neither, again(insecure)),
         }
         // `config set` stores a path absolute; a relative one, hand-written, would be read
         // against wherever gea runs, and by git against the checkout: two different files.
-        let mut pair_broken = false;
+        // Each goes alone: a bad key leaves the certificate waiting for one, as `config set
+        // client_cert` does, and a bad certificate leaves its key alone, dropped below.
         for k in [InstanceKey::CaFile, InstanceKey::ClientCert, InstanceKey::ClientKey] {
             let why = match host.get(k.as_str()).map(toml::Value::as_str) {
                 None => continue,
@@ -182,22 +183,7 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
                 Some(Some(_)) => "it is not an absolute path",
                 Some(None) => "it is not a file path",
             };
-            drop(host, k.as_str(), k, why);
-            pair_broken |= matches!(k, InstanceKey::ClientCert | InstanceKey::ClientKey);
-        }
-        // A certificate without its key, or a key without its certificate, is no identity: the
-        // pair goes together, so the connection is built without one rather than refused.
-        if pair_broken {
-            for k in [InstanceKey::ClientCert, InstanceKey::ClientKey] {
-                if host.contains_key(k.as_str()) {
-                    drop(
-                        host,
-                        k.as_str(),
-                        k,
-                        "the other half of the client certificate was dropped",
-                    );
-                }
-            }
+            drop(host, k.as_str(), k, why, again(k));
         }
         // A key with no certificate is no identity, and fails every request to the host;
         // without it the host is reached with no client certificate. A certificate without a
@@ -205,42 +191,68 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
         // and the connection names the key it waits for.
         let key = InstanceKey::ClientKey;
         if host.contains_key(key.as_str()) && !host.contains_key(InstanceKey::ClientCert.as_str()) {
-            drop(host, key.as_str(), key, "it is set without client_cert");
+            let fix = WarningFix::SetCertFirst { host: name.clone() };
+            drop(host, key.as_str(), key, "it is set without client_cert", fix);
         }
         let ssh_host = InstanceKey::SshHost;
         if host
             .get(ssh_host.as_str())
             .is_some_and(|v| v.as_str().is_none_or(|s| s.parse::<SshHost>().is_err()))
         {
-            drop(host, ssh_host.as_str(), ssh_host, "it is not a host[:port]");
+            drop(host, ssh_host.as_str(), ssh_host, "it is not a host[:port]", again(ssh_host));
         }
+        let headers_key = InstanceKey::Headers;
         match host.get_mut("headers") {
             None => {}
             Some(toml::Value::Table(headers)) => {
-                let bad: Vec<(String, String)> = headers
+                let bad: Vec<(String, HeaderProblem)> = headers
                     .iter()
                     .filter_map(|(n, v)| header_problem(n, v).map(|why| (n.clone(), why)))
                     .collect();
-                for (header, why) in bad {
-                    drop(headers, &header, InstanceKey::Headers, &format!("header {header} {why}"));
+                for (header, problem) in bad {
+                    let (why, fix) = match problem {
+                        HeaderProblem::NotText => ("is not text".to_owned(), again(headers_key)),
+                        HeaderProblem::Value => (
+                            "has a value no request can carry (a control character)".to_owned(),
+                            again(headers_key),
+                        ),
+                        HeaderProblem::Name(why) => (
+                            format!("cannot be sent: {why}"),
+                            WarningFix::NotConfigurable { header: header.clone() },
+                        ),
+                    };
+                    drop(headers, &header, headers_key, &format!("header {header} {why}"), fix);
                 }
             }
-            Some(_) => drop(host, "headers", InstanceKey::Headers, "it is not a table of headers"),
+            Some(_) => {
+                let why = "it is not a table of headers";
+                drop(host, "headers", headers_key, why, again(headers_key));
+            }
         }
     }
+}
+
+/// Why a stored header cannot be sent, as [`repair`] says it and offers a way back.
+enum HeaderProblem {
+    /// Not a string: set it again as one.
+    NotText,
+    /// Its name is no header name, or one gea sets itself (why): it cannot be configured.
+    Name(String),
+    /// A literal value a request cannot carry: set it again with one it can.
+    Value,
 }
 
 /// Why a stored header cannot be sent, or `None` when it can: its name as [`HeaderKey::check`]
 /// reads it, and a literal value as a request carries it. A `$NAME` value is read each run, and
 /// checked then.
-fn header_problem(name: &str, value: &toml::Value) -> Option<String> {
-    let Some(text) = value.as_str() else { return Some("is not text".to_owned()) };
+fn header_problem(name: &str, value: &toml::Value) -> Option<HeaderProblem> {
+    let Some(text) = value.as_str() else { return Some(HeaderProblem::NotText) };
     if let Err(e) = HeaderKey(name.trim().to_ascii_lowercase()).check() {
-        return Some(format!("cannot be sent: {}", crate::error::render::headline(e.kind())));
+        return Some(HeaderProblem::Name(crate::error::render::headline(e.kind())));
     }
     match HeaderValueSpec::parse(text) {
         HeaderValueSpec::Literal(v) if http::HeaderValue::from_str(&v).is_err() => {
-            Some("has a value no request can carry (a control character)".to_owned())
+            Some(HeaderProblem::Value)
         }
         HeaderValueSpec::Literal(_) | HeaderValueSpec::Env(_) => None,
     }

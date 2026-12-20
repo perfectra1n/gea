@@ -2470,17 +2470,28 @@ kind = "pat"
 
     /// Bug this prevents: a hand edit that leaves a client key with no certificate, or a header
     /// no request can carry, loading fine and then failing every command that reaches the host.
-    /// Each is dropped on load with a warning that says how to set it again, and the host's
+    /// Each is dropped on load with a warning whose fix is the way back (set it again, set the
+    /// certificate first, or nothing for a header that cannot be configured), and the host's
     /// connection then builds.
     #[test]
     fn a_lone_client_key_and_a_bad_header_are_dropped_on_load() {
         let dir = tempfile::tempdir().unwrap();
         let key = HostKey::parse("git.example.org").unwrap();
-        let dropped = |h: &Hosts| -> Vec<InstanceKey> {
+        // Each dropped setting's fix, by name: set it again, set the certificate first, or none
+        // to set, for a header that cannot be configured.
+        let dropped = |h: &Hosts| -> Vec<String> {
             h.warnings()
                 .iter()
                 .filter_map(|w| match w {
-                    ErrorKind::Warning { fix: WarningFix::SetAgain { key, .. }, .. } => Some(*key),
+                    ErrorKind::Warning { fix: WarningFix::SetAgain { key, .. }, .. } => {
+                        Some(format!("again {key}"))
+                    }
+                    ErrorKind::Warning { fix: WarningFix::SetCertFirst { .. }, .. } => {
+                        Some("cert first".to_owned())
+                    }
+                    ErrorKind::Warning { fix: WarningFix::NotConfigurable { header }, .. } => {
+                        Some(format!("not configurable {header}"))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -2499,11 +2510,24 @@ kind = "pat"
                 &format!("credential_store = \"file\"\n{extra}"),
             )
         };
-        // A key with no certificate.
+        // A key with no certificate: the way back is the certificate first.
         let h = load_text(&dir, &with("client_key = \"/k/me.key\"\n"));
         assert!(h.get(&key).unwrap().settings.client_key.is_none());
-        assert_eq!(dropped(&h), [InstanceKey::ClientKey]);
+        assert_eq!(dropped(&h), ["cert first"]);
         builds(&h).unwrap();
+        // A bad key goes alone; the certificate stays, waiting for a key as `config set` leaves
+        // it. A bad certificate takes the key it belonged to with it.
+        let cert = tls_fixtures().join("client.pem");
+        let cert = cert.to_str().unwrap();
+        let h =
+            load_text(&dir, &with(&format!("client_cert = {cert:?}\nclient_key = \"me.key\"\n")));
+        let settings = &h.get(&key).unwrap().settings;
+        assert!(settings.client_cert.is_some() && settings.client_key.is_none(), "{settings:?}");
+        assert_eq!(dropped(&h), ["again client_key"]);
+        let h = load_text(&dir, &with("client_cert = \"me.pem\"\nclient_key = \"/k/me.key\"\n"));
+        let settings = &h.get(&key).unwrap().settings;
+        assert!(settings.client_cert.is_none() && settings.client_key.is_none(), "{settings:?}");
+        assert_eq!(dropped(&h), ["again client_cert", "cert first"]);
         // A certificate alone stays, as `config set client_cert` leaves it until the key is
         // set, whether or not its file holds the key.
         let both = dir.path().join("both.pem");
@@ -2522,7 +2546,11 @@ kind = "pat"
         let kept: Vec<String> =
             h.get(&key).unwrap().settings.headers.iter().map(|(k, _)| k.to_string()).collect();
         assert_eq!(kept, ["x-env", "x-good"]);
-        assert_eq!(dropped(&h), [InstanceKey::Headers; 3]);
+        // A name that cannot be configured has nothing to set again; a bad value can be.
+        assert_eq!(
+            dropped(&h),
+            ["not configurable authorization", "not configurable x ok", "again headers"]
+        );
         builds(&h).unwrap();
     }
 
