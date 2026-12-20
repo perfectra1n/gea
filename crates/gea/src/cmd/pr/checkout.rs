@@ -184,7 +184,7 @@ fn update_branch(
         if !git.tracked_clean()? {
             return Err(usage(format!(
                 "{branch} is checked out and has uncommitted changes; commit or stash them, then \
-                 run `gea pr checkout {index}` again to fast-forward it"
+                 run this checkout again to fast-forward it to #{index}"
             )));
         }
         if common::in_the_way(git.merge_ff_only(&head), "fast-forward")? {
