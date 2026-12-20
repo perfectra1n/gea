@@ -12,7 +12,7 @@ Use `gea pr`, `gea issue`, and `gea repo` for common tasks. For other API operat
 curl -fsSL https://raw.githubusercontent.com/perfectra1n/gea/main/install.sh | sh
 ```
 
-Installs to `~/.local/bin` (never needs `sudo`), verifies the published SHA-256, and installs shell completions. It probes your system to choose between the glibc and the statically linked musl build, so older distributions get a binary that actually runs. Set `GEA_INSTALL_DIR` to install elsewhere, or `GEA_VERSION` to pin a release.
+Installs to `~/.local/bin` (never needs `sudo`), verifies the published SHA-256, and installs shell completions (`gea completion --help`: they call `gea` back on each TAB, so issue numbers, labels, branches and other values complete from your instance; `gea config set api_completion disabled` turns that off). It probes your system to choose between the glibc and the statically linked musl build, so older distributions get a binary that actually runs. Set `GEA_INSTALL_DIR` to install elsewhere, or `GEA_VERSION` to pin a release.
 
 ### Windows
 

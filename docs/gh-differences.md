@@ -31,6 +31,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `issue list --kind`, `--no-assignee`; `issue timeline` | not in `gh` | added | Gitea lists pull requests through the issue route; see 19 below |
 | `issue attachment`, `pr attachment` | not in `gh` | added | Gitea stores files on issues and comments; see 21 below |
 | `doctor` | not in `gh` | added; exits 1 when a check fails, `--json` or not | One command that says what is wrong with this setup; see 24 below |
+| completion of values | flags and some values, through cobra | every value gea can name, from the configuration and the instance; `--static` for a script that never runs gea | One table keyed on argument types; see 25 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -312,3 +313,11 @@ Gitea stores files on issues, pull requests and comments; GitHub has no API for 
 It checks only the host a command here would use, chosen as every command chooses it (`--host`, `GEA_HOST`, `-R`, the checkout's remote, `hosts.toml`); `gea auth status` checks every saved login. It writes nothing: an OAuth session is reported, never renewed, `hosts.toml` is not rewritten, and nothing is asked. `gt`'s doctor also looks for a newer release; `gea doctor` contacts nothing but the host, and `gea upgrade --check` answers that.
 
 The report is a list of checks (`name`, `status`, `detail`, `fix`), so `--json`, `--csv`, `--jq` and `--template` work on it as on any list. It exits 1 when a check failed, with `--json` too, as `gea pr checks` does; `gea auth status --json` exits 0 instead because it copies `gh auth status`, and `gh` has no doctor to copy.
+
+## 25. Shell completion asks gea, and the instance
+
+`gh completion` prints a script that calls back into `gh` (cobra's `__complete`), and a few commands complete values. `gea completion` does the same with clap's engine, and completes values everywhere it can tell what an argument names: commands and flags, `gea raw` operations and their flags (built for the one group on the line), hosts, logins and aliases from the configuration, git remotes and branches, `--json`/`--csv` field names, and from the selected instance issue and pull request numbers, labels, milestones, branches, tags, releases, workflows, runs, secrets, variables, boards, users, organizations and teams. An argument is recognised by its type or its name, so new commands are covered without a list to keep.
+
+Instance lookups use the host a command on that line would use, and only one `hosts.toml` saves (or the environment names, as in CI) with a saved credential; a half-typed `--host` or `-R host/…` is never contacted. Each lookup is one page of at most 50, takes at most a second and a half, writes nothing (no token is renewed, nothing is cached), and prints nothing: a failure is simply no candidates. `gea config set api_completion disabled` turns lookups off, globally or with `--host` for one instance.
+
+bash, PowerShell and elvish insert a candidate as it is, so one their script cannot quote (a label with a space) is left out there; zsh and fish quote what they insert and get it. `gea completion <shell> --static` prints the self-contained script clap generates instead, for a shell that should never run gea while completing: it covers commands, flags and `gea raw` group names only. Every script ends with a `# gea <version> … completion` comment, which `gea doctor` uses to spot one an older gea left behind.
