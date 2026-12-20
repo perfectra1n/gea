@@ -1372,7 +1372,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     ))
                     .todo(
                         Line::text("2. or trust it for this instance only: ")
-                            .and_cmd(format!("gea config set ca_file /path/to/ca.pem --host {host}"))
+                            .and_cmd(here(ctx, Some(host), "config set ca_file /path/to/ca.pem", None))
                             .hang(3),
                     )
                     .todo(Line::note(
@@ -1421,7 +1421,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 TlsProblem::ClientCertificateRequired => a
                     .todo(Line::text("the server asks for a client certificate, and none is set."))
                     .todo(
-                        Line::step(1, format!("gea config set client_cert /path/to/cert.pem --host {host}"))
+                        Line::step(1, here(ctx, Some(host), "config set client_cert /path/to/cert.pem", None))
                             .hang(3),
                     )
                     .todo(Line::note(
@@ -1841,10 +1841,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
-            .todo(Line::text("").and_cmd(format!(
-                "gea config set headers {} --host {}",
-                crate::dry_run::shell_word(&format!("{header}:")),
-                crate::dry_run::shell_word(host)
+            .todo(Line::text("").and_cmd(command(
+                &format!("config set headers {}", crate::dry_run::shell_word(&format!("{header}:"))),
+                Some(host),
+                None,
             ))),
 
         InsecureRedirectRefused { from, to } => a
@@ -1915,8 +1915,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("host", host.to_string())
             .fact("risk", "anything on the network path can read your token")
             .todo(Line::text("trust the instance's CA certificate instead, then turn the setting off:"))
-            .todo(Line::step(1, format!("gea config set ca_file /path/to/ca.pem --host {host}")))
-            .todo(Line::step(2, format!("gea config unset insecure --host {host}"))),
+            .todo(Line::step(1, command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None)))
+            .todo(Line::step(2, command("config unset insecure", Some(host.as_str()), None))),
 
         ConnectionSetting { host, key, path, reason } => {
             let a = a.fact("host", host).fact("setting", key.as_str());
@@ -1926,7 +1926,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             };
             a.fact("reason", reason)
                 .todo(Line::text("fix the file, or remove the setting:"))
-                .todo(Line::step(1, format!("gea config unset {key} --host {host}")))
+                .todo(Line::step(1, command(&format!("config unset {key}"), Some(host), None)))
         }
 
         TlsVerificationDisabled { source: InsecureSource::Flag } => a

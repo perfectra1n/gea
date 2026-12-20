@@ -882,8 +882,12 @@ impl Hosts {
             InstanceKey::ClientKey => {
                 let Some(cert) = settings.client_cert.clone() else {
                     return Err(usage(format!(
-                        "client_key needs client_cert: set it first with gea config set \
-                         client_cert /path/to/cert.pem --host {key}"
+                        "client_key needs client_cert: set it first with {}",
+                        crate::error::render::command(
+                            "config set client_cert /path/to/cert.pem",
+                            Some(key.as_str()),
+                            None
+                        )
                     )));
                 };
                 let path = pem()?;

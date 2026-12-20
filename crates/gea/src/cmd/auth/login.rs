@@ -151,8 +151,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             &term,
             &format!(
                 "note: certificate checks were skipped for this login only; to keep skipping \
-                 them for this host: gea config set insecure true --host {key} (better: \
-                 --ca-file with the instance's CA)"
+                 them for this host: {} (better: --ca-file with the instance's CA)",
+                gitea_core::error::render::command(
+                    "config set insecure true",
+                    Some(key.as_str()),
+                    None
+                )
             ),
         );
     }
