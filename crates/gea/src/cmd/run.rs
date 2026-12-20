@@ -69,6 +69,7 @@ use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::http::{Request, encode};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::{ActionRunner, ActionWorkflowJob, ActionWorkflowRun};
@@ -968,19 +969,26 @@ async fn artifacts(
 ) -> Result<()> {
     let here = here(rt, globals)?;
     let slug = &here.slug;
-    let limit = support::Window::new(None, globals).cap();
-    let mut items: Vec<gitea_model::ActionArtifact> = match &args.run {
+    let (owner, name) = (encode::seg(&slug.owner)?, encode::seg(&slug.name)?);
+    let route = match &args.run {
         Some(r) => {
             let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
-            let q = query::GetArtifactsOfRunQuery { name: args.name.clone() };
-            api.run().artifacts(&slug.owner, &slug.name, int(run.id.get())?, &q).await?.artifacts
+            let path = format!("/repos/{owner}/{name}/actions/runs/{}/artifacts", run.id.get());
+            query::GetArtifactsOfRunQuery { name: args.name.clone() }
+                .apply(Request::get(path).scope("read:repository"))
         }
         None => {
-            let q = query::GetArtifactsQuery { name: args.name.clone() };
-            api.artifact().list(&slug.owner, &slug.name, &q).await?.artifacts
+            let path = format!("/repos/{owner}/{name}/actions/artifacts");
+            query::GetArtifactsQuery { name: args.name.clone() }
+                .apply(Request::get(path).scope("read:repository"))
         }
     };
-    items.truncate(limit);
+    let (items, _) = support::pages(globals, async |page, size| {
+        let response: gitea_model::ActionArtifactsResponse =
+            api.client().json(paged(route.clone(), page, size)).await?;
+        Ok((response.artifacts, Some(response.total_count)))
+    })
+    .await?;
 
     emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("artifacts"), |t| {
         t.headers(["ID", "NAME", "SIZE", "RUN", "EXPIRED", "AGE"]);
@@ -1006,29 +1014,10 @@ async fn runners(
     api: &Api,
     args: &RunnersArgs,
 ) -> Result<()> {
-    let limit = support::Window::new(None, globals).cap();
     let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
         slug(rt, globals).cloned()
     })?;
-    let mut items: Vec<ActionRunner> = match &scope {
-        OwnerScope::Global => {
-            let q = query::GetAdminRunnersQuery::default();
-            api.admin().get_admin_runners(&q).await?.runners
-        }
-        OwnerScope::Me => {
-            let q = query::GetUserRunnersQuery::default();
-            api.user().get_user_runners(&q).await?.runners
-        }
-        OwnerScope::Org(org) => {
-            let q = query::GetOrgRunnersQuery::default();
-            api.org().get_org_runners(org, &q).await?.runners
-        }
-        OwnerScope::Repo(slug) => {
-            let q = query::GetRepoRunnersQuery::default();
-            api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?.runners
-        }
-    };
-    items.truncate(limit);
+    let (items, _) = list_runners(api, globals, &scope, None, |_| true).await?;
 
     let drawn = *emit.term();
     emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("runners"), |t| {
@@ -1054,6 +1043,56 @@ async fn runners(
         );
     }
     Ok(())
+}
+
+/// The runners `scope` can use, walked page by page under `-L`/`--paginate`, keeping those
+/// `keep` accepts before the window is cut; `disabled` is the route's own filter. Answers the
+/// runners and the size of the whole (unfiltered) collection.
+pub(crate) async fn list_runners(
+    api: &Api,
+    globals: &GlobalOpts,
+    scope: &OwnerScope,
+    disabled: Option<bool>,
+    keep: impl Fn(&ActionRunner) -> bool,
+) -> Result<(Vec<ActionRunner>, Option<i64>)> {
+    let route = match scope {
+        OwnerScope::Global => query::GetAdminRunnersQuery { disabled }
+            .apply(Request::get("/admin/actions/runners").scope("read:admin")),
+        OwnerScope::Me => query::GetUserRunnersQuery { disabled }
+            .apply(Request::get("/user/actions/runners").scope("read:user")),
+        OwnerScope::Org(org) => query::GetOrgRunnersQuery { disabled }.apply(
+            Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)?))
+                .scope("read:organization"),
+        ),
+        OwnerScope::Repo(slug) => {
+            let path = format!(
+                "/repos/{}/{}/actions/runners",
+                encode::seg(&slug.owner)?,
+                encode::seg(&slug.name)?
+            );
+            query::GetRepoRunnersQuery { disabled }
+                .apply(Request::get(path).scope("read:repository"))
+        }
+    };
+    support::pages_where(
+        globals,
+        async |page, size| {
+            let response: gitea_model::ActionRunnersResponse =
+                api.client().json(paged(route.clone(), page, size)).await?;
+            Ok((response.runners, Some(response.total_count)))
+        },
+        keep,
+    )
+    .await
+}
+
+/// Page `page` of `size` items of an Actions route that wraps its pages in `{total_count,
+/// <items>}` and whose API description declares no `page` or `limit` (the runner and artifact
+/// lists). Gitea reads both there as on every list, but the generated operation has no way to
+/// send them, so the request is built here: the route's path and token scope, its filters through
+/// the generated query struct, and the page on top.
+fn paged(route: Request, page: i32, size: i32) -> Request {
+    route.query("page", page).query("limit", size)
 }
 
 /// A runner's label names. Gitea sends them as objects (`{id, name, type}`), but only the name is
@@ -2296,6 +2335,44 @@ mod output_contract {
             &["run", "watch", "7", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `run artifacts` and `run runners` making one request and cutting its
+    /// answer, so `--paginate` and a `--limit` past Gitea's first page showed that page alone.
+    #[test]
+    fn artifacts_and_runners_walk_every_page() {
+        fn two_pages(
+            key: &'static str,
+        ) -> impl Fn(&gitea_core::http::transport::RecordedCall) -> Canned {
+            move |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let items = match page {
+                    1 => r#"{"id":1,"name":"a"},{"id":2,"name":"b"}"#,
+                    2 => r#"{"id":3,"name":"c"},{"id":4,"name":"d"}"#,
+                    _ => "",
+                };
+                Canned::json(200, format!(r#"{{"total_count":4,"{key}":[{items}]}}"#))
+            }
+        }
+        for (argv, path, key) in [
+            (&["run", "artifacts"][..], "/api/v1/repos/o/r/actions/artifacts", "artifacts"),
+            (&["run", "runners"][..], "/api/v1/repos/o/r/actions/runners", "runners"),
+        ] {
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages(key)));
+            let mut all = argv.to_vec();
+            all.extend(["--paginate", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&all, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{all:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n4\n", "{all:?}");
+            assert_eq!(t::page_requests(&fake, path), ["page=1 limit=50", "page=2 limit=50"]);
+
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages(key)));
+            let mut three = argv.to_vec();
+            three.extend(["--limit", "3", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&three, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{three:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n", "{three:?}");
+        }
     }
 
     /// Bug this prevents: `run logs 7 --jq .` downloading every job's log and only then refusing a

@@ -242,7 +242,19 @@ pub const PAGE_SIZE: i32 = gitea_core::capabilities::DEFAULT_MAX_RESPONSE_ITEMS 
 /// route reported.
 pub async fn pages<T>(
     globals: &GlobalOpts,
+    fetch: impl AsyncFnMut(i32, i32) -> Result<(Vec<T>, Option<i64>)>,
+) -> Result<(Vec<T>, Option<i64>)> {
+    pages_where(globals, fetch, |_| true).await
+}
+
+/// [`pages`], keeping only the items `keep` accepts: for a filter the route cannot apply itself
+/// (a runner's status). The window is cut from the items kept, so `-L 2` shows two that match
+/// however many others come first, and the walk reads on until it has them or the collection
+/// ends. The size returned is the route's, of the unfiltered collection.
+pub async fn pages_where<T>(
+    globals: &GlobalOpts,
     mut fetch: impl AsyncFnMut(i32, i32) -> Result<(Vec<T>, Option<i64>)>,
+    keep: impl Fn(&T) -> bool,
 ) -> Result<(Vec<T>, Option<i64>)> {
     let window = Window::new(None, globals);
     let reach = window.reach();
@@ -256,7 +268,7 @@ pub async fn pages<T>(
             Ok((got, reported.unwrap_or(i64::MAX)))
         },
         |got| {
-            items.extend(got);
+            items.extend(got.into_iter().filter(|item| keep(item)));
             if items.len() >= reach { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         },
     )
