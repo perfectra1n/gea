@@ -29,11 +29,45 @@ const AT_REFUSED: &str =
     "an `@` in an address can hide a username or token; write a literal @ in a path as %40";
 
 /// Whether a remote address may carry a credential, for a warning before it is stored: any
-/// unencoded `@` (wherever it stands, an ssh `git@host:o/r` included), or a userinfo the URL
-/// standard reads, whatever else is wrong with the address. A warning that may be needless
-/// beats one that is missing.
+/// unencoded `@`, wherever it stands, or a userinfo the URL standard reads, whatever else is
+/// wrong with the address. A warning that may be needless beats one that is missing. The one
+/// exception is how ssh names its user, a login with no secret in it: `git@host:o/r` and
+/// `ssh://git@host/o/r` ([`ssh_login_only`]).
 pub fn may_carry_credentials(address: &str) -> bool {
-    address.contains('@') || TypedUrl::parse(address).is_ok_and(|typed| typed.has_credentials())
+    let address = address.trim();
+    let flagged = address.contains('@')
+        || TypedUrl::parse(address).is_ok_and(|typed| typed.has_credentials());
+    flagged && !ssh_login_only(address)
+}
+
+/// Whether `address` is an ssh address whose only `@` ends a bare login name: scp's
+/// `user@host:path`, or `ssh://user@host/…` with no password. The login holds no `:`, `/` or
+/// other `@`, so nothing in it can be a password or the end of one.
+fn ssh_login_only(address: &str) -> bool {
+    if address.matches('@').count() != 1 {
+        return false;
+    }
+    let login = |user: &str| {
+        !user.is_empty()
+            && user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    match address.split_once("://") {
+        Some((scheme, rest)) => {
+            scheme.eq_ignore_ascii_case("ssh")
+                && TypedUrl::parse(address).is_ok()
+                && rest.split_once('@').is_some_and(|(user, after)| {
+                    login(user) && !after.is_empty() && !after.starts_with(['/', ':'])
+                })
+        }
+        // scp's form: `user@host:path`, the host free of `/` (a `/` before the `:` makes it a
+        // local path to git, and then the `@` is anyone's guess).
+        None => address.split_once('@').is_some_and(|(user, after)| {
+            login(user)
+                && after.split_once(':').is_some_and(|(host, path)| {
+                    !host.is_empty() && !host.contains('/') && !path.is_empty()
+                })
+        }),
+    }
 }
 
 /// An address for a server-side import: `http`, `https` or `git`, a host, and no credentials,
@@ -299,8 +333,14 @@ mod tests {
             "https://me:pw@h:port/o/r",
             "https://me:p w@h/o/r",
             "https://me:p\\w@h/o/r",
-            "git@codeberg.org:me/proj.git",
             "https://u:1234/56/78@h/o/r",
+            // ssh with a password, or an `@` besides the login's.
+            "git:pw@codeberg.org:me/proj.git",
+            "ssh://git:pw@h/o/r",
+            "git@h:o/r@x",
+            "ssh://git@h/o/r@x",
+            "a/b@h:o/r",
+            "https://git@h/o/r",
             "https://abc/def/ghi@h/o/r",
             "https://h/team/lib@v2.git",
         ] {
@@ -310,6 +350,11 @@ mod tests {
             "https://github.com/me/proj.git",
             "https://github.com/me/proj:x.git",
             "https://h/team/lib%40v2.git",
+            // A login name alone is how ssh names its user: no secret in it.
+            "git@codeberg.org:me/proj.git",
+            "ssh://git@h/o/r",
+            "ssh://git@h:2222/o/r.git",
+            "SSH://git@h/o/r",
         ] {
             assert!(!may_carry_credentials(quiet), "{quiet}");
         }
