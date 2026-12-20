@@ -494,7 +494,7 @@ async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> bool {
 /// change it, and says so ("Cannot publicize another member"); a current one also lets an owner
 /// of the organization or a site administrator.
 ///
-/// `reach` is how the command the hint names reaches this instance.
+/// `reach` is how the command the hint names, for someone else to run, reaches this instance.
 fn who_can_change(
     e: gitea_core::Error,
     reach: support::Reach<'_>,
@@ -511,7 +511,7 @@ fn who_can_change(
         {
             let hint = format!(
                 "only {who} can {verb} their own membership on this Gitea; ask them to run `{}`",
-                reach.command(&format!("org member {verb}")).operand(org),
+                reach.for_another(&format!("org member {verb}")).operand(org),
                 who = defang_line(user),
             );
             e.with_hint(hint)
@@ -519,7 +519,7 @@ fn who_can_change(
         gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
             "only {who}, an owner of {org_shown} or a site administrator can {verb} {who}'s \
              membership; ask one of them to run `{}`",
-            reach.command(&format!("org member {verb}")).operand(org).operand(user),
+            reach.for_another(&format!("org member {verb}")).operand(org).operand(user),
             org_shown = defang_line(org),
             who = defang_line(user),
         )),

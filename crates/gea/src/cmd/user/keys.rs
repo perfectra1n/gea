@@ -193,8 +193,17 @@ fn find<'a, T>(
             hits.iter().map(|k| id_of(k).to_string()).collect::<Vec<_>>().join(", "),
             keys.noun.keys,
         )),
-        (None, miss @ Miss::None { .. }) => {
-            miss.into_error(keys.noun, &key.0, &"your account", "", |k| id_of(k).to_string())
+        // The titles are the server's text, chosen by whoever added the key: defanged before
+        // the refusal lists them.
+        (None, Miss::None { known }) => {
+            let shown: Vec<String> = known.into_iter().map(defang_line).collect();
+            Miss::<T>::None { known: shown.iter().map(String::as_str).collect() }.into_error(
+                keys.noun,
+                &key.0,
+                &"your account",
+                "",
+                |k| id_of(k).to_string(),
+            )
         }
     })
 }
@@ -452,6 +461,19 @@ mod tests {
             t::run_captured(&["user", "ssh-key", "view", "nope"], Arc::clone(&fake), t::checkout);
         let e = result.unwrap_err();
         assert!(e.to_string().contains("desk, laptop"), "{e}");
+    }
+
+    /// A refusal listing your key titles defangs them: a title is free text, and an escape
+    /// sequence in it must not reach the terminal.
+    #[test]
+    fn a_missing_key_lists_the_titles_defanged() {
+        let keys =
+            r#"[{"id":9,"title":"desk\u001b[2J","key":"ssh-ed25519 AAAA","fingerprint":"f"}]"#;
+        let fake = Arc::new(t::on(t::transport(), "GET", "/api/v1/user/keys", t::one_page(keys)));
+        let (result, _) = t::run_captured(&["user", "ssh-key", "view", "nope"], fake, t::checkout);
+        let e = result.unwrap_err().to_string();
+        assert!(!e.contains('\u{1b}'), "{e:?}");
+        assert!(e.contains("it has: desk"), "{e}");
     }
 
     /// The body Gitea's handler reads, which the specification does not declare.

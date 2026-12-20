@@ -241,6 +241,17 @@ impl<'a> Reach<'a> {
     /// `gea <words>` reaching the same instance as the same user. `words` are the verb, pasted
     /// as given; data goes in through the returned [`Command`].
     pub fn command(&self, words: &str) -> Command {
+        self.build(words, Who::Caller)
+    }
+
+    /// `gea <words>` for someone else to run: the same instance, but none of this command's
+    /// identity flags, since `--login` names one of the caller's saved accounts and `--sudo`
+    /// would act as whoever the caller named, not as the one asked to run it.
+    pub fn for_another(&self, words: &str) -> Command {
+        self.build(words, Who::Another)
+    }
+
+    fn build(&self, words: &str, who: Who) -> Command {
         let g = self.globals;
         let host = crate::session::instance()
             .or_else(|| g.host.clone().or_else(|| g.repo.as_ref()?.host.clone()));
@@ -249,13 +260,22 @@ impl<'a> Reach<'a> {
             Some(h) => cmd.with_host(h),
             None => cmd,
         };
-        [("--login", &g.login), ("--sudo", &g.sudo)].into_iter().fold(cmd, |cmd, (flag, value)| {
-            match value {
-                Some(v) => cmd.flag_value(flag, v),
-                None => cmd,
-            }
+        let identity = match who {
+            Who::Caller => [("--login", &g.login), ("--sudo", &g.sudo)],
+            Who::Another => [("--login", &None), ("--sudo", &None)],
+        };
+        identity.into_iter().fold(cmd, |cmd, (flag, value)| match value {
+            Some(v) => cmd.flag_value(flag, v),
+            None => cmd,
         })
     }
+}
+
+/// Who a printed command is for: the one who ran this command, or someone the hint asks.
+#[derive(Debug, Clone, Copy)]
+enum Who {
+    Caller,
+    Another,
 }
 
 #[cfg(test)]
@@ -272,6 +292,11 @@ mod tests {
         assert_eq!(
             Reach::of(&g).command("org view").operand("acme").to_string(),
             "gea org view acme --host staging.example --login ops --sudo 'bob smith'"
+        );
+        // A command for someone else to run keeps the instance and none of the identity.
+        assert_eq!(
+            Reach::of(&g).for_another("org list").to_string(),
+            "gea org list --host staging.example"
         );
 
         // A host named only by -R is carried as --host.
