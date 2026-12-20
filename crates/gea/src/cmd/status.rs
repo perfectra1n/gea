@@ -29,6 +29,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::ops::ControlFlow;
 
 use clap::Args as ClapArgs;
 use futures::TryStreamExt;
@@ -87,8 +88,8 @@ pub(crate) const FIELDS: &[FieldSpec] = &[
     },
 ];
 
-/// How many recent runs are read to find the failing ones: one page.
-const RECENT_RUNS: i32 = 50;
+/// How many recent runs are read to find the failing ones.
+const RECENT_RUNS: usize = 50;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
@@ -173,25 +174,6 @@ impl Dashboard {
             // Runs that could not be read are not "none failing": no all-clear for them.
             && self.failing_runs.as_ref().is_none_or(|f| f.readable && f.runs.is_empty())
     }
-
-    /// Drop everything from an excluded repository, in every section read.
-    fn exclude(&mut self, excluded: &[RepoSlug]) {
-        fn issue_from(i: &Issue) -> Option<&str> {
-            i.repository.as_ref().map(|r| r.full_name.as_str())
-        }
-        for section in [
-            &mut self.assigned_issues,
-            &mut self.assigned_pulls,
-            &mut self.review_requests,
-            &mut self.mentions,
-        ] {
-            section.retain(|i| !is_excluded(issue_from(i), excluded));
-        }
-        self.unread.retain(|t| {
-            !is_excluded(t.repository.as_ref().map(|r| r.full_name.as_str()), excluded)
-        });
-        // The failing runs are not here: an excluded repository's runs are never read (`run`).
-    }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -218,8 +200,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             );
         }
         let window = Window::new(None, globals);
-        let mut board = fetch(rt.term(), &api, window, org.as_deref(), here.as_ref()).await?;
-        board.exclude(&args.exclude);
+        let scope = Scope { org: org.as_deref(), excluded: &args.exclude };
+        let board = fetch(rt.term(), &api, window, scope, here.as_ref()).await?;
         show(emit, &board)
     })
 }
@@ -271,6 +253,30 @@ fn in_org(term: &Term, slug: &RepoSlug, org: Option<&str>) -> bool {
     }
 }
 
+/// Which items a dashboard keeps: `--org`'s, and none from an `-e` repository.
+#[derive(Debug, Clone, Copy)]
+struct Scope<'a> {
+    org: Option<&'a str>,
+    excluded: &'a [RepoSlug],
+}
+
+impl Scope<'_> {
+    /// Whether an item from the repository `full_name` is from an `-e` repository.
+    fn excludes(self, full_name: Option<&str>) -> bool {
+        is_excluded(full_name, self.excluded)
+    }
+
+    /// Whether the repository `full_name` belongs to `--org`; every one does without it. For the
+    /// inbox, whose route has no owner filter.
+    fn owns(self, full_name: Option<&str>) -> bool {
+        self.org.is_none_or(|org| {
+            full_name
+                .and_then(|name| name.split_once('/'))
+                .is_some_and(|(owner, _)| same_name_ci(owner, org))
+        })
+    }
+}
+
 /// Every section, concurrently.
 ///
 /// `try_join` rather than sequential `await`s: they are independent reads, and on a self-hosted
@@ -279,24 +285,28 @@ fn in_org(term: &Term, slug: &RepoSlug, org: Option<&str>) -> bool {
 /// Each section drains through the [`Window`] rather than one plain request, because Gitea
 /// silently clamps `limit` to `max_response_items` (50 by default): asking for `--limit 200` and
 /// stopping at the first short page is the data-loss bug `gitea_core::http::paginate` documents at
-/// length.
+/// length. What `-e` leaves out (and, for the inbox, what `--org` does) is filtered from the
+/// stream *before* the window, so a section still fills to `--limit` with what it keeps.
 async fn fetch(
     term: &Term,
     api: &Api,
     window: Window,
-    org: Option<&str>,
+    scope: Scope<'_>,
     here: Option<&RepoSlug>,
 ) -> Result<Dashboard> {
     let search = |kind: &str, q: query::IssueSearchIssuesQuery| {
         let q = query::IssueSearchIssuesQuery {
             state: Some(StateFilter::Open.as_query().to_owned()),
-            owner: org.map(str::to_owned),
+            owner: scope.org.map(str::to_owned),
             r#type: Some(kind.to_owned()),
             // The page size, not `--limit`: the window decides how many are kept.
             limit: Some(support::PAGE_SIZE),
             ..q
         };
-        window.drain(api.issue().search_issues(&q))
+        let kept = move |i: &Issue| {
+            std::future::ready(!scope.excludes(i.repository.as_ref().map(|r| r.full_name.as_str())))
+        };
+        window.drain(api.issue().search_issues(&q).try_filter(kept))
     };
     let assigned = || query::IssueSearchIssuesQuery { assigned: Some(true), ..Default::default() };
     let mentioned =
@@ -312,14 +322,15 @@ async fn fetch(
 
     // Unread only: with no `status-types` Gitea answers unread *and pinned*, and a pinned
     // thread is one you kept, not one waiting for you. The route has no owner filter, so
-    // `--org` is applied here, before the window, so the section still fills to `--limit`.
+    // `--org` is applied here too.
     let activity = query::NotifyGetListQuery {
         status_types: vec![ThreadState::Unread.as_str().to_owned()],
         ..Default::default()
     };
-    let unread = window.drain(
-        api.notify().get_list(&activity).try_filter(move |t| std::future::ready(owned_by(t, org))),
-    );
+    let unread = window.drain(api.notify().get_list(&activity).try_filter(move |t| {
+        let repo = t.repository.as_ref().map(|r| r.full_name.as_str());
+        std::future::ready(scope.owns(repo) && !scope.excludes(repo))
+    }));
     let (issues, pulls, requests, (mentioned_issues, mentioned_pulls), unread, failing_runs) = futures::try_join!(
         search("issues", assigned()),
         search("pulls", assigned()),
@@ -335,17 +346,6 @@ async fn fetch(
         mentions: merge_mentions(mentioned_issues, mentioned_pulls, window.cap()),
         unread,
         failing_runs,
-    })
-}
-
-/// Whether a thread's repository belongs to `org`; every thread does when there is no `--org`.
-fn owned_by(thread: &NotificationThread, org: Option<&str>) -> bool {
-    org.is_none_or(|org| {
-        thread
-            .repository
-            .as_ref()
-            .and_then(|r| r.full_name.split_once('/'))
-            .is_some_and(|(owner, _)| same_name_ci(owner, org))
     })
 }
 
@@ -369,13 +369,31 @@ fn merge_mentions(issues: Vec<Issue>, pulls: Vec<Issue>, cap: usize) -> Vec<Issu
 /// the token cannot see them (403), and a warning naming the error for anything else (a 500, a
 /// timeout).
 async fn failing_runs(term: &Term, api: &Api, slug: &RepoSlug, cap: usize) -> FailingRuns {
-    let q = query::GetWorkflowRunsQuery {
-        limit: Some(RECENT_RUNS),
-        page: Some(1),
-        ..Default::default()
-    };
-    let recent = match api.run().list(&slug.owner, &slug.name, &q).await {
-        Ok(response) => response.workflow_runs,
+    let mut recent: Vec<ActionWorkflowRun> = Vec::new();
+    // Walked page by page: an instance whose `max_response_items` is under 50 answers a page of
+    // 50 with fewer, without saying so.
+    let walked = support::envelope(
+        None,
+        async |page| {
+            let q = query::GetWorkflowRunsQuery {
+                limit: Some(support::PAGE_SIZE),
+                page: Some(page),
+                ..Default::default()
+            };
+            let response = api.run().list(&slug.owner, &slug.name, &q).await?;
+            Ok((response.workflow_runs, response.total_count))
+        },
+        |runs| {
+            recent.extend(runs);
+            match recent.len() >= RECENT_RUNS {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        },
+    )
+    .await;
+    match walked {
+        Ok(_) => recent.truncate(RECENT_RUNS),
         Err(e) if unreadable(&e) => {
             support::note(
                 term,
@@ -606,6 +624,13 @@ mod tests {
     /// A server answering each search from its own flags, so a section that asked the wrong
     /// question gets the wrong rows and the snapshot shows it.
     fn server(runs: Canned) -> FakeTransport {
+        server_with(move |_| runs.clone())
+    }
+
+    /// [`server`], with the runs route answered from the request.
+    fn server_with(
+        runs: impl Fn(&gitea_core::http::transport::RecordedCall) -> Canned + Send + Sync + 'static,
+    ) -> FakeTransport {
         let fake = t::on(
             t::transport(),
             "GET",
@@ -635,7 +660,7 @@ mod tests {
             t::one_page(&Value::Array(rows).to_string())
         });
         let fake = t::on(fake, "GET", "/api/v1/notifications", t::one_page(&format!("[{THREAD}]")));
-        t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs", runs)
+        t::on_fn(fake, "GET", "/api/v1/repos/o/r/actions/runs", runs)
     }
 
     fn runs_answer() -> Canned {
@@ -889,6 +914,68 @@ mod tests {
         assert!(board.get("failing_runs").is_none(), "{board}");
         // Not read and dropped: never read.
         assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/actions/runs").is_empty());
+    }
+
+    /// Bug this prevents: the excluded repository's items filling `--limit` and then being
+    /// dropped, so a section showed nothing though other repositories had items for it.
+    #[test]
+    fn exclusion_comes_before_the_limit() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        // Every search answers the excluded repository's item first.
+        let rows = json!([issue_json("o/r", 1, "excluded", ""), issue_json("x/y", 9, "kept", "")]);
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/issues/search", t::one_page(&rows.to_string()));
+        let threads = json!([
+            {"id": 1, "unread": true, "repository": {"id": 1, "full_name": "o/r"}},
+            {"id": 9, "unread": true, "repository": {"id": 2, "full_name": "x/y"}},
+        ]);
+        let fake = Arc::new(t::on(
+            fake,
+            "GET",
+            "/api/v1/notifications",
+            t::one_page(&threads.to_string()),
+        ));
+        let argv = ["status", "--jq", ".", "-e", "o/r", "--limit", "1", "--no-runs"];
+        let board = json_of(&argv, &fake, FakeGit::not_a_repo);
+        for key in ["assigned_issues", "assigned_pull_requests", "review_requests", "mentions"] {
+            let numbers: Vec<&Value> =
+                board[key].as_array().unwrap().iter().map(|i| &i["number"]).collect();
+            assert_eq!(numbers, [&json!(9)], "{key}: {board}");
+        }
+        assert_eq!(board["activity"][0]["id"], 9, "{board}");
+    }
+
+    /// Bug this prevents: the runs read as one page of 50, which an instance whose
+    /// `max_response_items` is smaller cuts short without saying so, hiding a failing workflow
+    /// whose latest run is further down.
+    #[test]
+    fn failing_runs_read_fifty_runs_whatever_the_page_size() {
+        // 60 runs, newest first, in pages of 20 whatever was asked for. Only `deep.yml`'s
+        // (the 45th) and `old.yml`'s (the 55th, past the 50 read) runs failed.
+        let all: Vec<Value> = (1..=60)
+            .rev()
+            .map(|id| match 61 - id {
+                45 => run_json(id, "deep.yml@refs/heads/main", "main", "failure"),
+                55 => run_json(id, "old.yml@refs/heads/main", "main", "failure"),
+                _ => run_json(id, "ci.yml@refs/heads/main", "main", "success"),
+            })
+            .collect();
+        let fake = Arc::new(server_with(move |c| {
+            let page: usize = c.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let rows: Vec<Value> = all.iter().skip((page - 1) * 20).take(20).cloned().collect();
+            Canned::json(200, json!({"total_count": 60, "workflow_runs": rows}).to_string())
+        }));
+        let board = json_of(&["status", "--json", "failing_runs"], &fake, t::checkout);
+        let paths: Vec<&Value> =
+            board["failing_runs"]["runs"].as_array().unwrap().iter().map(|r| &r["path"]).collect();
+        assert_eq!(paths, [&json!("deep.yml@refs/heads/main")], "{board}");
+        // Three pages hold the 50; the fourth is never read.
+        assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/o/r/actions/runs").len(), 3);
     }
 
     /// `--json` used to hand back the API's raw objects. Typed, every key a script could have
