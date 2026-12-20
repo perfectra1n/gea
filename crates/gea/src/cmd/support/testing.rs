@@ -382,3 +382,47 @@ pub mod example {
         super::api_at(super::EXAMPLE, fake)
     }
 }
+
+/// `line` split into words as a POSIX shell splits it, for the quoting [`shell_word`] writes:
+/// blanks separate words, and `'…'` holds anything but a `'`, which is spelled `'\''`.
+///
+/// [`shell_word`]: gitea_core::dry_run::shell_word
+pub fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    w.push(q);
+                }
+            }
+            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+            other => word.get_or_insert_with(String::new).push(other),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// A printed `gea …` command parsed back by the real command line, as if pasted into a shell:
+/// what it means, or clap's refusal.
+pub fn parse_back(printed: &str) -> Result<clap::ArgMatches, clap::Error> {
+    crate::cli::command().try_get_matches_from(shell_words(printed))
+}
+
+/// The values the argument `id` has on the leaf [`parse_back`] reached through `path`, as given;
+/// empty when it has none or there is no such leaf.
+pub fn leaf_values(matches: &clap::ArgMatches, path: &[&str], id: &str) -> Vec<String> {
+    path.iter()
+        .try_fold(matches, |m, name| m.subcommand_matches(name))
+        .and_then(|leaf| leaf.get_raw(id))
+        .map(|raw| raw.map(|v| v.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
+}
