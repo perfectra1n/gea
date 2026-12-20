@@ -85,9 +85,9 @@ pub(super) async fn download(
             api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
         let size = u64::try_from(artifact.size_in_bytes).ok();
         let bar = ProgressBar::new(&term, &defang_line(&artifact.name), size);
-        let spooled = download::spool(&mut body, &bar).await?;
-        bar.finish();
         let dir = args.dest.dir()?;
+        let spooled = download::spool(&mut body, &dir, &bar).await?;
+        bar.finish();
         let into = if one { dir } else { dir.join(base_name(&artifact.name)?) };
         let unpack = Unpack::plan(spooled, &into, &args.dest, &term)?;
         for path in unpack.files() {

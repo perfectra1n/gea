@@ -189,11 +189,14 @@ pub async fn write_stream(
     Ok(total)
 }
 
-/// A whole body spooled to an anonymous temporary file and rewound, for an archive that has to
-/// be read before it can be unpacked. Never held in memory: an artifact can be gigabytes, and a
-/// run can have several. The file is deleted when it is dropped.
-pub async fn spool(body: &mut ByteStream, bar: &ProgressBar) -> Result<std::fs::File> {
-    let mut file = tempfile::tempfile()?;
+/// A whole body spooled to an anonymous temporary file in `dir` and rewound, for an archive that
+/// has to be read before it can be unpacked. Never held in memory: an artifact can be gigabytes,
+/// and a run can have several. In `dir`, the directory it unpacks into, rather than the system's
+/// temporary directory, which may be a small RAM-backed file system when the destination has the
+/// room. The file is deleted when it is dropped.
+pub async fn spool(body: &mut ByteStream, dir: &Path, bar: &ProgressBar) -> Result<std::fs::File> {
+    let mut file = tempfile::tempfile_in(dir)
+        .map_err(|e| usage(format!("-D/--dir {}: {e}", dir.display())))?;
     let mut total = 0u64;
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;
@@ -544,5 +547,25 @@ pub(crate) mod tests {
             panic!("a file")
         };
         assert_eq!(path, tmp.path().join("authorized_keys"));
+    }
+
+    /// Bug this prevents: an artifact spooled to the system temporary directory, which may be a
+    /// small RAM-backed `/tmp` (or another file system) when the destination has the room. The
+    /// spool lives in the directory it unpacks into: one that does not exist cannot take it.
+    #[tokio::test]
+    async fn an_archive_spools_in_the_destination_directory() {
+        let body = || -> ByteStream {
+            Box::pin(futures::stream::iter([Ok(bytes::Bytes::from_static(b"zip bytes"))]))
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let bar = ProgressBar::new(&Term::piped(), "a", None);
+        let mut spooled = spool(&mut body(), tmp.path(), &bar).await.unwrap();
+        let mut back = String::new();
+        spooled.read_to_string(&mut back).unwrap();
+        assert_eq!(back, "zip bytes");
+        let gone = tmp.path().join("missing");
+        let err = spool(&mut body(), &gone, &bar).await.unwrap_err();
+        // The failure names the directory it was about, as `-D` names it.
+        assert!(err.to_string().contains(&format!("-D/--dir {}:", gone.display())), "{err}");
     }
 }
