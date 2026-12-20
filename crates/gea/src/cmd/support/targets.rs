@@ -72,7 +72,8 @@ impl<T> Plan<T> {
     ///
     /// Two raw targets that resolve to one thing (`key` gives what a resolved target *is*: an
     /// id, not the text typed) are acted on once, in first-seen order, with a note on stderr.
-    /// Acting twice would fail the second time on what the first already did.
+    /// Acting twice would fail the second time on what the first already did. A target typed
+    /// twice is checked once, and when that check fails it is one failure, counted once.
     pub async fn resolve<R: Display, K: PartialEq>(
         raw: &[R],
         resolve: impl AsyncFnMut(&R) -> Result<T>,
@@ -92,16 +93,25 @@ impl<T> Plan<T> {
         let single = raw.len() == 1;
         let mut targets: Vec<Target<T>> = Vec::with_capacity(raw.len());
         let mut failed: Vec<(String, StepFailure)> = Vec::new();
+        let merged = |first: &str, label: &str| {
+            format!("`{first}` and `{label}` name the same target; acting on it once")
+        };
         for (i, r) in raw.iter().enumerate() {
+            let label = r.to_string();
+            // Typed again: checked already, so it is not checked twice, and a failed one is
+            // listed and counted once.
+            if failed.iter().any(|(f, _)| *f == label) {
+                continue;
+            }
+            if let Some(first) = targets.iter().find(|t| t.label == label) {
+                report(&merged(&first.label, &label));
+                continue;
+            }
             match resolve(r).await {
                 Ok(value) => {
-                    let label = r.to_string();
                     let id = key(&value);
                     match targets.iter().find(|t| key(&t.value) == id) {
-                        Some(first) => report(&format!(
-                            "`{}` and `{label}` name the same target; acting on it once",
-                            first.label
-                        )),
+                        Some(first) => report(&merged(&first.label, &label)),
                         None => targets.push(Target { label, value }),
                     }
                 }
@@ -111,10 +121,10 @@ impl<T> Plan<T> {
                 // lists them now.
                 Err(e) if e.stops_a_batch() => {
                     let rest: Vec<String> = raw[i + 1..].iter().map(ToString::to_string).collect();
-                    say_stopped(report, &failed, &rest, &r.to_string());
+                    say_stopped(report, &failed, &rest, &label);
                     return Err(e);
                 }
-                Err(e) => failed.push((r.to_string(), StepFailure::from(&e))),
+                Err(e) => failed.push((label, StepFailure::from(&e))),
             }
         }
         if failed.is_empty() {
@@ -778,6 +788,28 @@ mod tests {
         .unwrap_err();
         let ErrorKind::TargetsFailed { total, .. } = e.kind() else { panic!("{e:?}") };
         assert_eq!(*total, 2, "{e}");
+    }
+
+    /// Bug this prevents: `issue delete 9 9` with 9 missing saying "2 of 2 targets failed" and
+    /// listing 9 twice, for one target. A failed check is counted and listed once per target as
+    /// typed, and a target typed again is not checked again.
+    #[tokio::test]
+    async fn a_target_typed_twice_that_fails_its_check_is_one_failure() {
+        let fake = forge(Some(2), None);
+        let api = testing::api(fake.clone());
+        let e = Plan::resolve_reporting(
+            &numbers(&[2, 2, 1]),
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |issue| issue.number,
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+        let ErrorKind::TargetsFailed { failed, total, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["2"]);
+        assert_eq!(*total, 2, "{e}");
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(testing::requests(&fake).len(), 2, "{:?}", testing::requests(&fake));
     }
 
     /// Bug this prevents: each failure while acting printed twice, once as it happened and again
