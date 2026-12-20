@@ -919,6 +919,7 @@ mod output_contract {
             &["issue", "create", "--web"],
             &["issue", "list", "--web", "-s", "closed"],
             &["pr", "list", "--web", "-s", "merged"],
+            &["pr", "create", "--web", "-B", "main", "-H", "feat/x"],
             &["pr", "create", "--web", "-B", "main", "-H", "feat/x", "--title", "t", "-b", "b"],
             &["repo", "view", "--web"],
             &["repo", "list", "acme", "--web"],

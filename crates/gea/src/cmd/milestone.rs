@@ -15,12 +15,16 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::Result;
 use gitea_model::{Issue, Milestone};
 
-use crate::args::{Deadline, OpenClosed, StateFilter, YesArg};
-use crate::cmd::issue::shared::{self, Cx, MilestonePatch};
+use gitea_core::types::ids::IssueIndex;
+
+use crate::args::{Deadline, IssueKind, OpenClosed, StateFilter, YesArg};
+use crate::cmd::issue::ops as issue_ops;
+use crate::cmd::issue::shared::{self, Cx, IssuePatch, MilestonePatch, Outcome};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::targets::Plan;
+use crate::cmd::support::value_file::{self, FileArg, Shape};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -38,7 +42,10 @@ Select milestones by title, not ID. Both open and closed milestones are searched
 
   gea milestone list -s all
   gea milestone create 1.0 -d 2026-12-31 --description 'first stable release'
-  gea milestone issues 1.0
+  gea milestone create 0.9 -s closed -F notes.md --update-existing
+  gea milestone view 1.0
+  gea milestone issues 1.0 --kind all
+  gea milestone issue add 1.0 12 13 14
   gea milestone close 1.0";
 
 #[derive(Debug, Subcommand)]
@@ -57,6 +64,44 @@ pub enum Cmd {
     Delete(DeleteArgs),
     /// List the issues in a milestone
     Issues(IssuesArgs),
+    /// Show one milestone: its state, due date and progress
+    View(ViewArgs),
+    /// Put issues or pull requests in a milestone, or take them out
+    #[command(subcommand)]
+    Issue(IssueCmd),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct ViewArgs {
+    #[command(flatten)]
+    pub target: TitleArgs,
+
+    /// Open the milestone in a browser
+    #[arg(short = 'w', long)]
+    pub web: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IssueCmd {
+    /// Put issues or pull requests in a milestone
+    Add(MembersArgs),
+    /// Take issues or pull requests out of a milestone
+    Remove(MembersArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct MembersArgs {
+    #[command(flatten)]
+    pub target: TitleArgs,
+
+    /// Issue or pull request numbers: 42 or '#42'. All are checked before any is changed
+    #[arg(
+        value_name = "NUMBER",
+        required = true,
+        num_args = 1..,
+        value_parser = crate::args::refusing::<IssueIndex>
+    )]
+    pub numbers: Vec<IssueIndex>,
 }
 
 /// A milestone, by title.
@@ -89,8 +134,25 @@ pub struct CreateArgs {
     pub deadline: Option<Deadline>,
 
     /// What the milestone is for
-    #[arg(long, value_name = "TEXT")]
+    #[arg(long, value_name = "TEXT", conflicts_with = "description_file")]
     pub description: Option<String>,
+
+    /// Read the description from a file; '-' reads stdin
+    #[arg(short = 'F', long, value_name = "FILE")]
+    pub description_file: Option<FileArg>,
+
+    /// Write the description in the editor, starting from what the flags gave
+    #[arg(short = 'e', long)]
+    pub editor: bool,
+
+    /// Create it open (the default) or already closed
+    #[arg(short = 's', long, value_enum, value_name = "STATE")]
+    pub state: Option<OpenClosed>,
+
+    /// When a milestone with exactly this title (case included) exists, update it with these
+    /// flags instead of refusing
+    #[arg(long)]
+    pub update_existing: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -133,6 +195,10 @@ pub struct IssuesArgs {
     #[arg(short = 's', long, value_enum, default_value_t = StateFilter::Open)]
     pub state: StateFilter,
 
+    /// Issues, pull requests, or both: a milestone holds either
+    #[arg(long, value_enum, default_value_t = IssueKind::Issues)]
+    pub kind: IssueKind,
+
     /// Maximum number of issues (also settable as --limit)
     #[arg(short = 'L', value_name = "N")]
     pub limit: Option<usize>,
@@ -142,8 +208,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `issues` answers with issues; everything else with milestones. The table has to be right
     // before the first request, because bare `--json` is answered without one.
     let table = match &args.command {
-        Cmd::Issues(_) => gitea_client::fields::FIELDS_ISSUE,
-        Cmd::List(_)
+        Cmd::Issues(_) | Cmd::Issue(_) => gitea_client::fields::FIELDS_ISSUE,
+        Cmd::View(_)
+        | Cmd::List(_)
         | Cmd::Create(_)
         | Cmd::Edit(_)
         | Cmd::Close(_)
@@ -165,6 +232,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Reopen(a) => set_state(cx, a, OpenClosed::Open).await,
             Cmd::Delete(a) => delete(cx, a).await,
             Cmd::Issues(a) => issues(cx, globals, a).await,
+            Cmd::View(a) => view(cx, a).await,
+            Cmd::Issue(IssueCmd::Add(a)) => members(cx, a, Membership::Add).await,
+            Cmd::Issue(IssueCmd::Remove(a)) => members(cx, a, Membership::Remove).await,
         }
     })
 }
@@ -216,16 +286,78 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
 // -------------------------------------------------------------------------------- create
 
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
-    let mut body = gitea_model::CreateMilestoneOption {
-        title: Some(a.title.clone()),
-        description: a.description.clone(),
-        ..gitea_model::CreateMilestoneOption::default()
-    };
-    if let Some(Deadline(due)) = a.deadline {
-        body.due_on = Some(due);
+    // Gitea does not require titles to be unique, and a second `1.0` makes every later title
+    // lookup refuse as ambiguous. So an existing title is refused, or with `--update-existing`
+    // updated, and that is settled before the description is read or the editor opens. The
+    // title is trimmed first, as Gitea trims it, so ` 1.0 ` is the `1.0` it would become.
+    let title = a.title.trim();
+    if title.is_empty() {
+        return Err(support::usage("a milestone needs a title; give one that is not blank"));
     }
+    let existing = support::resolve::milestone_titled_exactly(&cx.api, cx.repo()?, title).await?;
+    if let Some(existing) = &existing
+        && !a.update_existing
+    {
+        let slug = cx.repo()?;
+        let edit = gitea_core::error::render::command_with(
+            "milestone edit",
+            &[&existing.title],
+            crate::session::instance().as_deref(),
+            Some(slug),
+        );
+        return Err(support::usage(format!(
+            "{slug} already has a milestone titled {:?} (id {}); pass --update-existing to \
+             change it, or use `{edit}`",
+            existing.title, existing.id,
+        )));
+    }
+    let description = create_description(cx, a, existing.as_ref())?;
+    let due = a.deadline.map(|Deadline(due)| due);
+    if let Some(existing) = existing {
+        // Only what differs from the milestone as it is: a value it already has is no change.
+        let patch = MilestonePatch {
+            description: description.filter(|d| *d != existing.description),
+            state: a.state.filter(|s| existing.state != gitea_model::StateType::from(s.as_str())),
+            due_on: due.filter(|d| existing.due_on.as_ref() != Some(d)),
+            ..MilestonePatch::default()
+        };
+        if patch.is_empty() {
+            // Nothing would change, so nothing was sent: not "Updated".
+            let said = format!("Milestone {:?} already exists, unchanged", existing.title);
+            return emit_said(cx, &existing, &said);
+        }
+        let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
+        return emit(cx, &milestone, "Updated");
+    }
+    let body = gitea_model::CreateMilestoneOption {
+        title: Some(title.to_owned()),
+        description,
+        due_on: due,
+        state: a.state.map(|s| gitea_model::StateType::from(s.as_str())),
+    };
     let milestone = cx.api.issue().create_milestone(cx.owner()?, cx.name()?, &body).await?;
     emit(cx, &milestone, "Created")
+}
+
+/// The description `create` sends: `--description` or `-F`, then the editor seeded with it, or
+/// with the description of the milestone `--update-existing` changes, so saving the buffer keeps
+/// it. An editor that changed nothing of that description sends none.
+fn create_description(
+    cx: &Cx,
+    a: &CreateArgs,
+    existing: Option<&Milestone>,
+) -> Result<Option<String>> {
+    let given = match &a.description_file {
+        Some(file) => Some(value_file::read_value("-F/--description-file", file, Shape::Verbatim)?),
+        None => a.description.clone(),
+    };
+    if !a.editor {
+        return Ok(given);
+    }
+    let current = existing.map(|m| m.description.as_str());
+    let seed = given.as_deref().or(current).unwrap_or_default();
+    let edited = cx.interact.edit(seed, support::Ext::Markdown)?.trim_end().to_owned();
+    Ok((given.is_some() || current.is_none_or(|c| c.trim_end() != edited)).then_some(edited))
 }
 
 // ---------------------------------------------------------------------- edit, close, reopen
@@ -236,8 +368,13 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         .map(OpenClosed::try_from)
         .transpose()
         .map_err(|_| support::usage("-s/--state on an edit takes open or closed, not all"))?;
+    // Trimmed, as Gitea trims it, and refused when blank, before anything is read.
+    let new_title = a.new_title.as_deref().map(str::trim);
+    if new_title == Some("") {
+        return Err(support::usage("--title needs a title that is not blank"));
+    }
     let mut patch = MilestonePatch {
-        title: a.new_title.clone(),
+        title: new_title.map(str::to_owned),
         description: a.description.clone(),
         state,
         ..MilestonePatch::default()
@@ -252,6 +389,18 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     }
 
     let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
+    // A title another milestone has exactly would make a second one, as create refuses to.
+    if let Some(title) = new_title
+        && let Some(other) =
+            support::resolve::milestone_titled_exactly(&cx.api, cx.repo()?, title).await?
+        && other.id != existing.id
+    {
+        let slug = cx.repo()?;
+        return Err(support::usage(format!(
+            "{slug} already has a milestone titled {:?} (id {}); pick another title",
+            other.title, other.id
+        )));
+    }
     let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
     emit(cx, &milestone, "Updated")
 }
@@ -305,42 +454,33 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
     // empty list that looks like a finished milestone.
     let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
 
-    // `type=issues` for the same reason as `gea issue list`: this endpoint answers with pull
-    // requests too. `milestones` takes the title; the id would also work, but the title is what
-    // the `Link` header then echoes, which keeps `--paginate` legible in `--debug`.
-    let query = gitea_client::query::IssueListIssuesQuery::default()
+    // `type=issues` by default, for the same reason as `gea issue list`: this endpoint answers
+    // with pull requests too. `milestones` takes the title; the id would also work, but the
+    // title is what the `Link` header then echoes, which keeps `--paginate` legible in `--debug`.
+    let mut query = gitea_client::query::IssueListIssuesQuery::default()
         .with_state(a.state.as_query())
-        .with_type("issues")
         .with_milestones(&milestone.title);
+    if let Some(kind) = a.kind.as_query() {
+        query = query.with_type(kind);
+    }
+    issue_ops::note_pulls(a.kind, &cx.term);
     let window = support::Window::new(a.limit, globals);
     let found: Vec<Issue> =
         window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
 
     if found.is_empty() && !cx.emit.machine() {
+        let (_, many) = a.kind.noun();
         let otherwise =
-            format!("no {} issues in milestone {:?}", a.state.as_query(), milestone.title);
+            format!("no {} {many} in milestone {:?}", a.state.as_query(), milestone.title);
         support::note(&cx.term, &window.empty_note(None, otherwise));
     }
     let term = *cx.emit.term();
+    let kind = a.kind;
     cx.emit.one(&found, |table| {
         if found.is_empty() {
             return;
         }
-        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
-        for issue in &found {
-            table.row([
-                format!("#{}", issue.number),
-                issue.state.to_string(),
-                issue.title.clone(),
-                issue
-                    .labels
-                    .iter()
-                    .map(|l| support::render::label_chip(&term, l))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
-            ]);
-        }
+        issue_ops::issue_rows(table, &found, &term, kind);
         // The milestone's own counters, which is the number people are after: "2 of 5 done".
         table.banner(format!(
             "Milestone {:?}: {} open, {} closed, due {}",
@@ -352,13 +492,113 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
     })
 }
 
+// ---------------------------------------------------------------------------------- view
+
+async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
+    let m = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
+    let url = cx.web.clone().repo(cx.repo()?)?.segment("milestone")?.segment(&m.id.to_string())?;
+    if a.web {
+        return cx.interact.open(&url);
+    }
+    let total = m.open_issues + m.closed_issues;
+    // Of everything in it, how much is done: the question a milestone exists to answer.
+    let progress = match u64::try_from(total) {
+        Ok(total) if total > 0 => {
+            let closed = u64::try_from(m.closed_issues).unwrap_or(0);
+            format!("{}% ({} of {total} closed)", closed * 100 / total, m.closed_issues)
+        }
+        Ok(_) | Err(_) => Blank::EmDash.as_str().to_owned(),
+    };
+    let description = if m.description.trim().is_empty() {
+        Blank::EmDash.as_str().to_owned()
+    } else {
+        support::render::markdown(&cx.term, &m.description).trim_end().to_owned()
+    };
+    let rows = [
+        ("Title", m.title.clone()),
+        ("State", m.state.to_string()),
+        ("Due", support::render::date(m.due_on.as_ref(), Blank::EmDash)),
+        ("Open", m.open_issues.to_string()),
+        ("Closed", m.closed_issues.to_string()),
+        ("Progress", progress),
+        ("Description", description),
+        ("URL", url.to_string()),
+    ];
+    let rows = rows.into_iter().map(|(label, value)| (label.to_owned(), value)).collect();
+    cx.emit.detail(support::to_value(&m)?, rows)
+}
+
+// ---------------------------------------------------------------------- issue add, remove
+
+/// Whether `milestone issue` puts issues in or takes them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    Add,
+    Remove,
+}
+
+/// Put every number in the milestone, or take it out, each checked first. Pull requests are
+/// welcome: a milestone holds both. One already where it was asked to be is no write, and its
+/// line says so. Neither direction asks for `--yes`: each is undone by the other.
+async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()> {
+    let milestone = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
+    let slug = cx.repo()?.clone();
+    let api = &cx.api;
+    let plan = Plan::resolve(
+        &a.numbers,
+        async |n: &IssueIndex| shared::get_issue(api, &slug, *n).await,
+        |issue| issue.number,
+    )
+    .await?;
+    let (id, title) = (milestone.id, &milestone.title);
+    let emit = &mut cx.emit;
+    plan.run(async |issue| {
+        let inside = issue.milestone.as_ref().is_some_and(|m| m.id == id);
+        let wanted = match (change, inside) {
+            (Membership::Add, true) | (Membership::Remove, false) => None,
+            (Membership::Add, false) => Some(id.get()),
+            // 0 is Gitea's "no milestone".
+            (Membership::Remove, true) => Some(0),
+        };
+        let outcome = match wanted {
+            None => Outcome::already(issue),
+            Some(milestone) => {
+                let patch = IssuePatch { milestone: Some(milestone), ..IssuePatch::default() };
+                Outcome::changed(shared::patch_issue(api, &slug, issue.number, &patch).await?)
+            }
+        };
+        emit.one_text(&outcome, |_| {
+            let Issue { number, title: name, .. } = &outcome.issue;
+            match (change, outcome.changed) {
+                (Membership::Add, true) => {
+                    format!("Added #{number} ({name}) to milestone {title:?}\n")
+                }
+                (Membership::Add, false) => {
+                    format!("#{number} ({name}) is already in milestone {title:?}\n")
+                }
+                (Membership::Remove, true) => {
+                    format!("Removed #{number} ({name}) from milestone {title:?}\n")
+                }
+                (Membership::Remove, false) => {
+                    format!("#{number} ({name}) is not in milestone {title:?}\n")
+                }
+            }
+        })
+    })
+    .await
+}
+
 // ------------------------------------------------------------------------------- helpers
 
 fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
+    emit_said(cx, milestone, &format!("{verb} milestone {:?}", milestone.title))
+}
+
+/// `milestone`, said for a person as `said` and its state and due date.
+fn emit_said(cx: &mut Cx, milestone: &Milestone, said: &str) -> Result<()> {
     cx.emit.one_text(milestone, |_| {
         format!(
-            "{verb} milestone {:?} ({}, due {})\n",
-            milestone.title,
+            "{said} ({}, due {})\n",
             milestone.state,
             support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
         )
@@ -451,6 +691,32 @@ mod tests {
             .expect("the lookup");
         assert!(lookup.query.contains("state=all"), "{}", lookup.query);
         assert_eq!(text(&buf), "Closed milestone \"1.0\" (closed, due —)\n");
+    }
+
+    /// Bug this prevents: `create 1.0 --update-existing -e` opening a blank buffer, so saving it
+    /// erased the milestone's description. The editor starts from it, and an untouched buffer
+    /// changes nothing.
+    #[tokio::test]
+    async fn update_existing_edits_the_current_description() {
+        let fake = Arc::new(with_milestones());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx =
+            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let a = CreateArgs {
+            title: "1.0".to_owned(),
+            deadline: None,
+            description: None,
+            description_file: None,
+            editor: true,
+            state: None,
+            update_existing: true,
+        };
+        create(&mut cx, &a).await.unwrap();
+        assert!(
+            fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7").is_empty()
+        );
+        assert!(text(&buf).contains("unchanged"), "{}", text(&buf));
     }
 
     /// Bug this prevents: resolving an ambiguous title to whichever milestone the server
@@ -558,6 +824,7 @@ mod tests {
         let args = IssuesArgs {
             target: TitleArgs { title: "1.0".to_owned() },
             state: StateFilter::Open,
+            kind: IssueKind::Issues,
             limit: None,
         };
         issues(&mut cx, &globals, &args).await.unwrap();
@@ -630,16 +897,20 @@ mod output_contract {
             }
         });
 
-        let runs: [&[&str]; 26] = [
+        let runs: [&[&str]; 30] = [
             &["milestone", "list"],
             &["milestone", "list", "--json", "title,open_issues"],
             &["milestone", "list", "--jq", ".[].title"],
             &["milestone", "list", "--json"],
             &["milestone", "list", "-R", "o/empty"],
             &["milestone", "list", "-R", "o/empty", "--json", "title"],
+            &["milestone", "create", "3.0"],
+            &["milestone", "create", "3.0", "--json", "id,title"],
+            &["milestone", "create", "3.0", "--jq", ".due_on"],
             &["milestone", "create", "1.0"],
-            &["milestone", "create", "1.0", "--json", "id,title"],
-            &["milestone", "create", "1.0", "--jq", ".due_on"],
+            &["milestone", "create", "1.0", "--update-existing", "-s", "closed"],
+            &["milestone", "create", "1.0", "--update-existing"],
+            &["milestone", "create", "1.0", "--update-existing", "-s", "open"],
             &["milestone", "edit", "1.0", "--description", "x"],
             &["milestone", "edit", "1.0", "--description", "x", "--json", "state"],
             &["milestone", "close", "1.0"],
@@ -659,5 +930,291 @@ mod output_contract {
             &["milestone", "issues", "2.0", "--json", "number"],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    mod members {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing as t;
+
+        const ISSUES: &str = "/api/v1/repos/o/r/issues";
+
+        /// Milestone `1.0` (7) with 2 open and 3 closed, due 2026-12-31. Issue 1 is in it, issue
+        /// 2 is in none, 3 is a pull request in none, 4 is missing.
+        fn forge() -> Arc<FakeTransport> {
+            Arc::new(fake())
+        }
+
+        fn fake() -> FakeTransport {
+            let issue = |n: i64, extra: &str| {
+                Canned::json(
+                    200,
+                    format!(r#"{{"number":{n},"title":"t{n}","state":"open"{extra}}}"#),
+                )
+            };
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/milestones",
+                t::one_page(
+                    r#"[{"id":7,"title":"1.0","state":"open","open_issues":2,"closed_issues":3,"due_on":"2026-12-31T23:59:59Z","description":"first **stable** release"}]"#,
+                ),
+            );
+            let fake = t::on(
+                fake,
+                "GET",
+                &format!("{ISSUES}/1"),
+                issue(1, r#","milestone":{"id":7,"title":"1.0"}"#),
+            );
+            let fake = t::on(fake, "GET", &format!("{ISSUES}/2"), issue(2, ""));
+            let fake =
+                t::on(fake, "GET", &format!("{ISSUES}/3"), issue(3, r#","pull_request":{}"#));
+            let fake = t::on(
+                fake,
+                "GET",
+                &format!("{ISSUES}/4"),
+                Canned::json(404, r#"{"message":"not found"}"#),
+            );
+            let fake = t::on(fake, "GET", ISSUES, t::one_page("[]"));
+            let mut fake = fake;
+            for n in 1..=3 {
+                fake = t::on(fake, "PATCH", &format!("{ISSUES}/{n}"), issue(n, ""));
+            }
+            fake
+        }
+
+        fn patches(fake: &FakeTransport) -> Vec<(String, String)> {
+            fake.calls()
+                .into_iter()
+                .filter(|c| c.method.as_str() == "PATCH")
+                .map(|c| (c.path.clone(), c.body_str()))
+                .collect()
+        }
+
+        /// Bug this prevents: a description typed into the editor and then thrown away by the
+        /// title clash. The clash is refused before the editor opens.
+        #[test]
+        fn a_title_clash_is_refused_before_the_editor_opens() {
+            let (result, _) = t::run_captured(
+                &["milestone", "create", "1.0", "-e", "-R", "o/r"],
+                forge(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--update-existing"), "{e}");
+        }
+
+        /// Bug this prevents: `create beta --update-existing` changing the milestone `Beta`, or
+        /// `create beta` refused over it. Whether the title exists is asked exactly; a title
+        /// differing only in case is a new milestone.
+        #[test]
+        fn a_title_differing_only_in_case_is_a_new_milestone() {
+            for extra in [&[][..], &["--update-existing"][..]] {
+                let fake = t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/repos/o/r/milestones",
+                    t::one_page(r#"[{"id":7,"title":"Beta","state":"open"}]"#),
+                );
+                let fake = Arc::new(t::on(
+                    fake,
+                    "POST",
+                    "/api/v1/repos/o/r/milestones",
+                    Canned::json(201, r#"{"id":9,"title":"beta","state":"open"}"#),
+                ));
+                let mut argv = vec!["milestone", "create", "beta", "-R", "o/r"];
+                argv.extend_from_slice(extra);
+                let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+                result.unwrap();
+                let posts = t::calls(&fake, "POST", "/api/v1/repos/o/r/milestones");
+                assert_eq!(posts.len(), 1, "{argv:?}");
+                assert!(t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7").is_empty());
+            }
+        }
+
+        /// Bug this prevents: `create ' Beta '` taken as a new title beside `Beta`, which Gitea
+        /// then stores trimmed, as a second `Beta`. The title is trimmed before it is looked up
+        /// and before it is sent, as Gitea trims it.
+        #[test]
+        fn the_title_is_trimmed_before_the_lookup_and_the_create() {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/milestones",
+                t::one_page(r#"[{"id":7,"title":"Beta","state":"open"}]"#),
+            );
+            let fake = Arc::new(t::on(
+                fake,
+                "POST",
+                "/api/v1/repos/o/r/milestones",
+                Canned::json(201, r#"{"id":9,"title":"Gamma","state":"open"}"#),
+            ));
+            let (result, _) = t::run_captured(
+                &["milestone", "create", " Beta ", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("--update-existing"), "{e}");
+            let (result, _) = t::run_captured(
+                &["milestone", "create", " Gamma ", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            let sent = t::body(&fake, "POST", "/api/v1/repos/o/r/milestones");
+            assert_eq!(sent["title"], "Gamma", "{sent}");
+        }
+
+        /// Bug this prevents: `milestone edit Beta --title ' 1.0 '` making a second `1.0`, which
+        /// every later title lookup refuses as ambiguous, or `--title ' '` sending a blank one.
+        /// The new title is trimmed, a blank one refused, and one another milestone already
+        /// has refused, as create refuses it; nothing is sent.
+        #[test]
+        fn an_edited_title_is_trimmed_and_refused_when_blank_or_taken() {
+            let listing =
+                r#"[{"id":7,"title":"Beta","state":"open"},{"id":8,"title":"1.0","state":"open"}]"#;
+            let routes = || {
+                let fake = t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/repos/o/r/milestones",
+                    t::one_page(listing),
+                );
+                Arc::new(t::on(
+                    fake,
+                    "PATCH",
+                    "/api/v1/repos/o/r/milestones/7",
+                    Canned::json(200, r#"{"id":7,"title":"Gamma","state":"open"}"#),
+                ))
+            };
+            for title in [" 1.0 ", "  "] {
+                let fake = routes();
+                let argv = ["milestone", "edit", "Beta", "--title", title, "-R", "o/r"];
+                let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+                assert_eq!(result.unwrap_err().exit_code(), 2, "{title:?}");
+                assert!(t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7").is_empty());
+            }
+            let fake = routes();
+            let argv = ["milestone", "edit", "Beta", "--title", " Gamma ", "-R", "o/r"];
+            let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap();
+            let sent = t::body(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7");
+            assert_eq!(sent["title"], "Gamma", "{sent}");
+            // Only the case changes: the milestone keeps its own title, which is not another's.
+            let fake = routes();
+            let argv = ["milestone", "edit", "Beta", "--title", "BETA", "-R", "o/r"];
+            let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap();
+        }
+
+        /// A new title is created with its state and a description read from a file.
+        #[test]
+        fn create_sends_state_and_a_description_from_a_file() {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let notes = dir.path().join("notes.md");
+            std::fs::write(&notes, "the plan\n").expect("a notes file");
+            let notes = notes.display().to_string();
+            let fake = t::on(
+                fake(),
+                "POST",
+                "/api/v1/repos/o/r/milestones",
+                Canned::json(201, r#"{"id":9,"title":"2.0","state":"closed"}"#),
+            );
+            let fake = Arc::new(fake);
+            let (result, _) = t::run_captured(
+                &["milestone", "create", "2.0", "-s", "closed", "-F", &notes, "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(
+                t::body(&fake, "POST", "/api/v1/repos/o/r/milestones"),
+                serde_json::json!({"title": "2.0", "state": "closed", "description": "the plan\n"})
+            );
+        }
+
+        /// The detail view: progress as a share of everything in the milestone, the due date,
+        /// the rendered description and where it lives.
+        #[test]
+        fn view_renders_progress_and_due_date() {
+            let report = t::output_report(
+                &[
+                    &["milestone", "view", "1.0", "-R", "o/r"],
+                    &["milestone", "view", "1.0", "-R", "o/r", "-w"],
+                ],
+                &forge(),
+                t::checkout,
+            );
+            insta::assert_snapshot!(report);
+        }
+
+        /// `--kind all` leaves `type` out; the default keeps asking for issues only.
+        #[test]
+        fn issues_kind_all_sends_no_type() {
+            let fake = forge();
+            for (extra, want) in [(&["--kind", "all"][..], None), (&[][..], Some("issues"))] {
+                let mut argv = vec!["milestone", "issues", "1.0", "-R", "o/r"];
+                argv.extend_from_slice(extra);
+                let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+                result.unwrap();
+                let call = t::calls(&fake, "GET", ISSUES).pop().expect("a list request");
+                assert_eq!(call.query_param("type"), want, "{argv:?}: {}", call.query);
+            }
+        }
+
+        /// Bug this prevents: #2 put in the milestone and then a typo in the next number.
+        #[test]
+        fn add_checks_every_number_before_patching() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["milestone", "issue", "add", "1.0", "2", "4", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            // #4 is missing, the one failure, so the batch exits 5 as a missing issue does.
+            assert_eq!(result.unwrap_err().exit_code(), 5);
+            assert!(patches(&fake).is_empty(), "{:?}", patches(&fake));
+        }
+
+        /// An issue already in the milestone is left alone; a pull request is welcome.
+        #[test]
+        fn add_skips_an_issue_already_in_the_milestone() {
+            let fake = forge();
+            let (result, out) = t::run_captured(
+                &["milestone", "issue", "add", "1.0", "1", "2", "3", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(
+                patches(&fake),
+                [
+                    ("/api/v1/repos/o/r/issues/2".to_owned(), r#"{"milestone":7}"#.to_owned()),
+                    ("/api/v1/repos/o/r/issues/3".to_owned(), r#"{"milestone":7}"#.to_owned()),
+                ]
+            );
+            assert_eq!(out.lines().count(), 3, "{out}");
+            assert!(out.starts_with("#1 (t1) is already in milestone \"1.0\"\n"), "{out}");
+        }
+
+        /// Removing sends Gitea's "no milestone" only for an issue that is in this one.
+        #[test]
+        fn remove_sends_milestone_zero_only_for_members() {
+            let fake = forge();
+            let (result, _) = t::run_captured(
+                &["milestone", "issue", "remove", "1.0", "1", "2", "-R", "o/r", "--json", "number"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            assert_eq!(
+                patches(&fake),
+                [("/api/v1/repos/o/r/issues/1".to_owned(), r#"{"milestone":0}"#.to_owned())]
+            );
+        }
     }
 }

@@ -17,6 +17,12 @@ Options:
           [default: open]
           [possible values: open, closed, all]
 
+      --kind <KIND>
+          Issues, pull requests, or both: a milestone holds either
+          
+          [default: issues]
+          [possible values: issues, pulls, all]
+
   -L <N>
           Maximum number of issues (also settable as --limit)
 

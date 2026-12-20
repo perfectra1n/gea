@@ -53,10 +53,13 @@
 
 use std::path::PathBuf;
 
+use crate::cmd::issue::{meta, shared};
+use crate::cmd::support::follow_ups::{self, FollowUps};
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
+use gitea_core::error::render::command_with;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result};
@@ -137,6 +140,12 @@ pub struct Args {
     #[arg(short = 'r', long, value_name = "USER")]
     pub reviewer: Vec<UserArg>,
 
+    #[command(flatten)]
+    pub deadline: meta::DeadlineArg,
+
+    #[command(flatten)]
+    pub projects: meta::ProjectsArg,
+
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
     pub recover: bool,
@@ -156,6 +165,31 @@ pub struct Args {
     /// Git remote to push through. Defaults to whichever remote names the base repository
     #[arg(long, value_name = "NAME")]
     pub remote: Option<String>,
+}
+
+/// `create -w` opens the compare page for `-B` and `-H` (`compare/{base}...{head}`, no query):
+/// the title and body are typed there, so every other flag would be lost and is refused.
+pub fn validate(args: &Args) -> Result<()> {
+    if !args.web {
+        return Ok(());
+    }
+    support::refuse_uncarried(
+        "the compare page, where only the branches carry over",
+        &[
+            ("--title", args.title.is_some()),
+            ("-b/--body, -F/--body-file or -e/--editor", args.body.given()),
+            ("-f/--fill or --fill-first", args.fill || args.fill_first),
+            ("-d/--draft", args.draft),
+            ("-a/--assignee", !args.assignee.is_empty()),
+            ("-l/--label", !args.label.is_empty()),
+            ("-m/--milestone", args.milestone.is_some()),
+            ("-r/--reviewer", !args.reviewer.is_empty()),
+            ("--deadline", args.deadline.deadline.is_some()),
+            ("-p/--project", !args.projects.projects.is_empty()),
+            ("--recover", args.recover),
+            ("--agit", args.agit),
+        ],
+    )
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
@@ -195,11 +229,17 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         None
     };
 
-    let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
-
+    // Found before the title and body are assembled (which may open the editor), so a typo is
+    // refused before anyone types a description, and no pull request is opened.
+    // `-w` needs only the branches: the title and body are typed on the page, so nothing is
+    // assembled for it (and `validate` refused every flag it could not carry).
     if args.web {
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
+    let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
+    // The reviewers too (`@me` is a request), so a failed lookup opens no pull request.
+    let reviewers = resolve_users(&api, &args.reviewer).await?;
+    let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
     // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
@@ -230,8 +270,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         let _ = std::fs::remove_file(path);
     }
 
-    request_reviews(&api, args, &slug, &pr).await?;
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
+    let carried = follow_ups::carried(rt, globals, &slug);
+    let mut steps = FollowUps::new(format!("pull request #{} was opened", pr.number), carried);
+    let after = After { boards: &boards, reviewers: &reviewers };
+    let pr = finish(rt, &api, args, &slug, pr, after, &mut steps).await?;
+    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
+    steps.finish()
 }
 
 // -------------------------------------------------------------------------------- title and body
@@ -453,6 +497,7 @@ async fn classic(
         body: Some(draft.body.clone()),
         base: Some(base.to_owned()),
         head: Some(head.clone()),
+        due_date: args.deadline.due(),
         ..CreatePullRequestOption::default()
     };
     // Three read-only lookups that depend on nothing but the command line, so they run at the
@@ -495,20 +540,98 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     support::resolve::current_branch(rt.git(), "-H/--head")
 }
 
-async fn request_reviews(api: &Api, args: &Args, slug: &RepoSlug, pr: &PullRequest) -> Result<()> {
-    if args.reviewer.is_empty() || pr.number.get() == 0 {
+/// Ask `reviewers` (resolved before the create) to review `pr`, a step in `steps`. A separate
+/// endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second call that
+/// makes `-r` work at all. Its retry is a `gea api` call, since no porcelain verb asks for a
+/// review.
+async fn request_reviews(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    reviewers: &[String],
+    steps: &mut FollowUps,
+) -> Result<()> {
+    if reviewers.is_empty() {
         return Ok(());
     }
-    // A separate endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second
-    // call that makes `-r` work at all — the kind of orchestration layer 3 exists for.
     let body = PullReviewRequestOptions {
-        reviewers: Some(resolve_users(api, &args.reviewer).await?),
+        reviewers: Some(reviewers.to_vec()),
         team_reviewers: Some(Vec::new()),
     };
-    api.repo()
-        .create_pull_review_requests(&slug.owner, &slug.name, pr.number.get(), &body)
+    let n = pr.number;
+    let requested = api
+        .repo()
+        .create_pull_review_requests(&slug.owner, &slug.name, n.get(), &body)
         .await
-        .map(|_| ())
+        .map(drop);
+    let host = steps.repo().and_then(|r| r.host.as_deref());
+    let path = format!("repos/{slug}/pulls/{n}/requested_reviewers");
+    let retry = reviewers.iter().fold(command_with("api", &[&path], host, None), |cmd, login| {
+        cmd.flag_value("-f", &format!("reviewers[]={login}"))
+    });
+    let who = reviewers.join(", ");
+    steps.record(format!("ask {who} to review"), retry, requested)?;
+    Ok(())
+}
+
+/// What a create puts in place once the pull request exists, all found before it was opened.
+#[derive(Debug, Clone, Copy)]
+struct After<'a> {
+    boards: &'a [meta::Board],
+    reviewers: &'a [String],
+}
+
+/// What the create request could not carry, written once the pull request exists: its
+/// reviewers, its project boards (the card routes need the pull request's issue id), and, for an
+/// AGit push, which has no field for one, its due date. Each step is recorded in `steps`; a
+/// failure does not stop the rest.
+async fn finish(
+    rt: &Runtime,
+    api: &Api,
+    args: &Args,
+    slug: &RepoSlug,
+    pr: PullRequest,
+    After { boards, reviewers }: After<'_>,
+    steps: &mut FollowUps,
+) -> Result<PullRequest> {
+    // A dry run's AGit preview has no pull request to finish.
+    if pr.number.get() == 0 {
+        return Ok(pr);
+    }
+    request_reviews(api, slug, &pr, reviewers, steps).await?;
+    let n = pr.number;
+    if !boards.is_empty() {
+        match shared::get_issue(api, slug, n).await {
+            Ok(issue) => {
+                let extras = meta::Extras { boards, links: &[] };
+                let at = meta::Steps { api, slug, term: rt.term(), group: "pr" };
+                meta::after_create(steps, at, &issue, extras).await?;
+            }
+            Err(e) => {
+                // Without its issue id no board can be written; every board is left to retry.
+                steps.fail(format!("read pull request #{n} as an issue"), e)?;
+                meta::EditExtras { add: boards, remove: &[], links: &[] }.skip(steps, "pr", n);
+            }
+        }
+    }
+    let Some(due) = args.deadline.deadline.filter(|_| args.agit) else {
+        return Ok(pr);
+    };
+    // The edit form, as `pr edit --deadline` sends it, so it lands on the instant a create's
+    // would have.
+    let body = support::to_value(&meta::DueDate::Set(due))?;
+    let edited = super::state::patch(rt, slug, n.get(), body).await;
+    let retry = steps.gea(format_args!("pr edit {n} --deadline {due}"));
+    match edited {
+        Ok(edited) => {
+            steps.record("set the due date".to_owned(), retry, Ok(()))?;
+            Ok(edited)
+        }
+        Err(e) => {
+            steps.record("set the due date".to_owned(), retry, Err(e))?;
+            Ok(pr)
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------ AGit
@@ -692,6 +815,8 @@ fn compare_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitea_core::ErrorKind;
+    use gitea_core::context::git::{FakeGit, GitOutput, agit};
 
     /// A branch typed on the command line reaches the compare page as it is, `/` and all; one
     /// with a `..` segment would climb out of the page and is refused.
@@ -704,7 +829,43 @@ mod tests {
         let e = compare_url(root(), &slug, "main", "feat/../../../admin").unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
     }
-    use gitea_core::context::git::{FakeGit, GitOutput, agit};
+
+    /// Bug this prevents: a reviewer request that failed after the pull request was opened ending
+    /// the command there, so its boards were never written and nothing said what was left. The
+    /// request is a step like the others, retried by the `gea api` call that makes it.
+    #[test]
+    fn a_failed_reviewer_request_is_a_step_and_the_boards_still_follow() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing as t;
+
+        let pr = r#"{"id":50,"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5"}"#;
+        let fake = t::on(t::transport(), "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, pr));
+        let fake = Arc::new(t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/pulls/5/requested_reviewers",
+            Canned::json(422, r#"{"message":"no such user"}"#),
+        ));
+        let argv =
+            ["pr", "create", "--title", "t", "-b", "b", "-B", "main", "-r", "nosuch", "-R", "o/r"];
+        let (result, out) = t::run_captured(&argv, fake, t::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "pull request #5 was opened");
+        assert_eq!(failed[0].0, "ask nosuch to review");
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "gea api repos/o/r/pulls/5/requested_reviewers --host forge.test -f 'reviewers[]=nosuch'"
+            ]
+        );
+        assert!(out.contains("pulls/5"), "the pull request is still shown: {out}");
+    }
 
     /// `locate` asks for the number the *push* reported, and this is the behaviour it depends on:
     /// the pull request URL wins over the compare URL Gitea prints before it. Reading the first

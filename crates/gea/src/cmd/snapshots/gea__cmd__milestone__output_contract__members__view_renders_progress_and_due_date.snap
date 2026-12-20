@@ -1,0 +1,18 @@
+---
+source: crates/gea/src/cmd/milestone.rs
+expression: report
+---
+$ gea milestone view 1.0 -R o/r
+Title	1.0
+State	open
+Due	2026-12-31
+Open	2
+Closed	3
+Progress	60% (3 of 5 closed)
+Description	first **stable** release
+URL	https://forge.test/o/r/milestone/7
+-> ok
+
+$ gea milestone view 1.0 -R o/r -w
+https://forge.test/o/r/milestone/7
+-> ok

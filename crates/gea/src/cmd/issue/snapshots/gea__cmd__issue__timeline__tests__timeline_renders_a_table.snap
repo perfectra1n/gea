@@ -1,0 +1,13 @@
+---
+source: crates/gea/src/cmd/issue/timeline.rs
+expression: report
+---
+$ gea issue timeline 4 -R o/r
+—	alice	commented
+—	bob	added label bug
+—	alice	closed this
+-> ok
+
+$ gea issue timeline 4 -R o/r --json id,type
+[{"id":1,"type":"comment"},{"id":2,"type":"label"},{"id":3,"type":"close"}]
+-> ok

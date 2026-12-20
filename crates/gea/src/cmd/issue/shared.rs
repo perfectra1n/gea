@@ -57,15 +57,17 @@ use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use gitea_core::types::{RepoSlug, Timestamp};
+use gitea_core::types::{RepoRef, RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
+use super::meta::DueDate;
 use crate::args::OpenClosed;
 use crate::cmd::support;
 use crate::cmd::support::emit::Emit;
 #[cfg(test)]
 use crate::cmd::support::emit::Sink;
+use crate::cmd::support::follow_ups;
 use crate::cmd::support::resolve::LabelScope;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -82,6 +84,9 @@ pub struct Cx {
     repo: Option<RepoSlug>,
     /// The host as `hosts.toml` saves it, for the `--host` a suggested command carries.
     host: String,
+    /// The repository a follow-up command names, when `-R` or `--host` pointed there
+    /// ([`follow_ups::carried`]).
+    pub carried: Option<RepoRef>,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
     pub interact: support::Interact,
@@ -92,7 +97,8 @@ impl Cx {
     /// For a command that needs a repository. Resolution happens here, once.
     pub fn in_repo(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Result<Self> {
         let slug = rt.repo(globals)?.slug.clone();
-        Ok(Self { repo: Some(slug), ..Self::global(rt, globals, emit) })
+        let carried = follow_ups::carried(rt, globals, &slug);
+        Ok(Self { repo: Some(slug), carried, ..Self::global(rt, globals, emit) })
     }
 
     /// For a command that works without one — `gea label list --org acme`.
@@ -104,6 +110,7 @@ impl Cx {
             web: support::WebUrl::root(rt),
             repo: None,
             host: rt.host().to_string(),
+            carried: None,
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
@@ -132,6 +139,7 @@ impl Cx {
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
             host: "git.example.org".to_owned(),
+            carried: None,
             interact: support::Interact::for_test("true"),
             debug: false,
         }
@@ -188,10 +196,10 @@ pub struct IssuePatch {
     pub assignees: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_date: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unset_due_date: Option<bool>,
+    /// A date or a clear, never both; see [`DueDate`].
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub due: Option<DueDate>,
+    /// The branch or tag the issue refers to; `""` clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
 }
@@ -271,19 +279,228 @@ impl ReleasePatch {
 // speaks in newtypes, so `IssueIndex` and `CommentId` cannot be swapped by accident. `.get()`
 // appears once per operation, here, where the surrounding line names the route it builds.
 
-pub async fn get_issue(cx: &Cx, index: IssueIndex) -> Result<Issue> {
-    // GET /repos/{owner}/{repo}/issues/{index} — the number users type as `#42`.
-    cx.api.issue().get_issue(cx.owner()?, cx.name()?, index.get()).await
+/// An issue (or a pull request, which is an issue too) by the number users type as `#42`.
+///
+/// Takes the client and the repository rather than a [`Cx`], so a closure acting on several
+/// targets can hold these two while the command's [`Emit`] prints.
+pub async fn get_issue(api: &Api, slug: &RepoSlug, index: IssueIndex) -> Result<Issue> {
+    // GET /repos/{owner}/{repo}/issues/{index}
+    api.issue().get_issue(&slug.owner, &slug.name, index.get()).await
 }
 
-pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Result<Issue> {
+pub async fn patch_issue(
+    api: &Api,
+    slug: &RepoSlug,
+    index: IssueIndex,
+    patch: &IssuePatch,
+) -> Result<Issue> {
     let path = format!(
         "/repos/{}/{}/issues/{}",
-        gitea_core::http::encode::seg(cx.owner()?)?,
-        gitea_core::http::encode::seg(cx.name()?)?,
+        gitea_core::http::encode::seg(&slug.owner)?,
+        gitea_core::http::encode::seg(&slug.name)?,
         index
     );
-    cx.api.client().json(Request::patch(path).json_body(patch)?).await
+    api.client().json(Request::patch(path).json_body(patch)?).await
+}
+
+/// An issue a state change was asked of, and whether it changed or was already in that state.
+///
+/// The machine output is the issue alone: a script reads the state it is in. The line for a
+/// person says which of the two happened, so "Locked" never describes a write that was not made.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub issue: Issue,
+    pub changed: bool,
+}
+
+impl Outcome {
+    pub fn changed(issue: Issue) -> Self {
+        Self { issue, changed: true }
+    }
+
+    pub fn already(issue: Issue) -> Self {
+        Self { issue, changed: false }
+    }
+
+    /// The line for a person: `{done} issue #4 (title)` when it changed, `Issue #4 (title) is
+    /// already {state}` when it did not; then the URL. `noun` is `issue` or `pull request`.
+    pub fn line(&self, noun: &str, done: &str, state: &str) -> String {
+        let Issue { number, title, html_url, .. } = &self.issue;
+        if self.changed {
+            format!("{done} {noun} #{number} ({title})\n{html_url}\n")
+        } else {
+            let mut noun = noun.to_owned();
+            if let Some(first) = noun.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{noun} #{number} ({title}) is already {state}\n{html_url}\n")
+        }
+    }
+}
+
+impl Serialize for Outcome {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.issue.serialize(s)
+    }
+}
+
+/// Which of Gitea's two dependency collections a change is to.
+///
+/// `/issues/{i}/dependencies` holds the issues that must be finished **before** `i`;
+/// `/issues/{i}/blocks` holds the ones waiting **on** `i`. Named the way a person says them, so
+/// nobody has to remember which endpoint is which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// The other issue must be finished first.
+    BlockedBy,
+    /// This issue must be finished before the other.
+    Blocks,
+}
+
+/// Whether a dependency is recorded or removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Add,
+    Remove,
+}
+
+/// Record or remove one dependency between `this` and `other`, both issues (or pull requests)
+/// of `slug`, answering with the issue the route returns.
+pub async fn link(
+    api: &Api,
+    slug: &RepoSlug,
+    this: IssueIndex,
+    other: IssueIndex,
+    direction: Direction,
+    change: Change,
+) -> Result<Issue> {
+    let meta = gitea_model::IssueMeta {
+        index: Some(other.get()),
+        owner: Some(slug.owner.clone()),
+        repo: Some(slug.name.clone()),
+    };
+    // Gitea declares `{index}` as a string on the dependency routes, and as an integer
+    // everywhere else.
+    let index = &this.get().to_string();
+    let (owner, name, ops) = (&slug.owner, &slug.name, api.issue());
+    match (direction, change) {
+        (Direction::BlockedBy, Change::Add) => {
+            ops.create_issue_dependencies(owner, name, index, &meta).await
+        }
+        (Direction::BlockedBy, Change::Remove) => {
+            ops.remove_issue_dependencies(owner, name, index, &meta).await
+        }
+        (Direction::Blocks, Change::Add) => {
+            ops.create_issue_blocking(owner, name, index, &meta).await
+        }
+        (Direction::Blocks, Change::Remove) => {
+            ops.remove_issue_blocking(owner, name, index, &meta).await
+        }
+    }
+}
+
+/// The confirmation for one [`link`], spelled out per case rather than assembled from
+/// fragments: "#42 is now blocks #9" is what fragment-joining produces.
+pub fn link_sentence(
+    this: IssueIndex,
+    other: IssueIndex,
+    direction: Direction,
+    change: Change,
+) -> String {
+    match (direction, change) {
+        (Direction::BlockedBy, Change::Add) => format!("#{this} is now blocked by #{other}"),
+        (Direction::BlockedBy, Change::Remove) => {
+            format!("#{this} is no longer blocked by #{other}")
+        }
+        (Direction::Blocks, Change::Add) => format!("#{this} now blocks #{other}"),
+        (Direction::Blocks, Change::Remove) => format!("#{this} no longer blocks #{other}"),
+    }
+}
+
+/// A verb that acts on issues and that `gea pr` has its own spelling of, so a refusal can name
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueVerb {
+    Close,
+    Reopen,
+    Delete,
+    Lock,
+    Unlock,
+}
+
+impl IssueVerb {
+    /// The verb as typed.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Reopen => "reopen",
+            Self::Delete => "delete",
+            Self::Lock => "lock",
+            Self::Unlock => "unlock",
+        }
+    }
+
+    /// The state the verb leaves an issue in, for `Issue #4 is already closed`.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::Close => "closed",
+            Self::Reopen => "open",
+            Self::Delete => "deleted",
+            Self::Lock => "locked",
+            Self::Unlock => "unlocked",
+        }
+    }
+
+    /// What the confirmation line says happened: `Closed issue #4 (…)`.
+    pub fn done(self) -> &'static str {
+        match self {
+            Self::Close => "Closed",
+            Self::Reopen => "Reopened",
+            Self::Delete => "Deleted",
+            Self::Lock => "Locked",
+            Self::Unlock => "Unlocked",
+        }
+    }
+
+    /// The refusal for `gea issue <verb> N` on a pull request in `slug`, naming what to run
+    /// instead, on the same instance and repository.
+    fn refuse_pull_request(self, n: IssueIndex, slug: &RepoSlug) -> gitea_core::Error {
+        let pr = |verb: &str| {
+            gitea_core::error::render::command(
+                &format!("pr {verb} {n}"),
+                crate::session::instance().as_deref(),
+                Some(slug),
+            )
+        };
+        match self {
+            Self::Delete => support::usage(format!(
+                "#{n} is a pull request, and `gea issue delete` deletes only issues; close it \
+                 with `{}`",
+                pr("close")
+            )),
+            Self::Close | Self::Reopen | Self::Lock | Self::Unlock => {
+                support::usage(format!("#{n} is a pull request; use `{}`", pr(self.as_str())))
+            }
+        }
+    }
+}
+
+/// The issue `n`, checked for `verb`: read (so a missing number fails the check before anything
+/// is written) and refused when it is a pull request.
+///
+/// `/issues/{index}` answers for pull requests too, so without the check `gea issue close 7`
+/// closes pull request 7 — the damage `issue list`'s `type=issues` exists to prevent.
+pub async fn issue_target(
+    api: &Api,
+    slug: &RepoSlug,
+    n: IssueIndex,
+    verb: IssueVerb,
+) -> Result<Issue> {
+    let issue = get_issue(api, slug, n).await?;
+    if issue.pull_request.is_some() {
+        return Err(verb.refuse_pull_request(n, slug));
+    }
+    Ok(issue)
 }
 
 /// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.

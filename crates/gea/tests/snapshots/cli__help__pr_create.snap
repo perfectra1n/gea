@@ -50,6 +50,13 @@ Options:
   -r, --reviewer <USER>
           Request a review. Repeatable; `@me` is you
 
+      --deadline <DATE>
+          Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
+
+  -p, --project <TITLE>
+          Put it on this project board, by title (or id:N): the repository's, or its owner's.
+          Repeatable
+
       --recover
           Reuse the title and body saved by a run that failed
 

@@ -109,12 +109,19 @@ impl Scope {
         let host = rt.host().to_string();
         let Some(owner) = owner else {
             let repo = rt.repo(globals)?;
-            return Ok(Self::Repo {
-                owner: repo.slug.owner.clone(),
-                repo: repo.slug.name.clone(),
-                host,
-            });
+            return Ok(Self::of_repo(&repo.slug, &host));
         };
+        Self::of_owner(api, owner, &host).await
+    }
+
+    /// A repository's own boards, on `host` as saved.
+    pub fn of_repo(slug: &RepoSlug, host: &str) -> Self {
+        Self::Repo { owner: slug.owner.clone(), repo: slug.name.clone(), host: host.to_owned() }
+    }
+
+    /// The boards of `owner`: an organization's, yours, or another user's (read-only).
+    pub async fn of_owner(api: &Api, owner: &str, host: &str) -> Result<Self> {
+        let host = host.to_owned();
         match api.org().get(owner).await {
             Ok(_) => return Ok(Self::Org { name: owner.to_owned(), host }),
             Err(e) if is_not_found(&e) => {}
@@ -456,19 +463,7 @@ pub async fn add_card(
     )
 }
 
-/// Move an issue that is already on a board into another of its columns.
-pub async fn move_card(
-    api: &Api,
-    scope: &Scope,
-    id: ProjectId,
-    column: ColumnId,
-    issue: IssueId,
-) -> Result<()> {
-    let body = MoveProjectIssueOption { column_id: column.get(), sorting: None };
-    at!(api, scope, move_project_issue / current_move_project_issue(id.get(), issue.get(), &body))
-}
-
-/// Take an issue off a board: out of `column`, which must be the one holding it.
+/// Take an issue off a board: out of `column`, the one holding it.
 pub async fn remove_card(
     api: &Api,
     scope: &Scope,
@@ -485,9 +480,203 @@ pub async fn remove_card(
     )
 }
 
-/// The column of `board` that holds `issue`, if it is on the board.
+/// The column of `board` that holds `issue`, if any.
 pub fn column_holding(board: &Board, issue: IssueId) -> Option<ColumnId> {
     board.columns.iter().find(|c| c.cards.iter().any(|card| card.id == issue)).map(|c| c.id)
+}
+
+/// The boards an issue in a repository can join: the repository's own, and its owner's (an
+/// organization's or a user's), read once for any number of titles.
+#[derive(Debug)]
+pub struct IssueBoards {
+    slug: RepoSlug,
+    repo: Side,
+    owner: Side,
+}
+
+/// One side of [`IssueBoards`]: its scope and boards, or why they could not be read.
+#[derive(Debug)]
+enum Side {
+    Read(Scope, Vec<ProjectRef>),
+    /// A 404 or 403 reading this side: the projects unit is off, or the boards are not yours to
+    /// see. Not an error while the title is found on the other side.
+    Unreadable(Error),
+    /// Another user's boards: only that user can put an issue on them, so they are not searched
+    /// and a title there is never picked, before anything is created.
+    Unwritable(String),
+}
+
+impl Side {
+    fn of(listing: Result<(Scope, Vec<ProjectRef>)>) -> Result<Self> {
+        match listing {
+            Ok((Scope::User { name, .. }, _)) => Ok(Self::Unwritable(name)),
+            Ok((scope, boards)) => Ok(Self::Read(scope, boards)),
+            Err(e) if is_not_found(&e) || matches!(e.kind(), ErrorKind::Forbidden { .. }) => {
+                Ok(Self::Unreadable(e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The board titled `title` on this side, matched ignoring case (an exact-case title
+    /// wins), with whether the case matched too. `gea project` itself matches exactly; an
+    /// issue's `--project` is typed in passing, so it forgives case where nothing is ambiguous.
+    fn titled(&self, title: &str) -> Result<Option<(Scope, ProjectRef, bool)>> {
+        let Self::Read(scope, boards) = self else { return Ok(None) };
+        match pick(boards, title, |p| p.title.as_str(), Matching::IgnoreCase) {
+            Ok(hit) => Ok(Some((scope.clone(), hit.clone(), hit.title == title))),
+            Err(Miss::None { .. }) => Ok(None),
+            Err(Miss::Ambiguous { hits }) => Err(usage(format!(
+                "{} boards are called {title:?} ({}); pass id:N instead",
+                hits.len(),
+                hits.iter().map(|p| format!("id:{}", p.id)).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
+    /// The board whose id is `id` on this side.
+    fn with_id(&self, id: ProjectId) -> Option<(Scope, ProjectRef)> {
+        let Self::Read(scope, boards) = self else { return None };
+        boards.iter().find(|p| p.id == id).map(|p| (scope.clone(), p.clone()))
+    }
+
+    /// Why this side was not searched, for a title found nowhere.
+    fn unread(&self, whose: &str) -> Option<String> {
+        match self {
+            Self::Read(..) => None,
+            Self::Unreadable(e) => Some(format!("{whose} boards could not be read: {e}")),
+            Self::Unwritable(user) => Some(format!(
+                "{whose} boards are {user}'s, and only {user} can put an issue on them"
+            )),
+        }
+    }
+}
+
+impl IssueBoards {
+    /// Read both listings, closed boards included. A side that answers 404 or 403 counts as
+    /// having no boards, so a repository whose owner's boards you cannot see still finds its own.
+    pub async fn of(api: &Api, slug: &RepoSlug) -> Result<Self> {
+        // The instance the command talks to, for the `--host` a suggested command carries.
+        let host = crate::session::instance().unwrap_or_default();
+        let repo = Scope::of_repo(slug, &host);
+        let read_repo = async { Ok((repo.clone(), list(api, &repo, StateFilter::All).await?)) };
+        let read_owner = async {
+            let owner = Scope::of_owner(api, &slug.owner, &host).await?;
+            // Another user's boards are never written to, so they are not read either.
+            if let Scope::User { .. } = owner {
+                return Ok((owner, Vec::new()));
+            }
+            let boards = list(api, &owner, StateFilter::All).await?;
+            Ok((owner, boards))
+        };
+        let (in_repo, in_owner) = futures::join!(read_repo, read_owner);
+        Ok(Self { slug: slug.clone(), repo: Side::of(in_repo)?, owner: Side::of(in_owner)? })
+    }
+
+    /// The board called `title`, ignoring case: the repository's or the owner's. On both, the
+    /// one whose case matches too wins; otherwise the title is ambiguous, and refused with both
+    /// listed rather than guessed. A title no board has that is a board's id picks that board,
+    /// which is the way out of two boards with one title.
+    pub fn find(&self, title: &str) -> Result<(Scope, ProjectRef)> {
+        let slug = &self.slug;
+        match self.lookup(title)? {
+            Some(hit) => Ok(hit),
+            None => {
+                let unread = self.unread();
+                let host = crate::session::instance();
+                let list = |repo| command_with("project list", &[], host.as_deref(), repo);
+                let mut message = format!(
+                    "neither {slug} nor {} has a board called {title:?}; `{}` and `{}` list \
+                     them",
+                    slug.owner,
+                    list(Some(slug)),
+                    list(None).flag_value("--owner", &slug.owner),
+                );
+                if !unread.is_empty() {
+                    message.push_str(&format!(" ({})", unread.join("; ")));
+                }
+                Err(not_found(&message))
+            }
+        }
+    }
+
+    /// [`IssueBoards::find`], with a title no board has (by title or id) as `None` rather than
+    /// an error; a title on both sides that case does not settle is still refused.
+    pub fn lookup(&self, title: &str) -> Result<Option<(Scope, ProjectRef)>> {
+        let slug = &self.slug;
+        // `id:N` is an id and nothing else.
+        if let Some(id) = title.trim().strip_prefix("id:") {
+            let id = id
+                .trim()
+                .parse::<ProjectId>()
+                .map_err(|_| usage(format!("{title:?} is not a board id; write it as id:12")))?;
+            return Ok(self.by_id(id));
+        }
+        // Bare digits are a title first and an id only when no title has them; both at once
+        // are refused rather than guessed.
+        let by_id = title.trim().parse::<ProjectId>().ok().and_then(|id| self.by_id(id));
+        let titled = match (self.repo.titled(title)?, self.owner.titled(title)?) {
+            (Some((scope, hit, _)), None) | (None, Some((scope, hit, _))) => Some((scope, hit)),
+            (Some((scope, hit, true)), Some((_, _, false)))
+            | (Some((_, _, false)), Some((scope, hit, true))) => Some((scope, hit)),
+            (Some((_, here, _)), Some((_, there, _))) => {
+                return Err(usage(format!(
+                    "{title:?} is a board of {slug} (id:{}) and of {} (id:{}); pass id:N instead",
+                    here.id, slug.owner, there.id
+                )));
+            }
+            (None, None) => None,
+        };
+        match (titled, by_id) {
+            (Some((_, named)), Some((_, numbered))) if named.id != numbered.id => {
+                Err(usage(format!(
+                    "{title:?} is the title of board id:{} and the id of board {:?}; pass \
+                     id:{} or id:{} instead",
+                    named.id, numbered.title, numbered.id, named.id
+                )))
+            }
+            (Some(hit), _) | (None, Some(hit)) => Ok(Some(hit)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Why each side whose boards were not searched was not: unreadable (with the reason), or
+    /// another user's.
+    pub fn unread(&self) -> Vec<String> {
+        let slug = &self.slug;
+        [self.repo.unread(&format!("{slug}'s")), self.owner.unread(&format!("{}'s", slug.owner))]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Why each side whose boards could not be read was not, with the reason: the sides where a
+    /// board not found may still be. Another user's side, never searched on purpose, is not one.
+    pub fn unreadable(&self) -> Vec<String> {
+        let slug = &self.slug;
+        [(&self.repo, format!("{slug}'s")), (&self.owner, format!("{}'s", slug.owner))]
+            .into_iter()
+            .filter(|(side, _)| matches!(side, Side::Unreadable(_)))
+            .filter_map(|(side, whose)| side.unread(&whose))
+            .collect()
+    }
+
+    /// The board with id `id`, on either side.
+    pub fn by_id(&self, id: ProjectId) -> Option<(Scope, ProjectRef)> {
+        self.repo.with_id(id).or_else(|| self.owner.with_id(id))
+    }
+}
+
+/// Move an issue that is already on a board into another of its columns.
+pub async fn move_card(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    column: ColumnId,
+    issue: IssueId,
+) -> Result<()> {
+    let body = MoveProjectIssueOption { column_id: column.get(), sorting: None };
+    at!(api, scope, move_project_issue / current_move_project_issue(id.get(), issue.get(), &body))
 }
 
 /// The column an issue lands in when none is named: the board's default, as in the web UI.
@@ -586,6 +775,23 @@ fn not_found(msg: &str) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::project::model::Column;
+
+    /// Bug this prevents: a recovered draft's missing board said to be perhaps out of sight
+    /// because the owner is another user, whose boards are never searched on purpose. Only a
+    /// side that could not be read is a reason the board may still be there.
+    #[test]
+    fn only_an_unreadable_side_is_unreadable() {
+        let slug: RepoSlug = "o/r".parse().unwrap();
+        let boards = IssueBoards {
+            slug: slug.clone(),
+            repo: Side::Unreadable(usage("forbidden")),
+            owner: Side::Unwritable("o".into()),
+        };
+        let unreadable = boards.unreadable();
+        assert_eq!(unreadable.len(), 1, "{unreadable:?}");
+        assert!(unreadable[0].contains("forbidden"), "{unreadable:?}");
+        assert_eq!(boards.unread().len(), 2);
+    }
 
     fn board() -> Vec<Column> {
         ["Backlog", "To Do", "Doing", "Done"]

@@ -43,6 +43,7 @@ pub mod view;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::Result;
 
+use crate::cmd::issue::attachment;
 use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
 
@@ -66,9 +67,9 @@ pub enum Cmd {
     Diff(diff::Args),
     /// Merge a pull request
     Merge(merge::Args),
-    /// Close a pull request without merging
+    /// Close one or more pull requests without merging
     Close(state::CloseArgs),
-    /// Reopen a closed pull request
+    /// Reopen one or more closed pull requests
     Reopen(state::ReopenArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),
@@ -77,7 +78,9 @@ pub enum Cmd {
     /// Comment on a pull request
     Comment(state::CommentArgs),
     /// Change a pull request's title, body, base or metadata
-    Edit(state::EditArgs),
+    // Boxed: the edit fields it shares with `issue edit` make it one of the largest leaves, and
+    // clippy's `large_enum_variant` measures the whole command tree by its largest one.
+    Edit(Box<state::EditArgs>),
     /// State, mergeability and checks, at a glance
     Status(checks::StatusArgs),
     /// CI checks (exit code 8 while pending)
@@ -92,6 +95,24 @@ pub enum Cmd {
     Resolve(threads::ResolveArgs),
     /// Reopen resolved inline review threads
     Unresolve(threads::UnresolveArgs),
+    /// Lock the conversation on a pull request, so only collaborators can comment
+    Lock(state::LockArgs),
+    /// Unlock the conversation on a pull request
+    Unlock(state::UnlockArgs),
+    /// Show what happened on a pull request, in order: comments, reviews, pushes, references
+    Timeline(state::TimelineArgs),
+    /// Files attached to a pull request or to one of its comments
+    #[command(subcommand)]
+    Attachment(attachment::AttachmentCmd<AttachmentTarget>),
+}
+
+/// The pull request an attachment leaf acts on. Required, not inferred from the branch: the
+/// leaves take names and files after it, and an optional positional cannot come first.
+#[derive(Debug, ClapArgs)]
+pub struct AttachmentTarget {
+    /// Pull request number, URL, or branch
+    #[arg(value_name = "PR")]
+    pub pr: crate::args::PrSelector,
 }
 
 impl Cmd {
@@ -103,6 +124,9 @@ impl Cmd {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
             Self::Comment(_) => FieldTable::Model(fields::FIELDS_COMMENT),
+            Self::Lock(_) | Self::Unlock(_) => FieldTable::Model(fields::FIELDS_ISSUE),
+            Self::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
+            Self::Attachment(_) => FieldTable::Model(fields::FIELDS_ATTACHMENT),
             Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
@@ -130,6 +154,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The checks below read only the command line, and run before the runtime exists.
     match &args.command {
         Cmd::Create(a) => {
+            create::validate(a)?;
             in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
@@ -160,8 +185,25 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Review(a) => {
             in_runtime(globals, emit, async |rt, out| review::run(rt, globals, a, out).await)
         }
+        Cmd::Lock(a) => in_runtime(globals, emit, async |rt, out| {
+            let change = crate::cmd::issue::lock::Change::Lock(a.reason.reason.as_ref());
+            state::run_lock(rt, globals, a.pr.as_ref(), change, out).await
+        }),
+        Cmd::Unlock(a) => in_runtime(globals, emit, async |rt, out| {
+            let change = crate::cmd::issue::lock::Change::Unlock;
+            state::run_lock(rt, globals, a.pr.as_ref(), change, out).await
+        }),
+        Cmd::Timeline(a) => in_runtime(globals, emit, async |rt, out| {
+            state::run_timeline(rt, globals, a, out).await
+        }),
         Cmd::Comment(a) => {
             in_runtime(globals, emit, async |rt, out| state::run_comment(rt, globals, a, out).await)
+        }
+        Cmd::Attachment(a) => {
+            a.action().validate()?;
+            in_runtime(globals, emit, async |rt, out| {
+                state::run_attachment(rt, globals, a, out).await
+            })
         }
         Cmd::Edit(a) => {
             let sets = state::EditSets::check(a)?;

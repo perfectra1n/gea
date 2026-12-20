@@ -216,6 +216,11 @@ impl BodySource<'_> {
             (None, None) => Ok(None),
         }
     }
+
+    /// [`BodySource::read`] from the process's stdin.
+    pub fn read_stdin(&self) -> Result<Option<String>> {
+        self.read(&mut std::io::stdin())
+    }
 }
 
 #[cfg(test)]

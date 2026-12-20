@@ -2,7 +2,7 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-Change an issue's title, body, labels, assignees or milestone
+Change an issue's title, body, labels, assignees, milestone, due date, boards or dependencies
 
 Usage: gea issue edit [OPTIONS] <NUMBER>
 
@@ -40,6 +40,36 @@ Options:
 
       --remove-milestone
           Clear the milestone
+
+      --deadline <DATE>
+          Set the due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
+
+      --remove-deadline
+          Clear the due date
+
+      --ref <REF>
+          The branch or tag the issue refers to
+
+      --remove-ref
+          Clear the issue's branch or tag
+
+      --add-project <TITLE>
+          Put it on this project board, by title (or id:N). Repeatable
+
+      --remove-project <TITLE>
+          Take it off this project board, by title (or id:N). Repeatable
+
+      --add-blocked-by <NUMBER>
+          Record that it must wait for this issue. Repeatable
+
+      --remove-blocked-by <NUMBER>
+          Remove that it must wait for this issue. Repeatable
+
+      --add-blocks <NUMBER>
+          Record that this issue must wait for it. Repeatable
+
+      --remove-blocks <NUMBER>
+          Remove that this issue must wait for it. Repeatable
 
   -h, --help
           Print help (see a summary with '-h')

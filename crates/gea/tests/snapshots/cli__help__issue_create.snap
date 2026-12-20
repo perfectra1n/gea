@@ -34,6 +34,25 @@ Options:
   -T <NAME>
           Start from a repository issue template, by name or file name
 
+      --deadline <DATE>
+          Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
+
+      --ref <REF>
+          The branch or tag the issue refers to
+
+  -p, --project <TITLE>
+          Put it on this project board, by title (or id:N): the repository's, or its owner's.
+          Repeatable
+
+      --blocked-by <NUMBER>
+          The issue must wait for this one: its number. Repeatable
+
+      --blocks <NUMBER>
+          This one must wait for the issue: its number. Repeatable
+
+      --attachment <FILE>
+          Attach this file. Repeatable
+
       --recover <FILE>
           Restore a draft written by an earlier failed run
 

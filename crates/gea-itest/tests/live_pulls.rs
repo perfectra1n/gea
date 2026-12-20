@@ -335,6 +335,64 @@ fn editing_closing_and_reopening_a_pull_request_leaves_everything_else_alone() {
     assert_eq!(pull(&repo, index)["state"], "open", "the reopen did not land");
 }
 
+/// Bug this prevents: `pr close N -d` deleting a head branch that has moved on since the pull
+/// request was closed, or that another open pull request is stacked on. Gitea keeps the
+/// pull request's `refs/pull/N/head` where the pull request left it; the live tip is the branch.
+#[test]
+fn closing_with_delete_branch_keeps_a_branch_that_moved_or_is_stacked_on() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr close"], hits: ["repoEditPullRequest", "repoDeleteBranch"]);
+    let repo = TestRepo::create_initialized(inst, "closedel");
+    let slug = repo.slug();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let n = open_pull_request(&repo, dir.path(), "moving", "moving.txt", "moving");
+    let before = pull(&repo, n)["head"]["sha"].as_str().unwrap_or_default().to_owned();
+
+    inst.gea(["pr", "close", &n.to_string(), "-R", &slug]).assert_ok("gea pr close");
+    commit_and_push(dir.path(), "moving", "later.txt", "later\n", "a commit after the close");
+
+    let (code, body) = repo.api("GET", "branches/moving", None);
+    assert_eq!(code, 200, "{body}");
+    let branch: serde_json::Value = serde_json::from_str(&body).expect("a branch");
+    let tip = branch["commit"]["id"].as_str().unwrap_or_default().to_owned();
+    let head_sha = pull(&repo, n)["head"]["sha"].as_str().unwrap_or_default().to_owned();
+    let (_, refs) = repo.api("GET", &format!("git/refs/pull/{n}/head"), None);
+    assert_ne!(tip, before, "the push did not move the branch");
+
+    // `head.sha` follows the branch; `refs/pull/N/head` stays where the pull request was.
+    assert_eq!(head_sha, tip, "Gitea's head.sha no longer follows the branch tip");
+    assert!(refs.contains(&before), "refs/pull/{n}/head moved with the branch: {refs}");
+
+    // Closed, and the branch has moved since: `-d` keeps it (with a note, on a terminal).
+    inst.gea(["pr", "close", &n.to_string(), "-d", "-R", &slug])
+        .assert_ok("gea pr close -d on a closed pull request");
+    let (code, _) = repo.api("GET", "branches/moving", None);
+    assert_eq!(code, 200, "a branch that moved after the close was deleted");
+
+    // Open, with another open pull request stacked on its head: `-d` closes it but keeps the
+    // branch, which Gitea would otherwise take the stacked pull request down with.
+    let open = |head: &str, base: &str| {
+        let (code, body) = repo.api(
+            "POST",
+            "pulls",
+            Some(&format!(r#"{{"title":"{head}","head":"{head}","base":"{base}","body":"x"}}"#)),
+        );
+        assert_eq!(code, 201, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).expect("a pull request")["number"]
+            .as_i64()
+            .expect("a number")
+    };
+    commit_and_push(dir.path(), "lower", "lower.txt", "lower\n", "lower");
+    let base = open("lower", "main");
+    commit_and_push(dir.path(), "upper", "upper.txt", "upper\n", "upper");
+    let upper = open("upper", "lower");
+    inst.gea(["pr", "close", &base.to_string(), "-d", "-R", &slug])
+        .assert_ok("gea pr close -d on a pull request another is stacked on");
+    let (code, _) = repo.api("GET", "branches/lower", None);
+    assert_eq!(code, 200, "the base of an open pull request was deleted");
+    assert_eq!(pull(&repo, upper)["state"], "open", "the stacked pull request was closed");
+}
+
 /// `gea pr ready` is a title edit and nothing else, because Gitea has no draft field and no
 /// `ready` endpoint — a pull request is a draft when its title carries a work-in-progress prefix.
 ///
@@ -1741,4 +1799,133 @@ fn checking_out_a_pull_request_fetches_the_servers_pull_ref() {
         "HEAD",
         "--detach must leave a detached HEAD rather than a branch"
     );
+}
+
+/// One commit on a new `branch` off `main`, through the contents route: no clone.
+fn branch_with_a_commit(repo: &TestRepo<'_>, branch: &str) {
+    let (code, body) = repo.api(
+        "POST",
+        &format!("contents/{branch}.txt"),
+        Some(&format!(r#"{{"content":"eAo=","branch":"main","new_branch":"{branch}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "committing to {branch} failed: HTTP {code}: {body}");
+}
+
+/// `pr create --deadline` and `pr edit --deadline` / `--remove-deadline` send the fields an issue
+/// does, and they land on the pull request.
+#[test]
+fn a_pull_request_takes_and_clears_a_deadline() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["pr create", "pr edit"], hits: ["repoCreatePullRequest", "repoEditPullRequest"]);
+    let repo = TestRepo::create_initialized(inst, "prdeadline");
+    let slug = repo.slug();
+    branch_with_a_commit(&repo, "due");
+    let n = inst
+        .gea([
+            "pr",
+            "create",
+            "--title",
+            "due",
+            "-b",
+            "",
+            "-H",
+            "due",
+            "-B",
+            "main",
+            "--deadline",
+            "2026-12-31",
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea pr create --deadline")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    let due = |p: &serde_json::Value| p["due_date"].as_str().map(str::to_owned);
+    assert!(
+        due(&pull(&repo, n)).is_some_and(|d| d.starts_with("2026-12-31")),
+        "the deadline did not land: {}",
+        pull(&repo, n)
+    );
+    inst.gea(["pr", "edit", &n.to_string(), "--deadline", "2027-01-15", "-R", &slug])
+        .assert_ok("gea pr edit --deadline");
+    assert!(due(&pull(&repo, n)).is_some_and(|d| d.starts_with("2027-01-15")));
+    inst.gea(["pr", "edit", &n.to_string(), "--remove-deadline", "-R", &slug])
+        .assert_ok("gea pr edit --remove-deadline");
+    assert_eq!(due(&pull(&repo, n)), None, "{}", pull(&repo, n));
+}
+
+/// `pr comment --edit-last` and `--delete`, and the five `pr attachment` leaves, on a pull
+/// request's own comments and files.
+#[test]
+fn a_pr_comment_and_attachments_round_trip() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "pr comment", "pr attachment list", "pr attachment upload", "pr attachment download",
+            "pr attachment edit", "pr attachment delete"
+        ]
+    );
+    let repo = TestRepo::create_initialized(inst, "prattach");
+    let slug = repo.slug();
+    branch_with_a_commit(&repo, "attach");
+    let (code, body) =
+        repo.api("POST", "pulls", Some(r#"{"title":"files","head":"attach","base":"main"}"#));
+    assert_eq!(code, 201, "{body}");
+    let n = serde_json::from_str::<serde_json::Value>(&body).expect("a pull request")["number"]
+        .as_i64()
+        .expect("a number")
+        .to_string();
+
+    let posted = inst
+        .gea(["pr", "comment", &n, "-b", "first take", "-R", &slug, "--json", "id"])
+        .assert_ok("gea pr comment")
+        .json();
+    let id = posted["id"].as_i64().expect("an id").to_string();
+    inst.gea(["pr", "comment", &n, "--edit-last", "-b", "second take", "-R", &slug])
+        .assert_ok("gea pr comment --edit-last");
+    let (code, body) = repo.api("GET", &format!("issues/comments/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("second take"), "{body}");
+    inst.gea(["pr", "comment", &n, "--delete", &id, "--yes", "-R", &slug])
+        .assert_ok("gea pr comment --delete");
+    let (code, _) = repo.api("GET", &format!("issues/comments/{id}"), None);
+    assert_eq!(code, 404, "the comment survived --delete");
+
+    let dir = std::env::temp_dir().join(format!("gea-itest-prattach-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "pull request notes\n").expect("a scratch file");
+    let list = || {
+        let out = inst.gea(["pr", "attachment", "list", &n, "-R", &slug, "--json", "name"]);
+        out.assert_ok("gea pr attachment list");
+        out.json().as_array().map_or_else(Vec::new, |a| {
+            a.iter().filter_map(|x| x["name"].as_str().map(str::to_owned)).collect::<Vec<_>>()
+        })
+    };
+    inst.gea(["pr", "attachment", "upload", &n, &file.to_string_lossy(), "-R", &slug])
+        .assert_ok("gea pr attachment upload");
+    inst.gea(["pr", "attachment", "edit", &n, "notes.txt", "--name", "kept.txt", "-R", &slug])
+        .assert_ok("gea pr attachment edit");
+    assert_eq!(list(), ["kept.txt"]);
+    let out = dir.join("out");
+    inst.gea([
+        "pr",
+        "attachment",
+        "download",
+        &n,
+        "kept.txt",
+        "-D",
+        &out.to_string_lossy(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea pr attachment download");
+    assert_eq!(std::fs::read(out.join("kept.txt")).expect("downloaded"), b"pull request notes\n");
+    inst.gea(["pr", "attachment", "delete", &n, "kept.txt", "--yes", "-R", &slug])
+        .assert_ok("gea pr attachment delete");
+    assert!(list().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

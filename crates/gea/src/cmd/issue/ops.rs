@@ -13,28 +13,34 @@
 //!   silently discard a label somebody else added between the read and the write.
 
 use futures::TryStreamExt;
-use gitea_client::fields;
 use gitea_client::query::{
     IssueGetCommentsQuery, IssueListBlocksQuery, IssueListIssueDependenciesQuery,
     IssueListIssuesQuery,
 };
+use gitea_client::{Api, fields};
+#[cfg(test)]
+use gitea_core::error::ErrorKind;
 use gitea_core::error::{Error, Result};
-use gitea_core::types::ids::{CommentId, IssueIndex, LabelId};
+use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::{IssueIndex, LabelId, ProjectId};
 use gitea_model::{Comment, Issue};
 
-use crate::args::{OpenClosed, UserArg, resolve_users};
+use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
-use crate::output::Table;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
-use super::shared::{self, Cx, IssuePatch};
+use super::meta::{self, IssueRef};
+use super::shared::{self, Change, Cx, Direction, IssuePatch, IssueVerb, Outcome};
 use super::{
-    Args, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs, ListArgs,
-    PinArgs, TargetArgs, ViewArgs,
+    Args, CloseArgs, Cmd, CommentArgs, CreateArgs, DeleteArgs, DependsArgs, DependsCmd, EditArgs,
+    ListArgs, PinArgs, TargetArgs, TargetsArgs, ViewArgs,
 };
+use super::{attachment, comment, lock, timeline};
 use crate::cmd::support::editor::BodySource;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::interact::Needed;
 use crate::cmd::support::resolve::{IdFallback, Matching, Miss, pick};
 use crate::cmd::support::targets::Plan;
@@ -46,6 +52,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // produces output at all produces an Issue.
     let table = match &args.command {
         Cmd::Comment(_) => fields::FIELDS_COMMENT,
+        Cmd::Timeline(_) => fields::FIELDS_TIMELINE_COMMENT,
+        Cmd::Attachment(_) => fields::FIELDS_ATTACHMENT,
         Cmd::Create(_)
         | Cmd::List(_)
         | Cmd::View(_)
@@ -55,29 +63,55 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         | Cmd::Delete(_)
         | Cmd::Pin(_)
         | Cmd::Unpin(_)
+        | Cmd::Lock(_)
+        | Cmd::Unlock(_)
         | Cmd::Depends(_) => fields::FIELDS_ISSUE,
     };
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Model(table))? else {
         return Ok(());
     };
+    if let Cmd::List(a) = &args.command {
+        validate_list(a)?;
+    }
+    if let Cmd::Create(a) = &args.command {
+        validate_create(a)?;
+    }
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let cx = &mut Cx::in_repo(&rt, globals, emit)?;
         match &args.command {
-            Cmd::Create(a) => create(cx, a).await,
+            Cmd::Create(a) => create(&rt, cx, a).await,
             Cmd::List(a) => list(cx, globals, a).await,
             Cmd::View(a) => view(cx, a).await,
-            Cmd::Close(a) => close(cx, &a.target, a.comment.as_deref()).await,
+            Cmd::Close(a) => close(cx, a).await,
             Cmd::Reopen(a) => reopen(cx, a).await,
-            Cmd::Comment(a) => comment(cx, a).await,
+            Cmd::Comment(a) => comment(&rt, cx, a).await,
             Cmd::Edit(a) => edit(cx, a).await,
             Cmd::Delete(a) => delete(cx, a).await,
             Cmd::Pin(a) => pin(cx, a).await,
             Cmd::Unpin(a) => unpin(cx, a).await,
+            Cmd::Lock(a) => {
+                lock(cx, &a.targets, lock::Change::Lock(a.reason.reason.as_ref())).await
+            }
+            Cmd::Unlock(a) => lock(cx, a, lock::Change::Unlock).await,
+            Cmd::Attachment(a) => {
+                let slug = cx.repo()?.clone();
+                let on = comment::On {
+                    slug: &slug,
+                    index: a.target().number,
+                    thread: comment::Thread::Issue,
+                    carried: cx.carried.as_ref(),
+                };
+                attachment::run(&rt, &cx.api, on, a.action(), &mut cx.emit, globals).await
+            }
+            Cmd::Timeline(a) => {
+                let slug = cx.repo()?.clone();
+                timeline::run(&cx.api, &slug, a.target.number, &a.opts, globals, &mut cx.emit).await
+            }
             Cmd::Depends(DependsCmd::List(a)) => depends_list(cx, a).await,
-            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, true).await,
-            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, false).await,
+            Cmd::Depends(DependsCmd::Add(a)) => depends_write(cx, a, Change::Add).await,
+            Cmd::Depends(DependsCmd::Remove(a)) => depends_write(cx, a, Change::Remove).await,
         }
     })
 }
@@ -99,13 +133,82 @@ struct Draft {
     assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
+    /// The due date to send, already the instant a create sends for its day.
+    #[serde(default)]
+    deadline: Option<gitea_core::types::Timestamp>,
+    #[serde(default)]
+    issue_ref: Option<IssueRef>,
+    /// The project boards to put it on, by id: a title may be renamed, or taken by another
+    /// board, before the draft is recovered.
+    #[serde(default)]
+    boards: Vec<ProjectId>,
+    /// The dependencies to record once it exists.
+    #[serde(default)]
+    blocked_by: Vec<IssueIndex>,
+    #[serde(default)]
+    blocks: Vec<IssueIndex>,
+    /// The files to attach once it exists, by absolute path, so `--recover` finds them from
+    /// wherever it is run.
+    #[serde(default)]
+    attachments: Vec<std::path::PathBuf>,
 }
 
-async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
+impl Draft {
+    /// The draft `--recover` names, read before anything else so its boards and dependencies
+    /// are checked as the flags' are.
+    fn read(path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
+        serde_json::from_str(&text).map_err(|e| {
+            support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
+        })
+    }
+}
+
+async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if a.web {
         return open_new_issue_page(cx, a);
     }
-    let draft = compose(cx, a).await?;
+    let saved = a.recover.as_deref().map(Draft::read).transpose()?;
+    // Found before anything is composed: a typo is refused before the editor opens, and before
+    // the issue exists. The boards and dependencies are the flags', or else the recovered
+    // draft's, of which one that has gone since is skipped with a warning instead.
+    let boards = match &saved {
+        Some(saved) if a.projects.projects.is_empty() => {
+            meta::find_saved_boards(&cx.api, cx.repo()?, &saved.boards).await?
+        }
+        Some(_) | None => meta::find_boards(&cx.api, cx.repo()?, &a.projects.projects).await?,
+    };
+    let links = match &saved {
+        Some(saved) if a.depends.blocked_by.is_empty() && a.depends.blocks.is_empty() => {
+            let depends = meta::DependsArg {
+                blocked_by: saved.blocked_by.clone(),
+                blocks: saved.blocks.clone(),
+            };
+            depends.validate()?;
+            meta::keep_existing_links(&cx.api, cx.repo()?, depends.links()).await?
+        }
+        Some(_) | None => {
+            a.depends.validate()?;
+            let links = a.depends.links();
+            meta::check_links(&cx.api, cx.repo()?, &links).await?;
+            links
+        }
+    };
+    // The files, likewise: one of the draft's that is gone is skipped with a warning.
+    let attach = match &saved {
+        Some(saved) if a.attach.files.is_empty() => {
+            attachment::AttachArg { files: still_there(&saved.attachments) }
+        }
+        Some(_) | None => attachment::AttachArg { files: a.attach.files.clone() },
+    };
+    attach.check()?;
+    let mut draft = compose(cx, a, saved).await?;
+    // Kept in the draft, so a create that fails saves them for `--recover` too.
+    draft.boards = boards.iter().map(meta::Board::id).collect();
+    (draft.blocked_by, draft.blocks) = meta::link_numbers(&links);
+    draft.attachments =
+        attach.files.iter().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())).collect();
     let body = create_option(cx, &draft).await?;
     let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
         Ok(i) => i,
@@ -124,7 +227,36 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             return Err(e);
         }
     };
-    emit_issue(cx, &issue, "Created")
+    // The issue exists: the steps after it each run, and any that failed are reported together,
+    // with the commands that finish the job, after the issue itself is shown.
+    let mut steps =
+        FollowUps::new(format!("issue #{} was created", issue.number), cx.carried.clone());
+    let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
+    meta::after_create(&mut steps, at, &issue, meta::Extras { boards: &boards, links: &links })
+        .await?;
+    let host = attachment::Host::Issue(issue.number);
+    attach.upload(&mut steps, rt, &cx.api, cx.repo()?, host, "issue").await?;
+    emit_issue(cx, &issue, "Created")?;
+    steps.finish()
+}
+
+/// The files of a recovered draft that are still there; one that is not is skipped with a
+/// warning naming it, rather than refusing the recover.
+fn still_there(files: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    files
+        .iter()
+        .filter(|f| {
+            let there = f.exists();
+            if !there {
+                support::warn(&format!(
+                    "the draft's attachment {} is gone; skipping it",
+                    f.display()
+                ));
+            }
+            there
+        })
+        .cloned()
+        .collect()
 }
 
 /// `--web`: the new-issue page, prefilled with whatever title and body were given.
@@ -139,15 +271,17 @@ fn open_new_issue_page(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
 
 /// The draft the flags describe, layered in order: a recovered draft, then a template, then the
 /// body and title flags, then the editor, then a prompt for a title still missing.
-async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Draft> {
+async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Draft> {
     // `--recover` first, so a template and explicit flags can still override the recovered
     // draft rather than being overridden by it.
-    let mut draft = match &a.recover {
-        Some(path) => recovered(a, path)?,
+    let mut draft = match saved {
+        Some(saved) => recovered(a, saved),
         None => Draft {
             labels: a.label.clone(),
             assignees: a.assignee.clone(),
             milestone: a.milestone.clone(),
+            deadline: a.deadline.due(),
+            issue_ref: a.issue_ref.clone(),
             ..Draft::default()
         },
     };
@@ -184,21 +318,18 @@ async fn compose(cx: &mut Cx, a: &CreateArgs) -> Result<Draft> {
     Ok(draft)
 }
 
-/// The draft saved at `path` by a failed create, with any label, assignee or milestone flag
+/// The draft a failed create saved, with any label, assignee, milestone, due date or ref flag
 /// given now taking precedence over the saved one.
-fn recovered(a: &CreateArgs, path: &std::path::Path) -> Result<Draft> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| support::usage(format!("--recover {}: {e}", path.display())))?;
-    let saved: Draft = serde_json::from_str(&text).map_err(|e| {
-        support::usage(format!("--recover {}: not a draft gea wrote ({e})", path.display()))
-    })?;
-    Ok(Draft {
+fn recovered(a: &CreateArgs, saved: Draft) -> Draft {
+    Draft {
         labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
-        title: saved.title,
-        body: saved.body,
-    })
+        deadline: a.deadline.due().or(saved.deadline),
+        issue_ref: a.issue_ref.clone().or(saved.issue_ref),
+        // The boards and dependencies are settled before composing; see `create`.
+        ..saved
+    }
 }
 
 /// Fill what the draft lacks from `template`, and add its labels to the draft's.
@@ -268,6 +399,8 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssu
         assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         milestone: milestone.map(|m| m.get()),
+        due_date: draft.deadline,
+        r#ref: draft.issue_ref.as_ref().map(|r| r.as_str().to_owned()),
         ..gitea_model::CreateIssueOption::default()
     })
 }
@@ -314,60 +447,100 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
 
 // ---------------------------------------------------------------------------------- list
 
+/// The refusals `list` can make from its flags alone, before the runtime.
+fn validate_list(a: &ListArgs) -> Result<()> {
+    if let (Some(since), Some(until)) = (a.since, a.until)
+        && since.0 > until.0
+    {
+        return Err(support::usage("--since is after --until, so no issue could match both"));
+    }
+    if a.web {
+        // The issues page takes its own query language, and these have no place in it. Refused
+        // rather than dropped: a page that ignored `-l bug` would look like an answer.
+        let carried_nowhere = [
+            ("-a/--assignee", a.assignee.is_some()),
+            ("--no-assignee", a.no_assignee),
+            ("-A/--author", a.author.is_some()),
+            ("--mention", a.mention.is_some()),
+            ("-l/--label", !a.label.is_empty()),
+            ("-m/--milestone", !a.milestone.is_empty()),
+            ("--since", a.since.is_some()),
+            ("--until", a.until.is_some()),
+            ("--kind all", a.kind == IssueKind::All),
+        ];
+        support::refuse_uncarried("the issues page with -s, --kind and -S only", &carried_nowhere)?;
+    }
+    Ok(())
+}
+
+/// `create -w` opens the new-issue form with the title and body; anything else would be lost.
+fn validate_create(a: &CreateArgs) -> Result<()> {
+    if !a.web {
+        return Ok(());
+    }
+    support::refuse_uncarried(
+        "the new-issue form with --title and -b/--body only",
+        &[
+            ("-F/--body-file", a.body_file.is_some()),
+            ("-e/--editor", a.editor),
+            ("-a/--assignee", !a.assignee.is_empty()),
+            ("-l/--label", !a.label.is_empty()),
+            ("-m/--milestone", a.milestone.is_some()),
+            ("-T", a.template.is_some()),
+            ("--deadline", a.deadline.deadline.is_some()),
+            ("--ref", a.issue_ref.is_some()),
+            ("-p/--project", !a.projects.projects.is_empty()),
+            ("--blocked-by", !a.depends.blocked_by.is_empty()),
+            ("--blocks", !a.depends.blocks.is_empty()),
+            ("--recover", a.recover.is_some()),
+            ("--attachment", !a.attach.files.is_empty()),
+        ],
+    )
+}
+
 async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     if a.web {
-        let url = cx
-            .web
-            .clone()
-            .repo(cx.repo()?)?
-            .segment("issues")?
-            .query(&[("state", a.state.as_query())]);
+        let page = match a.kind {
+            IssueKind::Pulls => "pulls",
+            IssueKind::Issues | IssueKind::All => "issues",
+        };
+        let mut query = vec![("state", a.state.as_query())];
+        if let Some(q) = &a.search {
+            query.push(("q", q.as_str()));
+        }
+        let url = cx.web.clone().repo(cx.repo()?)?.segment(page)?.query(&query);
         return cx.interact.open(&url);
     }
+    note_pulls(a.kind, &cx.term);
 
-    // `type=issues`: this endpoint answers with pull requests too, and a pull request that
-    // arrives in `gea issue list` is one `gea issue close` away from real damage.
-    let mut query =
-        IssueListIssuesQuery::default().with_state(a.state.as_query()).with_type("issues");
-    if !a.label.is_empty() {
-        query = query.with_labels(&a.label.join(","));
-    }
-    if let Some(m) = &a.milestone {
-        // The API takes names and falls back to ids, so a title goes straight through — and
-        // unlike `create`, a missing milestone here means "no matches", not an error.
-        query = query.with_milestones(m);
-    }
-    if let Some(user) = &a.assignee {
-        query = query.with_assigned_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(user) = &a.author {
-        query = query.with_created_by(&user.resolve(&cx.api).await?);
-    }
-    if let Some(q) = &a.search {
-        query = query.with_q(q);
-    }
-
+    let query = list_query(cx, a).await?;
     // `--paginate` with no explicit cap means "all of them"; otherwise 30, or `-L`/`--limit`,
     // starting `--page`'s worth in.
     let window = support::Window::new(a.limit, globals);
-    let cap = window.cap();
 
-    // The typed stream, capped with `take`. `ItemStream` follows the collection properly —
+    // The typed stream, capped by the window. `ItemStream` follows the collection properly —
     // terminating on the `Link` header rather than on a short page — which matters because
     // Gitea silently clamps `limit` to `max_response_items`, so `-L 100` on an instance whose
-    // page size is 50 would otherwise stop at 50 and exit 0. See
-    // `gitea_core::http::paginate`.
-    let issues: Vec<Issue> =
-        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
-    cx.trace(&format!("{} issue(s) after a cap of {cap}", issues.len()));
+    // page size is 50 would otherwise stop at 50 and exit 0. See `gitea_core::http::paginate`.
+    let stream = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query);
+    // `--no-assignee` has no server filter, so it filters while draining: `-L 5` is then five
+    // unassigned issues, not five issues less the assigned ones.
+    let issues: Vec<Issue> = if a.no_assignee {
+        window.drain(stream.try_filter(|i| std::future::ready(i.assignees.is_empty()))).await?
+    } else {
+        window.drain(stream).await?
+    };
+    cx.trace(&format!("{} issue(s) after a cap of {}", issues.len(), window.cap()));
 
     if cx.emit.machine() {
         return cx.emit.json(&issues);
     }
     // The banner's one job is to admit what it withheld, and a capped `ItemStream` cannot say:
-    // it stopped at `cap` and never reported how many were behind it. Scoped so the borrow of
-    // `cx.api` ends before the table is written.
-    let total = {
+    // it stopped at `cap` and never reported how many were behind it. A filtered list has no
+    // server count to ask for. Scoped so the borrow of `cx.api` ends before the table is written.
+    let total = if a.no_assignee {
+        None
+    } else {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.issue();
         support::total_if_truncated(issues.len(), window, |p| {
@@ -376,35 +549,106 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         .await
     };
     let repo = cx.repo()?.clone();
+    let (one, many) = a.kind.noun();
     if issues.is_empty() {
-        let otherwise = format!("no {} issues in {repo}", a.state.as_query());
+        let otherwise = format!("no {} {many} in {repo}", a.state.as_query());
         support::note(&cx.term, &window.empty_note(total, otherwise));
     }
     let n = total.unwrap_or(issues.len() as u64);
-    let noun = format!("{} issue{} in {repo}", a.state.as_query(), support::plural_s(n));
+    let noun = format!("{} {} in {repo}", a.state.as_query(), if n == 1 { one } else { many });
     let term = *cx.emit.term();
+    let kind = a.kind;
     // Still exit 0, with an empty table: emptiness is not an error.
     cx.emit.one(&issues, |table| {
         if issues.is_empty() {
             return;
         }
-        table.headers(["NUMBER", "STATE", "TITLE", "LABELS", "UPDATED"]);
-        for issue in &issues {
-            table.row([
-                format!("#{}", issue.number),
-                issue.state.to_string(),
-                issue.title.clone(),
-                issue
-                    .labels
-                    .iter()
-                    .map(|l| support::render::label_chip(&term, l))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
-            ]);
-        }
+        issue_rows(table, &issues, &term, kind);
         table.banner(support::banner(issues.len(), total, &noun));
     })
+}
+
+/// A note on stderr when a list of `kind` may hold pull requests, which the issue verbs refuse.
+pub(crate) fn note_pulls(kind: IssueKind, term: &Term) {
+    if kind.includes_pulls() {
+        support::note(
+            term,
+            "pull requests are included; `gea issue close` refuses them, use `gea pr close`",
+        );
+    }
+}
+
+/// The issue table `issue list` and `milestone issues` print, with a `KIND` column when the
+/// list holds both kinds.
+pub(crate) fn issue_rows(table: &mut Table, issues: &[Issue], term: &Term, kind: IssueKind) {
+    let with_kind = kind == IssueKind::All;
+    let mut headers = vec!["NUMBER"];
+    if with_kind {
+        headers.push("KIND");
+    }
+    headers.extend(["STATE", "TITLE", "LABELS", "UPDATED"]);
+    table.headers(headers);
+    for issue in issues {
+        let mut row = vec![format!("#{}", issue.number)];
+        if with_kind {
+            row.push(if issue.pull_request.is_some() { "pr" } else { "issue" }.to_owned());
+        }
+        row.extend([
+            issue.state.to_string(),
+            issue.title.clone(),
+            issue
+                .labels
+                .iter()
+                .map(|l| support::render::label_chip(term, l))
+                .collect::<Vec<_>>()
+                .join(", "),
+            support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
+        ]);
+        table.row(row);
+    }
+}
+
+/// The `GET /issues` query `list`'s filters describe, with every `@me` resolved.
+async fn list_query(cx: &Cx, a: &ListArgs) -> Result<IssueListIssuesQuery> {
+    // `type=issues` by default: this endpoint answers with pull requests too, and a pull request
+    // that arrives in `gea issue list` is one `gea issue close` away from real damage.
+    let mut query = IssueListIssuesQuery::default().with_state(a.state.as_query());
+    if let Some(kind) = a.kind.as_query() {
+        query = query.with_type(kind);
+    }
+    if !a.label.is_empty() {
+        query = query.with_labels(&a.label.join(","));
+    }
+    if !a.milestone.is_empty() {
+        // The API takes names and falls back to ids, so titles go straight through — and unlike
+        // `create`, a missing milestone here means "no matches", not an error.
+        query = query.with_milestones(&a.milestone.join(","));
+    }
+    // Gitea filters both on the time an issue was last updated.
+    if let Some(since) = a.since {
+        query = query.with_since(since.0);
+    }
+    if let Some(until) = a.until {
+        query = query.with_before(until.0);
+    }
+    if let Some(q) = &a.search {
+        query = query.with_q(q);
+    }
+    // One `GET /user` however many of these say `@me`.
+    let wanted = [a.assignee.clone(), a.author.clone(), a.mention.clone()];
+    let given: Vec<UserArg> = wanted.iter().flatten().cloned().collect();
+    let mut logins = resolve_users(&cx.api, &given).await?.into_iter();
+    let [assignee, author, mention] = wanted.map(|user| user.and_then(|_| logins.next()));
+    if let Some(login) = assignee {
+        query = query.with_assigned_by(&login);
+    }
+    if let Some(login) = author {
+        query = query.with_created_by(&login);
+    }
+    if let Some(login) = mention {
+        query = query.with_mentioned_by(&login);
+    }
+    Ok(query)
 }
 
 // ---------------------------------------------------------------------------------- view
@@ -418,7 +662,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
     // for output nobody reads. That is the guard `gea pr view` was missing.
     let (issue, comments) = if a.comments && !a.web && !cx.emit.machine() {
         let both = futures::join!(
-            shared::get_issue(cx, a.target.number),
+            shared::get_issue(&cx.api, cx.repo()?, a.target.number),
             all_comments(cx, a.target.number)
         );
         // Unwrapped in the order the two requests used to run in, rather than through
@@ -426,7 +670,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
         // arm the network happened to fail first.
         (both.0?, both.1?)
     } else {
-        (shared::get_issue(cx, a.target.number).await?, Vec::new())
+        (shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?, Vec::new())
     };
     if a.web {
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
@@ -503,130 +747,151 @@ async fn all_comments(cx: &Cx, index: IssueIndex) -> Result<Vec<Comment>> {
 
 // ------------------------------------------------------------------- close, reopen, delete
 
-async fn close(cx: &mut Cx, target: &TargetArgs, comment_text: Option<&str>) -> Result<()> {
-    let plan = numbered(&target.number).await?;
-    plan.run(async |index| {
+async fn close(cx: &mut Cx, a: &CloseArgs) -> Result<()> {
+    set_state(cx, &a.targets, OpenClosed::Closed, a.comment.as_deref()).await
+}
+
+async fn reopen(cx: &mut Cx, a: &TargetsArgs) -> Result<()> {
+    set_state(cx, a, OpenClosed::Open, None).await
+}
+
+/// Close or reopen every issue in `targets`.
+///
+/// An issue already in `state` is left alone (its line says so, the close comment is not
+/// posted) and counts as done: the user asked for a state, and it has that state.
+async fn set_state(
+    cx: &mut Cx,
+    targets: &TargetsArgs,
+    state: OpenClosed,
+    comment_text: Option<&str>,
+) -> Result<()> {
+    let verb = match state {
+        OpenClosed::Closed => IssueVerb::Close,
+        OpenClosed::Open => IssueVerb::Reopen,
+    };
+    for_each_issue(cx, targets, verb, async |api, slug, issue| {
+        if OpenClosed::try_from(&issue.state).ok() == Some(state) {
+            return Ok(Outcome::already(issue));
+        }
         // The comment goes first: closing and *then* failing to explain why is the worse order.
         if let Some(text) = comment_text {
             let body = gitea_model::CreateIssueCommentOption { body: text.to_owned() };
-            cx.api.issue().create_comment(cx.owner()?, cx.name()?, index.get(), &body).await?;
+            api.issue().create_comment(&slug.owner, &slug.name, issue.number.get(), &body).await?;
         }
-        let patch = IssuePatch { state: Some(OpenClosed::Closed), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await?;
-        emit_issue(cx, &issue, "Closed")
+        let patch = IssuePatch { state: Some(state), ..IssuePatch::default() };
+        shared::patch_issue(api, slug, issue.number, &patch).await.map(Outcome::changed)
     })
     .await
 }
 
-async fn reopen(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
-    let plan = numbered(&a.number).await?;
-    plan.run(async |index| {
-        let patch = IssuePatch { state: Some(OpenClosed::Open), ..IssuePatch::default() };
-        let issue = shared::patch_issue(cx, index, &patch).await?;
-        emit_issue(cx, &issue, "Reopened")
+async fn lock(cx: &mut Cx, targets: &TargetsArgs, change: lock::Change<'_>) -> Result<()> {
+    let verb = match change {
+        lock::Change::Lock(_) => IssueVerb::Lock,
+        lock::Change::Unlock => IssueVerb::Unlock,
+    };
+    for_each_issue(cx, targets, verb, async |api, slug, issue| {
+        lock::apply(api, slug, issue, change).await
     })
     .await
 }
 
-/// The plan for a state change. An issue number needs no lookup to be acted on: the write is
-/// what finds a missing one, so the request sequence stays one `PATCH` per issue.
-async fn numbered(number: &IssueIndex) -> Result<Plan<IssueIndex>> {
-    Plan::resolve(std::slice::from_ref(number), async |n: &IssueIndex| Ok(*n), |n| *n).await
-}
-
-async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+/// Check every issue in `targets` for `verb`, then `act` on each and print what it answered.
+async fn for_each_issue(
+    cx: &mut Cx,
+    targets: &TargetsArgs,
+    verb: IssueVerb,
+    mut act: impl AsyncFnMut(&Api, &RepoSlug, Issue) -> Result<Outcome>,
+) -> Result<()> {
+    let slug = cx.repo()?.clone();
+    let api = &cx.api;
     let plan = Plan::resolve(
-        std::slice::from_ref(&a.target.number),
-        async |n: &IssueIndex| shared::get_issue(cx, *n).await,
+        &targets.numbers,
+        async |n: &IssueIndex| shared::issue_target(api, &slug, *n, verb).await,
         |issue| issue.number,
     )
     .await?;
-    let repo = cx.repo()?.to_string();
-    plan.confirm(a.yes, |issue| {
-        format!("Delete issue #{} ({}) from {repo}", issue.number, issue.title)
-    })?;
+    let emit = &mut cx.emit;
     plan.run(async |issue| {
-        cx.api.issue().delete(cx.owner()?, cx.name()?, issue.number.get()).await?;
-        cx.emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
+        let outcome = act(api, &slug, issue).await?;
+        emit.one_text(&outcome, |_| outcome.line("issue", verb.done(), verb.state()))
+    })
+    .await
+}
+
+async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+    let slug = cx.repo()?.clone();
+    let api = &cx.api;
+    let plan = Plan::resolve(
+        &a.targets.numbers,
+        async |n: &IssueIndex| shared::issue_target(api, &slug, *n, IssueVerb::Delete).await,
+        |issue| issue.number,
+    )
+    .await?;
+    plan.confirm(a.yes, |issue| {
+        format!("Delete issue #{} ({}) from {slug}", issue.number, issue.title)
+    })?;
+    let emit = &mut cx.emit;
+    plan.run(async |issue| {
+        api.issue().delete(&slug.owner, &slug.name, issue.number.get()).await?;
+        emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
     })
     .await
 }
 
 // -------------------------------------------------------------------------------- comment
 
-async fn comment(cx: &mut Cx, a: &CommentArgs) -> Result<()> {
+async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
     if a.web {
-        let issue = shared::get_issue(cx, a.target.number).await?;
+        // The page is where the comment is typed: a body, an edit, a deletion or a file given
+        // here would be silently dropped.
+        support::refuse_uncarried(
+            "the issue's page",
+            &[
+                ("-b/--body", a.body.body.is_some()),
+                ("-F/--body-file", a.body.body_file.is_some()),
+                ("-e/--editor", a.body.editor),
+                ("--edit", a.mode.edit.is_some()),
+                ("--edit-last", a.mode.edit_last),
+                ("--delete", a.mode.delete.is_some()),
+                ("--delete-last", a.mode.delete_last),
+                ("--attachment", !a.attach.files.is_empty()),
+            ],
+        )?;
+        let issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
         return cx.interact.open(&support::WebUrl::from_server(&issue.html_url));
     }
-
-    let flags = BodySource {
-        text: a.body.as_deref(),
-        file: a.body_file.as_deref(),
-        names: support::editor::BODY,
+    let slug = cx.repo()?.clone();
+    let on = comment::On {
+        slug: &slug,
+        index: a.target.number,
+        thread: comment::Thread::Issue,
+        carried: cx.carried.as_ref(),
     };
-    let mut body = flags.read(&mut std::io::stdin())?.unwrap_or_default();
-
-    // Editing prefills the editor with what is there now, so `--edit <id> -e` is an amend
-    // rather than a blind overwrite.
-    if a.editor {
-        let seed = match a.edit {
-            Some(id) => existing_comment(cx, id).await?.body,
-            None => body.clone(),
-        };
-        body = cx.interact.edit(&seed, support::Ext::Markdown)?;
-    }
-    if body.trim().is_empty() {
-        if !support::may_prompt() {
-            return Err(support::usage(
-                "a comment needs a body; pass -b/--body, -F/--body-file, or -e/--editor",
-            ));
-        }
-        body = support::interact::ask(Needed::Flag("--body"), "Comment", None)?;
-        if body.trim().is_empty() {
-            return Err(support::usage("a comment needs a body"));
-        }
-    }
-
-    let comment = match a.edit {
-        // A comment id, **not** an issue index: this is `/issues/comments/{id}`, a different
-        // route from `/issues/{index}`. Passing one where the other belongs edits a real
-        // comment on some other issue.
-        Some(id) => {
-            let option = gitea_model::EditIssueCommentOption { body };
-            cx.api.issue().edit_comment(cx.owner()?, cx.name()?, id.get(), &option).await?
-        }
-        None => {
-            let option = gitea_model::CreateIssueCommentOption { body };
-            cx.api
-                .issue()
-                .create_comment(cx.owner()?, cx.name()?, a.target.number.get(), &option)
-                .await?
-        }
-    };
-
-    cx.emit.one_text(&comment, |_| format!("{}\n", comment.html_url))
-}
-
-async fn existing_comment(cx: &Cx, id: CommentId) -> Result<Comment> {
-    cx.api.issue().get_comment(cx.owner()?, cx.name()?, id.get()).await
+    comment::run(rt, &cx.api, on, &a.mode, &a.body, &a.attach, &mut cx.emit).await
 }
 
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let (issue, notes) = apply_edit(cx, a).await?;
+    let (issue, notes, steps) = apply_edit(cx, a).await?;
     for note in &notes {
         support::note(&cx.term, note);
     }
-    emit_issue(cx, &issue, "Updated")
+    emit_issue(cx, &issue, "Updated")?;
+    steps.finish()
 }
 
 /// The edit `a` asks for, written, and the issue as it is now with the notes about the edit (a
-/// `--remove-label` naming a label that is not attached). The notes come back only once the last
-/// write has gone through, so a failed edit never prints a note about a change it did not make.
-async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
+/// `--remove-label` naming a label that is not attached) and the steps after its `PATCH` (boards
+/// and dependencies), each recorded so a failed one is reported with what was done. The notes come
+/// back only once the `PATCH` has gone through, so a failed edit never prints a note about a
+/// change it did not make.
+async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, FollowUps)> {
     let assignees = validate_edit(a)?;
+    // Every board is found before anything is written.
+    let (add_boards, remove_boards) = a.projects.find(&cx.api, cx.repo()?).await?;
+    let links = a.depends.links();
+    meta::check_links(&cx.api, cx.repo()?, &links).await?;
 
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
     // an editor is consumed; the flags below then take the copy already read.
@@ -654,15 +919,35 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
+    patch.due = a.deadline.change();
+    patch.r#ref = a.issue_ref.change();
 
-    let notes = edit_labels(cx, a, &mut current).await?;
+    let (notes, relabelled) = edit_labels(cx, a, &mut current).await?;
 
-    let issue = if patch.is_empty() {
-        shared::get_issue(cx, a.target.number).await?
+    let n = a.target.number;
+    let mut issue = if patch.is_empty() {
+        shared::get_issue(&cx.api, cx.repo()?, n).await?
     } else {
-        shared::patch_issue(cx, a.target.number, &patch).await?
+        shared::patch_issue(&cx.api, cx.repo()?, n, &patch).await?
     };
-    Ok((issue, notes))
+    // A label change is a write too, so an edit of only labels and boards is "updated".
+    let what = match (patch.is_empty(), relabelled) {
+        (true, false) => format!("issue #{n} was found"),
+        (false, _) | (true, true) => format!("issue #{n} was updated"),
+    };
+    let mut steps = FollowUps::new(what, cx.carried.clone());
+    let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
+    if !extras.is_empty() {
+        let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
+        meta::after_edit(&mut steps, at, &issue, extras).await?;
+        // Neither is in the patch's answer; the issue is read again to show them. A failed read
+        // shows the issue as the `PATCH` answered, and is reported with the steps.
+        match shared::get_issue(&cx.api, cx.repo()?, n).await {
+            Ok(read) => issue = read,
+            Err(e) => steps.fail(format!("read issue #{n} again to show it"), e)?,
+        }
+    }
+    Ok((issue, notes, steps))
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
@@ -672,6 +957,8 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
     let assignees = SetEdit::new(&a.add_assignee, &a.remove_assignee);
     labels.validate("label", Compare::IgnoreCase)?;
     assignees.validate("assignee", Compare::IgnoreCase)?;
+    a.projects.sets()?;
+    a.depends.validate(a.target.number)?;
     let nothing = a.title.is_none()
         && a.body.is_none()
         && a.body_file.is_none()
@@ -679,12 +966,18 @@ fn validate_edit(a: &EditArgs) -> Result<SetEdit<'_, UserArg>> {
         && labels.is_empty()
         && assignees.is_empty()
         && a.milestone.is_none()
-        && !a.remove_milestone;
+        && !a.remove_milestone
+        && a.deadline.is_empty()
+        && a.issue_ref.is_empty()
+        && a.projects.is_empty()
+        && a.depends.is_empty();
     if nothing {
         return Err(support::usage(
             "nothing to change; pass --title, -b/--body, -e/--editor, --add-label, \
-             --remove-label, --add-assignee, --remove-assignee, -m/--milestone or \
-             --remove-milestone",
+             --remove-label, --add-assignee, --remove-assignee, -m/--milestone, \
+             --remove-milestone, --deadline, --remove-deadline, --ref, --remove-ref, \
+             --add-project, --remove-project, --add-blocked-by, --remove-blocked-by, \
+             --add-blocks or --remove-blocks",
         ));
     }
     Ok(assignees)
@@ -745,15 +1038,17 @@ async fn edited_assignees(
 /// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
 /// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
 /// resolved before the first write, so a typo in the second name changes nothing. Answers the
-/// notes about the edit, for the caller to print once its last write has gone through.
-async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Vec<String>> {
+/// notes about the edit, for the caller to print once its last write has gone through, and
+/// whether a label was written.
+async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<(Vec<String>, bool)> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     if labels.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let attached = current.get(cx).await?.labels.clone();
     let (change, notes) =
         support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
+    let wrote = !change.add.is_empty() || !change.remove.is_empty();
     if !change.add.is_empty() {
         shared::add_labels(cx, a.target.number, &change.add).await?;
     }
@@ -763,7 +1058,7 @@ async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<Vec
             .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
             .await?;
     }
-    Ok(notes)
+    Ok((notes, wrote))
 }
 
 /// The issue as the server has it now, read at most once and only when a flag needs it.
@@ -781,7 +1076,7 @@ impl Current {
     async fn get(&mut self, cx: &Cx) -> Result<&Issue> {
         let issue = match self.issue.take() {
             Some(issue) => issue,
-            None => shared::get_issue(cx, self.number).await?,
+            None => shared::get_issue(&cx.api, cx.repo()?, self.number).await?,
         };
         Ok(self.issue.insert(issue))
     }
@@ -802,7 +1097,7 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     // Pinning something already pinned is a 400 from Gitea, and `gea issue pin 42
     // --position 1` on an already-pinned issue is a completely reasonable thing to type. One
     // read makes it work instead of failing on the first of two calls.
-    let issue = shared::get_issue(cx, a.target.number).await?;
+    let issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
     let mut wrote = false;
     if issue.pin_order == 0 {
         cx.api.issue().pin_issue(cx.owner()?, cx.name()?, a.target.number.get()).await?;
@@ -821,7 +1116,8 @@ async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
     // the write has to come from a fresh read. When nothing was written — an issue that was
     // already pinned and no `--position` to move it to — the issue already in hand *is* the
     // current one, and re-reading it is a round trip that can only answer with what we have.
-    let issue = if wrote { shared::get_issue(cx, a.target.number).await? } else { issue };
+    let issue =
+        if wrote { shared::get_issue(&cx.api, cx.repo()?, a.target.number).await? } else { issue };
     emit_issue(cx, &issue, "Pinned")
 }
 
@@ -829,7 +1125,7 @@ async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
     cx.api.issue().unpin_issue(cx.owner()?, cx.name()?, a.number.get()).await?;
     if cx.emit.machine() {
         // Unpinning answers with no body, so the document comes from a fresh read.
-        let issue = shared::get_issue(cx, a.number).await?;
+        let issue = shared::get_issue(&cx.api, cx.repo()?, a.number).await?;
         return cx.emit.json(&issue);
     }
     cx.emit.text(&format!("Unpinned issue #{}\n", a.number))
@@ -837,55 +1133,22 @@ async fn unpin(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 
 // ------------------------------------------------------------------------- dependencies
 
-/// Which of Gitea's two dependency endpoints a flag means.
-///
-/// `/issues/{i}/dependencies` holds the issues that must be finished **before** `i`;
-/// `/issues/{i}/blocks` holds the ones that are waiting **on** `i`. Naming them after the
-/// endpoints would leave every reader guessing, so the flags are `--blocked-by` and `--blocks`.
-async fn depends_write(cx: &mut Cx, a: &DependsArgs, add: bool) -> Result<()> {
-    let slug = cx.repo()?.clone();
-    let (other, blocked_by) = match (a.blocked_by, a.blocks) {
-        (Some(n), None) => (n, true),
-        (None, Some(n)) => (n, false),
+/// `issue depends add|remove`: one dependency, in the direction its flag names.
+async fn depends_write(cx: &mut Cx, a: &DependsArgs, change: Change) -> Result<()> {
+    let (other, direction) = match (a.blocked_by, a.blocks) {
+        (Some(n), None) => (n, Direction::BlockedBy),
+        (None, Some(n)) => (n, Direction::Blocks),
         // clap's ArgGroup makes both and neither unreachable; a panic here would be a crash on
         // a command line, so it is an error instead.
         _ => return Err(support::usage("pass exactly one of --blocked-by or --blocks")),
     };
-    if other == a.target.number {
+    let this = a.target.number;
+    if other == this {
         return Err(support::usage("an issue cannot depend on itself"));
     }
-
-    let meta = gitea_model::IssueMeta {
-        index: Some(other.get()),
-        owner: Some(slug.owner.clone()),
-        repo: Some(slug.name.clone()),
-    };
-    // Gitea declares `{index}` as a string on the dependency routes, and as an integer
-    // everywhere else.
-    let index = &a.target.number.get().to_string();
-    let issue = match (add, blocked_by) {
-        (true, true) => {
-            cx.api.issue().create_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, true) => {
-            cx.api.issue().remove_issue_dependencies(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (true, false) => {
-            cx.api.issue().create_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
-        (false, false) => {
-            cx.api.issue().remove_issue_blocking(&slug.owner, &slug.name, index, &meta).await?
-        }
-    };
-
-    // Spelled out per case rather than assembled from fragments: "#42 is now blocks #9" is
-    // what fragment-joining produces, and a sentence a user cannot parse is not a confirmation.
-    let this = a.target.number;
-    cx.emit.one_text(&issue, |_| match (add, blocked_by) {
-        (true, true) => format!("#{this} is now blocked by #{other}\n"),
-        (false, true) => format!("#{this} is no longer blocked by #{other}\n"),
-        (true, false) => format!("#{this} now blocks #{other}\n"),
-        (false, false) => format!("#{this} no longer blocks #{other}\n"),
+    let issue = shared::link(&cx.api, cx.repo()?, this, other, direction, change).await?;
+    cx.emit.one_text(&issue, |_| {
+        format!("{}\n", shared::link_sentence(this, other, direction, change))
     })
 }
 
@@ -962,9 +1225,12 @@ fn push_dependencies(table: &mut Table, direction: &str, issues: &[Issue]) {
 /// One issue, rendered the way every mutating verb renders it: JSON when asked, otherwise the
 /// line a human wants — what happened, and the URL to look at.
 fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
-    cx.emit.one_text(issue, |_| {
-        format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
-    })
+    cx.emit.one_text(issue, |_| issue_line(issue, verb))
+}
+
+/// What a mutating verb prints for a person: what happened, and the URL to look at.
+fn issue_line(issue: &Issue, verb: &str) -> String {
+    format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
 }
 
 #[cfg(test)]
@@ -1121,6 +1387,10 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
+            projects: Default::default(),
+            depends: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1169,6 +1439,10 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
+            projects: Default::default(),
+            depends: Default::default(),
         };
         edit(&mut cx, &args).await.unwrap();
 
@@ -1186,16 +1460,1211 @@ mod tests {
     /// sends `body:""` (erasing the body) and `assignees:[]` (unassigning everybody).
     #[tokio::test]
     async fn close_sends_only_the_state() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/issues/42",
-            Canned::json(200, issue_42()),
-        ));
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    Canned::json(200, issue_42()),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/issues/42",
+                    Canned::json(200, issue_42()),
+                ),
+        );
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        close(&mut cx, &TargetArgs { number: IssueIndex::new(42) }, None).await.unwrap();
-        assert_eq!(fake.calls()[0].body_str(), r#"{"state":"closed"}"#);
+        let args = CloseArgs { targets: targets(&[42]), comment: None };
+        close(&mut cx, &args).await.unwrap();
+        let patch = testing::calls(&fake, "PATCH", "/api/v1/repos/perf3ct/gea/issues/42");
+        assert_eq!(patch[0].body_str(), r#"{"state":"closed"}"#);
+    }
+
+    fn targets(ns: &[i64]) -> TargetsArgs {
+        TargetsArgs { numbers: ns.iter().copied().map(IssueIndex::new).collect() }
+    }
+
+    /// Issues 1 to 3 of `o/r`, open, where `missing` is a 404 and `pull` is a pull request;
+    /// each answers a PATCH with itself closed.
+    fn several(missing: Option<i64>, pull: Option<i64>, closed: Option<i64>) -> Arc<FakeTransport> {
+        let mut fake = testing::transport();
+        for n in 1..=3 {
+            let path = format!("/api/v1/repos/o/r/issues/{n}");
+            let state = if Some(n) == closed { "closed" } else { "open" };
+            let extra = if Some(n) == pull { r#","pull_request":{"merged":false}"# } else { "" };
+            let read = if Some(n) == missing {
+                Canned::json(404, r#"{"message":"issue does not exist"}"#)
+            } else {
+                Canned::json(
+                    200,
+                    format!(
+                        r#"{{"number":{n},"title":"t{n}","state":"{state}","html_url":"https://forge.test/o/r/issues/{n}"{extra}}}"#
+                    ),
+                )
+            };
+            let closed = Canned::json(
+                200,
+                format!(
+                    r#"{{"number":{n},"title":"t{n}","state":"closed","html_url":"https://forge.test/o/r/issues/{n}"}}"#
+                ),
+            );
+            fake = testing::on(fake, "GET", &path, read);
+            fake = testing::on(fake, "PATCH", &path, closed);
+            fake = testing::on(fake, "DELETE", &path, testing::empty());
+        }
+        Arc::new(fake)
+    }
+
+    fn writes(fake: &FakeTransport) -> Vec<String> {
+        testing::requests(fake).into_iter().filter(|r| !r.starts_with("GET")).collect()
+    }
+
+    /// Bug this prevents: closing #1 and then stopping at a typo in #2, leaving the user to
+    /// work out what changed. Every number is read first; one bad one means no write at all.
+    #[test]
+    fn close_checks_every_issue_before_closing_any() {
+        let fake = several(Some(2), None, None);
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "2", "3", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        // The one failure is a missing issue, so the batch exits as a missing issue does.
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        assert_eq!(out, "");
+    }
+
+    /// Bug this prevents: `gea issue close 2` on a pull request closing the pull request.
+    #[test]
+    fn close_refuses_a_pull_request_before_any_write() {
+        let fake = several(None, Some(2), None);
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("gea pr close 2 --host forge.test -R o/r"), "{e}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        // The refusal is the one failure, so the batch exits 2 as it does.
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
+    /// Closing a closed issue changes nothing, says so, and succeeds.
+    #[test]
+    fn closing_a_closed_issue_writes_nothing_and_succeeds() {
+        let fake = several(None, None, Some(1));
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "-c", "why", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "not even the comment: {:?}", testing::requests(&fake));
+        assert_eq!(out, "Issue #1 (t1) is already closed\nhttps://forge.test/o/r/issues/1\n");
+    }
+
+    /// With one target, today's output and exit code: a missing issue is exit 5 naming it.
+    #[test]
+    fn one_target_keeps_its_output_and_exit_code() {
+        let fake = several(Some(3), None, None);
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "3", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let (result, out) =
+            testing::run_captured(&["issue", "close", "1", "-R", "o/r"], fake, testing::checkout);
+        result.unwrap();
+        assert_eq!(out, "Closed issue #1 (t1)\nhttps://forge.test/o/r/issues/1\n");
+    }
+
+    /// Several targets under `--json` are one array; one target is the bare object.
+    #[test]
+    fn several_targets_print_one_json_array_and_one_the_bare_object() {
+        let fake = several(None, None, None);
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r", "--json", "number,state"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            out,
+            "[{\"number\":1,\"state\":\"closed\"},{\"number\":2,\"state\":\"closed\"}]\n"
+        );
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "3", "-R", "o/r", "--json", "number,state"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "{\"number\":3,\"state\":\"closed\"}\n");
+    }
+
+    /// Bug this prevents: `issue close 1 2 --json number --dry-run`, with #1 already closed,
+    /// printing `[{"number":1}]`, as if #2 were not part of the operation. A dry run that withheld
+    /// any target's write prints no array: the preview report is the answer.
+    #[test]
+    fn a_dry_run_that_withheld_some_writes_prints_no_partial_array() {
+        let fake = several(None, None, Some(1));
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r", "--json", "number", "--dry-run"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        assert!(!out.contains('['), "{out}");
+    }
+
+    /// Bug this prevents: a failed write of the array (here, `--output` naming a directory)
+    /// replacing the `TargetsFailed` that names the target which failed. That is still the
+    /// error, exit 1.
+    #[test]
+    fn failed_targets_outlive_a_failed_write_of_the_results() {
+        let mut fake = testing::transport();
+        for n in 1..=2 {
+            let path = format!("/api/v1/repos/o/r/issues/{n}");
+            let body = format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#);
+            fake = testing::on(fake, "GET", &path, Canned::json(200, body.clone()));
+            let patch = if n == 2 {
+                Canned::json(403, r#"{"message":"you may not"}"#)
+            } else {
+                Canned::json(200, body.replace("open", "closed"))
+            };
+            fake = testing::on(fake, "PATCH", &path, patch);
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let output = dir.path().display().to_string();
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r", "--json", "number", "--output", &output],
+            Arc::new(fake),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::TargetsFailed { .. }), "{e:?}");
+    }
+
+    /// Issue 1, unlocked, and issue 2, locked, with the lock routes answering; issue 3 is a
+    /// pull request.
+    fn lockable() -> Arc<FakeTransport> {
+        let mut fake = testing::transport();
+        for (n, locked, pull) in
+            [(1, false, ""), (2, true, ""), (3, false, r#","pull_request":{}"#)]
+        {
+            let path = format!("/api/v1/repos/o/r/issues/{n}");
+            let body = format!(
+                r#"{{"number":{n},"title":"t{n}","state":"open","is_locked":{locked},"html_url":"https://forge.test/o/r/issues/{n}"{pull}}}"#
+            );
+            fake = testing::on(fake, "GET", &path, Canned::json(200, body));
+            fake = testing::on(fake, "PUT", &format!("{path}/lock"), testing::empty());
+            fake = testing::on(fake, "DELETE", &format!("{path}/lock"), testing::empty());
+        }
+        Arc::new(fake)
+    }
+
+    /// Bug this prevents: `issue lock 4 5` with the lock of #4 made and the read after it
+    /// failing, reporting #4 as failed, so a re-run said "already locked". A lock that went
+    /// through is done; the failed read is a warning.
+    #[test]
+    fn a_failed_read_after_a_lock_does_not_fail_the_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&reads);
+        let path = "/api/v1/repos/o/r/issues/1";
+        let fake = testing::on_fn(testing::transport(), "GET", path, move |_| {
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => Canned::json(
+                    200,
+                    r#"{"number":1,"title":"t1","state":"open","is_locked":false,"html_url":"https://forge.test/o/r/issues/1"}"#,
+                ),
+                _ => Canned::json(502, r#"{"message":"bad gateway"}"#),
+            }
+        });
+        let fake = Arc::new(testing::on(fake, "PUT", &format!("{path}/lock"), testing::empty()));
+        let (result, out) = testing::run_captured(
+            &["issue", "lock", "1", "-R", "o/r", "--json", "number,is_locked"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "the read after the lock was tried");
+        assert_eq!(out, "{\"number\":1,\"is_locked\":true}\n");
+    }
+
+    /// `-r too-heated` is sent the way Gitea's own UI writes it.
+    #[test]
+    fn lock_sends_the_gitea_reason_string() {
+        let fake = lockable();
+        let (result, out) = testing::run_captured(
+            &["issue", "lock", "1", "-r", "too-heated", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PUT", "/api/v1/repos/o/r/issues/1/lock"),
+            serde_json::json!({"lock_reason": "Too heated"})
+        );
+        assert_eq!(out, "Locked issue #1 (t1)\nhttps://forge.test/o/r/issues/1\n");
+    }
+
+    /// Gitea stores the reason as free text, so one of your own is sent as typed.
+    #[test]
+    fn an_unknown_reason_is_passed_through() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "1", "-r", "Bikeshedding", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PUT", "/api/v1/repos/o/r/issues/1/lock"),
+            serde_json::json!({"lock_reason": "Bikeshedding"})
+        );
+    }
+
+    /// Locking a locked issue sends nothing and succeeds; with another issue, only that one
+    /// is locked.
+    #[test]
+    fn locking_a_locked_issue_writes_nothing() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "1", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["PUT /api/v1/repos/o/r/issues/1/lock"]);
+    }
+
+    /// A reason given for a locked issue is not sent: Gitea would answer 204 and keep the old
+    /// one, so the command says the reason was not changed instead of implying it was.
+    #[test]
+    fn a_new_reason_for_a_locked_issue_writes_nothing() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "lock", "2", "-r", "spam", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
+    /// An issue already in the asked-for state says so, rather than claiming the change.
+    #[test]
+    fn an_issue_already_locked_says_already_locked() {
+        let (result, out) = testing::run_captured(
+            &["issue", "lock", "2", "-R", "o/r"],
+            lockable(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "Issue #2 (t2) is already locked\nhttps://forge.test/o/r/issues/2\n");
+    }
+
+    /// A pull request is refused before anything is written, naming the `pr` spelling.
+    #[test]
+    fn unlock_refuses_a_pull_request() {
+        let fake = lockable();
+        let (result, _) = testing::run_captured(
+            &["issue", "unlock", "2", "3", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "the refusal's exit code: {e}");
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(shown.contains("gea pr unlock 3"), "{shown}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
+    const ISSUES: &str = "/api/v1/repos/o/r/issues";
+
+    /// A page of four: an assigned issue, an unassigned one, an assigned pull request, an
+    /// unassigned pull request.
+    fn mixed_page() -> Arc<FakeTransport> {
+        let page = serde_json::json!([
+            {"number": 1, "title": "a", "state": "open", "assignees": [{"login": "bob"}]},
+            {"number": 2, "title": "b", "state": "open", "assignees": []},
+            {"number": 3, "title": "c", "state": "open", "assignees": [{"login": "bob"}], "pull_request": {}},
+            {"number": 4, "title": "d", "state": "open", "pull_request": {}},
+        ]);
+        Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            ISSUES,
+            testing::one_page(&page.to_string()),
+        ))
+    }
+
+    /// `--kind all` leaves `type` out, so both kinds come back, and says which is which.
+    #[test]
+    fn kind_all_sends_no_type_and_adds_a_kind_column() {
+        let fake = mixed_page();
+        let (result, out) = testing::run_captured(
+            &["issue", "list", "--kind", "all", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let call = &testing::calls(&fake, "GET", ISSUES)[0];
+        assert_eq!(call.query_param("type"), None, "{}", call.query);
+        let kinds: Vec<&str> = out.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+        assert_eq!(kinds, ["issue", "issue", "pr", "pr"], "{out}");
+
+        let (result, _) = testing::run_captured(
+            &["issue", "list", "--kind", "pulls", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let call = &testing::calls(&fake, "GET", ISSUES)[1];
+        assert_eq!(call.query_param("type"), Some("pulls"));
+    }
+
+    /// Bug this prevents: `-L 2 --no-assignee` filtering after the cap, which shows one
+    /// unassigned issue (or none) where two exist. The filter runs while draining.
+    #[test]
+    fn no_assignee_fills_the_limit_with_unassigned_issues() {
+        let fake = mixed_page();
+        let (result, out) = testing::run_captured(
+            &[
+                "issue",
+                "list",
+                "--kind",
+                "all",
+                "--no-assignee",
+                "-L",
+                "2",
+                "-R",
+                "o/r",
+                "--json",
+                "number",
+            ],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "[{\"number\":2},{\"number\":4}]\n");
+    }
+
+    /// Each filter reaches the query under the name Gitea reads.
+    #[test]
+    fn mention_since_until_and_two_milestones_reach_the_query() {
+        let fake = mixed_page();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "list",
+                "--mention",
+                "carol",
+                "--since",
+                "2026-01-01T00:00:00Z",
+                "--until",
+                "2026-02-01T00:00:00Z",
+                "-m",
+                "1.0",
+                "-m",
+                "1.1",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let call = &testing::calls(&fake, "GET", ISSUES)[0];
+        assert_eq!(call.query_param("mentioned_by"), Some("carol"));
+        assert_eq!(call.query_param("since"), Some("2026-01-01T00%3A00%3A00Z"));
+        assert_eq!(call.query_param("before"), Some("2026-02-01T00%3A00%3A00Z"));
+        assert_eq!(call.query_param("milestones"), Some("1.0%2C1.1"));
+        assert_eq!(call.query_param("type"), Some("issues"));
+    }
+
+    /// A window that cannot hold anything is refused before any request.
+    #[test]
+    fn until_before_since_is_a_usage_error() {
+        let fake = mixed_page();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "list",
+                "--since",
+                "2026-02-01T00:00:00Z",
+                "--until",
+                "2026-01-01T00:00:00Z",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(fake.calls().is_empty());
+    }
+
+    /// Bug this prevents: `--web -l bug` opening the unfiltered page as if it were the answer.
+    #[test]
+    fn web_refuses_a_filter_it_cannot_carry() {
+        let fake = mixed_page();
+        let (result, _) = testing::run_captured(
+            &["issue", "list", "-w", "-l", "bug", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("-l/--label"), "{e}");
+        let (result, out) = testing::run_captured(
+            &["issue", "list", "-w", "--kind", "pulls", "-S", "crash", "-s", "closed", "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "https://forge.test/o/r/pulls?state=closed&q=crash\n");
+    }
+
+    /// Bug this prevents: `-w` with a flag the page cannot carry opening the browser and
+    /// dropping the flag: a file never attached, a comment never deleted.
+    #[test]
+    fn web_refuses_an_attachment_and_a_comment_mode() {
+        for (argv, flag) in [
+            (
+                &["issue", "create", "-w", "--title", "t", "--attachment", "x.log"][..],
+                "--attachment",
+            ),
+            (&["issue", "comment", "4", "-w", "--delete-last", "--yes"][..], "--delete-last"),
+            (&["issue", "comment", "4", "-w", "--attachment", "x.log"][..], "--attachment"),
+            (&["issue", "comment", "4", "-w", "-b", "hi"][..], "-b/--body"),
+        ] {
+            let fake = Arc::new(testing::transport());
+            let mut argv = argv.to_vec();
+            argv.extend(["-R", "o/r"]);
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains(flag), "{argv:?}: {e}");
+            assert!(fake.calls().is_empty(), "{argv:?}");
+        }
+    }
+
+    /// `o/r` answering a create and a PATCH of issue 1 with issue 1.
+    fn writable() -> Arc<FakeTransport> {
+        let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1"}"#;
+        let fake = testing::on(testing::transport(), "POST", ISSUES, Canned::json(201, one));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", Canned::json(200, one));
+        Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", Canned::json(200, one)))
+    }
+
+    /// The deadline is the end of its UTC day, and the ref goes as typed.
+    #[test]
+    fn create_sends_deadline_and_ref() {
+        let fake = writable();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "t",
+                "-b",
+                "",
+                "--deadline",
+                "2026-12-31",
+                "--ref",
+                "main",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let sent = testing::body(&fake, "POST", ISSUES);
+        assert_eq!(sent["due_date"], "2026-12-31T10:59:59Z", "on the 31st everywhere: {sent}");
+        assert_eq!(sent["ref"], "main", "{sent}");
+    }
+
+    /// `--remove-deadline` sends the clear alone, never a date beside it.
+    #[test]
+    fn edit_remove_deadline_sends_unset_due_date_only() {
+        let fake = writable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--remove-deadline", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
+            serde_json::json!({"unset_due_date": true})
+        );
+    }
+
+    /// A deadline alone, or a ref alone, is something to change.
+    #[test]
+    fn edit_with_only_deadline_is_not_nothing_to_change() {
+        let fake = writable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--deadline", "2026-12-31", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
+            serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"})
+        );
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--remove-ref", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        let (result, _) =
+            testing::run_captured(&["issue", "edit", "1", "-R", "o/r"], fake, testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("--remove-deadline"));
+    }
+
+    /// A draft saved before the deadline and ref existed still recovers.
+    #[test]
+    fn a_recovered_draft_without_deadline_still_parses() {
+        let draft: Draft = serde_json::from_str(r#"{"title":"t","body":"b"}"#).unwrap();
+        assert_eq!((draft.deadline, draft.issue_ref), (None, None));
+    }
+
+    /// Bug this prevents: `issue create --recover` after a failed create dropping the boards and
+    /// dependencies the first attempt was given, so the recovered issue silently lacks them. The
+    /// draft keeps them; the recovered create looks the boards up and records the dependencies.
+    #[test]
+    fn a_recovered_draft_keeps_its_boards_and_dependencies() {
+        let saved = Draft {
+            title: "t".into(),
+            boards: vec![ProjectId::new(3)],
+            blocked_by: vec![IssueIndex::new(7)],
+            ..Draft::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        // The board is looked up by id before the issue exists; this server cannot list boards.
+        // The board is looked up before the issue exists; this server has no boards to find.
+        let fake = dependable();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.is_err());
+        let requests = testing::requests(&fake);
+        assert!(requests.iter().any(|r| r.contains("/projects")), "{requests:?}");
+        assert!(writes(&fake).is_empty(), "{requests:?}");
+
+        // Without the board, the dependency is recorded once the issue exists.
+        let saved = Draft { boards: Vec::new(), ..saved };
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let fake = dependable();
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/dependencies".to_owned()]
+        );
+
+        // A flag given now still wins over the draft's.
+        let fake = dependable();
+        let argv = ["issue", "create", "--recover", &path, "--blocks", "7", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert!(!writes(&fake).iter().any(|w| w.ends_with("/dependencies")), "{:?}", writes(&fake));
+    }
+
+    /// Bug this prevents: `issue create --recover` refused outright because a board or an issue
+    /// the draft named has gone since, so the text saved in it cannot be used at all. What is
+    /// gone is skipped with a warning naming it; the rest is created as saved. A board or a
+    /// dependency given as a flag now is still refused when it does not exist.
+    #[test]
+    fn a_recovered_draft_skips_what_no_longer_exists() {
+        let saved = Draft {
+            title: "t".into(),
+            boards: vec![ProjectId::new(77)],
+            blocked_by: vec![IssueIndex::new(8), IssueIndex::new(7)],
+            ..Draft::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let boardless = || {
+            let fake = Arc::into_inner(dependable()).expect("one owner");
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/orgs/o",
+                Canned::json(200, r#"{"username":"o"}"#),
+            );
+            let fake = testing::on(fake, "GET", "/api/v1/orgs/o/projects", testing::one_page("[]"));
+            Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/projects",
+                testing::one_page("[]"),
+            ))
+        };
+
+        let fake = boardless();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        // #8 is gone, so only #7 is recorded; the board is skipped.
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/dependencies".to_owned()]
+        );
+        assert_eq!(
+            testing::body(&fake, "POST", "/api/v1/repos/o/r/issues/1/dependencies")["index"],
+            7
+        );
+
+        for extra in [&["-p", "Gone"][..], &["--blocked-by", "8"][..]] {
+            let fake = boardless();
+            let mut argv = argv.to_vec();
+            argv.extend_from_slice(extra);
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            assert!(result.is_err(), "{extra:?}");
+            assert!(writes(&fake).is_empty(), "{extra:?}");
+        }
+    }
+
+    /// Bug this prevents: a recovered draft putting the issue on the wrong board, or on none,
+    /// because the board it saved by title was renamed, or another got its title, since. The
+    /// draft saves the board's id, which still finds it.
+    #[test]
+    fn a_recovered_draft_finds_its_board_by_id_after_a_rename() {
+        let saved =
+            Draft { title: "t".into(), boards: vec![ProjectId::new(9)], ..Draft::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let org = "/api/v1/orgs/o/projects";
+        let fake = Arc::into_inner(dependable()).expect("one owner");
+        let fake =
+            testing::on(fake, "GET", "/api/v1/orgs/o", Canned::json(200, r#"{"username":"o"}"#));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/projects", testing::one_page("[]"));
+        let fake = testing::on(
+            fake,
+            "GET",
+            org,
+            testing::one_page(r#"[{"id":9,"title":"Renamed","state":"open"}]"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            &format!("{org}/9/columns"),
+            testing::one_page(r#"[{"id":90,"title":"Todo","default":true,"sorting":0}]"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            &format!("{org}/9/columns/90/issues"),
+            testing::one_page("[]"),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            &format!("{org}/9/columns/90/issues/0"),
+            testing::empty(),
+        ));
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), format!("POST {org}/9/columns/90/issues/0")]
+        );
+    }
+
+    /// Bug this prevents: `issue create --recover` refused because a file the draft was to
+    /// attach has gone since. It is skipped with a warning; the issue is still created.
+    #[test]
+    fn a_recovered_draft_skips_an_attachment_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone.txt");
+        let saved = Draft { title: "t".into(), attachments: vec![gone], ..Draft::default() };
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let fake = dependable();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(writes(&fake), [format!("POST {ISSUES}")]);
+    }
+
+    /// Bug this prevents: `issue create --recover` dropping the files the first attempt was to
+    /// attach. The draft keeps them, by absolute path, and the recovered create uploads them.
+    #[test]
+    fn a_recovered_draft_keeps_its_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log.txt");
+        std::fs::write(&file, "log").unwrap();
+        let saved = Draft { title: "t".into(), attachments: vec![file], ..Draft::default() };
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let path = path.display().to_string();
+        let fake = Arc::into_inner(dependable()).expect("one owner");
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/assets",
+            Canned::json(201, r#"{"id":3,"name":"log.txt","size":3}"#),
+        ));
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/assets".to_owned()]
+        );
+    }
+
+    /// Issues 1 and 7 with the dependency routes of 1 answering; 8 is missing.
+    fn dependable() -> Arc<FakeTransport> {
+        let issue = |n: i64| {
+            Canned::json(
+                200,
+                format!(
+                    r#"{{"number":{n},"title":"t{n}","state":"open","html_url":"https://forge.test/o/r/issues/{n}"}}"#
+                ),
+            )
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/7", issue(7));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/8",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "POST",
+            ISSUES,
+            Canned::json(201, r#"{"number":1,"title":"t1","state":"open"}"#),
+        );
+        // #1 blocks #7 already, and waits on nothing.
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/1/dependencies",
+            testing::one_page("[]"),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            testing::one_page(r#"[{"number":7,"title":"t7","state":"open"}]"#),
+        );
+        let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/dependencies", issue(7));
+        let fake = testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/1/dependencies", issue(7));
+        let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/blocks", issue(7));
+        Arc::new(testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/1/blocks", issue(7)))
+    }
+
+    /// `--add-blocked-by 7` is the dependencies route, with 7 as the other issue.
+    #[test]
+    fn edit_add_blocked_by_posts_to_dependencies() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--add-blocked-by", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["POST /api/v1/repos/o/r/issues/1/dependencies"]);
+        assert_eq!(
+            testing::body(&fake, "POST", "/api/v1/repos/o/r/issues/1/dependencies"),
+            serde_json::json!({"index": 7, "owner": "o", "repo": "r"})
+        );
+    }
+
+    /// `--remove-blocks 7` is a DELETE on the blocks route.
+    #[test]
+    fn edit_remove_blocks_deletes_from_blocks() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--remove-blocks", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/issues/1/blocks"]);
+    }
+
+    /// A dependency already recorded is a note and no write, as is removing one that is not.
+    #[test]
+    fn an_existing_dependency_is_not_written_again() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--add-blocks", "7", "--remove-blocked-by", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+    }
+
+    /// A number in both directions is refused, and a repeat is written once.
+    #[test]
+    fn both_directions_are_refused_and_repeats_written_once() {
+        for argv in [
+            &["issue", "edit", "1", "--add-blocked-by", "8", "--add-blocks", "8", "-R", "o/r"][..],
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocked-by",
+                "8",
+                "--blocks",
+                "8",
+                "-R",
+                "o/r",
+            ][..],
+        ] {
+            let fake = dependable();
+            let (result, _) = testing::run_captured(argv, fake.clone(), testing::checkout);
+            assert_eq!(result.unwrap_err().exit_code(), 2, "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?}: {:?}", testing::requests(&fake));
+        }
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocked-by",
+                "7",
+                "--blocked-by",
+                "#7",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            ["POST /api/v1/repos/o/r/issues", "POST /api/v1/repos/o/r/issues/1/dependencies"]
+        );
+    }
+
+    /// Bug this prevents: a create whose second step failed stopping there and hinting at steps
+    /// that worked. Every step runs; the failure is exit 1 naming only the step left to do.
+    #[test]
+    fn a_failed_step_after_create_is_partly_done_with_only_its_retry() {
+        let issue = |n: i64| {
+            Canned::json(200, format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#))
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/7", issue(7));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(
+            fake,
+            "POST",
+            ISSUES,
+            Canned::json(201, r#"{"number":1,"title":"x","state":"open"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/dependencies",
+            issue(7),
+        ));
+        let (result, out) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocks",
+                "9",
+                "--blocked-by",
+                "7",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        // The exit code is the failed step's: the server error's 7.
+        assert_eq!(e.exit_code(), 7, "{e:?}");
+        let ErrorKind::PartlyDone { done, retry, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(done, &["record that it is blocked by #7"]);
+        // `-R` was given, so the retry names the repository and its host.
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["gea issue edit 1 --add-blocks 9 --host forge.test -R o/r"]
+        );
+        assert!(out.starts_with("Created issue #1"), "the issue is still shown: {out}");
+    }
+
+    /// Bug this prevents: an edit whose `PATCH` went through and whose dependency write then
+    /// failed exiting with only that error, as if nothing had changed. The steps after the
+    /// `PATCH` are reported as a create's are: what was done, what failed, what is left.
+    #[test]
+    fn a_failed_step_after_an_edit_is_partly_done_with_only_its_retry() {
+        let issue = |n: i64| {
+            Canned::json(200, format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#))
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/7", issue(7));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/dependencies",
+            issue(7),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--title", "New", "--add-blocks", "9", "--add-blocked-by", "7"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 7, "{e:?}");
+        let ErrorKind::PartlyDone { what, done, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["record that it is blocked by #7"]);
+        // The repository came from the checkout, where the retry will run again.
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["gea issue edit 1 --add-blocks 9"]
+        );
+        assert!(out.contains("#1"), "the issue is still shown: {out}");
+    }
+
+    /// Bug this prevents: an edit whose writes all went through ending with only the error of
+    /// the read that shows the result, as if nothing had changed. The read is reported with the
+    /// steps, and the issue is shown as the `PATCH` answered.
+    #[test]
+    fn a_failed_read_after_an_edit_still_reports_the_steps() {
+        let issue = |n: i64| {
+            Canned::json(200, format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#))
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/blocks", issue(9));
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(502, r#"{"message":"bad gateway"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--title", "New", "--add-blocks", "9"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, retry } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["record that it blocks #9"]);
+        assert_eq!(failed[0].0, "read issue #1 again to show it");
+        assert!(retry.is_empty(), "{retry:?}");
+        assert!(out.contains("#1"), "the patched issue is still shown: {out}");
+    }
+
+    /// Bug this prevents: a partly-done edit of only labels and dependencies headed "issue #1
+    /// was found", hiding that its labels had changed.
+    #[test]
+    fn a_partly_done_edit_that_changed_labels_says_updated() {
+        let issue = |n: i64| {
+            Canned::json(
+                200,
+                format!(r#"{{"number":{n},"title":"t{n}","state":"open","labels":[]}}"#),
+            )
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(c, r#"[{"id":2,"name":"bug"}]"#)
+        });
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(200, r#"[{"id":2,"name":"bug"}]"#),
+        );
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--add-label", "bug", "--add-blocks", "9"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was updated");
+    }
+
+    /// One number on both sides of a pair, or the issue itself, is refused before any request.
+    #[test]
+    fn the_same_number_on_add_and_remove_is_a_usage_error() {
+        for argv in [
+            &[
+                "issue",
+                "edit",
+                "1",
+                "--add-blocked-by",
+                "7",
+                "--remove-blocked-by",
+                "#7",
+                "-R",
+                "o/r",
+            ][..],
+            &["issue", "edit", "1", "--add-blocks", "1", "-R", "o/r"][..],
+        ] {
+            let fake = dependable();
+            let (result, _) = testing::run_captured(argv, fake.clone(), testing::checkout);
+            assert_eq!(result.unwrap_err().exit_code(), 2, "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?}: {:?}", testing::requests(&fake));
+        }
+    }
+
+    /// An issue cannot block itself, said in words.
+    #[test]
+    fn an_issue_cannot_block_itself_from_edit() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &["issue", "edit", "1", "--add-blocked-by", "1", "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        assert!(result.unwrap_err().to_string().contains("cannot depend on itself"));
+    }
+
+    /// Bug this prevents: an issue created, then a typo in `--blocked-by`. The other issues
+    /// are read before the create.
+    #[test]
+    fn create_checks_the_other_issues_before_creating() {
+        let fake = dependable();
+        let (result, _) = testing::run_captured(
+            &[
+                "issue",
+                "create",
+                "--title",
+                "x",
+                "-b",
+                "",
+                "--blocked-by",
+                "7",
+                "--blocks",
+                "8",
+                "-R",
+                "o/r",
+            ],
+            fake.clone(),
+            testing::checkout,
+        );
+        assert_eq!(result.unwrap_err().exit_code(), 5);
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        let (result, _) = testing::run_captured(
+            &["issue", "create", "--title", "x", "-b", "", "--blocked-by", "7", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            writes(&fake),
+            ["POST /api/v1/repos/o/r/issues", "POST /api/v1/repos/o/r/issues/1/dependencies"]
+        );
+    }
+
+    /// One confirmation names every issue; without `--yes` and no one to ask, nothing is
+    /// deleted.
+    #[test]
+    fn delete_confirms_once_naming_each_issue() {
+        let fake = several(None, None, None);
+        let (result, _) = testing::run_captured(
+            &["issue", "delete", "1", "2", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("#1 (t1)") && e.contains("#2 (t2)"), "{e}");
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+
+        let (result, out) = testing::run_captured(
+            &["issue", "delete", "1", "2", "--yes", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out, "Deleted issue #1 (t1)\nDeleted issue #2 (t2)\n");
+        assert_eq!(writes(&fake).len(), 2);
     }
 
     /// Bug this prevents: `gea issue list` showing pull requests, because
@@ -1229,8 +2698,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::from(["bug".to_owned()]),
-            milestone: Some("1.0".to_owned()),
+            milestone: Vec::from(["1.0".to_owned()]),
             limit: None,
             search: None,
             web: false,
@@ -1286,8 +2760,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             limit: Some(1),
             search: None,
             web: false,
@@ -1345,8 +2824,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             limit: None,
             search: None,
             web: false,
@@ -1545,13 +3029,13 @@ mod tests {
             blocked_by: Some(IssueIndex::new(7)),
             blocks: None,
         };
-        depends_write(&mut cx, &blocked_by, true).await.unwrap();
+        depends_write(&mut cx, &blocked_by, Change::Add).await.unwrap();
         let blocks = DependsArgs {
             target: TargetArgs { number: IssueIndex::new(42) },
             blocked_by: None,
             blocks: Some(IssueIndex::new(9)),
         };
-        depends_write(&mut cx, &blocks, true).await.unwrap();
+        depends_write(&mut cx, &blocks, Change::Add).await.unwrap();
 
         let calls = fake.calls();
         assert_eq!(calls[0].path, "/api/v1/repos/perf3ct/gea/issues/42/dependencies");
@@ -1602,37 +3086,36 @@ mod tests {
             blocked_by: Some(IssueIndex::new(42)),
             blocks: None,
         };
-        assert_eq!(depends_write(&mut cx, &args, true).await.unwrap_err().exit_code(), 2);
+        assert_eq!(depends_write(&mut cx, &args, Change::Add).await.unwrap_err().exit_code(), 2);
         assert_eq!(fake.call_count(), 0, "a self-dependency is rejected before any request");
     }
 
     /// Bug this prevents: a comment edit addressed by issue index. `/issues/comments/{id}`
     /// takes a **comment** id; sending 42 there edits comment 42, which belongs to some other
     /// issue entirely.
-    #[tokio::test]
-    async fn editing_a_comment_uses_the_comment_id_route() {
-        let fake = Arc::new(FakeTransport::new().on(
-            method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/issues/comments/555",
-            Canned::json(
-                200,
-                r#"{"id":555,"body":"fixed","html_url":"https://git.example.org/c/555"}"#,
-            ),
+    #[test]
+    fn editing_a_comment_uses_the_comment_id_route() {
+        let comment = r#"{"id":555,"body":"old","html_url":"https://forge.test/c/555","issue_url":"https://forge.test/o/r/issues/42"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/comments/555",
+            Canned::json(200, comment),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/issues/comments/555",
+            Canned::json(200, r#"{"id":555,"body":"fixed","html_url":"https://forge.test/c/555"}"#),
         ));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        let args = CommentArgs {
-            target: TargetArgs { number: IssueIndex::new(42) },
-            body: Some("fixed".to_owned()),
-            body_file: None,
-            editor: false,
-            edit: Some(CommentId::new(555)),
-            web: false,
-        };
-        comment(&mut cx, &args).await.unwrap();
-        assert_eq!(fake.calls()[0].path, "/api/v1/repos/perf3ct/gea/issues/comments/555");
-        assert_eq!(text(&buf), "https://git.example.org/c/555\n");
+        let (result, out) = testing::run_captured(
+            &["issue", "comment", "42", "--edit", "555", "-b", "fixed", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(writes(&fake), ["PATCH /api/v1/repos/o/r/issues/comments/555"]);
+        assert_eq!(out, "https://forge.test/c/555\n");
     }
 
     #[tokio::test]
@@ -1653,8 +3136,13 @@ mod tests {
             state: StateFilter::Open,
             assignee: None,
             author: None,
+            mention: None,
+            no_assignee: false,
+            kind: IssueKind::Issues,
+            since: None,
+            until: None,
             label: Vec::new(),
-            milestone: None,
+            milestone: Vec::new(),
             limit: None,
             search: None,
             web: false,
@@ -1694,6 +3182,10 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
+            projects: Default::default(),
+            depends: Default::default(),
         };
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -1705,7 +3197,7 @@ mod tests {
         let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
         let fake = routes(Canned::json(200, patched));
         let mut working = cx(fake, &buf, &globals, Term::piped());
-        let (issue, notes) = apply_edit(&mut working, &args).await.expect("edited");
+        let (issue, notes, _) = apply_edit(&mut working, &args).await.expect("edited");
         assert_eq!(issue.title, "x");
         assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }
@@ -1730,6 +3222,10 @@ mod tests {
             remove_assignee: Vec::new(),
             milestone: None,
             remove_milestone: false,
+            deadline: Default::default(),
+            issue_ref: Default::default(),
+            projects: Default::default(),
+            depends: Default::default(),
         };
         let e = edit(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);

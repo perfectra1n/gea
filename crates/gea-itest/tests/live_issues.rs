@@ -2347,3 +2347,726 @@ fn a_server_failure_is_one_json_line_with_gea_error_format() {
     assert_eq!(v["error"]["kind"], "not_found");
     assert_eq!(v["error"]["status"], 404);
 }
+
+// -------------------------------------------------------------------- several targets, lock
+
+/// Open a pull request on `repo` (initialised) over the API: one commit on a new `branch` through
+/// the contents route, then the pull request. No clone, so it costs two requests.
+fn seed_pull(repo: &TestRepo<'_>, branch: &str) -> i64 {
+    let (code, body) = repo.api(
+        "POST",
+        &format!("contents/{branch}.txt"),
+        Some(&format!(r#"{{"content":"eAo=","branch":"main","new_branch":"{branch}"}}"#)),
+    );
+    assert!((200..300).contains(&code), "committing to {branch} failed: HTTP {code}: {body}");
+    let (code, body) = repo.api(
+        "POST",
+        "pulls",
+        Some(&format!(r#"{{"title":"pull {branch}","head":"{branch}","base":"main"}}"#)),
+    );
+    assert_eq!(code, 201, "opening a pull request from {branch} failed: {body}");
+    let pr: serde_json::Value = serde_json::from_str(&body).expect("a pull request");
+    pr["number"].as_i64().expect("a pull request number")
+}
+
+/// `close`, `reopen` and `delete` with several numbers: every number is checked before any issue
+/// changes, so a missing one or a pull request leaves everything as it was.
+#[test]
+fn several_issues_close_reopen_and_delete_together() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue close", "issue reopen", "issue delete"],
+        hits: ["issueGetIssue", "issueEditIssue", "issueDelete"]
+    );
+    let repo = TestRepo::create_initialized(inst, "several");
+    let slug = repo.slug();
+    let (first, second) = (seed_issue(&repo, "first"), seed_issue(&repo, "second"));
+    let (a, b) = (first.to_string(), second.to_string());
+    let c = seed_issue(&repo, "third").to_string();
+    let pr = seed_pull(&repo, "several-pr").to_string();
+    let state = |n: &str| read_issue(&repo, n.parse().expect("a number"))["state"].clone();
+
+    inst.gea(["issue", "close", &a, &b, "-R", &slug]).assert_ok("gea issue close a b");
+    assert_eq!((state(&a), state(&b)), ("closed".into(), "closed".into()));
+
+    // One missing number: exit 5, as a missing issue exits, and `c` (checked first) is still
+    // open.
+    inst.gea(["issue", "close", &c, "99999", "-R", &slug])
+        .assert_code(5, "closing with one missing number");
+    assert_eq!(state(&c), "open", "an issue was closed although another number was missing");
+
+    // A pull request is refused before anything is written.
+    inst.gea(["issue", "close", &pr, "-R", &slug])
+        .assert_code(2, "issue close on a pull request")
+        .assert_says(&format!("gea pr close {pr}"));
+    assert_eq!(state(&pr), "open", "issue close closed a pull request");
+    inst.gea(["issue", "reopen", &a, &pr, "-R", &slug])
+        .assert_code(2, "issue reopen with a pull request among the numbers");
+    assert_eq!(state(&a), "closed", "reopen changed an issue although a number was refused");
+
+    inst.gea(["issue", "reopen", &a, &b, "-R", &slug]).assert_ok("gea issue reopen a b");
+    assert_eq!((state(&a), state(&b)), ("open".into(), "open".into()));
+
+    let deleted = inst
+        .gea(["issue", "delete", &a, &b, "--yes", "-R", &slug, "--json", "number"])
+        .assert_ok("gea issue delete a b --yes")
+        .json();
+    assert_eq!(numbers_in(&deleted), [first, second], "{deleted}");
+    for n in [&a, &b] {
+        let (code, _) = repo.api("GET", &format!("issues/{n}"), None);
+        assert_eq!(code, 404, "issue {n} survived `gea issue delete`");
+    }
+}
+
+/// The `number` of every object in an array, sorted.
+fn numbers_in(v: &serde_json::Value) -> Vec<i64> {
+    let mut out: Vec<i64> = v
+        .as_array()
+        .unwrap_or_else(|| panic!("expected an array: {v}"))
+        .iter()
+        .filter_map(|o| o["number"].as_i64())
+        .collect();
+    out.sort();
+    out
+}
+
+/// `issue lock` on two issues at once with a reason, `issue unlock` on one, read back out of
+/// band. Gitea stores the reason as free text and does not check it (measured: a reason of our
+/// own words is accepted), so the lenient `-r` is right.
+#[test]
+fn an_issue_can_be_locked_with_a_reason_and_unlocked() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue lock", "issue unlock"],
+        hits: ["issueLockIssue", "issueUnlockIssue"]
+    );
+    let repo = TestRepo::create(inst, "lock");
+    let slug = repo.slug();
+    let (a, b) = (seed_issue(&repo, "heated"), seed_issue(&repo, "done"));
+    let locked = |n: i64| read_issue(&repo, n)["is_locked"].clone();
+
+    let out = inst
+        .gea(["issue", "lock", &a.to_string(), &b.to_string(), "-r", "resolved", "-R", &slug])
+        .assert_ok("gea issue lock a b -r resolved")
+        .stdout
+        .clone();
+    assert_eq!(out.matches("Locked issue #").count(), 2, "{out}");
+    assert_eq!((locked(a), locked(b)), (true.into(), true.into()));
+
+    // Again: nothing to do, still success.
+    inst.gea(["issue", "lock", &a.to_string(), "-R", &slug])
+        .assert_ok("locking a locked issue")
+        .assert_says("already locked");
+
+    inst.gea(["issue", "unlock", &a.to_string(), "-R", &slug, "--json", "number,is_locked"])
+        .assert_ok("gea issue unlock a");
+    assert_eq!((locked(a), locked(b)), (false.into(), true.into()));
+
+    inst.gea(["issue", "lock", &a.to_string(), "-r", "our own words", "-R", &slug])
+        .assert_ok("a reason Gitea does not offer is accepted");
+    assert_eq!(locked(a), true);
+}
+
+/// `issue timeline` lists what happened in the order it happened, each as its own event type,
+/// and the human table has a row per event.
+#[test]
+fn an_issue_timeline_lists_what_happened_in_order() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue timeline"], hits: ["issueGetCommentsAndTimeline"]);
+    let repo = TestRepo::create(inst, "timeline");
+    let slug = repo.slug();
+    let n = seed_issue(&repo, "eventful");
+    seed_comment(&repo, n, "first thought");
+    let (code, body) = repo.api("POST", "labels", Some(r#"{"name":"bug","color":"ff0000"}"#));
+    assert!((200..300).contains(&code), "seeding a label failed: {body}");
+    let label: serde_json::Value = serde_json::from_str(&body).expect("a label");
+    let (code, body) = repo.api(
+        "POST",
+        &format!("issues/{n}/labels"),
+        Some(&format!(r#"{{"labels":[{}]}}"#, label["id"])),
+    );
+    assert!((200..300).contains(&code), "labelling failed: {body}");
+    for (method, path, body) in [
+        ("PATCH", format!("issues/{n}"), Some(r#"{"state":"closed"}"#)),
+        ("PATCH", format!("issues/{n}"), Some(r#"{"state":"open"}"#)),
+        ("PUT", format!("issues/{n}/lock"), Some(r#"{"lock_reason":"Resolved"}"#)),
+    ] {
+        let (code, out) = repo.api(method, &path, body);
+        assert!((200..300).contains(&code), "{method} {path} failed: HTTP {code}: {out}");
+    }
+
+    let events = inst
+        .gea(["issue", "timeline", &n.to_string(), "-R", &slug, "--json", "type"])
+        .assert_ok("gea issue timeline --json type")
+        .json();
+    let kinds: Vec<&str> =
+        events.as_array().expect("an array").iter().filter_map(|e| e["type"].as_str()).collect();
+    let wanted = ["comment", "label", "close", "reopen", "lock"];
+    let mut at = 0;
+    for kind in &kinds {
+        if wanted.get(at) == Some(kind) {
+            at += 1;
+        }
+    }
+    assert_eq!(at, wanted.len(), "expected {wanted:?} in that order within {kinds:?}");
+
+    let table = inst.gea(["issue", "timeline", &n.to_string(), "-R", &slug]);
+    table.assert_ok("gea issue timeline").assert_says("added label bug");
+    assert_eq!(table.stdout.lines().count(), kinds.len(), "{}", table.stdout);
+}
+
+/// `issue list`'s filters against what the server holds: a mention, an assignment, the
+/// unassigned ones, an update-time window, and the two kinds.
+#[test]
+fn issue_list_filters_by_mention_time_assignee_and_kind() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["issue list"], hits: ["issueListIssues"]);
+    let repo = TestRepo::create_initialized(inst, "listfilters");
+    let slug = repo.slug();
+    let me = inst.user.as_str();
+    // Gitea never records you as mentioned by your own issue, so the mention names a second
+    // account, and a collaborator, since a mention of somebody who cannot see the repository
+    // is not recorded either.
+    let other = inst
+        .scoped_user("mentionee", &["read:user"])
+        .unwrap_or_else(|e| panic!("could not mint a second account: {e}"));
+    let (code, body) =
+        repo.api("PUT", &format!("collaborators/{}", other.name), Some(r#"{"permission":"read"}"#));
+    assert!((200..300).contains(&code), "adding a collaborator failed: HTTP {code}: {body}");
+    let (code, body) = repo.api(
+        "POST",
+        "issues",
+        Some(&format!(r#"{{"title":"mentions","body":"cc @{}"}}"#, other.name)),
+    );
+    assert!((200..300).contains(&code), "{body}");
+    let mentioned = serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"]
+        .as_i64()
+        .expect("a number");
+    let (code, body) = repo.api(
+        "POST",
+        "issues",
+        Some(&format!(r#"{{"title":"assigned","assignees":["{me}"]}}"#)),
+    );
+    assert!((200..300).contains(&code), "{body}");
+    let assigned = serde_json::from_str::<serde_json::Value>(&body).expect("an issue")["number"]
+        .as_i64()
+        .expect("a number");
+    let pr = seed_pull(&repo, "list-filters-pr");
+    let list = |extra: &[&str]| {
+        let mut argv = vec!["issue", "list", "-R", slug.as_str(), "--json", "number"];
+        argv.extend_from_slice(extra);
+        let out = inst.gea(argv.clone());
+        out.assert_ok(&format!("gea {}", argv.join(" ")));
+        numbers_in(&out.json())
+    };
+
+    assert_eq!(list(&["--mention", &other.name]), [mentioned]);
+    assert_eq!(list(&["-a", "@me"]), [assigned]);
+    assert_eq!(list(&["--no-assignee"]), [mentioned]);
+    assert_eq!(list(&[]), [mentioned, assigned], "the default lists issues only");
+    assert_eq!(list(&["--kind", "pulls"]), [pr]);
+    assert_eq!(list(&["--kind", "all"]), [mentioned, assigned, pr]);
+    assert_eq!(list(&["--since", "1h"]), [mentioned, assigned], "updated in the last hour");
+    assert_eq!(list(&["--until", "1h"]), Vec::<i64>::new(), "nothing is older than an hour");
+
+    let all = inst.gea(["issue", "list", "--kind", "all", "-R", &slug]);
+    all.assert_ok("gea issue list --kind all");
+    assert!(all.stdout.lines().any(|l| l.contains("\tpr\t")), "{}", all.stdout);
+}
+
+/// The `type` and `body` of every event on an issue's timeline, in order.
+fn timeline_events(repo: &TestRepo<'_>, n: i64) -> Vec<(String, String)> {
+    let (code, body) = repo.api("GET", &format!("issues/{n}/timeline"), None);
+    assert_eq!(code, 200, "{body}");
+    let events: serde_json::Value = serde_json::from_str(&body).expect("a timeline");
+    events
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|e| {
+            let field = |k: &str| e[k].as_str().unwrap_or_default().to_owned();
+            (field("type"), field("body"))
+        })
+        .collect()
+}
+
+/// `pr lock`, `pr unlock` and `pr timeline` act on a pull request through the issue routes.
+///
+/// Measured here: Gitea answers a second lock with success and keeps the first reason, so gea
+/// does not send one and says the reason was not changed.
+#[test]
+fn a_pull_request_locks_unlocks_and_shows_its_timeline() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr lock", "pr unlock", "pr timeline"],
+        hits: ["issueLockIssue", "issueUnlockIssue", "issueGetCommentsAndTimeline"]
+    );
+    let repo = TestRepo::create_initialized(inst, "prlock");
+    let slug = repo.slug();
+    let pr = seed_pull(&repo, "locked-pr");
+    let n = pr.to_string();
+
+    inst.gea(["pr", "lock", &n, "-r", "resolved", "-R", &slug])
+        .assert_ok("gea pr lock -r resolved")
+        .assert_says("Locked pull request");
+    assert_eq!(read_issue(&repo, pr)["is_locked"], true);
+
+    // Again with another reason: not sent, and said so.
+    inst.gea(["pr", "lock", &n, "-r", "spam", "-R", &slug])
+        .assert_ok("gea pr lock -r spam")
+        .assert_says("reason was not changed");
+    let locks: Vec<String> = timeline_events(&repo, pr)
+        .into_iter()
+        .filter(|(kind, _)| kind == "lock")
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(locks, ["Resolved"], "one lock, with its first reason");
+
+    let events = inst
+        .gea(["pr", "timeline", &n, "-R", &slug, "--json", "type"])
+        .assert_ok("gea pr timeline --json type")
+        .json();
+    assert!(events.as_array().is_some_and(|a| a.iter().any(|e| e["type"] == "lock")), "{events}");
+
+    inst.gea(["pr", "unlock", &n, "-R", &slug]).assert_ok("gea pr unlock");
+    assert_eq!(read_issue(&repo, pr)["is_locked"], false);
+}
+
+// ---------------------------------------------------------------- fields on create and edit
+
+/// A due date set on create reads back the same as the same date set on edit: Gitea moves an
+/// edited due date to the end of its day in the offset it was written in and stores a created
+/// one as sent, so gea sends a create the instant an edit lands on. `--ref` lands, and
+/// `--remove-deadline` / `--remove-ref` clear.
+#[test]
+fn an_issue_deadline_set_on_create_matches_one_set_on_edit() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue create", "issue edit"],
+        hits: ["issueCreateIssue", "issueEditIssue"]
+    );
+    let repo = TestRepo::create_initialized(inst, "deadline");
+    let slug = repo.slug();
+    let created = inst
+        .gea([
+            "issue",
+            "create",
+            "--title",
+            "due",
+            "-b",
+            "",
+            "--deadline",
+            "2026-12-31",
+            "--ref",
+            "main",
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea issue create --deadline --ref")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    let edited = seed_issue(&repo, "due later");
+    inst.gea(["issue", "edit", &edited.to_string(), "--deadline", "2026-12-31", "-R", &slug])
+        .assert_ok("gea issue edit --deadline");
+
+    let (a, b) = (read_issue(&repo, created), read_issue(&repo, edited));
+    assert_eq!(a["due_date"], b["due_date"], "create and edit disagree: {a} / {b}");
+    assert!(
+        a["due_date"].as_str().is_some_and(|d| d.starts_with("2026-12-31")),
+        "the due date did not land on its day: {a}"
+    );
+    assert_eq!(a["ref"], "main", "--ref did not land: {a}");
+
+    inst.gea([
+        "issue",
+        "edit",
+        &created.to_string(),
+        "--remove-deadline",
+        "--remove-ref",
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue edit --remove-deadline --remove-ref");
+    let a = read_issue(&repo, created);
+    assert!(a["due_date"].is_null(), "--remove-deadline left {a}");
+    assert_eq!(a["ref"], "", "--remove-ref left {a}");
+}
+
+/// What blocks an issue, and what it blocks, as `issue depends list --json` reports it.
+fn dependencies(inst: &gea_itest::Instance, slug: &str, n: i64) -> Vec<(String, i64)> {
+    let listed = inst.gea([
+        "issue",
+        "depends",
+        "list",
+        &n.to_string(),
+        "-R",
+        slug,
+        "--jq",
+        ".[] | [.dependency, .number]",
+    ]);
+    listed.assert_ok("gea issue depends list");
+    let mut out: Vec<(String, i64)> = listed
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a [direction, number] pair"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Dependencies from `issue create --blocked-by`, swapped by `issue edit`, and set on a pull
+/// request by `pr edit`.
+#[test]
+fn dependencies_can_be_set_from_create_and_edit() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue create", "issue edit", "pr edit"],
+        hits: ["issueCreateIssueDependencies", "issueRemoveIssueDependencies", "issueCreateIssueBlocking"]
+    );
+    let repo = TestRepo::create_initialized(inst, "dependsflags");
+    let slug = repo.slug();
+    let (a, b) = (seed_issue(&repo, "first"), seed_issue(&repo, "second"));
+    let n = inst
+        .gea([
+            "issue",
+            "create",
+            "--title",
+            "waits",
+            "-b",
+            "",
+            "--blocked-by",
+            &a.to_string(),
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea issue create --blocked-by")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    assert_eq!(dependencies(inst, &slug, n), [("blocked_by".to_owned(), a)]);
+
+    inst.gea([
+        "issue",
+        "edit",
+        &n.to_string(),
+        "--remove-blocked-by",
+        &a.to_string(),
+        "--add-blocks",
+        &b.to_string(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue edit --remove-blocked-by --add-blocks");
+    assert_eq!(dependencies(inst, &slug, n), [("blocks".to_owned(), b)]);
+
+    // Recording it again: gea reads what is there and leaves it alone.
+    inst.gea(["issue", "edit", &n.to_string(), "--add-blocks", &b.to_string(), "-R", &slug])
+        .assert_ok("gea issue edit --add-blocks with the dependency already recorded");
+    assert_eq!(dependencies(inst, &slug, n), [("blocks".to_owned(), b)]);
+    // What Gitea itself answers to a repeat (measured: a 500, "issue dependency does already
+    // exist"), which is why gea reads first and does not send one.
+    let (code, body) = repo.api(
+        "POST",
+        &format!("issues/{n}/blocks"),
+        Some(&format!(r#"{{"index":{b},"owner":"{}","repo":"{}"}}"#, repo.owner, repo.name)),
+    );
+    assert_eq!(code, 500, "{body}");
+    assert!(body.contains("already exist"), "{body}");
+
+    let pr = seed_pull(&repo, "depends-pr");
+    inst.gea(["pr", "edit", &pr.to_string(), "--add-blocked-by", &a.to_string(), "-R", &slug])
+        .assert_ok("gea pr edit --add-blocked-by");
+    assert_eq!(dependencies(inst, &slug, pr), [("blocked_by".to_owned(), a)]);
+
+    inst.gea(["issue", "edit", &n.to_string(), "--add-blocked-by", "99999", "-R", &slug])
+        .assert_code(5, "a dependency on a missing issue");
+}
+
+// -------------------------------------------------------------------------------- milestones
+
+/// `milestone create` refuses a title that exists and updates it with `--update-existing`,
+/// creates one already closed with its description from a file, `milestone issue add|remove`
+/// moves an issue and a pull request in and out, and `view` and `issues --kind all` count both.
+#[test]
+fn milestone_view_and_bulk_membership() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "milestone create", "milestone view", "milestone issue add", "milestone issue remove",
+            "milestone issues"
+        ],
+        hits: ["issueCreateMilestone", "issueEditMilestone", "issueEditIssue", "issueListIssues"]
+    );
+    let repo = TestRepo::create_initialized(inst, "msbulk");
+    let slug = repo.slug();
+    let scratch = Scratch::new("msnotes");
+    let notes = scratch.file("notes.md", b"what 1.0 is for\n");
+
+    inst.gea(["milestone", "create", "1.0", "-F", &notes.to_string_lossy(), "-R", &slug])
+        .assert_ok("gea milestone create -F");
+    inst.gea(["milestone", "create", "1.0", "-R", &slug])
+        .assert_code(2, "a second milestone with the same title")
+        .assert_says("--update-existing");
+    inst.gea(["milestone", "create", "1.0", "-d", "2026-12-31", "--update-existing", "-R", &slug])
+        .assert_ok("gea milestone create --update-existing");
+    let (code, body) = repo.api("GET", "milestones?state=all", None);
+    assert_eq!(code, 200, "{body}");
+    let all: serde_json::Value = serde_json::from_str(&body).expect("a milestone list");
+    assert_eq!(count(&all), 1, "--update-existing made a second milestone: {all}");
+    assert_eq!(all[0]["description"].as_str().map(str::trim), Some("what 1.0 is for"));
+    assert!(all[0]["due_on"].as_str().is_some_and(|d| d.starts_with("2026-12-31")), "{all}");
+
+    inst.gea(["milestone", "create", "0.9", "-s", "closed", "-R", &slug])
+        .assert_ok("gea milestone create -s closed");
+    let old = inst
+        .gea(["milestone", "view", "0.9", "-R", &slug, "--json", "state"])
+        .assert_ok("gea milestone view 0.9")
+        .json();
+    assert_eq!(old["state"], "closed", "the milestone was not created closed: {old}");
+
+    let issue = seed_issue(&repo, "in the milestone");
+    let pr = seed_pull(&repo, "ms-pr");
+    inst.gea([
+        "milestone",
+        "issue",
+        "add",
+        "1.0",
+        &issue.to_string(),
+        &pr.to_string(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea milestone issue add");
+    let view = inst
+        .gea(["milestone", "view", "1.0", "-R", &slug, "--json", "open_issues"])
+        .assert_ok("gea milestone view --json")
+        .json();
+    assert_eq!(view["open_issues"], 2, "the issue and the pull request should both count: {view}");
+    let both = inst
+        .gea(["milestone", "issues", "1.0", "--kind", "all", "-R", &slug, "--json", "number"])
+        .assert_ok("gea milestone issues --kind all")
+        .json();
+    assert_eq!(numbers_in(&both), [issue, pr]);
+    inst.gea(["milestone", "view", "1.0", "-R", &slug])
+        .assert_ok("gea milestone view")
+        .assert_says("Progress");
+
+    inst.gea(["milestone", "issue", "remove", "1.0", &pr.to_string(), "-R", &slug])
+        .assert_ok("gea milestone issue remove");
+    let left = inst
+        .gea(["milestone", "issues", "1.0", "--kind", "all", "-R", &slug, "--json", "number"])
+        .assert_ok("gea milestone issues after a removal")
+        .json();
+    assert_eq!(numbers_in(&left), [issue]);
+}
+
+// --------------------------------------------------------------- comments and attachments
+
+/// The bodies of an issue's comments, in order.
+fn comment_bodies(repo: &TestRepo<'_>, n: i64) -> Vec<String> {
+    let (code, body) = repo.api("GET", &format!("issues/{n}/comments"), None);
+    assert_eq!(code, 200, "{body}");
+    let comments: serde_json::Value = serde_json::from_str(&body).expect("a comment list");
+    comments
+        .as_array()
+        .map(|cs| cs.iter().filter_map(|c| c["body"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+/// `--edit-last` amends your newest comment, `--delete` takes a comment id and refuses one from
+/// another issue, and `--delete-last` removes your newest.
+#[test]
+fn comments_can_be_edited_and_deleted_by_last_or_id() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["issue comment"],
+        hits: ["issueCreateComment", "issueEditComment", "issueDeleteComment", "issueGetComments"]
+    );
+    let repo = TestRepo::create(inst, "commentmodes");
+    let slug = repo.slug();
+    let (n, other) = (seed_issue(&repo, "talked about"), seed_issue(&repo, "elsewhere"));
+    let elsewhere = seed_comment(&repo, other, "on the other issue");
+    let first = seed_comment(&repo, n, "first");
+    seed_comment(&repo, n, "second");
+    let idx = n.to_string();
+
+    inst.gea(["issue", "comment", &idx, "--edit-last", "-b", "second, amended", "-R", &slug])
+        .assert_ok("gea issue comment --edit-last");
+    assert_eq!(comment_bodies(&repo, n), ["first", "second, amended"]);
+
+    inst.gea(["issue", "comment", &idx, "--delete", &elsewhere.to_string(), "--yes", "-R", &slug])
+        .assert_code(2, "--delete with a comment from another issue")
+        .assert_says("not on #");
+    assert_eq!(comment_bodies(&repo, other), ["on the other issue"], "the other issue's comment");
+
+    inst.gea(["issue", "comment", &idx, "--delete", &first.to_string(), "--yes", "-R", &slug])
+        .assert_ok("gea issue comment --delete");
+    inst.gea(["issue", "comment", &idx, "--delete-last", "--yes", "-R", &slug])
+        .assert_ok("gea issue comment --delete-last");
+    assert!(comment_bodies(&repo, n).is_empty(), "{:?}", comment_bodies(&repo, n));
+    inst.gea(["issue", "comment", &idx, "--delete-last", "--yes", "-R", &slug])
+        .assert_code(5, "--delete-last with no comment of yours")
+        .assert_says("you have not commented on");
+}
+
+/// Attachments by name on an issue and on one of its comments, and `issue create
+/// --attachment`: the bytes are compared after the round trip. The binary file is a `.log`
+/// because Gitea refuses attachment types outside its allow-list (`.bin` is a 422).
+#[test]
+fn issue_attachments_round_trip_by_name() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "issue attachment list", "issue attachment upload", "issue attachment download",
+            "issue attachment edit", "issue attachment delete", "issue create", "issue comment"
+        ],
+        hits: [
+            "issueCreateIssueAttachment", "issueListIssueAttachments", "issueEditIssueAttachment",
+            "issueDeleteIssueAttachment", "issueCreateIssueCommentAttachment",
+            "issueListIssueCommentAttachments"
+        ]
+    );
+    let repo = TestRepo::create(inst, "attach");
+    let slug = repo.slug();
+    let scratch = Scratch::new("attach");
+    let one = scratch.file("one.txt", b"first file\n");
+    let two = scratch.file("two.log", &[0u8, 159, 146, 150, 255]);
+    let n = seed_issue(&repo, "with files");
+    let idx = n.to_string();
+    let listed = |extra: &[&str]| {
+        let mut argv = vec![
+            "issue",
+            "attachment",
+            "list",
+            idx.as_str(),
+            "-R",
+            slug.as_str(),
+            "--json",
+            "name",
+        ];
+        argv.extend_from_slice(extra);
+        let out = inst.gea(argv);
+        out.assert_ok("gea issue attachment list");
+        let mut got: Vec<String> = names(&out.json(), "name");
+        got.sort();
+        got
+    };
+
+    inst.gea([
+        "issue",
+        "attachment",
+        "upload",
+        &idx,
+        &one.to_string_lossy(),
+        &two.to_string_lossy(),
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue attachment upload two files");
+    assert_eq!(listed(&[]), ["one.txt", "two.log"]);
+    inst.gea([
+        "issue",
+        "attachment",
+        "edit",
+        &idx,
+        "one.txt",
+        "--name",
+        "renamed.txt",
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue attachment edit --name");
+    assert_eq!(listed(&[]), ["renamed.txt", "two.log"]);
+
+    let out = scratch.path().join("out");
+    inst.gea(["issue", "attachment", "download", &idx, "-D", &out.to_string_lossy(), "-R", &slug])
+        .assert_ok("gea issue attachment download");
+    assert_eq!(std::fs::read(out.join("renamed.txt")).expect("downloaded"), b"first file\n");
+    assert_eq!(std::fs::read(out.join("two.log")).expect("downloaded"), [0u8, 159, 146, 150, 255]);
+
+    inst.gea([
+        "issue",
+        "attachment",
+        "delete",
+        &idx,
+        "renamed.txt",
+        "two.log",
+        "--yes",
+        "-R",
+        &slug,
+    ])
+    .assert_ok("gea issue attachment delete");
+    assert!(listed(&[]).is_empty());
+
+    // On a comment, through `issue comment --attachment` and `--comment`.
+    let posted = inst
+        .gea([
+            "issue",
+            "comment",
+            &idx,
+            "-b",
+            "see attached",
+            "--attachment",
+            &one.to_string_lossy(),
+            "-R",
+            &slug,
+            "--json",
+            "id",
+        ])
+        .assert_ok("gea issue comment --attachment")
+        .json();
+    let comment = posted["id"].as_i64().expect("a comment id").to_string();
+    assert_eq!(listed(&["--comment", &comment]), ["one.txt"]);
+    // Measured: a comment's own document comes back with `assets: []` even with a file
+    // attached, so an edit with `--attachment` reads the comment's attachment route instead.
+    let (code, body) = repo.api("GET", &format!("issues/comments/{comment}"), None);
+    assert_eq!(code, 200, "{body}");
+    let doc: serde_json::Value = serde_json::from_str(&body).expect("a comment");
+    assert_eq!(count(&doc["assets"]), 0, "Gitea now fills a comment's assets: {body}");
+    inst.gea([
+        "issue",
+        "comment",
+        &idx,
+        "--edit",
+        &comment,
+        "-b",
+        "again",
+        "--attachment",
+        &one.to_string_lossy(),
+        "-R",
+        &slug,
+    ])
+    .assert_code(2, "an edit attaching a name the comment already has")
+    .assert_says("already has an attachment");
+    assert!(listed(&[]).is_empty(), "a comment's attachment landed on the issue");
+
+    // On a new issue.
+    let created = inst
+        .gea([
+            "issue",
+            "create",
+            "--title",
+            "born with a file",
+            "-b",
+            "",
+            "--attachment",
+            &two.to_string_lossy(),
+            "-R",
+            &slug,
+            "--json",
+            "number",
+        ])
+        .assert_ok("gea issue create --attachment")
+        .json()["number"]
+        .as_i64()
+        .expect("a number");
+    let (code, body) = repo.api("GET", &format!("issues/{created}/assets"), None);
+    assert_eq!(code, 200, "{body}");
+    let assets: serde_json::Value = serde_json::from_str(&body).expect("assets");
+    assert_eq!(names(&assets, "name"), ["two.log"]);
+}
