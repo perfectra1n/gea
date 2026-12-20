@@ -94,13 +94,14 @@ pub(crate) async fn pick<'a>(
             .buffered(LOG_CONCURRENCY)
             .try_collect()
             .await?;
+    let runs = scope.len();
     let mut pairs: Vec<Picked<'a>> = scope
         .into_iter()
         .zip(jobs)
         .flat_map(|(run, jobs)| jobs.into_iter().map(move |j| (run, j)))
         .collect();
     match job {
-        Some(r) => Ok(vec![pick_job(&pairs, job_of, describe, r)?.clone()]),
+        Some(r) => Ok(vec![pick_job(&pairs, runs, job_of, describe, r)?.clone()]),
         None if all => Ok(pairs),
         None => {
             pairs.retain(|(_, j)| j.conclusion().is_failure());

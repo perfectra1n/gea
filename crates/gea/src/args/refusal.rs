@@ -162,11 +162,14 @@ impl From<Refusal> for Error {
 }
 
 impl From<Error> for Refusal {
-    /// A usage error keeps its message; anything else is described as it would be printed.
+    /// A usage error keeps its message; anything else is described as it would be printed on
+    /// one line. Either keeps the command's hint, which the remedy that would have shown it does
+    /// not survive this.
     fn from(e: Error) -> Self {
-        match e.kind() {
-            ErrorKind::Usage(message) => Self::new(message.clone()),
-            _ => Self::new(gitea_core::error::render::error_headline(&e)),
+        match (e.kind(), e.ctx.hint.as_deref()) {
+            (ErrorKind::Usage(message), None) => Self::new(message.clone()),
+            (ErrorKind::Usage(message), Some(hint)) => Self::new(format!("{message}; {hint}")),
+            _ => Self::new(gitea_core::error::render::error_line(&e)),
         }
     }
 }

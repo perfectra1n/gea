@@ -289,6 +289,11 @@ fn write_json_line(v: &serde_json::Value) {
 /// label differs, and it is replaced by dropping `render`'s first line and writing our own,
 /// rather than by styling a second copy of the message.
 pub fn warn(warning: &Error, color: render::Color) {
+    let _ = write!(io::stderr().lock(), "{}", warning_text(warning, color));
+}
+
+/// What [`warn`] prints, each line ended.
+fn warning_text(warning: &Error, color: render::Color) -> String {
     let label = match color {
         render::Color::Never => "warning:".to_owned(),
         render::Color::Always => {
@@ -296,13 +301,20 @@ pub fn warn(warning: &Error, color: render::Color) {
             format!("{}warning:{}", s.render(), s.render_reset())
         }
     };
-    let full = render::render(&Error::new(clone_kindless(warning)), color);
-    let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-    let mut err = io::stderr().lock();
-    let _ = writeln!(err, "{label} {}", render::error_headline(warning));
-    if !body.trim().is_empty() {
-        let _ = writeln!(err, "{}", body.trim_end());
+    // The copy keeps the command's hint, which the remedy shows as its last note: for a kind
+    // reconstructed only as its headline it may be the one useful detail.
+    let mut copy = Error::new(clone_kindless(warning));
+    if let Some(hint) = &warning.ctx.hint {
+        copy = copy.with_hint(hint.clone());
     }
+    let full = render::render(&copy, color);
+    let body = full.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+    let mut out = format!("{label} {}\n", render::error_headline(warning));
+    if !body.trim().is_empty() {
+        out.push_str(body.trim_end());
+        out.push('\n');
+    }
+    out
 }
 
 /// `ErrorKind` is deliberately not `Clone` (it holds an `io::Error`), and [`render::render`]
@@ -392,6 +404,24 @@ fn notes(color: render::Color) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a warning whose kind is re-rendered only as its headline losing the
+    /// command's hint — the remedy that would have shown it is the generic one — when the hint
+    /// held the one useful detail.
+    #[test]
+    fn a_warning_keeps_the_commands_hint() {
+        let e = Error::new(ErrorKind::ResourceNotFound {
+            kind: gitea_core::error::Resource::Other("job"),
+            id: "deploy".into(),
+            slug: None,
+            org: None,
+            server_message: None,
+        })
+        .with_hint("the jobs are: build (id 11), lint (id 12)");
+        let text = warning_text(&e, render::Color::Never);
+        assert!(text.starts_with("warning: there is no job deploy\n"), "{text}");
+        assert!(text.contains("the jobs are: build (id 11), lint (id 12)"), "{text}");
+    }
 
     /// Bug this prevents: `gea … | head -1` exiting non-zero, which turns every such pipeline
     /// in a `set -e` script into a failure.

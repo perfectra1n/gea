@@ -292,6 +292,18 @@ pub fn error_headline(err: &Error) -> String {
     }
 }
 
+/// [`error_headline`], then the command's hint after a `;` when it has one: what a reporter with
+/// one line to spare prints (a warning, a note about one of several targets, a refusal from a
+/// typed argument), so a hint holding the only useful detail — the jobs a run does have, for a
+/// job it does not — is not dropped with the rest of the remedy.
+pub fn error_line(err: &Error) -> String {
+    let headline = error_headline(err);
+    match err.ctx.hint.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        Some(hint) => format!("{headline}; {hint}"),
+        None => headline,
+    }
+}
+
 /// `there is no team devs in acme (HTTP 404)`, the status only when `served`.
 ///
 /// An empty id is the *collection* — `POST /repos/o/r/pulls`. Nothing in the path was named, so

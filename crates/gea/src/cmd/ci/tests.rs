@@ -792,6 +792,29 @@ async fn a_job_name_ambiguous_across_workflows_is_refused_with_labelled_candidat
     assert_eq!(picked[0].1.name, "build");
 }
 
+/// Bug this prevents: `--job deploy` matching no job across two runs and answering "the run has
+/// no jobs" or "the jobs are" as if one run had been searched. The hint says runs, and a
+/// reporter with one line to spare keeps it: the jobs there are is the only useful detail.
+#[tokio::test]
+async fn a_job_missing_from_several_runs_says_runs_and_keeps_the_jobs_in_one_line() {
+    let runs = logs_runs();
+    let selected = select(&runs, false, None);
+    assert!(selected.len() > 1, "the case is about several runs");
+    let api = testing::api(Arc::new(two_workflows()));
+    let err = logs::pick(&api, &slug(), &selected, false, Some(&JobRef::Name("deploy".into())))
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 5, "{err}");
+    let hint = err.ctx.hint.clone().unwrap_or_default();
+    assert!(hint.starts_with("the jobs in the 2 runs searched are: "), "{hint}");
+    assert!(!hint.contains("the run "), "{hint}");
+    let line = gitea_core::error::render::error_line(&err);
+    assert!(line.starts_with("there is no job \"deploy\"; the jobs in the 2 runs"), "{line}");
+    assert!(line.contains("release.yml / build (id 21)"), "{line}");
+    let refusal = crate::args::Refusal::from(err);
+    assert!(refusal.to_string().contains("release.yml / build (id 21)"), "{refusal}");
+}
+
 #[test]
 fn every_log_is_headed_with_its_workflow_run_and_job() {
     let runs = logs_runs();

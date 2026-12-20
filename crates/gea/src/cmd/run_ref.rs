@@ -352,7 +352,7 @@ pub(crate) fn resolve_job<'a>(
     jobs: &'a [ActionWorkflowJob],
     r: &JobRef,
 ) -> Result<&'a ActionWorkflowJob> {
-    pick_job(jobs, |j| j, |j| format!("{} (id {})", j.name, j.id), r)
+    pick_job(jobs, 1, |j| j, |j| format!("{} (id {})", j.name, j.id), r)
 }
 
 /// [`resolve_job`] over any list that carries jobs — one run's, or several runs' at once.
@@ -368,9 +368,11 @@ pub(crate) fn resolve_job<'a>(
 ///   one would be a guess.
 ///
 /// Not found is `ResourceNotFound` (exit 5), listing what *is* there so the next attempt does not
-/// need a separate `gea run jobs`.
+/// need a separate `gea run jobs`; `runs` is how many runs the candidates come from, which the
+/// listing names.
 pub(crate) fn pick_job<'a, T>(
     candidates: &'a [T],
+    runs: usize,
     job_of: impl Fn(&T) -> &ActionWorkflowJob,
     describe: impl Fn(&T) -> String,
     r: &JobRef,
@@ -379,7 +381,7 @@ pub(crate) fn pick_job<'a, T>(
         // Job ids are global, so at most one candidate carries it.
         JobRef::Id(id) => {
             return candidates.iter().find(|c| job_of(c).id == *id).ok_or_else(|| {
-                job_not_found(&r.to_string(), candidates.iter().map(&describe).collect())
+                job_not_found(&r.to_string(), candidates.iter().map(&describe).collect(), runs)
             });
         }
         JobRef::Name(name) => name,
@@ -387,7 +389,7 @@ pub(crate) fn pick_job<'a, T>(
     let rule = Matching::IgnoreCaseThenUniqueSubstring;
     pick(candidates, name, |c| job_of(c).name.as_str(), rule).map_err(|miss| match miss {
         Miss::None { .. } => {
-            job_not_found(&r.to_string(), candidates.iter().map(&describe).collect())
+            job_not_found(&r.to_string(), candidates.iter().map(&describe).collect(), runs)
         }
         Miss::Ambiguous { hits } => support::usage(format!(
             "job name {r} matches {} jobs: {}; pass the id to choose one",
@@ -397,13 +399,14 @@ pub(crate) fn pick_job<'a, T>(
     })
 }
 
-/// The id is what was asked for, a name the headline can show as one; the jobs there are is
-/// the hint.
-fn job_not_found(what: &str, have: Vec<String>) -> Error {
-    let hint = if have.is_empty() {
-        "the run has no jobs yet".to_owned()
-    } else {
-        format!("the jobs are: {}", have.join(", "))
+/// The id is what was asked for, a name the headline can show as one; the jobs there are, in
+/// the one run or the `runs` searched, is the hint.
+fn job_not_found(what: &str, have: Vec<String>, runs: usize) -> Error {
+    let hint = match (have.is_empty(), runs) {
+        (true, 0 | 1) => "the run has no jobs yet".to_owned(),
+        (true, n) => format!("the {n} runs searched have no jobs yet"),
+        (false, 0 | 1) => format!("the jobs are: {}", have.join(", ")),
+        (false, n) => format!("the jobs in the {n} runs searched are: {}", have.join(", ")),
     };
     Error::new(ErrorKind::ResourceNotFound {
         kind: gitea_core::error::Resource::Other("job"),
@@ -425,14 +428,16 @@ mod tests {
     /// is the hint.
     #[test]
     fn a_missing_job_is_named_as_asked_and_the_jobs_are_a_hint() {
-        let e = job_not_found("build", vec!["test".into(), "lint".into()]);
+        let e = job_not_found("build", vec!["test".into(), "lint".into()], 1);
         let ErrorKind::ResourceNotFound { id, .. } = e.kind() else { panic!("{e:?}") };
         assert_eq!(id, "build");
         let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(text.starts_with("error: there is no job build\n"), "{text}");
         assert!(text.contains("the jobs are: test, lint"), "{text}");
-        let e = job_not_found("build", Vec::new());
+        let e = job_not_found("build", Vec::new(), 1);
         assert_eq!(e.ctx.hint.as_deref(), Some("the run has no jobs yet"));
+        let e = job_not_found("build", Vec::new(), 3);
+        assert_eq!(e.ctx.hint.as_deref(), Some("the 3 runs searched have no jobs yet"));
     }
     use crate::cmd::support::testing::{self, on, on_fn};
     use gitea_core::http::transport::Canned;
@@ -908,6 +913,7 @@ mod tests {
         let pairs = [("ci.yml", job(1, "lint")), ("release.yml", job(2, "lint"))];
         let err = pick_job(
             &pairs,
+            2,
             |p| &p.1,
             |p| format!("{} / {} (id {})", p.0, p.1.name, p.1.id),
             &JobRef::Name("lint".into()),
