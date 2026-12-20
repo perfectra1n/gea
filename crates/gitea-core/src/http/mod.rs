@@ -1264,14 +1264,6 @@ fn on_web(req: &Request, mut e: Error) -> Error {
     e
 }
 
-/// Split a user-supplied base URL into the API base and the web base.
-///
-/// Accepts everything a user might paste: `git.example.org`, `https://git.example.org`, a
-/// trailing slash, a subpath install (`https://example.org/gitea`), and a URL that already
-/// ends in `/api/v1` — which is what people copy out of API documentation, and which would
-/// otherwise become `/api/v1/api/v1` and 404 every request.
-/// One of [`normalize_base`]'s results as a [`url::Url`]. It parsed there, so this does not
-/// fail in practice; a failure is reported rather than assumed away.
 /// `url` with each of `extra`'s pairs appended to its query, in place of every pair of the same
 /// name the query already has: a `Link` URL the server wrote may echo `sudo` back, and one that
 /// names another user must not switch the request to them. Every other pair is kept as written.
@@ -1288,12 +1280,21 @@ fn with_query(url: &str, extra: &[(&'static str, String)]) -> Result<String> {
     Ok(parsed.into())
 }
 
+/// One of [`normalize_base`]'s results, or a URL already confined under one, as a [`url::Url`].
+/// It parsed there, so this does not fail in practice; a failure is reported rather than
+/// assumed away.
 fn base_url(base: &str) -> Result<url::Url> {
     url::Url::parse(base).map_err(|e| {
         crate::error::usage(format!("{:?} is not a usable host: {e}", redact::typed(base)))
     })
 }
 
+/// Split a user-supplied base URL into the API base and the web base.
+///
+/// Accepts everything a user might paste: `git.example.org`, `https://git.example.org`, a
+/// trailing slash, a subpath install (`https://example.org/gitea`), and a URL that already
+/// ends in `/api/v1` — which is what people copy out of API documentation, and which would
+/// otherwise become `/api/v1/api/v1` and 404 every request.
 fn normalize_base(base: &str) -> Result<(String, String)> {
     let trimmed = base.trim();
     if trimmed.is_empty() {
