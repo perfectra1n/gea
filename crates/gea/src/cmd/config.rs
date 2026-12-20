@@ -57,7 +57,8 @@ git_protocol, http_timeout, oauth_client_id, pager, prompt. Each may be set
 globally or, with --host, for one instance only.
 
 Instance settings live on the host's entry in hosts.toml and always need --host:
-  ca_file      PEM CA certificate(s) to trust for the instance
+  ca_file      PEM CA certificate(s) to trust for the instance, beside the system's
+               CAs; git trusts it alone, so for git it must hold every CA needed
   client_cert  PEM client certificate, for an instance that requires one; setting
                it clears client_key, which belonged to the old certificate
   client_key   unencrypted PEM key for client_cert (default: inside client_cert)
@@ -380,6 +381,9 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
             let cleared = hosts.instance_set(&host, k, &args.value, &cwd)?;
             hosts.save()?;
             support::note(&term, &format!("{k} set for {host}"));
+            if k == InstanceKey::CaFile {
+                support::warn(&gitea_core::context::git::GitTls::ca_file_note(host.as_str()));
+            }
             // A new `client_cert` takes the old one's `client_key` with it: said on stderr
             // always, since a script that set the pair must learn half of it is gone.
             for gone in cleared {

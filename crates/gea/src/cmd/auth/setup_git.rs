@@ -195,6 +195,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let (steps, left) = stale_only(plan(entry, &helper, mode), |k| read_all(k, &scope));
             let notes: Vec<String> = insecure_note(entry)
                 .into_iter()
+                .chain(ca_note(entry))
                 .chain(left.iter().map(|key| left_note(key, entry, &scope)))
                 .collect();
             Ok((key.clone(), steps, notes))
@@ -318,6 +319,11 @@ fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
         steps.extend(set.into_iter().map(|(key, value)| Step::Set { key, value }));
     }
     steps
+}
+
+/// What to say about a host whose `ca_file` is written for git: git trusts it alone.
+fn ca_note(entry: &HostEntry) -> Option<String> {
+    entry.settings.ca_file.is_some().then(|| GitTls::ca_file_note(entry.name.as_str()))
 }
 
 /// What to say about a host whose certificate checks are off: git is not told to skip them.
@@ -735,6 +741,21 @@ mod tests {
             argv(&Step::UnsetAll { key: cleared[0].clone() }, &ConfigScope::Global),
             ["config", "--global", "--unset-all", cleared[0].as_str()]
         );
+    }
+
+    /// Bug this prevents: a ca_file holding only the private CA written as git's whole bundle
+    /// for the instance without a word, so a certificate chaining to a public CA, which gea
+    /// accepts, fails in git with nothing saying why.
+    #[test]
+    fn a_ca_file_written_for_git_says_git_trusts_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ca.pem"), "x").unwrap();
+        let mut e = entry("https://git.example.org");
+        assert!(ca_note(&e).is_none());
+        e.settings.ca_file =
+            Some(gitea_core::config::PemPath::resolve(Path::new("ca.pem"), dir.path()).unwrap());
+        let note = ca_note(&e).expect("a note for a ca_file");
+        assert!(note.contains("alone") && note.contains("system"), "{note}");
     }
 
     /// Bug this prevents: `insecure` on one host turning certificate checks off in

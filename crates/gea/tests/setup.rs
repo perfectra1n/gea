@@ -988,6 +988,21 @@ fn unsetting_client_cert_clears_client_key_and_headers_print_masked() {
     assert!(!text.contains("client_key"), "{text}");
 }
 
+/// Bug this prevents: `config set ca_file` leaving the user to find out that git, unlike gea,
+/// trusts the file in place of the system's CAs rather than beside them.
+#[test]
+fn setting_ca_file_says_git_trusts_it_alone() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", tls_fixture("ca.pem").to_str().unwrap()])
+        .args(["--host", "localhost:1"])
+        .assert()
+        .success()
+        .stderr(contains("git"))
+        .stderr(contains("alone"));
+}
+
 /// Bug this prevents: `config set client_cert` refusing another certificate as a mismatch with
 /// the old one's saved key, or clearing that key without a word.
 #[test]

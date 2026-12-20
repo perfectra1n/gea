@@ -145,6 +145,17 @@ impl GitTls {
         out
     }
 
+    /// What to tell the user about `host`'s `ca_file` as git takes it: as its whole bundle for
+    /// the instance (`sslCAInfo`), not beside the system's CAs, as gea's own requests take it.
+    /// The one wording, for every command that sets the file or writes it for git.
+    pub fn ca_file_note(host: &str) -> String {
+        format!(
+            "note: git trusts {host}'s ca_file alone for it (http.sslCAInfo), in place of the \
+             system's CAs, where gea adds it to them: for git, the file must hold every CA the \
+             instance's certificate chains to"
+        )
+    }
+
     /// Every key [`GitTls::settings_for`] may write for `root` on the instance's own host, set
     /// or not: what a writer of git's configuration clears first, so a setting since removed
     /// from the host does not linger there.

@@ -98,11 +98,17 @@ that talks to it (the API, the web session, and git's clone, fetch and push of i
 repositories). Set them at login (`gea auth login --ca-file … --client-cert …
 --client-key … --header …`) or later with `gea config set KEY VALUE --host HOST`:
 
-    ca_file        PEM CA certificate(s) to trust, on top of the system's
+    ca_file        PEM CA certificate(s) to trust, on top of the system's (git: alone)
     client_cert    PEM client certificate, for an instance that requires one
     client_key     its unencrypted PEM key, when not inside client_cert
     headers        "Name: value" sent with every API and web request (never to git)
     insecure       true: skip certificate checks for this instance (prefer ca_file)
+
+git takes `ca_file` differently from gea: as its whole CA bundle for the instance
+(`http.<root>.sslCAInfo`, for the git gea runs and in what `gea auth setup-git` writes),
+in place of the system's CAs rather than beside them. A file holding only a private CA is
+enough for gea's own requests, but for git it must hold every CA the instance's certificate
+chains to. `gea config set ca_file` and `gea auth setup-git` say so when they set it.
 
 A header value written `$NAME` (or `${NAME}`) is read from the environment variable
 NAME each time gea runs, so the secret need not be stored; an unset variable drops the

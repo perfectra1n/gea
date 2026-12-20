@@ -114,7 +114,8 @@ pub struct Args {
     #[arg(long, value_name = "SECONDS", requires = "web", default_value_t = 120)]
     pub timeout: u64,
 
-    /// PEM CA certificate(s) to trust for this instance, kept for later commands
+    /// PEM CA certificate(s) to trust for this instance beside the system's, kept for later
+    /// commands (git trusts it alone, so for git it must hold every CA needed)
     #[arg(long, value_name = "FILE")]
     pub ca_file: Option<PathBuf>,
 
