@@ -40,7 +40,7 @@ use gitea_core::error::Result;
 use gitea_core::http::{Paging, Request, encode};
 use serde_json::{Map, Value};
 
-use crate::args::{UserSort, YesArg, open_enum};
+use crate::args::{UserArg, UserSort, YesArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -169,7 +169,7 @@ pub struct Create {
 #[derive(Debug, ClapArgs)]
 pub struct Edit {
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 
     /// Grant site administrator
     #[arg(long, conflicts_with = "no_admin")]
@@ -239,7 +239,7 @@ pub struct Edit {
 #[derive(Debug, ClapArgs)]
 pub struct Delete {
     #[arg(value_name = "USERNAME")]
-    pub username: String,
+    pub username: UserArg,
 
     /// Also delete everything the account owns: repositories, packages, comments
     #[arg(long)]
@@ -359,22 +359,24 @@ async fn edit(api: &Api, emit: &mut Emit<'_>, args: &Edit) -> Result<()> {
         )));
     }
     let changed: Vec<&str> = patch.keys().map(String::as_str).collect();
-    let user = send_patch(api, &args.username, patch.clone()).await?;
+    let username = args.username.resolve(api).await?;
+    let user = send_patch(api, &username, patch.clone()).await?;
     emit.done(&format!("updated {} ({})", user.login, changed.join(", ")));
     emit.one(&user, |t| detail(t, &user))
 }
 
 async fn delete(api: &Api, emit: &mut Emit<'_>, args: &Delete) -> Result<()> {
+    let username = args.username.resolve(api).await?;
     let what = if args.purge {
-        format!("delete {} and everything it owns — there is no undo", args.username)
+        format!("delete {username} and everything it owns — there is no undo")
     } else {
-        format!("delete the account {}", args.username)
+        format!("delete the account {username}")
     };
     support::confirm_term(emit.term(), args.yes.given(), &what)?;
 
     let q = gitea_client::query::AdminDeleteUserQuery::default().with_purge(args.purge);
-    api.admin().delete_user(&args.username, &q).await?;
-    emit.done(&format!("deleted {}", args.username));
+    api.admin().delete_user(&username, &q).await?;
+    emit.done(&format!("deleted {username}"));
     Ok(())
 }
 
@@ -484,7 +486,7 @@ mod tests {
 
     fn blank_edit(username: &str) -> Edit {
         Edit {
-            username: username.to_owned(),
+            username: UserArg::from(username.to_owned()),
             admin: false,
             no_admin: false,
             activate: false,

@@ -177,7 +177,7 @@ pub struct TokenCreateArgs {
     pub scopes: Vec<String>,
     /// Whose account to create it on; defaults to you
     #[arg(long, value_name = "USER")]
-    pub username: Option<String>,
+    pub username: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -196,7 +196,7 @@ pub struct TokenDeleteArgs {
 pub struct UserArgs {
     /// The user
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -577,13 +577,15 @@ async fn token_create(
     args: &TokenCreateArgs,
 ) -> Result<()> {
     // Ask who we are *before* prompting for a password, so the prompt can name the account.
-    let username = match args.username.as_deref() {
+    // `@me`, like leaving --username out, is resolved with the token; creating one is how you
+    // get a working token, so there may be none, and the password prompt needs the account.
+    let username = match args.username.as_ref().and_then(UserArg::login) {
         Some(u) => u.to_owned(),
         None => UserArg::Me.resolve(api).await.map_err(|e| {
             if needs_basic_auth(&e) || matches!(e.kind(), ErrorKind::NotAuthenticated { .. }) {
                 support::usage(
                     "creating a token needs the account's name, and there is no working token to \
-                     ask the server with; pass --username <user>"
+                     ask the server who @me is; pass --username <user>"
                         .to_owned(),
                 )
             } else {
@@ -712,12 +714,13 @@ fn read_password(rt: &Runtime, username: &str) -> Result<String> {
 // ------------------------------------------------------------------- follow / star / watch
 
 async fn follow(rt: &Runtime, api: &Api, args: &UserArgs, add: bool) -> Result<()> {
+    let user = args.user.resolve(api).await?;
     if add {
-        api.user().current_put_follow(&args.user).await?;
-        support::note(rt.term(), &format!("following {}", args.user));
+        api.user().current_put_follow(&user).await?;
+        support::note(rt.term(), &format!("following {user}"));
     } else {
-        api.user().current_delete_follow(&args.user).await?;
-        support::note(rt.term(), &format!("no longer following {}", args.user));
+        api.user().current_delete_follow(&user).await?;
+        support::note(rt.term(), &format!("no longer following {user}"));
     }
     Ok(())
 }

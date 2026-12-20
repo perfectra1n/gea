@@ -12,7 +12,7 @@ use gitea_client::gitea_model::{CreateOrgOption, Organization, VisibilityMode};
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
-use crate::args::open_enum;
+use crate::args::{UserArg, open_enum};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -38,7 +38,7 @@ pub struct Create {
 
     /// The account that will own it, and be its first administrator
     #[arg(long, value_name = "USERNAME")]
-    pub owner: String,
+    pub owner: UserArg,
 
     /// Display name
     #[arg(long, value_name = "NAME")]
@@ -119,8 +119,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 visibility: Some(a.visibility.clone()),
                 website: a.website.clone(),
             };
-            let org = api.admin().create_org(&a.owner, &body).await?;
-            emit.done(&format!("created organization {}, owned by {}", name_of(&org), a.owner));
+            let owner = a.owner.resolve(api).await?;
+            let org = api.admin().create_org(&owner, &body).await?;
+            emit.done(&format!("created organization {}, owned by {owner}", name_of(&org)));
             emit.one(&org, |t| detail(t, &org))
         }
     }
@@ -168,7 +169,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let args = Create {
             name: "acme".into(),
-            owner: "ada".into(),
+            owner: UserArg::from("ada".to_owned()),
             full_name: None,
             visibility: "limited".into(),
             email: None,

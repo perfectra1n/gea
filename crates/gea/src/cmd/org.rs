@@ -29,7 +29,7 @@ use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
-use crate::args::{YesArg, known_enum};
+use crate::args::{UserArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::usage;
@@ -73,7 +73,7 @@ pub enum MemberCmd {
 pub struct ListArgs {
     /// Organizations this user belongs to, instead of your own
     #[arg(long, value_name = "USER")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
     /// Every organization on the instance
     #[arg(long, conflicts_with = "user")]
     pub all: bool,
@@ -162,7 +162,7 @@ pub struct MemberAddArgs {
     pub org: String,
     /// The user to add
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
     /// Which team to put them in — organization membership *is* team membership in Gitea
     #[arg(long, value_name = "TEAM")]
     pub team: Option<String>,
@@ -175,7 +175,7 @@ pub struct MemberRemoveArgs {
     pub org: String,
     /// The user to remove
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
     #[command(flatten)]
     pub yes: YesArg,
 }
@@ -217,8 +217,9 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         let q = query::OrgGetAllQuery::default();
         window.apply(api.org().get_all(&q)).try_collect().await?
     } else if let Some(user) = &args.user {
+        let user = user.resolve(api).await?;
         let q = query::OrgListUserOrgsQuery::default();
-        window.apply(api.org().list_user_orgs(user, &q)).try_collect().await?
+        window.apply(api.org().list_user_orgs(&user, &q)).try_collect().await?
     } else {
         // `/user/orgs`: the ones *you* are in, which is what `gh org list` shows.
         let q = query::OrgListCurrentUserOrgsQuery::default();
@@ -391,22 +392,21 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
         )));
     };
     let team = support::resolve::team(api, &args.org, team_name).await?;
-    api.org().add_team_member(team.id.get(), &args.user).await?;
-    support::note(
-        rt.term(),
-        &format!("added {} to the team {} in {}", args.user, team.name, args.org),
-    );
+    let user = args.user.resolve(api).await?;
+    api.org().add_team_member(team.id.get(), &user).await?;
+    support::note(rt.term(), &format!("added {user} to the team {} in {}", team.name, args.org));
     Ok(())
 }
 
 async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Result<()> {
+    let user = args.user.resolve(api).await?;
     support::confirm_runtime(
         rt,
         args.yes.given(),
-        &format!("remove {} from {} (and from every team in it)", args.user, args.org),
+        &format!("remove {user} from {} (and from every team in it)", args.org),
     )?;
-    api.org().delete_member(&args.org, &args.user).await?;
-    support::note(rt.term(), &format!("removed {} from {}", args.user, args.org));
+    api.org().delete_member(&args.org, &user).await?;
+    support::note(rt.term(), &format!("removed {user} from {}", args.org));
     Ok(())
 }
 

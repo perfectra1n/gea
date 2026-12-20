@@ -78,7 +78,7 @@ use crate::runtime::Runtime;
 use crate::cmd::ci::target::Target;
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
-use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, YesArg};
+use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 
@@ -143,7 +143,7 @@ pub struct ListArgs {
     pub commit: Option<String>,
     /// Only runs triggered by this user
     #[arg(short = 'u', long, value_name = "LOGIN")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -374,10 +374,14 @@ async fn fetch_runs(
     limit: usize,
 ) -> Result<gitea_model::ActionWorkflowRunsResponse> {
     let page_size = Some(i32::try_from(limit).unwrap_or(i32::MAX));
+    let actor = match &args.user {
+        Some(user) => Some(user.resolve(api).await?),
+        None => None,
+    };
     let mut response = match &args.workflow {
         Some(file) => {
             let q = query::ActionsListWorkflowRunsQuery {
-                actor: args.user.clone(),
+                actor: actor.clone(),
                 branch: args.branch.clone(),
                 event: args.event.clone(),
                 head_sha: args.commit.clone(),
@@ -389,7 +393,7 @@ async fn fetch_runs(
         }
         None => {
             let q = query::GetWorkflowRunsQuery {
-                actor: args.user.clone(),
+                actor: actor.clone(),
                 branch: args.branch.clone(),
                 event: args.event.clone(),
                 head_sha: args.commit.clone(),
@@ -1315,7 +1319,7 @@ mod tests {
             event: Some("push".into()),
             branch: Some("main".into()),
             commit: Some("deadbeef".into()),
-            user: Some("alice".into()),
+            user: Some(UserArg::from("alice".to_owned())),
             ..no_filters()
         };
         let out =
@@ -1330,6 +1334,28 @@ mod tests {
         assert!(has("head_sha=deadbeef"), "{q}");
         assert!(has("actor=alice"), "{q}");
         assert!(has("limit=30"), "{q}");
+    }
+
+    /// Bug this prevents: `run list -u @me` asking for runs by a user called `@me`.
+    #[tokio::test]
+    async fn a_user_filter_of_at_me_is_the_authenticated_user() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    "GET".parse().unwrap(),
+                    "/api/v1/user",
+                    Canned::json(200, r#"{"id":1,"login":"tester"}"#),
+                )
+                .on(
+                    "GET".parse().unwrap(),
+                    "/api/v1/repos/o/r/actions/runs",
+                    Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
+                ),
+        );
+        let args = ListArgs { user: Some(UserArg::Me), ..no_filters() };
+        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
+        let q = fake.calls()[1].query.clone();
+        assert!(q.split('&').any(|p| p == "actor=tester"), "{q}");
     }
 
     /// Bug this prevents: `--workflow` being sent as a query parameter the repository-wide route

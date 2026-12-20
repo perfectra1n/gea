@@ -35,7 +35,7 @@ use gitea_core::types::RepoSlug;
 use gitea_model::{AccessMode, CreateTeamOption, EditTeamOption, PermissionLevel, Team, User};
 use std::collections::BTreeMap;
 
-use crate::args::{DefaultOwner, RepoArg, YesArg, known_enum};
+use crate::args::{DefaultOwner, RepoArg, UserArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
 use crate::cmd::support::resolve;
@@ -184,7 +184,7 @@ pub struct MemberArgs {
     pub team: String,
     /// The user
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -461,12 +461,13 @@ async fn member_list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &TeamA
 
 async fn member_change(rt: &Runtime, api: &Api, args: &MemberArgs, add: bool) -> Result<()> {
     let team = resolve::team(api, &args.org, &args.team).await?;
+    let user = args.user.resolve(api).await?;
     if add {
-        api.org().add_team_member(team.id.get(), &args.user).await?;
-        support::note(rt.term(), &format!("added {} to {}", args.user, team.name));
+        api.org().add_team_member(team.id.get(), &user).await?;
+        support::note(rt.term(), &format!("added {user} to {}", team.name));
     } else {
-        api.org().remove_team_member(team.id.get(), &args.user).await?;
-        support::note(rt.term(), &format!("removed {} from {}", args.user, team.name));
+        api.org().remove_team_member(team.id.get(), &user).await?;
+        support::note(rt.term(), &format!("removed {user} from {}", team.name));
     }
     Ok(())
 }

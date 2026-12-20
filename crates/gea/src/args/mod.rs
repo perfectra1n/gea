@@ -106,29 +106,92 @@ mod tests {
         }
     }
 
-    /// Every argument of every command, `gea raw`'s generated leaves included, with the path of
-    /// subcommand names that reaches it.
-    fn every_argument() -> Vec<(String, clap::Arg)> {
-        fn walk(cmd: &clap::Command, path: &str, out: &mut Vec<(String, clap::Arg)>) {
-            // A global argument is propagated to every subcommand: it is probed once, at the root.
-            let root = path == "gea";
-            for arg in cmd.get_arguments().filter(|a| root || !a.is_global_set()) {
-                out.push((path.to_owned(), arg.clone()));
-            }
-            for sub in cmd.get_subcommands() {
-                walk(sub, &format!("{path} {}", sub.get_name()), out);
-            }
+    /// Every argument of `cmd` and its subcommands, with the path of subcommand names that
+    /// reaches it.
+    fn walk(cmd: &clap::Command, path: &str, out: &mut Vec<(String, clap::Arg)>) {
+        // A global argument is propagated to every subcommand: it is probed once, at the root.
+        let root = path == "gea";
+        for arg in cmd.get_arguments().filter(|a| root || !a.is_global_set()) {
+            out.push((path.to_owned(), arg.clone()));
         }
+        for sub in cmd.get_subcommands() {
+            walk(sub, &format!("{path} {}", sub.get_name()), out);
+        }
+    }
+
+    /// Every argument of every command but `gea raw`'s generated leaves, which are built only
+    /// when a command line names one.
+    fn built_arguments() -> Vec<(String, clap::Arg)> {
         let mut out = Vec::new();
         let mut cmd = crate::cli::command();
         cmd.build();
         walk(&cmd, "gea", &mut out);
+        out
+    }
+
+    /// Every argument of every command, `gea raw`'s generated leaves included, with the path of
+    /// subcommand names that reaches it.
+    fn every_argument() -> Vec<(String, clap::Arg)> {
+        let mut out = built_arguments();
         // `gea raw` builds only the leaf a command line names, so each leaf is built on its own.
         for op in gitea_client::meta::OPS {
             let leaf = gea_raw::build::leaf_command(op);
             walk(&leaf, &format!("gea raw {} {}", op.group, op.command), &mut out);
         }
         out
+    }
+
+    /// Bug this prevents: a user-valued argument typed `String`, where `@me` reaches the server
+    /// as a login called `@me` instead of the authenticated user. An argument whose value names
+    /// or whose name says it holds a user must parse as [`super::UserArg`], which is what resolves
+    /// `@me`; `gea raw` and `gea api` pass values through as the API spells them, so they are
+    /// not held to it.
+    #[test]
+    fn every_user_valued_argument_is_a_user_arg() {
+        const USER_VALUES: &[&str] = &["USER", "LOGIN", "USERNAME"];
+        const USER_IDS: &[&str] = &[
+            "user",
+            "username",
+            "login",
+            "assignee",
+            "assignees",
+            "reviewer",
+            "reviewers",
+            "author",
+            "actor",
+        ];
+        // Each with the reason it is not a `UserArg`.
+        let allowed: &[(&str, &str)] = &[
+            ("gea g:login", "picks a saved account before there is a token to ask who @me is"),
+            ("gea g:sudo", "names someone else to act as; acting as yourself is no --sudo"),
+            ("gea mirror add username", "a credential on the mirrored host, not on this one"),
+            ("gea admin user create username", "names an account that does not exist yet"),
+        ];
+        let user_arg = std::any::TypeId::of::<super::UserArg>();
+        let mut offenders = Vec::new();
+        for (path, arg) in built_arguments() {
+            if path.starts_with("gea raw")
+                || path.starts_with("gea api")
+                || !arg.get_action().takes_values()
+            {
+                continue;
+            }
+            let id = arg.get_id().as_str();
+            let user_valued = USER_IDS.contains(&id)
+                || arg
+                    .get_value_names()
+                    .into_iter()
+                    .flatten()
+                    .any(|v| USER_VALUES.contains(&v.as_str()));
+            if !user_valued || arg.get_value_parser().type_id() == user_arg {
+                continue;
+            }
+            let at = format!("{path} {id}");
+            if !allowed.iter().any(|(a, _)| *a == at) {
+                offenders.push(at);
+            }
+        }
+        assert!(offenders.is_empty(), "user-valued arguments not typed UserArg: {offenders:#?}");
     }
 
     /// `arg` alone on a command of its own, named as it is on its command line, so a refusal of a
