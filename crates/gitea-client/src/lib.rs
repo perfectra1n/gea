@@ -124,7 +124,9 @@ pub(crate) async fn text(client: &Client, req: Request) -> Result<String> {
 /// Collect a response body as the bytes that arrived: [`text`] without the decoding, for a
 /// caller that must hand the body on unchanged (a patch for `git am`; see [`diff_bytes`]).
 pub(crate) async fn body_bytes(client: &Client, req: Request) -> Result<Vec<u8>> {
-    let (_, mut body) = client.bytes(req).await?;
+    // An API answer: a redirect target's page in its place is refused, not handed on as the
+    // body.
+    let (_, mut body) = client.api_bytes(req).await?;
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = body.next().await {
         buf.extend_from_slice(&chunk?);

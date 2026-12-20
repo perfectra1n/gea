@@ -34,6 +34,8 @@ enum Answer {
     Dribble,
     /// The head, then nothing for a second.
     Stall,
+    /// `302` to this URL: `{port}` is filled in with the redirecting server's own port.
+    Redirect(&'static str),
 }
 
 /// Serve HTTPS on a fresh port, asking for a client certificate when `require_client` is set.
@@ -73,6 +75,16 @@ async fn serve(require_client: bool, answer: Answer) -> u16 {
                 let Ok(mut tls) = acceptor.accept(tcp).await else { return };
                 let mut buf = [0u8; 4096];
                 let _ = tls.read(&mut buf).await;
+                if let Answer::Redirect(to) = answer {
+                    let to = to.replace("{port}", &port.to_string());
+                    let head = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    let _ = tls.write_all(head.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
                 let body = br#"{"version":"1.0"}"#;
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
@@ -91,6 +103,7 @@ async fn serve(require_client: bool, answer: Answer) -> u16 {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
+                    Answer::Redirect(_) => {}
                     Answer::Stall => {
                         let _ = tls.flush().await;
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -180,4 +193,59 @@ async fn read_timeout_cuts_a_stalled_response_but_not_a_slow_steady_one() {
     let port = serve(false, Answer::Stall).await;
     let e = version(port, connection(&trusted, timeout)).await.expect_err("stalled");
     assert!(matches!(e.kind(), ErrorKind::Timeout { .. }), "{e:?}");
+}
+
+/// A download from `https://localhost:{instance}`, which redirects to `location`, with the
+/// instance's CA and a client certificate configured.
+async fn download_through(location: &'static str) -> gitea_core::Result<()> {
+    let instance = serve(false, Answer::Redirect(location)).await;
+    let settings = InstanceSettings {
+        ca_file: Some(fixture("ca.pem")),
+        client_cert: Some(fixture("client.pem")),
+        client_key: Some(fixture("client.key")),
+        ..Default::default()
+    };
+    let client = Client::builder(&format!("https://localhost:{instance}"), Auth::token("t"))
+        .connection(connection(&settings, HttpTimeout::NONE))
+        .retry(gitea_core::http::RetryPolicy::none())
+        .build()?;
+    client.bytes(Request::get("/repos/o/r/releases/assets/1")).await.map(|_| ())
+}
+
+/// Bug this prevents: a download redirected to object storage reached with the instance's
+/// client certificate and its private CA, so a server there could ask for and receive the
+/// user's identity, and a certificate the private CA issued was trusted for a host the user
+/// never configured. The storage host (here signed by that same CA) is reached with the
+/// system's roots alone, and its failure is its own, not the instance's settings'.
+#[tokio::test]
+async fn a_hop_off_the_instance_gets_neither_its_ca_nor_its_client_certificate() {
+    let storage = serve(true, Answer::Json).await;
+    let location: &'static str = Box::leak(
+        format!("https://127.0.0.1:{storage}/bucket/asset?X-Amz-Signature=s3cret").into(),
+    );
+    let e = download_through(location).await.expect_err("storage is not trusted");
+    let ErrorKind::TlsElsewhere { host, cause, problem } = e.kind() else {
+        panic!("{:?}", e.kind())
+    };
+    assert_eq!(host, &format!("127.0.0.1:{storage}"));
+    assert_eq!(*problem, gitea_core::error::TlsProblem::UntrustedIssuer, "{e:?}");
+    assert!(!cause.contains("s3cret"), "a presigned URL's signature in the error: {cause}");
+    assert_eq!(e.ctx.host.as_deref(), Some(format!("127.0.0.1:{storage}").as_str()));
+}
+
+/// Bug this prevents: a download redirected from the instance's `https` down to a plain
+/// `http` address elsewhere, followed, so anything on the path could read or change it.
+#[tokio::test]
+async fn a_redirect_down_to_plain_http_off_the_instance_is_refused() {
+    let e = download_through("http://127.0.0.1:9/bucket/asset").await.expect_err("refused");
+    assert!(
+        matches!(
+            e.kind(),
+            ErrorKind::RedirectRefused {
+                reason: gitea_core::error::RedirectRefusal::Downgrade,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
 }

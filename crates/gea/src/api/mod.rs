@@ -222,16 +222,25 @@ async fn single(
     if args.verbose {
         trace_response(&resp);
     }
-    let failure = rt.client().classify_raw(&req, &resp).await;
+    // A download object storage or a CDN served, where the instance sent it, is the answer.
+    let failure = if rt.client().is_download(&req, &resp) {
+        None
+    } else {
+        rt.client().classify_raw(&req, &resp).await
+    };
 
     // On a plain failure the diagnostic already carries the server's message, and printing the
     // body as well would double it. `-i` is the explicit request to see it regardless.
-    if args.include || failure.is_none() {
-        write_response(rt, globals, args, pipeline, &resp)?;
-    }
+    // A failure to show the body never stands in for the failure itself: that may say the
+    // write was done, which run again would be done twice.
+    let shown = if args.include || failure.is_none() {
+        write_response(rt, globals, args, pipeline, &resp)
+    } else {
+        Ok(())
+    };
     match failure {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => shown,
     }
 }
 

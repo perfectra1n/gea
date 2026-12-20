@@ -1,0 +1,17 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: "snap(ErrorKind::RedirectRefused\n{\n    reason: RedirectRefusal::Downgrade, location:\n    \"http://objects.example.org/bucket/asset.tar.gz\".into(),\n}, ctx())"
+---
+error: refused to follow a redirect from https down to plain http
+
+  request:  POST /api/v1/repos/perf3ct/gea/issues
+  location: http://objects.example.org/bucket/asset.tar.gz
+
+what to do:
+  the server sent this request from https to a plain http address on another
+  host. gea does not follow it: anything on the network path could read or
+  change what came back.
+  1. gea api version  (check the instance answers at all)
+  note: the instance or a proxy in front of it sets a redirect like this
+        (often a storage or CDN address saved as http://); its administrator can
+        change it to https.

@@ -28,9 +28,9 @@ use anstyle::{AnsiColor, Style};
 use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
-    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, Proof,
-    RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SignFailure, StepFailure, TargetsPhase,
-    TlsProblem, TokenSource, UpgradeProblem, WarningFix,
+    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, HopSite, KeyringCause, Phase,
+    Proof, RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SignFailure, StepFailure,
+    TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix, WriteStop,
 };
 use crate::http::InsecureSource;
 use crate::types::{RepoRef, RepoSlug};
@@ -403,6 +403,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         Dns { host } => format!("cannot resolve hostname {host}"),
         Connect { host, .. } => format!("cannot connect to {host}"),
         Tls { host, .. } => format!("TLS connection to {host} failed"),
+        TlsElsewhere { host, .. } => {
+            format!("TLS connection to {host}, where the instance redirected, failed")
+        }
         Timeout { host, .. } => format!("timed out waiting for {host}"),
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
 
@@ -463,6 +466,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
             format!("refused to follow a redirect to a {scheme}: URL")
+        }
+        RedirectRefused { reason: RedirectRefusal::Downgrade, .. } => {
+            "refused to follow a redirect from https down to plain http".to_owned()
         }
         TlsVerificationDisabled { source: InsecureSource::Flag } => {
             "TLS certificate verification is off for this command".to_owned()
@@ -564,6 +570,33 @@ pub fn headline(kind: &ErrorKind) -> String {
         RateLimited { host, .. } => format!("rate limit reached on {host} (HTTP 429)"),
         Forbidden { .. } => "permission denied (HTTP 403)".to_owned(),
         ServerError { status, .. } => format!("server error (HTTP {status})"),
+        // A 303 is the server's "done, see there", sent somewhere gea will not follow a write's
+        // answer to: the write may well have happened. The others are no such word.
+        RedirectedWrite { method, status, location, why: WriteStop::AnsweredOffTheApi, .. } => {
+            format!(
+                "the {method} was answered with a redirect ({status}) to {location}, which gea did \
+             not follow: it may have been done"
+            )
+        }
+        RedirectedWrite { method, location, why: WriteStop::ConfirmedAnswerUnread, .. } => format!(
+            "the {method} was answered (303) with its result at {location}, which gea could not \
+             read: it may have been done"
+        ),
+        RedirectedWrite {
+            method,
+            status,
+            location,
+            why: WriteStop::OffTheApi | WriteStop::BodyNotResendable | WriteStop::LeftTheInstance,
+            ..
+        } => {
+            format!("the {method} was redirected ({status}) to {location}; nothing was written")
+        }
+        RedirectTargetFailed { host, status: 200..=299, .. } => {
+            format!("{host}, where a redirect led, answered in place of the instance's API")
+        }
+        RedirectTargetFailed { host, status, .. } => {
+            format!("{host}, where a redirect led, answered HTTP {status}")
+        }
         UnexpectedStatus { status, .. } => {
             format!("unexpected HTTP status {status}")
         }
@@ -1394,6 +1427,25 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
 
+        TlsElsewhere { host, cause, problem } => {
+            let a = a.fact("host", host).fact("cause", cause).todo(Line::text(
+                "gea reaches a host the instance redirects to with the system's CAs alone and no \
+                 client certificate: the instance's ca_file and client_cert stay with the instance.",
+            ));
+            let a = match problem {
+                TlsProblem::UntrustedIssuer => a.todo(Line::text(
+                    "add the CA that signed its certificate to the system trust store, then retry",
+                )),
+                TlsProblem::ClientCertificate | TlsProblem::ClientCertificateRequired => a.todo(
+                    Line::text(
+                        "it asks for a client certificate; ask the instance's administrator to \
+                         serve this content without one",
+                    ),
+                ),
+                TlsProblem::Certificate | TlsProblem::Plaintext | TlsProblem::Handshake => a,
+            };
+            a.todo(Line::text("inspect what it serves: ").and_cmd(s_client_command(host)))
+        }
         Tls { host, cause, problem } => {
             let a = a.fact("host", host).fact("cause", cause);
             match problem {
@@ -2052,6 +2104,23 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  administrator can say why.",
             )),
 
+        RedirectRefused { reason: RedirectRefusal::Downgrade, location } => a
+            .fact("location", location)
+            .todo(Line::text(
+                "the server sent this request from https to a plain http address on another \
+                 host. gea does not follow it: anything on the network path could read or change \
+                 what came back.",
+            ))
+            .todo(
+                Line::step(1, here(ctx, None, "api version", None))
+                    .and_text("  (check the instance answers at all)"),
+            )
+            .todo(Line::note(
+                "the instance or a proxy in front of it sets a redirect like this (often a \
+                 storage or CDN address saved as http://); its administrator can change it to \
+                 https.",
+            )),
+
         TlsVerificationDisabled { source: InsecureSource::Setting { host } } => a
             .fact("host", host.to_string())
             .fact("risk", "anything on the network path can read your token")
@@ -2632,6 +2701,108 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             ),
 
+        RedirectedWrite { method, location, why, see, .. } => {
+            let a = a.fact("method", method).fact("redirected to", location);
+            let a = match why {
+                WriteStop::ConfirmedAnswerUnread => a.todo(Line::text(
+                    "check whether it was done before running it again, or it may be done twice: \
+                     the address above is where its result was.",
+                )),
+                WriteStop::AnsweredOffTheApi => a.todo(Line::text(
+                    "check whether it was done before running it again, or it may be done twice; \
+                     an answer off the instance's API usually means its ROOT_URL names another \
+                     address.",
+                )),
+                WriteStop::OffTheApi => a.todo(Line::text(format!(
+                    "gea does not follow a {method} there: the instance's address has moved \
+                     (http now https, a new ROOT_URL), or a login page stands in front of it."
+                ))),
+                // Moved on the instance itself (a renamed repository): nothing to log in to.
+                WriteStop::BodyNotResendable => {
+                    return a
+                        .todo(Line::text(
+                            "its body was streamed (an upload, or stdin), and gea does not send a \
+                             streamed body twice: nothing was written there.",
+                        ))
+                        .todo(
+                            Line::text("if a repository was renamed, check the remote it is \
+                                        named by: ")
+                                .and_cmd("git remote -v"),
+                        );
+                }
+                WriteStop::LeftTheInstance => a.todo(Line::text(format!(
+                    "a {method} is not sent off the instance, nor down to plain http: the \
+                     instance's address has moved, or a proxy in front of it sends elsewhere."
+                ))),
+            };
+            let check = here(ctx, ctx.host.as_deref(), "auth status", None);
+            match why {
+                // Done on the instance, which has not moved: see that it was.
+                WriteStop::ConfirmedAnswerUnread => match see {
+                    Some(see) => a.todo(
+                        Line::text("see what is there now: ")
+                            .and_cmd(here(ctx, ctx.host.as_deref(), see, None)),
+                    ),
+                    None => a,
+                },
+                WriteStop::AnsweredOffTheApi
+                | WriteStop::OffTheApi
+                | WriteStop::BodyNotResendable
+                | WriteStop::LeftTheInstance => a.todo(
+                    Line::text("check the address gea uses, and log in again at the new one: ")
+                        .and_cmd(check),
+                ),
+            }
+        }
+        RedirectTargetFailed { host, url, status, body_excerpt, site, next } => {
+            let a = a
+                .fact("host", host)
+                .fact("status", status.to_string())
+                .fact("body", quoted(body_excerpt));
+            let a = match (next, site) {
+                (None, HopSite::Elsewhere) if (200..300).contains(status) => a.todo(Line::text(
+                    "an API request was sent on to it, and answered there: a login page or a \
+                     proxy in front of the instance answers its API, or its address has moved.",
+                )),
+                (Some(next), _) => a.todo(Line::text(format!(
+                    "it redirected on to {next}, which gea does not follow (down to plain http, \
+                     one redirect too many, or a kind it does not follow)."
+                ))),
+                (None, HopSite::Instance) if *status == 429 || *status >= 500 => a.todo(
+                    Line::text("the instance, reached again after a redirect elsewhere, is busy \
+                                or failing: run the command again shortly."),
+                ),
+                (None, HopSite::Api | HopSite::Elsewhere) if *status == 429 || *status >= 500 => {
+                    a.todo(Line::text(
+                        "the instance sent the request on to this host, which is busy or \
+                         failing: run the command again shortly.",
+                    ))
+                }
+                (None, HopSite::Instance) => a.todo(Line::text(
+                    "the redirect led off the instance and back, and gea does not send its \
+                     credential on a chain that left it: the instance's redirect setup sends \
+                     this request through another host.",
+                )),
+                (None, HopSite::Api) => a.todo(Line::text(
+                    "a Gitea API answered at an address other than the one configured, which \
+                     gea sends no credential to: if the instance moved, log in at its new \
+                     address.",
+                )),
+                (None, HopSite::Elsewhere) => a.todo(Line::text(
+                    "the instance sent the request on to this host (its storage, or a CDN), \
+                     which gea reaches without the instance's credential: ask the instance's \
+                     administrator about it.",
+                )),
+            };
+            a.todo(Line::text(
+                "see what the address answers; this leaves out its query, which may hold a \
+                 signature, so a presigned answer will differ: ",
+            )
+            .and_cmd(format!(
+                "curl -sS -o /dev/null -D - {}",
+                crate::dry_run::shell_word(url)
+            )))
+        }
         UnexpectedStatus { status, body_excerpt } => a
             .fact("status", status.to_string())
             .fact("body", quoted(body_excerpt))
@@ -3180,6 +3351,7 @@ mod tests {
             Dns { .. } => "Dns",
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
+            TlsElsewhere { .. } => "TlsElsewhere",
             Timeout { .. } => "Timeout",
             Proxy { .. } => "Proxy",
             NoHostConfigured => "NoHostConfigured",
@@ -3232,6 +3404,8 @@ mod tests {
             Forbidden { .. } => "Forbidden",
             ServerError { .. } => "ServerError",
             UnexpectedStatus { .. } => "UnexpectedStatus",
+            RedirectedWrite { .. } => "RedirectedWrite",
+            RedirectTargetFailed { .. } => "RedirectTargetFailed",
             Decode { .. } => "Decode",
             Usage(_) => "Usage",
             UnknownJsonField { .. } => "UnknownJsonField",
@@ -3377,6 +3551,16 @@ mod tests {
                 cause: "received fatal alert: ProtocolVersion".into(),
                 problem: TlsProblem::Handshake,
             },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "invalid peer certificate: UnknownIssuer".into(),
+                problem: TlsProblem::UntrustedIssuer,
+            },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificateRequired,
+            },
             Timeout {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
@@ -3502,6 +3686,10 @@ mod tests {
             RedirectRefused {
                 reason: RedirectRefusal::NotHttp { scheme: "file".into() },
                 location: "file:///etc/gitea/app.ini".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Downgrade,
+                location: "http://objects.example.org/bucket/asset.tar.gz".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -3723,6 +3911,81 @@ mod tests {
             },
             Forbidden { server_message: "user is not a collaborator on this repository".into() },
             ServerError { status: 502, server_message: "upstream connect error".into() },
+            RedirectedWrite {
+                method: "POST".into(),
+                status: 303,
+                location: "http://localhost:3000/api/v1/repos/o/r/issues/5".into(),
+                why: WriteStop::AnsweredOffTheApi,
+                see: None,
+            },
+            RedirectedWrite {
+                method: "POST".into(),
+                status: 303,
+                location: "https://git.example.org/api/v1/repos/o/r/issues/5".into(),
+                why: WriteStop::ConfirmedAnswerUnread,
+                see: Some("api repos/o/r/issues/5 --login alice".into()),
+            },
+            RedirectedWrite {
+                method: "POST".into(),
+                status: 301,
+                location: "https://git.example.org/api/v1/repos/o/new/issues".into(),
+                why: WriteStop::BodyNotResendable,
+                see: None,
+            },
+            RedirectedWrite {
+                method: "PUT".into(),
+                status: 308,
+                location: "https://other.example/api/v1/x".into(),
+                why: WriteStop::LeftTheInstance,
+                see: None,
+            },
+            RedirectTargetFailed {
+                host: "objects.example".into(),
+                url: "https://objects.example/blob".into(),
+                status: 403,
+                body_excerpt: "AccessDenied".into(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "objects.example".into(),
+                url: "https://objects.example/blob".into(),
+                status: 503,
+                body_excerpt: "SlowDown".into(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "gitea.example.org".into(),
+                url: "https://gitea.example.org/api/v1/repos/o/r".into(),
+                status: 404,
+                body_excerpt: "".into(),
+                site: HopSite::Api,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "sso.example".into(),
+                url: "https://sso.example/login".into(),
+                status: 200,
+                body_excerpt: "(not shown)".into(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "cdn.example".into(),
+                url: "https://cdn.example/x".into(),
+                status: 302,
+                body_excerpt: "".into(),
+                site: HopSite::Elsewhere,
+                next: Some("http://cdn.example/x".into()),
+            },
+            RedirectedWrite {
+                method: "DELETE".into(),
+                status: 302,
+                location: "https://git.example.org/user/login".into(),
+                why: WriteStop::OffTheApi,
+                see: None,
+            },
             UnexpectedStatus { status: 418, body_excerpt: "I'm a teapot".into() },
             Decode {
                 pointer: "/items/3/head/repo/owner".into(),
@@ -4058,6 +4321,23 @@ mod tests {
         let text = render(&err, Color::Never);
         assert!(!text.contains("config unset headers"), "{text}");
         assert!(text.contains("gea config set headers 'NAME:' --host git.example.org"), "{text}");
+    }
+
+    /// Bug this prevents: a TLS failure on the host a redirect led to (object storage) blaming
+    /// the instance and offering its `ca_file`/`client_cert`, which never reach that host.
+    #[test]
+    fn a_tls_failure_off_the_instance_names_that_host_and_not_the_instance_settings() {
+        for problem in [TlsProblem::UntrustedIssuer, TlsProblem::ClientCertificateRequired] {
+            let kind = ErrorKind::TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "x".into(),
+                problem,
+            };
+            let err = Error { kind: Box::new(kind), ctx: Box::new(ctx()) };
+            let text = render(&err, Color::Never);
+            assert!(text.contains("objects.example.org"), "{text}");
+            assert!(!text.contains("gea config set"), "{text}");
+        }
     }
 
     /// **The test that stops a variant shipping without a remedy.**
@@ -5466,6 +5746,17 @@ mod tests {
             ErrorKind::RedirectRefused {
                 reason: RedirectRefusal::TooMany { limit: 10 },
                 location: "https://git.example.org/user/login?redirect_to=%2F".into(),
+            },
+            ctx()
+        ));
+    }
+
+    #[test]
+    fn snapshot_redirect_refused_downgrade() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::RedirectRefused {
+                reason: RedirectRefusal::Downgrade,
+                location: "http://objects.example.org/bucket/asset.tar.gz".into(),
             },
             ctx()
         ));

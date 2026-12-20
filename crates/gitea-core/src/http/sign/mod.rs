@@ -36,9 +36,9 @@
 //!   request acts as.
 //!
 //! The signature is made per attempt, after the URL and body are final, so a retry carries a
-//! fresh `(created)`. A signing client's transport follows no redirect: the client follows each
-//! one itself and signs the new request for itself (see `Client::follow_signed`), and a hop to
-//! another host goes unsigned.
+//! fresh `(created)`. A redirect's hop on the instance is signed afresh for itself, by the
+//! [`HopSigner`](crate::http::HopSigner) the client gives its transport, and a hop to another
+//! host goes unsigned: see the transport's module documentation.
 //!
 //! SSH certificates (`x-ssh-certificate`, which needs `SSH_TRUSTED_USER_CA_KEYS` on the server)
 //! are not supported yet.

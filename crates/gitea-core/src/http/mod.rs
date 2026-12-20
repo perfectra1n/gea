@@ -52,7 +52,10 @@ use serde::de::DeserializeOwned;
 
 use crate::capabilities::{self, Capabilities};
 use crate::error::classify::{self, ClassifyCtx, RepoProbe};
-use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSource, usage};
+use crate::error::{
+    CredentialKind, Error, ErrorKind, HopSite, RequestCtx, Result, TokenSource, WriteStop,
+    local_failure, usage,
+};
 
 /// The HTTP method type, re-exported.
 ///
@@ -78,8 +81,8 @@ pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
 pub use root_path::RootPath;
 pub use transport::{
-    ByteStream, FakeTransport, HttpRequest, InstanceScope, OutBody, ReqwestTransport, Response,
-    Transport,
+    ByteStream, Course, FakeTransport, HopAnswer, HopSigner, HttpRequest, InstanceScope, OutBody,
+    RedirectedTo, ReqwestTransport, Response, Transport,
 };
 
 /// A media type. A newtype rather than a `String` so that `essence()` — the type without its
@@ -361,6 +364,12 @@ pub struct RawResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// The redirect a write stopped at, unfollowed, when that is what this response is: see
+    /// [`ErrorKind::RedirectedWrite`], which [`Client::classify_raw`] makes of it.
+    pub redirected_write: Option<RedirectedTo>,
+    /// The bare hop a redirect led on to that answered, when one did: its failure is
+    /// [`ErrorKind::RedirectTargetFailed`].
+    pub hop: Option<HopAnswer>,
 }
 
 impl RawResponse {
@@ -368,8 +377,10 @@ impl RawResponse {
         self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
+    /// A 2xx the API itself gave: not one from a host a redirect led to, nor one that stands
+    /// for a redirected write (see [`RawResponse::redirected_write`]).
     pub fn is_success(&self) -> bool {
-        (200..300).contains(&self.status)
+        (200..300).contains(&self.status) && self.redirected_write.is_none() && self.hop.is_none()
     }
 }
 
@@ -406,6 +417,10 @@ struct Inner {
     login: Option<String>,
     creds: Credentials,
     transport: Arc<dyn Transport>,
+    /// Whether the transport withholds writes (a dry run), so a write is never signed: a
+    /// signature is a credential for a request that would not be sent, and through ssh-agent may
+    /// cost the user a confirmation or fail the preview.
+    withholds_writes: bool,
     retry: RetryPolicy,
     token_source: Option<TokenSource>,
     /// Whether a 404 under `/repos/{owner}/{repo}/…` triggers the disambiguating probe.
@@ -421,6 +436,31 @@ struct Inner {
     on_warning: Option<WarningSink>,
     /// Whether the `http` → `https` upgrade warning has been given; it is given once.
     upgrade_warned: AtomicBool,
+}
+
+/// What [`Client::dispatch_as`] hands back: the last response, and where it came from when
+/// that is not the plain answer to the request.
+struct Dispatched {
+    resp: Response,
+    /// The redirect a write stopped at, for [`OnRedirectedWrite::Answer`].
+    redirected_write: Option<RedirectedTo>,
+    /// The bare hop `resp` came from, when a redirect led on to one: its failure is that
+    /// host's answer to an uncredentialed request, not the instance's API's.
+    hop: Option<HopAnswer>,
+    /// A write the server answered with a `303` to its result, which was followed: done, or
+    /// maybe done, whatever came after. A failure to read that result is not one to rerun.
+    confirmed: Option<RedirectedTo>,
+}
+
+/// What a write that a redirect would turn into a `GET` comes back as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnRedirectedWrite {
+    /// [`ErrorKind::RedirectedWrite`].
+    Refuse,
+    /// The redirect itself, unfollowed, for a caller that shows the response as it came
+    /// (`gea api -i`) or reads its own error shape (OAuth); [`Client::classify_raw`] still
+    /// names it.
+    Answer,
 }
 
 /// The API client. Cheap to clone (one `Arc`), which the paginated streams rely on.
@@ -508,9 +548,18 @@ impl Client {
 
     /// Deserialise a JSON response into a generated model.
     pub async fn json<T: DeserializeOwned>(&self, req: Request) -> Result<T> {
-        let resp = self.send(&req, None).await?;
-        let bytes = resp.bytes().await?;
-        self.decode(&req, &bytes)
+        let (resp, confirmed) = self.send_api_confirmed(&req, None).await?;
+        let read = match resp.bytes().await {
+            Ok(bytes) => self.decode(&req, &bytes),
+            Err(e) => Err(e),
+        };
+        // A write the server confirmed (303) whose result did not read back as one: maybe done.
+        match (read, confirmed) {
+            (Err(e), Some(to)) => {
+                Err(self.confirmed_unread(&req, &to, crate::error::render::headline(&e.kind)))
+            }
+            (read, _) => read,
+        }
     }
 
     /// The untyped exit, for layers 1 and 2 where the response shape is not known at compile
@@ -522,9 +571,14 @@ impl Client {
     /// For the many `204 No Content` endpoints. The body is drained and discarded so the
     /// connection returns to the pool.
     pub async fn empty(&self, req: Request) -> Result<()> {
-        let resp = self.send(&req, None).await?;
-        resp.bytes().await?;
-        Ok(())
+        let (resp, confirmed) = self.send_api_confirmed(&req, None).await?;
+        match (resp.bytes().await, confirmed) {
+            // A write the server confirmed (303) whose result did not read back: maybe done.
+            (Err(e), Some(to)) => {
+                Err(self.confirmed_unread(&req, &to, crate::error::render::headline(&e.kind)))
+            }
+            (read, _) => read.map(|_| ()),
+        }
     }
 
     /// Everything the server sent, for `-i/--include`.
@@ -534,19 +588,55 @@ impl Client {
     /// asked for. Callers decide, using [`RawResponse::is_success`] and
     /// [`Client::classify_raw`].
     pub async fn raw(&self, req: Request) -> Result<RawResponse> {
-        let resp = self.dispatch(&req, None).await?;
+        let Dispatched { resp, redirected_write, hop, confirmed } =
+            self.dispatch_as(&req, None, OnRedirectedWrite::Answer).await?;
+        let unread_if_failed = confirmed.clone();
+        let redirected_write = redirected_write.or(confirmed.filter(|_| !resp.status.is_success()));
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
             .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("<non-utf8>").to_owned()))
             .collect();
-        let body = collect(body).await?;
-        Ok(RawResponse { status: status.as_u16(), headers, body })
+        let body = match (collect(body).await, unread_if_failed) {
+            // A write the server confirmed (303) whose result did not read back: maybe done.
+            (Err(e), Some(to)) => {
+                let failed = crate::error::render::headline(&e.kind);
+                return Err(self.confirmed_unread(&req, &to, failed));
+            }
+            (read, _) => read?,
+        };
+        Ok(RawResponse { status: status.as_u16(), headers, body, redirected_write, hop })
+    }
+
+    /// Whether `resp` is a download a read was sent on to: a 2xx from object storage or a CDN
+    /// a redirect led to, which `gea api` hands over as the API's own answer. Not an API's
+    /// answer reached bare, and not a page in place of the JSON asked for: a login page in
+    /// front of the instance answers that way. [`Client::classify_raw`] refuses each of these.
+    pub fn is_download(&self, req: &Request, resp: &RawResponse) -> bool {
+        let page = resp.header("content-type").is_some_and(|t| {
+            t.trim_start().get(..9).is_some_and(|m| m.eq_ignore_ascii_case("text/html"))
+        });
+        resp.redirected_write.is_none()
+            && (200..300).contains(&resp.status)
+            && resp.hop.as_ref().is_some_and(|h| self.hop_site(&h.url) == HopSite::Elsewhere)
+            && !(page && req.accept == Accept::Json)
     }
 
     /// Turn a non-2xx [`RawResponse`] into the error it represents, so `-i` can print the
     /// response *and* exit with a classified code.
     pub async fn classify_raw(&self, req: &Request, resp: &RawResponse) -> Option<Error> {
+        // A redirect `raw` handed back for a write: named as the refusal it is.
+        if let Some(to) = &resp.redirected_write {
+            if to.why == WriteStop::ConfirmedAnswerUnread {
+                let failed = Self::unread_because(resp.status, resp.header("location").is_some());
+                return Some(self.confirmed_unread(req, to, failed));
+            }
+            return Some(redirected_write(&req.method, to).with_ctx(self.ctx(req, None)));
+        }
+        if let Some(hop) = &resp.hop {
+            let location = resp.header("location");
+            return Some(self.hop_failure(req, hop, resp.status, Some(&resp.body), location));
+        }
         if resp.is_success() {
             return None;
         }
@@ -601,7 +691,7 @@ impl Client {
     pub async fn web_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let (mut req, url) = self.web_request(Method::GET, url)?;
         req.accept = Accept::Json;
-        let resp = self.web_send(&req, &url).await?;
+        let resp = self.send_api(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
         let bytes = resp.bytes().await.map_err(|e| on_web(&req, e))?;
         self.decode(&req, &bytes).map_err(|e| on_web(&req, e))
     }
@@ -624,7 +714,7 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<T> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let resp = self.web_send(&req, &url).await?;
+        let resp = self.send_api(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
         let bytes = resp.bytes().await.map_err(|e| on_web(&req, e))?;
         self.decode(&req, &bytes).map_err(|e| on_web(&req, e))
     }
@@ -642,7 +732,11 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|e| on_web(&req, e))?;
+        let Dispatched { resp, redirected_write, hop, confirmed } = self
+            .dispatch_as(&req, Some(url.as_str()), OnRedirectedWrite::Answer)
+            .await
+            .map_err(|e| on_web(&req, e))?;
+        let redirected_write = redirected_write.or(confirmed.filter(|_| !resp.status.is_success()));
         let (status, headers, body) = resp.into_parts();
         let headers = headers
             .iter()
@@ -652,6 +746,8 @@ impl Client {
             status: status.as_u16(),
             headers,
             body: collect(body).await.map_err(|e| on_web(&req, e))?,
+            redirected_write,
+            hop,
         })
     }
 
@@ -726,6 +822,7 @@ impl Client {
                 token_source: self.inner.token_source.clone(),
                 probe_404: self.inner.probe_404,
                 connection: self.inner.connection.clone(),
+                withholds_writes: self.inner.withholds_writes,
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
@@ -752,6 +849,7 @@ impl Client {
                 login: self.inner.login.clone(),
                 creds: Credentials::default(),
                 transport: Arc::clone(&self.inner.transport),
+                withholds_writes: self.inner.withholds_writes,
                 retry: self.inner.retry,
                 token_source: None,
                 probe_404: self.inner.probe_404,
@@ -819,11 +917,29 @@ impl Client {
     /// One page, plus what its headers said. The `_page` half of the generated pair, for callers
     /// that want to drive pagination themselves or read `x-total-count`.
     pub async fn page<T: DeserializeOwned>(&self, req: Request) -> Result<(Vec<T>, PageInfo)> {
-        let resp = self.send(&req, None).await?;
+        let (resp, confirmed) = self.send_api_confirmed(&req, None).await?;
         let (_, headers, body) = resp.into_parts();
-        let bytes = collect(body).await?;
-        let items: Vec<T> = self.decode_items(&req, &bytes)?;
-        let info = PageInfo::from_headers(&headers, items.len());
+        let read = match collect(body).await {
+            Ok(bytes) => self.decode_items(&req, &bytes),
+            Err(e) => Err(e),
+        };
+        let items: Vec<T> = match (read, &confirmed) {
+            (Err(e), Some(to)) => {
+                return Err(self.confirmed_unread(
+                    &req,
+                    to,
+                    crate::error::render::headline(&e.kind),
+                ));
+            }
+            (read, _) => read?,
+        };
+        let mut info = PageInfo::from_headers(&headers, items.len());
+        // A write the server confirmed (303) has one answer: asking for the next page would
+        // send it again.
+        if confirmed.is_some() {
+            info.links.present = true;
+            info.links.next = None;
+        }
         Ok((items, info))
     }
 
@@ -887,9 +1003,11 @@ impl Client {
             return RepoProbe::NotAttempted;
         };
         let path = format!("/repos/{owner}/{repo}");
-        match self.dispatch(&Request::get(path), None).await {
-            Ok(r) if r.status.is_success() => RepoProbe::Exists,
-            Ok(r) if r.status.as_u16() == 404 => RepoProbe::Missing,
+        match self.dispatch_as(&Request::get(path), None, OnRedirectedWrite::Refuse).await {
+            // A host a redirect led to says nothing about the repository.
+            Ok(Dispatched { hop: Some(_), .. }) => RepoProbe::NotAttempted,
+            Ok(Dispatched { resp: r, .. }) if r.status.is_success() => RepoProbe::Exists,
+            Ok(Dispatched { resp: r, .. }) if r.status.as_u16() == 404 => RepoProbe::Missing,
             // A 403 (private repository, insufficient scope) or a transport failure tells us
             // nothing, and pretending otherwise would produce a confidently wrong message.
             _ => RepoProbe::NotAttempted,
@@ -900,18 +1018,111 @@ impl Client {
 
     /// Dispatch, then turn a non-2xx status into a classified error.
     async fn send(&self, req: &Request, url: Option<&str>) -> Result<Response> {
-        let resp = self.dispatch(req, url).await?;
+        self.send_marked(req, url).await.map(|(resp, ..)| resp)
+    }
+
+    /// [`Client::send`] for an answer from the instance's API: one that a host a redirect led
+    /// to gave instead (an SSO page, a CDN's 200) is no API answer whatever its status, and is
+    /// [`ErrorKind::RedirectTargetFailed`], its body withheld, its headers (`Link` among them)
+    /// never read. Downloads, which a redirect to storage is how they arrive, use `send`.
+    async fn send_api(&self, req: &Request, url: Option<&str>) -> Result<Response> {
+        self.send_api_confirmed(req, url).await.map(|(resp, _)| resp)
+    }
+
+    /// [`Client::send_api`], with where a write's `303` led, when it was followed to the answer.
+    async fn send_api_confirmed(
+        &self,
+        req: &Request,
+        url: Option<&str>,
+    ) -> Result<(Response, Option<RedirectedTo>)> {
+        match self.send_marked(req, url).await? {
+            (resp, None, confirmed) => Ok((resp, confirmed)),
+            // Its body is not read: nothing of it would be shown (see `hop_body`). Not even the
+            // instance's own API, reached bare after a detour: that answer is an anonymous one.
+            (resp, Some(hop), _) => {
+                Err(self.hop_failure(req, &hop, resp.status.as_u16(), None, None))
+            }
+        }
+    }
+
+    /// [`Client::bytes`] for an API answer (a diff, a patch): one a host a redirect led to gave
+    /// instead is refused, as [`Client::json`] refuses it.
+    pub async fn api_bytes(&self, req: Request) -> Result<(Mime, ByteStream)> {
+        let resp = self.send_api(&req, None).await?;
+        let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
+        Ok((mime, resp.body))
+    }
+
+    /// [`Client::send`], with the bare hop a redirect led to when that is what answered.
+    async fn send_marked(
+        &self,
+        req: &Request,
+        url: Option<&str>,
+    ) -> Result<(Response, Option<HopAnswer>, Option<RedirectedTo>)> {
+        let Dispatched { resp, hop, confirmed, .. } =
+            self.dispatch_as(req, url, OnRedirectedWrite::Refuse).await?;
+        // A confirmed write whose result could not be read where it led: maybe done.
+        if let Some(to) = &confirmed
+            && !resp.status.is_success()
+        {
+            let onward = resp.headers.contains_key(http::header::LOCATION);
+            let failed = Self::unread_because(resp.status.as_u16(), onward);
+            return Err(self.confirmed_unread(req, to, failed));
+        }
         if resp.status.is_success() {
-            return Ok(resp);
+            return Ok((resp, hop, confirmed));
         }
         let (status, headers, body) = resp.into_parts();
         let bytes = collect(body).await.unwrap_or_default();
-        Err(self.error_from(req, status.as_u16(), &headers, &bytes).await)
+        Err(match hop {
+            Some(hop) => {
+                let location = headers.get(http::header::LOCATION).and_then(|v| v.to_str().ok());
+                self.hop_failure(req, &hop, status.as_u16(), Some(&bytes), location)
+            }
+            None => self.error_from(req, status.as_u16(), &headers, &bytes).await,
+        })
     }
 
     /// Whether requests carry a two-factor code (`X-Gitea-OTP`).
     pub fn sends_otp(&self) -> bool {
         self.inner.creds.otp.is_some()
+    }
+
+    /// The instance as the transport judges what is on it: see [`InstanceScope`].
+    fn scope(&self) -> Option<InstanceScope> {
+        base_url(&self.inner.web_base).ok().map(InstanceScope::new)
+    }
+
+    /// Whether `url` is on the instance ([`InstanceScope`]), where its credential may go.
+    fn on_instance(&self, url: &str) -> bool {
+        let (Some(scope), Ok(url)) = (self.scope(), reqwest::Url::parse(url)) else {
+            return false;
+        };
+        scope.holds(&url)
+    }
+
+    /// Whether `url` is the instance's API.
+    fn to_api(&self, url: &reqwest::Url) -> bool {
+        self.scope().is_some_and(|scope| scope.on_api(url))
+    }
+
+    /// Send with retry, returning whatever status came back and what its redirects did (see
+    /// [`transport::Course`]). The transport follows them, by one set of rules for every client,
+    /// signed or not. `on_write` says what a redirected write comes back as: with
+    /// [`OnRedirectedWrite::Answer`], the redirect it stopped at, with the response.
+    async fn dispatch_as(
+        &self,
+        req: &Request,
+        url: Option<&str>,
+        on_write: OnRedirectedWrite,
+    ) -> Result<Dispatched> {
+        let mut resp = self.dispatch(req, url).await?;
+        let transport::Course { bare_hop: hop, stopped_write, confirmed } =
+            std::mem::take(&mut resp.course);
+        if let (Some(to), OnRedirectedWrite::Refuse) = (&stopped_write, on_write) {
+            return Err(redirected_write(&req.method, to).with_ctx(self.ctx(req, None)));
+        }
+        Ok(Dispatched { resp, redirected_write: stopped_write, hop, confirmed })
     }
 
     /// Send with retry, returning whatever status came back.
@@ -921,16 +1132,23 @@ impl Client {
         // time, retries included, from here.
         let started = tokio::time::Instant::now();
         loop {
-            let http = self.prepare(req, url, started)?;
+            let http = self.prepare_off_thread(req, url, started).await?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
-            let sent =
-                (http.headers.contains_key(http::header::AUTHORIZATION)).then(|| http.url.clone());
+            // Carrying a credential: a token, or a signature (which a replay could reuse).
+            let sent = (http.headers.contains_key(http::header::AUTHORIZATION)
+                || http.headers.contains_key("signature"))
+            .then(|| http.url.clone());
 
             match self.inner.transport.execute(http).await {
                 Ok(resp) => {
                     if let Some(sent) = &sent {
                         self.note_upgrade(sent, &resp);
+                    }
+                    // A write the server confirmed is not sent again, whatever the read of its
+                    // result answered.
+                    if resp.course.confirmed.is_some() {
+                        return Ok(resp);
                     }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
@@ -947,7 +1165,13 @@ impl Client {
                         retry::Decision::Retry { after, reason }
                             if bound::may_retry(started, after) =>
                         {
-                            self.wait(attempt, after, reason).await;
+                            // A bare hop's outage is that host's (an object store's), not the
+                            // instance's.
+                            let host = match &resp.course.bare_hop {
+                                Some(hop) => hop_host(&hop.url, &self.inner.host),
+                                None => self.inner.host.clone(),
+                            };
+                            self.wait(&host, attempt, after, reason).await;
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => return Ok(resp),
@@ -965,16 +1189,38 @@ impl Client {
                         retry::Decision::Retry { after, reason }
                             if bound::may_retry(started, after) =>
                         {
-                            self.wait(attempt, after, reason).await;
+                            let host =
+                                e.ctx.host.clone().unwrap_or_else(|| self.inner.host.clone());
+                            self.wait(&host, attempt, after, reason).await;
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
-                            return Err(e.with_ctx(self.ctx(req, None)));
+                            return Err(self.transport_failure(req, e));
                         }
                     }
                 }
             }
         }
+    }
+
+    /// `e`, a transport failure of `req`, with what the client knows of it. A failure the
+    /// transport already placed (a bare hop's, at that host) keeps its place; a write whose
+    /// result could not be read after its `303` says how to look at it.
+    fn transport_failure(&self, req: &Request, e: Error) -> Error {
+        if e.ctx.host.is_some() {
+            return e;
+        }
+        let see = match &*e.kind {
+            ErrorKind::RedirectedWrite {
+                location, why: WriteStop::ConfirmedAnswerUnread, ..
+            } => self.see_with_gea_api(location),
+            _ => None,
+        };
+        let mut e = e.with_ctx(self.ctx(req, None));
+        if let ErrorKind::RedirectedWrite { see: slot, .. } = &mut *e.kind {
+            *slot = see;
+        }
+        e
     }
 
     /// Warn, once per client, when a request that carried a credential to `sent`, an `http://`
@@ -1013,12 +1259,12 @@ impl Client {
     }
 
     /// Announce a wait that a user would otherwise experience as a hang, then sleep.
-    async fn wait(&self, attempt: u32, after: Duration, reason: retry::RetryReason) {
+    async fn wait(&self, host: &str, attempt: u32, after: Duration, reason: retry::RetryReason) {
         if after >= retry::NOTIFY_THRESHOLD
             && let Some(sink) = &self.inner.on_wait
         {
             sink(&WaitNotice {
-                host: self.inner.host.clone(),
+                host: host.to_owned(),
                 attempt,
                 of: self.inner.retry.max,
                 after,
@@ -1029,6 +1275,24 @@ impl Client {
     }
 
     /// Build the wire request. The **only** place headers and URLs are assembled.
+    /// [`Client::prepare`], on the blocking pool when it signs: a signature through ssh-agent is
+    /// a socket round trip that may wait for the user to confirm it, and on the runtime's own
+    /// thread it would stall every other request in flight, and their timers.
+    async fn prepare_off_thread(
+        &self,
+        req: &Request,
+        url: Option<&str>,
+        started: tokio::time::Instant,
+    ) -> Result<HttpRequest> {
+        if !self.inner.creds.auth.is_signed() {
+            return self.prepare(req, url, started);
+        }
+        let (client, req, url) = (self.clone(), req.clone(), url.map(str::to_owned));
+        tokio::task::spawn_blocking(move || client.prepare(&req, url.as_deref(), started))
+            .await
+            .map_err(|e| local_failure("the request could not be signed", e))?
+    }
+
     fn prepare(
         &self,
         req: &Request,
@@ -1090,31 +1354,14 @@ impl Client {
             }
         };
 
-        // Signing comes last: it covers the final URL and, when buffered, the body.
-        let digestible = match &body {
-            OutBody::Empty => sign::BodyForDigest::None,
-            OutBody::Bytes { data, .. } => sign::BodyForDigest::Buffered(data),
-            OutBody::Stream { .. } | OutBody::Multipart { .. } => sign::BodyForDigest::Streamed,
-        };
-        if self.inner.creds.auth.is_signed() {
-            let sub_path = self
-                .inner
-                .web_base
-                .split_once("://")
-                .map_or("", |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
-            let (host, path_and_query) = sign::request_target(&url, sub_path)
-                .ok_or_else(|| usage(format!("{url} cannot be signed: it is not a valid URL")))?;
-            let target = sign::SignTarget {
-                method: &req.method,
-                path_and_query: &path_and_query,
-                host: &host,
-                body: digestible,
-            };
-            self.inner.creds.sign(&mut headers, &target)?;
-        }
-
         let timeout = bound::timeout_for(started, req.timeout);
-        Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout })
+        let mut wire = HttpRequest { method: req.method.clone(), url, headers, body, timeout };
+        // Signing comes last: it covers the final URL and, when buffered, the body.
+        let sent = !self.inner.withholds_writes || crate::dry_run::is_read(&req.method);
+        if self.inner.creds.auth.is_signed() && sent {
+            sign_wire(&self.inner.creds, &self.inner.web_base, &mut wire)?;
+        }
+        Ok(wire)
     }
 
     fn url_for(&self, req: &Request, extra_query: &[(&'static str, String)]) -> String {
@@ -1140,6 +1387,132 @@ impl Client {
             .split_once("://")
             .map_or("", |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
         format!("{prefix}{}", req.path)
+    }
+
+    /// [`ErrorKind::RedirectTargetFailed`] for a bare `hop` that answered `status`: that host's
+    /// answer, with none of the instance's credential, scope or repository advice.
+    ///
+    /// `location` is the answer's own `Location`, when it was a redirect gea did not follow;
+    /// `body` is `None` when it was not read (a redirect loop's last answer).
+    fn hop_failure(
+        &self,
+        req: &Request,
+        hop: &HopAnswer,
+        status: u16,
+        body: Option<&[u8]>,
+        location: Option<&str>,
+    ) -> Error {
+        let url = reqwest::Url::parse(&hop.url).ok();
+        let site = self.hop_site(&hop.url);
+        let next = location
+            .filter(|_| (300..400).contains(&status))
+            .and_then(|l| url.as_ref()?.join(l).ok())
+            .map(|n| transport::shown_hop(n.as_str()));
+        Error::new(ErrorKind::RedirectTargetFailed {
+            host: hop_host(&hop.url, &self.inner.host),
+            url: transport::shown_hop(&hop.url),
+            status,
+            body_excerpt: hop_body(body),
+            site,
+            next,
+        })
+        .with_ctx(RequestCtx {
+            method: Some(hop.method.clone()),
+            ..self.hop_ctx(req, &hop.url, Some(status))
+        })
+    }
+
+    /// What a hop a redirect led to, at `url`, is: the instance again, an API somewhere, or
+    /// anything else.
+    fn hop_site(&self, url: &str) -> HopSite {
+        // A Gitea API path is the configured one's, or a root install's: an instance that moved
+        // between a subpath and the root. Any other `/api/v1` is another service's.
+        let api_path = reqwest::Url::parse(&self.inner.api_base).ok().map(|u| u.path().to_owned());
+        match reqwest::Url::parse(url) {
+            Ok(_) if self.on_instance(url) => HopSite::Instance,
+            Ok(u)
+                if api_path.as_deref().is_some_and(|p| under(u.path(), p))
+                    || under(u.path(), "/api/v1") =>
+            {
+                HopSite::Api
+            }
+            Ok(_) | Err(_) => HopSite::Elsewhere,
+        }
+    }
+
+    /// A write the server confirmed (`303`) whose result, at `to`, was not read: maybe done.
+    /// `failed` says what came of reading it.
+    fn confirmed_unread(&self, req: &Request, to: &RedirectedTo, failed: String) -> Error {
+        let mut e = redirected_write(&req.method, to);
+        if let ErrorKind::RedirectedWrite { see, .. } = &mut *e.kind {
+            *see = self.see_with_gea_api(&to.location);
+        }
+        e.with_ctx(self.ctx(req, None)).with_hint(format!("reading it failed: {failed}"))
+    }
+
+    /// The words of a `gea api` command that reads `location`, when that is on this instance's
+    /// API: `api <path>`, with the `--login` (and the `--sudo`) the write was sent as, which may
+    /// be all that sees it. The remedy names it through
+    /// [`command`](crate::error::render::command), which adds the `--host` the instance is saved
+    /// under.
+    fn see_with_gea_api(&self, location: &str) -> Option<String> {
+        let at = reqwest::Url::parse(location).ok()?;
+        let api = reqwest::Url::parse(&self.inner.api_base).ok()?;
+        if !self.to_api(&at) {
+            return None;
+        }
+        // Only a login's own credential is one `gea api --login` would send again: not a
+        // password (`--create-token`), and not an anonymous request.
+        if matches!(self.inner.creds.auth, Auth::None | Auth::Basic { .. }) {
+            return None;
+        }
+        let rest =
+            at.path().strip_prefix(api.path().trim_end_matches('/'))?.trim_start_matches('/');
+        if rest.is_empty() {
+            return None;
+        }
+        let word = crate::dry_run::shell_word;
+        let mut see = format!("api {}", word(rest));
+        if let Some(login) = &self.inner.login {
+            see.push_str(&format!(" --login {}", word(login)));
+        }
+        if let Some(sudo) = &self.inner.creds.sudo {
+            see.push_str(&format!(" --sudo {}", word(sudo)));
+        }
+        Some(see)
+    }
+
+    /// What came of reading a confirmed write's result, from the answer that ended it.
+    /// It is read on the instance's API alone (see [`transport::Course::confirmed`]): never at
+    /// a hop a redirect led to.
+    fn unread_because(status: u16, onward: bool) -> String {
+        if (300..400).contains(&status) && onward {
+            // Stopped where it pointed: off the instance's API.
+            format!("HTTP {status}, a redirect gea does not follow for it")
+        } else if (300..400).contains(&status) {
+            format!("HTTP {status}, with no Location to follow")
+        } else {
+            format!("HTTP {status}")
+        }
+    }
+
+    /// The context of a hop a redirect led to, at `url`: that host and path, and none of the
+    /// instance's login or credential, which did not go there.
+    fn hop_ctx(&self, req: &Request, url: &str, status: Option<u16>) -> RequestCtx {
+        RequestCtx {
+            host: Some(hop_host(url, &self.inner.host)),
+            login: None,
+            method: Some(req.method.to_string()),
+            path: reqwest::Url::parse(url).ok().map(|u| u.path().to_owned()),
+            repo: None,
+            status,
+            token_source: None,
+            credential_kind: None,
+            hint: None,
+            // Not the instance's API: no `gea api` reaches it, and no web path stands in for it.
+            route: crate::error::Route::Web,
+            ..RequestCtx::default()
+        }
     }
 
     /// What an error about `req` knows of it. The path carries the request's query, a secret in
@@ -1411,14 +1784,22 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         let (api_base, web_base) = normalize_base(&self.base)?;
         let host = crate::types::typed_url::authority_of(&web_base);
+        // The transport follows redirects, for the instance: what a hop off it may carry, and,
+        // for a signing client, how a hop on it is signed afresh.
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => {
-                let scope = InstanceScope::new(base_url(&web_base)?)
+                let mut scope = InstanceScope::new(base_url(&web_base)?)
                     .with_credential_query(self.creds.query_keys().iter().copied());
+                if self.creds.auth.is_signed() {
+                    let signer =
+                        HopSigning { creds: self.creds.clone(), web_base: web_base.clone() };
+                    scope = scope.with_signer(Arc::new(signer));
+                }
                 Arc::new(ReqwestTransport::for_instance(&self.user_agent, &self.connection, scope)?)
             }
         };
+        let withholds_writes = self.dry_run.is_some();
         let transport: Arc<dyn Transport> = match self.dry_run {
             Some(log) => Arc::new(crate::dry_run::DryRunTransport::new(transport, log)),
             None => transport,
@@ -1431,6 +1812,7 @@ impl ClientBuilder {
                 login: self.login,
                 creds: self.creds,
                 transport,
+                withholds_writes,
                 retry: self.retry,
                 token_source: self.token_source,
                 probe_404: self.probe_404,
@@ -1454,6 +1836,10 @@ impl ClientBuilder {
 /// it. Every error a web-root request can end in goes through here: its send, reading its body,
 /// and decoding it.
 fn on_web(req: &Request, mut e: Error) -> Error {
+    // Already off the API: a bare hop's failure, which names its own host and path.
+    if e.ctx.route == crate::error::Route::Web {
+        return e;
+    }
     e.ctx.path = Some(req.path.clone());
     e.ctx.route = crate::error::Route::Web;
     e
@@ -1475,6 +1861,43 @@ fn with_query(url: &str, extra: &[(&'static str, String)]) -> Result<String> {
     Ok(parsed.into())
 }
 
+/// Sign `wire` with `creds` for its own method, URL and body, on the instance whose web root is
+/// `web_base`: what [`Client::prepare`] does last, and what a hop the transport follows on the
+/// instance needs again ([`HopSigning`]).
+fn sign_wire(creds: &Credentials, web_base: &str, wire: &mut HttpRequest) -> Result<()> {
+    let digestible = match &wire.body {
+        OutBody::Empty => sign::BodyForDigest::None,
+        OutBody::Bytes { data, .. } => sign::BodyForDigest::Buffered(data),
+        OutBody::Stream { .. } | OutBody::Multipart { .. } => sign::BodyForDigest::Streamed,
+    };
+    let sub_path = web_base
+        .split_once("://")
+        .map_or("", |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+    let url = &wire.url;
+    let (host, path_and_query) = sign::request_target(url, sub_path)
+        .ok_or_else(|| usage(format!("{url} cannot be signed: it is not a valid URL")))?;
+    let target = sign::SignTarget {
+        method: &wire.method,
+        path_and_query: &path_and_query,
+        host: &host,
+        body: digestible,
+    };
+    creds.sign(&mut wire.headers, &target)
+}
+
+/// A signing client's [`HopSigner`]: a hop the transport follows on the instance, signed as
+/// [`Client::prepare`] signs the request, for its own method, path and body.
+struct HopSigning {
+    creds: Credentials,
+    web_base: String,
+}
+
+impl HopSigner for HopSigning {
+    fn sign(&self, req: &mut HttpRequest) -> Result<()> {
+        sign_wire(&self.creds, &self.web_base, req)
+    }
+}
+
 /// One of [`normalize_base`]'s results, or a URL already confined under one, as a [`url::Url`].
 /// It parsed there, so this does not fail in practice; a failure is reported rather than
 /// assumed away.
@@ -1482,6 +1905,70 @@ fn base_url(base: &str) -> Result<url::Url> {
     url::Url::parse(base).map_err(|e| {
         crate::error::usage(format!("{:?} is not a usable host: {e}", redact::typed(base)))
     })
+}
+
+/// [`ErrorKind::RedirectedWrite`] for a `method` redirected `to`.
+fn redirected_write(method: &Method, to: &RedirectedTo) -> Error {
+    Error::new(ErrorKind::RedirectedWrite {
+        method: method.to_string(),
+        status: to.status,
+        location: to.location.clone(),
+        why: to.why,
+        see: None,
+    })
+}
+
+/// Whether `path` is `prefix` or under it, by whole segments: `/api/v1/x` is under `/api/v1`,
+/// `/api/v10` is not.
+fn under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// What an error shows of a hop's body (`None`: not read).
+///
+/// Nothing a host a redirect led to wrote, beyond an S3/GCS `<Error><Code>`: an object store's
+/// or a signing service's body echoes the presigned request (its key id, signed strings,
+/// session token) in more forms than a masker can know, and an unknown host may write terminal
+/// escapes. The host and status the error names say the rest; `gea api -i` shows a body as it
+/// came, for whoever asks for it.
+fn hop_body(body: Option<&[u8]>) -> String {
+    match body {
+        None => "(not read)".to_owned(),
+        Some(b) if b.iter().all(u8::is_ascii_whitespace) => String::new(),
+        Some(b) => store_code(b).unwrap_or_else(|| "(not shown)".to_owned()),
+    }
+}
+
+/// An S3/GCS error body's `<Code>`, when the body is an `<Error>` document (only whitespace,
+/// a byte-order mark or an XML declaration before it) and the code is a plain one
+/// (`SignatureDoesNotMatch`, `Access_Denied`): letters, digits, `_`, `-` and `.`.
+fn store_code(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let doc = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let doc = match doc.strip_prefix("<?xml") {
+        Some(rest) => rest.split_once("?>")?.1.trim_start(),
+        None => doc,
+    };
+    // `<Error>` or `<Error xmlns="…">`, then `<Code>` as its first child.
+    let rest = doc.strip_prefix("<Error")?;
+    let rest = match rest.strip_prefix('>') {
+        Some(r) => r,
+        None if rest.starts_with(char::is_whitespace) => rest.split_once('>')?.1,
+        None => return None,
+    };
+    let (code, _) = rest.trim_start().strip_prefix("<Code>")?.split_once("</Code>")?;
+    let code = code.trim();
+    (!code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+    .then(|| code.to_owned())
+}
+
+/// The `host[:port]` of a hop's `url`, for its waits and failures; `fallback` (the instance)
+/// when it reads as none.
+fn hop_host(url: &str, fallback: &str) -> String {
+    let host = crate::types::typed_url::authority_of(url);
+    if host.is_empty() { fallback.to_owned() } else { host }
 }
 
 /// Split a user-supplied base URL into the API base and the web base.
@@ -1670,6 +2157,14 @@ impl<T: DeserializeOwned> PageWalk<T> {
             return Ok(());
         }
 
+        // A `Link` URL is built from the instance's ROOT_URL, which may name another host, or
+        // plain http: the credential goes only to the instance's own origin, so a `Link`
+        // elsewhere is followed as the page it names, on the configured base.
+        if let Some(paginate::Next::Url(u)) = &self.next
+            && !self.client.on_instance(u)
+        {
+            self.next = Some(paginate::Next::Page(self.paginator.pages_seen + 1));
+        }
         let url = match &self.next {
             Some(paginate::Next::Url(u)) => Some(u.clone()),
             _ => None,
@@ -1694,7 +2189,7 @@ impl<T: DeserializeOwned> PageWalk<T> {
 
         // What a relative `Link` target is resolved against: the URL this page was asked for.
         let requested = url.clone().unwrap_or_else(|| self.client.url_for(&req, &[]));
-        let resp = self.client.send(&req, url.as_deref()).await?;
+        let resp = self.client.send_api(&req, url.as_deref()).await?;
         let (_, headers, body) = resp.into_parts();
         let bytes = collect(body).await?;
         let items: Vec<T> = self.client.decode_items(&req, &bytes)?;
@@ -2130,6 +2625,172 @@ mod tests {
         public.key_data().verify(string.as_bytes(), &sig).expect("the server's string verifies");
     }
 
+    /// A write's redirect, as the transport reports it ([`transport::Course`]).
+    fn stopped(status: u16, location: &str, why: WriteStop) -> transport::Course {
+        transport::Course {
+            stopped_write: Some(RedirectedTo { status, location: location.to_owned(), why }),
+            ..transport::Course::default()
+        }
+    }
+
+    /// Bug this prevents: a write that a redirect stopped (a `301` off the API, which followed
+    /// would have been a `GET` of a login page) reported as done, or its redirect read as an
+    /// unexpected status with the instance's advice. It is refused, naming the redirect, and
+    /// `raw` (`gea api -i`) shows the redirect as it came and names it too.
+    #[tokio::test]
+    async fn a_redirected_write_is_refused_and_shown_to_raw() {
+        let course = stopped(301, "https://git.example.org/user/login", WriteStop::OffTheApi);
+        let t =
+            Arc::new(FakeTransport::new().fallback(
+                Canned::new(301).with_header("location", "/user/login").with_course(course),
+            ));
+        let c = client_from(t.clone());
+        let err = c.value(Request::post("/repos/o/r/issues")).await.unwrap_err();
+        let ErrorKind::RedirectedWrite { method, status, why, see, .. } = err.kind() else {
+            panic!("{:?}", err.kind())
+        };
+        assert_eq!((method.as_str(), *status, *why), ("POST", 301, WriteStop::OffTheApi));
+        assert_eq!(see, &None);
+        assert_eq!(t.call_count(), 1, "a redirected write is not sent again");
+
+        let req = Request::post("/repos/o/r/issues");
+        let raw = c.raw(req.clone()).await.unwrap();
+        assert_eq!(raw.status, 301);
+        assert!(!raw.is_success());
+        let named = c.classify_raw(&req, &raw).await.expect("an error");
+        assert!(matches!(named.kind(), ErrorKind::RedirectedWrite { .. }), "{:?}", named.kind());
+    }
+
+    /// Bug this prevents: a write the server confirmed with a `303`, whose result then failed
+    /// to read, retried (done twice) or reported as plainly failed. It may have been done: the
+    /// error says so, and how to look, as the login and user it was sent as.
+    #[tokio::test]
+    async fn a_confirmed_write_whose_result_failed_to_read_may_be_done() {
+        let location = "https://git.example.org/api/v1/repos/o/r/issues/5";
+        let course = transport::Course {
+            confirmed: Some(RedirectedTo {
+                status: 303,
+                location: location.to_owned(),
+                why: WriteStop::ConfirmedAnswerUnread,
+            }),
+            ..transport::Course::default()
+        };
+        for method in [Method::POST, Method::PUT] {
+            let t =
+                Arc::new(FakeTransport::new().fallback(
+                    Canned::json(503, r#"{"message":"busy"}"#).with_course(course.clone()),
+                ));
+            let creds =
+                Credentials { sudo: Some("ops".into()), ..Credentials::from(Auth::token("t")) };
+            let c = Client::builder("https://git.example.org", creds)
+                .login("work")
+                .transport(t.clone())
+                .build()
+                .unwrap();
+            let err = c.value(Request::new(method.clone(), "/repos/o/r/issues")).await.unwrap_err();
+            let ErrorKind::RedirectedWrite { why, see, .. } = err.kind() else {
+                panic!("{method}: {:?}", err.kind())
+            };
+            assert_eq!(*why, WriteStop::ConfirmedAnswerUnread, "{method}");
+            assert_eq!(see.as_deref(), Some("api repos/o/r/issues/5 --login work --sudo ops"));
+            assert_eq!(err.ctx.hint.as_deref(), Some("reading it failed: HTTP 503"), "{method}");
+            assert_eq!(t.call_count(), 1, "{method}: a confirmed write is not sent again");
+        }
+    }
+
+    /// Bug this prevents: a write's unread result pointed at with `gea api <URL>`, which
+    /// `gea api` refuses, or at an address off the instance's API.
+    #[test]
+    fn an_unread_result_is_pointed_at_by_its_api_path() {
+        let at = |base: &str, loc: &str| {
+            Client::builder(base, Auth::token("t")).build().unwrap().see_with_gea_api(loc)
+        };
+        assert_eq!(
+            at("https://example.org/gitea", "https://example.org/gitea/api/v1/repos/o/r/issues/5")
+                .as_deref(),
+            Some("api repos/o/r/issues/5")
+        );
+        assert_eq!(
+            at("http://localhost:3000", "http://localhost:3000/api/v1/user").as_deref(),
+            Some("api user")
+        );
+        // Off the instance, off its API, or another install on the host: nothing to point at.
+        assert_eq!(at("https://git.example.org", "https://cdn.example/api/v1/repos/o/r"), None);
+        assert_eq!(at("https://git.example.org", "https://git.example.org/o/r/issues/5"), None);
+        assert_eq!(at("https://example.org/gitea", "https://example.org/api/v1/repos/o/r"), None);
+        assert_eq!(at("https://git.example.org", "https://git.example.org/api/v10/x"), None);
+        // Not for a password, which `gea api --login` would not send again.
+        let c = Client::builder("https://git.example.org", Auth::basic("u", "p")).build().unwrap();
+        assert_eq!(c.see_with_gea_api("https://git.example.org/api/v1/repos/o/r"), None);
+    }
+
+    /// Bug this prevents: a host a redirect led to answering 200 (an SSO page) taken for the
+    /// API's answer, or its failure reported with the instance's login and scope advice. A
+    /// download (`bytes`) from storage is what such a hop is for, and is handed over.
+    #[tokio::test]
+    async fn an_answer_from_a_bare_hop_is_that_hosts_and_never_the_apis() {
+        let hop = |status: u16| {
+            let course = transport::Course {
+                bare_hop: Some(HopAnswer {
+                    url: "https://sso.example/login".to_owned(),
+                    method: "GET".to_owned(),
+                }),
+                ..transport::Course::default()
+            };
+            Arc::new(
+                FakeTransport::new()
+                    .fallback(Canned::html(status, "<html>sign in</html>").with_course(course)),
+            )
+        };
+        let err = client_from(hop(200)).value(Request::get("/user")).await.unwrap_err();
+        let ErrorKind::RedirectTargetFailed { host, status, site, body_excerpt, .. } = err.kind()
+        else {
+            panic!("{:?}", err.kind())
+        };
+        assert_eq!((host.as_str(), *status, *site), ("sso.example", 200, HopSite::Elsewhere));
+        assert!(!body_excerpt.contains("sign in"), "{body_excerpt}");
+        assert_eq!(err.ctx.host.as_deref(), Some("sso.example"));
+        assert_eq!(err.ctx.login, None, "the instance's login did not go there");
+
+        let err = client_from(hop(403)).value(Request::get("/user")).await.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::RedirectTargetFailed { status: 403, .. }));
+
+        let (_, body) = client_from(hop(200)).bytes(Request::get("/x")).await.unwrap();
+        assert_eq!(collect(body).await.unwrap(), Bytes::from_static(b"<html>sign in</html>"));
+    }
+
+    /// Bug this prevents: an object store's error body echoing the presigned request's key id,
+    /// signed strings or session token into the error. Only its code is shown.
+    #[test]
+    fn only_an_object_stores_error_code_is_shown() {
+        let body =
+            b"<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>AKIA1</AWSAccessKeyId>\
+                    <Token-0>FwoG</Token-0></Error>";
+        assert_eq!(hop_body(Some(body)), "SignatureDoesNotMatch");
+        let xml = b"\xef\xbb\xbf<?xml version=\"1.0\"?><Error><Code>Access_Denied</Code></Error>";
+        assert_eq!(hop_body(Some(xml)), "Access_Denied");
+        for withheld in [
+            &br#"{"message":"canonical X-Amz-Security-Token=FwoG"}"#[..],
+            b"<html><code>3f9a</code></html>",
+            b"<Error><Code>a b</Code></Error>",
+            br#"{"echo":"<Error><Code>AKIA1</Code>"}"#,
+            br#"{"message":"repo moved\u001b[2K"}"#,
+        ] {
+            assert!(hop_body(Some(withheld)).starts_with("(not shown"), "{withheld:?}");
+        }
+        let ns = br#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>AccessDenied</Code></Error>"#;
+        assert_eq!(hop_body(Some(ns)), "AccessDenied");
+        for nested in [
+            &b"<Error><Request><Code>AKIA1</Code></Request></Error>"[..],
+            b"<Error></Error><Code>AKIA1</Code>",
+        ] {
+            assert_eq!(hop_body(Some(nested)), "(not shown)");
+        }
+        assert_eq!(hop_body(Some(b" ")), "");
+        assert_eq!(hop_body(None), "(not read)");
+        assert!(under("/api/v1/x", "/api/v1") && !under("/api/v10", "/api/v1"));
+    }
+
     /// Bug this prevents: a signature (a credential for its few seconds) in `--debug` output, a
     /// dry-run report, or a `Debug` of the client.
     #[tokio::test]
@@ -2159,6 +2820,44 @@ mod tests {
         );
         assert!(call.header("signature").is_some());
         assert!(!sent.contains("keyId="), "{sent}");
+    }
+
+    /// A signer that refuses, as an ssh-agent that is gone does.
+    struct Refusing(sign::KeyId);
+
+    impl sign::SshSigner for Refusing {
+        fn key_id(&self) -> &sign::KeyId {
+            &self.0
+        }
+        fn algorithm(&self) -> sign::SigAlgorithm {
+            sign::tests::test_signer().algorithm()
+        }
+        fn sign(&self, _: &[u8]) -> Result<Vec<u8>> {
+            Err(usage("the agent refused"))
+        }
+    }
+
+    /// Bug this prevents: a dry run signing the writes it withholds, so an agent asks to
+    /// confirm a request that is never sent, or a gone agent fails the preview.
+    #[tokio::test]
+    async fn a_dry_run_does_not_sign_a_write_it_withholds() {
+        let log = crate::dry_run::DryRunLog::new();
+        let t = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        let refusing = Refusing(sign::KeyId::parse("SHA256:x").unwrap());
+        let c = Client::builder("https://git.example.org", Auth::Signed(Arc::new(refusing)))
+            .transport(t.clone())
+            .dry_run(log.clone())
+            .build()
+            .unwrap();
+        let e = c
+            .value(Request::post("/user/repos").json_body(&serde_json::json!({})).unwrap())
+            .await
+            .unwrap_err();
+        assert!(crate::dry_run::withheld(&e), "withheld, not a signing failure: {e:?}");
+        assert_eq!(log.entries().len(), 1);
+        // A read is really sent, so it is signed, and the refusal is the answer.
+        assert!(c.value(Request::get("/user")).await.is_err());
+        assert!(t.calls().is_empty());
     }
 
     /// The rule, end to end: one attempt, no more, whatever the server says.

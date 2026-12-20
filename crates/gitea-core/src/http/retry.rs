@@ -220,7 +220,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // The certificate or the proxy configuration: neither changes between attempts, so a
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
-        Tls { .. } | Proxy { .. } => false,
+        Tls { .. } | TlsElsewhere { .. } | Proxy { .. } => false,
         // A refused redirect is refused again on every attempt; the warning is not a transport
         // failure at all.
         InsecureRedirectRefused { .. }
@@ -242,6 +242,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | Forbidden { .. }
         | ServerError { .. }
         | UnexpectedStatus { .. }
+        | RedirectedWrite { .. }
+        | RedirectTargetFailed { .. }
         | Decode { .. }
         | PaginationDidNotTerminate { .. } => false,
 

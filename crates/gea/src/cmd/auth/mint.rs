@@ -230,6 +230,7 @@ async fn basic_json<T: serde::de::DeserializeOwned>(
     what: &str,
 ) -> Result<T> {
     let resp = client.raw(req.clone()).await?;
+    // `is_success` is the API's own 2xx: a redirect target's, or a redirected write's, is not.
     if resp.is_success() {
         return serde_json::from_slice(&resp.body).map_err(|e| {
             support::usage(format!("the server's reply to {what} did not decode: {e}"))
@@ -237,7 +238,9 @@ async fn basic_json<T: serde::de::DeserializeOwned>(
     }
     // Gitea answers a password sent with no code, for an account with two factors, "invalid
     // provided OTP": with none sent, that is the code being asked for, not a code refused.
-    match refusal(resp.status, &String::from_utf8_lossy(&resp.body)) {
+    // Only the API's own answer says so: not a page a redirect led to, nor a write's result.
+    let own = resp.hop.is_none() && resp.redirected_write.is_none();
+    match refusal(resp.status, &String::from_utf8_lossy(&resp.body)).filter(|_| own) {
         Some(BasicRefusal::InvalidOtp) if !client.sends_otp() => {
             return Err(Error::new(ErrorKind::TwoFactorRequired {
                 host: client.host().to_owned(),

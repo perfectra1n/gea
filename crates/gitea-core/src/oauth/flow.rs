@@ -140,8 +140,13 @@ async fn post_token(
 
     if !resp.is_success() {
         let e: RawError = serde_json::from_slice(&resp.body).unwrap_or_default();
-        let error =
-            if e.error.is_empty() { format!("HTTP {}", resp.status) } else { e.error.clone() };
+        // A redirected exchange names where it was sent: an instance that moved (http now
+        // https) is its usual cause.
+        let error = match (&resp.redirected_write, e.error.is_empty()) {
+            (Some(to), _) => format!("redirected (HTTP {}) to {}", to.status, to.location),
+            (None, true) => format!("HTTP {}", resp.status),
+            (None, false) => e.error.clone(),
+        };
         return Err(Error::new(match on_failure {
             TokenFailure::Exchange => ErrorKind::OauthTokenExchangeFailed {
                 host,

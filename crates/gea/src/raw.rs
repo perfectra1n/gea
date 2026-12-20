@@ -167,7 +167,9 @@ async fn execute(
                     globals.machine_flag()
                 )));
             }
-            let (_, mut body) = rt.client().bytes(req).await?;
+            // An API answer: a redirect target's page in its place is refused, as `gea pr diff`
+            // refuses it, not written out as the diff.
+            let (_, mut body) = rt.client().api_bytes(req).await?;
             let dest = output::dest_for(globals.output.as_deref());
             let mut out = output::open_dest(&dest)?;
             while let Some(chunk) = body.next().await {

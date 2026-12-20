@@ -151,6 +151,7 @@ impl std::error::Error for Error {
             Dns { .. }
             | Connect { .. }
             | Tls { .. }
+            | TlsElsewhere { .. }
             | Timeout { .. }
             | Proxy { .. }
             | NoHostConfigured
@@ -203,6 +204,8 @@ impl std::error::Error for Error {
             | Forbidden { .. }
             | ServerError { .. }
             | UnexpectedStatus { .. }
+            | RedirectedWrite { .. }
+            | RedirectTargetFailed { .. }
             | Decode { .. }
             | Usage(_)
             | UnknownJsonField { .. }
@@ -376,6 +379,8 @@ pub enum RedirectRefusal {
     /// A redirect to a `scheme:` URL. gea follows only `http` and `https`: another scheme could
     /// read a local file or hand the request to another program.
     NotHttp { scheme: String },
+    /// A redirect from `https` down to plain `http`, off the instance: gea never follows one.
+    Downgrade,
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
@@ -415,6 +420,37 @@ pub enum SignFailure {
     RsaFile,
     /// The key file cannot be read or parsed, or its passphrase is wrong; why.
     Unreadable(String),
+}
+
+/// What a bare hop a redirect led to was, for [`ErrorKind::RedirectTargetFailed`]'s advice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopSite {
+    /// The configured instance itself, reached bare after a redirect elsewhere: without its
+    /// credential, which stays off a chain that left it.
+    Instance,
+    /// A Gitea API path, on another address than the one configured: the instance moved, or
+    /// its ROOT_URL names another. Its credential stays with the configured address.
+    Api,
+    /// Anything else: object storage, a CDN, a login page.
+    Elsewhere,
+}
+
+/// Why a write was not followed to where a redirect sent it: each says something different
+/// about whether it happened, and has its own way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStop {
+    /// A `301`/`302` off the instance's API: followed, it would have become a `GET`. Not done.
+    OffTheApi,
+    /// A `303` ("done, see there") to somewhere off the API: it may have been done.
+    AnsweredOffTheApi,
+    /// A redirect it would keep its method for, but whose body was streamed (an upload, or
+    /// stdin, which is gone): gea sends only a buffered body twice. Not done.
+    BodyNotResendable,
+    /// A `307`/`308` off the instance, or down to plain `http`: not sent there. Not done.
+    LeftTheInstance,
+    /// A `303` to its result, followed, after which that result could not be read (it led off
+    /// the instance, or failed): done, or maybe done.
+    ConfirmedAnswerUnread,
 }
 
 /// What a login authenticates with: a token, or an SSH key that signs its requests.
@@ -907,6 +943,16 @@ pub enum ErrorKind {
         /// Which TLS failure, for its remedy.
         problem: TlsProblem,
     },
+    /// A TLS failure on a host the instance redirected to (object storage, a CDN). gea reaches
+    /// such a host with the system's CAs alone and no client certificate, so the instance's
+    /// `ca_file` and `client_cert` are no remedy: its own certificate, or the system's trust
+    /// store, is.
+    TlsElsewhere {
+        /// `host[:port]` of the redirect's target.
+        host: String,
+        cause: String,
+        problem: TlsProblem,
+    },
     Timeout {
         host: String,
         after: Duration,
@@ -1333,6 +1379,39 @@ pub enum ErrorKind {
         status: u16,
         body_excerpt: String,
     },
+    /// A write (`method`) was answered with a redirect (`status`) to `location` that gea does
+    /// not follow a write to. A `301` or `302` off the instance's API would make it a `GET`,
+    /// and whatever that page answered would stand in for a write that never happened: nothing
+    /// was written. A `303` off the API is the server's "done, see there" sent somewhere gea
+    /// will not go: it may have been done. A `307`/`308` off the instance, or one whose body
+    /// cannot be sent again, was not resent: nothing was written there.
+    RedirectedWrite {
+        method: String,
+        status: u16,
+        location: String,
+        why: WriteStop,
+        /// The words of a `gea` command that shows what is at `location` now, when gea knows
+        /// one (`api <path> --login <login>` for a result on the instance's API): rendered
+        /// through [`command`](crate::error::render::command), which adds the instance's
+        /// `--host`.
+        see: Option<String>,
+    },
+    /// A request a redirect led on, sent without the credential (an object store, a CDN, the
+    /// instance again on a bare hop), failed there with `status`. Not Gitea's API answering, so
+    /// none of the instance's login, scope or repository advice applies.
+    RedirectTargetFailed {
+        /// `host[:port]` of where it failed.
+        host: String,
+        /// The URL it was sent to, masked.
+        url: String,
+        status: u16,
+        body_excerpt: String,
+        /// What answered: an API path (the instance, moved or reached by another address) or
+        /// something else (storage, a CDN).
+        site: HopSite,
+        /// For a redirect gea did not follow from there (down to http, one too many): where.
+        next: Option<String>,
+    },
 
     // -------------------------------------------------------------------- data
     /// A response did not match the generated model. `pointer` is a JSON pointer to the
@@ -1552,9 +1631,18 @@ impl ErrorKind {
 
             RepoNotFound { .. } | ResourceNotFound { .. } | RouteNotFound { .. } => 5,
 
-            Dns { .. } | Connect { .. } | Tls { .. } | Timeout { .. } | Proxy { .. } => 6,
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | TlsElsewhere { .. }
+            | Timeout { .. }
+            | Proxy { .. } => 6,
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
+            // Classed as the instance's own status would be: busy (8), failing (7), refused (1).
+            RedirectTargetFailed { status: 429, .. } => 8,
+            RedirectTargetFailed { status: 500..=599, .. } => 7,
+            RedirectTargetFailed { .. } => 1,
 
             UpdateAvailable { .. } => 3,
 
@@ -1589,6 +1677,7 @@ impl ErrorKind {
             | StateConflict { .. }
             | Forbidden { .. }
             | UnexpectedStatus { .. }
+            | RedirectedWrite { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
             | CiFailed { .. }
@@ -1696,6 +1785,8 @@ impl ErrorKind {
             | TlsVerificationDisabled { .. }
             // A setting of the instance's that cannot be used fails every request to it.
             | ConnectionSetting { .. }
+            | TlsElsewhere { .. }
+            | RedirectedWrite { .. }
             | InsecureRedirectRefused { .. }
             | RedirectRefused { .. }
             | RateLimited { .. } => true,
@@ -1717,6 +1808,7 @@ impl ErrorKind {
             | Archived { .. }
             | StateConflict { .. }
             | PaginationDidNotTerminate { .. }
+            | RedirectTargetFailed { .. }
             | Decode { .. }
             | Io(_)
             | ChecksPending { .. }
@@ -1752,7 +1844,12 @@ impl ErrorKind {
         use ErrorKind::*;
         matches!(
             self,
-            Dns { .. } | Connect { .. } | Timeout { .. } | RateLimited { .. } | ServerError { .. }
+            Dns { .. }
+                | Connect { .. }
+                | Timeout { .. }
+                | RateLimited { .. }
+                | ServerError { .. }
+                | RedirectTargetFailed { status: 429 | 500..=599, .. }
         )
     }
 }

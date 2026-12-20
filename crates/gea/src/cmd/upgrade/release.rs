@@ -449,6 +449,7 @@ fn describe(e: &Error) -> String {
     let detail = match e.kind() {
         ErrorKind::Connect { cause, .. }
         | ErrorKind::Tls { cause, .. }
+        | ErrorKind::TlsElsewhere { cause, .. }
         | ErrorKind::Proxy { cause, .. } => Some(cause.as_str()),
         _ => None,
     };
