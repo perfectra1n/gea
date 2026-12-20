@@ -215,8 +215,8 @@ pub struct DeleteArgs {
     #[arg(value_name = "TAG", required = true, num_args = 1..)]
     pub tags: Vec<String>,
 
-    /// Also delete the git tag. A draft's is left alone: Gitea makes a draft's tag only on
-    /// publishing, so a tag of its name predates it
+    /// Also delete the git tag. A draft has one only if it was published before; one without is
+    /// reported as having none
     #[arg(long)]
     pub cleanup_tag: bool,
 
@@ -697,9 +697,9 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     // deleted (and are in the `--json` array); each tag left behind is a warning with the command
     // that finishes the job, and the run fails because it did not do all that was asked.
     let left: std::cell::RefCell<Vec<(String, StepFailure)>> = std::cell::RefCell::new(Vec::new());
-    // Drafts, whose tag `--cleanup-tag` leaves alone: Gitea makes a draft's tag on publishing, so
-    // a tag of that name was made some other way (a pushed tag, an earlier release) and is not
-    // the draft's to delete. No tag DELETE is sent for one, so the line claims none.
+    // Drafts that had no git tag to clean up, so the line says no more than was done. Gitea
+    // makes a draft's tag on publishing, but a release published and then made a draft again
+    // keeps it, so whether a draft has one is asked ([`tag_to_clean`]), not assumed.
     let untagged: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let mut deleted_tags: Vec<String> = Vec::new();
     let api = &cx.api;
@@ -712,22 +712,36 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                 if let Err(e) = deleted {
                     // A dry run withheld the release DELETE; the tag DELETE belongs in the same
                     // preview, so it is asked for too (and withheld) before the run moves on.
-                    if a.cleanup_tag && !release.draft && gitea_core::dry_run::withheld(&e) {
+                    // For a draft that is only when its tag exists, which the GET (a read, sent
+                    // even in a dry run) decides as it does for the real run.
+                    if gitea_core::dry_run::withheld(&e)
+                        && let Ok(true) = tag_to_clean(api, &repo, &release, a.cleanup_tag).await
+                    {
                         let tag = &release.tag_name;
                         let _ = api.repo().delete_tag(&repo.owner, &repo.name, tag).await;
                     }
                     return Err(e);
                 }
                 deleted_tags.push(release.tag_name.clone());
-                if a.cleanup_tag && release.draft {
-                    untagged.borrow_mut().push(release.tag_name.clone());
-                    return Ok(release);
+                match tag_to_clean(api, &repo, &release, a.cleanup_tag).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if a.cleanup_tag {
+                            untagged.borrow_mut().push(release.tag_name.clone());
+                        }
+                        return Ok(release);
+                    }
+                    // Not known to be gone: a tag left behind, as a failed delete would be.
+                    Err(e) => {
+                        support::warn(&home.warning(&e, &release.tag_name));
+                        left.borrow_mut().push((release.tag_name.clone(), StepFailure::from(&e)));
+                        return Ok(release);
+                    }
                 }
-                // A published release's tag must exist, so any failure here, a 404 included, is
-                // a tag left behind.
-                if a.cleanup_tag
-                    && let Err(e) =
-                        api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
+                // A tag known to exist (a published release's must), so any failure here, a 404
+                // included, is a tag left behind.
+                if let Err(e) =
+                    api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
                 {
                     // A dry run withheld it: what the preview asked for.
                     if gitea_core::dry_run::withheld(&e) {
@@ -742,7 +756,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                 let kept = left.borrow().iter().any(|(tag, _)| *tag == release.tag_name);
                 let none = untagged.borrow().contains(&release.tag_name);
                 let tag = match (a.cleanup_tag, kept, none) {
-                    (true, _, true) => ", a draft, and left any git tag alone",
+                    (true, _, true) => ", which had no git tag",
                     (true, false, false) => " and its git tag",
                     (true, true, false) => ", but not its git tag",
                     (false, _, _) => "",
@@ -767,7 +781,7 @@ struct Cleanup<'a> {
     deleted: Vec<String>,
     /// Tags whose releases were deleted but which were not, with why.
     left: Vec<(String, StepFailure)>,
-    /// Drafts' tags, which `--cleanup-tag` leaves alone, so no tag delete is claimed for them.
+    /// Drafts that had no tag to delete, so no tag delete is claimed for them.
     untagged: Vec<String>,
 }
 
@@ -817,6 +831,29 @@ impl Cleanup<'_> {
                 Err(e.with_hint(hint))
             }
         }
+    }
+}
+
+/// Whether `--cleanup-tag` (`cleanup`) has a tag to delete for `release`. A published release's
+/// tag must exist. A draft's need not: Gitea makes it on publishing, so a draft that never was
+/// published has none, while one published and then made a draft again keeps it. So for a draft
+/// the tag is asked for: a 404 is no tag, any other failure is the error.
+async fn tag_to_clean(
+    api: &gitea_client::Api,
+    repo: &RepoSlug,
+    release: &Release,
+    cleanup: bool,
+) -> Result<bool> {
+    if !cleanup {
+        return Ok(false);
+    }
+    if !release.draft {
+        return Ok(true);
+    }
+    match api.repo().get_tag(&repo.owner, &repo.name, &release.tag_name).await {
+        Ok(_) => Ok(true),
+        Err(e) if support::answered_not_found(&e) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -2473,12 +2510,10 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: `delete <draft> --cleanup-tag` deleting a git tag the draft only named.
-    /// Gitea makes a draft's tag on publishing, so a tag of that name that exists was made
-    /// another way (a pushed tag, an earlier release) and is not the draft's to clean up. No tag
-    /// DELETE is sent for a draft at all, and the line says the tag was left alone.
-    #[tokio::test]
-    async fn a_draft_never_deletes_a_git_tag() {
+    /// `delete v1.0.0 --cleanup-tag` of a draft whose tag GET answers `tag`, run through `fake`
+    /// (a dry run when `dry`); the transport and the release's output.
+    async fn delete_a_draft(tag: Canned, dry: bool) -> (Result<()>, String, Vec<String>) {
+        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
         let release = RELEASE.replace("\"draft\": false", "\"draft\": true");
         let fake = Arc::new(
             FakeTransport::new()
@@ -2487,39 +2522,18 @@ mod tests {
                     "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
                     Canned::json(200, release),
                 )
+                .on(method!("GET"), "/api/v1/repos/perf3ct/gea/tags/v1.0.0", tag)
                 .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
                 .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/tags/v1.0.0", Canned::new(204)),
         );
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        let args = DeleteArgs {
-            tags: Vec::from(["v1.0.0".to_owned()]),
-            cleanup_tag: true,
-            yes: YesArg { yes: true },
-        };
-        delete(&mut cx, &args).await.unwrap();
-        assert!(
-            fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/tags/v1.0.0").is_empty(),
-            "a draft's tag delete was sent"
-        );
-        assert_eq!(text(&buf), "Deleted release v1.0.0, a draft, and left any git tag alone\n");
-    }
-
-    /// A dry run of `delete <draft> --cleanup-tag` previews the release DELETE only, as the real
-    /// run sends no tag DELETE for a draft.
-    #[tokio::test]
-    async fn a_dry_run_of_a_draft_previews_no_tag_delete() {
-        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
-        let release = RELEASE.replace("\"draft\": false", "\"draft\": true");
-        let fake = FakeTransport::new().on(
-            method!("GET"),
-            "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
-            Canned::json(200, release),
-        );
         let log = DryRunLog::new();
+        let transport: Arc<dyn gitea_core::http::transport::Transport> = if dry {
+            Arc::new(DryRunTransport::new(fake.clone(), log.clone()))
+        } else {
+            fake.clone()
+        };
         let client = Client::builder("https://git.example.org", Auth::token("t"))
-            .transport(Arc::new(DryRunTransport::new(Arc::new(fake), log.clone())))
+            .transport(transport)
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .unwrap();
@@ -2538,11 +2552,56 @@ mod tests {
             cleanup_tag: true,
             yes: YesArg { yes: true },
         };
-        let e = delete(&mut cx, &args).await.unwrap_err();
-        assert!(gitea_core::dry_run::withheld(&e));
-        let previewed: Vec<String> = log.entries().iter().map(|e| format!("{e:?}")).collect();
+        let result = delete(&mut cx, &args).await;
+        let sent: Vec<String> = if dry {
+            log.entries().iter().map(|e| format!("{e:?}")).collect()
+        } else {
+            fake.calls()
+                .iter()
+                .filter(|c| c.method.as_str() == "DELETE")
+                .map(|c| c.url.to_string())
+                .collect()
+        };
+        (result, text(&buf), sent)
+    }
+
+    const TAG: &str = r#"{"name": "v1.0.0", "id": "abc"}"#;
+
+    /// Bug this prevents: `delete <draft> --cleanup-tag` leaving behind the tag a draft does
+    /// have once it was published and then made a draft again. Whether a draft has a tag is
+    /// asked, not assumed; one that exists is deleted as any release's.
+    #[tokio::test]
+    async fn a_draft_whose_tag_exists_has_it_deleted() {
+        let (result, out, deletes) = delete_a_draft(Canned::json(200, TAG), false).await;
+        result.unwrap();
+        assert_eq!(out, "Deleted release v1.0.0 and its git tag\n");
+        assert!(deletes.iter().any(|u| u.ends_with("/tags/v1.0.0")), "{deletes:?}");
+    }
+
+    /// A draft that never was published has no tag (Gitea makes it on publishing): no tag
+    /// DELETE is sent, and the line says it had none.
+    #[tokio::test]
+    async fn a_draft_with_no_tag_sends_no_tag_delete() {
+        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let (result, out, deletes) = delete_a_draft(missing, false).await;
+        result.unwrap();
+        assert_eq!(out, "Deleted release v1.0.0, which had no git tag\n");
+        assert!(!deletes.iter().any(|u| u.contains("/tags/")), "{deletes:?}");
+    }
+
+    /// A dry run previews what the real run would decide: the tag DELETE when the draft's tag
+    /// exists, nothing more when it does not.
+    #[tokio::test]
+    async fn a_dry_run_of_a_draft_previews_the_tag_delete_only_when_the_tag_exists() {
+        let (result, _, previewed) = delete_a_draft(Canned::json(200, TAG), true).await;
+        assert!(gitea_core::dry_run::withheld(&result.unwrap_err()));
+        assert_eq!(previewed.len(), 2, "{previewed:?}");
+        assert!(previewed[1].contains("tags/v1.0.0"), "{previewed:?}");
+
+        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let (result, _, previewed) = delete_a_draft(missing, true).await;
+        assert!(gitea_core::dry_run::withheld(&result.unwrap_err()));
         assert_eq!(previewed.len(), 1, "{previewed:?}");
-        assert!(!previewed[0].contains("tags/v1.0.0"), "{previewed:?}");
     }
 
     /// Bug this prevents: a 404 for a *published* release's tag (whose tag must exist: a route
