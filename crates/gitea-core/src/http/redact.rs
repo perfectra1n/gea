@@ -567,7 +567,7 @@ fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
 
 /// `%XX` decoded, as a server decodes a parameter's name before it looks it up. Bytes that do not
 /// decode to UTF-8 come out replaced, which no sensitive name contains.
-fn percent_decoded(s: &str) -> Cow<'_, str> {
+pub fn percent_decoded(s: &str) -> Cow<'_, str> {
     if !s.contains('%') {
         return Cow::Borrowed(s);
     }

@@ -36,7 +36,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
-use crate::args::{MirrorInterval, YesArg, embeds_password};
+use crate::args::{MirrorInterval, YesArg, may_carry_credentials};
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -218,10 +218,10 @@ async fn add(
     // Gitea stores the remote address verbatim, so a password in the URL is persisted
     // server-side *and* is now in the user's shell history. `--username`/`--password` keep it
     // out of both.
-    if embeds_password(&args.address) {
+    if may_carry_credentials(&args.address) {
         support::note(
             rt.term(),
-            "note: this URL contains a password that may be saved in shell history and Gitea. Use --username and enter the password at the prompt instead.",
+            "note: this address may carry a username or password (it has an `@`), which Gitea saves with the mirror and your shell keeps in its history. Use --username and enter the password at the prompt instead; a literal @ in a path is written %40.",
         );
     }
 

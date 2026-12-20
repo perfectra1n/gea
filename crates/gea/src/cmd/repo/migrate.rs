@@ -43,7 +43,8 @@ Choose --public or --private, or answer the visibility prompt.
   gea repo migrate https://git.example.org/o/r.git --auth-user me --private
   pass show gh | gea repo migrate https://github.com/o/r --service github --with-token --private")]
 pub struct Args {
-    /// The address Gitea clones from: http(s) or git, without credentials in it
+    /// The address Gitea clones from: http(s) or git, without credentials or an `@` in it (write
+    /// a literal @ as %40)
     #[arg(value_name = "CLONE-URL")]
     pub url: CloneUrl,
 
@@ -219,8 +220,8 @@ pub(crate) fn validate(args: &Args) -> Result<Target> {
             (Some(name), _) => Ok(Target { owner: None, name: name.to_owned() }),
             (None, Some(segment)) => Err(usage(format!(
                 "{segment} is not a name Gitea takes for a repository (letters, digits, `-`, `_` \
-                 and `.`); name the new repository as the argument after the address, OWNER/NAME \
-                 or a bare NAME"
+                 and `.`, not ending .git, .wiki, .rss or .atom); name the new repository as the \
+                 argument after the address, OWNER/NAME or a bare NAME"
             ))),
             (None, None) => Err(usage(format!(
                 "{} has no last path segment to name the repository by; name the new \
@@ -352,7 +353,8 @@ fn lfs_endpoint(s: &str) -> std::result::Result<CloneUrl, crate::args::Refusal> 
     if !is_http {
         return Err(crate::args::Refusal::new(format!(
             "LFS is served over http or https, so --lfs-endpoint is written https://host/path, \
-             not {s:?}"
+             not {}",
+            gitea_core::http::redact::url(s.trim())
         )));
     }
     CloneUrl::parse_or(s, || {
@@ -660,10 +662,15 @@ mod tests {
         let e = validate(&parse(&["https://h"]).unwrap()).unwrap_err();
         assert!(e.to_string().contains("name the new repository"), "{e}");
         // A last segment Gitea refuses as a name is refused here, asking for one.
-        let e = validate(&parse(&["https://h/team/lib@v2.git"]).unwrap()).unwrap_err();
-        assert_eq!(e.exit_code(), 2, "{e}");
-        assert!(e.to_string().contains("lib@v2 is not a name Gitea takes"), "{e}");
-        assert!(e.to_string().contains("NAME"), "{e}");
+        for (address, segment) in [
+            ("https://h/team/lib%40v2.git", "lib%40v2"),
+            ("https://h/o/proj.wiki.git", "proj.wiki"),
+        ] {
+            let e = validate(&parse(&[address]).unwrap()).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains(&format!("{segment} is not a name Gitea takes")), "{e}");
+            assert!(e.to_string().contains("NAME"), "{e}");
+        }
     }
 
     /// Only a name with no `/` is a bare repository name; anything else must be OWNER/NAME, and

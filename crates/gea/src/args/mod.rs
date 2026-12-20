@@ -49,7 +49,7 @@ pub use state::{
 };
 pub use switch::Switch;
 pub use team_unit::{TeamUnit, UnitGrant, UnitLevel};
-pub use url::{CloneUrl, embeds_password};
+pub use url::{CloneUrl, may_carry_credentials};
 pub use user::{UserArg, resolve_users};
 pub use vocab::{HookContentType, PackageType, RepoSort, RunnerStatus, UserSort};
 pub use when::{CalendarDay, Deadline, EndBound, TimeBound, check_window};

@@ -1,16 +1,18 @@
-//! Remote addresses: whether one carries a password, and the address a server-side import clones.
+//! Remote addresses: whether one may carry a credential, and the address a server-side import
+//! clones.
 //!
-//! Read by the WHATWG URL standard through [`TypedUrl`], as reqwest and Gitea's own Go client
-//! read it, so whether an address carries a credential is the parser's answer rather than a
-//! guess. An address another parser could read differently (an `@` a userinfo could end at) is
-//! refused as ambiguous rather than read either way.
+//! An `@` is where a username or token hides, and parsers disagree about which `@` ends a
+//! userinfo (`https://user:1234/56/78@host/…` is a host and a path to the URL standard, a
+//! password to others). So no shape is guessed at: an address for an import with an unencoded
+//! `@` anywhere in it is refused, and a literal `@` in a path is written `%40`, which Gitea
+//! decodes. What is left is read by the WHATWG URL standard through [`TypedUrl`], as reqwest
+//! reads it.
 
 use std::fmt;
 use std::str::FromStr;
 
 use gitea_core::http::redact;
 use gitea_core::types::TypedUrl;
-use gitea_core::types::typed_url::AMBIGUOUS_USERINFO;
 
 use super::Refusal;
 
@@ -22,30 +24,20 @@ const CLONE_SCHEMES: &[&str] = &["http", "https", "git"];
 const SERVER_PATHS: &str =
     "a path on the server is an administrator's import, which gea raw repo migrate still sends";
 
-/// The authority's userinfo, `@` excluded: up to its last `@`, since a password may hold one.
-/// Asked only of an address [`TypedUrl`] read as having one.
-fn userinfo(address: &str) -> Option<&str> {
-    let after_scheme = address.split_once("://").map_or(address, |(_, rest)| rest);
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    authority.rsplit_once('@').map(|(userinfo, _)| userinfo)
+/// Why an address with an `@` in it is refused.
+const AT_REFUSED: &str =
+    "an `@` in an address can hide a username or token; write a literal @ in a path as %40";
+
+/// Whether a remote address may carry a credential, for a warning before it is stored: any
+/// unencoded `@` (wherever it stands, an ssh `git@host:o/r` included), or a userinfo the URL
+/// standard reads, whatever else is wrong with the address. A warning that may be needless
+/// beats one that is missing.
+pub fn may_carry_credentials(address: &str) -> bool {
+    address.contains('@') || TypedUrl::parse(address).is_ok_and(|typed| typed.has_credentials())
 }
 
-/// Whether a remote address carries a password (`https://u:p@host/..`).
-///
-/// `git@host:o/r` is SSH's own syntax and carries no secret, nor does `https://u@host/..`; a
-/// colon in the userinfo the standard reads is what makes it a password. An `@` in the path
-/// (`https://h/team/lib@v2.git`) is no userinfo. An address whose `@` another parser could read
-/// as ending one is answered `true`: a warning that may be needless beats one that is missing.
-pub fn embeds_password(address: &str) -> bool {
-    let address = address.trim();
-    match TypedUrl::parse(address) {
-        Ok(typed) => typed.has_credentials() && userinfo(address).is_some_and(|u| u.contains(':')),
-        Err(why) => why == AMBIGUOUS_USERINFO,
-    }
-}
-
-/// An address for a server-side import: `http`, `https` or `git`, a host, and no credentials or
-/// fragment in it.
+/// An address for a server-side import: `http`, `https` or `git`, a host, and no credentials,
+/// `@` or fragment in it.
 ///
 /// Credentials are refused rather than warned about: Gitea stores the address it cloned from, so a
 /// password in it is persisted on the server as well as in shell history, and `repo migrate` has
@@ -69,8 +61,8 @@ impl CloneUrl {
     /// path.
     pub fn last_segment(&self) -> Option<&str> {
         let (_, rest) = self.0.split_once("://")?;
-        let path = rest.split_once('/').map(|(_, path)| path)?;
-        let path = path.split('?').next().unwrap_or(path);
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        let (_, path) = rest.split_once('/')?;
         let last = path.trim_end_matches('/').rsplit('/').next()?;
         let name = last.strip_suffix(".git").unwrap_or(last);
         (!name.is_empty()).then_some(name)
@@ -92,13 +84,15 @@ impl FromStr for CloneUrl {
 
 impl CloneUrl {
     /// Parse `s`, answering an address with credentials in it with `credentials()`: each flag
-    /// that takes an address points at its own way of giving them.
+    /// that takes an address points at its own way of giving them. Every refusal names the
+    /// address masked ([`redact::url`]).
     pub fn parse_or(s: &str, credentials: impl FnOnce() -> String) -> Result<Self, Refusal> {
         let s = s.trim();
+        let shown = redact::url(s);
         let Some((scheme, _)) = s.split_once("://") else {
             return Err(Refusal::new(format!(
-                "{s:?} is not an address Gitea can clone; write it as https://host/owner/name.git \
-                 ({SERVER_PATHS})"
+                "{shown} is not an address Gitea can clone; write it as \
+                 https://host/owner/name.git ({SERVER_PATHS})"
             )));
         };
         if !CLONE_SCHEMES.iter().any(|known| scheme.eq_ignore_ascii_case(known)) {
@@ -106,44 +100,43 @@ impl CloneUrl {
                 "Gitea clones from http, https or git addresses, not {scheme}:// ({SERVER_PATHS})"
             )));
         }
-        // Read as the clone reads it. A userinfo is refused; so is an `@` that a different
-        // parser could read as ending one (`https://u:1234/5678@h`, `https://abc/def@h`), since
-        // which part of it Gitea would store is then anyone's guess.
-        let typed = match TypedUrl::parse(s) {
-            Ok(typed) => typed,
-            Err(why) if why == AMBIGUOUS_USERINFO => {
-                return Err(Refusal::new(format!(
-                    "{} is ambiguous: an `@` in it could end a userinfo, so it may carry a \
-                     password; if the `@` belongs to the path, write it as %40",
-                    redact::url(s)
-                )));
-            }
-            Err(why) => {
-                return Err(Refusal::new(format!(
-                    "{} is not an address Gitea can clone: {why}",
-                    redact::url(s)
-                )));
-            }
-        };
+        if s.contains('@') {
+            // Where the standard reads a userinfo, the flag's own way of giving credentials is
+            // named too.
+            let userinfo = TypedUrl::parse(s).is_ok_and(|typed| typed.has_credentials());
+            let and = if userinfo { format!("; {}", credentials()) } else { String::new() };
+            return Err(Refusal::new(format!("{shown}: {AT_REFUSED}{and}")));
+        }
+        let typed = TypedUrl::parse(s).map_err(|why| {
+            Refusal::new(format!("{shown} is not an address Gitea can clone: {why}"))
+        })?;
         if typed.has_credentials() || carries_credential_query(s) {
             return Err(Refusal::new(credentials()));
         }
         if s.contains('#') {
             return Err(Refusal::new(format!(
-                "{s:?} has a #fragment, which git does not clone; drop it"
+                "{shown} has a #fragment, which git does not clone; drop it"
             )));
         }
         Ok(Self(s.to_owned()))
     }
 }
 
-/// Whether Gitea takes `name` as a repository name: `[-.\w]+` (ASCII word characters, `-` and
-/// `.`), and not `.` or `..`.
+/// Repository names Gitea reserves (`reservedRepoNames`).
+const RESERVED_NAMES: &[&str] = &[".", "..", "-"];
+
+/// Endings Gitea refuses in a repository name (`reservedRepoPatterns`), compared ignoring case.
+const RESERVED_ENDINGS: &[&str] = &[".git", ".wiki", ".rss", ".atom"];
+
+/// Whether Gitea takes `name` as a repository name, as its `IsUsableRepoName` decides: `[-.\w]+`
+/// (ASCII letters, digits, `_`, `-` and `.`), not one of [`RESERVED_NAMES`], and not ending in
+/// one of [`RESERVED_ENDINGS`].
 pub fn gitea_repo_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     !name.is_empty()
-        && name != "."
-        && name != ".."
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && !RESERVED_NAMES.contains(&name)
+        && !RESERVED_ENDINGS.iter().any(|ending| lower.ends_with(ending))
 }
 
 /// Query parameter names that carry a credential besides [`redact::SENSITIVE_QUERY`] (the ones
@@ -153,19 +146,20 @@ const MORE_CREDENTIAL_KEYS: &[&str] =
     &["auth_token", "oauth_token", "password", "passwd", "secret", "key", "api_key", "apikey"];
 
 /// Whether the query string names a credential (`?private_token=..`, `?access_token=..`,
-/// `?password=..`): Gitea stores the whole address, query included.
+/// `?password=..`): Gitea stores the whole address, query included. Each name is read
+/// percent-decoded, as the server reads it (`?%74oken=` is `token`).
 fn carries_credential_query(address: &str) -> bool {
     let Some((_, query)) = address.split_once('?') else { return false };
     query.split(['&', '?']).any(|pair| {
         let key = pair.split_once('=').map_or(pair, |(key, _)| key);
-        redact::is_sensitive_query(key)
+        let key = redact::percent_decoded(key);
+        redact::is_sensitive_query(&key)
             || MORE_CREDENTIAL_KEYS.iter().any(|known| key.eq_ignore_ascii_case(known))
     })
 }
 
 /// Printed with [`redact::without_credentials`], which reads the address as the parser does: an
-/// accepted address has none to leave out, so it prints whole, its host and any `@` in its path
-/// included, where the masking of an unread value would hide them.
+/// accepted address has none to leave out, so it prints whole, its host included.
 impl fmt::Display for CloneUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&redact::without_credentials(&self.0))
@@ -181,8 +175,6 @@ mod tests {
     #[test]
     fn clone_url_refuses_credentials_and_odd_schemes() {
         for bad in [
-            "https://u:p@h/x",
-            "https://u@h/x",
             "ftp://h/x",
             "file:///x",
             "ssh://git@h/x",
@@ -192,10 +184,9 @@ mod tests {
             "https://h/o/r?Password=x",
             "https://h/o/r.git?refresh_token=x",
             "https://h/o/r?a=1?code_verifier=x",
-            "https://u:p/x@h/o/r",
-            // What another parser reads as a userinfo, the standard as a host and a path.
-            "https://user:1234/5678@host/o/r.git",
-            "https://abc/def@host/o/r.git",
+            // A query key is read decoded, as the server reads it.
+            "https://h/o/r?%74oken=x",
+            "https://h/o/r?pass%77ord=x",
             "https://h:port/o/r",
             "h/x",
             "https:///x",
@@ -209,49 +200,79 @@ mod tests {
             "HTTPS://h/o/r",
             "https://h/o/r?ref=main",
             "https://h/o/r?author=me&keyword=x",
-            // An `@` after the authority is the path's: a tag-like name, not a userinfo.
-            "https://h/team/lib@v2.git",
             "https://[::1]:3000/o/r",
         ] {
             assert_eq!(good.parse::<CloneUrl>().unwrap().as_str(), good);
         }
     }
 
-    /// Bug this prevents: an address whose `@` one parser reads as ending a userinfo and another
-    /// as part of a path accepted, so a secret reaches Gitea. Refused as ambiguous, asking for
-    /// the `@` percent-encoded; an `@` past the path's first segment is the path's.
+    /// Bug this prevents: an `@` that one parser reads as ending a userinfo and another as part
+    /// of a path accepted, so a secret reaches Gitea. No shape is guessed at: every unencoded
+    /// `@` is refused, wherever it stands, and `%40` is how a path says one.
     #[test]
-    fn an_at_a_parser_could_read_as_userinfo_is_refused_as_ambiguous() {
-        for (address, ok) in [
-            ("https://user:pass@host/o/r.git", false),
-            ("https://user:1234/5678@host/o/r.git", false),
-            ("https://abc/def@host/o/r.git", false),
-            ("https://host/team/lib@v2.git", true),
+    fn every_unencoded_at_is_refused_and_percent_40_is_accepted() {
+        for bad in [
+            "https://user:s3cret@host/o/r.git",
+            "https://user@host/o/r.git",
+            "https://user:1234/5678@host/o/r.git",
+            "https://user:1234/56/78@host/o/r.git",
+            "https://abc/def@host/o/r.git",
+            "https://abc/def/ghi@host/o/r.git",
+            "https://host/team/lib@v2.git",
+            "https://host/o/r.git?ref=a@b",
+            "https://host/o/r.git#a@b",
         ] {
-            let got = address.parse::<CloneUrl>();
-            assert_eq!(got.is_ok(), ok, "{address}: {got:?}");
+            let said = bad.parse::<CloneUrl>().unwrap_err().to_string();
+            assert!(
+                said.contains("an `@` in an address can hide a username or token")
+                    && said.contains("%40"),
+                "{bad}: {said}"
+            );
+            for secret in ["s3cret", "1234", "5678", "def", "ghi"] {
+                assert!(!said.contains(secret), "{bad} leaked {secret}: {said}");
+            }
         }
-        for ambiguous in ["https://user:1234/5678@host/o/r.git", "https://abc/def@host/o/r.git"] {
-            let said = ambiguous.parse::<CloneUrl>().unwrap_err().to_string();
-            assert!(said.contains("ambiguous") && said.contains("%40"), "{ambiguous}: {said}");
-        }
+        let url: CloneUrl = "https://host/team/lib%40v2.git".parse().unwrap();
+        assert_eq!(url.to_string(), "https://host/team/lib%40v2.git");
     }
 
-    /// The address as printed keeps its host, even with an `@` in its path, which the masking
-    /// of an unread value would hide.
+    /// Bug this prevents: a refusal printing the address it refused, credentials and all.
     #[test]
-    fn an_accepted_address_prints_with_its_host() {
-        let url: CloneUrl = "https://host/team/lib@v2.git".parse().unwrap();
-        assert_eq!(url.to_string(), "https://host/team/lib@v2.git");
+    fn every_refusal_prints_the_address_masked() {
+        for (bad, secret) in [
+            ("u:s3cret@h/o/r", "s3cret"),
+            ("h/o/r?token=s3cret", "s3cret"),
+            ("https://h/o/r#access_token=s3cret", "s3cret"),
+            ("https://h:99999/o/r?token=s3cret", "s3cret"),
+        ] {
+            let said = bad.parse::<CloneUrl>().unwrap_err().to_string();
+            assert!(!said.contains(secret), "{bad}: {said}");
+        }
     }
 
-    /// Bug this prevents: a default name Gitea refuses (`lib@v2`) sent, for a 422 to come back.
+    /// Bug this prevents: a default name Gitea refuses sent, for a 422 to come back. Gitea's
+    /// `IsUsableRepoName`: `[-.\w]+`, not `.`, `..` or `-`, not ending `.git`, `.wiki`, `.rss` or
+    /// `.atom`.
     #[test]
     fn a_name_gitea_would_refuse_is_not_offered_as_the_default() {
+        for (name, ok) in [
+            ("my-lib_2.0", true),
+            ("lib%40v2", false),
+            ("..", false),
+            (".", false),
+            ("-", false),
+            ("x.wiki", false),
+            ("x.RSS", false),
+            ("x.atom", false),
+            ("x.git", false),
+            ("wiki", true),
+        ] {
+            assert_eq!(gitea_repo_name(name), ok, "{name}");
+        }
         let name = |s: &str| s.parse::<CloneUrl>().unwrap().repo_name().map(str::to_owned);
-        assert_eq!(name("https://h/team/lib@v2.git"), None);
+        assert_eq!(name("https://h/team/lib%40v2.git"), None);
+        assert_eq!(name("https://h/o/proj.wiki.git"), None);
         assert_eq!(name("https://h/o/my-lib_2.0.git").as_deref(), Some("my-lib_2.0"));
-        assert_eq!(name("https://h/o/..").as_deref(), None);
     }
 
     #[test]
@@ -262,16 +283,35 @@ mod tests {
         assert_eq!(name("https://h/o/proj?x=1").as_deref(), Some("proj"));
         assert_eq!(name("https://h"), None);
         assert_eq!(name("https://h/"), None);
+        // The query is cut before the path is looked for: a `/` in it is not a path.
+        assert_eq!(name("https://h?next=/o/proj"), None);
+        assert_eq!(name("https://h/o/p?x=a/b").as_deref(), Some("p"));
     }
 
+    /// Bug this prevents: `mirror add` storing a credential without a word, for an address no
+    /// parser read cleanly. The warning covers every unencoded `@` and every userinfo the
+    /// parser reads, whatever else is wrong with the address.
     #[test]
-    fn a_password_in_the_address_is_found_and_plain_ssh_is_not() {
-        assert!(embeds_password("https://me:hunter2@github.com/me/proj.git"));
-        assert!(!embeds_password("git@codeberg.org:me/proj.git"));
-        assert!(!embeds_password("https://me@github.com/me/proj.git"));
-        assert!(!embeds_password("https://github.com/me/proj.git"));
-        // A colon in the path is not a password, nor is an `@` there.
-        assert!(!embeds_password("https://github.com/me/proj:x.git"));
-        assert!(!embeds_password("https://h/team/lib:x@v2.git"));
+    fn mirror_warns_for_any_at_or_userinfo_whatever_the_parse() {
+        for warned in [
+            "https://me:hunter2@github.com/me/proj.git",
+            "https://me@github.com/me/proj.git",
+            "https://me:pw@h:port/o/r",
+            "https://me:p w@h/o/r",
+            "https://me:p\\w@h/o/r",
+            "git@codeberg.org:me/proj.git",
+            "https://u:1234/56/78@h/o/r",
+            "https://abc/def/ghi@h/o/r",
+            "https://h/team/lib@v2.git",
+        ] {
+            assert!(may_carry_credentials(warned), "{warned}");
+        }
+        for quiet in [
+            "https://github.com/me/proj.git",
+            "https://github.com/me/proj:x.git",
+            "https://h/team/lib%40v2.git",
+        ] {
+            assert!(!may_carry_credentials(quiet), "{quiet}");
+        }
     }
 }
