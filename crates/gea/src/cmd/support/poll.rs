@@ -97,18 +97,31 @@ impl fmt::Display for Interval {
 /// How long to keep waiting, `--timeout`: `0` means until it finishes or is interrupted.
 ///
 /// Takes a bare number of seconds (`600`, as a `--timeout SECONDS` flag does) or the duration
-/// grammar (`10m`, `1h30m`), rounded to the second. Displays as `0` or the duration grammar,
-/// either of which parses back to the same value, so a "resume" command can repeat it.
+/// grammar (`10m`, `1h30m`), rounded to the second. Only a literal zero is no deadline: a
+/// timeout under a second (`400ms`) is raised to one second, and [`Timeout::note`] says so,
+/// rather than rounding to the zero that means waiting forever. Displays as `0` or the duration
+/// grammar, either of which parses back to the same deadline, so a "resume" command can repeat
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Timeout(Option<Duration>);
+pub struct Timeout {
+    deadline: Option<Duration>,
+    /// Whether a timeout under a second was raised to one.
+    raised: bool,
+}
 
 impl Timeout {
     /// No deadline: wait until it finishes, or Ctrl-C.
-    pub const NEVER: Self = Self(None);
+    pub const NEVER: Self = Self { deadline: None, raised: false };
 
     /// The deadline's distance, or `None` for [`Timeout::NEVER`].
     pub fn get(self) -> Option<Duration> {
-        self.0
+        self.deadline
+    }
+
+    /// What to say on stderr when the wait starts: that a timeout under a second was raised to
+    /// one. [`Ticker::start`] says it.
+    pub fn note(self) -> Option<&'static str> {
+        self.raised.then_some("a --timeout under a second waits 1s; only 0 waits with no deadline")
     }
 }
 
@@ -116,22 +129,34 @@ impl FromStr for Timeout {
     type Err = Refusal;
 
     fn from_str(s: &str) -> std::result::Result<Self, Refusal> {
-        let timeout = seconds(s)?;
-        Ok(Self((!timeout.is_zero()).then_some(timeout)))
+        let (timeout, positive) = seconds_and_sign(s)?;
+        Ok(match (timeout.is_zero(), positive) {
+            (false, _) => Self { deadline: Some(timeout), raised: false },
+            (true, true) => Self { deadline: Some(MIN_TIMEOUT), raised: true },
+            (true, false) => Self::NEVER,
+        })
     }
 }
 
 impl fmt::Display for Timeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        match self.deadline {
             None => f.write_str("0"),
             Some(d) => f.write_str(&span(d)),
         }
     }
 }
 
+/// The shortest timeout that has a deadline.
+const MIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// `s` as whole seconds: a bare number of seconds, or the duration grammar rounded to the second.
 fn seconds(s: &str) -> std::result::Result<Duration, Refusal> {
+    seconds_and_sign(s).map(|(d, _)| d)
+}
+
+/// [`seconds`], and whether `s` was more than zero before rounding (`400ms` rounds to 0 and is).
+fn seconds_and_sign(s: &str) -> std::result::Result<(Duration, bool), Refusal> {
     let text = s.trim();
     if text.starts_with('-') {
         return Err(Refusal::new(format!("{s:?} is negative; a wait cannot be")));
@@ -139,14 +164,14 @@ fn seconds(s: &str) -> std::result::Result<Duration, Refusal> {
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return text
             .parse()
-            .map(Duration::from_secs)
+            .map(|n| (Duration::from_secs(n), n > 0))
             .map_err(|_| Refusal::new(format!("{s:?} is too many seconds")));
     }
     const NANOS: i128 = 1_000_000_000;
     let nanos = duration::parse_nanos(s)?;
     let too_long = || Refusal::new(format!("{s:?} is too long"));
     let rounded = nanos.checked_add(NANOS / 2).ok_or_else(too_long)? / NANOS;
-    u64::try_from(rounded).map(Duration::from_secs).map_err(|_| too_long())
+    u64::try_from(rounded).map(|n| (Duration::from_secs(n), nanos > 0)).map_err(|_| too_long())
 }
 
 /// Whole seconds in the duration grammar, compact: `5s`, `1m30s`, `2h`.
@@ -173,7 +198,8 @@ pub struct Ticker {
 }
 
 impl Ticker {
-    /// Start the clock: the deadline is `timeout` from now.
+    /// Start the clock: the deadline is `timeout` from now, saying [`Timeout::note`] if it has
+    /// one.
     ///
     /// A usage error under a dry run of a write, whose withheld write means nothing the loop
     /// watches would change (see the module docs).
@@ -183,6 +209,9 @@ impl Ticker {
                 "--dry-run cannot preview a wait: the write it waits on is withheld, so it would \
                  never finish. Run it without --dry-run.",
             ));
+        }
+        if let Some(note) = timeout.note() {
+            super::warn(note);
         }
         let started = Instant::now();
         let deadline = timeout.get().and_then(|t| started.checked_add(t));
@@ -354,6 +383,24 @@ mod tests {
         assert_eq!(far.get(), Some(Duration::from_secs(u64::MAX)));
         let mut ticker = Ticker::start(interval("5"), far).unwrap();
         assert_eq!(ticker.next().await, Tick::Poll);
+    }
+
+    /// Bug this prevents: `--timeout 400ms` rounding to 0, which means no deadline, so a wait
+    /// meant to give up at once waited forever. Only a literal zero is no deadline; any other
+    /// timeout under a second is a second, said once when the wait starts.
+    #[test]
+    fn a_timeout_under_a_second_is_a_second_not_forever() {
+        for short in ["400ms", "1ms", "1ns", "0.4s"] {
+            let t = timeout(short);
+            assert_eq!(t.get(), Some(Duration::from_secs(1)), "{short}");
+            assert!(t.note().is_some_and(|n| n.contains("1s")), "{short}");
+        }
+        for exact in ["0", "0s", "0ms"] {
+            assert_eq!(timeout(exact), Timeout::NEVER, "{exact}");
+        }
+        assert_eq!(timeout("1400ms").get(), Some(Duration::from_secs(1)));
+        assert_eq!(timeout("1400ms").note(), None, "a second or more is rounded as it always was");
+        assert_eq!(timeout("600").note(), None);
     }
 
     /// A "resume" command repeats the flags it was given, so each prints as it parses.
