@@ -6,17 +6,32 @@ use super::{Case, checkout, no_checkout};
 const KEY_FILE: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/deploy_key.pub");
 
+/// A label file for `label import`.
+const LABEL_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/labels.txt");
+
 /// Any readable file will do as a release asset; nothing is uploaded.
 const ASSET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
 const REPO: &str = r#"{"id":1,"name":"r","full_name":"o/r","clone_url":"https://forge.test/o/r.git","owner":{"login":"o"}}"#;
-const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"}]}"#;
-const LABELS: &str = r#"[{"id":1,"name":"bug","color":"ff0000"}]"#;
+const RELEASE: &str = r#"{"id":5,"tag_name":"v1","name":"v1","assets":[{"id":9,"name":"a.bin"},{"id":10,"name":"b.bin"}]}"#;
+const RELEASE_2: &str = r#"{"id":6,"tag_name":"v2","name":"v2","assets":[]}"#;
+const LABELS: &str =
+    r#"[{"id":1,"name":"bug","color":"ff0000"},{"id":2,"name":"docs","color":"00ff00"}]"#;
 const MILESTONES: &str = r#"[{"id":1,"title":"v1","state":"open"}]"#;
 const ISSUE: &str = r#"{"id":4,"number":4,"title":"t","state":"open"}"#;
 const PROJECTS: &str =
     r#"[{"id":7,"title":"B","state":"open","html_url":"https://forge.test/o/r/projects/7"}]"#;
 const COLUMNS: &str = r#"[{"id":11,"title":"Todo","color":"","sorting":1,"default":true},{"id":12,"title":"Done","color":"","sorting":2,"default":false}]"#;
+
+/// [`BOARD`], with issue #4 in its `Todo` column.
+const BOARD_WITH_CARD: &[(&str, &str)] = &[
+    ("/api/v1/repos/o/r/projects", PROJECTS),
+    ("/api/v1/repos/o/r/projects/7/columns", COLUMNS),
+    ("/api/v1/repos/o/r/projects/7/columns/11/issues", r#"[{"id":4,"number":4}]"#),
+    ("/api/v1/repos/o/r/projects/7/columns/12/issues", "[]"),
+    ("/api/v1/repos/o/r/issues/4", ISSUE),
+];
 
 /// What every command that finds board `B` by title and then reads it needs.
 const BOARD: &[(&str, &str)] = &[
@@ -61,6 +76,29 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["release", "edit", "v1", "--target", "main", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
+        argv: &["release", "edit-asset", "v1", "a.bin", "--name", "c.bin", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
+        argv: &["release", "delete", "v1", "v2", "--cleanup-tag", "--yes", "-R", "o/r"],
+        reads: &[
+            ("/api/v1/repos/o/r/releases/tags/v1", RELEASE),
+            ("/api/v1/repos/o/r/releases/tags/v2", RELEASE_2),
+        ],
+        git: checkout,
+    },
+    Case {
+        argv: &["release", "delete-asset", "v1", "a.bin", "b.bin", "--yes", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
+        git: checkout,
+    },
+    Case {
         argv: &["release", "upload", "v1", ASSET, "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
         git: checkout,
@@ -73,12 +111,27 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["label", "create", "bug", "-c", "ff0000", "-R", "o/r"],
-        reads: &[],
+        reads: &[("/api/v1/repos/o/r/labels", "[]")],
+        git: checkout,
+    },
+    Case {
+        argv: &["label", "create", "bug", "-c", "ff0000", "--update-existing", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/labels", LABELS)],
         git: checkout,
     },
     Case {
         argv: &["label", "delete", "bug", "--yes", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/labels", LABELS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["label", "delete", "bug", "docs", "--yes", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/labels", LABELS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["label", "import", LABEL_FILE, "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/labels", "[]")],
         git: checkout,
     },
     Case {
@@ -109,7 +162,22 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     // ------------------------------------------------------------------------- project
-    Case { argv: &["project", "create", "B", "-R", "o/r"], reads: &[], git: checkout },
+    Case { argv: &["project", "create", "N", "-R", "o/r"], reads: BOARD, git: checkout },
+    Case {
+        argv: &["project", "create", "B", "--update-existing", "--description", "d", "-R", "o/r"],
+        reads: BOARD,
+        git: checkout,
+    },
+    Case {
+        argv: &["project", "edit", "B", "--card-type", "text-only", "-R", "o/r"],
+        reads: BOARD,
+        git: checkout,
+    },
+    Case {
+        argv: &["project", "card", "remove", "4", "--project", "B", "-R", "o/r"],
+        reads: BOARD_WITH_CARD,
+        git: checkout,
+    },
     Case { argv: &["project", "close", "B", "-R", "o/r"], reads: BOARD, git: checkout },
     Case { argv: &["project", "reopen", "B", "-R", "o/r"], reads: BOARD, git: checkout },
     Case { argv: &["project", "delete", "B", "--yes", "-R", "o/r"], reads: BOARD, git: checkout },

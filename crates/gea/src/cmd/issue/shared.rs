@@ -80,6 +80,8 @@ pub struct Cx {
     /// The instance's web root, for `-w/--web`.
     pub web: support::WebUrl,
     repo: Option<RepoSlug>,
+    /// The host as `hosts.toml` saves it, for the `--host` a suggested command carries.
+    host: String,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
     pub interact: support::Interact,
@@ -101,6 +103,7 @@ impl Cx {
             emit: emit.bind(rt.term()),
             web: support::WebUrl::root(rt),
             repo: None,
+            host: rt.host().to_string(),
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
@@ -128,6 +131,7 @@ impl Cx {
             term,
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
+            host: "git.example.org".to_owned(),
             interact: support::Interact::for_test("true"),
             debug: false,
         }
@@ -141,12 +145,22 @@ impl Cx {
         })
     }
 
+    /// The host as `hosts.toml` saves it.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     pub fn owner(&self) -> Result<&str> {
         Ok(self.repo()?.owner.as_str())
     }
 
     pub fn name(&self) -> Result<&str> {
         Ok(self.repo()?.name.as_str())
+    }
+
+    /// Whether `--debug` was given.
+    pub fn is_debug(&self) -> bool {
+        self.debug
     }
 
     pub fn trace(&self, message: &str) {
@@ -342,9 +356,35 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
         .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))
 }
 
-/// An asset of a release, by name.
-pub fn asset_by_name<'a>(release: &'a Release, name: &str) -> Option<&'a gitea_model::Attachment> {
-    release.assets.iter().find(|a| a.name == name)
+/// The latest published release: the newest that is neither a draft nor a prerelease.
+pub async fn latest_release(cx: &Cx) -> Result<Release> {
+    cx.api.repo().get_latest_release(cx.owner()?, cx.name()?).await.map_err(|e| {
+        // A missing route is a server without the endpoint, not a repository without releases.
+        if !support::answered_not_found(&e) {
+            return e;
+        }
+        let slug = cx.repo().ok();
+        e.retarget_not_found(Resource::Release, "latest", slug).with_hint(format!(
+            "{} has no published release (drafts and prereleases do not count); pass a tag, \
+             as `{}` shows them",
+            slug.map(ToString::to_string).unwrap_or_default(),
+            gitea_core::error::render::command("release list", Some(&cx.host), slug),
+        ))
+    })
+}
+
+/// A release by tag, or the latest published one when there is no tag, saying which on stderr.
+pub async fn release_for(cx: &Cx, tag: Option<&str>) -> Result<Release> {
+    match tag {
+        Some(tag) => release_by_tag(cx, tag).await,
+        None => {
+            let release = latest_release(cx).await?;
+            // Always, not only on a terminal: a script that left the tag out still has to be
+            // able to tell which release it got.
+            support::warn(&format!("using the latest release, {}", release.tag_name));
+            Ok(release)
+        }
+    }
 }
 
 pub fn attachment_id(asset: &gitea_model::Attachment) -> AttachmentId {

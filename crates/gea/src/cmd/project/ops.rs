@@ -20,15 +20,16 @@
 
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
+use gitea_core::error::render::{Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result, usage};
-use gitea_core::types::HexColor;
 use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
+use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
 };
 
-use super::model::{Board, Card, Column, ProjectRef};
+use super::model::{Board, Card, CardType, Column, ProjectRef};
 use crate::args::{ColorEdit, StateFilter};
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::resolve::{Matching, Miss, pick};
@@ -47,10 +48,53 @@ const RESOLVE_CAP: usize = 1000;
 /// anyone else gets the public listing at `/users/{u}/projects` and nothing more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    Repo { owner: String, repo: String },
-    Org(String),
-    Me,
-    User(String),
+    /// A repository's boards; `host` as saved, for the `--host` a suggested command carries.
+    Repo { owner: String, repo: String, host: String },
+    /// An organisation's boards.
+    Org { name: String, host: String },
+    /// The signed-in user's boards; `name` as `--owner` spelled it.
+    Me { name: String, host: String },
+    /// Another user's boards, which can only be listed.
+    User { name: String, host: String },
+}
+
+impl Scope {
+    /// `gea <words> <operands>` acting on this scope's boards again, wherever it is pasted,
+    /// through [`command_with`]: with `--host <saved> -R owner/name` for the repository's, and
+    /// `--host <saved> --owner X` for an organisation's or a user's. `operands` (titles the user
+    /// or the server gave) are quoted.
+    pub fn command(&self, words: &str, operands: &[&str]) -> Command {
+        self.command_numbering(words, operands, None)
+    }
+
+    /// [`Scope::command`] whose `words` carry an issue number, which an owner's boards do not
+    /// number: `-R numbered` says which repository's issue it is. A repository's boards number
+    /// it already, so `numbered` is not used for them.
+    pub fn command_numbering(
+        &self,
+        words: &str,
+        operands: &[&str],
+        numbered: Option<&RepoSlug>,
+    ) -> Command {
+        match self {
+            Self::Repo { owner, repo, host } => {
+                let slug = RepoSlug::new(owner.clone(), repo.clone());
+                command_with(words, operands, Some(host), Some(&slug))
+            }
+            Self::Org { name, host } | Self::Me { name, host } | Self::User { name, host } => {
+                command_with(words, operands, Some(host), numbered).flag_value("--owner", name)
+            }
+        }
+    }
+}
+
+/// How a command lets the user name a board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// A title only: the command has no `--id`.
+    Title,
+    /// A title, or the board `--id` names when one is given.
+    TitleOrId(Option<ProjectId>),
 }
 
 impl Scope {
@@ -62,17 +106,27 @@ impl Scope {
         api: &Api,
         owner: Option<&str>,
     ) -> Result<Self> {
+        let host = rt.host().to_string();
         let Some(owner) = owner else {
             let repo = rt.repo(globals)?;
-            return Ok(Self::Repo { owner: repo.slug.owner.clone(), repo: repo.slug.name.clone() });
+            return Ok(Self::Repo {
+                owner: repo.slug.owner.clone(),
+                repo: repo.slug.name.clone(),
+                host,
+            });
         };
         match api.org().get(owner).await {
-            Ok(_) => return Ok(Self::Org(owner.to_owned())),
+            Ok(_) => return Ok(Self::Org { name: owner.to_owned(), host }),
             Err(e) if is_not_found(&e) => {}
             Err(e) => return Err(e),
         }
         let me = api.user().get_current().await?;
-        if same_name_ci(&me.login, owner) { Ok(Self::Me) } else { Ok(Self::User(owner.to_owned())) }
+        let name = owner.to_owned();
+        if same_name_ci(&me.login, owner) {
+            Ok(Self::Me { name, host })
+        } else {
+            Ok(Self::User { name, host })
+        }
     }
 }
 
@@ -84,10 +138,10 @@ impl Scope {
 macro_rules! at {
     ($api:expr, $scope:expr, $repo_fn:ident / $user_fn:ident ( $($arg:expr),* $(,)? )) => {
         match $scope {
-            Scope::Repo { owner, repo } => $api.repo().$repo_fn(owner, repo, $($arg),*).await,
-            Scope::Org(org) => $api.org().$repo_fn(org, $($arg),*).await,
-            Scope::Me => $api.user().$user_fn($($arg),*).await,
-            Scope::User(name) => Err(read_only(name)),
+            Scope::Repo { owner, repo, .. } => $api.repo().$repo_fn(owner, repo, $($arg),*).await,
+            Scope::Org { name: org, .. } => $api.org().$repo_fn(org, $($arg),*).await,
+            Scope::Me { .. } => $api.user().$user_fn($($arg),*).await,
+            Scope::User { name, host } => Err(read_only(name, host)),
         }
     };
 }
@@ -96,19 +150,19 @@ macro_rules! at {
 macro_rules! all {
     ($api:expr, $scope:expr, $repo_fn:ident / $user_fn:ident ( $($arg:expr),* $(,)? )) => {
         match $scope {
-            Scope::Repo { owner, repo } => {
+            Scope::Repo { owner, repo, .. } => {
                 $api.repo().$repo_fn(owner, repo, $($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
-            Scope::Org(org) => {
+            Scope::Org { name: org, .. } => {
                 $api.org().$repo_fn(org, $($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
-            Scope::Me => {
+            Scope::Me { .. } => {
                 $api.user().$user_fn($($arg,)* &Default::default())
                     .take(RESOLVE_CAP).try_collect().await
             }
-            Scope::User(name) => Err(read_only(name)),
+            Scope::User { name, host } => Err(read_only(name, host)),
         }
     };
 }
@@ -117,20 +171,20 @@ macro_rules! all {
 pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<ProjectRef>> {
     let state = Some(state.as_query().to_owned());
     let boards: Vec<gitea_model::Project> = match scope {
-        Scope::Repo { owner, repo } => {
+        Scope::Repo { owner, repo, .. } => {
             let q = gitea_client::query::RepoListProjectsQuery { state, ..Default::default() };
             api.repo().list_projects(owner, repo, &q).take(RESOLVE_CAP).try_collect().await?
         }
-        Scope::Org(org) => {
+        Scope::Org { name: org, .. } => {
             let q = gitea_client::query::OrgListProjectsQuery { state, ..Default::default() };
             api.org().list_projects(org, &q).take(RESOLVE_CAP).try_collect().await?
         }
-        Scope::Me => {
+        Scope::Me { .. } => {
             let q =
                 gitea_client::query::UserCurrentListProjectsQuery { state, ..Default::default() };
             api.user().current_list_projects(&q).take(RESOLVE_CAP).try_collect().await?
         }
-        Scope::User(name) => {
+        Scope::User { name, .. } => {
             let q = gitea_client::query::UserListProjectsQuery { state, ..Default::default() };
             api.user().list_projects(name, &q).take(RESOLVE_CAP).try_collect().await?
         }
@@ -139,29 +193,79 @@ pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<Pr
 }
 
 /// The board a user named, by title or by `--id`.
-pub async fn find(
-    api: &Api,
-    scope: &Scope,
-    name: &str,
-    id: Option<ProjectId>,
-) -> Result<ProjectRef> {
+pub async fn find(api: &Api, scope: &Scope, name: &str, by: By) -> Result<ProjectRef> {
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `gea milestone list -s all` already follows.
     let all = list(api, scope, StateFilter::All).await?;
-    if let Some(id) = id {
-        return all
-            .into_iter()
+    find_in(&all, scope, name, by).cloned()
+}
+
+/// [`find`] in a listing already read. Titles match as every lookup by name does: ignoring
+/// case, an exact match winning, ambiguous when no single board matches exactly and several
+/// match ignoring case.
+pub fn find_in<'a>(
+    all: &'a [ProjectRef],
+    scope: &Scope,
+    name: &str,
+    by: By,
+) -> Result<&'a ProjectRef> {
+    if let By::TitleOrId(Some(id)) = by {
+        let board = all
+            .iter()
             .find(|p| p.id == id)
-            .ok_or_else(|| not_found(&format!("no board with id {id}")));
+            .ok_or_else(|| not_found(&format!("no board with id {id}")))?;
+        // `--id` picks between boards the title names; a title naming another board is a
+        // mistake, and acting on the id alone would change the wrong board.
+        if !same_name_ci(&board.title, name) {
+            return Err(usage(format!(
+                "board {id} is called {:?}, not {name:?}; give its title with --id, or drop --id",
+                board.title
+            )));
+        }
+        return Ok(board);
     }
-    pick(&all, name, |p| p.title.as_str(), Matching::Exact).cloned().map_err(|miss| match miss {
+    pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
         Miss::None { .. } => not_found(&format!("no board called {name:?}")),
-        Miss::Ambiguous { hits } => usage(format!(
-            "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
-            hits.len(),
-            hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
-        )),
+        Miss::Ambiguous { hits } => ambiguous(scope, name, &hits, by),
     })
+}
+
+/// Several boards a title names and no single one exactly, when looking one up: `--id` picks
+/// one where the command takes it, and elsewhere the way out is renaming one of them.
+pub fn ambiguous(scope: &Scope, name: &str, hits: &[&ProjectRef], by: By) -> Error {
+    let what = matching(name, hits);
+    match by {
+        By::TitleOrId(_) => usage(format!("{what}. Name one with --id <ID>.")),
+        By::Title => usage(format!("{what}; {}", rename_one(scope, name, hits))),
+    }
+}
+
+/// Several boards a new title would clash with and no single one exactly, before creating or
+/// renaming one: `--id` would not help (it names the board being changed, if any), so the way
+/// out is another title or renaming one of them.
+pub fn clash(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> Error {
+    usage(format!(
+        "{}; pick another title, or {}",
+        matching(name, hits),
+        rename_one(scope, name, hits)
+    ))
+}
+
+/// `N boards match "x" ignoring case (ids 1, 2)`: true of boards that differ only in case and
+/// of boards with the very same title alike.
+fn matching(name: &str, hits: &[&ProjectRef]) -> String {
+    let ids = hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ");
+    format!("{} boards match {name:?} ignoring case (ids {ids})", hits.len())
+}
+
+/// The advice to rename one of `hits`, as a command that acts on the same boards.
+fn rename_one(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> String {
+    format!(
+        "rename one of them with `{}`",
+        scope
+            .command("project edit", &[hits.first().map_or(name, |p| p.title.as_str())])
+            .flag("--id <ID> --title <NEW>")
+    )
 }
 
 /// A board's full contents: its columns in order, and each column's cards.
@@ -179,7 +283,7 @@ pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board>
         )?;
         out.push(Column::new(column, issues.into_iter().map(Card::from).collect()));
     }
-    Ok(Board { id: board.id, title: board.title.clone(), columns: out })
+    Ok(Board { id: board.id, title: board.title.clone(), card_type: board.card_type, columns: out })
 }
 
 /// A column on a board, by title.
@@ -206,14 +310,13 @@ pub async fn create(
     title: &str,
     description: &str,
     template: &str,
+    card_type: CardType,
 ) -> Result<ProjectRef> {
-    // `images_and_text` matches what the web UI creates, so a board made here looks the same as
-    // one made by hand.
     let body = CreateProjectOption {
         title: title.to_owned(),
         description: Some(description.to_owned()),
         template_type: Some(template.to_owned()),
-        card_type: Some("images_and_text".to_owned()),
+        card_type: Some(card_type.as_gitea().to_owned()),
     };
     let made: gitea_model::Project =
         at!(api, scope, create_project / current_create_project(&body))?;
@@ -226,6 +329,40 @@ pub async fn set_state(api: &Api, scope: &Scope, id: ProjectId, closed: bool) ->
     let _: gitea_model::Project =
         at!(api, scope, edit_project / current_edit_project(id.get(), &body))?;
     Ok(())
+}
+
+/// The fields `project edit` (and `create --update-existing`) change; `None` leaves one alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectPatch {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub card_type: Option<CardType>,
+}
+
+impl ProjectPatch {
+    /// Whether there is anything to send.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Change a board's title, description or card type. The body is sparse, so its state and
+/// everything else stay as they are.
+pub async fn edit(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    patch: &ProjectPatch,
+) -> Result<ProjectRef> {
+    let body = EditProjectOption {
+        title: patch.title.clone(),
+        description: patch.description.clone(),
+        card_type: patch.card_type.map(|t| t.as_gitea().to_owned()),
+        state: None,
+    };
+    let edited: gitea_model::Project =
+        at!(api, scope, edit_project / current_edit_project(id.get(), &body))?;
+    Ok(edited.into())
 }
 
 pub async fn delete(api: &Api, scope: &Scope, id: ProjectId) -> Result<()> {
@@ -331,8 +468,30 @@ pub async fn move_card(
     at!(api, scope, move_project_issue / current_move_project_issue(id.get(), issue.get(), &body))
 }
 
+/// Take an issue off a board: out of `column`, which must be the one holding it.
+pub async fn remove_card(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    column: ColumnId,
+    issue: IssueId,
+) -> Result<()> {
+    let (id, column, issue) = (id.get(), column.get(), issue.get());
+    at!(
+        api,
+        scope,
+        remove_issue_from_project_column
+            / current_remove_issue_from_project_column(id, column, issue)
+    )
+}
+
+/// The column of `board` that holds `issue`, if it is on the board.
+pub fn column_holding(board: &Board, issue: IssueId) -> Option<ColumnId> {
+    board.columns.iter().find(|c| c.cards.iter().any(|card| card.id == issue)).map(|c| c.id)
+}
+
 /// The column an issue lands in when none is named: the board's default, as in the web UI.
-pub fn default_column(board: &Board) -> Result<ColumnId> {
+pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
     board
         .columns
         .iter()
@@ -341,16 +500,25 @@ pub fn default_column(board: &Board) -> Result<ColumnId> {
         .map(|c| c.id)
         .ok_or_else(|| {
             usage(format!(
-                "{:?} has no columns to put the issue in; add one with `gea project column add`",
-                board.title
+                "{:?} has no columns to put the issue in; add one with `{}`",
+                board.title,
+                add_column_command(scope, &board.title)
             ))
         })
 }
 
-fn read_only(user: &str) -> Error {
+/// `gea project column add <board> <TITLE>` for `scope`'s board `board`: the placeholder is an
+/// operand after the board, so a title that starts with `-` (both then follow `--`) keeps them in
+/// order.
+pub fn add_column_command(scope: &Scope, board: &str) -> Command {
+    scope.command("project column add", &[board]).placeholder("<TITLE>")
+}
+
+fn read_only(user: &str, host: &str) -> Error {
     usage(format!(
         "{user} is another user, and Gitea lets only a user manage their own boards. Their boards \
-         can be listed (`gea project list --owner {user}`); to change one, sign in as {user}."
+         can be listed (`{}`); to change one, sign in as {user}.",
+        command_with("project list", &[], Some(host), None).flag_value("--owner", user)
     ))
 }
 
@@ -432,6 +600,22 @@ mod tests {
                 cards: Vec::new(),
             })
             .collect()
+    }
+
+    /// Bug this prevents: `<TITLE>` added as a flag, so for a board titled like a flag (`-wip`)
+    /// it printed before the `--` that ends the flags while the board title came after it,
+    /// swapping the two when filled in. The placeholder is the second operand, after the board.
+    #[test]
+    fn the_add_column_command_keeps_the_placeholder_after_the_board() {
+        let scope = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
+        assert_eq!(
+            add_column_command(&scope, "Roadmap").to_string(),
+            "gea project column add Roadmap <TITLE> --host h.test -R o/r"
+        );
+        assert_eq!(
+            add_column_command(&scope, "-wip").to_string(),
+            "gea project column add --host h.test -R o/r -- -wip <TITLE>"
+        );
     }
 
     fn order(moving: i64, to: Move<'_>) -> Vec<i64> {
@@ -520,7 +704,8 @@ mod tests {
         let reply = Canned::json(200, r#"{"id":9,"title":"Done"}"#);
         let fake = std::sync::Arc::new(testing::on(testing::transport(), "PATCH", path, reply));
         let api = testing::api(fake.clone());
-        let scope = Scope::Repo { owner: "o".to_owned(), repo: "r".to_owned() };
+        let scope =
+            Scope::Repo { owner: "o".to_owned(), repo: "r".to_owned(), host: "h".to_owned() };
         let (id, column) = (ProjectId::new(3), ColumnId::new(9));
         let red: ColorEdit = "E11D21".parse().expect("a colour");
         for color in [Some(&ColorEdit::Clear), Some(&red), None] {

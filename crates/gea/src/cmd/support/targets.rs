@@ -15,7 +15,8 @@
 //!    does not: either can be about the one object a target named. When it stops, what was
 //!    done is printed, the failures before it and the targets not tried are said on stderr, and
 //!    that error is the command's answer, under its own exit code.
-//!    A write that a dry run withheld counts as done: it is what the preview asked for.
+//!    A write that a dry run withheld counts as done: it is what the preview asked for. A verb
+//!    that answers with a document can hand it to [`Plan::run_emitting`] rather than print it.
 //! 4. **Print one document**: under `--json`, `--jq`, `--template` or `--csv`, what each target
 //!    printed is printed once the last is done, as **one array**, in order, through the same
 //!    pipeline (`--jq '.[].number'` sees the array). A script reads one JSON document, as it does
@@ -37,8 +38,9 @@
 use std::fmt::Display;
 
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure, TargetsPhase};
+use serde::Serialize;
 
-use super::emit::held;
+use super::emit::{Emit, held};
 use super::interact::{self, Action};
 use crate::args::YesArg;
 
@@ -166,6 +168,22 @@ impl<T> Plan<T> {
     /// (its client to act, its output to report) and two closures cannot hold it at once.
     pub async fn run(self, act: impl AsyncFnMut(T) -> Result<()>) -> Result<()> {
         self.run_reporting(&mut |line| super::warn(line), act).await
+    }
+
+    /// [`Plan::run`] for a verb whose result is a document: `act` makes the change and returns
+    /// what it produced, and this prints it through `emit`, as `human`'s text for a person. Under
+    /// machine output several targets' documents are one array, as [`Plan::run`] holds them.
+    pub async fn run_emitting<R: Serialize>(
+        self,
+        emit: &mut Emit,
+        mut act: impl AsyncFnMut(T) -> Result<R>,
+        human: impl Fn(&R) -> String,
+    ) -> Result<()> {
+        self.run(async |target| {
+            let r = act(target).await?;
+            emit.one_text(&r, |_| human(&r))
+        })
+        .await
     }
 
     /// [`Plan::run`], with the lines said when a batch stops sent to `report` rather than stderr.

@@ -1,47 +1,34 @@
 //! `gea release` — releases and their assets.
 //!
-//! # Uploads stream; they are never buffered
-//!
-//! `gitea_core::http::multipart` builds the body from a `Part::file`, which is read as a
-//! stream, so a 2 GB asset never lands in RAM. Nothing here reads a file into a `Vec` — that is
-//! the single most important property of this module, and it is why `upload` hands the client a
-//! `Part` and a `Progress` rather than bytes.
-//!
-//! # HTTP 413 is Gitea's quota, not a size limit
-//!
-//! Gitea counts LFS objects, packages and release assets against one quota and answers 413
-//! when it is exceeded. `ErrorKind::QuotaExceeded` already renders that with a remedy, so every
-//! upload error is returned untouched: wrapping it in a local "upload failed" would throw away
-//! both the reason and the remedy. See [`upload_one`].
-//!
-//! # Assets are downloaded from the web root, not from the API
-//!
-//! There is no API route that returns an asset's bytes:
-//! `GET /repos/{o}/{r}/releases/{id}/assets/{attachment_id}` answers with JSON metadata.
-//! Downloads therefore go to `Attachment.browser_download_url`, which is under the instance's
-//! *web* root. See [`web_get`] for how that is reached.
+//! Uploads stream from disk and downloads come from the instance's web root; both live in
+//! [`transfer`], which issue and comment attachments share. What stays here is release-specific:
+//! which route an asset goes to, replacing a same-named asset (`--clobber`), and source archives.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
-use gitea_core::error::{Error, Result};
-use gitea_core::http::{Part, Progress};
+use futures::{StreamExt, TryStreamExt};
+use gitea_core::dry_run::WithheldBody;
+use gitea_core::error::render::{Carried, Command, command_with};
+use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
+use gitea_core::http::{Method, encode};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
 use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::{Attachment, Release};
 
-use crate::args::YesArg;
+use crate::args::{SortOrder, YesArg};
 use crate::cmd::issue::shared::{self, Cx, ReleasePatch};
 use crate::cmd::support;
+use crate::cmd::support::Ext;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve::{self, Matching};
 use crate::cmd::support::targets::Plan;
+use crate::cmd::support::transfer::{self, AttachmentName, Holder, SaveArgs};
 use crate::global::GlobalOpts;
-use crate::output::{self, Dest, Table, Term};
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -60,7 +47,12 @@ Uploads are streamed. Downloads use the server's web URLs.
   gea release create v1.0.0 ./dist/* --generate-notes
   gea release upload v1.0.0 ./dist/extra.tar.gz
   gea release download v1.0.0 -p '*.tar.gz' -D ./dl
-  gea release download v1.0.0 -A tar.gz -O - | tar tzf -";
+  gea release download v1.0.0 -A tar.gz -O - | tar tzf -
+  gea release view                       # the latest published release
+  gea release edit-asset v1.0.0 gea.tgz --name gea-linux.tgz
+  gea release edit v1.0.0 -e             # the notes in your editor
+  gea release list --order asc           # every release, oldest first
+  gea release delete v0.1.0 v0.2.0 --yes";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -72,14 +64,16 @@ pub enum Cmd {
     View(ViewArgs),
     /// Change a release's title, notes or flags
     Edit(EditArgs),
-    /// Delete a release
+    /// Delete releases
     Delete(DeleteArgs),
     /// Upload assets to an existing release
     Upload(UploadArgs),
     /// Download a release's assets, or its source archive
     Download(DownloadArgs),
-    /// Delete one asset from a release
+    /// Delete assets from a release
     DeleteAsset(DeleteAssetArgs),
+    /// Rename an asset of a release
+    EditAsset(EditAssetArgs),
 }
 
 /// A release, by tag.
@@ -88,6 +82,14 @@ pub struct TagArgs {
     /// Tag name, e.g. v1.0.0
     #[arg(value_name = "TAG")]
     pub tag: String,
+}
+
+/// A release by tag, or the latest published one when no tag is given.
+#[derive(Debug, Default, ClapArgs)]
+pub struct MaybeTagArgs {
+    /// Tag name; the latest published release when omitted
+    #[arg(value_name = "TAG")]
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -103,6 +105,10 @@ pub struct ListArgs {
     /// Only prereleases, or only stable releases
     #[arg(long, value_name = "BOOL")]
     pub prerelease: Option<bool>,
+
+    /// Read every release and sort by publish date, oldest (asc) or newest (desc) first
+    #[arg(long, value_enum, value_name = "ORDER")]
+    pub order: Option<SortOrder>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -126,6 +132,10 @@ pub struct CreateArgs {
     /// Read the notes from a file; '-' reads stdin
     #[arg(short = 'F', long = "notes-file", value_name = "FILE")]
     pub notes_file: Option<String>,
+
+    /// Write the notes in the editor; seeded with the generated notes under --generate-notes
+    #[arg(short = 'e', long, conflicts_with_all = ["notes", "notes_file"])]
+    pub editor: bool,
 
     /// Write the notes from the commits since the previous release
     #[arg(long)]
@@ -151,7 +161,7 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     #[command(flatten)]
-    pub target: TagArgs,
+    pub target: MaybeTagArgs,
 
     /// Open the release in a browser
     #[arg(short = 'w', long)]
@@ -175,6 +185,14 @@ pub struct EditArgs {
     #[arg(short = 'F', long = "notes-file", value_name = "FILE")]
     pub notes_file: Option<String>,
 
+    /// Edit the notes in the editor, starting from the current ones
+    #[arg(short = 'e', long, conflicts_with_all = ["notes", "notes_file"])]
+    pub editor: bool,
+
+    /// The branch or commit the tag is created from. Only a draft's tag is still to be created
+    #[arg(long = "target", value_name = "REF")]
+    pub commitish: Option<String>,
+
     /// Make it a draft, or publish it
     #[arg(long, value_name = "BOOL")]
     pub draft: Option<bool>,
@@ -193,10 +211,12 @@ pub struct EditArgs {
 
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
-    #[command(flatten)]
-    pub target: TagArgs,
+    /// Tags of the releases to delete. All are checked before any is deleted
+    #[arg(value_name = "TAG", required = true, num_args = 1..)]
+    pub tags: Vec<String>,
 
-    /// Also delete the git tag
+    /// Also delete the git tag. A draft has one only if it was published before; one without is
+    /// reported as having none
     #[arg(long)]
     pub cleanup_tag: bool,
 
@@ -219,37 +239,25 @@ pub struct UploadArgs {
 
     /// Name the asset something other than the file's basename. Only with one file
     #[arg(long, value_name = "NAME")]
-    pub name: Option<String>,
+    pub name: Option<AttachmentName>,
 }
 
 #[derive(Debug, ClapArgs)]
 pub struct DownloadArgs {
     #[command(flatten)]
-    pub target: TagArgs,
+    pub target: MaybeTagArgs,
 
-    /// Only assets whose name matches this glob. Repeatable
+    /// Only assets whose name matches this glob (`*`, `?`), or, with no wildcard, this name,
+    /// ignoring case. Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 
     /// Download the source archive instead of the assets
-    #[arg(short = 'A', long, value_name = "FORMAT", value_enum)]
+    #[arg(short = 'A', long, value_name = "FORMAT", value_enum, conflicts_with = "pattern")]
     pub archive: Option<Archive>,
 
-    /// Directory to write into. Created if missing
-    #[arg(short = 'D', long, value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-
-    /// Write to this file; '-' is stdout. Only with a single asset
-    #[arg(short = 'O', value_name = "FILE")]
-    pub output: Option<String>,
-
-    /// Overwrite files that already exist
-    #[arg(long, conflicts_with = "skip_existing")]
-    pub clobber: bool,
-
-    /// Leave files that already exist alone
-    #[arg(long)]
-    pub skip_existing: bool,
+    #[command(flatten)]
+    pub save: SaveArgs,
 }
 
 /// The two archive formats Gitea serves for a tag.
@@ -275,17 +283,33 @@ pub struct DeleteAssetArgs {
     #[command(flatten)]
     pub target: TagArgs,
 
-    /// The asset's name, as `gea release view` prints it
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    /// Asset names, as `gea release view` prints them. All are checked before any is deleted
+    #[arg(value_name = "NAME", required = true, num_args = 1..)]
+    pub names: Vec<String>,
 
     #[command(flatten)]
     pub yes: YesArg,
 }
 
+#[derive(Debug, ClapArgs)]
+pub struct EditAssetArgs {
+    #[command(flatten)]
+    pub target: TagArgs,
+
+    /// The asset's current name
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Its new name
+    #[arg(long = "name", value_name = "NEW-NAME", required = true)]
+    pub new_name: AttachmentName,
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let table = match &args.command {
-        Cmd::Upload(_) | Cmd::DeleteAsset(_) => gitea_client::fields::FIELDS_ATTACHMENT,
+        Cmd::Upload(_) | Cmd::DeleteAsset(_) | Cmd::EditAsset(_) => {
+            gitea_client::fields::FIELDS_ATTACHMENT
+        }
         Cmd::List(_)
         | Cmd::Create(_)
         | Cmd::View(_)
@@ -309,6 +333,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Upload(a) => upload(cx, a).await,
             Cmd::Download(a) => download(cx, globals, a).await,
             Cmd::DeleteAsset(a) => delete_asset(cx, a).await,
+            Cmd::EditAsset(a) => edit_asset(cx, a).await,
         }
     })
 }
@@ -327,10 +352,18 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
     let support::Fetched { items: releases, total, window } = {
         let (owner, name) = (cx.owner()?, cx.name()?);
         let ops = cx.api.repo();
-        support::fetch(globals, a.limit, ops.list_releases(owner, name, &query), |p| {
-            ops.list_releases_page(owner, name, &query, p)
-        })
-        .await?
+        match a.order {
+            Some(order) => {
+                let all = ops.list_releases(owner, name, &query).try_collect().await?;
+                sorted_window(all, order, support::Window::new(a.limit, globals))
+            }
+            None => {
+                support::fetch(globals, a.limit, ops.list_releases(owner, name, &query), |p| {
+                    ops.list_releases_page(owner, name, &query, p)
+                })
+                .await?
+            }
+        }
     };
 
     if cx.emit.machine() {
@@ -359,6 +392,25 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         }
         table.banner(support::banner(releases.len(), total, &noun));
     })
+}
+
+/// `--order`: every release, sorted by when it was published (a draft by when it was created),
+/// then cut to the window, so `-L 2 --order asc` is the two oldest rather than the oldest two of
+/// the server's first page. The total is the whole collection's.
+fn sorted_window(
+    mut all: Vec<Release>,
+    order: SortOrder,
+    window: support::Window,
+) -> support::Fetched<Release> {
+    // The id breaks ties: two releases published in the same second keep the order they were
+    // made in.
+    all.sort_by_key(|r| (r.published_at.filter(|t| !t.is_unset()).or(r.created_at), r.id));
+    if order == SortOrder::Desc {
+        all.reverse();
+    }
+    let total = Some(all.len() as u64);
+    window.apply_vec(&mut all);
+    support::Fetched { items: all, total, window }
 }
 
 /// The one word that matters most about a release, and the one the table has room for.
@@ -390,8 +442,9 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
     // by hand — and which a CI job has already announced.
     for path in &a.assets {
-        check_readable(path)?;
+        transfer::check_readable(path)?;
     }
+    let names = upload_names(cx, &a.assets, None, &a.tag, true)?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
@@ -419,6 +472,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             notes = format!("{}\n\n{generated}", notes.trim_end());
         }
     }
+    if a.editor {
+        // An empty buffer is a release with no notes, as gh has it; the release is still made.
+        notes = cx.interact.edit(&notes, Ext::Markdown)?.trim_end().to_owned();
+    }
 
     let body = gitea_model::CreateReleaseOption {
         tag_name: a.tag.clone(),
@@ -429,12 +486,32 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         prerelease: Some(a.prerelease),
         ..gitea_model::CreateReleaseOption::default()
     };
-    let release = cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await?;
+    let release = match cx.api.repo().create_release(cx.owner()?, cx.name()?, &body).await {
+        Ok(release) => release,
+        Err(e) if gitea_core::dry_run::withheld(&e) => {
+            // The uploads need the release's id, which a withheld create has not got: they are
+            // previewed by hand, name and size, so the report shows every write the run makes.
+            for (path, name) in a.assets.iter().zip(&names) {
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or_default();
+                let size = support::size::human(i64::try_from(size).unwrap_or(i64::MAX));
+                support::preview_write(
+                    &cx.api,
+                    Method::POST,
+                    &format!(
+                        "/repos/{}/{}/releases/<new release>/assets",
+                        encode::seg(cx.owner()?)?,
+                        encode::seg(cx.name()?)?
+                    ),
+                    WithheldBody::Described(format!("{name} ({size}) from {}", path.display())),
+                );
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
 
-    let mut uploaded = Vec::new();
-    for path in &a.assets {
-        uploaded.push(upload_one(cx, release.id, path, None, false, &[]).await?);
-    }
+    let run = Run { clobber: false, created: true };
+    let uploaded = upload_all(cx, &release, &a.assets, &names, run, &[]).await?;
 
     if cx.emit.machine() {
         // The release as it is *after* the uploads, so `--json assets` is not empty.
@@ -502,7 +579,7 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
 // ---------------------------------------------------------------------------------- view
 
 async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
     if a.web {
         return cx.interact.open(&support::WebUrl::from_server(&release.html_url));
     }
@@ -534,7 +611,7 @@ fn view_text(term: &Term, release: &Release) -> String {
         for asset in &release.assets {
             table.row([
                 asset.name.clone(),
-                human_size(asset.size),
+                support::size::human(asset.size),
                 asset.download_count.to_string(),
             ]);
         }
@@ -552,22 +629,36 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
             .read(&mut std::io::stdin())?;
 
-    let patch = ReleasePatch {
+    let mut patch = ReleasePatch {
         tag_name: a.new_tag.clone(),
+        target_commitish: a.commitish.clone(),
         name: a.title.clone(),
         body: notes,
         draft: a.draft,
         prerelease: a.prerelease,
-        ..ReleasePatch::default()
     };
-    if patch.is_empty() {
-        return Err(support::usage(
-            "nothing to change; pass --title, -n/--notes, -F/--notes-file, --draft, \
-             --prerelease or --tag",
-        ));
+    if patch.is_empty() && !a.editor {
+        return Err(nothing_to_change());
     }
 
     let existing = shared::release_by_tag(cx, &a.target.tag).await?;
+    if a.editor {
+        let edited = cx.interact.edit(&existing.body, Ext::Markdown)?;
+        // An unchanged buffer changes nothing; trailing whitespace is the editor's, not a change.
+        if edited.trim_end() != existing.body.trim_end() {
+            patch.body = Some(edited.trim_end().to_owned());
+        }
+        if patch.is_empty() {
+            return Err(nothing_to_change());
+        }
+    }
+    if a.commitish.is_some() && !existing.draft {
+        // Sent anyway: whether Gitea honours it is Gitea's call, and refusing would hide that.
+        support::warn(&format!(
+            "note: {} is published, so its tag already exists and --target has no effect on it",
+            existing.tag_name
+        ));
+    }
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
     let release = shared::patch_release(cx, existing.id, &patch).await?;
@@ -576,16 +667,25 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     })
 }
 
+/// `release edit` with nothing to send, before or after the editor.
+fn nothing_to_change() -> Error {
+    support::usage(
+        "nothing to change; pass --title, -n/--notes, -F/--notes-file, -e/--editor, --draft, \
+         --prerelease, --tag or --target",
+    )
+}
+
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let plan = Plan::resolve(
-        &[a.target.tag.as_str()],
-        async |tag: &&str| shared::release_by_tag(cx, tag).await,
+        &a.tags,
+        async |tag: &String| shared::release_by_tag(cx, tag).await,
         |release| release.id,
     )
     .await?;
-    let repo = cx.repo()?.to_string();
+    let repo = cx.repo()?.clone();
+    let home = TagHome { host: cx.host().to_owned(), repo: repo.clone() };
     plan.confirm(a.yes, |release| {
         format!(
             "Delete {} {} and its {} asset(s) from {repo}",
@@ -594,52 +694,307 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len()
         )
     })?;
-    let tag = if a.cleanup_tag { " and its git tag" } else { "" };
-    plan.run(async |release| {
-        cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
-        if a.cleanup_tag {
-            cx.api.repo().delete_tag(cx.owner()?, cx.name()?, &release.tag_name).await?;
+    // Tags `--cleanup-tag` could not delete. Their releases are gone, so they are reported as
+    // deleted (and are in the `--json` array); each tag left behind is a warning with the command
+    // that finishes the job, and the run fails because it did not do all that was asked.
+    let left: std::cell::RefCell<Vec<(String, StepFailure)>> = std::cell::RefCell::new(Vec::new());
+    // Drafts that had no git tag to clean up, so the line says no more than was done. Gitea
+    // makes a draft's tag on publishing, but a release published and then made a draft again
+    // keeps it, so whether a draft has one is asked ([`tag_to_clean`]), not assumed.
+    let untagged: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let mut deleted_tags: Vec<String> = Vec::new();
+    let api = &cx.api;
+    let result = plan
+        .run_emitting(
+            &mut cx.emit,
+            async |release| {
+                let deleted =
+                    api.repo().delete_release(&repo.owner, &repo.name, release.id.get()).await;
+                if let Err(e) = deleted {
+                    // A dry run withheld the release DELETE; the tag DELETE belongs in the same
+                    // preview, so it is asked for too (and withheld) before the run moves on.
+                    // For a draft that is only when its tag exists, which the GET (a read, sent
+                    // even in a dry run) decides as it does for the real run. A GET that fails is
+                    // the answer: the real run would leave the tag behind and fail.
+                    if gitea_core::dry_run::withheld(&e) {
+                        match tag_to_clean(api, &repo, &release, a.cleanup_tag).await {
+                            Ok(true) => {
+                                let tag = &release.tag_name;
+                                let _ = api.repo().delete_tag(&repo.owner, &repo.name, tag).await;
+                            }
+                            Ok(false) => {}
+                            // Said as what it is: the tag check failed, while the release
+                            // DELETE was only previewed.
+                            Err(check) => {
+                                let context = format!(
+                                    "dry run: the DELETE of release {} was previewed, but \
+                                     checking whether its git tag exists failed, so whether the \
+                                     real run deletes the tag is not known",
+                                    release.tag_name
+                                );
+                                let hint = match &check.ctx.hint {
+                                    Some(hint) => format!("{context}\n{hint}"),
+                                    None => context,
+                                };
+                                return Err(check.with_hint(hint));
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+                deleted_tags.push(release.tag_name.clone());
+                match tag_to_clean(api, &repo, &release, a.cleanup_tag).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if a.cleanup_tag {
+                            untagged.borrow_mut().push(release.tag_name.clone());
+                        }
+                        return Ok(release);
+                    }
+                    // Not known to be gone: a tag left behind, as a failed delete would be.
+                    Err(e) => {
+                        support::warn(&home.warning(&e, &release.tag_name));
+                        left.borrow_mut().push((release.tag_name.clone(), StepFailure::from(&e)));
+                        return Ok(release);
+                    }
+                }
+                // A tag known to exist (a published release's must), so any failure here, a 404
+                // included, is a tag left behind.
+                if let Err(e) =
+                    api.repo().delete_tag(&repo.owner, &repo.name, &release.tag_name).await
+                {
+                    // A dry run withheld it: what the preview asked for.
+                    if gitea_core::dry_run::withheld(&e) {
+                        return Err(e);
+                    }
+                    support::warn(&home.warning(&e, &release.tag_name));
+                    left.borrow_mut().push((release.tag_name.clone(), StepFailure::from(&e)));
+                }
+                Ok(release)
+            },
+            |release| {
+                let kept = left.borrow().iter().any(|(tag, _)| *tag == release.tag_name);
+                let none = untagged.borrow().contains(&release.tag_name);
+                let tag = match (a.cleanup_tag, kept, none) {
+                    (true, _, true) => ", which had no git tag",
+                    (true, false, false) => " and its git tag",
+                    (true, true, false) => ", but not its git tag",
+                    (false, _, _) => "",
+                };
+                format!("Deleted release {}{tag}\n", release.tag_name)
+            },
+        )
+        .await;
+    let outcome = Cleanup {
+        home: &home,
+        deleted: deleted_tags,
+        left: left.into_inner(),
+        untagged: untagged.into_inner(),
+    };
+    outcome.into_result(result)
+}
+
+/// What `release delete --cleanup-tag` did with the git tags, for the run's result.
+struct Cleanup<'a> {
+    home: &'a TagHome,
+    /// Tags whose releases were deleted.
+    deleted: Vec<String>,
+    /// Tags whose releases were deleted but which were not, with why.
+    left: Vec<(String, StepFailure)>,
+    /// Drafts that had no tag to delete, so no tag delete is claimed for them.
+    untagged: Vec<String>,
+}
+
+impl Cleanup<'_> {
+    /// The run's result with the tags left behind in it, so a script sees a failure though their
+    /// releases were deleted: [`ErrorKind::PartlyDone`] when every release went (what ran, what
+    /// failed, and the commands that finish it, exiting with the first left tag's error code).
+    /// When the run failed anyway (some releases were not deleted, or the results could not be
+    /// written), its error stands and gains a hint naming each tag left behind and the command
+    /// that deletes it; those tags are not failed targets, since re-running `release delete` for
+    /// a release that is gone cannot delete its tag.
+    fn into_result(self, result: Result<()>) -> Result<()> {
+        if self.left.is_empty() {
+            return result;
         }
-        cx.emit.one_text(&release, |_| format!("Deleted release {}{tag}\n", release.tag_name))
-    })
-    .await
+        let Cleanup { home, deleted, left, untagged } = self;
+        match result {
+            Ok(()) => {
+                let kept =
+                    |tag: &String| left.iter().any(|(t, _)| t == tag) || untagged.contains(tag);
+                let done = deleted
+                    .iter()
+                    .map(|tag| format!("delete release {tag}"))
+                    .chain(
+                        deleted.iter().filter(|t| !kept(t)).map(|t| format!("delete git tag {t}")),
+                    )
+                    .collect();
+                let retry = left.iter().map(|(tag, _)| home.delete_command(tag).into()).collect();
+                let failed = left
+                    .into_iter()
+                    .map(|(tag, why)| (format!("delete git tag {tag}"), why))
+                    .collect();
+                let n = deleted.len();
+                let what = format!("{n} release{} deleted", if n == 1 { " was" } else { "s were" });
+                Err(Error::new(ErrorKind::PartlyDone { what, done, failed, retry }))
+            }
+            Err(e) => {
+                let left = left
+                    .iter()
+                    .map(|(tag, why)| home.left_behind(&why.reason, tag))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let hint = match &e.ctx.hint {
+                    Some(hint) => format!("{hint}\n{left}"),
+                    None => left,
+                };
+                Err(e.with_hint(hint))
+            }
+        }
+    }
+}
+
+/// Whether `--cleanup-tag` (`cleanup`) has a tag to delete for `release`. A published release's
+/// tag must exist. A draft's need not: Gitea makes it on publishing, so a draft that never was
+/// published has none, while one published and then made a draft again keeps it. So for a draft
+/// the tag is asked for: a 404 is no tag, any other failure is the error.
+async fn tag_to_clean(
+    api: &gitea_client::Api,
+    repo: &RepoSlug,
+    release: &Release,
+    cleanup: bool,
+) -> Result<bool> {
+    if !cleanup {
+        return Ok(false);
+    }
+    if !release.draft {
+        return Ok(true);
+    }
+    match api.repo().get_tag(&repo.owner, &repo.name, &release.tag_name).await {
+        Ok(_) => Ok(true),
+        Err(e) if support::answered_not_found(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Where the git tags `--cleanup-tag` deletes live, for the commands it suggests: the host as
+/// saved (`--host`, since `gea raw` takes the repository as positional words) and the repository.
+struct TagHome {
+    /// The host as `hosts.toml` saves it.
+    host: String,
+    repo: RepoSlug,
+}
+
+impl TagHome {
+    /// The warning for a `--cleanup-tag` that failed after its release was deleted: the release
+    /// is gone, the tag is not, and this is the command that deletes it.
+    fn warning(&self, e: &Error, tag: &str) -> String {
+        format!("warning: {}", self.left_behind(&e.to_string(), tag))
+    }
+
+    /// One tag `--cleanup-tag` left behind, why, and the command that deletes it.
+    fn left_behind(&self, why: &str, tag: &str) -> String {
+        format!(
+            "release {tag} was deleted but its git tag was not ({why}); delete the tag with `{}`",
+            self.delete_command(tag)
+        )
+    }
+
+    /// The command that deletes git tag `tag`, quoted for pasting.
+    fn delete_command(&self, tag: &str) -> Command {
+        let operands = [self.repo.owner.as_str(), self.repo.name.as_str(), tag];
+        command_with("raw repo delete-tag", &operands, Some(&self.host), None)
+    }
 }
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let repo = cx.repo()?.clone();
     let plan = Plan::resolve(
-        &[a.name.as_str()],
-        async |name: &&str| {
-            shared::asset_by_name(&release, name)
-                .cloned()
-                .ok_or_else(|| unknown_asset(&release, name))
-        },
+        &a.names,
+        async |name: &String| asset_named(&release, &repo, name).cloned(),
         |asset| asset.id,
     )
     .await?;
     plan.confirm(a.yes, |asset| {
         format!("Delete asset {:?} from {}", asset.name, release.tag_name)
     })?;
-    plan.run(async |asset| {
-        cx.api
-            .repo()
-            .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
-            .await?;
-        cx.emit.one_text(&asset, |_| {
-            format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name)
-        })
-    })
+    let api = &cx.api;
+    plan.run_emitting(
+        &mut cx.emit,
+        async |asset| {
+            api.repo()
+                .delete_release_attachment(
+                    &repo.owner,
+                    &repo.name,
+                    release.id.get(),
+                    asset.id.get(),
+                )
+                .await?;
+            Ok(asset)
+        },
+        |asset| format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name),
+    )
     .await
 }
 
-fn unknown_asset(release: &Release, name: &str) -> Error {
-    let mut names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
-    names.sort_unstable();
-    support::usage(format!(
-        "{} has no asset called {name:?}; it has: {}",
-        release.tag_name,
-        if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-    ))
+// ---------------------------------------------------------------------------- edit-asset
+
+async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
+    let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let asset = asset_named(&release, cx.repo()?, &a.name)?;
+    // Against the asset's own name, not the one typed: a lookup ignores case, so `A.TGZ` finds
+    // `a.tgz`, and renaming it to `A.TGZ` is a change.
+    if a.new_name.as_str() == asset.name {
+        return Err(support::usage(format!("the asset is already called {:?}", asset.name)));
+    }
+    // Gitea would accept the duplicate, and a release with two files of one name serves one of
+    // them at random. Compared as `release download` compares them, ignoring case: two names
+    // that are one file on a case-insensitive disk could not both be downloaded. The asset
+    // itself does not count, so `a.tgz` can become `A.tgz`.
+    let clash = release
+        .assets
+        .iter()
+        .find(|other| other.id != asset.id && same_asset_name(&other.name, a.new_name.as_str()));
+    if let Some(clash) = clash {
+        return Err(support::usage(format!(
+            "{} already has an asset called {:?}; delete it first with `{}`",
+            release.tag_name,
+            clash.name,
+            hint_command(cx, "release delete-asset", &[&release.tag_name, &clash.name])?
+        )));
+    }
+    let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.to_string()) };
+    let renamed = cx
+        .api
+        .repo()
+        .edit_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get(), &body)
+        .await?;
+    cx.emit.one_text(&renamed, |_| {
+        format!("Renamed asset {:?} to {:?} on {}\n", asset.name, renamed.name, release.tag_name)
+    })
+}
+
+/// A release's asset, called by its name.
+const ASSET: resolve::Noun =
+    resolve::Noun { one: "asset", many: "assets", called: "called", keys: "names", field: "name" };
+
+/// The one asset of `release` (of `repo`) that `name` names, by the rule every lookup by name
+/// follows: ignoring case, as the upload and download checks compare names, an exact match
+/// winning. Several (Gitea accepts two assets of one name) are refused with the by-id commands,
+/// since a name cannot tell them apart.
+fn asset_named<'a>(release: &'a Release, repo: &RepoSlug, name: &str) -> Result<&'a Attachment> {
+    resolve::pick(&release.assets, name, |a| a.name.as_str(), Matching::IgnoreCase).map_err(
+        |miss| {
+            let collection = assets_route(repo, release);
+            miss.into_error(ASSET, name, &release.tag_name, &collection, |a| a.id.to_string())
+        },
+    )
+}
+
+/// The API route `release`'s assets live at, for the commands that reach one by id.
+fn assets_route(repo: &RepoSlug, release: &Release) -> String {
+    format!("repos/{}/{}/releases/{}/assets", repo.owner, repo.name, release.id)
 }
 
 // -------------------------------------------------------------------------------- upload
@@ -651,143 +1006,409 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         ));
     }
     for path in &a.assets {
-        check_readable(path)?;
+        transfer::check_readable(path)?;
     }
+    let rename = a.name.as_ref().map(AttachmentName::as_str);
+    let names = upload_names(cx, &a.assets, rename, &a.target.tag, false)?;
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
-
-    let mut uploaded = Vec::new();
-    for path in &a.assets {
-        uploaded.push(
-            upload_one(cx, release.id, path, a.name.as_deref(), a.clobber, &release.assets).await?,
-        );
+    // Every name is checked against the release before the first upload, so a refusal (exit 2)
+    // still means nothing was sent.
+    if !a.clobber {
+        let taken = a.assets.iter().zip(&names).find(|(_, name)| {
+            release.assets.iter().any(|asset| same_asset_name(&asset.name, name))
+        });
+        if let Some((path, name)) = taken {
+            return Err(asset_taken(name, path));
+        }
     }
+
+    let run = Run { clobber: a.clobber, created: false };
+    let uploaded = upload_all(cx, &release, &a.assets, &names, run, &release.assets).await?;
 
     cx.emit.one_text(&uploaded, |_| {
         uploaded
             .iter()
-            .map(|asset| format!("Uploaded {} ({})\n", asset.name, human_size(asset.size)))
+            .map(|asset| {
+                format!("Uploaded {} ({})\n", asset.name, support::size::human(asset.size))
+            })
             .collect()
     })
 }
 
-/// Upload one file, streaming it, with a progress bar on a terminal.
+/// The asset name each file uploads as (`rename`, else its basename), refusing two files that
+/// would upload as one name: two assets of one name are served at random. Checked before
+/// anything is sent; the refusal's command uploads to release `tag` of `cx`'s repository, which
+/// `creating` it does not exist yet.
+fn upload_names(
+    cx: &Cx,
+    paths: &[PathBuf],
+    rename: Option<&str>,
+    tag: &str,
+    creating: bool,
+) -> Result<Vec<String>> {
+    let names =
+        paths.iter().map(|path| transfer::upload_name(path, rename)).collect::<Result<Vec<_>>>()?;
+    for (i, name) in names.iter().enumerate() {
+        if let Some(j) = names[..i].iter().position(|earlier| same_asset_name(earlier, name)) {
+            return Err(support::usage(format!(
+                "{} and {} would both be uploaded as {name:?}; {}upload one of them on its own \
+                 under another name with `{}`",
+                paths[j].display(),
+                paths[i].display(),
+                if creating { "create the release without one of them, then " } else { "" },
+                hint_command(cx, "release upload", &[tag, &paths[i].display().to_string()])?
+                    .flag("--name <NEW>"),
+            )));
+        }
+    }
+    Ok(names)
+}
+
+/// Whether two asset names are one asset name: ignoring case, the rule `release download`
+/// applies, because a case-insensitive disk saves both to one file.
+fn same_asset_name(a: &str, b: &str) -> bool {
+    support::resolve::same_name_ci(a, b)
+}
+
+/// Uploading `path` as `name`, which the release already has, without `--clobber`.
+///
+/// `Usage`, not `ErrorKind::Conflict`: nothing has been sent, so a headline saying the *server*
+/// refused a conflict would point at the wrong place.
+fn asset_taken(name: &str, path: &Path) -> Error {
+    support::usage(format!(
+        "an asset called {name:?} is already attached to this release (uploading {}); pass \
+         --clobber to replace it",
+        path.display()
+    ))
+}
+
+/// How a run of uploads came about, for what its error says when it stops partway.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    /// `--clobber`, which the command finishing the job needs too.
+    clobber: bool,
+    /// `release create` made the release first: a failure, even on the first file, leaves it.
+    created: bool,
+}
+
+/// Upload each of `paths` as its name in `names`, in order.
+///
+/// A dry run withholds every write: each is previewed in turn rather than the run stopping at
+/// the first, and the run then ends as that first withheld write. A failure that leaves
+/// something done (an earlier upload, the created release) keeps its own error and says so in a
+/// hint; see [`stopped`].
+async fn upload_all(
+    cx: &Cx,
+    release: &Release,
+    paths: &[PathBuf],
+    names: &[String],
+    run: Run,
+    existing: &[Attachment],
+) -> Result<Vec<Attachment>> {
+    let mut uploaded = Vec::new();
+    let mut withheld = None;
+    for (i, (path, name)) in paths.iter().zip(names).enumerate() {
+        match upload_one(cx, release, path, name, run.clobber, existing, names).await {
+            Ok(asset) => uploaded.push(asset),
+            Err(e) if gitea_core::dry_run::withheld(&e) => {
+                withheld.get_or_insert(e);
+            }
+            Err(e) => {
+                // Alone, the first file's failure is the command's own, unless the release was
+                // made for it, or it is a replace that stopped (partway, or on the quota) with
+                // files still to go, which the hint names.
+                let partly = matches!(e.kind(), ErrorKind::PartlyDone { .. });
+                let advised = quota_replace(run, replaces(existing, name), &e);
+                let more = i + 1 < paths.len();
+                if uploaded.is_empty() && !run.created && !((partly || advised) && more) {
+                    return Err(e);
+                }
+                return Err(stopped(cx, release, &uploaded, &paths[i..], run, advised, e)?);
+            }
+        }
+    }
+    match withheld {
+        Some(e) => Err(e),
+        None => Ok(uploaded),
+    }
+}
+
+/// Whether the asset `name` would replace any of `existing`: under `--clobber`, its upload is a
+/// replace.
+fn replaces(existing: &[Attachment], name: &str) -> bool {
+    existing.iter().any(|a| same_asset_name(&a.name, name))
+}
+
+/// Whether `e` stopped a `--clobber` replace (`replacing`: the file had an asset of its name) on
+/// the quota: that replace's own hint covers the file. A new file in a `--clobber` run is an
+/// upload like any other, and gets no such hint.
+fn quota_replace(run: Run, replacing: bool, e: &Error) -> bool {
+    run.clobber && replacing && matches!(e.kind(), ErrorKind::QuotaExceeded { .. })
+}
+
+/// A run of uploads that stopped at `rest[0]` with `e`, after the release was made (`run`) or
+/// `uploaded` went up.
+///
+/// The upload's own error stands, kind and all (a 413 keeps the server's words and the quota
+/// remedy), with a hint saying what is done and the command that uploads the rest. When `e` is
+/// itself partly done (a `--clobber` replace that stopped after its upload), the two merge into
+/// one [`ErrorKind::PartlyDone`]: its steps and retries are kept, and the re-upload covers only
+/// the files after it. `advised` says `rest[0]` was a replace the quota stopped, whose own hint
+/// already covers it ([`quota_replace`]), so the re-upload starts after it too.
+fn stopped(
+    cx: &Cx,
+    release: &Release,
+    uploaded: &[Attachment],
+    rest: &[PathBuf],
+    run: Run,
+    advised: bool,
+    e: Error,
+) -> Result<Error> {
+    let tag = &release.tag_name;
+    let n = uploaded.len();
+    let names = uploaded.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    let assets = format!("{n} asset{} ({names})", if n == 1 { "" } else { "s" });
+    let so_far = match (run.created, n) {
+        (true, 0) => Some(format!("release {tag} was created")),
+        (true, _) => Some(format!("release {tag} was created, and {assets} uploaded")),
+        (false, 0) => None,
+        (false, _) => Some(format!("{assets} {} uploaded", if n == 1 { "was" } else { "were" })),
+    };
+    let upload_rest = |files: &[PathBuf]| -> Result<Option<Carried>> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        let operands: Vec<&str> =
+            std::iter::once(tag.as_str()).chain(files.iter().map(String::as_str)).collect();
+        // A file named like a flag puts every operand after `--`, so it stays a file.
+        let command = hint_command(cx, "release upload", &operands)?;
+        Ok(Some(if run.clobber { command.flag("--clobber") } else { command }.into()))
+    };
+    if let ErrorKind::PartlyDone { what, done: inner, failed, retry } = e.kind() {
+        let mut done: Vec<String> =
+            run.created.then(|| format!("create release {tag}")).into_iter().collect();
+        done.extend(uploaded.iter().map(|a| format!("upload {}", a.name)));
+        done.extend(inner.iter().cloned());
+        let mut retry = retry.clone();
+        retry.extend(upload_rest(rest.get(1..).unwrap_or_default())?);
+        let what = match so_far {
+            Some(so_far) => format!("{so_far}, and {what}"),
+            None => what.clone(),
+        };
+        return Ok(Error::new(ErrorKind::PartlyDone { what, done, failed: failed.clone(), retry }));
+    }
+    // A 413 on a `--clobber` replace carries its own advice for that file (the quota hint);
+    // re-running it with the rest would only meet the same 413, so the rest starts after it.
+    let (files, which) = if advised {
+        (rest.get(1..).unwrap_or_default(), "the files after it")
+    } else {
+        (rest, "the rest")
+    };
+    let rest_note = upload_rest(files)?.map(|command| format!("upload {which} with `{command}`"));
+    let note = so_far.into_iter().chain(rest_note).collect::<Vec<_>>().join("; ");
+    let hint = match &e.ctx.hint {
+        Some(hint) => format!("{note}\n{hint}"),
+        None => note,
+    };
+    Ok(e.with_hint(hint))
+}
+
+async fn upload_one(
+    cx: &Cx,
+    release: &Release,
+    path: &Path,
+    name: &str,
+    clobber: bool,
+    existing: &[Attachment],
+    run: &[String],
+) -> Result<Attachment> {
+    let olds: Vec<&Attachment> =
+        existing.iter().filter(|a| same_asset_name(&a.name, name)).collect();
+    if olds.is_empty() {
+        return send(cx, release.id, path, name).await;
+    }
+    if !clobber {
+        return Err(asset_taken(name, path));
+    }
+    replace(cx, release, path, name, &olds, existing, run).await
+}
+
+/// `--clobber`: `path` takes the place of `olds` (every asset of that name; Gitea accepts twins)
+/// in the order that never leaves the release without one: the new file is uploaded under a
+/// temporary name, then the old ones are deleted, then the new one is renamed. A failed upload
+/// loses nothing; a failure after it is [`ErrorKind::PartlyDone`], naming the temporary asset
+/// and the commands that finish the job.
+///
+/// A dry run previews all of it: the upload, each delete, and the rename of the asset the upload
+/// would have made.
+async fn replace(
+    cx: &Cx,
+    release: &Release,
+    path: &Path,
+    name: &str,
+    olds: &[&Attachment],
+    existing: &[Attachment],
+    run: &[String],
+) -> Result<Attachment> {
+    let temp = temporary_name(name, existing, run);
+    let tag = release.tag_name.as_str();
+    let (owner, repo) = (cx.owner()?, cx.name()?);
+    // `gea raw` takes the repository as positional words, so only the host is added.
+    let delete_old = |old: &Attachment| {
+        let (release, asset) = (release.id.to_string(), old.id.to_string());
+        let operands = [owner, repo, release.as_str(), asset.as_str()];
+        command_with("raw repo delete-release-attachment", &operands, Some(cx.host()), None)
+    };
+    // `Err` only for a dry run's withheld upload, which goes on to preview the rest.
+    let new = match send(cx, release.id, path, &temp).await {
+        Ok(new) => Ok(new),
+        Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
+        Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded { .. }) => {
+            let delete_by_id = |old: &&Attachment| format!("`{}`", delete_old(old));
+            let file = path.display().to_string();
+            let upload = format!(
+                "`{}`",
+                hint_command(cx, "release upload", &[tag, &file])?.flag_value("--name", name)
+            );
+            let hint = quota_hint(&e, olds, delete_by_id, &upload);
+            return Err(e.with_hint(hint));
+        }
+        Err(e) => return Err(e),
+    };
+    let rename_command =
+        hint_command(cx, "release edit-asset", &[tag, &temp])?.flag_value("--name", name);
+    let mut done = vec![format!("upload {} as {temp}", path.display())];
+    for (i, old) in olds.iter().enumerate() {
+        let deleted = cx
+            .api
+            .repo()
+            .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), old.id.get())
+            .await;
+        match deleted {
+            Ok(()) => done.push(format!("delete the old {} (asset {})", old.name, old.id)),
+            Err(e) if gitea_core::dry_run::withheld(&e) => {}
+            Err(e) => {
+                return Err(Error::new(ErrorKind::PartlyDone {
+                    what: format!("{} was uploaded as {temp}", path.display()),
+                    done,
+                    failed: vec![(
+                        format!("delete the old {} (asset {})", old.name, old.id),
+                        StepFailure::from(&e),
+                    )],
+                    // Every old asset not yet deleted, by id: twins share a name, and a name
+                    // would find only one of them.
+                    retry: olds[i..]
+                        .iter()
+                        .map(|left| delete_old(left).into())
+                        .chain([rename_command.into()])
+                        .collect(),
+                }));
+            }
+        }
+    }
+    let new = match new {
+        Ok(new) => new,
+        Err(withheld) => {
+            // The asset the withheld upload would have made has no id yet: its rename is previewed
+            // by hand, so the report shows every write the real run makes.
+            let body = WithheldBody::Json(serde_json::json!({ "name": name }));
+            support::preview_write(
+                &cx.api,
+                Method::PATCH,
+                &format!(
+                    "/repos/{}/{}/releases/{}/assets/<new asset>",
+                    encode::seg(cx.owner()?)?,
+                    encode::seg(cx.name()?)?,
+                    release.id
+                ),
+                body,
+            );
+            return Err(withheld);
+        }
+    };
+    let body = gitea_model::EditAttachmentOptions { name: Some(name.to_owned()) };
+    cx.api
+        .repo()
+        .edit_release_attachment(cx.owner()?, cx.name()?, release.id.get(), new.id.get(), &body)
+        .await
+        .map_err(|e| {
+            if gitea_core::dry_run::withheld(&e) {
+                return e;
+            }
+            Error::new(ErrorKind::PartlyDone {
+                what: format!("{} was uploaded as {temp}", path.display()),
+                done,
+                failed: vec![(format!("rename {temp} to {name}"), StepFailure::from(&e))],
+                retry: vec![rename_command.into()],
+            })
+        })
+}
+
+/// `gea <words> <operands> --host <saved> -R owner/name`: a command a hint or a retry suggests
+/// for this repository, with `operands` (data the user or the server named) quoted.
+fn hint_command(cx: &Cx, words: &str, operands: &[&str]) -> Result<Command> {
+    Ok(command_with(words, operands, Some(cx.host()), Some(cx.repo()?)))
+}
+
+/// What a 413 on `--clobber`'s first upload means for the old asset: unchanged, always. Only
+/// when the server names a quota (both files must fit at once) does it say how to replace the
+/// asset anyway, deleting `olds` by id (twins share a name) and then running `upload`: a 413 that
+/// is a size limit would refuse the new file again, after the old one was gone.
+fn quota_hint(
+    e: &Error,
+    olds: &[&Attachment],
+    delete_by_id: impl Fn(&&Attachment) -> String,
+    upload: &str,
+) -> String {
+    let ErrorKind::QuotaExceeded { server_message, .. } = e.kind() else { return String::new() };
+    if !server_message.to_lowercase().contains("quota") {
+        return "the old asset is unchanged: --clobber uploads the new file before deleting the \
+                old one. The server did not say a quota refused it, so the file may instead be \
+                over a size limit (the instance's attachment limit, or a proxy's), which \
+                deleting the old one would not change"
+            .to_owned();
+    }
+    format!(
+        "the old asset is unchanged: --clobber uploads the new file before deleting the old one, \
+         so both must fit the quota at once. To replace it anyway, losing the old one if the \
+         upload then fails, delete it with {} and then upload with {upload}",
+        olds.iter().map(delete_by_id).collect::<Vec<_>>().join(" and ")
+    )
+}
+
+/// A name for the new asset while the old one of `name` still exists: `gea-replacing-<name>`,
+/// numbered when even that is taken on the release or by a file of this run (`run`).
+///
+/// A prefix, never a suffix: Gitea checks an upload's extension against the instance's allowed
+/// attachment types, and `name.gea-replacing` would be refused where `name` is allowed.
+fn temporary_name(name: &str, existing: &[Attachment], run: &[String]) -> String {
+    let taken = |candidate: &str| {
+        existing.iter().any(|a| same_asset_name(&a.name, candidate))
+            || run.iter().any(|other| same_asset_name(other, candidate))
+    };
+    let first = format!("gea-replacing-{name}");
+    (1..)
+        .map(|n| if n == 1 { first.clone() } else { format!("gea-replacing-{n}-{name}") })
+        .find(|candidate| !taken(candidate))
+        .unwrap_or(first)
+}
+
+/// Upload `path` as `name` to `release`, streaming it from disk, with a progress bar on a
+/// terminal.
 ///
 /// **Errors are returned untouched.** A 413 here is `ErrorKind::QuotaExceeded`, which the
 /// renderer turns into a message naming the quota and what to delete; replacing it with
 /// "could not upload asset.tar.gz" would discard the only useful part.
-async fn upload_one(
-    cx: &Cx,
-    release: ReleaseId,
-    path: &Path,
-    rename: Option<&str>,
-    clobber: bool,
-    existing: &[Attachment],
-) -> Result<Attachment> {
-    let name = match rename {
-        Some(n) => n.to_owned(),
-        None => path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| {
-            support::usage(format!("{} has no file name to use as the asset name", path.display()))
-        })?,
-    };
-
-    if let Some(old) = existing.iter().find(|a| a.name == name) {
-        if !clobber {
-            // `Usage`, not `ErrorKind::Conflict`: nothing has been sent, so a headline saying
-            // the *server* refused a conflict would point at the wrong place.
-            return Err(support::usage(format!(
-                "an asset called {name:?} is already attached to this release (uploading {}); \
-                 pass --clobber to replace it",
-                path.display()
-            )));
-        }
-        // Deleted first: Gitea happily accepts two assets with the same name, and a release
-        // with two `gea-x86_64.tar.gz` files is worse than a failed upload.
-        cx.api
-            .repo()
-            .delete_release_attachment(cx.owner()?, cx.name()?, release.get(), old.id.get())
-            .await?;
-    }
-
-    let bar =
-        ProgressBar::for_upload(&cx.term, &name, std::fs::metadata(path).ok().map(|m| m.len()));
-    let progress = bar.hook();
-    let part = Part::file("attachment", path.to_path_buf()).with_filename(name.clone());
-    let query = gitea_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(&name);
-
-    let result = cx
-        .api
-        .repo()
-        .create_release_attachment(
-            cx.owner()?,
-            cx.name()?,
-            release.get(),
-            Some(part),
-            &query,
-            progress,
-        )
-        .await;
-    bar.finish();
-    result
-}
-
-/// An `indicatif` bar on a terminal, and nothing at all otherwise.
-///
-/// A progress bar drawn into a pipe becomes thousands of carriage-return-separated lines in a CI
-/// log, so this is a no-op unless stdout is a terminal. It also draws to **stderr**, so
-/// `gea release upload … --json` stays parseable while the bar is running.
-struct ProgressBar(Option<indicatif::ProgressBar>);
-
-impl ProgressBar {
-    fn for_upload(term: &Term, name: &str, total: Option<u64>) -> Self {
-        if !term.tty {
-            return Self(None);
-        }
-        let bar = match total {
-            Some(n) => indicatif::ProgressBar::new(n),
-            // An unknown length (a stream) gets a spinner rather than a bar that never fills.
-            None => indicatif::ProgressBar::new_spinner(),
-        };
-        bar.set_style(
-            indicatif::ProgressStyle::with_template(
-                "{msg} {bar:30} {bytes}/{total_bytes} {bytes_per_sec}",
-            )
-            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
-        );
-        bar.set_message(name.to_owned());
-        Self(Some(bar))
-    }
-
-    /// A [`Progress`] that drives the bar. Safe to hand to the client either way: with no bar
-    /// the callback is absent and the client's counter is the only cost.
-    fn hook(&self) -> Progress {
-        match &self.0 {
-            None => Progress::new(),
-            Some(bar) => {
-                let bar = bar.clone();
-                Progress::new().with_callback(move |sent, total| {
-                    if let Some(t) = total {
-                        bar.set_length(t);
-                    }
-                    bar.set_position(sent);
-                })
-            }
-        }
-    }
-
-    fn set(&self, sent: u64, total: Option<u64>) {
-        if let Some(bar) = &self.0 {
-            if let Some(t) = total {
-                bar.set_length(t);
-            }
-            bar.set_position(sent);
-        }
-    }
-
-    fn finish(&self) {
-        if let Some(bar) = &self.0 {
-            bar.finish_and_clear();
-        }
-    }
+async fn send(cx: &Cx, release: ReleaseId, path: &Path, name: &str) -> Result<Attachment> {
+    let query = gitea_client::query::RepoCreateReleaseAttachmentQuery::default().with_name(name);
+    let (owner, repo) = (cx.owner()?, cx.name()?);
+    transfer::upload(&cx.term, path, name, |part, progress| async move {
+        let ops = cx.api.repo();
+        ops.create_release_attachment(owner, repo, release.get(), Some(part), &query, progress)
+            .await
+    })
+    .await
 }
 
 // ------------------------------------------------------------------------------ download
@@ -797,64 +1418,36 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
         return download_archive(cx, globals, a, format).await;
     }
 
-    let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    let wanted: Vec<&Attachment> = if a.pattern.is_empty() {
-        release.assets.iter().collect()
-    } else {
-        release
-            .assets
-            .iter()
-            .filter(|asset| a.pattern.iter().any(|p| glob_match(p, &asset.name)))
-            .collect()
-    };
-
+    let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
+    let collection = assets_route(cx.repo()?, &release);
+    let assets = Holder { noun: ASSET, name: &release.tag_name, collection: &collection };
+    let wanted = transfer::select(&assets, &release.assets, &a.pattern)?;
     if wanted.is_empty() {
-        // Not an error when the release simply has no assets; a pattern that matched nothing is
-        // a mistake worth reporting, because the exit code is what a script checks.
-        if a.pattern.is_empty() {
-            support::note(&cx.term, &format!("{} has no assets", release.tag_name));
-            return Ok(());
-        }
-        let mut names: Vec<&str> = release.assets.iter().map(|x| x.name.as_str()).collect();
-        names.sort_unstable();
-        return Err(support::usage(format!(
-            "no asset of {} matches {}; it has: {}",
-            release.tag_name,
-            a.pattern.join(", "),
-            if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-        )));
+        // Not an error when the release simply has no assets; a pattern that matched nothing
+        // already was one, inside `select`.
+        support::note(&cx.term, &format!("{} has no assets", release.tag_name));
+        return Ok(());
     }
-    if a.output.is_some() && wanted.len() > 1 {
-        return Err(support::usage(format!(
-            "-O writes one file, and {} assets matched; use -D/--dir, or narrow -p/--pattern",
-            wanted.len()
-        )));
-    }
+    a.save.check_count(&assets, wanted.len())?;
 
+    // Every destination is checked before the first is written, so a refusal of one already on
+    // disk (exit 2) means nothing was written.
+    let mut todo = Vec::with_capacity(wanted.len());
     for asset in wanted {
-        let dest = destination(a, &asset.name)?;
-        if let Some(path) = existing_path(&dest) {
-            if a.skip_existing {
-                support::note(&cx.term, &format!("{} exists; skipping", path.display()));
-                continue;
-            }
-            if !a.clobber {
-                return Err(support::usage(format!(
-                    "{} already exists; pass --clobber to overwrite it or --skip-existing to \
-                     leave it alone",
-                    path.display()
-                )));
-            }
+        let dest = a.save.destination(&asset.name)?;
+        if a.save.proceed(&cx.term, &dest)? {
+            todo.push((asset, dest));
         }
-        stream_to(
-            cx,
-            &asset.browser_download_url,
-            &dest,
-            &asset.name,
-            Some(asset.size as u64),
-            globals,
-        )
-        .await?;
+    }
+    for (asset, dest) in todo {
+        let url = &asset.browser_download_url;
+        let mut sink = transfer::Sink {
+            debug: cx.is_debug(),
+            emit: &mut cx.emit,
+            term: &cx.term,
+            force: globals.force,
+        };
+        sink.fetch(&cx.api, url, &dest, &asset.name, Some(asset.size as u64)).await?;
     }
     Ok(())
 }
@@ -867,185 +1460,25 @@ async fn download_archive(
 ) -> Result<()> {
     // `{tag}.zip` / `{tag}.tar.gz` — the format is part of the path, and this is one of the few
     // API routes that answers with bytes rather than JSON.
-    let name = format!("{}.{}", a.target.tag, format.suffix());
-    let dest = destination(a, &name)?;
-    if let Some(path) = existing_path(&dest) {
-        if a.skip_existing {
-            support::note(&cx.term, &format!("{} exists; skipping", path.display()));
-            return Ok(());
-        }
-        if !a.clobber {
-            return Err(support::usage(format!(
-                "{} already exists; pass --clobber to overwrite it",
-                path.display()
-            )));
-        }
+    let tag = match &a.target.tag {
+        Some(tag) => tag.clone(),
+        None => shared::release_for(cx, None).await?.tag_name,
+    };
+    let name = format!("{tag}.{}", format.suffix());
+    let dest = a.save.destination(&name)?;
+    if !a.save.proceed(&cx.term, &dest)? {
+        return Ok(());
     }
-
     let (mime, mut body) =
         cx.api.repo().get_archive(cx.owner()?, cx.name()?, &name, &Default::default()).await?;
-    let bar = ProgressBar::for_upload(&cx.term, &name, None);
-    let written = write_stream(mime.as_str(), &mut body, &dest, cx, globals, &bar).await?;
-    bar.finish();
-    report_written(cx, &dest, &name, written)
-}
-
-/// Where one asset goes: `-O` wins, then `-D`, then the working directory.
-fn destination(a: &DownloadArgs, name: &str) -> Result<Dest> {
-    if let Some(out) = &a.output {
-        return Ok(if out == "-" { Dest::Stdout } else { Dest::File(PathBuf::from(out)) });
-    }
-    let dir = a.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    // Created up front so that a whole multi-asset download does not fail on the second file.
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| support::usage(format!("-D/--dir {}: {e}", dir.display())))?;
-    // The server chose the name, so it must not be able to choose the *directory*: an asset
-    // called `../../.ssh/authorized_keys` would otherwise escape `-D`.
-    let base = Path::new(name).file_name().ok_or_else(|| {
-        support::usage(format!("the asset name {name:?} is not a usable file name"))
-    })?;
-    Ok(Dest::File(dir.join(base)))
-}
-
-fn existing_path(dest: &Dest) -> Option<PathBuf> {
-    match dest {
-        Dest::File(p) if p.exists() => Some(p.clone()),
-        _ => None,
-    }
-}
-
-async fn stream_to(
-    cx: &mut Cx,
-    url: &str,
-    dest: &Dest,
-    name: &str,
-    size: Option<u64>,
-    globals: &GlobalOpts,
-) -> Result<()> {
-    let (mime, mut body) = web_get(cx, url).await?;
-    let bar = ProgressBar::for_upload(&cx.term, name, size);
-    let written = write_stream(&mime, &mut body, dest, cx, globals, &bar).await?;
-    bar.finish();
-    report_written(cx, dest, name, written)
-}
-
-/// Copy a byte stream to its destination, refusing to put binary on a terminal.
-///
-/// The guard runs **before the first byte is written**: a few kilobytes of a tarball interpreted
-/// as terminal input can leave a session needing `reset`. `--force` overrides it, and a pipe or a
-/// file never triggers it.
-async fn write_stream(
-    mime: &str,
-    body: &mut gitea_core::http::ByteStream,
-    dest: &Dest,
-    cx: &Cx,
-    globals: &GlobalOpts,
-    bar: &ProgressBar,
-) -> Result<u64> {
-    output::guard_binary(mime, &cx.term, dest, globals.force)?;
-    let mut sink = output::open_dest(dest)?;
-    let mut total = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        total += chunk.len() as u64;
-        sink.write_all(&chunk)?;
-        bar.set(total, None);
-    }
-    sink.flush()?;
-    Ok(total)
-}
-
-fn report_written(cx: &mut Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
-    match dest {
-        // Nothing on stdout: the bytes *are* the output, and a "wrote N bytes" line would be
-        // appended to the file the user is piping into.
-        Dest::Stdout => {
-            support::note(
-                &cx.term,
-                &format!("wrote {} of {name} to stdout", human_size(bytes as i64)),
-            );
-            Ok(())
-        }
-        // Under machine output there is no document to give, so nothing at all.
-        Dest::File(_) if cx.emit.machine() => Ok(()),
-        Dest::File(path) => {
-            cx.emit.text(&format!("Downloaded {} ({})\n", path.display(), human_size(bytes as i64)))
-        }
-    }
-}
-
-/// GET an absolute URL under the instance's **web** root rather than its API root.
-///
-/// Release assets have no API route that returns bytes — `GET /releases/{id}/assets/{id}` answers
-/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`, through
-/// [`Client::web_bytes`](gitea_core::http::Client::web_bytes): the same credentials, retry policy
-/// and error classification as every other request.
-///
-/// A URL that is not under the web root is refused rather than followed (see
-/// [`gitea_core::http::confine()`]). Gitea supports *external* attachments whose URL points
-/// anywhere, and following one would make the server able to aim an authenticated client at a
-/// host of its choosing.
-async fn web_get(cx: &Cx, url: &str) -> Result<(String, gitea_core::http::ByteStream)> {
-    cx.trace(&format!("GET {}", gitea_core::http::redact::url(url)));
-    let (mime, body) = cx.api.client().web_bytes(url).await?;
-    Ok((mime.as_str().to_owned(), body))
-}
-
-// ------------------------------------------------------------------------------- helpers
-
-fn check_readable(path: &Path) -> Result<()> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| support::usage(format!("cannot attach {}: {e}", path.display())))?;
-    if meta.is_dir() {
-        return Err(support::usage(format!(
-            "{} is a directory; name the files instead (a shell glob such as ./dist/* expands to \
-             them)",
-            path.display()
-        )));
-    }
+    let mut sink = transfer::Sink {
+        debug: cx.is_debug(),
+        emit: &mut cx.emit,
+        term: &cx.term,
+        force: globals.force,
+    };
+    sink.save(mime.as_str(), &mut body, &dest, &name, None).await?;
     Ok(())
-}
-
-/// `*` and `?` globbing on a single asset name.
-///
-/// Hand-written because `-p '*.tar.gz'` is the whole use case and a glob crate would be a new
-/// dependency for eleven lines. There is no `/` to be special about: an asset name is one
-/// segment, so `*` may match anything including dots.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    // Classic two-pointer wildcard match: `star`/`mark` remember where to resume after a `*`,
-    // which keeps it linear instead of exponential on patterns like `*a*a*a*`.
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ni;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
-}
-
-/// `1.4 MiB`. Binary units, because that is what every other tool prints for a file size.
-fn human_size(bytes: i64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes.max(0) as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{} B", bytes.max(0)) } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 #[cfg(test)]
@@ -1104,9 +1537,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
-            .await
-            .unwrap();
+        view(
+            &mut cx,
+            &ViewArgs { target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) }, web: false },
+        )
+        .await
+        .unwrap();
         insta::assert_snapshot!("view_human", text(&buf));
     }
 
@@ -1132,7 +1568,7 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::tty(80));
-        let args = ListArgs { limit: None, draft: None, prerelease: None };
+        let args = ListArgs { limit: None, draft: None, prerelease: None, order: None };
         list(&mut cx, &globals, &args).await.unwrap();
         insta::assert_snapshot!("list_human", text(&buf));
     }
@@ -1154,9 +1590,12 @@ mod tests {
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
-        let e = view(&mut cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
-            .await
-            .unwrap_err();
+        let e = view(
+            &mut cx,
+            &ViewArgs { target: MaybeTagArgs { tag: Some("v9".to_owned()) }, web: false },
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.exit_code(), 5);
         let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
@@ -1201,9 +1640,12 @@ mod tests {
             ..GlobalOpts::default()
         };
         let mut cx = cx(fake, &buf, &globals, Term::piped());
-        view(&mut cx, &ViewArgs { target: TagArgs { tag: "v1.0.0".to_owned() }, web: false })
-            .await
-            .unwrap();
+        view(
+            &mut cx,
+            &ViewArgs { target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) }, web: false },
+        )
+        .await
+        .unwrap();
         insta::assert_snapshot!("view_json", text(&buf));
     }
 
@@ -1225,6 +1667,8 @@ mod tests {
             title: None,
             notes: Some("new notes".to_owned()),
             notes_file: None,
+            editor: false,
+            commitish: None,
             draft: None,
             prerelease: None,
             new_tag: None,
@@ -1262,6 +1706,560 @@ mod tests {
         );
     }
 
+    /// `upload checksums.txt --clobber` over an existing `checksums.txt`, against `fake`.
+    async fn clobber_checksums(fake: Arc<FakeTransport>) -> Result<()> {
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checksums.txt");
+        std::fs::write(&path, b"deadbeef").unwrap();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: Vec::from([path]),
+            clobber: true,
+            name: None,
+        };
+        upload(&mut cx, &args).await
+    }
+
+    const ASSETS: &str = "/api/v1/repos/perf3ct/gea/releases/3/assets";
+
+    /// Bug this prevents: `--clobber` deleting the old asset before uploading the new one, so a
+    /// failed upload (a 413, a dropped connection) left the release with neither. The new one is
+    /// uploaded under a temporary name first, then the old one deleted, then the new one renamed.
+    #[tokio::test]
+    async fn clobber_uploads_first_then_deletes_then_renames() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("POST"),
+                    ASSETS,
+                    Canned::json(
+                        201,
+                        r#"{"id": 20, "name": "gea-replacing-checksums.txt", "size": 8}"#,
+                    ),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/20",
+                    Canned::json(200, r#"{"id": 20, "name": "checksums.txt", "size": 8}"#),
+                ),
+        );
+        clobber_checksums(fake.clone()).await.unwrap();
+        let writes: Vec<String> = fake
+            .calls()
+            .iter()
+            .filter(|c| c.method.as_str() != "GET")
+            .map(|c| format!("{} {}", c.method, c.path))
+            .collect();
+        assert_eq!(
+            writes,
+            [format!("POST {ASSETS}"), format!("DELETE {ASSETS}/12"), format!("PATCH {ASSETS}/20"),]
+        );
+        let post = &fake.calls_to(&method!("POST"), ASSETS)[0];
+        assert_eq!(post.query_param("name"), Some("gea-replacing-checksums.txt"));
+        let patch = fake.calls_to(&method!("PATCH"), &format!("{ASSETS}/20"));
+        assert_eq!(patch[0].body_str(), r#"{"name":"checksums.txt"}"#);
+    }
+
+    /// Bug this prevents: the temporary name changing the file's extension, which an instance
+    /// limiting release attachment types refuses, so `--clobber` could never succeed there; and
+    /// a temporary name another file of the same run is about to take.
+    #[test]
+    fn a_temporary_name_keeps_the_extension_and_is_free() {
+        assert_eq!(temporary_name("gea.tar.gz", &[], &[]), "gea-replacing-gea.tar.gz");
+        let taken = [attachment_named("gea-replacing-a.tgz")];
+        assert_eq!(temporary_name("a.tgz", &taken, &[]), "gea-replacing-2-a.tgz");
+        let run = ["gea-replacing-a.tgz".to_owned()];
+        assert_eq!(temporary_name("a.tgz", &[], &run), "gea-replacing-2-a.tgz");
+    }
+
+    fn attachment_named(name: &str) -> Attachment {
+        serde_json::from_value(serde_json::json!({"id": 1, "name": name})).unwrap()
+    }
+
+    /// A quota too small for both files at once: the old asset is kept, and the error says why
+    /// and how to replace it anyway.
+    #[tokio::test]
+    async fn a_clobber_over_quota_keeps_the_old_asset_and_says_how_to_replace_it() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::json(413, r#"{"message":"quota exceeded"}"#),
+        ));
+        let e = clobber_checksums(fake).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("both must fit"), "{hint}");
+        // By id (twins share a name), then the upload under the asset's own name.
+        assert!(
+            hint.contains(
+                "`gea raw repo delete-release-attachment perf3ct gea 3 12 --host git.example.org`"
+            ),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("--host git.example.org -R perf3ct/gea --name checksums.txt`"),
+            "{hint}"
+        );
+    }
+
+    /// Bug this prevents: `upload v1 a b --clobber` stopping on the quota at `a`, the first
+    /// file, with only `a`'s advice, so `b` was never named. The hint gives the command for the
+    /// files after it, which leaves `a` to its own advice.
+    #[tokio::test]
+    async fn a_quota_stop_on_the_first_replace_names_the_files_after_it() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::json(413, r#"{"message":"quota exceeded"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["checksums.txt", "b.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(
+            hint.starts_with("upload the files after it with `gea release upload v1.0.0 ")
+                && hint.contains("b.bin --host git.example.org -R perf3ct/gea --clobber`"),
+            "{hint}"
+        );
+        assert!(hint.contains("both must fit"), "the file's own quota advice stays: {hint}");
+    }
+
+    /// Bug this prevents: a `--clobber` run stopping on a 413 at a file that replaced nothing
+    /// leaving that file out of the command for the rest, as if a replace's own advice covered
+    /// it. Only a replace's file is skipped; a new file is in the retry.
+    #[tokio::test]
+    async fn a_quota_stop_on_a_new_file_in_a_clobber_run_retries_that_file() {
+        let fake = Arc::new(by_tag().on_sequence(
+            method!("POST"),
+            ASSETS,
+            Vec::from([
+                Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                Canned::json(413, r#"{"message":"quota exceeded"}"#),
+            ]),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        let retry = hint.split('`').nth(1).unwrap_or_default();
+        assert!(hint.contains("upload the rest with `"), "{hint}");
+        assert!(retry.contains("b.bin") && retry.contains("c.bin"), "{hint}");
+        assert!(!retry.contains("a.bin"), "{hint}");
+    }
+
+    /// Bug this prevents: a 413 that is a size limit (a proxy's, or Gitea's attachment size)
+    /// advised deleting the old asset first, after which the new file still could not upload and
+    /// the asset was lost. Without the server naming a quota, nothing is advised to delete.
+    #[tokio::test]
+    async fn a_413_that_names_no_quota_advises_no_delete() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::new(413).with_header("content-type", "text/html").with_body("Too Large"),
+        ));
+        let e = clobber_checksums(fake).await.unwrap_err();
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("is unchanged"), "{hint}");
+        assert!(!hint.contains("delete"), "{hint}");
+    }
+
+    /// Bug this prevents: `upload v1 a b c` failing at `b` with only `b`'s error, so nobody was
+    /// told `a` went up and `c` never did.
+    #[tokio::test]
+    async fn a_failure_partway_through_several_uploads_says_what_went_up() {
+        let fake = Arc::new(by_tag().on_sequence(
+            method!("POST"),
+            ASSETS,
+            Vec::from([
+                Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                Canned::json(500, r#"{"message":"boom"}"#),
+            ]),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        // The upload's own error, kind and all (a 413 keeps its server message and remedy),
+        // with what went up and the command for the rest as its hint.
+        assert!(!matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.starts_with("1 asset (a.bin) was uploaded"), "{hint}");
+        let retry = hint.split('`').nth(1).unwrap_or_default();
+        assert!(retry.contains("b.bin") && retry.contains("c.bin"), "{hint}");
+        assert!(!retry.contains("a.bin"), "{hint}");
+        assert!(retry.starts_with("gea release upload v1.0.0 "), "{hint}");
+        assert!(retry.ends_with(" --host git.example.org -R perf3ct/gea"), "{hint}");
+    }
+
+    /// Bug this prevents: the first file's `--clobber` replace stopping after its upload
+    /// returning only its own steps, so the files after it were never uploaded nor mentioned.
+    #[tokio::test]
+    async fn a_first_replace_stopping_partway_still_names_the_files_after_it() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("POST"),
+                    ASSETS,
+                    Canned::json(201, r#"{"id": 31, "name": "gea-replacing-checksums.txt"}"#),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/31",
+                    Canned::json(500, r#"{"message":"boom"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["checksums.txt", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::PartlyDone { what, retry, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert!(what.contains("gea-replacing-checksums.txt"), "{what}");
+        assert_eq!(retry.len(), 2, "{retry:?}");
+        assert!(retry[1].to_string().contains("c.bin"), "{retry:?}");
+    }
+
+    /// Bug this prevents: a `--clobber` run stopping partway advising a retry without
+    /// `--clobber` (refused at once), and losing the commands that finish a replace that itself
+    /// stopped partway (the temporary asset's rename).
+    #[tokio::test]
+    async fn a_clobber_run_stopping_partway_keeps_clobber_and_the_replace_steps() {
+        let fake = Arc::new(
+            by_tag()
+                .on_sequence(
+                    method!("POST"),
+                    ASSETS,
+                    Vec::from([
+                        Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                        Canned::json(201, r#"{"id": 31, "name": "gea-replacing-checksums.txt"}"#),
+                    ]),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/31",
+                    Canned::json(500, r#"{"message":"boom"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "checksums.txt", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(failed[0].0, "rename gea-replacing-checksums.txt to checksums.txt");
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert!(
+            retry[0].starts_with("gea release edit-asset v1.0.0 gea-replacing-checksums.txt"),
+            "{retry:?}"
+        );
+        assert_eq!(retry.len(), 2, "{retry:?}");
+        assert!(retry[1].contains("c.bin") && retry[1].ends_with(" --clobber"), "{retry:?}");
+        assert!(!retry[1].contains("checksums.txt"), "{retry:?}");
+    }
+
+    /// Bug this prevents: `create v1 big.tgz` failing on the upload with only the upload's
+    /// error, never saying a published, empty v1 now exists.
+    #[tokio::test]
+    async fn a_failed_upload_after_create_says_the_release_was_created() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("POST"),
+                    "/api/v1/repos/perf3ct/gea/releases",
+                    Canned::json(201, RELEASE),
+                )
+                .on(method!("POST"), ASSETS, Canned::json(500, r#"{"message":"boom"}"#)),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.tgz");
+        std::fs::write(&path, "x").unwrap();
+        let mut args = create_args("v1.0.0");
+        args.assets = vec![path];
+        let e = create(&mut cx, &args).await.unwrap_err();
+        assert!(!matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.starts_with("release v1.0.0 was created"), "{hint}");
+        assert!(hint.contains("`gea release upload v1.0.0 "), "{hint}");
+    }
+
+    /// A quota 413 on a later file's replace: the quota hint covers that file, so the command
+    /// for the rest starts after it rather than meeting the same 413 again.
+    #[tokio::test]
+    async fn a_quota_stop_partway_through_a_clobber_run_leaves_that_file_to_its_hint() {
+        let fake = Arc::new(by_tag().on_sequence(
+            method!("POST"),
+            ASSETS,
+            Vec::from([
+                Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                Canned::json(413, r#"{"message":"quota exceeded"}"#),
+            ]),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "checksums.txt", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        let rest = hint.split("upload the files after it with `").nth(1).unwrap_or_default();
+        let rest = rest.split('`').next().unwrap_or_default();
+        assert!(rest.contains("c.bin") && !rest.contains("checksums.txt"), "{hint}");
+        assert!(hint.contains("both must fit"), "the file's own quota advice stays: {hint}");
+    }
+
+    /// Bug this prevents: a failed delete of one old asset retrying only that one, so a twin
+    /// still clashed with the rename; every old asset left is deleted by id.
+    #[tokio::test]
+    async fn a_failed_delete_while_clobbering_retries_every_old_asset_by_id() {
+        let release = RELEASE.replace(
+            r#"{"id": 12, "name": "checksums.txt""#,
+            r#"{"id": 13, "name": "CHECKSUMS.TXT", "size": 1}, {"id": 12, "name": "checksums.txt""#,
+        );
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    Canned::json(200, release),
+                )
+                .on(
+                    method!("POST"),
+                    ASSETS,
+                    Canned::json(201, r#"{"id": 20, "name": "gea-replacing-checksums.txt"}"#),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/13",
+                    Canned::json(500, r#"{"message":"boom"}"#),
+                ),
+        );
+        let e = clobber_checksums(fake).await.unwrap_err();
+        let ErrorKind::PartlyDone { retry, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            retry,
+            [
+                "gea raw repo delete-release-attachment perf3ct gea 3 13 --host git.example.org",
+                "gea raw repo delete-release-attachment perf3ct gea 3 12 --host git.example.org",
+                "gea release edit-asset v1.0.0 gea-replacing-checksums.txt --host git.example.org \
+                 -R perf3ct/gea --name checksums.txt",
+            ]
+        );
+    }
+
+    /// A failed upload under `--clobber` leaves the old asset in place: nothing was deleted.
+    #[tokio::test]
+    async fn a_failed_clobbering_upload_keeps_the_old_asset() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::json(413, r#"{"message":"quota exceeded"}"#),
+        ));
+        let e = clobber_checksums(fake.clone()).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
+    }
+
+    /// The new asset is up and the old one gone, but the rename failed: a PartlyDone naming the
+    /// temporary asset, with the command that finishes the job on this repository.
+    #[tokio::test]
+    async fn a_failed_rename_after_clobbering_names_the_temporary_asset() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("POST"),
+                    ASSETS,
+                    Canned::json(
+                        201,
+                        r#"{"id": 20, "name": "gea-replacing-checksums.txt", "size": 8}"#,
+                    ),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("PATCH"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/20",
+                    Canned::json(500, r#"{"message":"boom"}"#),
+                ),
+        );
+        let e = clobber_checksums(fake).await.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, retry, .. } = e.kind() else {
+            panic!("expected PartlyDone, got {:?}", e.kind());
+        };
+        assert!(what.contains("gea-replacing-checksums.txt"), "{what}");
+        assert_eq!(failed[0].0, "rename gea-replacing-checksums.txt to checksums.txt");
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            retry,
+            ["gea release edit-asset v1.0.0 gea-replacing-checksums.txt --host git.example.org \
+              -R perf3ct/gea --name checksums.txt"]
+        );
+    }
+
+    /// Bug this prevents: `release create v1 a.tgz --dry-run` previewing the release and none of
+    /// the uploads that would follow it.
+    #[tokio::test]
+    async fn a_dry_run_of_create_previews_every_upload_with_its_size() {
+        use gitea_core::dry_run::{DryRunTransport, Withheld, WithheldBody};
+        let globals = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
+        crate::session::begin(&globals);
+        let log = crate::session::dry_run().unwrap().log();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let buf = Buffer::default();
+        let mut cx = Cx::for_test(
+            gitea_client::Api::new(client),
+            Some(RepoSlug::new("perf3ct", "gea")),
+            Term::piped(),
+            &GlobalOpts::default(),
+            gitea_client::fields::FIELDS_RELEASE,
+            &buf,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tgz");
+        std::fs::write(&path, vec![0u8; 2048]).unwrap();
+        let mut args = create_args("v9.0.0");
+        args.assets = vec![path];
+        let e = create(&mut cx, &args).await.unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e), "{e}");
+        let entries = log.entries();
+        assert_eq!(entries.len(), 2, "the release and its one upload: {entries:?}");
+        let Withheld::Request(upload) = &entries[1] else { panic!("{entries:?}") };
+        assert_eq!(upload.method.as_str(), "POST");
+        assert!(upload.url.ends_with("/releases/<new release>/assets"), "{}", upload.url);
+        let WithheldBody::Described(text) = &upload.body else { panic!("{:?}", upload.body) };
+        assert!(text.starts_with("a.tgz (2.0 KiB)"), "{text}");
+    }
+
+    /// The commands a release error suggests reach this repository wherever they are pasted.
+    #[test]
+    fn suggested_commands_carry_the_host_and_the_repository() {
+        assert_eq!(
+            home().delete_command("v1").to_string(),
+            "gea raw repo delete-tag perf3ct gea v1 --host git.example.org"
+        );
+    }
+
     /// The asset download goes to the **web** root, because no API route serves the bytes.
     #[tokio::test]
     async fn an_asset_is_fetched_from_the_web_root_not_the_api() {
@@ -1275,13 +2273,10 @@ mod tests {
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
             pattern: Vec::from(["checksums*".to_owned()]),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            save: SaveArgs { dir: Some(dir.path().to_path_buf()), ..SaveArgs::default() },
         };
         download(&mut cx, &globals, &args).await.unwrap();
 
@@ -1293,32 +2288,6 @@ mod tests {
         // From the web root, rather than asking the API for bytes it does not serve.
         assert_eq!(get.path, "/perf3ct/gea/releases/download/v1.0.0/checksums.txt", "{}", get.url);
         assert_eq!(std::fs::read(dir.path().join("checksums.txt")).unwrap(), b"deadbeef");
-    }
-
-    /// Bug this prevents: following an *external* attachment URL with the user's token attached.
-    /// Gitea lets a release point an asset at any host, so the URL is server-controlled data.
-    #[tokio::test]
-    async fn an_external_attachment_url_is_refused() {
-        let fake = Arc::new(FakeTransport::new());
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        // The second shares the instance's name as a prefix: a match on text alone took it for
-        // a path on this instance.
-        for url in [
-            "https://evil.example.net/x.tar.gz",
-            "https://git.example.org.evil.example/x.tar.gz",
-            "http://git.example.org/x.tar.gz",
-        ] {
-            // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
-            let e = match web_get(&cx, url).await {
-                Err(e) => e,
-                Ok(_) => panic!("an off-instance URL must be refused: {url}"),
-            };
-            assert_eq!(e.exit_code(), 2);
-            assert!(e.to_string().contains("is outside https://git.example.org"), "{e}");
-        }
-        assert_eq!(fake.call_count(), 0, "not one byte is sent anywhere");
     }
 
     /// Bug this prevents: wrapping an upload failure in a local message. Gitea answers 413
@@ -1360,13 +2329,10 @@ mod tests {
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
             pattern: Vec::from(["*.deb".to_owned()]),
             archive: None,
-            dir: None,
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            save: SaveArgs::default(),
         };
         let e = download(&mut cx, &globals, &args).await.unwrap_err();
         assert!(e.to_string().contains("checksums.txt"), "{e}");
@@ -1388,13 +2354,14 @@ mod tests {
             std::fs::write(dir.path().join(name), "OLD CONTENTS").unwrap();
         }
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
             pattern: Vec::new(),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: true,
-            skip_existing: false,
+            save: SaveArgs {
+                dir: Some(dir.path().to_path_buf()),
+                clobber: true,
+                ..SaveArgs::default()
+            },
         };
         download(&mut cx, &globals, &args).await.unwrap();
         for name in ["gea-x86_64.tar.gz", "checksums.txt"] {
@@ -1403,55 +2370,876 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: a server-chosen asset name escaping `-D/--dir`. `browser_download_url`
-    /// and the name beside it are both server data.
-    #[test]
-    fn an_asset_name_cannot_escape_the_download_directory() {
+    fn create_args(tag: &str) -> CreateArgs {
+        CreateArgs {
+            tag: tag.to_owned(),
+            assets: Vec::new(),
+            title: None,
+            notes: Some(String::new()),
+            notes_file: None,
+            editor: false,
+            generate_notes: false,
+            draft: false,
+            prerelease: false,
+            target: None,
+            verify_tag: false,
+        }
+    }
+
+    /// Bug this prevents: `-D new-dir` created before anything was known to be written, so a
+    /// download that failed (a 404 for the asset) left an empty directory behind.
+    #[tokio::test]
+    async fn a_failed_download_creates_no_directory() {
+        let fake = Arc::new(by_tag().fallback(Canned::json(404, r#"{"message":"Not Found"}"#)));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
         let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dl");
         let args = DownloadArgs {
-            target: TagArgs { tag: "v1".to_owned() },
-            pattern: Vec::new(),
+            target: MaybeTagArgs { tag: Some("v1.0.0".to_owned()) },
+            pattern: Vec::from(["checksums*".to_owned()]),
             archive: None,
-            dir: Some(dir.path().to_path_buf()),
-            output: None,
-            clobber: false,
-            skip_existing: false,
+            save: SaveArgs { dir: Some(target.clone()), ..SaveArgs::default() },
         };
-        let dest = destination(&args, "../../etc/passwd").unwrap();
-        assert_eq!(dest, Dest::File(dir.path().join("passwd")));
+        download(&mut cx, &globals, &args).await.unwrap_err();
+        assert!(!target.exists(), "-D was created for a download that wrote nothing");
     }
 
-    #[test]
-    fn dash_means_stdout() {
-        let args = DownloadArgs {
-            target: TagArgs { tag: "v1".to_owned() },
-            pattern: Vec::new(),
-            archive: None,
-            dir: None,
-            output: Some("-".to_owned()),
-            clobber: false,
-            skip_existing: false,
+    fn edit_args(tag: &str) -> EditArgs {
+        EditArgs {
+            target: TagArgs { tag: tag.to_owned() },
+            title: None,
+            notes: None,
+            notes_file: None,
+            editor: false,
+            commitish: None,
+            draft: None,
+            prerelease: None,
+            new_tag: None,
+        }
+    }
+
+    const V2: &str = r#"{"id": 4, "tag_name": "v2.0.0", "name": "Second", "draft": false,
+        "prerelease": false, "body": "", "html_url": "https://git.example.org/perf3ct/gea/releases/tag/v2.0.0",
+        "assets": []}"#;
+
+    /// Bug this prevents: deleting the first release and then stopping on a typo in the second,
+    /// leaving the user to work out which half happened.
+    #[tokio::test]
+    async fn delete_checks_every_tag_before_deleting_any() {
+        let fake = Arc::new(by_tag().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/releases/tags/v9",
+            Canned::json(404, r#"{"message":"Not Found"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned(), "v9".to_owned()]),
+            cleanup_tag: false,
+            yes: YesArg { yes: true },
         };
-        assert_eq!(destination(&args, "x.tgz").unwrap(), Dest::Stdout);
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::TargetsFailed { failed, .. } = e.kind() else {
+            panic!("expected TargetsFailed, got {:?}", e.kind());
+        };
+        assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["v9"]);
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
     }
 
-    #[test]
-    fn globs_match_the_way_a_shell_would() {
-        assert!(glob_match("*.tar.gz", "gea-x86_64.tar.gz"));
-        assert!(glob_match("gea-*", "gea-x86_64.tar.gz"));
-        assert!(glob_match("*", "anything"));
-        assert!(glob_match("checksums.???", "checksums.txt"));
-        assert!(!glob_match("*.deb", "gea.tar.gz"));
-        // The pathological pattern that makes a naive recursive matcher hang.
-        assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
+    /// Several targets under `--json` are one array, not two documents in a row.
+    #[tokio::test]
+    async fn several_targets_print_one_json_array() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
+                    Canned::json(200, V2),
+                )
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/4", Canned::new(204)),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned(), "v2.0.0".to_owned()]),
+            cleanup_tag: false,
+            yes: YesArg { yes: true },
+        };
+        delete(&mut cx, &args).await.unwrap();
+        assert_eq!(text(&buf), "[{\"tag_name\":\"v1.0.0\"},{\"tag_name\":\"v2.0.0\"}]\n");
     }
 
+    /// A failed `--cleanup-tag` is that release's failure, and says how to finish the job.
+    #[tokio::test]
+    async fn a_tag_left_behind_keeps_the_release_done_and_warns() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
+                    Canned::json(200, V2),
+                )
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/4", Canned::new(204))
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/tags/v2.0.0", Canned::new(204))
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/tags/v1.0.0",
+                    Canned::json(403, r#"{"message":"protected tag"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned(), "v2.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "the tag was asked for too, so a script must notice");
+        let ErrorKind::PartlyDone { what, done, failed, retry } = e.kind() else {
+            panic!("expected PartlyDone, got {:?}", e.kind());
+        };
+        assert_eq!(what, "2 releases were deleted");
+        assert_eq!(done.len(), 3, "two releases and v2.0.0's tag: {done:?}");
+        assert_eq!(failed[0].0, "delete git tag v1.0.0");
+        let retry: Vec<String> = retry.iter().map(ToString::to_string).collect();
+        assert_eq!(retry, ["gea raw repo delete-tag perf3ct gea v1.0.0 --host git.example.org"]);
+        // Both releases are gone, so both are in the document.
+        assert_eq!(text(&buf), "[{\"tag_name\":\"v1.0.0\"},{\"tag_name\":\"v2.0.0\"}]\n");
+        let warning = home().warning(
+            &Error::new(ErrorKind::Forbidden { server_message: "protected tag".into() }),
+            "v1.0.0",
+        );
+        assert!(
+            warning.contains("gea raw repo delete-tag perf3ct gea v1.0.0 --host git.example.org"),
+            "{warning}"
+        );
+    }
+
+    /// `delete v1.0.0 --cleanup-tag` of a draft whose tag GET answers `tag`, run through `fake`
+    /// (a dry run when `dry`); the transport and the release's output.
+    async fn delete_a_draft(tag: Canned, dry: bool) -> (Result<()>, String, Vec<String>) {
+        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
+        let release = RELEASE.replace("\"draft\": false", "\"draft\": true");
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    Canned::json(200, release),
+                )
+                .on(method!("GET"), "/api/v1/repos/perf3ct/gea/tags/v1.0.0", tag)
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/tags/v1.0.0", Canned::new(204)),
+        );
+        let log = DryRunLog::new();
+        let transport: Arc<dyn gitea_core::http::transport::Transport> = if dry {
+            Arc::new(DryRunTransport::new(fake.clone(), log.clone()))
+        } else {
+            fake.clone()
+        };
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(transport)
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = Cx::for_test(
+            gitea_client::Api::new(client),
+            Some(RepoSlug::new("perf3ct", "gea")),
+            Term::piped(),
+            &globals,
+            gitea_client::fields::FIELDS_RELEASE,
+            &buf,
+        );
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let result = delete(&mut cx, &args).await;
+        let sent: Vec<String> = if dry {
+            log.entries().iter().map(|e| format!("{e:?}")).collect()
+        } else {
+            fake.calls()
+                .iter()
+                .filter(|c| c.method.as_str() == "DELETE")
+                .map(|c| c.url.to_string())
+                .collect()
+        };
+        (result, text(&buf), sent)
+    }
+
+    const TAG: &str = r#"{"name": "v1.0.0", "id": "abc"}"#;
+
+    /// Bug this prevents: `delete <draft> --cleanup-tag` leaving behind the tag a draft does
+    /// have once it was published and then made a draft again. Whether a draft has a tag is
+    /// asked, not assumed; one that exists is deleted as any release's.
+    #[tokio::test]
+    async fn a_draft_whose_tag_exists_has_it_deleted() {
+        let (result, out, deletes) = delete_a_draft(Canned::json(200, TAG), false).await;
+        result.unwrap();
+        assert_eq!(out, "Deleted release v1.0.0 and its git tag\n");
+        assert!(deletes.iter().any(|u| u.ends_with("/tags/v1.0.0")), "{deletes:?}");
+    }
+
+    /// A draft that never was published has no tag (Gitea makes it on publishing): no tag
+    /// DELETE is sent, and the line says it had none.
+    #[tokio::test]
+    async fn a_draft_with_no_tag_sends_no_tag_delete() {
+        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let (result, out, deletes) = delete_a_draft(missing, false).await;
+        result.unwrap();
+        assert_eq!(out, "Deleted release v1.0.0, which had no git tag\n");
+        assert!(!deletes.iter().any(|u| u.contains("/tags/")), "{deletes:?}");
+    }
+
+    /// A dry run previews what the real run would decide: the tag DELETE when the draft's tag
+    /// exists, nothing more when it does not.
+    #[tokio::test]
+    async fn a_dry_run_of_a_draft_previews_the_tag_delete_only_when_the_tag_exists() {
+        let (result, _, previewed) = delete_a_draft(Canned::json(200, TAG), true).await;
+        assert!(gitea_core::dry_run::withheld(&result.unwrap_err()));
+        assert_eq!(previewed.len(), 2, "{previewed:?}");
+        assert!(previewed[1].contains("tags/v1.0.0"), "{previewed:?}");
+
+        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let (result, _, previewed) = delete_a_draft(missing, true).await;
+        assert!(gitea_core::dry_run::withheld(&result.unwrap_err()));
+        assert_eq!(previewed.len(), 1, "{previewed:?}");
+    }
+
+    /// Bug this prevents: a dry run reading a failed tag GET as "no tag", so its preview showed
+    /// no tag DELETE and exit 0 while the real run would leave the tag behind and fail. The
+    /// GET's error is the dry run's answer.
+    #[tokio::test]
+    async fn a_dry_run_whose_tag_check_fails_says_so() {
+        let failing = Canned::json(500, r#"{"message":"boom"}"#);
+        let (result, _, _) = delete_a_draft(failing, true).await;
+        let e = result.unwrap_err();
+        assert!(!gitea_core::dry_run::withheld(&e), "the failed check was hidden: {e}");
+        // Said as the tag check failing, not the release delete: that was only previewed.
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("DELETE of release v1.0.0 was previewed"), "{hint}");
+        assert!(hint.contains("git tag"), "{hint}");
+    }
+
+    /// Bug this prevents: a 404 for a *published* release's tag (whose tag must exist: a route
+    /// the server or a proxy refuses) read as "it had none", exit 0 with the tag still there.
+    #[tokio::test]
+    async fn a_published_release_whose_tag_delete_404s_left_its_tag_behind() {
+        let (result, out) = delete_with_a_missing_tag().await;
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::PartlyDone { .. }), "{:?}", e.kind());
+        assert_eq!(out, "Deleted release v1.0.0, but not its git tag\n");
+    }
+
+    /// `delete v1.0.0 --cleanup-tag` of a published release whose tag DELETE answers 404.
+    async fn delete_with_a_missing_tag() -> (Result<()>, String) {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    Canned::json(200, RELEASE),
+                )
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3", Canned::new(204))
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/tags/v1.0.0",
+                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let result = delete(&mut cx, &args).await;
+        (result, text(&buf))
+    }
+
+    /// Bug this prevents: `upload a b --dry-run` previewing only `a`'s upload, so the real run
+    /// did more than the preview showed.
+    #[tokio::test]
+    async fn a_dry_run_previews_every_upload() {
+        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
+        let log = DryRunLog::new();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = Cx::for_test(
+            gitea_client::Api::new(client),
+            Some(RepoSlug::new("perf3ct", "gea")),
+            Term::piped(),
+            &globals,
+            gitea_client::fields::FIELDS_RELEASE,
+            &buf,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.tgz", "checksums.txt"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e), "{e}");
+        let writes = log.entries();
+        assert_eq!(writes.len(), 3, "a's upload, checksums.txt's delete and upload: {writes:?}");
+    }
+
+    /// Bug this prevents: `upload v1 a.tgz checksums.txt` uploading a.tgz and only then
+    /// refusing checksums.txt as already attached, so exit 2 no longer meant nothing was sent.
+    #[tokio::test]
+    async fn upload_checks_every_name_against_the_release_before_sending() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.tgz", "checksums.txt"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("\"checksums.txt\" is already attached"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing was uploaded");
+    }
+
+    /// Names that differ only in case are one asset name, as `release download` sees them:
+    /// `upload v1 CHECKSUMS.TXT` beside `checksums.txt` is refused like an exact clash.
+    #[tokio::test]
+    async fn upload_refuses_a_name_that_differs_only_in_case() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHECKSUMS.TXT");
+        std::fs::write(&path, "x").unwrap();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: vec![path],
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing was sent");
+    }
+
+    /// `create` with two files of one name advises creating without one and uploading it
+    /// after, not an upload to a release that does not exist yet.
+    #[tokio::test]
+    async fn create_with_two_files_of_one_name_advises_uploading_one_after() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["linux", "mac"]
+            .iter()
+            .map(|sub| {
+                std::fs::create_dir(dir.path().join(sub)).unwrap();
+                let path = dir.path().join(sub).join("app.tgz");
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let mut args = create_args("v9.0.0");
+        args.assets = paths;
+        let e = create(&mut cx, &args).await.unwrap_err().to_string();
+        assert!(e.contains("create the release without one of them"), "{e}");
+        assert!(fake.calls().is_empty(), "nothing was sent");
+    }
+
+    /// Bug this prevents: `upload v1 linux/app.tgz mac/app.tgz` making two assets of one name,
+    /// which the release then serves at random.
+    #[tokio::test]
+    async fn upload_refuses_two_files_of_one_name_before_any_request() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["linux", "mac"]
+            .iter()
+            .map(|sub| {
+                std::fs::create_dir(dir.path().join(sub)).unwrap();
+                let path = dir.path().join(sub).join("app.tgz");
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("would both be uploaded as \"app.tgz\""), "{e}");
+        assert!(
+            e.to_string().contains(" --host git.example.org -R perf3ct/gea --name <NEW>`"),
+            "{e}"
+        );
+        assert!(fake.calls().is_empty(), "nothing was sent");
+    }
+
+    /// Bug this prevents: a tag left behind counted as one more failed target when another
+    /// release failed, so the error said "2 of 2 targets failed" and advised re-running
+    /// `release delete` for a release that is gone, which cannot delete its tag.
+    #[tokio::test]
+    async fn a_tag_left_behind_beside_a_failed_release_is_a_hint_not_a_target() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
+                    Canned::json(200, V2),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3",
+                    Canned::json(403, r#"{"message":"forbidden"}"#),
+                )
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/4", Canned::new(204))
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/tags/v2.0.0",
+                    Canned::json(403, r#"{"message":"protected tag"}"#),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned(), "v2.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        let ErrorKind::TargetsFailed { failed, total, .. } = e.kind() else {
+            panic!("expected TargetsFailed, got {:?}", e.kind());
+        };
+        assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["v1.0.0"]);
+        assert_eq!(*total, 2);
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(
+            hint.contains("gea raw repo delete-tag perf3ct gea v2.0.0 --host git.example.org"),
+            "{hint}"
+        );
+    }
+
+    /// A tag with a character a shell would expand is quoted in the command that deletes it.
     #[test]
-    fn sizes_are_binary_units() {
-        assert_eq!(human_size(0), "0 B");
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(2048), "2.0 KiB");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
+    fn the_delete_tag_command_quotes_what_a_shell_would_expand() {
+        assert_eq!(
+            home().delete_command("v1;$x").to_string(),
+            "gea raw repo delete-tag perf3ct gea 'v1;$x' --host git.example.org"
+        );
+    }
+
+    fn home() -> TagHome {
+        TagHome { host: "git.example.org".to_owned(), repo: RepoSlug::new("perf3ct", "gea") }
+    }
+
+    /// Bug this prevents: a dry run of `delete --cleanup-tag` previewing the release DELETE and
+    /// not the tag DELETE the real run would send after it.
+    #[tokio::test]
+    async fn a_dry_run_previews_the_tag_delete_too() {
+        use gitea_core::dry_run::{DryRunLog, DryRunTransport};
+        let log = DryRunLog::new();
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let api = gitea_client::Api::new(client);
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let slug = Some(RepoSlug::new("perf3ct", "gea"));
+        let mut cx = Cx::for_test(
+            api,
+            slug,
+            Term::piped(),
+            &globals,
+            gitea_client::fields::FIELDS_RELEASE,
+            &buf,
+        );
+        let args = DeleteArgs {
+            tags: Vec::from(["v1.0.0".to_owned()]),
+            cleanup_tag: true,
+            yes: YesArg { yes: true },
+        };
+        let e = delete(&mut cx, &args).await.unwrap_err();
+        assert!(gitea_core::dry_run::withheld(&e));
+        let previewed: Vec<String> = log.entries().iter().map(|e| format!("{e:?}")).collect();
+        assert_eq!(previewed.len(), 2, "{previewed:?}");
+        assert!(previewed[1].contains("tags/v1.0.0"), "{previewed:?}");
+    }
+
+    #[tokio::test]
+    async fn several_assets_are_deleted_after_one_confirmation() {
+        let fake = Arc::new(
+            by_tag()
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/11",
+                    Canned::new(204),
+                )
+                .on(
+                    method!("DELETE"),
+                    "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+                    Canned::new(204),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            names: Vec::from(["gea-x86_64.tar.gz".to_owned(), "checksums.txt".to_owned()]),
+            yes: YesArg { yes: true },
+        };
+        delete_asset(&mut cx, &args).await.unwrap();
+        assert_eq!(
+            text(&buf),
+            "Deleted asset \"gea-x86_64.tar.gz\" from v1.0.0\nDeleted asset \"checksums.txt\" \
+             from v1.0.0\n"
+        );
+        let deletes = fake.calls().iter().filter(|c| c.method.as_str() == "DELETE").count();
+        assert_eq!(deletes, 2);
+    }
+
+    /// Bug this prevents: `delete-asset v1 a.tgz` with two assets of that name (Gitea accepts
+    /// them) deleting the first and reporting success, and `delete-asset v1 A.TGZ` failing
+    /// although upload, download and `--clobber` all take it for the same name. A name matches
+    /// ignoring case, and twins are refused with the commands that reach each by id.
+    #[tokio::test]
+    async fn an_asset_name_matches_ignoring_case_and_twins_are_refused() {
+        let twins = r#"{"id": 3, "tag_name": "v1.0.0", "name": "First", "draft": false,
+            "prerelease": false, "assets": [
+                {"id": 21, "name": "a.tgz", "size": 1, "download_count": 0,
+                 "browser_download_url": "https://git.example.org/perf3ct/gea/releases/download/v1.0.0/a.tgz"},
+                {"id": 22, "name": "a.tgz", "size": 1, "download_count": 0,
+                 "browser_download_url": "https://git.example.org/perf3ct/gea/releases/download/v1.0.0/a.tgz"}
+            ]}"#;
+        let fake = Arc::new(FakeTransport::new().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+            Canned::json(200, twins),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut twin_cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            names: Vec::from(["a.tgz".to_owned()]),
+            yes: YesArg { yes: true },
+        };
+        let e = delete_asset(&mut twin_cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let msg = e.to_string();
+        assert!(msg.contains("(ids 21, 22)"), "{msg}");
+        assert!(msg.contains("gea api -X DELETE repos/perf3ct/gea/releases/3/assets/21"), "{msg}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing is deleted");
+
+        let fake = Arc::new(by_tag().on(
+            method!("DELETE"),
+            "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+            Canned::new(204),
+        ));
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            names: Vec::from(["CHECKSUMS.TXT".to_owned()]),
+            yes: YesArg { yes: true },
+        };
+        delete_asset(&mut cx, &args).await.unwrap();
+        assert_eq!(
+            fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_asset_renames_by_name() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+            Canned::json(200, r#"{"id": 12, "name": "SHA256SUMS", "size": 64}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "checksums.txt".to_owned(),
+            new_name: "SHA256SUMS".parse().unwrap(),
+        };
+        edit_asset(&mut cx, &args).await.unwrap();
+        let patch =
+            fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12");
+        assert_eq!(patch[0].body_str(), r#"{"name":"SHA256SUMS"}"#);
+        assert_eq!(text(&buf), "Renamed asset \"checksums.txt\" to \"SHA256SUMS\" on v1.0.0\n");
+    }
+
+    /// Bug this prevents: `edit-asset v1 checksums.TXT --name checksums.TXT` refused as "already
+    /// called" because the name typed was compared, not the asset's own `checksums.txt`, so a
+    /// rename that only changes case could not be made; and the success line naming the asset
+    /// as typed rather than as it was called.
+    #[tokio::test]
+    async fn edit_asset_compares_with_the_assets_own_name() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+            Canned::json(200, r#"{"id": 12, "name": "checksums.TXT", "size": 64}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "checksums.TXT".to_owned(),
+            new_name: "checksums.TXT".parse().unwrap(),
+        };
+        edit_asset(&mut cx, &args).await.unwrap();
+        let patch =
+            fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12");
+        assert_eq!(patch[0].body_str(), r#"{"name":"checksums.TXT"}"#);
+        assert_eq!(text(&buf), "Renamed asset \"checksums.txt\" to \"checksums.TXT\" on v1.0.0\n");
+
+        // The asset's own name again is still nothing to change, however it was typed.
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "CHECKSUMS.TXT".to_owned(),
+            new_name: "checksums.txt".parse().unwrap(),
+        };
+        let e = edit_asset(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("already called \"checksums.txt\""), "{e}");
+    }
+
+    /// Bug this prevents: two assets of one name, which Gitea accepts and a download then
+    /// picks between at random.
+    #[tokio::test]
+    async fn edit_asset_refuses_a_taken_name_before_any_request() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "checksums.txt".to_owned(),
+            new_name: "gea-x86_64.tar.gz".parse().unwrap(),
+        };
+        let e = edit_asset(&mut cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            "v1.0.0 already has an asset called \"gea-x86_64.tar.gz\"; delete it first with \
+             `gea release delete-asset v1.0.0 gea-x86_64.tar.gz --host git.example.org -R perf3ct/gea`"
+        );
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "no write was sent");
+    }
+
+    #[tokio::test]
+    async fn view_without_a_tag_uses_the_latest_release() {
+        let fake = Arc::new(FakeTransport::new().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/releases/latest",
+            Canned::json(200, RELEASE),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        view(&mut cx, &ViewArgs { target: MaybeTagArgs::default(), web: false }).await.unwrap();
+        assert_eq!(text(&buf), "{\"tag_name\":\"v1.0.0\"}\n");
+    }
+
+    #[tokio::test]
+    async fn no_published_release_is_a_not_found_with_a_hint() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/latest",
+                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                )
+                // The classifier asks whether the repository is there before blaming the release.
+                .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let e = view(&mut cx, &ViewArgs { target: MaybeTagArgs::default(), web: false })
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5);
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("perf3ct/gea has no published release"), "{hint}");
+    }
+
+    /// An editor that appends a line to the buffer it is given, so the test sees the seed.
+    const APPENDING: &str = r#"sh -c 'printf "\nadded" >> "$0"'"#;
+
+    #[tokio::test]
+    async fn editor_on_edit_is_seeded_with_the_current_notes() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3",
+            Canned::json(200, RELEASE),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        cx.interact = support::Interact::for_test(APPENDING);
+        edit(&mut cx, &EditArgs { editor: true, ..edit_args("v1.0.0") }).await.unwrap();
+        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3");
+        assert_eq!(patch[0].body_str(), r#"{"body":"notes here\nadded"}"#);
+    }
+
+    /// Saving the notes unchanged is nothing to change, not an edit that sends them back.
+    #[tokio::test]
+    async fn an_unchanged_editor_buffer_changes_nothing() {
+        let fake = Arc::new(by_tag());
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e = edit(&mut cx, &EditArgs { editor: true, ..edit_args("v1.0.0") }).await.unwrap_err();
+        assert!(e.to_string().starts_with("nothing to change"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn editor_on_create_is_seeded_with_generated_notes() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases",
+                    Canned::json(200, "[]".to_owned()),
+                )
+                .on(method!("POST"), "/api/v1/repos/perf3ct/gea/releases", Canned::json(201, V2)),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        cx.interact = support::Interact::for_test(APPENDING);
+        let args = CreateArgs {
+            tag: "v2.0.0".to_owned(),
+            assets: Vec::new(),
+            title: None,
+            notes: None,
+            notes_file: None,
+            editor: true,
+            generate_notes: true,
+            draft: false,
+            prerelease: false,
+            target: None,
+            verify_tag: false,
+        };
+        create(&mut cx, &args).await.unwrap();
+        let body = &fake.calls_to(&method!("POST"), "/api/v1/repos/perf3ct/gea/releases")[0];
+        let sent: serde_json::Value = serde_json::from_str(&body.body_str()).unwrap();
+        assert_eq!(sent["body"], "First release, v2.0.0.\n\nadded");
+    }
+
+    /// `--target` reaches the server as `target_commitish`, and alone.
+    #[tokio::test]
+    async fn edit_target_sends_target_commitish_only() {
+        let fake = Arc::new(by_tag().on(
+            method!("PATCH"),
+            "/api/v1/repos/perf3ct/gea/releases/3",
+            Canned::json(200, RELEASE),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = EditArgs { commitish: Some("main".to_owned()), ..edit_args("v1.0.0") };
+        edit(&mut cx, &args).await.unwrap();
+        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/releases/3");
+        assert_eq!(patch[0].body_str(), r#"{"target_commitish":"main"}"#);
+    }
+
+    /// Bug this prevents: `-L 2 --order asc` sorting only the first page, so "the two oldest"
+    /// were the two oldest of the newest fifty.
+    #[tokio::test]
+    async fn order_asc_sorts_across_pages_then_limits() {
+        let release = |id: u32, tag: &str, published: &str| {
+            format!(
+                r#"{{"id":{id},"tag_name":"{tag}","name":"","draft":false,"prerelease":false,
+                "body":"","html_url":"","assets":[],"published_at":"{published}"}}"#
+            )
+        };
+        let page1 = format!(
+            "[{},{}]",
+            release(3, "v3", "2026-03-01T00:00:00Z"),
+            release(2, "v2", "2026-02-01T00:00:00Z")
+        );
+        let page2 = format!("[{}]", release(1, "v1", "2026-01-01T00:00:00Z"));
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":2}"#),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases",
+                    Vec::from([
+                        Canned::json(200, page1),
+                        Canned::json(200, page2),
+                        Canned::json(200, "[]".to_owned()),
+                    ]),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts { json: Some("tag_name".to_owned()), ..GlobalOpts::default() };
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let args =
+            ListArgs { limit: Some(2), draft: None, prerelease: None, order: Some(SortOrder::Asc) };
+        list(&mut cx, &globals, &args).await.unwrap();
+        assert_eq!(text(&buf), "[{\"tag_name\":\"v1\"},{\"tag_name\":\"v2\"}]\n");
     }
 
     #[tokio::test]
@@ -1465,6 +3253,8 @@ mod tests {
             title: None,
             notes: None,
             notes_file: None,
+            editor: false,
+            commitish: None,
             draft: None,
             prerelease: None,
             new_tag: None,
@@ -1496,6 +3286,8 @@ mod output_contract {
     const BARE: &str = r#"{"id": 4, "tag_name": "v0.1.0", "name": "", "draft": true,
         "prerelease": false, "body": "", "html_url": "https://forge.test/o/r/releases/tag/v0.1.0",
         "assets": []}"#;
+    const RENAMED: &str = r#"{"id": 12, "name": "SHA256SUMS", "size": 64, "download_count": 1,
+        "browser_download_url": "https://forge.test/o/r/releases/download/v1.0.0/SHA256SUMS"}"#;
     const ASSET: &str = r#"{"id": 13, "name": "notes.txt", "size": 5, "download_count": 0,
         "browser_download_url": "https://forge.test/o/r/releases/download/v1.0.0/notes.txt"}"#;
 
@@ -1527,7 +3319,17 @@ mod output_contract {
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/releases", Canned::json(201, RELEASE));
         let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/releases/3", Canned::json(200, RELEASE));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/4", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/releases/latest", Canned::json(200, RELEASE));
+        let fake = t::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/releases/3/assets/12",
+            Canned::json(200, RENAMED),
+        );
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3/assets/12", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3/assets/11", t::empty());
         let fake =
             t::on(fake, "POST", "/api/v1/repos/o/r/releases/3/assets", Canned::json(201, ASSET));
         let fake = t::on(
@@ -1601,6 +3403,31 @@ mod output_contract {
             vec!["release", "download", "v1.0.0", "-D", &both, "--jq", "."],
             vec!["release", "download", "v0.1.0"],
             vec!["release", "download", "v1.0.0", "-A", "tar.gz", "-O", "-"],
+            vec!["release", "view"],
+            vec!["release", "view", "--json", "tag_name"],
+            vec!["release", "list", "--order", "asc"],
+            vec!["release", "list", "--order", "desc", "--json", "tag_name"],
+            vec!["release", "edit-asset", "v1.0.0", "checksums.txt", "--name", "SHA256SUMS"],
+            vec![
+                "release",
+                "edit-asset",
+                "v1.0.0",
+                "checksums.txt",
+                "--name",
+                "SHA256SUMS",
+                "--json",
+                "id,name",
+            ],
+            vec!["release", "delete", "v1.0.0", "v0.1.0", "--yes"],
+            vec!["release", "delete", "v1.0.0", "v0.1.0", "--yes", "--json", "tag_name"],
+            vec![
+                "release",
+                "delete-asset",
+                "v1.0.0",
+                "checksums.txt",
+                "gea-x86_64.tar.gz",
+                "--yes",
+            ],
         ];
         let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
         let report = t::output_report(&runs, &Arc::new(fake), t::checkout);

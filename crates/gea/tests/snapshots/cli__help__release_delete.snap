@@ -2,17 +2,18 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-Delete a release
+Delete releases
 
-Usage: gea release delete [OPTIONS] <TAG>
+Usage: gea release delete [OPTIONS] <TAG>...
 
 Arguments:
-  <TAG>
-          Tag name, e.g. v1.0.0
+  <TAG>...
+          Tags of the releases to delete. All are checked before any is deleted
 
 Options:
       --cleanup-tag
-          Also delete the git tag
+          Also delete the git tag. A draft has one only if it was published before; one without is
+          reported as having none
 
       --yes
           Skip the confirmation

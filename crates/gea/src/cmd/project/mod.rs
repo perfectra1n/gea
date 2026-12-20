@@ -18,18 +18,19 @@ use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::types::HexColor;
 use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
+use gitea_core::types::{HexColor, RepoSlug};
 
-pub use model::{Board, Card, Column, ProjectRef};
+pub use model::{Board, Card, CardType, Column, ProjectRef};
 
 use crate::args::{ColorEdit, StateFilter, YesArg};
+use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
-use ops::Scope;
+use ops::{By, Scope};
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = LONG_ABOUT)]
@@ -41,16 +42,22 @@ pub struct Args {
 const LONG_ABOUT: &str = "\
 Manage project boards (kanban).
 
-Boards are named by title, not by id, and an ambiguous title is refused
-rather than guessed. Closed boards are searched too, so closing one does
-not make it unreachable.
+Boards are named by title, not by id. Titles match ignoring case, a
+single exact match winning; several matches and no single exact one
+(titles that differ only in case, or two of the same title) are refused
+rather than guessed. Closed boards are searched too, so closing
+one does not make it unreachable.
 
 These use Gitea's projects API, which needs Gitea 28 or later, and an
 ordinary token: no web session is involved.
 
   gea project list
   gea project view Roadmap
-  gea project card move 42 --to Done";
+  gea project create Roadmap --card-type text-only
+  gea project edit Roadmap --title 'Roadmap 2027' --card-type images-and-text
+  gea project card move 42 --to Done
+  gea project card remove 42 --project Roadmap
+  gea project close Q1 Q2";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -60,11 +67,13 @@ pub enum Cmd {
     View(ViewArgs),
     /// Create a board
     Create(CreateArgs),
-    /// Close a board
-    Close(NameArgs),
-    /// Reopen a closed board
-    Reopen(NameArgs),
-    /// Delete a board
+    /// Change a board's title, description or card type
+    Edit(EditArgs),
+    /// Close boards
+    Close(TargetsArgs),
+    /// Reopen closed boards
+    Reopen(TargetsArgs),
+    /// Delete boards
     Delete(DeleteArgs),
     /// Columns on a board
     #[command(subcommand)]
@@ -125,6 +134,34 @@ pub struct NameArgs {
     pub scope: ScopeArgs,
 }
 
+/// Boards by title, several at once — or one by id when two share a title.
+#[derive(Debug, ClapArgs)]
+pub struct TargetsArgs {
+    /// Board titles. All are checked before any is changed
+    #[arg(value_name = "TITLE", required = true, num_args = 1..)]
+    pub titles: Vec<String>,
+    /// Pick by id, when a title is ambiguous. Only with one title
+    #[arg(value_parser = crate::args::refusing::<ProjectId>, long, value_name = "ID")]
+    pub id: Option<ProjectId>,
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct EditArgs {
+    #[command(flatten)]
+    pub name: NameArgs,
+    /// New title
+    #[arg(long = "title", value_name = "TITLE")]
+    pub new_title: Option<String>,
+    /// New description
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+    /// How the board draws its cards
+    #[arg(long, value_enum, value_name = "TYPE")]
+    pub card_type: Option<CardType>,
+}
+
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     #[command(flatten)]
@@ -140,8 +177,8 @@ pub struct CreateArgs {
     #[arg(value_name = "TITLE")]
     pub title: String,
     /// Description
-    #[arg(long, default_value = "")]
-    pub description: String,
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
     /// Starter columns
     ///
     /// Named `--from-template` and not `--template` because the global `-t/--template` already
@@ -151,6 +188,13 @@ pub struct CreateArgs {
     /// docs/porcelain-conventions.md.
     #[arg(long = "from-template", value_enum, default_value_t = Template::None)]
     pub template: Template,
+    /// How the board draws its cards; images-and-text, as the web UI does, when omitted
+    #[arg(long, value_enum, value_name = "TYPE")]
+    pub card_type: Option<CardType>,
+    /// Update the board of this title if there is one (only the description and card type
+    /// given here), instead of refusing
+    #[arg(long)]
+    pub update_existing: bool,
     #[command(flatten)]
     pub scope: ScopeArgs,
 }
@@ -158,7 +202,7 @@ pub struct CreateArgs {
 #[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     #[command(flatten)]
-    pub name: NameArgs,
+    pub targets: TargetsArgs,
     #[command(flatten)]
     pub yes: YesArg,
 }
@@ -260,6 +304,20 @@ pub enum CardCmd {
     Add(CardAddArgs),
     /// Move an issue into a column
     Move(CardMoveArgs),
+    /// Take an issue off a board
+    Remove(CardRemoveArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct CardRemoveArgs {
+    /// Issue number
+    #[arg(value_parser = crate::args::refusing::<IssueIndex>, value_name = "ISSUE")]
+    pub issue: IssueIndex,
+    /// Board title
+    #[arg(long, value_name = "TITLE")]
+    pub project: String,
+    #[command(flatten)]
+    pub scope: ScopeArgs,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -297,6 +355,11 @@ pub(crate) const LIST_FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id" },
     FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
     FieldSpec { name: "closed", kind: FieldKind::Bool, doc: "whether the board is closed" },
+    FieldSpec {
+        name: "card_type",
+        kind: FieldKind::Str,
+        doc: "text_only or images_and_text; null for a value gea does not know",
+    },
 ];
 
 const CARD_FIELDS: &[FieldSpec] = &[
@@ -327,6 +390,11 @@ pub(crate) const BOARD_FIELDS: &[FieldSpec] = &[
     FieldSpec { name: "id", kind: FieldKind::Int, doc: "the board's id" },
     FieldSpec { name: "title", kind: FieldKind::Str, doc: "the board's title" },
     FieldSpec {
+        name: "card_type",
+        kind: FieldKind::Str,
+        doc: "text_only or images_and_text; null for a value gea does not know",
+    },
+    FieldSpec {
         name: "columns",
         kind: FieldKind::Array(&FieldKind::Object(COLUMN_FIELDS)),
         doc: "the board's columns, each with its cards",
@@ -340,6 +408,7 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::View(_) => FieldTable::Local(BOARD_FIELDS),
         // Each says what it did in one line, which no filter can work on.
         Cmd::Create(_)
+        | Cmd::Edit(_)
         | Cmd::Close(_)
         | Cmd::Reopen(_)
         | Cmd::Delete(_)
@@ -370,12 +439,8 @@ async fn dispatch(
     match &args.command {
         Cmd::List(a) => cmd_list(rt, globals, api, a, emit).await,
         Cmd::View(a) => cmd_view(rt, globals, api, a, emit).await,
-        Cmd::Create(a) => {
-            let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
-            let made =
-                ops::create(api, &scope, &a.title, &a.description, a.template.as_str()).await?;
-            emit.line(&format!("✓ created board {:?} (id {})", made.title, made.id))
-        }
+        Cmd::Create(a) => cmd_create(rt, globals, api, a, emit).await,
+        Cmd::Edit(a) => cmd_edit(rt, globals, api, a, emit).await,
         Cmd::Close(a) => set_state(rt, globals, api, a, true, "closed", emit).await,
         Cmd::Reopen(a) => set_state(rt, globals, api, a, false, "reopened", emit).await,
         Cmd::Delete(a) => cmd_delete(rt, globals, api, a, emit).await,
@@ -421,7 +486,7 @@ async fn cmd_view(
     emit: &mut Emit,
 ) -> Result<()> {
     let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
-    let found = ops::find(api, &scope, &a.name.title, a.name.id).await?;
+    let found = ops::find(api, &scope, &a.name.title, By::TitleOrId(a.name.id)).await?;
 
     if a.web {
         // The server's own link to the board, so there is no second way to build the URL.
@@ -445,7 +510,14 @@ fn write_board(emit: &mut Emit, board: &Board) -> Result<()> {
                 table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
             }
         }
-        table.banner(format!("{} — {} columns", board.title, board.columns.len()));
+        let n = board.columns.len();
+        table.banner(match board.card_type {
+            Some(card_type) => {
+                format!("{} — {n} columns, {} cards", board.title, card_type.words())
+            }
+            // An older server says nothing of the card type: nothing is better than "unknown".
+            None => format!("{} — {n} columns", board.title),
+        });
     })
 }
 
@@ -453,7 +525,7 @@ async fn set_state(
     rt: &Runtime,
     globals: &GlobalOpts,
     api: &Api,
-    a: &NameArgs,
+    a: &TargetsArgs,
     closed: bool,
     said: &str,
     emit: &mut Emit,
@@ -474,8 +546,8 @@ async fn cmd_delete(
     a: &DeleteArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
-    let plan = boards(api, &scope, &a.name).await?;
+    let scope = Scope::resolve(rt, globals, api, a.targets.scope.owner.as_deref()).await?;
+    let plan = boards(api, &scope, &a.targets).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
     plan.confirm(a.yes, |found| format!("delete board {:?} and its columns", found.title))?;
@@ -487,13 +559,112 @@ async fn cmd_delete(
 }
 
 /// Every board named, found before any is changed.
-async fn boards(api: &Api, scope: &Scope, a: &NameArgs) -> Result<Plan<ProjectRef>> {
+async fn boards(api: &Api, scope: &Scope, a: &TargetsArgs) -> Result<Plan<ProjectRef>> {
+    if a.id.is_some() && a.titles.len() > 1 {
+        return Err(usage("--id picks one board, so it takes one title"));
+    }
     Plan::resolve(
-        &[a.title.as_str()],
-        async |title: &&str| ops::find(api, scope, title, a.id).await,
+        &a.titles,
+        async |title: &String| ops::find(api, scope, title, By::TitleOrId(a.id)).await,
         |board| board.id,
     )
     .await
+}
+
+async fn cmd_create(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    a: &CreateArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
+    // Titles are how every other verb finds a board, and Gitea would accept a second one with
+    // the same title, which `--id` is then the only way to tell apart.
+    let all = ops::list(api, &scope, StateFilter::All).await?;
+    // Which one to update would be a guess when several match and none exactly, and the rule
+    // here is never to guess a board.
+    let taken = match pick(&all, &a.title, |b| b.title.as_str(), Matching::IgnoreCase) {
+        Ok(board) => Some(board),
+        Err(Miss::None { .. }) => None,
+        Err(Miss::Ambiguous { hits }) => return Err(ops::clash(&scope, &a.title, &hits)),
+    };
+    if let Some(taken) = taken {
+        if !a.update_existing {
+            return Err(usage(format!(
+                "there is already a board called {:?} (id {}); pass --update-existing to update \
+                 it, or `{}` to change it",
+                taken.title,
+                taken.id,
+                scope.command("project edit", &[&taken.title])
+            )));
+        }
+        // Columns come only with a new board; an existing one keeps the columns it has.
+        if a.template != Template::None {
+            return Err(usage(format!(
+                "board {:?} already exists, and --from-template only sets up a new board's \
+                 columns; add columns with `{}`",
+                taken.title,
+                ops::add_column_command(&scope, &taken.title)
+            )));
+        }
+        let patch = ops::ProjectPatch {
+            title: None,
+            description: a.description.clone(),
+            card_type: a.card_type,
+        };
+        if patch.is_empty() {
+            return Err(usage(format!(
+                "nothing to change on board {:?}; with --update-existing, pass --description or \
+                 --card-type",
+                taken.title
+            )));
+        }
+        let edited = ops::edit(api, &scope, taken.id, &patch).await?;
+        return emit.line(&format!("✓ updated board {:?} (id {})", edited.title, edited.id));
+    }
+    let description = a.description.as_deref().unwrap_or_default();
+    let card_type = a.card_type.unwrap_or_default();
+    let made =
+        ops::create(api, &scope, &a.title, description, a.template.as_str(), card_type).await?;
+    emit.line(&format!("✓ created board {:?} (id {})", made.title, made.id))
+}
+
+async fn cmd_edit(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    a: &EditArgs,
+    emit: &mut Emit,
+) -> Result<()> {
+    let patch = ops::ProjectPatch {
+        title: a.new_title.clone(),
+        description: a.description.clone(),
+        card_type: a.card_type,
+    };
+    if patch.is_empty() {
+        return Err(usage("nothing to change: pass --title, --description or --card-type"));
+    }
+    let scope = Scope::resolve(rt, globals, api, a.name.scope.owner.as_deref()).await?;
+    let all = ops::list(api, &scope, StateFilter::All).await?;
+    let found = ops::find_in(&all, &scope, &a.name.title, By::TitleOrId(a.name.id))?;
+    // Boards are addressed by title, so a rename onto a title another board answers to (by the
+    // lookup rule) would leave one of them reachable only by id.
+    if let Some(new) = &a.new_title {
+        let others: Vec<ProjectRef> = all.iter().filter(|b| b.id != found.id).cloned().collect();
+        match pick(&others, new, |b| b.title.as_str(), Matching::IgnoreCase) {
+            Err(Miss::None { .. }) => {}
+            Ok(other) => {
+                return Err(usage(format!(
+                    "board {} is already called {:?}; pick another title",
+                    other.id, other.title
+                )));
+            }
+            Err(Miss::Ambiguous { hits }) => return Err(ops::clash(&scope, new, &hits)),
+        }
+    }
+    let edited = ops::edit(api, &scope, found.id, &patch).await?;
+    emit.line(&format!("✓ updated board {:?}", edited.title))
 }
 
 /// The board a column command names, read whole.
@@ -505,7 +676,7 @@ async fn board_of(
     project: &str,
 ) -> Result<(Scope, Board)> {
     let scope = Scope::resolve(rt, globals, api, owner).await?;
-    let found = ops::find(api, &scope, project, None).await?;
+    let found = ops::find(api, &scope, project, By::Title).await?;
     let board = ops::view(api, &scope, &found).await?;
     Ok((scope, board))
 }
@@ -525,7 +696,7 @@ async fn cmd_column(
     match c {
         ColumnCmd::Add(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
-            let found = ops::find(api, &scope, &a.project, None).await?;
+            let found = ops::find(api, &scope, &a.project, By::Title).await?;
             ops::add_column(api, &scope, found.id, &a.title, new_column_colour(a)).await?;
             emit.line(&format!("✓ added column {:?} to {:?}", a.title, found.title))
         }
@@ -595,7 +766,7 @@ async fn cmd_card(
             let issue = issue_id(rt, globals, api, a.issue).await?;
             let column = match &a.column {
                 Some(name) => ops::column_of(&board, name)?,
-                None => ops::default_column(&board)?,
+                None => ops::default_column(&board, &scope)?,
             };
             ops::add_card(api, &scope, board.id, column, issue).await?;
             emit.line(&format!("✓ put #{} on {:?}", a.issue, board.title))
@@ -605,18 +776,50 @@ async fn cmd_card(
             let issue = issue_id(rt, globals, api, a.issue).await?;
             // Naming the board is unnecessary when the issue is on exactly one, which is what
             // makes `gea project card move 42 --to Done` a one-liner in CI.
-            let board = locate(api, &scope, a.project.as_deref(), issue).await?;
+            // Where `a.issue` is numbered, for a suggested `card add` on an owner's board: the
+            // board's scope does not say, and a pasted number means whatever repository is here.
+            let numbered = match &scope {
+                Scope::Repo { .. } => None,
+                Scope::Org { .. } | Scope::Me { .. } | Scope::User { .. } => {
+                    Some(rt.repo(globals)?.slug.clone())
+                }
+            };
+            let number = (a.issue, numbered.as_ref());
+            let board = locate(api, &scope, a.project.as_deref(), issue, number).await?;
             let column = ops::column_of(&board, &a.to)?;
             ops::move_card(api, &scope, board.id, column, issue).await?;
             emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
         }
+        CardCmd::Remove(a) => {
+            let (scope, board) =
+                board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
+            let issue = issue_id(rt, globals, api, a.issue).await?;
+            let column = ops::column_holding(&board, issue).ok_or_else(|| {
+                usage(format!(
+                    "#{} is not on {:?}; `{}` shows what is",
+                    a.issue,
+                    board.title,
+                    scope.command("project view", &[&board.title])
+                ))
+            })?;
+            ops::remove_card(api, &scope, board.id, column, issue).await?;
+            emit.line(&format!("✓ took #{} off {:?}", a.issue, board.title))
+        }
     }
 }
 
-/// The board an issue is already on, or the one the user named.
-async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -> Result<Board> {
+/// The board an issue is already on, or the one the user named. `number` is the issue as the
+/// user gave it, with the `-R` that numbers it when the board's scope does not.
+async fn locate(
+    api: &Api,
+    scope: &Scope,
+    named: Option<&str>,
+    issue: IssueId,
+    number: (IssueIndex, Option<&RepoSlug>),
+) -> Result<Board> {
+    let (number, numbered) = number;
     if let Some(title) = named {
-        let found = ops::find(api, scope, title, None).await?;
+        let found = ops::find(api, scope, title, By::Title).await?;
         return ops::view(api, scope, &found).await;
     }
     // Gitea lets an issue sit on several boards, so every open board is read and more than
@@ -629,10 +832,13 @@ async fn locate(api: &Api, scope: &Scope, named: Option<&str>, issue: IssueId) -
         }
     }
     match hits.len() {
-        0 => Err(usage(
-            "that issue is not on any open board. Put it on one with `gea project card add`, or \
-             name the board with --project.",
-        )),
+        0 => Err(usage(format!(
+            "that issue is not on any open board. Put it on one with `{}`, or name the board \
+             with --project.",
+            scope
+                .command_numbering("project card add", &[&number.to_string()], numbered)
+                .flag("--project <BOARD>")
+        ))),
         1 => Ok(hits.remove(0)),
         _ => Err(usage(format!(
             "that issue is on {} open boards ({}); name the one you mean with --project",
@@ -667,12 +873,14 @@ mod tests {
                 id: ProjectId::new(3),
                 title: "Roadmap".into(),
                 closed: false,
+                card_type: Some(CardType::ImagesAndText),
                 html_url: String::new(),
             },
             ProjectRef {
                 id: ProjectId::new(4),
                 title: "Old".into(),
                 closed: true,
+                card_type: Some(CardType::TextOnly),
                 html_url: String::new(),
             },
         ]
@@ -695,6 +903,7 @@ mod tests {
         Board {
             id: ProjectId::new(3),
             title: "Roadmap".into(),
+            card_type: Some(CardType::ImagesAndText),
             columns: vec![
                 column(11, "To Do", true, vec![card(42, 942, "add the thing"), card(7, 907, "x")]),
                 column(12, "Done", false, Vec::new()),
@@ -859,7 +1068,7 @@ mod tests {
             args.iter().copied().chain(r.iter().copied()).collect()
         };
         let runs = [
-            line(&["project", "create", "B"]),
+            line(&["project", "create", "New"]),
             line(&["project", "close", "B"]),
             line(&["project", "reopen", "B"]),
             line(&["project", "delete", "B", "--yes"]),
@@ -899,6 +1108,291 @@ mod tests {
         result.expect("close succeeds");
         assert_eq!(stdout, "");
         assert_eq!(std::fs::read_to_string(&path).expect("written"), "✓ closed board \"B\"\n");
+    }
+
+    /// A repository with boards `B` (7) and `C` (8); `B`'s `Todo` column holds issue #4.
+    fn forge() -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        use gitea_core::http::transport::Canned;
+        let reads = [
+            (
+                "/api/v1/repos/o/r/projects",
+                r#"[{"id":7,"title":"B","state":"open"},{"id":8,"title":"C","state":"open"}]"#,
+            ),
+            (
+                "/api/v1/repos/o/r/projects/7/columns",
+                r#"[{"id":11,"title":"Todo","sorting":1,"default":true},
+                    {"id":12,"title":"Done","sorting":2,"default":false}]"#,
+            ),
+            ("/api/v1/repos/o/r/projects/7/columns/11/issues", r#"[{"id":40,"number":4}]"#),
+            ("/api/v1/repos/o/r/projects/7/columns/12/issues", "[]"),
+        ];
+        let mut fake = testing::transport();
+        for (path, body) in reads {
+            fake = testing::on(fake, "GET", path, testing::one_page(body));
+        }
+        for n in [4, 5] {
+            let issue = format!(r#"{{"id":{},"number":{n},"title":"t"}}"#, n * 10);
+            fake = testing::on(
+                fake,
+                "GET",
+                &format!("/api/v1/repos/o/r/issues/{n}"),
+                Canned::json(200, issue),
+            );
+        }
+        let board = Canned::json(200, r#"{"id":7,"title":"B2","card_type":"text_only"}"#);
+        let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/projects/7", board);
+        let other = Canned::json(200, r#"{"id":8,"title":"C"}"#);
+        let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/projects/8", other);
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/projects",
+            Canned::json(201, r#"{"id":9,"title":"D"}"#),
+        );
+        std::sync::Arc::new(fake.fallback(testing::empty()))
+    }
+
+    fn run(argv: &[&str]) -> (Result<()>, String, std::sync::Arc<gitea_core::http::FakeTransport>) {
+        let fake = forge();
+        let argv: Vec<&str> = argv.iter().copied().chain(["-R", "o/r"]).collect();
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        (result, out, fake)
+    }
+
+    fn writes(fake: &gitea_core::http::FakeTransport) -> Vec<String> {
+        testing::requests(fake).into_iter().filter(|r| !r.starts_with("GET")).collect()
+    }
+
+    #[test]
+    fn edit_sends_only_the_given_fields() {
+        let (result, out, fake) = run(&["project", "edit", "B", "--card-type", "text-only"]);
+        result.unwrap();
+        assert_eq!(out, "✓ updated board \"B2\"\n");
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/projects/7"),
+            serde_json::json!({"card_type": "text_only"})
+        );
+        let (result, _, fake) = run(&["project", "edit", "B"]);
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// Bug this prevents: renaming a board onto another's title, after which neither can be
+    /// named by title.
+    #[test]
+    fn edit_refuses_a_title_another_board_has() {
+        let (result, _, fake) = run(&["project", "edit", "B", "--title", "c"]);
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("already called \"C\""), "{e}");
+        assert!(writes(&fake).is_empty());
+    }
+
+    #[test]
+    fn card_remove_finds_the_column() {
+        let (result, out, fake) = run(&["project", "card", "remove", "4", "--project", "B"]);
+        result.unwrap();
+        assert_eq!(out, "✓ took #4 off \"B\"\n");
+        assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/projects/7/columns/11/issues/40"]);
+    }
+
+    #[test]
+    fn card_remove_of_an_issue_not_on_the_board_sends_no_delete() {
+        let (result, _, fake) = run(&["project", "card", "remove", "5", "--project", "B"]);
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("#5 is not on \"B\""), "{e}");
+        assert!(writes(&fake).is_empty());
+    }
+
+    #[test]
+    fn create_sends_the_chosen_card_type_and_refuses_a_taken_title() {
+        let (result, _, fake) = run(&["project", "create", "D", "--card-type", "text-only"]);
+        result.unwrap();
+        let body = testing::body(&fake, "POST", "/api/v1/repos/o/r/projects");
+        assert_eq!(body["card_type"], "text_only");
+
+        let (result, _, fake) = run(&["project", "create", "b"]);
+        assert!(result.unwrap_err().to_string().contains("--update-existing"));
+        assert!(writes(&fake).is_empty());
+
+        let (result, out, fake) =
+            run(&["project", "create", "b", "--update-existing", "--description", "x"]);
+        result.unwrap();
+        assert_eq!(out, "✓ updated board \"B2\" (id 7)\n");
+        assert_eq!(writes(&fake), ["PATCH /api/v1/repos/o/r/projects/7"]);
+    }
+
+    #[test]
+    fn update_existing_refuses_an_ambiguous_title_and_an_empty_change() {
+        use gitea_core::http::transport::Canned;
+        let boards =
+            r#"[{"id":7,"title":"Plan","state":"open"},{"id":8,"title":"PLAN","state":"open"}]"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/projects",
+            testing::one_page(boards),
+        );
+        let fake = std::sync::Arc::new(fake.fallback(Canned::json(200, "{}")));
+        let argv =
+            ["project", "create", "plan", "--update-existing", "--description", "x", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("2 boards match \"plan\" ignoring case (ids 7, 8)"), "{msg}");
+        // `project create` has no --id, so the way out is a rename, not --id.
+        assert!(!msg.contains("Name one with --id"), "{msg}");
+        assert!(
+            msg.contains("gea project edit Plan --host forge.test -R o/r --id <ID> --title <NEW>`"),
+            "the host and the repository are carried: {msg}"
+        );
+        assert!(writes(&fake).is_empty());
+
+        let (result, _, fake) = run(&["project", "create", "B", "--update-existing"]);
+        let e = result.unwrap_err();
+        assert!(e.to_string().starts_with("nothing to change on board \"B\""), "{e}");
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// Bug this prevents: `card move 42 --owner acme` on an issue no board holds suggesting
+    /// `card add 42 --owner acme` with no repository, so the pasted number meant whatever
+    /// repository the shell was in.
+    #[tokio::test]
+    async fn an_owner_scoped_card_hint_carries_the_issues_repository() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/orgs/acme/projects",
+            testing::one_page("[]"),
+        );
+        let api = testing::api(std::sync::Arc::new(fake));
+        let scope = Scope::Org { name: "acme".into(), host: "h.test".into() };
+        let api_repo = RepoSlug::new("acme", "api");
+        let number = (IssueIndex::new(42), Some(&api_repo));
+        let e = locate(&api, &scope, None, IssueId::new(5), number).await.unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "`gea project card add 42 --host h.test -R acme/api --owner acme --project <BOARD>`"
+            ),
+            "{e}"
+        );
+    }
+
+    /// Titles match as every lookup does: ignoring case (`roadmap` finds `Roadmap`), an exact
+    /// match winning (`b` is `b`, not `B`), ambiguous only with no exact match.
+    #[test]
+    fn titles_match_ignoring_case_with_an_exact_match_winning() {
+        let board = |id, title: &str| ProjectRef {
+            id: ProjectId::new(id),
+            title: title.into(),
+            closed: false,
+            card_type: None,
+            html_url: String::new(),
+        };
+        let repo = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
+        let find = |all: &[ProjectRef], name: &str, by| {
+            ops::find_in(all, &repo, name, by).map(|b| b.id).map_err(|e| e.to_string())
+        };
+        let all = [board(1, "Roadmap"), board(2, "B"), board(3, "b")];
+        assert_eq!(find(&all, "roadmap", By::Title), Ok(ProjectId::new(1)));
+        assert_eq!(find(&all, "b", By::Title), Ok(ProjectId::new(3)));
+        assert_eq!(find(&all, "B", By::Title), Ok(ProjectId::new(2)));
+        let e = find(&all, "nope", By::Title).unwrap_err();
+        assert!(e.contains("no board"), "{e}");
+        let only_case = [board(4, "Ops"), board(5, "OPS")];
+        let e = find(&only_case, "ops", By::TitleOrId(None)).unwrap_err();
+        assert_eq!(e, "2 boards match \"ops\" ignoring case (ids 4, 5). Name one with --id <ID>.");
+        assert_eq!(
+            find(&only_case, "ops", By::TitleOrId(Some(ProjectId::new(5)))),
+            Ok(ProjectId::new(5))
+        );
+        // `--id` with a title naming another board is refused, not acted on by id alone.
+        let e = find(&all, "Roadmap", By::TitleOrId(Some(ProjectId::new(2)))).unwrap_err();
+        assert_eq!(
+            e,
+            "board 2 is called \"B\", not \"Roadmap\"; give its title with --id, or drop --id"
+        );
+    }
+
+    /// Bug this prevents: `card remove --project plan` with two boards called that advising
+    /// `--id`, which the card and column commands do not take, so the user was stuck; and a
+    /// suggested command without `--owner` acting on the repository's boards instead.
+    #[test]
+    fn an_ambiguous_title_without_id_advises_a_rename_on_the_same_boards() {
+        let board = |id, title: &str| ProjectRef {
+            id: ProjectId::new(id),
+            title: title.into(),
+            closed: false,
+            card_type: None,
+            html_url: String::new(),
+        };
+        // Two boards of the very same title are as ambiguous as two that differ in case.
+        let twins = [board(7, "Q3 plan"), board(8, "Q3 plan")];
+        let org = Scope::Org { name: "acme".into(), host: "h.test".into() };
+        let e = ops::find_in(&twins, &org, "Q3 plan", By::Title).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "2 boards match \"Q3 plan\" ignoring case (ids 7, 8); rename one of them with \
+             `gea project edit 'Q3 plan' --host h.test --owner acme --id <ID> --title <NEW>`"
+        );
+        // A repository's boards: the command carries the host and the repository.
+        let repo = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
+        let e = ops::find_in(&twins, &repo, "Q3 plan", By::Title).unwrap_err().to_string();
+        assert!(
+            e.ends_with(
+                "`gea project edit 'Q3 plan' --host h.test -R o/r --id <ID> --title <NEW>`"
+            ),
+            "{e}"
+        );
+    }
+
+    /// `--from-template` builds a new board's columns; on an existing board it would do nothing,
+    /// so it is refused rather than ignored.
+    #[test]
+    fn update_existing_refuses_a_template() {
+        let argv = ["project", "create", "B", "--update-existing", "--from-template", "bug-triage"];
+        let (result, _, fake) = run(&argv);
+        assert!(result.unwrap_err().to_string().contains("--from-template"));
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// Titles fold beyond ASCII, as lookups do: a rename to `äRGER` clashes with `Ärger`.
+    #[test]
+    fn a_title_clash_folds_beyond_ascii() {
+        use gitea_core::http::transport::Canned;
+        let boards =
+            r#"[{"id":7,"title":"B","state":"open"},{"id":8,"title":"Ärger","state":"open"}]"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/projects",
+            testing::one_page(boards),
+        );
+        let fake = std::sync::Arc::new(fake.fallback(Canned::json(200, "{}")));
+        let argv = ["project", "edit", "B", "--title", "äRGER", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("already called \"Ärger\""));
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// Bug this prevents: deleting the first board and then stopping on a typo in the second.
+    #[test]
+    fn delete_checks_every_title_before_deleting_any() {
+        let (result, _, fake) = run(&["project", "delete", "B", "Nope", "--yes"]);
+        // The one failure's own code: an unknown title is a usage error.
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(writes(&fake).is_empty());
+
+        let (result, out, fake) = run(&["project", "close", "B", "C"]);
+        result.unwrap();
+        assert_eq!(out, "✓ closed board \"B\"\n✓ closed board \"C\"\n");
+        assert_eq!(writes(&fake).len(), 2);
+    }
+
+    #[test]
+    fn id_with_two_titles_is_a_usage_error() {
+        let (result, _, fake) = run(&["project", "close", "B", "C", "--id", "7"]);
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert!(testing::requests(&fake).iter().all(|r| !r.contains("/projects")));
     }
 
     /// Bug this prevents: `--json titel` printing `[{},{}]` — a board list with nothing in it —

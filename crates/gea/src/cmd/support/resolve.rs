@@ -176,7 +176,7 @@ impl<T> Miss<'_, T> {
 ///
 /// Not `label edit` or `milestone delete`, which look the item up by the same name and are
 /// refused the same way. The commands go to the instance this command runs against.
-fn by_id(noun: Noun, collection: &str, id: &str) -> String {
+pub fn by_id(noun: Noun, collection: &str, id: &str) -> String {
     let api = |words: String| {
         gitea_core::error::render::command(&words, crate::session::instance().as_deref(), None)
     };

@@ -2,7 +2,7 @@
 source: crates/gea/src/cmd/project/mod.rs
 expression: report
 ---
-$ gea project create B -R o/r
+$ gea project create New -R o/r
 ✓ created board "B" (id 7)
 -> ok
 

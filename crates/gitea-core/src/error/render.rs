@@ -821,8 +821,17 @@ pub struct Command {
     repo: Option<String>,
     /// Flags added after the command was built, pasted as given.
     flags: Vec<String>,
-    /// Operands, unquoted; quoted when printed.
-    operands: Vec<String>,
+    /// Operands, in order: data, quoted when printed, and placeholders, printed as written.
+    operands: Vec<Operand>,
+}
+
+/// One operand of a [`Command`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Operand {
+    /// Data the user or the server named, unquoted; quoted when printed.
+    Data(String),
+    /// A placeholder the user fills in (`<TITLE>`), printed as written.
+    Placeholder(String),
 }
 
 impl Command {
@@ -842,7 +851,16 @@ impl Command {
     /// behind `--` when any operand starts with `-`.
     #[must_use]
     pub fn operand(mut self, operand: &str) -> Self {
-        self.operands.push(operand.to_owned());
+        self.operands.push(Operand::Data(operand.to_owned()));
+        self
+    }
+
+    /// One more operand that is a placeholder for the user to fill in (`<TITLE>`): printed as
+    /// written, unquoted like a placeholder in a flag, and in its place among the operands, so
+    /// behind `--` with them when one of them looks like a flag.
+    #[must_use]
+    pub fn placeholder(mut self, placeholder: &str) -> Self {
+        self.operands.push(Operand::Placeholder(placeholder.to_owned()));
         self
     }
 
@@ -917,9 +935,13 @@ impl Command {
     /// The command as quoted for a shell, before [`defanged`].
     fn write_raw(&self, f: &mut String) -> std::fmt::Result {
         let operands = |f: &mut String| {
-            self.operands.iter().try_for_each(|o| write!(f, " {}", crate::dry_run::shell_word(o)))
+            self.operands.iter().try_for_each(|o| match o {
+                Operand::Data(d) => write!(f, " {}", crate::dry_run::shell_word(d)),
+                Operand::Placeholder(p) => write!(f, " {p}"),
+            })
         };
-        let flag_like = self.operands.iter().any(|o| o.starts_with('-'));
+        let flag_like =
+            self.operands.iter().any(|o| matches!(o, Operand::Data(d) if d.starts_with('-')));
         write!(f, "gea {}", self.words)?;
         if !flag_like {
             operands(f)?;
@@ -5403,6 +5425,27 @@ mod tests {
         assert_eq!(
             ci_command("logs", Some("-wip"), host, Some(&slug)).to_string(),
             "gea ci logs --host h.example -R o/r -- -wip"
+        );
+    }
+
+    /// A placeholder the user fills in (`<TITLE>`) is an operand in its place, printed as
+    /// written: quoting it would make it look like a value to keep. It never puts the operands
+    /// behind `--`, and follows the `--` an operand that looks like a flag does.
+    #[test]
+    fn a_placeholder_is_an_unquoted_operand_in_its_place() {
+        let slug = RepoSlug::new("o", "r");
+        let host = Some("h.example");
+        assert_eq!(
+            command_with("project column add", &["Roadmap"], host, Some(&slug))
+                .placeholder("<TITLE>")
+                .to_string(),
+            "gea project column add Roadmap <TITLE> --host h.example -R o/r"
+        );
+        assert_eq!(
+            command_with("project column add", &["-wip"], host, Some(&slug))
+                .placeholder("<TITLE>")
+                .to_string(),
+            "gea project column add --host h.example -R o/r -- -wip <TITLE>"
         );
     }
 

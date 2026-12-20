@@ -286,6 +286,88 @@ fn a_board_round_trips_through_the_porcelain() {
     run(&["project", "delete", "Roadmap", "--yes"]);
 }
 
+/// The board verbs that change a board in place, against a real Gitea: `edit` (title and card
+/// type), `card remove`, the card type at creation, `create --update-existing`, and closing and
+/// deleting two boards in one call.
+///
+/// What it pins about the server: `card_type` is stored and answered back on both the create
+/// and the edit routes, and removing a card is a DELETE on the column that holds it, after which
+/// the column is empty.
+#[test]
+fn boards_can_be_edited_and_cards_removed() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: [
+        "project edit",
+        "project card remove",
+        "project create",
+        "project close",
+        "project delete",
+        "project view",
+        "project list"
+    ]);
+    let repo = TestRepo::create_initialized(inst, "boardedit");
+    enable_projects(&repo);
+    let (code, body) = repo.api("POST", "/issues", Some(r#"{"title":"a card"}"#));
+    assert!((200..300).contains(&code), "seeding an issue failed ({code}): {body}");
+
+    let r = repo.flag();
+    let repo_flag: [&str; 2] = [r[0].as_str(), r[1].as_str()];
+    let gea = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend_from_slice(&repo_flag);
+        inst.gea(&full)
+    };
+    let run = |args: &[&str]| {
+        let run = gea(args);
+        run.assert_ok(&format!("gea {}", args.join(" ")));
+        run.stdout.clone()
+    };
+    let card_type = |title: &str| {
+        let json = run(&["project", "view", title, "--json", "card_type"]);
+        let v: serde_json::Value = serde_json::from_str(&json).expect("view --json is JSON");
+        v["card_type"].as_str().unwrap_or_default().to_owned()
+    };
+
+    run(&[
+        "project",
+        "create",
+        "Plan",
+        "--card-type",
+        "text-only",
+        "--from-template",
+        "basic-kanban",
+    ]);
+    assert_eq!(card_type("Plan"), "text_only");
+
+    let taken = gea(&["project", "create", "plan"]);
+    assert_eq!(taken.code, Some(2), "a taken title must be refused: {}", taken.stderr);
+    run(&["project", "create", "Plan", "--update-existing", "--card-type", "images-and-text"]);
+    assert_eq!(card_type("Plan"), "images_and_text", "--update-existing sets the card type");
+
+    run(&["project", "edit", "Plan", "--title", "Plan B", "--card-type", "text-only"]);
+    assert_eq!(card_type("Plan B"), "text_only");
+
+    run(&["project", "card", "add", "1", "--project", "Plan B"]);
+    run(&["project", "card", "remove", "1", "--project", "Plan B"]);
+    let json = run(&["project", "view", "Plan B", "--json", "columns"]);
+    let board: serde_json::Value = serde_json::from_str(&json).expect("view --json is JSON");
+    let cards: usize = board["columns"]
+        .as_array()
+        .map(|cs| cs.iter().map(|c| c["cards"].as_array().map_or(0, Vec::len)).sum())
+        .unwrap_or_default();
+    assert_eq!(cards, 0, "the card is still on the board:\n{json}");
+    let again = gea(&["project", "card", "remove", "1", "--project", "Plan B"]);
+    assert_eq!(again.code, Some(2), "an issue not on the board: {}", again.stderr);
+
+    run(&["project", "create", "Other"]);
+    run(&["project", "close", "Plan B", "Other"]);
+    let json = run(&["project", "list", "--state", "closed", "--json", "title"]);
+    assert!(json.contains("Plan B") && json.contains("Other"), "not both closed:\n{json}");
+    run(&["project", "delete", "Plan B", "Other", "--yes"]);
+    let json = run(&["project", "list", "--state", "all", "--json", "title"]);
+    assert_eq!(json.trim(), "[]", "the boards survived:\n{json}");
+}
+
 /// An issue may sit on several boards, and putting it on a second must not take it off the first.
 ///
 /// Gitea's `POST /{owner}/{repo}/issues/projects` *replaces* an issue's set of boards: posting

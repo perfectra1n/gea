@@ -6,11 +6,47 @@
 
 use gitea_core::types::ids::{ColumnId, IssueId, IssueIndex, ProjectId};
 
+/// How a board's cards are drawn: Gitea's `card_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardType {
+    /// The issue's title only
+    TextOnly,
+    /// The title, and the first image attached to the issue (the web UI's default)
+    #[default]
+    ImagesAndText,
+}
+
+impl CardType {
+    /// The value the API takes and answers with.
+    pub fn as_gitea(self) -> &'static str {
+        match self {
+            Self::TextOnly => "text_only",
+            Self::ImagesAndText => "images_and_text",
+        }
+    }
+
+    /// The API's value, or `None` for one this version of gea does not know.
+    pub fn from_gitea(value: &str) -> Option<Self> {
+        [Self::TextOnly, Self::ImagesAndText].into_iter().find(|t| t.as_gitea() == value)
+    }
+
+    /// For a person: `text only`, `images and text`.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::TextOnly => "text only",
+            Self::ImagesAndText => "images and text",
+        }
+    }
+}
+
 /// A board with its columns and cards.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Board {
     pub id: ProjectId,
     pub title: String,
+    /// `None` when the server sent a card type gea does not know.
+    pub card_type: Option<CardType>,
     pub columns: Vec<Column>,
 }
 
@@ -67,6 +103,8 @@ pub struct ProjectRef {
     pub id: ProjectId,
     pub title: String,
     pub closed: bool,
+    /// `None` when the server sent a card type gea does not know.
+    pub card_type: Option<CardType>,
     /// The board's page, which is what `view --web` opens.
     #[serde(skip)]
     pub html_url: String,
@@ -76,6 +114,12 @@ impl From<gitea_model::Project> for ProjectRef {
     fn from(p: gitea_model::Project) -> Self {
         // `state`, not the deprecated `is_closed` that carries the same fact.
         let closed = p.state == gitea_model::ProjectState::Closed;
-        Self { id: ProjectId::new(p.id), title: p.title, closed, html_url: p.html_url }
+        Self {
+            id: ProjectId::new(p.id),
+            title: p.title,
+            closed,
+            card_type: CardType::from_gitea(&p.card_type),
+            html_url: p.html_url,
+        }
     }
 }

@@ -20,6 +20,7 @@ $ gea project list -R o/r --json
 id
 title
 closed
+card_type
 -> ok
 
 $ gea project list -R o/r --state closed
@@ -46,5 +47,6 @@ Done
 $ gea project view Roadmap -R o/r --json
 id
 title
+card_type
 columns
 -> ok

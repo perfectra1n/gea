@@ -475,7 +475,15 @@ set -eu
 #     honest additions (raise the budget, and record the measurement here).
 VERSION_BUDGET_MS=25
 HELP_BUDGET_MS=40
-SIZE_BUDGET=14680064   # 14 MiB; measured 12592128 (2026-10-10), ~2 MiB of headroom
+# 2026-12-20: raised for the release, label and project porcelain (release
+# edit-asset, label export/import, project edit/card remove). budget-check
+# measured 14763376 bytes; cargo bloat's own builds measured 14746152 against
+# main's 14566440 (+179712, 175.5 KiB): no new crate; cargo bloat
+# --crates puts all but ~6 KiB of it in `gea`, and -n 40 shows no step change
+# (release::run +8.5 KiB, project::dispatch +8.8 KiB, the label and project
+# clap trees ~25 KiB each, Porcelain::run and from_arg_matches +2.7 KiB each).
+# Set to measured + 1 MiB, rounded up to 256 KiB.
+SIZE_BUDGET=15990784   # 15.25 MiB; measured 14763376 (2026-12-20), ~1.2 MiB of headroom
 
 BIN=target/release/gea
 CSV=$(mktemp)
