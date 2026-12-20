@@ -17,6 +17,7 @@ use gitea_client::Api;
 use gitea_core::{ErrorKind, Result};
 use gitea_model::Repository;
 
+use crate::args::UserArg;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -39,7 +40,7 @@ Columns: name, description, visibility, and last update. Piped output is TSV.
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only forks
     #[arg(long, conflicts_with = "source")]
@@ -86,7 +87,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let owner = args.owner.clone();
+        let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
 
         if args.web {
             let who = match &owner {

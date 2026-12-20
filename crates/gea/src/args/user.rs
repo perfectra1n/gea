@@ -39,6 +39,15 @@ impl UserArg {
         user.unwrap_or(&Self::Me).resolve(api).await
     }
 
+    /// The login an optional user names, where leaving it out means no user at all: a filter
+    /// or an owner that is only there when given.
+    pub async fn resolve_opt(user: Option<&Self>, api: &Api) -> Result<Option<String>> {
+        match user {
+            Some(user) => user.resolve(api).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The login, when it is spelled out rather than `@me`.
     pub fn login(&self) -> Option<&str> {
         match self {
@@ -157,5 +166,46 @@ mod tests {
         assert_eq!(fake.call_count(), 0);
         assert_eq!(UserArg::resolve_or_me(None, &api).await.unwrap(), "tester");
         assert_eq!(fake.call_count(), 1);
+    }
+
+    /// Bug this prevents: an owner given as `@me` reaching the server as a user called `@me`.
+    /// Every owner argument that can be the authenticated user resolves it before the request
+    /// that names the owner.
+    #[test]
+    fn at_me_as_an_owner_is_the_authenticated_user() {
+        for argv in [
+            &["repo", "list", "@me"][..],
+            &["search", "repos", "--owner", "@me"],
+            &["search", "issues", "--owner", "@me"],
+            &["search", "prs", "--owner", "@me"],
+            &["admin", "repo", "list", "--owner", "@me"],
+            &["admin", "repo", "create", "x", "--owner", "@me"],
+            &["status", "--org", "@me"],
+            &["package", "list", "@me"],
+        ] {
+            let fake = Arc::new(
+                FakeTransport::new()
+                    .on(
+                        testing::method("GET"),
+                        "/api/v1/user",
+                        Canned::json(200, r#"{"id":1,"login":"tester"}"#),
+                    )
+                    .fallback(Canned::json(200, "[]")),
+            );
+            // What the command makes of an empty answer is not the point; the request is.
+            let _ = testing::run_argv(argv, fake.clone(), testing::checkout);
+            let calls: Vec<String> = fake
+                .calls()
+                .iter()
+                .filter(|c| c.path != "/api/v1/user")
+                .map(|c| format!("{} {}?{}", c.method, c.path, c.query))
+                .collect();
+            let argv = argv.join(" ");
+            assert!(calls.iter().any(|c| c.contains("tester")), "{argv}: {calls:#?}");
+            assert!(
+                !calls.iter().any(|c| c.contains("@me") || c.contains("%40me")),
+                "{argv}: {calls:#?}"
+            );
+        }
     }
 }

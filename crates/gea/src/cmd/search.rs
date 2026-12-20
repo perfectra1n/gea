@@ -21,7 +21,7 @@ use gitea_client::{Api, query};
 use gitea_core::error::{Error, Result};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
-use crate::args::{RepoSort, open_enum};
+use crate::args::{RepoSort, UserArg, open_enum};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -77,7 +77,7 @@ pub struct ReposArgs {
     pub query: Vec<String>,
     /// Only repositories owned by this user or organization
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
     /// Treat the query as a topic name
     #[arg(long)]
     pub topic: bool,
@@ -108,7 +108,7 @@ pub struct IssuesArgs {
     pub labels: Vec<String>,
     /// Only in repositories owned by this user or organization
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
     /// Only issues assigned to you
     #[arg(long)]
     pub assigned: bool,
@@ -187,8 +187,8 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
     };
     // `/repos/search` takes an owner *id*, not a name — so a name has to be resolved first. This
     // is the kind of thing a porcelain command exists to hide.
-    if let Some(owner) = &args.owner {
-        q.uid = Some(api.user().get(owner).await?.id.get());
+    if let Some(owner) = UserArg::resolve_opt(args.owner.as_ref(), api).await? {
+        q.uid = Some(api.user().get(&owner).await?.id.get());
     }
     let found = api.repo().search(&q).await?;
     let repos: Vec<Repository> = found.data;
@@ -222,13 +222,14 @@ async fn issues(
     pulls: bool,
 ) -> Result<()> {
     let limit = support::limit(None, globals);
+    let owner = UserArg::resolve_opt(args.owner.as_ref(), api).await?;
     let q = query::IssueSearchIssuesQuery {
         q: terms(&args.query),
         state: Some(args.state.as_query().to_owned()),
         // The API takes one comma-separated list, not a repeated parameter.
         labels: (!args.labels.is_empty()).then(|| args.labels.join(",")),
         milestones: (!args.milestones.is_empty()).then(|| args.milestones.join(",")),
-        owner: args.owner.clone(),
+        owner,
         assigned: args.assigned.then_some(true),
         created: args.created.then_some(true),
         mentioned: args.mentioned.then_some(true),

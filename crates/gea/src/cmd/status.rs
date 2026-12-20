@@ -40,7 +40,7 @@ use gitea_core::types::RepoSlug;
 use serde_json::{Value, json};
 
 use crate::api::paginate;
-use crate::args::{Refusal, StateFilter};
+use crate::args::{Refusal, StateFilter, UserArg};
 use crate::cmd::support;
 use crate::cmd::support::machine::Triad;
 use crate::global::GlobalOpts;
@@ -87,7 +87,7 @@ pub struct Args {
 
     /// Only look at repositories owned by this user or organization
     #[arg(short = 'o', long = "org", value_name = "OWNER")]
-    pub org: Option<String>,
+    pub org: Option<UserArg>,
 }
 
 const LONG_HELP: &str = "\
@@ -161,7 +161,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async {
         let rt = crate::runtime::Runtime::new(globals)?;
         term = *rt.term();
-        board = fetch(rt.client(), args.org.as_deref(), limit).await?;
+        let org = UserArg::resolve_opt(args.org.as_ref(), &support::api(&rt)).await?;
+        board = fetch(rt.client(), org.as_deref(), limit).await?;
         Ok(())
     })?;
 

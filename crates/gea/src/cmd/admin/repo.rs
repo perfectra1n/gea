@@ -13,7 +13,7 @@ use gitea_client::Api;
 use gitea_client::gitea_model::{CreateRepoOption, Repository};
 use gitea_core::error::Result;
 
-use crate::args::{RepoSort, open_enum};
+use crate::args::{RepoSort, UserArg, open_enum};
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -45,7 +45,7 @@ pub struct List {
 
     /// Only repositories owned by this account or organization
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only archived repositories, or with --no-archived only live ones
     #[arg(long)]
@@ -68,7 +68,7 @@ pub struct Create {
 
     /// The account or organization that will own it
     #[arg(long, value_name = "OWNER")]
-    pub owner: String,
+    pub owner: UserArg,
 
     /// One-line description
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -114,11 +114,12 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
+            let owner = UserArg::resolve_opt(a.owner.as_ref(), api).await?;
             let mut q = gitea_client::query::RepoSearchQuery::default().with_private(true);
             if let Some(text) = &a.query {
                 q = q.with_q(text);
             }
-            if let Some(owner) = &a.owner {
+            if let Some(owner) = &owner {
                 // `q` searches names; the API scopes to an owner by passing the owner's name in
                 // `q` together with `exclusive`, which is not the same thing. Using the documented
                 // route — a `user/{owner}` prefix is not supported here — means we filter after
@@ -141,7 +142,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             }
 
             let found = api.repo().search(&q).await?;
-            let repos: Vec<Repository> = match &a.owner {
+            let repos: Vec<Repository> = match &owner {
                 Some(owner) => found.data.into_iter().filter(|r| owned_by(r, owner)).collect(),
                 None => found.data,
             };
@@ -173,8 +174,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 template: Some(a.template),
                 trust_model: Default::default(),
             };
-            let repo = api.admin().create_repo(&a.owner, &body).await?;
-            emit.done(&format!("created {} for {}", repo.full_name, a.owner));
+            let owner = a.owner.resolve(api).await?;
+            let repo = api.admin().create_repo(&owner, &body).await?;
+            emit.done(&format!("created {} for {owner}", repo.full_name));
             emit.one(&repo, |t| detail(t, &repo))
         }
     }
@@ -287,7 +289,7 @@ mod tests {
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
         let mut args = list_args();
-        args.owner = Some("acme".to_owned());
+        args.owner = Some(UserArg::from("acme".to_owned()));
         let mut buf: Vec<u8> = Vec::new();
         {
             let mut emit =
@@ -312,7 +314,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let args = Create {
             name: "widget".into(),
-            owner: "acme".into(),
+            owner: UserArg::from("acme".to_owned()),
             description: None,
             private: true,
             auto_init: true,

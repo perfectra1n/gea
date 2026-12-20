@@ -145,10 +145,11 @@ mod tests {
     /// as a login called `@me` instead of the authenticated user. An argument whose value names
     /// or whose name says it holds a user must parse as [`super::UserArg`], which is what resolves
     /// `@me`; `gea raw` and `gea api` pass values through as the API spells them, so they are
-    /// not held to it.
+    /// not held to it. An `OWNER` is held to it too: it may be an organization, but `@me` is a
+    /// user, so it can always be the authenticated one.
     #[test]
     fn every_user_valued_argument_is_a_user_arg() {
-        const USER_VALUES: &[&str] = &["USER", "LOGIN", "USERNAME"];
+        const USER_VALUES: &[&str] = &["USER", "LOGIN", "USERNAME", "OWNER"];
         const USER_IDS: &[&str] = &[
             "user",
             "username",
