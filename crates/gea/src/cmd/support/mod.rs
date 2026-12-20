@@ -251,6 +251,12 @@ impl<'a> Reach<'a> {
         self.build(words, Who::Another)
     }
 
+    /// `gea <words>` as the caller, for a command that refuses `--sudo` (a package registry
+    /// write acts as the token's own user): `--host` and `--login`, no `--sudo`.
+    pub fn without_sudo(&self, words: &str) -> Command {
+        self.build(words, Who::TokenOwner)
+    }
+
     fn build(&self, words: &str, who: Who) -> Command {
         let g = self.globals;
         let host = crate::session::instance()
@@ -262,6 +268,7 @@ impl<'a> Reach<'a> {
         };
         let identity = match who {
             Who::Caller => [("--login", &g.login), ("--sudo", &g.sudo)],
+            Who::TokenOwner => [("--login", &g.login), ("--sudo", &None)],
             Who::Another => [("--login", &None), ("--sudo", &None)],
         };
         identity.into_iter().fold(cmd, |cmd, (flag, value)| match value {
@@ -275,6 +282,8 @@ impl<'a> Reach<'a> {
 #[derive(Debug, Clone, Copy)]
 enum Who {
     Caller,
+    /// The caller, as the token's own user rather than whoever `--sudo` named.
+    TokenOwner,
     Another,
 }
 
@@ -297,6 +306,11 @@ mod tests {
         assert_eq!(
             Reach::of(&g).for_another("org list").to_string(),
             "gea org list --host staging.example"
+        );
+        // A command that refuses --sudo keeps the account and drops whoever --sudo named.
+        assert_eq!(
+            Reach::of(&g).without_sudo("package upload").to_string(),
+            "gea package upload --host staging.example --login ops"
         );
 
         // A host named only by -R is carried as --host.

@@ -93,6 +93,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
 use gitea_core::error::Result;
+use gitea_core::error::render::Command;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
@@ -321,6 +322,19 @@ impl ScopeArgs {
             Ok(rt.repo(globals)?.slug.clone())
         })
     }
+
+    /// `cmd` naming the same collection again: `--org NAME`, `--user` or `--global`, or `-R
+    /// OWNER/NAME` when the repository was named with `-R` (a repository found from the checkout
+    /// is found the same way where the command is pasted).
+    fn scoped(&self, cmd: Command, globals: &GlobalOpts) -> Command {
+        match (&self.org, self.user, self.global, &globals.repo) {
+            (Some(org), _, _, _) => cmd.flag_value("--org", org),
+            (None, true, _, _) => cmd.flag("--user"),
+            (None, false, true, _) => cmd.flag("--global"),
+            (None, false, false, Some(repo)) => cmd.with_repo(&repo.slug),
+            (None, false, false, None) => cmd,
+        }
+    }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -341,7 +355,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Edit(a) => {
             SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
             let config = config_from(&a.field)?;
-            refuse_secret_on_edit(&config, a.secret_file.as_ref(), support::Reach::of(globals))?;
+            refuse_secret_on_edit(&config, a.secret_file.as_ref(), |words| {
+                a.scope.scoped(support::Reach::of(globals).command(words), globals)
+            })?;
             let header = a
                 .authorization_header_file
                 .as_ref()
@@ -730,12 +746,13 @@ fn create_config(args: &CreateArgs) -> Result<(BTreeMap<String, String>, Option<
 const SECRET: &str = "secret";
 
 /// D7: Gitea's `editHook` never reads `config.secret` (see the module docs), so an edit that
-/// carries one would report success and change nothing. Refused before any request. `reach` is
-/// how the commands the refusal names reach this instance.
+/// carries one would report success and change nothing. Refused before any request. `again`
+/// builds each command the refusal names: reaching this instance, on the hook's collection
+/// ([`ScopeArgs::scoped`]).
 fn refuse_secret_on_edit(
     config: &BTreeMap<String, String>,
     file: Option<&FileArg>,
-    reach: support::Reach<'_>,
+    again: impl Fn(&str) -> Command,
 ) -> Result<()> {
     if file.is_none() && !config.contains_key(SECRET) {
         return Ok(());
@@ -743,8 +760,8 @@ fn refuse_secret_on_edit(
     Err(support::usage(format!(
         "Gitea cannot change a hook's signing secret; delete and recreate the hook \
          (`{}` then `{}`)",
-        reach.command("webhook delete ID"),
-        reach.command("webhook create … --secret-file FILE"),
+        again("webhook delete ID"),
+        again("webhook create …").flag("--secret-file FILE"),
     )))
 }
 
@@ -1554,6 +1571,23 @@ mod files_names_and_urls {
             assert_eq!(err.exit_code(), 2, "{argv:?}");
             assert!(err.to_string().contains("recreate"), "{err}");
             assert!(t::requests(&fake).is_empty(), "{argv:?}: {:?}", t::requests(&fake));
+        }
+    }
+
+    /// The recreate advice names the hook's collection again, so the pasted commands act on the
+    /// same hooks the edit was for.
+    #[test]
+    fn the_recreate_advice_keeps_the_scope() {
+        for (scope, expect) in [
+            (vec!["--org", "acme"], "--org acme"),
+            (vec!["--global"], "--global"),
+            (vec!["-R", "acme/site"], "-R acme/site"),
+        ] {
+            let mut argv = vec!["webhook", "edit", "4", "-f", "secret=x"];
+            argv.extend(&scope);
+            let err = t::run_argv(&argv, forge(), t::checkout).unwrap_err().to_string();
+            assert!(err.contains(&format!("gea webhook delete ID {expect}`")), "{err}");
+            assert!(err.contains(&format!("{expect} --secret-file FILE")), "{err}");
         }
     }
 

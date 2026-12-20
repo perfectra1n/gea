@@ -406,7 +406,8 @@ fn nothing(reach: support::Reach<'_>, owner: &str, args: &ListArgs) -> String {
     };
     format!(
         "{owner} has no packages{suffix}. Publish with the registry's own tool, such as cargo publish, npm publish, or docker push, or upload to the generic registry with {}.",
-        reach.command("package upload")
+        // `upload` refuses --sudo, so the command it names leaves it out.
+        reach.without_sudo("package upload")
     )
 }
 
@@ -656,7 +657,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
                     "{shown} is already linked to a repository of {owner} you cannot access; \
                      someone with write access to it (an owner of {owner}, or a site \
                      administrator) can unlink it with `{}`",
-                    package.again(reach.command("package unlink"), &owner)
+                    package.again(reach.for_another("package unlink"), &owner)
                 ))
             } else {
                 e
@@ -695,7 +696,7 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
                 "{shown} is linked to a repository of {owner} you cannot access; someone with \
                  write access to it (an owner of {owner}, or a site administrator) can unlink it \
                  with `{}`",
-                package.again(reach.command("package unlink"), &owner)
+                package.again(reach.for_another("package unlink"), &owner)
             )));
         }
         Err(e) => return Err(e),
@@ -894,8 +895,7 @@ impl std::str::FromStr for GenericVersion {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         if s.is_empty()
             || s.trim() != s
-            || s == "."
-            || s == ".."
+            || gitea_core::http::encode::refuse_dots(s).is_err()
             || s.contains('/')
             || s.starts_with('-')
         {
@@ -988,6 +988,9 @@ fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
                 defang_line(&path.to_string_lossy())
             )));
         }
+        // A name that decodes to `.` or `..` would address another route; refused here, before
+        // any file is sent, rather than part-way through the upload.
+        gitea_core::http::encode::refuse_dots(name)?;
         if !generic_file_name_ok(name) {
             return Err(usage(format!(
                 "the generic registry cannot store a file named {name:?}: a name may hold ASCII \
@@ -1288,8 +1291,7 @@ fn partly_uploaded(
     })
 }
 
-/// `gea package upload` of `files` to `target`, ready to paste. A path starting with `-` puts
-/// `--` before the operands, so it is not read as a flag.
+/// `gea package upload` of `files` to `target`, ready to paste.
 fn upload_command(target: &Target<'_>, files: &[&Upload], reach: support::Reach<'_>) -> Command {
     let cmd = reach
         .command("package upload")
@@ -2599,7 +2601,7 @@ mod whole_package {
         );
         let retry = retry[0].to_string();
         assert!(retry.starts_with("gea package upload tool 1.0 "), "{retry}");
-        assert!(retry.contains("b.bin") && retry.contains("--owner acme"), "{retry}");
+        assert!(retry.contains("b.bin --host forge.test --owner acme"), "{retry}");
         assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/b.bin").len(), 1);
     }
 
@@ -2628,7 +2630,7 @@ mod whole_package {
         let ErrorKind::PartlyDone { retry, failed, .. } = err.kind() else { panic!("{err:?}") };
         assert_eq!(retry.len(), 1, "{retry:?}");
         let retry = retry[0].to_string();
-        assert!(retry.contains("c.bin") && !retry.contains("b.bin"), "{retry}");
+        assert!(retry.contains("c.bin --host") && !retry.contains("b.bin"), "{retry}");
         assert!(failed[0].1.reason.contains("immutable"), "{failed:?}");
     }
 
@@ -2794,8 +2796,19 @@ mod generic_names {
             assert!(bad.parse::<GenericName>().is_err(), "{bad}");
         }
         assert!("1.0 beta".parse::<GenericVersion>().is_ok());
-        for bad in ["", " 1.0", "1.0 ", ".", "..", "1.0/x", "-rc1"] {
+        for bad in ["", " 1.0", "1.0 ", ".", "..", "%2e%2e", "..;x", "1.0/x", "-rc1"] {
             assert!(bad.parse::<GenericVersion>().is_err(), "{bad:?}");
+        }
+        // A file name that decodes to `.` or `..` is refused before any upload starts.
+        let dir = tempfile::tempdir().unwrap();
+        let fine = dir.path().join("a.bin");
+        std::fs::write(&fine, b"x").unwrap();
+        for bad in ["%2e%2e", "..;", ".;"] {
+            let path = dir.path().join(bad);
+            std::fs::write(&path, b"x").unwrap();
+            let err = super::upload_files(&[fine.clone(), path]).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad}: {err}");
+            assert!(err.to_string().contains("request path"), "{bad}: {err}");
         }
         for ok in ["a.bin", "tool (linux) [x86_64]~{1}!@#$%^&.tar.gz", "a b"] {
             assert!(generic_file_name_ok(ok), "{ok}");
