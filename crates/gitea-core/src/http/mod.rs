@@ -983,6 +983,19 @@ impl Client {
         }
     }
 
+    /// The context for an error about `req` as a whole, such as a listing that never ended:
+    /// what [`Error::with_ctx`] attaches when the request itself was answered and what failed
+    /// is the command's walk over it. Its path carries the request's query, a secret in it
+    /// masked, so a remedy that repeats the request asks for the same thing.
+    pub fn request_ctx(&self, req: &Request) -> RequestCtx {
+        let mut ctx = self.ctx(req, None);
+        if !req.query.is_empty() {
+            let qs = encode::query_string(req.query.iter().map(|(k, v)| (k.as_ref(), v.as_str())));
+            ctx.path = ctx.path.map(|p| redact::url(&format!("{p}?{qs}")).into_owned());
+        }
+        ctx
+    }
+
     async fn error_from(
         &self,
         req: &Request,
@@ -1434,9 +1447,12 @@ impl<T: DeserializeOwned> PageWalk<T> {
 
         // Rule (f) arrives here as an `Err`: the instance never signalled an end and we refuse
         // to keep asking. Context is attached so the message names the collection that ran away
-        // (`request: GET /api/v1/repos/o/r/issues`) rather than leaving the user to guess which
-        // of a command's several streams it was.
-        match self.paginator.advance(&info).map_err(|e| e.with_ctx(self.client.ctx(&req, None)))? {
+        // (`request: GET /api/v1/repos/o/r/issues?state=closed`) rather than leaving the user to
+        // guess which of a command's several streams it was: the collection as it was asked
+        // for, without the `page` and `limit` this walk added.
+        let client = &self.client;
+        let base = &self.req;
+        match self.paginator.advance(&info).map_err(|e| e.with_ctx(client.request_ctx(base)))? {
             paginate::Next::Stop(reason) => {
                 self.done = true;
                 self.stopped = Some(reason);
@@ -2163,5 +2179,24 @@ mod tests {
         assert_eq!(req.clone().scope, Some("read:repository"));
         assert_eq!(req.scope, Some("read:repository"));
         assert_eq!(Request::get("/user").scope, None, "nothing is assumed for a bare request");
+    }
+
+    /// Bug this prevents: a listing that never ended naming its collection without the query it
+    /// was asked with, so the remedy's `gea api … --paginate --limit 500` listed something else
+    /// (every state where `state=closed` was asked). The error carries the collection's own
+    /// query, a secret in it masked, and not the `page`/`limit` the walk added.
+    #[tokio::test]
+    async fn a_runaway_listing_names_its_collection_with_its_query() {
+        let t = FakeTransport::new()
+            .on(Method::GET, "/api/v1/repos/o/r/issues", Canned::json(200, "[1,2,3]"))
+            .fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let req = Request::get("/repos/o/r/issues").query("state", "closed").query("token", "s3");
+        use futures::TryStreamExt;
+        let err = client(t).items::<u32>(req).try_collect::<Vec<_>>().await.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
+        assert_eq!(
+            err.ctx.path.as_deref(),
+            Some("/api/v1/repos/o/r/issues?state=closed&token=<redacted>")
+        );
     }
 }

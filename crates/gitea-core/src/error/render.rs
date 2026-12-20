@@ -631,7 +631,7 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
 /// through" mean: repeating a `DELETE` to find out would send it again.
 fn api_command(ctx: &RequestCtx) -> Step {
     let Some(path) = ctx.path.as_deref() else {
-        return Step::Cmd(api_request(ctx, None));
+        return Step::Prose("check the resource the request acted on".to_owned());
     };
     match read_back(ctx.method.as_deref(), api_rel(path)) {
         ReadBack::Path(rel) => Step::Cmd(api_words(ctx, &rel, None)),
@@ -639,12 +639,11 @@ fn api_command(ctx: &RequestCtx) -> Step {
     }
 }
 
-/// `gea api [-X method] <path>` for the failed request's path, on the instance it ran against.
-fn api_request(ctx: &RequestCtx, method: Option<&str>) -> String {
-    let Some(path) = ctx.path.as_deref() else {
-        return "gea auth status".to_owned();
-    };
-    api_words(ctx, api_rel(path), method)
+/// `gea api <path>` for the failed request's path, on the instance it ran against; `None` when
+/// the error names no request, and then a remedy has no command step for it rather than one
+/// about something else.
+fn api_request(ctx: &RequestCtx) -> Option<String> {
+    Some(api_words(ctx, api_rel(ctx.path.as_deref()?), None))
 }
 
 /// A request path relative to `/api/v1/`, as `gea api` takes it.
@@ -1814,29 +1813,32 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // The content of this advice is load-bearing: `http::paginate`'s rule-(f) test asserts
         // that the rendering names the page count, a `?page`-ignoring instance, a
         // header-stripping proxy, and something actionable. That is the contract, not decoration.
-        PaginationDidNotTerminate { pages, items } => a
-            .fact("pages fetched", pages.to_string())
-            .fact("items so far", items.to_string())
-            .todo(Line::text(
-                "the page limit was reached before the server indicated the end of the results.",
-            ))
-            .todo(Line::text(
-                "check whether the server ignores ?page or a proxy strips the Link and X-Total-Count headers.",
-            ))
-            .todo(
-                Line::text("1. inspect the response headers: ")
-                    .and_cmd(format!("{} -i", api_request(ctx, None)))
-                    .hang(3),
-            )
-            .todo(
-                Line::text("2. request a limited number of items: ")
-                    .and_cmd(format!("{} --paginate --limit 500", api_request(ctx, None)))
-                    .hang(3),
-            )
-            .todo(Line::text("3. report unexpected pagination behavior to the server or proxy administrator"))
-            .todo(Line::note(
-                "the request failed because the result may be incomplete.",
-            )),
+        PaginationDidNotTerminate { pages, items } => {
+            let a = a
+                .fact("pages fetched", pages.to_string())
+                .fact("items so far", items.to_string())
+                .todo(Line::text(
+                    "the page limit was reached before the server indicated the end of the results.",
+                ))
+                .todo(Line::text(
+                    "check whether the server ignores ?page or a proxy strips the Link and X-Total-Count headers.",
+                ));
+            let report = "report unexpected pagination behavior to the server or proxy administrator";
+            let a = match api_request(ctx) {
+                Some(cmd) => a
+                    .todo(Line::text("1. inspect the response headers: ").and_cmd(format!("{cmd} -i")).hang(3))
+                    .todo(
+                        Line::text("2. request a limited number of items: ")
+                            .and_cmd(format!("{cmd} --paginate --limit 500"))
+                            .hang(3),
+                    )
+                    .todo(Line::text(format!("3. {report}"))),
+                None => a
+                    .todo(Line::text("1. run the command again with --limit, to cap how many items it fetches"))
+                    .todo(Line::text(format!("2. {report}"))),
+            };
+            a.todo(Line::note("the request failed because the result may be incomplete."))
+        }
 
         RateLimited { host, retry_after } => a
             .fact("host", host)
@@ -4340,12 +4342,12 @@ mod tests {
             ..ctx
         };
         assert_eq!(
-            api_request(&ctx, None),
+            api_request(&ctx).unwrap_or_default(),
             "gea api 'repos/o/r/issues?state=all&page=2' --host 'bücher.example:3000'"
         );
         // Not known yet: as it was.
         assert_eq!(
-            api_request(&RequestCtx { instance: None, ..ctx }, None),
+            api_request(&RequestCtx { instance: None, ..ctx }).unwrap_or_default(),
             "gea api 'repos/o/r/issues?state=all&page=2'"
         );
     }
@@ -4368,6 +4370,26 @@ mod tests {
             Color::Never,
         );
         assert!(text.contains("gea api repos/o/r/issues --paginate --limit 500\n"), "{text}");
+    }
+
+    /// Bug this prevents: a remedy for an error that names no request (a listing that never
+    /// ended, as `gea api --paginate` raised it; a cancelled operation) falling back to `gea auth
+    /// status`, which reads nothing the step is about. Without a path there is no command step.
+    #[test]
+    fn a_remedy_with_no_request_names_no_command_for_it() {
+        let ctx = RequestCtx { path: None, method: None, ..ctx() };
+        for kind in [
+            ErrorKind::PaginationDidNotTerminate { pages: 10_000, items: 30_000 },
+            ErrorKind::Cancelled,
+            ErrorKind::Conflict { server_message: "busy".into() },
+            ErrorKind::UnexpectedStatus { status: 418, body_excerpt: "teapot".into() },
+        ] {
+            let name = variant_name(&kind);
+            let text =
+                render(&Error { kind: Box::new(kind), ctx: Box::new(ctx.clone()) }, Color::Never);
+            assert!(!text.contains("gea auth status"), "{name}: {text}");
+            assert!(!text.contains("gea api"), "{name}: {text}");
+        }
     }
 
     /// Bug this prevents: a dry run's remedy rebuilding the withheld write as a `gea api`
