@@ -60,7 +60,10 @@ impl DryRunLog {
 
     /// Record a withheld write and return the error that stops the command there.
     pub fn withhold(&self, what: Withheld) -> Error {
-        let err = Error::new(ErrorKind::DryRunWithheld { what: what.to_string() });
+        let mut err = Error::new(ErrorKind::DryRunWithheld { what: what.to_string() });
+        if let Withheld::Request(r) = &what {
+            err.ctx.withheld_body = Some(r.body.clone());
+        }
         if let Ok(mut entries) = self.entries.lock() {
             entries.push(what);
         }

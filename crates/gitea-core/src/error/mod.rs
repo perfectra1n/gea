@@ -44,11 +44,13 @@ impl Error {
 
     /// Attach request context. Called by the transport as an error propagates outward.
     ///
-    /// A hint already attached survives, unless the new context brings its own.
+    /// A hint, an instance or a withheld body already attached survives, unless the new context
+    /// brings its own.
     pub fn with_ctx(mut self, ctx: RequestCtx) -> Self {
         let hint = ctx.hint.or_else(|| self.ctx.hint.take());
         let instance = ctx.instance.or_else(|| self.ctx.instance.take());
-        self.ctx = Box::new(RequestCtx { hint, instance, ..ctx });
+        let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
+        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, ..ctx });
         self
     }
 
@@ -228,6 +230,9 @@ pub struct RequestCtx {
     /// The command's explanation of the failure, from [`Error::with_hint`]. Kept here rather
     /// than on [`Error`] so that `Error` stays two pointers wide.
     pub hint: Option<String>,
+    /// The body of a write a dry run withheld, masked as the dry run shows it: what lets the
+    /// remedy name the whole request rather than its first line. `None` for every other error.
+    pub withheld_body: Option<crate::dry_run::WithheldBody>,
 }
 
 /// What kind of credential was presented, as distinct from [`TokenSource`]'s *where it came

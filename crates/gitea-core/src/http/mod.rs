@@ -978,6 +978,8 @@ impl Client {
             instance: None,
             // The transport knows what failed, never why: only a command can explain that.
             hint: None,
+            // A dry run's withheld body is the dry-run transport's to attach, and survives this.
+            withheld_body: None,
         }
     }
 

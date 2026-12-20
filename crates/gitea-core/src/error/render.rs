@@ -609,6 +609,79 @@ fn api_resend(ctx: &RequestCtx) -> String {
     api_request(ctx, ctx.method.as_deref())
 }
 
+/// A withheld write as `gea api` sends it, for a dry run's "this step on its own".
+enum Replay {
+    /// The whole request: its line and its body. `masked` when the body shows a value as
+    /// [`MASK`](crate::http::redact::MASK), which the reader fills in.
+    Whole { cmd: String, masked: bool },
+    /// Only the request's line, because its body cannot be given to `gea api` (a form, an
+    /// upload); `body` says what it was.
+    LineOnly { cmd: String, body: String },
+}
+
+/// The withheld request as one `gea api` command, its body included: string fields as `-f`,
+/// integers and booleans as `-F`, when the body is a flat object of those, and otherwise the
+/// JSON itself fed to `--input -`. A body `gea api` cannot send gets the request line, said to
+/// be only that.
+fn api_replay(ctx: &RequestCtx) -> Replay {
+    use crate::dry_run::WithheldBody;
+    let line = api_resend(ctx);
+    let word = crate::dry_run::shell_word;
+    match &ctx.withheld_body {
+        None | Some(WithheldBody::None) => Replay::Whole { cmd: line, masked: false },
+        Some(WithheldBody::Json(v)) => {
+            let masked = shows_mask(v);
+            let cmd = match flat_fields(v) {
+                Some(fields) => {
+                    let mut cmd = line;
+                    for (flag, field) in fields {
+                        let _ = write!(cmd, " {flag} {}", word(&field));
+                    }
+                    cmd
+                }
+                None => format!("printf '%s' {} | {line} --input -", word(&v.to_string())),
+            };
+            Replay::Whole { cmd, masked }
+        }
+        Some(WithheldBody::Form(_)) => {
+            Replay::LineOnly { cmd: line, body: "a form, which gea api does not send".to_owned() }
+        }
+        Some(WithheldBody::Described(what)) => Replay::LineOnly { cmd: line, body: what.clone() },
+    }
+}
+
+/// `(flag, key=value)` per member of a flat JSON object, or `None` for anything `-f` and `-F`
+/// would not send back as it is: a nested value, a float, a null, an empty object, or a key
+/// that `gea api` reads as a path (`[`, `]`) or cannot carry (`=`).
+fn flat_fields(v: &serde_json::Value) -> Option<Vec<(&'static str, String)>> {
+    use serde_json::Value;
+    let obj = v.as_object().filter(|o| !o.is_empty())?;
+    obj.iter()
+        .map(|(k, v)| {
+            if k.is_empty() || k.contains(['[', ']', '=']) {
+                return None;
+            }
+            match v {
+                Value::String(s) => Some(("-f", format!("{k}={s}"))),
+                Value::Bool(b) => Some(("-F", format!("{k}={b}"))),
+                Value::Number(n) if n.is_i64() || n.is_u64() => Some(("-F", format!("{k}={n}"))),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether a JSON value shows a masked value anywhere in it.
+fn shows_mask(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => s == crate::http::redact::MASK,
+        Value::Array(a) => a.iter().any(shows_mask),
+        Value::Object(o) => o.values().any(shows_mask),
+        _ => false,
+    }
+}
+
 /// `gea api [-X method] <path>` for the failed request's path, on the instance it ran against.
 fn api_request(ctx: &RequestCtx, method: Option<&str>) -> String {
     let Some(path) = ctx.path.as_deref() else {
@@ -2033,13 +2106,35 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         // The command that would have run, verbatim for git and as its `gea api` equivalent for
         // a request: either is what "do it for real" means, one step at a time.
-        DryRunWithheld { what } => a
-            .todo(Line::text("no write was sent. Run the command again without --dry-run, or this step on its own:"))
-            .todo(Line::step(
-                1,
-                if what.starts_with("git ") { what.clone() } else { api_resend(ctx) },
-            ))
-            .todo(Line::note("a dry run stops at its first write, because later steps depend on its result.")),
+        DryRunWithheld { what } => {
+            let a = a.todo(Line::text(
+                "no write was sent. Run the command again without --dry-run, or this step on its own:",
+            ));
+            let a = if what.starts_with("git ") {
+                a.todo(Line::step(1, what.clone()))
+            } else {
+                match api_replay(ctx) {
+                    Replay::Whole { cmd, masked } => {
+                        let a = a.todo(Line::step(1, cmd));
+                        if masked {
+                            a.todo(Line::note(format!(
+                                "put the real values where it says {}.",
+                                crate::http::redact::MASK
+                            )))
+                        } else {
+                            a
+                        }
+                    }
+                    Replay::LineOnly { cmd, body } => a
+                        .todo(Line::step(1, cmd).and_text("  (the request line only)"))
+                        .todo(Line::note(format!(
+                            "its body ({body}) is not part of this line, so it is not the \
+                             request to run."
+                        ))),
+                }
+            };
+            a.todo(Line::note("a dry run stops at its first write, because later steps depend on its result."))
+        }
     }
 }
 
@@ -2287,6 +2382,7 @@ mod tests {
             credential_kind: Some(CredentialKind::Pat),
             instance: None,
             hint: None,
+            withheld_body: None,
         }
     }
 
@@ -4288,6 +4384,69 @@ mod tests {
             api_resend(&RequestCtx { instance: None, ..ctx }),
             "gea api 'repos/o/r/issues?state=all&page=2'"
         );
+    }
+
+    /// Bug this prevents: a dry run's "this step on its own" naming `gea api -X POST <path>`
+    /// with no body, which is a different write from the one withheld. The body goes with it:
+    /// as `-f`/`-F` fields when it is a flat object of strings, integers and booleans, as the
+    /// JSON fed to `--input -` otherwise, masked values pointed out; a body `gea api` cannot send
+    /// leaves the request line, said to be only that.
+    #[test]
+    fn a_withheld_write_is_named_with_its_body() {
+        use crate::dry_run::{DryRunLog, Withheld, WithheldBody, WithheldRequest};
+        let withheld = |body: WithheldBody| {
+            let log = DryRunLog::new();
+            let err = log.withhold(Withheld::Request(WithheldRequest {
+                method: http::Method::POST,
+                url: "https://git.example.org/api/v1/repos/o/r/issues".into(),
+                body,
+            }));
+            // As the client attaches the request on the way out: the body survives it.
+            let err = err.with_ctx(RequestCtx {
+                method: Some("POST".into()),
+                path: Some("/api/v1/repos/o/r/issues".into()),
+                ..RequestCtx::default()
+            });
+            render(&err, Color::Never)
+        };
+        let json = |s: &str| WithheldBody::Json(serde_json::from_str(s).unwrap());
+
+        let text = withheld(json(r#"{"title":"two words","milestone":3,"closed":false}"#));
+        assert!(
+            text.contains(
+                "1. gea api -X POST repos/o/r/issues -f 'title=two words' -F milestone=3 -F \
+                 closed=false\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("request line only"), "{text}");
+
+        let text = withheld(json(r#"{"labels":[1,2],"title":"it's"}"#));
+        assert!(
+            text.contains(
+                r#"1. printf '%s' '{"labels":[1,2],"title":"it'\''s"}' | gea api -X POST repos/o/r/issues --input -"#
+            ),
+            "{text}"
+        );
+
+        let text = withheld(json(r#"{"token":"<redacted>","name":"ci"}"#));
+        assert!(text.contains("-f 'token=<redacted>'"), "{text}");
+        assert!(text.contains("note: put the real values where it says <redacted>."), "{text}");
+
+        let text = withheld(WithheldBody::None);
+        assert!(text.contains("1. gea api -X POST repos/o/r/issues\n"), "{text}");
+
+        for body in [
+            WithheldBody::Form(vec![("a".into(), "b".into())]),
+            WithheldBody::Described("multipart body from notes.zip".into()),
+        ] {
+            let text = withheld(body);
+            assert!(
+                text.contains("1. gea api -X POST repos/o/r/issues  (the request line only)"),
+                "{text}"
+            );
+            assert!(text.contains("so it is not the request to run"), "{text}");
+        }
     }
 
     /// Bug this prevents: after a cancelled `DELETE` or a refused `PATCH`/`POST`, "read the
