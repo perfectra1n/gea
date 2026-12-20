@@ -710,11 +710,28 @@ def check_zero_body():
 # and the receiver of a `.as_str()` comparison, which may be spelled
 # `item["state"]`.
 
-_PLUMBING_OWNERS = (
-    "crates/gea/src/cmd/support/",
-    "crates/gea/src/output/",
-    "crates/gea/src/args/",
-)
+# Each owner (a path prefix: a directory or one file) is exempt from the labels
+# it owns and from nothing else, so an owner that reaches past *another*
+# owner's plumbing still counts.
+_PLUMBING_OWNERS = {
+    # The one place a prompt is shown or a browser opened.
+    "crates/gea/src/cmd/support/interact.rs": {"inquire", "open::that/with"},
+    # The output pipeline is defined in `output`, and built for a command by
+    # `support::machine`.
+    "crates/gea/src/output/": {"Pipeline::new"},
+    "crates/gea/src/cmd/support/machine.rs": {"Pipeline::new"},
+    # Typed arguments, with their possible values, live in `args`.
+    "crates/gea/src/args/": {"value_parser = ["},
+}
+
+
+def _owned_labels(path: str) -> set:
+    """The labels the owner(s) of `path` own."""
+    owned = set()
+    for prefix, labels in _PLUMBING_OWNERS.items():
+        if path.startswith(prefix):
+            owned |= labels
+    return owned
 
 # (label, regex over scrubbed text, path prefixes that own the construct)
 _PLUMBING_SIMPLE = [
@@ -763,14 +780,39 @@ def _receiver_start(s: str, end: int) -> int:
     return i
 
 
+def _enclosing_open(s: str, i: int) -> int:
+    """Index of the unmatched `(` that encloses position `i`, or -1."""
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        if s[j] in ")]}":
+            depth += 1
+        elif s[j] in "([{":
+            if depth == 0:
+                return j if s[j] == "(" else -1
+            depth -= 1
+    return -1
+
+
 def _is_pattern(s: str, m) -> bool:
     """Is the `Variant(` at `m` a pattern -- a match arm, an or-pattern, or a
-    `let .. else` -- rather than a construction? Reading a usage error's message
-    back is not building a second one."""
-    if re.search(r"\blet\s+$", s[: m.start()]):
-        return True
-    close = _matching(s, m.end() - 1)
-    return close >= 0 and re.match(r"\s*(?:=>|\||if\b)", s[close + 1 :]) is not None
+    `let .. else`, alone or inside a tuple pattern (`(Variant(m), None) =>`) --
+    rather than a construction? Reading a usage error's message back is not
+    building a second one."""
+    start, close = m.start(), _matching(s, m.end() - 1)
+    while close >= 0:
+        if re.search(r"\blet\s+$", s[:start]):
+            return True
+        after = s[close + 1 :]
+        if re.match(r"\s*(?:=>|\||if\b)", after):
+            return True
+        # An element of a tuple: the tuple is the pattern, or the construction.
+        if not re.match(r"\s*[,)]", after):
+            return False
+        start = _enclosing_open(s, start)
+        if start < 0:
+            return False
+        close = _matching(s, start)
+    return False
 
 
 def _relpath(path: str) -> str:
@@ -781,49 +823,48 @@ def scan_plumbing_text(scrubbed: str, original: str, path: str):
     """`[(lineno, label)]` for one file. `scrubbed` is `read(.., keep_quotes=True)`
     of `original`; `path` is repo-relative and decides which owners are exempt."""
     path = _relpath(path)
-    owned = path.startswith(_PLUMBING_OWNERS)
+    owned = _owned_labels(path)
     hits = []
 
     def line_of(off: int) -> int:
         return scrubbed.count("\n", 0, off) + 1
 
-    if not owned:
-        for label, pat, extra_owners in _PLUMBING_SIMPLE:
-            if extra_owners and path.startswith(extra_owners):
+    for label, pat, extra_owners in _PLUMBING_SIMPLE:
+        if label in owned or (extra_owners and path.startswith(extra_owners)):
+            continue
+        for m in pat.finditer(scrubbed):
+            if label == "ErrorKind::Usage" and _is_pattern(scrubbed, m):
                 continue
-            for m in pat.finditer(scrubbed):
-                if label == "ErrorKind::Usage" and _is_pattern(scrubbed, m):
-                    continue
-                hits.append((line_of(m.start()), label))
+            hits.append((line_of(m.start()), label))
 
-        # `x.state.as_str() == "open"` and `match x.status.as_str() { .. }`: a
-        # state compared as a string after it should already have been typed.
-        for m in _AS_STR.finditer(scrubbed):
-            start = _receiver_start(scrubbed, m.start())
-            receiver = original[start : m.start()]
-            if not _STATE_WORD.search(receiver):
-                continue
-            after = scrubbed[m.end() :].lstrip()
-            before = scrubbed[:start].rstrip()
-            if re.match(r'(?:==|!=)\s*"', after):
-                hits.append((line_of(m.start()), "state.as_str() == \"..\""))
-            elif re.search(r"\bmatch$", before):
-                hits.append((line_of(m.start()), "match state.as_str()"))
+    # `x.state.as_str() == "open"` and `match x.status.as_str() { .. }`: a
+    # state compared as a string after it should already have been typed.
+    for m in _AS_STR.finditer(scrubbed):
+        start = _receiver_start(scrubbed, m.start())
+        receiver = original[start : m.start()]
+        if not _STATE_WORD.search(receiver):
+            continue
+        after = scrubbed[m.end() :].lstrip()
+        before = scrubbed[:start].rstrip()
+        if re.match(r'(?:==|!=)\s*"', after):
+            hits.append((line_of(m.start()), "state.as_str() == \"..\""))
+        elif re.search(r"\bmatch$", before):
+            hits.append((line_of(m.start()), "match state.as_str()"))
 
-        # `std::env::var("GEA_..")` outside the module that owns the variables.
-        # `crate::env::var(..)` is that module, so the `std::` prefix is required.
-        if path not in ("crates/gea/src/env.rs", "crates/gea/src/runtime.rs"):
-            for m in _ENV_VAR.finditer(scrubbed):
-                if original.startswith("GEA_", m.end()):
-                    hits.append((line_of(m.start()), 'std::env::var("GEA_'))
+    # `std::env::var("GEA_..")` outside the module that owns the variables.
+    # `crate::env::var(..)` is that module, so the `std::` prefix is required.
+    if path not in ("crates/gea/src/env.rs", "crates/gea/src/runtime.rs"):
+        for m in _ENV_VAR.finditer(scrubbed):
+            if original.startswith("GEA_", m.end()):
+                hits.append((line_of(m.start()), 'std::env::var("GEA_'))
 
-        # Direct stderr writes. main.rs and exit.rs own the process's last words;
-        # xtask is a developer tool whose stderr IS its interface.
-        if path not in ("crates/gea/src/main.rs", "crates/gea/src/exit.rs") and not path.startswith(
-            "crates/xtask/"
-        ):
-            for m in _PRINT.finditer(scrubbed):
-                hits.append((line_of(m.start()), "eprintln!/eprint!"))
+    # Direct stderr writes. main.rs and exit.rs own the process's last words;
+    # xtask is a developer tool whose stderr IS its interface.
+    if path not in ("crates/gea/src/main.rs", "crates/gea/src/exit.rs") and not path.startswith(
+        "crates/xtask/"
+    ):
+        for m in _PRINT.finditer(scrubbed):
+            hits.append((line_of(m.start()), "eprintln!/eprint!"))
 
     # `#[allow(..)]` must say why. Owners are not exempt: this is not plumbing,
     # it is the rule that every suppression carries its reason.
@@ -1123,6 +1164,10 @@ fn fine(kind: &Kind, name: &str, pr: &Pr) -> Result<()> {
         _ => {}
     }
     let ErrorKind::Usage(m) = err.kind() else { return Ok(()) };
+    match (err.kind(), hint) {
+        (ErrorKind::Usage(m), None) => {}
+        ((ErrorKind::Usage(m), _), _) | _ => {}
+    }
     Err(usage("pick one"))
 }
 """
@@ -1164,10 +1209,16 @@ def _selftest_plumbing():
         bad.append("patterns with no fixture: %r" % untested)
 
     # Each owner is exempt from what it owns, and from nothing else.
+    def but(*owned):
+        return [l for l in _PLUMBING_WANT if l not in owned]
+
     owners = [
-        ("crates/gea/src/cmd/support/interact.rs", ["#[allow] without reason"]),
-        ("crates/gea/src/output/mod.rs", ["#[allow] without reason"]),
-        ("crates/gea/src/args/mod.rs", ["#[allow] without reason"]),
+        ("crates/gea/src/cmd/support/interact.rs", but("inquire", "open::that/with")),
+        ("crates/gea/src/cmd/support/machine.rs", but("Pipeline::new")),
+        # Another file in `support` owns neither the prompt nor the pipeline.
+        ("crates/gea/src/cmd/support/targets.rs", _PLUMBING_WANT),
+        ("crates/gea/src/output/mod.rs", but("Pipeline::new")),
+        ("crates/gea/src/args/mod.rs", but("value_parser = [")),
         ("crates/gitea-core/src/error/mod.rs", [l for l in _PLUMBING_WANT if l not in ("ErrorKind::Usage", "fn usage")]),
         ("crates/gea/src/env.rs", [l for l in _PLUMBING_WANT if l != 'std::env::var("GEA_']),
         ("crates/gea/src/main.rs", [l for l in _PLUMBING_WANT if l != "eprintln!/eprint!"]),
