@@ -20,6 +20,7 @@
 //!   all three real causes, because confidently sending someone to debug the wrong one costs more
 //!   than admitting the ambiguity.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use anstyle::{AnsiColor, Style};
@@ -1837,14 +1838,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ));
             let report = "report unexpected pagination behavior to the server or proxy administrator";
             let a = match api_request(ctx) {
-                Some(cmd) => a
-                    .todo(Line::text("1. inspect the response headers: ").and_cmd(format!("{cmd} -i")).hang(3))
-                    .todo(
-                        Line::text("2. request a limited number of items: ")
-                            .and_cmd(format!("{cmd} --paginate --limit 500"))
-                            .hang(3),
-                    )
-                    .todo(Line::text(format!("3. {report}"))),
+                Some(cmd) => {
+                    let masked = cmd.contains(crate::http::redact::MASK);
+                    let a = a
+                        .todo(Line::text("1. inspect the response headers: ").and_cmd(format!("{cmd} -i")).hang(3))
+                        .todo(
+                            Line::text("2. request a limited number of items: ")
+                                .and_cmd(format!("{cmd} --paginate --limit 500"))
+                                .hang(3),
+                        )
+                        .todo(Line::text(format!("3. {report}")));
+                    if masked { a.todo(masked_note()) } else { a }
+                }
                 None => a
                     .todo(Line::text("1. run the command again with --limit, to cap how many items it fetches"))
                     .todo(Line::text(format!("2. {report}"))),
@@ -2091,24 +2096,54 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
     }
 }
 
-/// The remedy's view of a withheld request: `what` (its method and whole redacted URL, query
-/// included) and its redacted body, as the dry-run report shows them, under a line that says
-/// they are not a command. A masked value, whole or part of a string, is pointed out.
+/// The remedy's view of a withheld request: its redacted body, as the dry-run report shows it,
+/// under a line that says it is not a command. The method and whole redacted URL (query
+/// included) are `what`, which the headline already shows, so they are not repeated here. A
+/// masked value, whole or part of a string, in either is pointed out.
 fn withheld_request(a: Advice, what: &str, body: Option<&crate::dry_run::WithheldBody>) -> Advice {
     use crate::http::redact::MASK;
     let body = body.map(crate::dry_run::WithheldBody::lines).unwrap_or_default();
     let masked = what.contains(MASK) || body.iter().any(|l| l.contains(MASK));
-    let a = a
-        .todo(Line::text("the write it stopped at, as data (not a command to run):"))
-        .todo(Line::text("  ").and_literal(what));
-    let a = body.into_iter().fold(a, |a, l| a.todo(Line::text("    ").and_literal(l)));
-    if masked {
-        a.todo(Line::note(format!(
-            "where it shows {MASK}, the real value is not shown here; the command sends it."
-        )))
-    } else {
+    let a = if body.is_empty() {
         a
+    } else {
+        let a = a.todo(Line::text("the body it would have sent, as data (not a command to run):"));
+        body.into_iter().fold(a, |a, l| a.todo(Line::text("  ").and_literal(defanged(&l))))
+    };
+    if masked { a.todo(masked_note()) } else { a }
+}
+
+/// The note under a remedy that shows a value masked as [`MASK`](crate::http::redact::MASK):
+/// the real value is the one the user's own command was given.
+fn masked_note() -> Line {
+    Line::note(format!(
+        "where it shows {}, the real value is not shown here; use the one your command was given.",
+        crate::http::redact::MASK
+    ))
+}
+
+/// `s` with every control character written in caret notation (`ESC` as `^[`, a newline as
+/// `^J`, `DEL` as `^?`) or, past the C0 range, as `\u{…}`: text from a request body is shown
+/// as data, and a raw escape sequence in it would reprogram the terminal reading the remedy.
+fn defanged(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return Cow::Borrowed(s);
     }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match u32::from(c) {
+            n @ 0..=0x1f => {
+                out.push('^');
+                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
+            }
+            0x7f => out.push_str("^?"),
+            n if c.is_control() => {
+                let _ = write!(out, "\\u{{{n:x}}}");
+            }
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
 
 const RELEASES_URL: &str = "https://github.com/perfectra1n/gea/releases";
@@ -4482,10 +4517,15 @@ mod tests {
             WithheldBody::None,
         );
         assert!(
-            text.contains("\n    DELETE https://git.example.org/api/v1/admin/users/x?purge=true\n"),
+            text.starts_with(
+                "error: dry run: withheld DELETE https://git.example.org/api/v1/admin/users/x?purge=true\n"
+            ),
             "{text}"
         );
-        assert!(text.contains("not a command to run"), "{text}");
+        // The headline shows the request; the remedy does not say it twice, and has no body.
+        let remedy = |text: &str| text.split_once("what to do:").map(|(_, r)| r.to_owned());
+        assert!(remedy(&text).is_some_and(|r| !r.contains("admin/users/x")), "{text}");
+        assert!(!text.contains("as data"), "{text}");
         assert!(!text.contains("gea "), "{text}");
 
         // The body as the report shows it, a partly masked value pointed out.
@@ -4497,10 +4537,11 @@ mod tests {
         );
         assert!(
             text.contains(
-                "    POST https://git.example.org/api/v1/repos/o/r/hooks\n      {\n        \"config\": {\n          \"url\": \"https://ci:<redacted>@ci.example/hook\"\n"
+                "not a command to run):\n    {\n      \"config\": {\n        \"url\": \"https://ci:<redacted>@ci.example/hook\"\n"
             ),
             "{text}"
         );
+        assert!(remedy(&text).is_some_and(|r| !r.contains("repos/o/r/hooks")), "{text}");
         assert!(text.contains("<redacted>, the real value is not shown"), "{text}");
         assert!(!text.contains("gea "), "{text}");
 
@@ -4511,14 +4552,38 @@ mod tests {
             "/user/settings/applications/oauth2",
             WithheldBody::Form(vec![("name".into(), "ci".into())]),
         );
-        assert!(
-            text.contains(
-                "    POST https://git.example.org/user/settings/applications/oauth2\n      name=ci\n"
-            ),
-            "{text}"
-        );
+        assert!(text.contains("not a command to run):\n    name=ci\n"), "{text}");
         assert!(!text.contains("gea "), "{text}");
         assert!(!text.contains("<redacted>, the real value"), "{text}");
+
+        // A body value is data: an escape sequence or a newline in it cannot reach the terminal.
+        let text = withheld(
+            http::Method::POST,
+            "https://git.example.org/user/settings/applications/oauth2",
+            "/user/settings/applications/oauth2",
+            WithheldBody::Form(vec![("name".into(), "ci\u{1b}[2J\nx\u{7f}\u{9b}".into())]),
+        );
+        assert!(text.contains("    name=ci^[[2J^Jx^?\\u{9b}\n"), "{text:?}");
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{9b}'), "{text:?}");
+    }
+
+    /// Bug this prevents: a listing that never ended advising `gea api 'repos/o/r/x?token=<redacted>'`
+    /// with nothing to say the masked value is not the one to send. The note the withheld-request
+    /// remedy carries is carried here too.
+    #[test]
+    fn a_pagination_remedy_with_a_masked_value_says_so() {
+        let kind = || ErrorKind::PaginationDidNotTerminate { pages: 3, items: 9 };
+        let at = |path: &str| RequestCtx { path: Some(path.into()), ..ctx() };
+        let text = render(
+            &Error::new(kind()).with_ctx(at("/api/v1/repos/o/r/issues?token=<redacted>")),
+            Color::Never,
+        );
+        assert!(text.contains("<redacted>, the real value is not shown here"), "{text}");
+        let text = render(
+            &Error::new(kind()).with_ctx(at("/api/v1/repos/o/r/issues?state=closed")),
+            Color::Never,
+        );
+        assert!(!text.contains("the real value"), "{text}");
     }
 
     /// Bug this prevents: after a cancelled `DELETE` or a refused `PATCH`/`POST`, "read the
