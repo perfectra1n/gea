@@ -681,13 +681,13 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
 /// root rather than the API (a release asset download) it is about the web interface, since
 /// `gea api` takes only API paths.
 fn api_command(ctx: &RequestCtx) -> Step {
-    let Some(path) = ctx.path.as_deref() else {
+    if ctx.path.is_none() {
         return match ctx.repo.as_deref().and_then(|r| r.parse::<RepoSlug>().ok()) {
             Some(slug) => Step::Cmd(here(ctx, None, "repo view", Some(&slug))),
             None => Step::Prose("check what the command acted on".to_owned()),
         };
-    };
-    let Some(rel) = api_rel(path) else {
+    }
+    let Some(rel) = api_rel(ctx) else {
         return Step::Prose("check the resource in the web interface".to_owned());
     };
     match read_back(ctx.method.as_deref(), rel) {
@@ -700,16 +700,22 @@ fn api_command(ctx: &RequestCtx) -> Step {
 /// the error names no request, or a request `gea api` cannot send (one on the web root), and
 /// then a remedy has no command step for it rather than one about something else.
 fn api_request(ctx: &RequestCtx) -> Option<Step> {
-    Some(Step::Api(api_words(ctx, api_rel(ctx.path.as_deref()?)?, None)))
+    Some(Step::Api(api_words(ctx, api_rel(ctx)?, None)))
 }
 
-/// A request path relative to `/api/v1/`, as `gea api` takes it; `None` for a path that is not
-/// under the API prefix, such as a web route, which `gea api` would send to a different place.
+/// The failed request's path relative to `/api/v1/`, as `gea api` takes it; `None` for no
+/// request, or one sent to the web root ([`Route::Web`](crate::error::Route::Web)), which
+/// `gea api` would send to a different place — whatever its path says, since a repository `v1`
+/// owned by `api` has `/api/v1/` in every web path.
 ///
-/// Only the path is searched: a query or fragment may name an API path of its own
-/// (`/user/login?redirect_to=/api/v1/x`) without the request being an API request. What
+/// Only the path is searched for the prefix, which a subpath install puts after its subpath: a
+/// query or fragment may name an API path of its own (`/x?redirect_to=/api/v1/y`). What
 /// follows the prefix, query and fragment included, is the result.
-fn api_rel(path: &str) -> Option<&str> {
+fn api_rel(ctx: &RequestCtx) -> Option<&str> {
+    if ctx.route == crate::error::Route::Web {
+        return None;
+    }
+    let path = ctx.path.as_deref()?;
     let end = path.find(['?', '#']).unwrap_or(path.len());
     let at = path[..end].find("/api/v1/")?;
     Some(path[at + "/api/v1/".len()..].trim_start_matches('/'))
@@ -2438,6 +2444,7 @@ mod tests {
             instance: None,
             hint: None,
             withheld_body: None,
+            route: crate::error::Route::Api,
         }
     }
 
@@ -4621,11 +4628,44 @@ mod tests {
     /// request that was never an API request. Only the path is searched for the API prefix.
     #[test]
     fn the_api_prefix_is_found_in_the_path_not_the_query() {
-        assert_eq!(api_rel("/x?next=/api/v1/y"), None);
-        assert_eq!(api_rel("/x#/api/v1/y"), None);
-        assert_eq!(api_rel("/api/v1/repos/o/r?next=/api/v1/y"), Some("repos/o/r?next=/api/v1/y"));
-        assert_eq!(api_rel("/gitea/api/v1/repos/o/r#frag"), Some("repos/o/r#frag"));
-        assert_eq!(api_rel("/api/v1/version"), Some("version"));
+        let api = |path: &str| RequestCtx { path: Some(path.into()), ..ctx() };
+        assert_eq!(api_rel(&api("/x?next=/api/v1/y")), None);
+        assert_eq!(api_rel(&api("/x#/api/v1/y")), None);
+        assert_eq!(
+            api_rel(&api("/api/v1/repos/o/r?next=/api/v1/y")),
+            Some("repos/o/r?next=/api/v1/y")
+        );
+        assert_eq!(api_rel(&api("/gitea/api/v1/repos/o/r#frag")), Some("repos/o/r#frag"));
+        assert_eq!(api_rel(&api("/api/v1/version")), Some("version"));
+    }
+
+    /// Bug this prevents: a request on the web root read as an API request because its path
+    /// holds `/api/v1/`, as every path of a repository `v1` owned by `api` does: a failed
+    /// release download from `/api/v1/releases/download/x` advised `gea api
+    /// releases/download/x`. Which root a request was sent to is recorded when it is sent, so
+    /// the remedy no longer guesses it from the text.
+    #[test]
+    fn a_web_route_names_no_gea_api_step_whatever_its_path_says() {
+        let api = RequestCtx {
+            method: Some("GET".into()),
+            path: Some("/api/v1/repos/api/v1/issues".into()),
+            ..ctx()
+        };
+        assert_eq!(api_rel(&api), Some("repos/api/v1/issues"));
+        assert!(
+            matches!(api_request(&api), Some(Step::Api(ref s)) if s.contains("api repos/api/v1/issues")),
+            "{:?}",
+            api_request(&api)
+        );
+
+        let web = RequestCtx {
+            path: Some("/api/v1/releases/download/v1/a.tgz".into()),
+            route: crate::error::Route::Web,
+            ..api
+        };
+        assert_eq!(api_rel(&web), None);
+        assert!(api_request(&web).is_none());
+        assert!(matches!(api_command(&web), Step::Prose(_)));
     }
 
     /// Bug this prevents: a remedy step reading the failed request back as

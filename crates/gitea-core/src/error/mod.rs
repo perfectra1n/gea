@@ -233,6 +233,21 @@ pub struct RequestCtx {
     /// The body of a write a dry run withheld, masked as the dry run shows it: what lets the
     /// remedy show the whole request as the report does. `None` for every other error.
     pub withheld_body: Option<crate::dry_run::WithheldBody>,
+    /// Which root the request was sent under: what decides whether a remedy can name a
+    /// `gea api` command for it.
+    pub route: Route,
+}
+
+/// The root a request is sent under.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The API root, `/api/v1`: what `gea api` sends to. Every request built from a
+    /// [`Request`](crate::http::Request) path, and the default for a context built by hand.
+    #[default]
+    Api,
+    /// The web root: a release asset, a raw file, an OAuth or OpenID endpoint. `gea api` cannot
+    /// send it, whatever its path says.
+    Web,
 }
 
 /// What kind of credential was presented, as distinct from [`TokenSource`]'s *where it came

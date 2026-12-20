@@ -628,6 +628,7 @@ impl Client {
         let (req, url) = self.web_form_request(url, fields)?;
         let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|mut e| {
             e.ctx.path = Some(req.path.clone());
+            e.ctx.route = crate::error::Route::Web;
             e
         })?;
         let (status, headers, body) = resp.into_parts();
@@ -657,6 +658,7 @@ impl Client {
     async fn web_send(&self, req: &Request, url: &url::Url) -> Result<Response> {
         self.send(req, Some(url.as_str())).await.map_err(|mut e| {
             e.ctx.path = Some(req.path.clone());
+            e.ctx.route = crate::error::Route::Web;
             e
         })
     }
@@ -996,6 +998,8 @@ impl Client {
             hint: None,
             // A dry run's withheld body is the dry-run transport's to attach, and survives this.
             withheld_body: None,
+            // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
+            route: crate::error::Route::Api,
         }
     }
 
@@ -2132,6 +2136,7 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(e.ctx.path.as_deref(), Some("/o/r/releases/download/v1.0/gone.tgz"));
+        assert_eq!(e.ctx.route, crate::error::Route::Web, "gea api cannot send it");
     }
 
     /// OpenID Connect discovery is not an API route, so it goes through the web root — but it
