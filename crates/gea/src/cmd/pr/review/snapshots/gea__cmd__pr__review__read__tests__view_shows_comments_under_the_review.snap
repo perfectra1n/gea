@@ -22,4 +22,4 @@ $ gea pr review view 42 -R o/r --review 11 --json id,body
 -> ok
 
 $ gea pr review view 42 -R o/r --review 99
--> exit 5: there is no review 99 on #42 (HTTP 404)
+-> exit 5: there is no review 99

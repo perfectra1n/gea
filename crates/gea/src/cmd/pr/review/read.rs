@@ -154,7 +154,8 @@ pub(crate) async fn get(
         .map_err(|e| missing_review(e, found, id))
 }
 
-/// A 404 from a review route, said as "review N on #M".
+/// A 404 from a review route, said as review N, a name the headline can show as one; the pull
+/// request it was looked for on is the hint.
 pub(crate) fn missing_review(
     e: gitea_core::Error,
     found: &common::Found,
@@ -163,7 +164,8 @@ pub(crate) fn missing_review(
     // A 404 under a repository that exists reads as "repository or resource"; the pull request
     // was just found, so it is the review.
     if support::resolve::is_missing(&e) {
-        support::not_found(Resource::Review, format!("{id} on #{}", found.pr.number), &found.slug)
+        support::not_found(Resource::Review, id, &found.slug)
+            .with_hint(format!("#{} has no review {id}", found.pr.number))
     } else {
         e
     }

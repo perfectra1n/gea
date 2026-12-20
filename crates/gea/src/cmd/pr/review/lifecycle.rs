@@ -12,6 +12,7 @@
 use clap::Args as ClapArgs;
 use futures::TryStreamExt;
 use gitea_client::Api;
+use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::types::ids::ReviewId;
 use gitea_core::{Error, ErrorKind, Result};
@@ -140,7 +141,7 @@ pub async fn run_submit(
             }
             review
         }
-        None => my_pending(&api, &found).await?,
+        None => my_pending(&api, &found, rt.host()).await?,
     };
 
     let wants_words = needs_body(&event) && review.comments_count == 0;
@@ -186,7 +187,11 @@ pub async fn run_submit(
 
 /// The authenticated user's pending review on this pull request (state `PENDING`, written by
 /// them). None is a not-found naming how to start one; several are listed, never guessed.
-pub(crate) async fn my_pending(api: &Api, found: &common::Found) -> Result<PullReview> {
+pub(crate) async fn my_pending(
+    api: &Api,
+    found: &common::Found,
+    host: &HostKey,
+) -> Result<PullReview> {
     let query = gitea_client::query::RepoListPullReviewsQuery::default();
     let (owner, name) = (&found.slug.owner, &found.slug.name);
     let (me, reviews) = futures::try_join!(
@@ -201,14 +206,12 @@ pub(crate) async fn my_pending(api: &Api, found: &common::Found) -> Result<PullR
         })
         .collect();
     match mine.len() {
-        0 => Err(support::not_found(
-            Resource::Review,
-            format!("pending review of {me} on #{}", found.pr.number),
-            &found.slug,
-        )
-        .with_hint(format!(
-            "start one with `gea pr review {} --pending`, or name a review with --review",
-            found.pr.number
+        // The id is one word, as a headline shows it plainly; the hint says whose and where.
+        0 => Err(support::not_found(Resource::Review, "pending", &found.slug).with_hint(format!(
+            "{me} has no pending review on #{}; start one with `{}`, or name a review with \
+             --review",
+            found.pr.number,
+            found.command(host, &format!("pr review {} --pending", found.pr.number))
         ))),
         1 => Ok(mine.remove(0)),
         _ => {

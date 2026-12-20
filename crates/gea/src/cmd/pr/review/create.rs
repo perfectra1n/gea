@@ -259,8 +259,10 @@ async fn send(
     }
     let note = match event {
         ReviewStateType::Pending => format!(
-            "Started pending review {} on #{}; finish it with `gea pr review submit {}`",
-            review.id, found.pr.number, found.pr.number
+            "Started pending review {} on #{}; finish it with `{}`",
+            review.id,
+            found.pr.number,
+            found.command(rt.host(), &format!("pr review submit {}", found.pr.number))
         ),
         _ => format!("{} review submitted on #{}", event.as_str(), found.pr.number),
     };
