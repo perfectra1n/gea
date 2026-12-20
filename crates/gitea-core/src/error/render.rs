@@ -1999,10 +1999,17 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("host", host)
             .todo(Line::text("name the SSH alias, log in to the remote host, or select another repository."))
             .todo(
-                Line::step(1, format!("gea config set ssh_host {host} --host {configured}"))
-                    .and_text(format!("  (if {host} is an SSH alias for {configured})")),
+                Line::step(
+                    1,
+                    command(
+                        &format!("config set ssh_host {}", crate::dry_run::shell_word(host)),
+                        Some(configured),
+                        None,
+                    ),
+                )
+                .and_text(format!("  (if {host} is an SSH alias for {configured})")),
             )
-            .todo(Line::step(2, format!("gea auth login --host {host}")))
+            .todo(Line::step(2, command("auth login", Some(host), None)))
             .todo(Line::step(3, "gea repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note("~/.ssh/config is not read; ssh_host names an alias for gea.")),
         RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
