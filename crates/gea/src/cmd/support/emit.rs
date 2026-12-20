@@ -368,7 +368,9 @@ impl Emit {
             && let Empty::Note(message) = &shown.empty
         {
             note(&self.console, message);
-            return Ok(());
+            // Still opened: `--output`'s file must hold this run's empty list, not the rows an
+            // earlier run left there.
+            return self.write_bytes(b"");
         }
         let mut table = self.table();
         human(&mut table);
@@ -838,6 +840,27 @@ mod tests {
 
         let (on_stdout, _) = ready(&GlobalOpts::default(), FieldTable::Ignored, &colour);
         assert_eq!(*on_stdout.term(), colour);
+    }
+
+    /// Bug this prevents: an empty list leaving an old `--output` file in place, so a script reads
+    /// yesterday's rows as today's. Both kinds of list replace it, with the same empty file.
+    #[test]
+    fn an_empty_list_replaces_an_old_output_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("out.tsv");
+        let g = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        for shown in [Shown::counted("webhooks"), Shown::truncated("runs")] {
+            std::fs::write(&path, "stale\trow\n").unwrap();
+            let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::Ignored) else {
+                panic!("prepared")
+            };
+            let mut emit = emit.bind(&Term::tty(80));
+            emit.list::<Value>(&[], shown.clone(), |t| {
+                t.headers(["ID"]);
+            })
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "{shown:?}");
+        }
     }
 
     /// `--output` receives the command's output, and a second write appends rather than
