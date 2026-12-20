@@ -52,11 +52,10 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let credential = common::Credential::new(token);
 
     let term = Term::detect();
-    support::note(
-        &term,
-        "warning: this token is now in your terminal's scrollback; `gea auth token | pbcopy` \
-         or a pipe keeps it out of your history",
-    );
+    let out = Emit::plain(globals).bind(&term);
+    if let Some(warning) = scrollback_warning(&out) {
+        support::note(&term, warning);
+    }
     if credential.session().is_some() {
         support::note(
             &term,
@@ -65,7 +64,16 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         );
     }
 
-    print(Emit::plain(globals).bind(&term), credential.expose())
+    print(out, credential.expose())
+}
+
+/// The warning for a token about to land on a terminal, or `None` when `out` is a pipe or
+/// `--output`'s file: there it is in no scrollback, and saying so would be false.
+fn scrollback_warning(out: &Emit) -> Option<&'static str> {
+    out.term().tty.then_some(
+        "warning: this token is now in your terminal's scrollback; `gea auth token | pbcopy` \
+         or a pipe keeps it out of your history",
+    )
 }
 
 /// The token, with a newline for a human and none for a pipe or a file. `$(gea auth token)`
@@ -92,5 +100,19 @@ mod tests {
         let tty = Term::tty(80);
         print(Emit::plain(&g).bind(&tty), "s3cret").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "s3cret");
+    }
+
+    /// Bug this prevents: `gea auth token --output token.txt` (or a pipe) warning that the token
+    /// is now in the terminal's scrollback, when it went to a file or a program instead.
+    #[test]
+    fn the_scrollback_warning_is_only_for_a_token_printed_on_a_terminal() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let to_file =
+            GlobalOpts { output: Some(dir.path().join("token.txt")), ..GlobalOpts::default() };
+        let plain = GlobalOpts::default();
+        let tty = Term::tty(80);
+        assert!(scrollback_warning(&Emit::plain(&plain).bind(&tty)).is_some());
+        assert_eq!(scrollback_warning(&Emit::plain(&to_file).bind(&tty)), None);
+        assert_eq!(scrollback_warning(&Emit::plain(&plain).bind(&Term::piped())), None);
     }
 }
