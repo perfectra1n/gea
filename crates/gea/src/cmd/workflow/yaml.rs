@@ -294,7 +294,12 @@ fn swallowed<'a>(text: &mut Option<TextUnder<'a>>, line: &Line<'a>, out: &mut Pa
             let current = out.dispatch.as_mut().and_then(|inputs| inputs.last_mut());
             if let Some(current) = current {
                 match open.owner {
-                    Some("default") => current.default.clear(),
+                    // The default's value, below a bare `default:`, or going on from its line:
+                    // declared, but not shown.
+                    Some("default") => {
+                        current.default.clear();
+                        current.default_declared = true;
+                    }
                     Some("description") => current.description.clear(),
                     _ => {}
                 }
@@ -332,7 +337,9 @@ fn read_field<'a>(
             let shown = readable(line.value).unwrap_or_default().to_owned();
             if key == "default" {
                 current.default = shown;
-                current.default_declared = true;
+                // A bare `default:` is YAML's null, no default at all, unless its value is
+                // indented below it (see `swallowed`).
+                current.default_declared = !line.value.is_empty();
             } else {
                 current.description = shown;
             }
@@ -419,6 +426,22 @@ jobs:
   package:
     runs-on: [self-hosted, arm64]
 "#;
+
+    /// Bug this prevents: `default:` with nothing after it and nothing indented below, which
+    /// YAML reads as no default (null), counted as a declared default, so a required input
+    /// the dispatch then lacked was never asked for.
+    #[test]
+    fn a_bare_default_key_declares_no_default() {
+        let p = parse(
+            "on:\n  workflow_dispatch:\n    inputs:\n      bare:\n        default:\n        required: true\n      commented:\n        default: # none\n      below:\n        default:\n          prod\n",
+        );
+        let inputs = p.dispatch.unwrap();
+        let by = |n: &str| inputs.iter().find(|i| i.name == n).unwrap();
+        assert!(!by("bare").default_declared, "{:?}", by("bare"));
+        assert!(by("bare").required);
+        assert!(!by("commented").default_declared, "{:?}", by("commented"));
+        assert!(by("below").default_declared, "{:?}", by("below"));
+    }
 
     /// Bug this prevents: `default: |` read as the default `|`, which a prompt then pre-filled
     /// and Enter sent in place of the file's real text.
