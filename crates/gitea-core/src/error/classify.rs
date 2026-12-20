@@ -401,9 +401,11 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
         },
 
         401 => {
-            // A 2FA-enabled account using basic auth gets a 401 that says so. Treating it as a
-            // rejected token would send the user to regenerate a perfectly good credential.
-            if mentions_two_factor(&msg) {
+            // A 2FA-enabled account gets a 401 that says so. Treating it as a rejected token
+            // would send the user to regenerate a perfectly good credential. Not for a password:
+            // Gitea's words for its codes were read above ([`password_refusal`]), and a refusal
+            // naming a login that holds "otp" (`hotpink`) asks for no code.
+            if !matches!(ctx.presented, Presented::Password { .. }) && mentions_two_factor(&msg) {
                 return ErrorKind::TwoFactorRequired { host: ctx.host.clone() };
             }
             // Gitea's own refusal of a credential is a JSON message with no challenge; a proxy
@@ -1103,10 +1105,16 @@ mod tests {
             classify(401, &HeaderMap::new(), b"<html>401 Authorization Required</html>", &c),
             ErrorKind::TokenRejected { .. }
         ));
-        // A two-factor prompt is still that, on a password.
+        // A refusal naming a login that holds "otp" asks for no code: for a password, only
+        // Gitea's own words for its codes do (`a_password_refusal_is_told_apart_on_any_route`).
         assert!(matches!(
-            classify(401, &json(), br#"{"message":"Two-factor authentication required"}"#, &c),
-            ErrorKind::TwoFactorRequired { .. }
+            classify(
+                401,
+                &json(),
+                br#"{"message":"user's password is invalid [name: hotpink]"}"#,
+                &c
+            ),
+            ErrorKind::BasicAuthRefused { .. }
         ));
     }
 

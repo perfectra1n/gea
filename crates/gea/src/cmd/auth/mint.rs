@@ -448,18 +448,24 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: an account that needs a two-factor code, asked without one, told its
-    /// password is wrong.
+    /// Bug this prevents: a wrong password for a login that happens to hold "otp" (`hotpink`),
+    /// named in Gitea's refusal, told that it needs a two-factor code. Only Gitea's own words
+    /// for a code (read before this) say so for a password.
     #[tokio::test]
-    async fn a_missing_two_factor_code_is_not_a_wrong_password() {
-        let body = r#"{"message":"Two-factor authentication required"}"#;
+    async fn a_login_holding_otp_is_not_told_it_needs_a_code() {
+        let body = r#"{"message":"user's password is invalid [uid: 3, name: hotpink]"}"#;
         let t = Arc::new(FakeTransport::new().on(
             gitea_core::http::Method::POST,
             PATH,
             Canned::json(401, body),
         ));
         let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
-        assert!(matches!(e.kind(), ErrorKind::TwoFactorRequired { .. }), "{:?}", e.kind());
+        match e.kind() {
+            ErrorKind::BasicAuthRefused { reason, .. } => {
+                assert_eq!(reason, &BasicRefusal::WrongPassword);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Bug this prevents: a 403 on the password client read as a wrong password. It is the
