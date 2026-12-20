@@ -18,6 +18,8 @@
 //!    printed is printed once the last is done, as **one array**, in order, through the same
 //!    pipeline (`--jq '.[].number'` sees the array). A script reads one JSON document, as it does
 //!    from a list, rather than one per target. The human view is printed as each target goes.
+//!    Under `--dry-run`, when any target's write was withheld no array is printed: the dry-run
+//!    report is the output.
 //! 5. **Fail if any failed**: [`ErrorKind::TargetsFailed`], listing each failure, after the
 //!    array of what succeeded. Its exit code is the one the failures share (three missing issues
 //!    exit 5, as one does), or 1 when they differ.
@@ -146,16 +148,17 @@ impl<T> Plan<T> {
         }
         let holding = held::hold();
         let mut failed: Vec<(String, StepFailure)> = Vec::new();
+        let mut withheld = false;
         while let Some(Target { label, value }) = targets.next() {
             match act(value).await {
                 Ok(()) => {}
                 // What the preview asked for; the dry-run report lists it.
-                Err(e) if gitea_core::dry_run::withheld(&e) => {}
+                Err(e) if gitea_core::dry_run::withheld(&e) => withheld = true,
                 // Every target after it would meet it too: what was done is printed, what failed
                 // before it (listed nowhere else now) and what was not tried are said, and it is
                 // the command's answer.
                 Err(e) if e.stops_a_batch() => {
-                    holding.print()?;
+                    settle(holding, withheld)?;
                     for (before, why) in &failed {
                         report(&format!("failed: {before}: {}", why.reason));
                     }
@@ -172,7 +175,7 @@ impl<T> Plan<T> {
                 Err(e) => failed.push((label, StepFailure::from(&e))),
             }
         }
-        holding.print()?;
+        settle(holding, withheld)?;
         if failed.is_empty() {
             Ok(())
         } else {
@@ -180,6 +183,17 @@ impl<T> Plan<T> {
             Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
         }
     }
+}
+
+/// Print what the targets printed, as one array; or, when a dry run withheld any target's
+/// write, nothing: the dry-run report is the output, and an array of only the targets that had
+/// nothing to write would read as all that was acted on.
+fn settle(holding: held::Holding, withheld: bool) -> Result<()> {
+    if withheld {
+        drop(holding);
+        return Ok(());
+    }
+    holding.print()
 }
 
 #[cfg(test)]
@@ -484,6 +498,39 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].starts_with("failed: 1: "), "{lines:?}");
         assert_eq!(lines[1], "not tried: 4, which would fail the same way as 3");
+    }
+
+    /// Bug this prevents: a dry run over three targets, two of whose writes are withheld,
+    /// printing an array of only the third, which reads as "one target was acted on". When any
+    /// write was withheld the dry-run report is the output, and no array is printed.
+    #[tokio::test]
+    async fn a_dry_run_that_withheld_a_write_prints_no_partial_array() {
+        let fake = forge(None, None);
+        let log = DryRunLog::new();
+        let api = Api::new(
+            Client::builder(BASE, Auth::token("t"))
+                .transport(Arc::new(DryRunTransport::new(fake.clone(), log.clone())))
+                .retry(RetryPolicy::none())
+                .probe_404(false)
+                .build()
+                .expect("test client"),
+        );
+        let (mut emit, buf) =
+            testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
+        let plan = Plan::resolve(&numbers(&[1, 2, 3]), async |n: &IssueIndex| Ok(*n), |n| *n)
+            .await
+            .unwrap();
+        plan.run(async |n| {
+            // Issue 1 is already as asked: nothing to write, and its document printed.
+            if n.get() != 1 {
+                api.issue().delete("o", "r", n.get()).await?;
+            }
+            emit.one_text(&serde_json::json!({ "number": n.get() }), |_| String::new())
+        })
+        .await
+        .unwrap();
+        assert_eq!(buf.text(), "", "the dry-run report is the output");
+        assert_eq!(log.entries().len(), 2);
     }
 
     /// Bug this prevents: `label delete bug Bug` or `issue delete 1 '#1'` deleting once and then
