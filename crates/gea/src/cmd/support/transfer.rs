@@ -346,9 +346,7 @@ pub fn select<'a>(
     items: &'a [Attachment],
     patterns: &[String],
 ) -> Result<Vec<&'a Attachment>> {
-    let (globs, names): (Vec<String>, Vec<String>) =
-        patterns.iter().cloned().partition(|p| p.contains(['*', '?']));
-    let picked = pick(holder, items, &names, &globs)?;
+    let picked = pick(holder, items, patterns)?;
     // Compared as the files they become: the last path segment (what `destination` keeps), and
     // ignoring case, since a case-insensitive disk (macOS, Windows) makes `A.tgz` and `a.tgz`
     // one file.
@@ -359,64 +357,94 @@ pub fn select<'a>(
         let twin = picked[..i].iter().find(|earlier| {
             file(earlier).is_some_and(|other| support::resolve::same_name_ci(&other, &this))
         });
-        if let Some(twin) = twin {
-            return Err(support::usage(format!(
-                "{} has {}s called {:?} and {:?}, which would be saved to one file; rename one \
-                 of them first",
-                holder.name, holder.noun.one, twin.name, a.name
-            )));
+        let Some(twin) = twin else { continue };
+        // The very same name: no name tells them apart, so renaming "one" takes its id.
+        if twin.name == a.name {
+            let hits = picked.iter().copied().filter(|other| other.name == a.name).collect();
+            return Err(by_id(holder, &a.name, hits));
         }
+        return Err(support::usage(format!(
+            "{} has {}s called {:?} and {:?}, which would be saved to one file; rename one of \
+             them first",
+            holder.name, holder.noun.one, twin.name, a.name
+        )));
     }
     Ok(picked)
 }
 
-/// [`select`]'s picking, before the check for two of one name.
+/// Whether a `-p` pattern is a glob (it has a wildcard) rather than a name.
+fn is_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?'])
+}
+
+/// [`select`]'s picking, before the check for two of one name: what the patterns pick together.
+/// A name that picks nothing is no failure while another pattern picks something; a name
+/// several attachments answer to is refused whatever else is picked, as no guess is right.
 fn pick<'a>(
     holder: &Holder<'_>,
     items: &'a [Attachment],
-    names: &[String],
     patterns: &[String],
 ) -> Result<Vec<&'a Attachment>> {
-    if names.is_empty() && patterns.is_empty() {
+    if patterns.is_empty() {
         return Ok(items.iter().collect());
     }
-    // Each name by the rule every lookup by name follows: ignoring case, an exact match winning,
-    // several otherwise refused rather than guessed between.
-    let mut named: Vec<&Attachment> = Vec::with_capacity(names.len());
-    for name in names {
+    // Each name by the rule every lookup by name follows: ignoring case, an exact match winning.
+    let mut named: Vec<&Attachment> = Vec::new();
+    for name in patterns.iter().filter(|p| !is_glob(p)) {
         match resolve::pick(items, name, |a| a.name.as_str(), Matching::IgnoreCase) {
             Ok(one) => named.push(one),
-            // Names that differ only in case, none as typed: typing one exactly picks it. When
-            // one is as typed, it has a twin of the very same name, which only an id tells apart.
-            Err(Miss::Ambiguous { hits }) if !hits.iter().any(|a| a.name == *name) => {
-                let called: Vec<String> = hits.iter().map(|a| format!("{:?}", a.name)).collect();
-                return Err(support::usage(format!(
-                    "{} has {}s called {}, which all match {name:?} ignoring case; name one \
-                     exactly as it is called",
-                    holder.name,
-                    holder.noun.one,
-                    called.join(" and ")
-                )));
-            }
-            // Nothing of that name, or several of the very same name, which no name tells
-            // apart: the convention's refusal, with the ids and the by-id commands.
-            Err(miss) => {
-                let (noun, place, at) = (holder.noun, &holder.name, holder.collection);
-                return Err(miss.into_error(noun, name, place, at, |a| a.id.to_string()));
-            }
+            Err(Miss::None { .. }) => {}
+            Err(Miss::Ambiguous { hits }) => return Err(ambiguous(holder, name, hits)),
         }
     }
-    let globbed = |a: &&Attachment| patterns.iter().any(|p| glob_match(p, &a.name));
-    if !patterns.is_empty() && !items.iter().any(|a| globbed(&a)) {
-        return Err(support::usage(format!(
-            "no {} of {} matches {}; it has: {}",
-            holder.noun.one,
-            holder.name,
-            patterns.join(", "),
-            listing(items)
-        )));
+    let globbed =
+        |a: &Attachment| patterns.iter().filter(|p| is_glob(p)).any(|p| glob_match(p, &a.name));
+    let picked: Vec<&Attachment> =
+        items.iter().filter(|a| named.iter().any(|n| std::ptr::eq(*n, *a)) || globbed(a)).collect();
+    if !picked.is_empty() {
+        return Ok(picked);
     }
-    Ok(items.iter().filter(|a| named.iter().any(|n| std::ptr::eq(*n, *a)) || globbed(a)).collect())
+    // One name alone gets the lookup convention's own refusal.
+    if let [only] = patterns
+        && !is_glob(only)
+    {
+        let known = items.iter().map(|a| a.name.as_str()).collect();
+        let (noun, place, at) = (holder.noun, &holder.name, holder.collection);
+        return Err(Miss::None { known }
+            .into_error(noun, only, place, at, |a: &Attachment| a.id.to_string()));
+    }
+    Err(support::usage(format!(
+        "no {} of {} matches {}; it has: {}",
+        holder.noun.one,
+        holder.name,
+        patterns.join(", "),
+        listing(items)
+    )))
+}
+
+/// `name` answered by several of `hits`, ignoring case. Narrowed to those called exactly
+/// `name`: two or more of the very same name only an id tells apart, so the ids and the by-id
+/// commands; none, and names that differ only in case, which typing one exactly picks.
+fn ambiguous(holder: &Holder<'_>, name: &str, hits: Vec<&Attachment>) -> gitea_core::Error {
+    let exact: Vec<&Attachment> = hits.iter().copied().filter(|a| a.name == name).collect();
+    if exact.len() > 1 {
+        return by_id(holder, name, exact);
+    }
+    let called: Vec<String> = hits.iter().map(|a| format!("{:?}", a.name)).collect();
+    support::usage(format!(
+        "{} has {}s called {}, which all match {name:?} ignoring case; name one exactly as it is \
+         called",
+        holder.name,
+        holder.noun.one,
+        called.join(" and ")
+    ))
+}
+
+/// Several attachments of the very same `name` (`twins`): the lookup convention's refusal, with
+/// their ids and the commands that rename or delete one by id.
+fn by_id(holder: &Holder<'_>, name: &str, twins: Vec<&Attachment>) -> gitea_core::Error {
+    let (noun, place, at) = (holder.noun, &holder.name, holder.collection);
+    Miss::Ambiguous { hits: twins }.into_error(noun, name, place, at, |a| a.id.to_string())
 }
 
 /// The names of `items`, sorted, or `none`.
@@ -744,6 +772,39 @@ mod tests {
         assert!(e.to_string().ends_with("it has: none"), "{e}");
     }
 
+    /// Bug this prevents: `download -p NAME -p GLOB` failing because one of them picked
+    /// nothing although the other did. The patterns fail only when, together, they pick
+    /// nothing; a name several assets share is still refused.
+    #[test]
+    fn several_patterns_fail_only_when_together_they_pick_nothing() {
+        let items = [attachment("a.tar.gz"), attachment("checksums.txt")];
+        let pats = |v: &[&str]| v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let picked = select(&RELEASE, &items, &pats(&["nope.bin", "*.txt"])).unwrap();
+        assert_eq!(picked.len(), 1);
+        let picked = select(&RELEASE, &items, &pats(&["A.TAR.GZ", "*.deb"])).unwrap();
+        assert_eq!(picked.len(), 1);
+        let e = select(&RELEASE, &items, &pats(&["nope.bin", "*.deb"])).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "no asset of v1.0.0 matches nope.bin, *.deb; it has: a.tar.gz, checksums.txt"
+        );
+        let twins = [attachment("A.tgz"), attachment("a.TGZ"), attachment("checksums.txt")];
+        let e = select(&RELEASE, &twins, &pats(&["a.tgz", "*.txt"])).unwrap_err();
+        assert!(e.to_string().contains("name one exactly"), "{e}");
+    }
+
+    /// Bug this prevents: an ambiguous name whose hits include two of the very name typed and
+    /// one differing in case listing all three ids. Only the exact twins are named, by id.
+    #[test]
+    fn an_ambiguous_name_narrows_to_the_exact_matches() {
+        let named = |id: i64, name: &str| -> Attachment {
+            serde_json::from_value(serde_json::json!({"id": id, "name": name})).unwrap()
+        };
+        let items = [named(4, "a.tgz"), named(5, "a.tgz"), named(6, "A.tgz")];
+        let e = select(&RELEASE, &items, &["a.tgz".to_owned()]).unwrap_err();
+        assert!(e.to_string().contains("(ids 4, 5)"), "{e}");
+    }
+
     /// Bug this prevents: `download v1 CHECKSUMS.TXT` refused as no such asset while
     /// `delete-asset v1 CHECKSUMS.TXT` finds `checksums.txt`. A name picks as every lookup does:
     /// ignoring case, an exact match winning, and several otherwise refused.
@@ -799,10 +860,16 @@ mod tests {
         let items = [attachment("a.tgz"), attachment("b.zip"), attachment("a.tgz")];
         let e = select(&RELEASE, &items, &[]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
-        assert!(
-            e.to_string().starts_with("v1.0.0 has assets called \"a.tgz\" and \"a.tgz\""),
-            "{e}"
-        );
+        // The very same name: renaming "one" cannot be done by name, so the ids and the by-id
+        // commands, as for a name typed.
+        assert!(e.to_string().contains("(ids 1, 1)"), "{e}");
+        assert!(e.to_string().contains("repos/o/r/releases/3/assets/1"), "{e}");
+        let e = select(&RELEASE, &items, &["*.tgz".to_owned()]).unwrap_err();
+        assert!(e.to_string().contains("repos/o/r/releases/3/assets/1"), "a glob: {e}");
+        // Names that differ only in case are told apart by name: rename one.
+        let cased = [attachment("Gea.tgz"), attachment("gea.tgz")];
+        let e = select(&RELEASE, &cased, &[]).unwrap_err();
+        assert!(e.to_string().contains("rename one of them first"), "{e}");
         // One file on a case-insensitive disk, and one file once the directory is dropped.
         for twins in [["Gea.tgz", "gea.tgz"], ["x/a.tgz", "a.tgz"]] {
             let items = [attachment(twins[0]), attachment(twins[1])];
